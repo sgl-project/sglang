@@ -1083,6 +1083,107 @@ class TestPrefillAdder(CustomTestCase):
         self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
         self.assertEqual(adder.preempt_list, [running[0]])
 
+    def test_an_ignore_eos_search_reads_each_decode_state_once(self):
+        """A search that admits at no count shows the decode check, at each
+        count, the decodes that stay beside the new request, fewest tokens
+        left first. It reads each running request's state once and adds one
+        request's release per count, so its own work grows with the number of
+        candidates, not with its square."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        num_running = 200
+        running = [
+            self.create_mock_req(
+                f"r{i}", priority=i, max_new_tokens=16 + (7 * i) % 23, output_len=i % 5
+            )
+            for i in range(num_running)
+        ]
+        for r in running:
+            r.origin_input_ids = list(range(4))
+        self.mock_tree_cache.disable = True
+        adder, running_batch = self._shared_preemption_adder(
+            running, total_bytes=1 << 22, windows=False
+        )
+        budget = adder.memory_budget
+        shown = []
+        budget.ignore_eos_decode_fits = lambda req_states, **kwargs: (
+            shown.append(list(req_states)) or False
+        )
+        new_req = self.create_shared_req("new")
+        new_req.priority = num_running + 5
+        new_req.sampling_params.ignore_eos = True
+        new_req.origin_input_ids = list(range(12))
+        candidates = adder._preemption_candidates(new_req)
+        self.assertEqual(len(candidates), num_running)
+        # What a fresh sort of the requests that stay, the new one first, gives.
+        expected = []
+        for count in range(1, num_running + 1):
+            states = map(adder._ignore_eos_state, [new_req, *candidates[count:]])
+            expected.append(sorted(states, key=lambda state: state[0]))
+
+        state_reads, sorts, released = [], [], []
+        read_state, sort_states = adder._ignore_eos_state, adder._decode_states
+        released_by = budget.released_by
+        adder._ignore_eos_state = lambda req: state_reads.append(req) or read_state(req)
+        adder._decode_states = lambda: sorts.append(1) or sort_states()
+        budget.released_by = lambda reqs: (
+            released.append(len(list(reqs))) or released_by(reqs)
+        )
+
+        self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
+
+        running_batch.release_req.assert_not_called()
+        self.assertEqual(shown, expected)
+        self.assertEqual(len(sorts), 1)
+        # Each running request once, and the new request once per count.
+        self.assertEqual(len(state_reads), 2 * num_running)
+        self.assertEqual(sum(released), num_running)
+        self.assertEqual(budget._released_units, {})
+        self.assertEqual(adder._leaving, frozenset())
+
+    def test_an_ignore_eos_search_adds_each_release_to_the_one_before(self):
+        """The release a count is checked with is what `released_by` answers
+        for all its requests at once, though the search sums it one request
+        at a time."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        running = [
+            self.create_mock_req(f"r{i}", priority=i, max_new_tokens=11 + 3 * i)
+            for i in range(6)
+        ]
+        for r in running:
+            r.origin_input_ids = list(range(4))
+        self.mock_tree_cache.disable = True
+        adder, _ = self._shared_preemption_adder(running, total_bytes=1 << 18)
+        adder.is_hybrid_swa = False
+        budget = adder.memory_budget
+        new_req = self.create_shared_req("new")
+        new_req.priority = 20
+        new_req.sampling_params.ignore_eos = True
+        new_req.origin_input_ids = list(range(12))
+        candidates = adder._preemption_candidates(new_req)
+        credited = []
+        crediting_release = budget.crediting_release
+        budget.crediting_release = lambda release: (
+            credited.append(release) or crediting_release(release)
+        )
+        budget.ignore_eos_decode_fits = lambda req_states, **kwargs: False
+
+        for min_victims in (0, 3):
+            with self.subTest(min_victims=min_victims):
+                del credited[:]
+                victims = adder._victims_by_demand(
+                    new_req,
+                    candidates,
+                    has_chunked_req=False,
+                    truncation_align_size=None,
+                    min_victims=min_victims,
+                )
+                self.assertEqual(victims, [])
+                counts = range(max(min_victims, 1), len(candidates) + 1)
+                self.assertEqual(
+                    credited, [budget.released_by(candidates[:c]) for c in counts]
+                )
+                self.assertGreater(credited[-1].tokens, 0)
+
     def test_preemption_stops_at_the_prefill_request_limit(self):
         """A batch at its request limit admits no one more, so no running
         request is evicted for the next candidate."""

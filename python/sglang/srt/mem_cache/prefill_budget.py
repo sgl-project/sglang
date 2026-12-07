@@ -93,6 +93,19 @@ class RunningRelease:
     state_slots: int = 0
     request_rows: int = 0
 
+    def plus(self, other: "RunningRelease") -> "RunningRelease":
+        """This release and ``other``'s together: for requests in order, what
+        `released_by` answers for all of them at once."""
+        return RunningRelease(
+            tokens=self.tokens + other.tokens,
+            window_tokens={
+                name: self.window_tokens.get(name, 0) + other.window_tokens.get(name, 0)
+                for name in {**self.window_tokens, **other.window_tokens}
+            },
+            state_slots=self.state_slots + other.state_slots,
+            request_rows=self.request_rows + other.request_rows,
+        )
+
 
 def _single_window_hit(
     window_host_hit_lengths: Optional[Mapping[str, int]],

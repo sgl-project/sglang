@@ -271,10 +271,10 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
+    FullTableWaiters,
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
-    may_preempt,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
@@ -1526,6 +1526,9 @@ class Scheduler(
         # Set by the ShutdownReq handler to break the event loop for graceful shutdown.
         self.gracefully_exit = False
         self.waiting_queue = IndexedReqList(ListKind.WAITING, abort=self._abort_waiting)
+        # Watches the waiting queue from the first pass that finds no request
+        # row free under preemption on a shared memory (`full_table_may_admit`).
+        self._full_table_waiters: Optional[FullTableWaiters] = None
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
         # The running decoding batch for continuous batching
@@ -5123,20 +5126,23 @@ class Scheduler(
         request. On a shared memory it may for one that outranks a running
         request preemption may take, or for a session turn, which runs on the
         row its session parked; otherwise the pass ends before it ranks the
-        queue or builds an adder, as it does without preemption. A fixed pool
-        always goes on with preemption enabled."""
+        queue or builds an adder, as it does without preemption. Neither
+        question traverses a waiting queue no request joined since the last
+        pass (`FullTableWaiters`). A fixed pool always goes on with preemption
+        enabled."""
         if not self.enable_priority_preemption:
             return False
         if not shares_memory(self.token_to_kv_pool_allocator):
             return True
-        if may_preempt(
-            self.waiting_queue,
-            running_batch.reqs,
-            self.priority_scheduling_preemption_threshold,
+        waiters = self._full_table_waiters
+        if waiters is None:
+            waiters = self._full_table_waiters = FullTableWaiters(self.waiting_queue)
+        if waiters.may_preempt(
+            running_batch.reqs, self.priority_scheduling_preemption_threshold
         ):
             return True
-        return isinstance(self.tree_cache, UnifiedRadixCache) and any(
-            map(self.tree_cache.session.will_lend_record, self.waiting_queue)
+        return isinstance(self.tree_cache, UnifiedRadixCache) and waiters.lends_a_row(
+            self.tree_cache.session.will_lend_record
         )
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:

@@ -97,10 +97,12 @@ from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.scheduler_components.request_list import IndexedReqList
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.mem_cache.prefill_budget import RunningRelease
 
 # Clip the estimation of max_new_tokens for the request whose max_new_tokens is very large.
 # This can prevent the server from being too conservative.
@@ -1211,21 +1213,102 @@ def preemptible(running_req: Req) -> bool:
     )
 
 
+def _rank_of(priority: int) -> int:
+    """A priority value's rank, higher for the request scheduled first."""
+    priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
+    return priority * (-priority_sign)
+
+
 def _priority_rank(req: Req) -> int:
     """``req``'s priority, higher for the request scheduled first."""
-    priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
-    return req.priority * (-priority_sign)
+    return _rank_of(req.priority)
 
 
-def may_preempt(waiting: Iterable[Req], running: Iterable[Req], threshold: int) -> bool:
-    """Whether some ``waiting`` request outranks, by more than ``threshold``, a
-    ``running`` request preemption may take. It compares priorities only, so a
-    pass can ask before it builds an adder."""
-    ranks = [_priority_rank(r) for r in running if preemptible(r)]
-    if not ranks:
-        return False
-    lowest = min(ranks)
-    return any(_priority_rank(req) - lowest > threshold for req in waiting)
+class FullTableWaiters:
+    """What a pass with no request row free asks of the waiting queue, kept as
+    requests join it so that a pass over an unchanged queue does not traverse
+    it: the lowest and highest priority waiting, and the waiting
+    streaming-session turns.
+
+    Every request comes into the queue through its join, which widens the
+    bounds, and a request's priority is set before it is queued. A request
+    that leaves is not taken out, so the bounds may be wider than the queue's
+    until a traversal sets them again (`_read_bounds`), never narrower: a
+    request that outranks a running one is never missed."""
+
+    def __init__(self, waiting_queue: IndexedReqList):
+        self._queue = waiting_queue
+        # (lowest, highest) priority, None for an empty queue; read from the
+        # queue again while not ``_bounded``.
+        self._bounds: Optional[Tuple[int, int]] = None
+        self._bounded = True
+        self._turns: Dict[int, Req] = {}
+        # A join that finds more turns kept than this drops the ones that
+        # left, so a server that asks nothing keeps about the turns that wait.
+        self._turns_checked = 64
+        # The requests already waiting, as if they joined now.
+        self._joined(waiting_queue)
+        waiting_queue.set_on_join(self._joined)
+
+    def _joined(self, reqs: Iterable[Req]) -> None:
+        for req in reqs:
+            if req.session is not None and req.session.streaming:
+                self._turns[id(req)] = req
+            if not self._bounded:
+                continue
+            priority = req.priority
+            if type(priority) is not int:
+                # Not comparable yet: the next question reads the queue.
+                self._bounded = False
+            elif self._bounds is None:
+                self._bounds = (priority, priority)
+            else:
+                low, high = self._bounds
+                self._bounds = (min(low, priority), max(high, priority))
+        if len(self._turns) > self._turns_checked:
+            self._waiting_turns()
+
+    def _waiting_turns(self) -> List[Req]:
+        self._turns = {
+            key: req
+            for key, req in self._turns.items()
+            if req.owner_list is self._queue
+        }
+        self._turns_checked = 2 * len(self._turns) + 64
+        return list(self._turns.values())
+
+    def _read_bounds(self) -> None:
+        priorities = [req.priority for req in self._queue]
+        self._bounds = (min(priorities), max(priorities)) if priorities else None
+        self._bounded = True
+
+    def _outranks(self, lowest_running_rank: int, threshold: int) -> bool:
+        return self._bounds is not None and (
+            max(map(_rank_of, self._bounds)) - lowest_running_rank > threshold
+        )
+
+    def may_preempt(self, running: Iterable[Req], threshold: int) -> bool:
+        """Whether some waiting request outranks, by more than ``threshold``, a
+        ``running`` request preemption may take. It compares priorities only,
+        so a pass can ask before it builds an adder."""
+        ranks = [_priority_rank(r) for r in running if preemptible(r)]
+        if not ranks:
+            return False
+        lowest = min(ranks)
+        read = not self._bounded
+        if read:
+            self._read_bounds()
+        if not self._outranks(lowest, threshold):
+            return False
+        if not read:
+            # A request that left may be what the bounds still hold.
+            self._read_bounds()
+        return self._outranks(lowest, threshold)
+
+    def lends_a_row(self, will_lend: Callable[[Req], bool]) -> bool:
+        """Whether a waiting session turn can run on the row its session
+        parked (``will_lend``)."""
+        return any(map(will_lend, self._waiting_turns()))
 
 
 class PrefillAdder:
@@ -1306,8 +1389,12 @@ class PrefillAdder:
         # Preempted requests whose release found no way to resume them; the
         # scheduler aborts them instead of requeueing them.
         self.preempt_aborted: List[Req] = []
-        # The running requests a release check credits (`_as_if_released`).
-        self._leaving: Sequence[Req] = ()
+        # The ids of the running requests a release check credits
+        # (`_as_if_released`).
+        self._leaving: Set[int] = frozenset()
+        # While a victim search tries one release after another: the decode
+        # states of the running and admitted requests (`_decode_states`).
+        self._search_states: Optional[List[Tuple[Tuple[float, int], int]]] = None
         # The request preemption released memory for: admitted in this pass
         # even when its host hit does not load back (`add_one_req`).
         self._preempted_for: Optional[Req] = None
@@ -2177,13 +2264,26 @@ class PrefillAdder:
                         break
                 states.insert(i, state)
             return states
-        running = (
-            []
-            if self.running_batch is None
-            else [r for r in self.running_batch.reqs if r not in self._leaving]
+        decoding = self._search_states
+        if decoding is None:
+            decoding = self._decode_states()
+        states = [state for state, key in decoding if key not in self._leaving]
+        state = self._ignore_eos_state(req)
+        if state is not None:
+            # Before the states with as many tokens left, as sorting with
+            # ``req`` first places it.
+            at = bisect.bisect_left(states, state[0], key=lambda s: s[0])
+            states.insert(at, state)
+        return states
+
+    def _decode_states(self) -> List[Tuple[Tuple[float, int], int]]:
+        """The fixed-length decode state of each running and admitted request
+        that still decodes, with the request's id, fewest tokens left first."""
+        running = [] if self.running_batch is None else self.running_batch.reqs
+        states = (
+            (self._ignore_eos_state(r), id(r)) for r in [*running, *self.can_run_list]
         )
-        states = map(self._ignore_eos_state, [req, *running, *self.can_run_list])
-        return sorted((s for s in states if s is not None), key=lambda s: s[0])
+        return sorted((s for s in states if s[0] is not None), key=lambda s: s[0][0])
 
     def _plan_ignore_eos(
         self, req: Req, truncation_align_size: Optional[int]
@@ -2855,13 +2955,20 @@ class PrefillAdder:
         had been released: the budget gives back what releasing them frees
         (`ChainPrefillBudget.released_by`), and the ignore-EOS check leaves
         their decodes out."""
-        budget = self.memory_budget
-        with budget.crediting_release(budget.released_by(leaving)):
+        release = self.memory_budget.released_by(leaving)
+        with self._crediting(set(map(id, leaving)), release):
+            yield
+
+    @contextmanager
+    def _crediting(self, leaving: Set[int], release: RunningRelease):
+        """`_as_if_released` for requests given by id, with what releasing
+        them frees already summed."""
+        with self.memory_budget.crediting_release(release):
             self._leaving = leaving
             try:
                 yield
             finally:
-                self._leaving = ()
+                self._leaving = frozenset()
 
     def _preemption_candidates(self, req: Req) -> List[Req]:
         """The running requests ``req`` outranks, the first to preempt first."""
@@ -2989,23 +3096,49 @@ class PrefillAdder:
         """The fewest leading ``candidates``, at least ``min_victims``, that,
         given back, let admission take ``req``; empty when all of them do not."""
 
+        def admits() -> bool:
+            return self._admits_with_or_without_load(
+                req,
+                has_chunked_req=has_chunked_req,
+                truncation_align_size=truncation_align_size,
+            )
+
         def admits_after_releasing(count: int) -> bool:
             with self._as_if_released(candidates[:count]):
-                return self._admits_with_or_without_load(
-                    req,
-                    has_chunked_req=has_chunked_req,
-                    truncation_align_size=truncation_align_size,
-                )
+                return admits()
 
         counts = range(max(min_victims, 1), len(candidates) + 1)
         if self._prices_ignore_eos_decodes(req):
             # A decode that stays is credited with the KV it frees on finishing,
-            # so releasing more can admit less.
-            count = next(filter(admits_after_releasing, counts), None)
-            return [] if count is None else candidates[:count]
+            # so releasing more can admit less: every count is tried.
+            return self._first_release_that_admits(candidates, counts, admits)
         # Releasing more never admits less, so search for the first count that admits.
         index = bisect.bisect_left(counts, True, key=admits_after_releasing)
         return candidates[: counts[index]] if index < len(counts) else []
+
+    def _first_release_that_admits(
+        self, candidates: List[Req], counts: range, admits: Callable[[], bool]
+    ) -> List[Req]:
+        """The leading ``candidates`` of the first of ``counts`` whose release
+        ``admits``; empty when none does. Each count adds one request to the
+        release before it, and the decode states are read once, so a count
+        costs no more than its admission check."""
+        budget = self.memory_budget
+        before = candidates[: counts.start - 1]
+        leaving = set(map(id, before))
+        release = budget.released_by(before)
+        self._search_states = self._decode_states()
+        try:
+            for count in counts:
+                victim = candidates[count - 1]
+                leaving.add(id(victim))
+                release = release.plus(budget.released_by([victim]))
+                with self._crediting(leaving, release):
+                    if admits():
+                        return candidates[:count]
+        finally:
+            self._search_states = None
+        return []
 
     def _admits_with_or_without_load(self, req: Req, **plan_args) -> bool:
         """Whether admission takes ``req`` whether or not its host hit loads

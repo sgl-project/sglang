@@ -79,6 +79,7 @@ def _waiting_req(priority=0):
     return SimpleNamespace(
         priority=priority,
         owner_list=None,
+        session=None,
         beam_group=None,
         token_indices_to_pool=None,
         bidir_prefix_len=-1,
@@ -685,6 +686,109 @@ class TestRunningReqsHooks(CustomTestCase):
                 self.assertEqual(
                     s._should_skip_prefill(running_batch=running_batch), skipped
                 )
+
+    def _counting_traversals(self, queue):
+        """How many times ``queue`` was traversed, as a one-item list."""
+        traversals = [0]
+        traverse = IndexedReqList.__iter__
+
+        def counted(self_):
+            traversals[0] += self_ is queue
+            return traverse(self_)
+
+        patcher = patch.object(IndexedReqList, "__iter__", counted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return traversals
+
+    def test_a_full_table_check_traverses_an_unchanged_queue_once(self):
+        """The check reads the waiting queue when it first asks, and after
+        that only what joins it: a blocked backlog is not traversed again."""
+        s, running_batch, _ = self._full_shared_table(
+            [_waiting_req(0) for _ in range(50)], [_queued_req("r", 0)]
+        )
+        traversals = self._counting_traversals(s.waiting_queue)
+
+        self.assertFalse(s.full_table_may_admit(running_batch))
+        self.assertEqual(traversals, [1])
+        for _ in range(3):
+            self.assertFalse(s.full_table_may_admit(running_batch))
+        self.assertEqual(traversals, [1])
+
+        # A request that joins without outranking anyone costs no traversal.
+        move([_waiting_req(-3)], s.waiting_queue)
+        self.assertFalse(s.full_table_may_admit(running_batch))
+        self.assertEqual(traversals, [1])
+
+    def test_a_full_table_check_sees_a_request_that_joins_and_one_that_leaves(self):
+        """A request that outranks a running one is seen as soon as it joins.
+        Once it leaves, the next check reads the queue once to find that no
+        one outranks any more, and later checks traverse nothing."""
+        for low_first in (False, True):
+            with self.subTest(low_values_first=low_first):
+                override = get_context().override_server_args(
+                    schedule_low_priority_values_first=low_first
+                )
+                override.install()
+                self.addCleanup(override.restore)
+                urgent_priority = -1 if low_first else 1
+                s, running_batch, _ = self._full_shared_table(
+                    [_waiting_req(0) for _ in range(50)], [_queued_req("r", 0)]
+                )
+                self.assertFalse(s.full_table_may_admit(running_batch))
+
+                urgent = _waiting_req(urgent_priority)
+                move([urgent], s.waiting_queue)
+                self.assertTrue(s.full_table_may_admit(running_batch))
+                self.assertTrue(s.full_table_may_admit(running_batch))
+
+                leaving_retirer().abort(urgent)
+                traversals = self._counting_traversals(s.waiting_queue)
+                self.assertFalse(s.full_table_may_admit(running_batch))
+                self.assertEqual(traversals, [1])
+                self.assertFalse(s.full_table_may_admit(running_batch))
+                self.assertEqual(traversals, [1])
+
+                # One that rejoins at the front is a join like any other.
+                move([urgent], s.waiting_queue, at=0)
+                self.assertTrue(s.full_table_may_admit(running_batch))
+
+    def test_a_full_table_check_follows_the_waiting_session_turns(self):
+        """The parked-row question looks at the waiting session turns only:
+        one that joins later is seen once its session parks a row, and one
+        that left is not asked about again."""
+        s, running_batch, _ = self._full_shared_table(
+            [_waiting_req(0) for _ in range(50)], [_queued_req("r", 0)]
+        )
+        session = StreamingSession(cache=None)
+        s.tree_cache = SimpleNamespace(buffer_pipeline=None, session=session)
+        asked = []
+        will_lend = session.will_lend_record
+        session.will_lend_record = lambda req: asked.append(req) or will_lend(req)
+        patcher = patch(
+            "sglang.srt.managers.scheduler.UnifiedRadixCache", SimpleNamespace
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertFalse(s.full_table_may_admit(running_batch))
+        self.assertEqual(asked, [])
+
+        turn = _waiting_req(0)
+        turn.session = SimpleNamespace(streaming=True, session_id="s")
+        turn.to_finish = None
+        move([turn], s.waiting_queue)
+        traversals = self._counting_traversals(s.waiting_queue)
+        self.assertFalse(s.full_table_may_admit(running_batch))
+        self.assertEqual(asked, [turn])
+
+        session.slots["s"] = SessionSlot(kv=SimpleNamespace(holds_kv=True))
+        self.assertTrue(s.full_table_may_admit(running_batch))
+
+        leaving_retirer().abort(turn)
+        del asked[:]
+        self.assertFalse(s.full_table_may_admit(running_batch))
+        self.assertEqual(asked, [])
+        self.assertEqual(traversals, [0])
 
     def test_a_fixed_pool_preempts_for_a_full_batch_before_matching(self):
         """A fixed pool's adder preempts by token counts as soon as the batch

@@ -98,6 +98,7 @@ def empty_request_lists(scheduler: Scheduler) -> None:
     scheduler.waiting_queue = IndexedReqList(
         ListKind.WAITING, abort=scheduler._abort_waiting
     )
+    scheduler._full_table_waiters = None
     scheduler.grammar_manager = SimpleNamespace(
         grammar_queue=IndexedReqList(ListKind.GRAMMAR)
     )
