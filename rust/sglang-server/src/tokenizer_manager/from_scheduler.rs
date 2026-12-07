@@ -47,7 +47,14 @@ impl Dispatcher {
     }
 }
 
+/// A frame tag that panics the dispatcher, for tests of its panic.
+#[cfg(test)]
+pub(crate) const DISPATCH_TAG_TEST_PANIC: u8 = 0xff;
+
 impl Runnable for Dispatcher {
+    /// Without it no scheduler output reaches any client.
+    const FATAL_ON_PANIC: bool = true;
+
     fn run(self) {
         // Reused across frames (`clear` keeps capacity) — steady state allocates nothing.
         let shards = self.senders.detokenizer_tx.len();
@@ -143,6 +150,8 @@ impl Runnable for Dispatcher {
                 DISPATCH_TAG_HEALTH_ACK => {
                     self.activity.fetch_add(1, Ordering::Relaxed);
                 }
+                #[cfg(test)]
+                DISPATCH_TAG_TEST_PANIC => panic!("injected from-scheduler panic"),
                 other => tracing::warn!(tag = other, "from_scheduler: unknown frame tag"),
             }
         }

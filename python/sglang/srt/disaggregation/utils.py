@@ -811,6 +811,21 @@ class CustomizedInfoError(ValueError):
     pass
 
 
+def encode_customized_info(customized_info: Optional[Dict[str, List[Any]]]) -> bytes:
+    """The bytes a request's ``customized_info`` takes in the metadata row."""
+    if customized_info is None:
+        return b""
+    try:
+        return msgspec.msgpack.encode(
+            customized_info,
+            enc_hook=lambda obj: enc_hook(
+                obj.detach().cpu() if isinstance(obj, torch.Tensor) else obj
+            ),
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
+
+
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
@@ -1066,19 +1081,7 @@ class MetadataBuffers:
                     "capacity on both prefill and decode."
                 )
             return
-        try:
-            payload = (
-                b""
-                if req.customized_info is None
-                else msgspec.msgpack.encode(
-                    req.customized_info,
-                    enc_hook=lambda obj: enc_hook(
-                        obj.detach().cpu() if isinstance(obj, torch.Tensor) else obj
-                    ),
-                )
-            )
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
+        payload = encode_customized_info(req.customized_info)
         if len(payload) > self.output_customized_info.shape[1]:
             raise CustomizedInfoError(
                 f"customized_info payload ({len(payload)} bytes) exceeds "

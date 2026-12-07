@@ -3,13 +3,16 @@ import os
 from typing import Optional
 
 import torch
-from transformers import BaseImageProcessor, BatchFeature
+from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import build_processor_fingerprint
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
+from sglang.srt.multimodal.qwen_vl_exact_image_preprocess import (
+    with_exact_gpu_image_preprocess,
+)
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,
@@ -25,7 +28,7 @@ from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
 )
 from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
 from sglang.srt.runtime_context import get_exec, get_mm
-from sglang.srt.utils import is_cuda_alike
+from sglang.srt.utils import is_cuda, is_cuda_alike
 
 # MultimodalProcessorOutput token-ID field -> mm_token_expansion_params key.
 _OUTPUT_TOKEN_ID_PARAMS = {
@@ -118,6 +121,13 @@ class TokenSpaceSGLangProcessor:
             allowed_local_media_paths=mm.allowed_local_media_paths,
             keep_mm_features_on_device=self._feature_transport.keep_mm_features_on_device,
         )
+        if (
+            is_cuda()
+            and not self._disable_fast_image_processor
+            and isinstance(_processor, ProcessorMixin)
+        ):
+            # The same exact copy the legacy processors use, so both routes match.
+            _processor = with_exact_gpu_image_preprocess(_processor)
         self._core = TokenSpaceProcessor.for_strategy(strategy_class)(
             hf_config,
             _processor,
@@ -220,6 +230,11 @@ class TokenSpaceSGLangProcessor:
             input_ids=input_ids_list,
             mm_items=mm_items,
             has_causal_image_positions=self._serving_spec.supports_causal_image_positions,
+            causal_media_prefix=(
+                bool(offsets)
+                and offsets.keys() <= self._serving_spec.causal_media_prefix_modalities
+                and output.get("mrope_positions") is not None
+            ),
             **{
                 field: params.get(param)
                 for field, param in _OUTPUT_TOKEN_ID_PARAMS.items()

@@ -181,7 +181,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`SGLANG_FLASHINFER_AUTOTUNE_CACHE`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Reuse persisted FlashInfer autotune results from `SGLANG_CACHE_DIR` across runs, including MegaMoE capacity profiles. On SM90 and SM100-family GPUs, single-rank servers and single-node servers with fixed TP / EP (with or without DP replicas; no pipeline stages, DP attention or elastic EP) keep them in FlashInfer's managed store under `SGLANG_CACHE_DIR/flashinfer/autotune/managed/<model key>/`, one entry per tuned shape and, with more than one rank, one `rank_tp<i>_pp<j>_dp<k>/` store per rank; other deployments keep per-rank JSON files. Set to `0` to disable disk-cache reuse; the fresh result is written to a `runs/<rank>.<timestamp>.<uuid>.json` sibling file (the canonical cache is left untouched). Target MegaMoE rank files include the physical GPU UUID. Use separate `SGLANG_CACHE_DIR` roots for engines sharing physical GPUs; a running process retains tactics for already-pooled workspaces.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Reuse persisted FlashInfer autotune results from `SGLANG_CACHE_DIR` across runs, including MegaMoE capacity profiles. On SM90 and SM100-family GPUs, single-rank servers and single-node servers with fixed TP / EP (with or without DP replicas or DP attention; no pipeline stages or elastic EP) keep them in FlashInfer's managed store under `SGLANG_CACHE_DIR/flashinfer/autotune/managed/<model key>/`, one entry per tuned shape and, with more than one rank, one `rank_tp<i>_pp<j>_dp<k>/` store per rank; other deployments keep per-rank JSON files. Set to `0` to disable disk-cache reuse; the fresh result is written to a `runs/<rank>.<timestamp>.<uuid>.json` sibling file (the canonical cache is left untouched). Target MegaMoE rank files include the physical GPU UUID. Use separate `SGLANG_CACHE_DIR` roots for engines sharing physical GPUs; a running process retains tactics for already-pooled workspaces.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`true`</td>
     </tr>
     <tr>
@@ -1683,6 +1683,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>MOONCAKE_GLOBAL_SEGMENT_SIZE</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Mooncake global segment size.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>4gb</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>MOONCAKE_HBM_SEGMENT_SIZE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Device memory each rank lends to the Mooncake pool, as bytes, <code>"&lt;n&gt;gb"</code>, <code>"&lt;n&gt;mb"</code>, or <code>auto</code>. Used when the Mooncake config omits <code>hbm_segment_size</code>, and by engines without a Mooncake storage backend, such as a PD decode worker. Unset or <code>0</code> lends nothing.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>MOONCAKE_PROTOCOL</code></td>
