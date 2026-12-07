@@ -25,6 +25,7 @@ class _MambaPool:
 
 class _Allocator:
     cpu_retraction_draft_pools = ()
+    cpu_retraction_draft_owns_state = ()
 
     def __init__(self, carries_mamba: bool, state):
         self.cpu_copy_carries_mamba = carries_mamba

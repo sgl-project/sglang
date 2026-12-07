@@ -14,9 +14,12 @@ from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
+    HybridLinearKVPool,
     KVCache,
+    MHATokenToKVPool,
     MLATokenToKVPool,
 )
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -48,6 +51,32 @@ def make_pool(base, *, dsa=False):
             (torch.arange(192 * 132).view(192, 132) + base + layer).to(torch.uint8)
             for layer in range(pool.layer_num)
         ]
+    return pool
+
+
+class _StatePool:
+    """Mamba state rows over a CPU tensor, counting CPU copies and restores."""
+
+    def __init__(self, base):
+        self.state = torch.arange(8, dtype=torch.float32).view(4, 2) + base
+        self.copies = 0
+        self.loads = 0
+
+    def get_cpu_copy(self, indices):
+        self.copies += 1
+        return self.state[indices].clone()
+
+    def load_cpu_copy(self, state, indices):
+        self.loads += 1
+        self.state[indices] = state
+
+
+def make_hybrid(full_kv_pool, mamba_pool, cls=HybridLinearKVPool):
+    pool = object.__new__(cls)
+    pool.dtype = full_kv_pool.dtype
+    pool.full_kv_pool = full_kv_pool
+    pool.mamba_pool = mamba_pool
+    pool._mamba_translate = lambda ids: ids
     return pool
 
 
@@ -174,6 +203,55 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
             with self.assertRaisesRegex(NotImplementedError, "FP4"):
                 allocator.register_cpu_retraction_draft_pools((draft,))
         self.assertEqual(allocator.cpu_retraction_draft_pools, ())
+
+    def test_registration_rejects_page_major_draft_layout(self):
+        """A draft buffer that leads with pages must not be copied by token slot,
+        which reads and overwrites whole pages."""
+        allocator = object.__new__(TokenToKVPoolAllocator)
+        allocator._kvcache = make_pool(100)
+        for layout in ("nhd", "hnd", "vectorized_5d"):
+            mha = object.__new__(MHATokenToKVPool)
+            mha.dtype = torch.float32
+            mha.kv_cache_layout = layout
+            for draft in (mha, make_hybrid(mha, _StatePool(0))):
+                with self.subTest(layout=layout, pool=type(draft).__name__):
+                    if layout == "nhd":
+                        allocator.register_cpu_retraction_draft_pools((draft,))
+                        self.assertEqual(allocator.cpu_retraction_draft_pools, (draft,))
+                        continue
+                    with self.assertRaisesRegex(NotImplementedError, layout):
+                        allocator.register_cpu_retraction_draft_pools((draft,))
+
+    def test_registration_rejects_qsa_draft_pool(self):
+        """A QSA draft's CPU copy leaves its compressed keys and pending ring
+        behind, so a resumed draft indexer would read stale state."""
+        draft = make_hybrid(make_pool(200), _StatePool(0), cls=QSATokenToKVPool)
+        allocator = object.__new__(TokenToKVPoolAllocator)
+        allocator._kvcache = make_pool(100)
+        with self.assertRaisesRegex(NotImplementedError, "QSA"):
+            allocator.register_cpu_retraction_draft_pools((draft,))
+        self.assertEqual(allocator.cpu_retraction_draft_pools, ())
+
+    def test_draft_sharing_target_state_copies_it_once(self):
+        """A draft on the target's Mamba pool must not back up and restore that
+        state a second time; a draft with its own state must."""
+        shared, private = _StatePool(0), _StatePool(100)
+        target = make_hybrid(make_pool(100), shared)
+        on_shared = make_hybrid(make_pool(200), shared)
+        on_private = make_hybrid(make_pool(300), private)
+        allocator = object.__new__(TokenToKVPoolAllocator)
+        allocator._kvcache = target
+        allocator.register_cpu_retraction_draft_pools((on_shared, on_private))
+        self.assertEqual(allocator.cpu_retraction_draft_owns_state, (False, True))
+        req, req_pool = make_req(torch.arange(1, 9))
+        req.kv.mamba_pool_idx = torch.tensor([2])
+        expected = private.state[2].clone()
+        req.offload_kv_cache(req_pool, allocator)
+        self.assertEqual((shared.copies, private.copies), (1, 1))
+        private.state.fill_(-1)
+        req.load_kv_cache(req_pool, allocator)
+        self.assertEqual((shared.loads, private.loads), (1, 1))
+        torch.testing.assert_close(private.state[2], expected)
 
     def test_chain_allocator_refuses_draft_pools(self):
         """The unified chain hands out virtual ids, so copying draft pools by them reads the wrong rows."""

@@ -1586,10 +1586,14 @@ class Req(ReqDllmMixin):
             draft_cpu_tensors=tuple(
                 pool.get_cpu_copy(
                     token_indices,
-                    mamba_indices=self.kv.mamba_pool_idx,
+                    mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
                     req_pool_index=self.kv.req_pool_idx,
                 )
-                for pool in token_to_kv_pool_allocator.cpu_retraction_draft_pools
+                for pool, owns_state in zip(
+                    token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+                    token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+                    strict=True,
+                )
             ),
         )
 
@@ -1610,15 +1614,16 @@ class Req(ReqDllmMixin):
             mamba_indices=self.kv.mamba_pool_idx,
             req_pool_index=self.kv.req_pool_idx,
         )
-        for pool, cpu_tensors in zip(
+        for pool, owns_state, cpu_tensors in zip(
             token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+            token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
             self.kv.retraction_backup.draft_cpu_tensors,
             strict=True,
         ):
             pool.load_cpu_copy(
                 cpu_tensors,
                 token_indices,
-                mamba_indices=self.kv.mamba_pool_idx,
+                mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
                 req_pool_index=self.kv.req_pool_idx,
             )
         self.kv.retraction_backup = None
