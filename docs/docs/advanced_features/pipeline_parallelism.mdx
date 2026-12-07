@@ -157,7 +157,7 @@ python3 -m sglang.launch_server \
   --chunked-prefill-size 8192 --enable-dynamic-chunking --mem-fraction-static 0.80
 ```
 
-On 24 GB cards, keep `--mem-fraction-static` at 0.80 for an 8K-16K initial chunk. At 0.85, PP2 has too little headroom on its first stage for a 12K chunk or its 15K-token probe: dynamic chunking turns itself off, and prompts longer than one chunk then run out of memory as well.
+On 24 GB cards, keep `--mem-fraction-static` at 0.80 for an 8K-16K initial chunk. At 0.85, the first stage of PP2 keeps only about 2.4 GB free, so a 24K initial chunk's 30K-token probe runs out of memory: dynamic chunking turns itself off, and the fixed 24K chunk may not fit either.
 
 ## Best Practice for Pipeline Parallelism with PD Disaggregation
 To be added. Stay tuned for the latest updates on Pipeline Parallelism with PD Disaggregation.
