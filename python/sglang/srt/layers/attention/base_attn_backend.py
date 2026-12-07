@@ -232,6 +232,14 @@ class AttentionBackend(ABC):
 
     supports_draft_extend_metadata_staging: bool = False
 
+    def stage_draft_extend_metadata(self, forward_batch: ForwardBatch):
+        """Fill the DRAFT_EXTEND_V2 metadata a draft chain's captured steps read,
+        once before the chain's first replay. Called only when
+        ``supports_draft_extend_metadata_staging`` holds."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not stage draft-extend metadata"
+        )
+
     def draft_extend_metadata_captured_in_graph(self) -> bool:
         """True when :py:meth:`init_forward_metadata_in_graph` fully rebuilds
         this backend's DRAFT_EXTEND_V2 replay metadata inside the captured
@@ -482,6 +490,16 @@ class AttentionBackend(ABC):
     ):
         """Run a forward for mix."""
         raise NotImplementedError()
+
+    def low_ratio_decode_index_positions(
+        self, *, layer, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """The positions whose indexer queries this backend wants projected ahead of
+        its low-ratio scoring, passed back as ``index_q`` of
+        ``forward_low_ratio_sources``. None means the backend scores its own queries,
+        which is the default and what every backend without a DeepGEMM decode path
+        does, ROCm among them."""
+        return None
 
     def get_indexer_metadata(
         self,
