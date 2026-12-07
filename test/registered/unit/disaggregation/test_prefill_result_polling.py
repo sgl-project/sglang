@@ -52,7 +52,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, leaving_retirer
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=25, suite="base-a-test-cpu")
+register_cpu_ci(est_time=94, suite="base-a-test-cpu")
 
 
 class _StopLoop(Exception):
@@ -128,11 +128,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
 
     chunked_req = Scheduler.chunked_req
     pause_generation = Scheduler.pause_generation
-    _start_pause_window = Scheduler._start_pause_window
     _retract_batches = Scheduler._retract_batches
     _publish_paused_state = Scheduler._publish_paused_state
     continue_generation = Scheduler.continue_generation
-    _resume_pause = Scheduler._resume_pause
     increment_scheduler_iterations = Scheduler.increment_scheduler_iterations
     _on_step_processed = Scheduler._on_step_processed
     _release_mm_inputs = Scheduler._release_mm_inputs
@@ -177,7 +175,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.last_batch = None
         self.result_queue = deque()
         self.deferred_responses = DeferredResponses(
-            disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,
             request_retirer=None,
             send_abort=None,
@@ -218,7 +215,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
                 "log_batch_result_stats",
                 "update_device_timer",
                 "record_scheduler_active",
-                "prefill_busy_clock",
             ]
         )
         self.metrics_reporter.current_scheduler_metrics_enabled = False
@@ -1013,11 +1009,13 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 start_send_idx=0,
                 pending_bootstrap=False,
                 early_send_prefix_end=None,
+                pp_linker_verdict_pending=False,
             )
             batch = SimpleNamespace(
                 reqs=[req],
                 add_inflight_step=Mock(),
                 hicache_consumer_index=consumer_index,
+                pp_linker_load=False,
                 extend_num_tokens=32,
                 forward_mode=SimpleNamespace(
                     is_prebuilt=lambda: False, is_extend=lambda: True

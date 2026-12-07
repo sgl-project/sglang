@@ -78,6 +78,10 @@ from sglang.srt.mem_cache.utils import (
     get_storage_hash_str,
     hash_str_to_int64,
 )
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -519,6 +523,37 @@ class TestKVCRStorage(CustomTestCase):
             self.assertEqual(
                 len({plain[page], *(chain[page] for chain in chains)}), 1 + len(chains)
             )
+
+    def test_peer_hint_binds_media_across_cached_prefix(self):
+        def key_with_image(image):
+            return RadixKey(
+                array("q", range(8)),
+                cache_salt="tenant",
+                media_identity=MediaPrefixIdentity.from_spans(
+                    [MediaCacheSpan(2, 3, bytes([image]) * 32)]
+                ),
+            )
+
+        a, b = key_with_image(1), key_with_image(2)
+        pages = get_storage_hash_str(a, page_size=2)
+        entire = storage_key_to_event_hashes(a, 2, [], None, namespace_seed=None)
+        self.assertEqual(list(entire), pages)
+        for key, expected in ((a, {k: entire[k] for k in pages[2:]}), (b, {})):
+            binding = storage_key_to_event_hashes(
+                a[4:],
+                2,
+                range(4),
+                pages[1],
+                namespace_seed=None,
+                media_identity=key.media_identity,
+            )
+            self.assertEqual(binding, expected)
+        self.assertEqual(
+            storage_key_to_event_hashes(
+                a[4:], 2, range(4), pages[1], namespace_seed=None
+            ),
+            {},
+        )
 
     def test_peer_hint_translates_only_bound_requested_pages(self):
         key = RadixKey(array("q", range(8)), cache_salt="tenant-a")

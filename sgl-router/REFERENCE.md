@@ -266,7 +266,7 @@ and fan-out requests go to decode at once.
 
 ### Retries
 
-`--retry-max-attempts N` (default 1, which disables retries; 3 is typical) lets
+`--retry-max-attempts N` (default 2; 1 disables retries) lets
 a request that fails before any response reaches the client be sent again to a
 worker it has not tried yet. A failure is a transport error, an open circuit
 breaker, a 5xx, a 429, or a timeout: `--request-timeout-secs` bounds a whole
@@ -285,7 +285,8 @@ Each retry first waits out a jittered exponential backoff: a random delay in
 `[d/2, d]`, where `d` starts at `--retry-initial-backoff-ms` (default 50),
 doubles per retry, and is capped at `--retry-max-backoff-ms` (default 2000).
 Set the initial backoff to 0 to retry immediately. A backoff never waits past
-the request's stale deadline.
+the request's stale deadline, and none is taken when no untried worker is
+registered: the last failure returns at once.
 
 Separately, a send whose pooled HTTP/1.1 connection the worker closed before
 answering (reset, broken pipe or EOF) is repeated once, immediately, on the same
@@ -556,7 +557,15 @@ For a buffered PD request with `return_routed_experts: true`, the router
 returns the prompt's expert IDs from prefill and the generated-token IDs from
 decode in `meta_info.routed_experts`. Each sample in a batch uses its own
 prompt length. `routed_experts_start_len` skips the same initial prompt
-positions as on a plain worker.
+positions as on a plain worker, and `-1` keeps the last prompt row only; a
+flag or start value the router cannot read as a bool or an integer is forwarded
+without a merge. A buffered `/v1/completions` or
+`/v1/chat/completions` with `n` of 1 gets the same merge in
+`sglext.routed_experts`; with `n > 1` the engine keeps one sample's tensor and
+the router returns decode's response as is. A chat request with
+`return_meta_info: true` gets the merge in `choices[0].meta_info.routed_experts`
+instead, whose raw `prompt_tokens` also pairs the rows of an adapter that
+under-reports `usage.prompt_tokens`.
 
 ## OpenAI over /generate
 
@@ -586,6 +595,12 @@ The router reads the model's `config.json` and `generation_config.json` beside
 path should point into the model's directory. Engine env vars that change the
 layer (`SGLANG_TOOL_STRICT_LEVEL`, `SGLANG_FORWARD_UNKNOWN_TOOLS`) are taken as
 unset. `sgl_router_openai_route_total` counts each outcome.
+
+Use `--strict-openai-lowering` to send generation requests only to a worker's `/generate`.
+For a request the router cannot lower, it returns HTTP 400 with
+`openai_lowering_failed` and the lowering reason. It returns 503 while
+the workers have no common OpenAI settings. This also applies to
+`/v1/messages` and `/v1/responses`, which the router converts to chat.
 
 ## Embeddings
 
@@ -855,3 +870,22 @@ The legacy `--cache-threshold`, `--balance-abs-threshold`, and
 `--balance-rel-threshold` flags have also been removed. They do not have
 one-to-one replacements; remove them and review the current `sgl-router
 --help` output when tuning Cache-Aware routing.
+
+## Upgrading from the legacy routing path
+
+The bucket routing path that [ARCHITECTURE.md](ARCHITECTURE.md) describes is
+the default; `--chat-routing reorg` is accepted and redundant. Two things
+change for a launch that passed no `--chat-routing`:
+
+- `--policy` defaults to `power_of_two` instead of `round_robin`.
+- Flags only the previous path supports fail at startup, and the error names
+  the fix: `--policy round_robin`, `random`, `load_based`, `fused_score`,
+  `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
+  `--decode-policy legacy_host_affinity`; `--affinity-mode strict` or `soft`;
+  `--stable-pair`; the `global-*` session affinity modes; `--min-load-choices`
+  other than 2; the pressure-guard flags; `--worker-queue-limit`,
+  `--saturation-queue-floor` and `--cache-switch-margin-tokens`;
+  `--route-by-uncached-tokens`; and the legacy `--bucket-config` schema.
+
+`--chat-routing legacy` restores the previous path with all of the above, and
+logs a warning at startup. A later release removes it.
