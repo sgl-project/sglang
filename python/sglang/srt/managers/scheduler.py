@@ -3675,7 +3675,8 @@ class Scheduler(
                 and self.tree_cache.forwards_kv_hint_actions(req.kv_hints)
             )
         ) and self.tree_cache.supports_prefix_sharing():
-            self.kv_event_lora_names.register(req, lora_name)
+            event_lora_name = None if req.lora_shares_kv_cache else lora_name
+            self.kv_event_lora_names.register(req, event_lora_name)
 
     def _maybe_namespace_elastic_radix_cache(self, req: Req) -> None:
         if (
@@ -3720,10 +3721,24 @@ class Scheduler(
         mm_inputs.release_features()
         req.multimodal_inputs = None
 
+    def _lora_shares_kv_cache(self, lora_id: Optional[str]) -> bool:
+        if lora_id is None:
+            return False
+        lora_manager = getattr(
+            getattr(self.tp_worker, "model_runner", None), "lora_manager", None
+        )
+        return bool(
+            lora_manager is not None and lora_manager.is_lm_head_only_lora(lora_id)
+        )
+
     def _create_generation_req(
         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs
     ) -> Req:
         """Extension point for request-local state, including session requests."""
+        kwargs.setdefault(
+            "lora_shares_kv_cache",
+            self._lora_shares_kv_cache(kwargs.get("lora_id")),
+        )
         return Req(*args, **kwargs)
 
     def handle_generate_request(
@@ -4659,6 +4674,7 @@ class Scheduler(
             dimensions=recv_req.dimensions,
             encoding_format=recv_req.encoding_format,
             lora_id=recv_req.lora_id,
+            lora_shares_kv_cache=self._lora_shares_kv_cache(recv_req.lora_id),
             http_worker_ipc=recv_req.http_worker_ipc,
             time_stats=recv_req.time_stats,
             return_pooled_hidden_states=recv_req.return_pooled_hidden_states,
