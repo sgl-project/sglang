@@ -254,7 +254,7 @@ class TestBCGDataclassInputs(unittest.TestCase):
         )
 
     def test_named_tuple_leaves_keep_their_type(self):
-        from sglang.multimodal_gen.runtime.models.dits.vidu_s3_mini import KV
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini import KV
 
         nested = (
             KV(torch.zeros(2), torch.zeros(3)),

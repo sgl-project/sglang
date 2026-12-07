@@ -23,7 +23,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.models.dits.vidu_s3_layers import (
+from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
     ViduS3EditingBackboneRequest,

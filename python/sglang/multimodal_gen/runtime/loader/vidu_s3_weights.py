@@ -230,7 +230,7 @@ def load_weights(
     their slice axis (each has its own scales); BF16 row slices concatenate
     along the input dimension.
     """
-    from sglang.multimodal_gen.runtime.models.dits.vidu_s3_layers import (
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
         GroupedW4A8Linear,
     )
 

@@ -42,7 +42,7 @@ class ViduS3TransformerLoader(ComponentLoader):
         if self.component_load_precision(server_args, component_name) == "bf16":
             # Approximate: dense BF16 weights and unquantized activations
             # instead of the checkpoint's groupwise W8A8 projections.
-            from sglang.multimodal_gen.runtime.models.dits.vidu_s3_layers import (
+            from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
                 dequantize_int8_linears,
             )
 
@@ -51,13 +51,13 @@ class ViduS3TransformerLoader(ComponentLoader):
         return model
 
     def _build(self, component_model_path, server_args, component_name):
-        from sglang.multimodal_gen.runtime.models.dits.vidu_s3_mini import (
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini import (
             ViduS3DenseBackbone,
         )
-        from sglang.multimodal_gen.runtime.models.dits.vidu_s3_pro import (
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.pro import (
             ViduS3MoEBackbone,
         )
-        from sglang.multimodal_gen.runtime.models.dits.vidu_s3_refiner import (
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.refiner import (
             ViduS3DenseRefiner,
         )
 

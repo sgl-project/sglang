@@ -242,7 +242,7 @@ def test_virtual_tensor_parallel_slices(tmp_path, tp_size, tp_rank):
     from safetensors.torch import save_file
 
     from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import load_weights
-    from sglang.multimodal_gen.runtime.models.dits.vidu_s3_layers import (
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
         GroupedW4A8Linear,
         W4A8Linear,
     )

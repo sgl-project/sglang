@@ -43,7 +43,7 @@ from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
-from sglang.multimodal_gen.runtime.models.dits.vidu_s3_layers import (
+from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
     gather_sequence,
     heads_to_sequence,
     sequence_counts,
@@ -53,7 +53,7 @@ from sglang.multimodal_gen.runtime.models.dits.vidu_s3_layers import (
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
-from .vidu_s3_layers import (
+from .layers import (
     AdaLN,
     CaptionEmbedding,
     GatedMLP,

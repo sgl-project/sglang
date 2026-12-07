@@ -17,7 +17,7 @@ from sglang.kernels.ops.diffusion import (
     vidu_qkv_qk_rmsnorm_rope,
     vidu_refiner_residual_and_norm,
 )
-from sglang.multimodal_gen.runtime.models.dits.vidu_s3_refiner import refiner_affine
+from sglang.multimodal_gen.runtime.models.dits.vidu_s3.refiner import refiner_affine
 from sglang.multimodal_gen.test.quality_tier_admission import (
     assert_error_no_worse_than_reference,
     assert_special_values_match,
