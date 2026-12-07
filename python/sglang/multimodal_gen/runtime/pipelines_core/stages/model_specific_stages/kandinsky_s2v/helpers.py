@@ -83,6 +83,14 @@ def pad_waveform_with_silence(
     return np.concatenate([waveform, np.zeros(pad_samples, dtype=waveform.dtype)])
 
 
+def trim_speech_to_frames(
+    speech: torch.Tensor, num_frames: int, fps: int, sample_rate: int
+) -> torch.Tensor:
+    """The speech the rendered frames cover, so the MP4 audio ends with the video:
+    an explicit ``num_chunks`` can render less than the whole track."""
+    return speech[..., : round(num_frames * sample_rate / fps)]
+
+
 def split_audio_embeds(audio_embeds: torch.Tensor, chunks: int) -> list[torch.Tensor]:
     """Split ``(S_audio, D)`` evenly over the chunks, dropping the ragged tail."""
     usable = (audio_embeds.shape[0] // chunks) * chunks

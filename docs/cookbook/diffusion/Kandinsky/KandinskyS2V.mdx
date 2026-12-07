@@ -147,7 +147,7 @@ PSNR is against Diffusers. Prefer Ulysses; for a lower peak on one GPU,
 | `audio_path` / `audio_reference` | The speech track, decoded with PyAV and resampled to 16 kHz for the encoder; the MP4 carries it at its own rate. |
 | `prompt` | Optional. Omitted or blank, the reference prompt the model was tuned with is used. |
 | `height`, `width` | Optional, together, and one of the three buckets. By default the bucket closest to the reference frame. |
-| `num_chunks` | Optional. By default as many 5-second chunks as cover the speech. |
+| `num_chunks` | Optional. By default as many 5-second chunks as cover the speech; fewer cut the video and its audio short. |
 | `seed` | Seeds the noise and the VAE posterior sample of the reference frame. |
 | `quality` | `exact` (default) or `lossless`; see [Exactness and quality](#exactness-and-quality). |
 
