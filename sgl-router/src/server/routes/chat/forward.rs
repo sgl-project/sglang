@@ -907,9 +907,10 @@ impl<R> Drop for PrefillTask<R> {
     }
 }
 
-/// Decode's streamed 2xx body holding prefill's task. The engine sends a
-/// stream's headers before bootstrap, so only a first non-error event proves
-/// the KV transfer was consumed; ending or dropping before one aborts prefill.
+/// Decode's streamed 2xx body holding prefill's task. A stream may carry only an
+/// error event, and native `/generate` sends its headers before bootstrap,
+/// so only a first non-error line proves the KV transfer was consumed;
+/// ending or dropping before one aborts prefill.
 struct HoldPrefill<S> {
     body: S,
     task: Option<PrefillTask<Response<Body>>>,
@@ -921,13 +922,16 @@ impl<S: Stream<Item = Result<Bytes, axum::Error>> + Unpin> Stream for HoldPrefil
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let item = std::task::ready!(self.body.poll_next_unpin(cx));
-        if let Some(Ok(chunk)) = &item {
-            let this = &mut *self;
-            match this.task.take() {
+        let this = &mut *self;
+        if let (Some(Ok(chunk)), true) = (&item, this.task.is_some()) {
+            if chunk.is_error_event(&mut this.scanner) {
                 // Decode gave up; its trailing `[DONE]` must not count as proof.
-                Some(task) if chunk.is_error_event(&mut this.scanner) => drop(task),
-                Some(mut task) => task.detach(),
-                None => {}
+                this.task = None;
+            } else if chunk.contains(&b'\n') {
+                // Only a complete line is judged; a partial one may still be an error.
+                if let Some(mut task) = this.task.take() {
+                    task.detach();
+                }
             }
         }
         Poll::Ready(item)
