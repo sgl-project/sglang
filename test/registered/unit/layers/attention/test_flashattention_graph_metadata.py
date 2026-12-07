@@ -5,6 +5,10 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.test.test_utils import maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
 import sglang.srt.model_executor.model_runner as model_runner_module
 import sglang.srt.speculative.spec_utils as spec_utils
 from sglang.srt.configs.model_config import AttentionArch
@@ -17,9 +21,14 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -304,6 +313,7 @@ class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
             forward_mode=ForwardMode.DECODE,
             batch_size=len(seq_lens),
             seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
+            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
             req_pool_indices=torch.arange(len(seq_lens), dtype=torch.int64),
             spec_info=None,
             encoder_lens=None,
@@ -345,6 +355,47 @@ class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
                 )
                 self.assertEqual(metadata.cu_seqlens_q.tolist(), list(range(bs + 1)))
                 self.assertIs(fills[-1][0], metadata.page_table)
+
+    def test_eager_dcp_reuses_active_page_table_without_clearing(self):
+        backend = self._backend()
+        backend.max_kv_len = 1048576
+        fills = []
+
+        def fill(table, indices, lens):
+            fills.append(table.shape)
+            for row, length in enumerate(lens.tolist()):
+                pages = (length + backend.page_size - 1) // backend.page_size
+                table[row, :pages] = torch.arange(pages) + 10 * (row + 1)
+
+        backend._fill_mla_dcp_decode_page_table = fill
+        for page_size in (1, 4):
+            backend.page_size = page_size
+            with get_parallel().override(
+                dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=1
+            ):
+                backend._init_mla_dcp_metadata(self._decode_batch([17, 9]))
+                first = backend.forward_metadata.page_table
+                width = (9 + page_size - 1) // page_size
+                self.assertEqual(first.shape, (2, width))
+                first.fill_(-777)
+                backend._init_mla_dcp_metadata(self._decode_batch([5, 0]))
+                meta = backend.forward_metadata
+                self.assertEqual(meta.page_table.data_ptr(), first.data_ptr())
+                self.assertEqual(
+                    meta.page_table.shape, (2, (3 + page_size - 1) // page_size)
+                )
+                self.assertEqual(meta.max_seq_len_k, 3)
+                self.assertEqual(meta.cache_seqlens_int32.tolist(), [2, 0])
+                self.assertTrue((meta.page_table[1] == -777).all())
+                self.assertEqual(meta.page_table[0, 0].item(), 10)
+                backend._init_mla_dcp_metadata(self._decode_batch([25, 19, 1]))
+                self.assertEqual(
+                    backend.forward_metadata.page_table.shape,
+                    (3, (13 + page_size - 1) // page_size),
+                )
+                backend._init_mla_dcp_metadata(self._decode_batch([]))
+                self.assertEqual(backend.forward_metadata.page_table.shape, (0, 1))
+        self.assertLess(max(shape[1] for shape in fills), 20)
 
     def test_empty_local_rows_are_neutral_for_the_lse_merge(self):
         o = torch.ones(3, 2, 4)

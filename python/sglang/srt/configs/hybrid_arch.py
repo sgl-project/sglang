@@ -39,7 +39,7 @@ def hybrid_lightning_config(model_config: ModelConfig):
     if (
         isinstance(config, BailingHybridConfig)
         and not config.use_kda
-        and config.linear_layer_ids
+        and model_config.bailing_has_linear_layers
     ):
         return config
     if isinstance(config, MiniCPMHybridConfig) and config.has_lightning_layers:
@@ -117,14 +117,14 @@ def kimi_linear_config(model_config: ModelConfig):
     if (
         isinstance(config, BailingHybridConfig)
         and config.use_kda
-        and config.linear_layer_ids
+        and model_config.bailing_has_linear_layers
     ):
         return config
     text_config = get_hf_text_config(config)
     if (
         isinstance(text_config, BailingHybridConfig)
         and text_config.use_kda
-        and text_config.linear_layer_ids
+        and model_config.bailing_has_linear_layers
     ):
         return text_config
     text_config = getattr(config, "text_config", None)

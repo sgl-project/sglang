@@ -1206,6 +1206,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
             query_start_loc_i64=self.forward_metadata.query_start_loc_i64,
+            forward_metadata=self.forward_metadata,
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             lower_bound=layer.lower_bound,

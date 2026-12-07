@@ -1,8 +1,9 @@
 import json
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 import torch
@@ -11,6 +12,8 @@ from torch import nn
 from sglang.srt.arg_groups.model_overrides.bailing_moe_v3 import (
     _bailing_moe_v3_vl_nextn_overrides,
 )
+from sglang.srt.configs.bailing_hybrid import BailingHybridConfig, BailingMoeV3VLConfig
+from sglang.srt.configs.hybrid_arch import hybrid_kda_config
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend, MoeRunnerConfig
@@ -170,6 +173,58 @@ def test_nextn_projection_and_fp8_gate_load(checkpoint):
         torch.testing.assert_close(
             result, cpu_gate(gate, inputs)[:, 16:].float().sigmoid().to(inputs.dtype)
         )
+
+
+@pytest.mark.parametrize("quantization", ["absent", None])
+def test_unquantized_nextn_config_initializes(checkpoint, quantization):
+    path = Path(checkpoint) / "config.json"
+    data = json.loads(path.read_text())
+    if quantization == "absent":
+        del data["quantization_config"]
+    else:
+        data["quantization_config"] = quantization
+    path.write_text(json.dumps(data))
+    with published_topology(device="cpu"):
+        target = ModelConfig(checkpoint, trust_remote_code=False)
+        before = target.hf_config.to_dict()
+        draft = ModelConfig(
+            checkpoint,
+            trust_remote_code=False,
+            is_draft_model=True,
+            speculative_algorithm="NEXTN",
+        )
+    assert target.hf_config.to_dict() == before
+    assert draft.hf_config.architectures == ["BailingMoeForCausalLMNextN"]
+    assert draft.hf_config.for_nextn_model and draft.hf_config.is_vl_nextn
+    assert draft.hf_config.full_attention_layer_ids == [0]
+    assert draft.hf_quant_config == {}
+    assert getattr(draft.hf_config, "quantization_config", None) is None
+
+
+@pytest.mark.parametrize("schedule", [6, 1, [1, 0, 1], [0, 0, 0]])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_bailing_hybrid_classification_cached_per_model(schedule, wrapped):
+    text = BailingHybridConfig(
+        num_hidden_layers=3, layer_group_size=schedule, short_conv_kernel_size=4
+    )
+    target = ModelConfig.__new__(ModelConfig)
+    target.hf_config = BailingMoeV3VLConfig(text_config=text) if wrapped else text
+    expected = bool(text.linear_layer_ids)
+    assert (hybrid_kda_config(target) is text) == expected
+    with patch.object(
+        BailingHybridConfig,
+        "layers_block_type",
+        new_callable=PropertyMock,
+        side_effect=AssertionError("schedule rebuilt"),
+    ):
+        for _ in range(3):
+            assert (hybrid_kda_config(target) is text) == expected
+
+    draft = ModelConfig.__new__(ModelConfig)
+    wrapper = BailingMoeV3VLConfig(text_config=text)
+    draft.hf_config = wrapper.get_nextn_config()
+    assert hybrid_kda_config(draft) is None
+    assert target.bailing_has_linear_layers == expected
 
 
 def test_sm100_vl_nextn_defaults_to_trtllm_mla_page64():

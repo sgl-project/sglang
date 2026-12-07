@@ -7,9 +7,10 @@ token, and the grouped recurrent kernel otherwise. The grouped kernel binds
 ``dt_bias`` with a unit leading stride and reads the state pool as bf16.
 """
 
-import unittest
+import sys
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
@@ -18,6 +19,7 @@ from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
 )
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -176,5 +178,72 @@ class TestFlashInferKDAPrefillDispatch(CustomTestCase):
         self.assertEqual(triton_kernel.calls, 0)
 
 
+@pytest.mark.parametrize("seq_lens", [[6], [2, 1], [2, 2, 2, 2]])
+@pytest.mark.parametrize("track", [False, True])
+def test_padded_routing_reused_per_forward(seq_lens, track):
+    kernel = FlashInferKDAPrefillKernel.__new__(FlashInferKDAPrefillKernel)
+    calls = []
+
+    def recurrent(**kwargs):
+        calls.append(kwargs)
+        return kwargs["v"], None
+
+    kernel._recurrent_kda = recurrent
+    inputs = _make_inputs(sum(seq_lens), seq_lens)
+    metadata = ForwardMetadata(
+        query_start_loc=inputs["query_start_loc"],
+        mamba_cache_indices=inputs["cache_indices"],
+    )
+    starts = torch.arange(len(seq_lens) + 1, dtype=torch.int64) if track else None
+    options = dict(
+        A_log=torch.zeros(H),
+        dt_bias=torch.zeros(H * K),
+        lower_bound=-5.0,
+        forward_metadata=metadata,
+        state_checkpoint_cu_starts=starts,
+        return_intermediate_states=track,
+        track_state=torch.zeros(0, H, V, K) if track else None,
+        track_ssm_h_batch_src=torch.tensor([], dtype=torch.int64),
+    )
+    with patch(
+        "sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill.flashinfer_kda_min_engine_seqs",
+        return_value=4,
+    ):
+        first = kernel.extend(**inputs, **options)
+        with patch("torch.cat", side_effect=AssertionError("route rebuilt per layer")):
+            second = kernel.extend(**inputs, **options)
+        # A new forward may reuse the original tensor storage with different routes.
+        inputs["cache_indices"].add_(2)
+        options["forward_metadata"] = ForwardMetadata(
+            query_start_loc=inputs["query_start_loc"],
+            mamba_cache_indices=inputs["cache_indices"],
+        )
+        kernel.extend(**inputs, **options)
+    routes = max(len(seq_lens), min(sum(seq_lens), 4))
+    padding = routes - len(seq_lens)
+    expected_cu = inputs["query_start_loc"].tolist() + [sum(seq_lens)] * padding
+    assert calls[0]["cu_seqlens"].tolist() == expected_cu
+    assert (
+        calls[0]["ssm_state_indices"].tolist()
+        == list(range(1, len(seq_lens) + 1)) + [0] * padding
+    )
+    for name in ("cu_seqlens", "ssm_state_indices", "checkpoint_cu_starts"):
+        assert calls[0][name] is calls[1][name]
+    assert calls[2]["cu_seqlens"] is not calls[0]["cu_seqlens"] or padding == 0
+    assert (
+        calls[2]["ssm_state_indices"].tolist()
+        == list(range(3, len(seq_lens) + 3)) + [0] * padding
+    )
+    if track:
+        assert (
+            calls[0]["checkpoint_cu_starts"].tolist()
+            == starts.tolist() + [len(seq_lens)] * padding
+        )
+        first, second = first[0], second[0]
+    assert first.shape == second.shape == inputs["v"].shape
+    assert calls[0]["cu_seqlens"].dtype == torch.int64
+    assert calls[0]["ssm_state_indices"].dtype == torch.int32
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

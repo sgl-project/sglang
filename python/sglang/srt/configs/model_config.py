@@ -1575,6 +1575,12 @@ class ModelConfig:
         ]
 
     @cached_property
+    def bailing_has_linear_layers(self) -> bool:
+        # Resolve after target/draft conversion; DP batches reuse this classification.
+        config = get_hf_text_config(self.hf_config)
+        return isinstance(config, BailingHybridConfig) and bool(config.linear_layer_ids)
+
+    @cached_property
     def linear_attn_registry_result(self) -> Any:
         return get_linear_attn_config(self.hf_config)
 

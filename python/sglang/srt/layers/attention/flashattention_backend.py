@@ -1238,10 +1238,14 @@ class FlashAttentionBackend(AttentionBackend):
         device = lengths.device
         metadata = FlashAttentionMetadata()
         if forward_batch.forward_mode.is_decode_or_idle():
+            if in_graph:
+                max_seq_len = self.max_kv_len
+            else:
+                # Use the scheduler's host lengths, without synchronizing the device.
+                max_seq_len = int(forward_batch.seq_lens_cpu[:bs].max()) if bs else 0
             max_local = max(
                 1,
-                (self.max_kv_len + parallel.attn_dcp_size - 1)
-                // parallel.attn_dcp_size,
+                (max_seq_len + parallel.attn_dcp_size - 1) // parallel.attn_dcp_size,
             )
             pages = (max_local + self.page_size - 1) // self.page_size
             if in_graph:
@@ -1249,15 +1253,29 @@ class FlashAttentionBackend(AttentionBackend):
                     bs, pages=pages, max_local=max_local
                 )
             else:
+                workspace = getattr(self, "_mla_dcp_eager_page_table", None)
+                if (
+                    workspace is None
+                    or workspace.shape[0] < bs
+                    or workspace.shape[1] < pages
+                ):
+                    workspace = torch.empty(
+                        (
+                            max(bs, 1 if workspace is None else workspace.shape[0]),
+                            max(pages, 1 if workspace is None else workspace.shape[1]),
+                        ),
+                        dtype=torch.int32,
+                        device=device,
+                    )
+                    self._mla_dcp_eager_page_table = workspace
+                # The fill kernel writes every readable page; tails are masked by lengths.
                 metadata = FlashAttentionMetadata(
                     cache_seqlens_int32=torch.empty(
                         bs, dtype=torch.int32, device=device
                     ),
                     cu_seqlens_q=torch.arange(bs + 1, dtype=torch.int32, device=device),
                     cu_seqlens_k=torch.zeros(bs + 1, dtype=torch.int32, device=device),
-                    page_table=torch.zeros(
-                        (bs, pages), dtype=torch.int32, device=device
-                    ),
+                    page_table=workspace[:bs, :pages],
                     max_seq_len_q=1,
                     max_seq_len_k=max_local,
                 )

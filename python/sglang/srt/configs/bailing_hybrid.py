@@ -315,10 +315,12 @@ class BailingMoeV3VLConfig(PretrainedConfig):
         config.architectures = ["BailingMoeForCausalLMNextN"]
         config.for_nextn_model = True
         config.is_vl_nextn = True
-        config.quantization_config = copy.deepcopy(self.quantization_config)
-        config.quantization_config.setdefault("modules_to_not_convert", []).append(
-            f"model.layers.{config.num_hidden_layers}.eh_proj"
-        )
+        quantization_config = getattr(self, "quantization_config", None)
+        if quantization_config is not None:
+            config.quantization_config = copy.deepcopy(quantization_config)
+            config.quantization_config.setdefault("modules_to_not_convert", []).append(
+                f"model.layers.{config.num_hidden_layers}.eh_proj"
+            )
         return config
 
     @property

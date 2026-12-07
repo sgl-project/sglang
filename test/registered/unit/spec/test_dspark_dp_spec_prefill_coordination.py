@@ -1,7 +1,9 @@
-import unittest
+import math
+import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 
 from sglang.srt.configs.draft_parallel import (
@@ -354,36 +356,79 @@ class TestDSparkDPDraftContracts(CustomTestCase):
             ):
                 _validate_dp_deepep_draft(_SINGLE_GROUP)
 
-    def test_ling_mla_write_target_hidden_kv_accepts_swa_loc(self):
+    def test_ling_mla_write_target_hidden_kv_rotary_values_and_slots(self):
         from sglang.srt.models.ling_v3_dspark import LingV3ForCausalLMDSparkMLA
+
+        positions = torch.tensor([[1, 4, 7, 9], [-2, 3, -1, 2], [5, -4, 2, 6]])
+        hidden = torch.arange(36, dtype=torch.float32).reshape(4, 9) / 10
+        slots = torch.tensor([7, 3, 8, 2])
+        storage = torch.full((12, 8), -123.0)
+
+        def rotary(pos, query, key):
+            angles = pos.T.float().unsqueeze(1)
+            even, odd = key[..., ::2], key[..., 1::2]
+            rotated = torch.stack(
+                (
+                    even * angles.cos() - odd * angles.sin(),
+                    even * angles.sin() + odd * angles.cos(),
+                ),
+                dim=-1,
+            )
+            return query, rotated.flatten(-2)
+
+        def write(layer, loc, nope, rope):
+            self.assertIs(layer, attention.attn_mqa)
+            self.assertTrue(loc.physical)
+            storage[loc.loc] = torch.cat((nope, rope), dim=-1).squeeze(1)
+
+        def write_prefix(layer, loc, lens, nope, rope):
+            self.assertIs(layer, attention.attn_mqa)
+            values = torch.cat((nope, rope), dim=-1).reshape(*loc.shape, -1)
+            for row, length in enumerate(lens.tolist()):
+                storage[loc[row, :length]] = values[row, :length]
 
         attention = SimpleNamespace(
             q_lora_rank=1,
             kv_lora_rank=2,
             num_local_heads=1,
-            qk_rope_head_dim=1,
+            qk_rope_head_dim=6,
             attn_mqa=object(),
-            fused_qkv_a_proj_with_mqa=lambda hidden: (hidden, None),
-            kv_a_layernorm=lambda hidden: hidden,
-            rotary_emb=lambda positions, query, key: (query, key),
+            fused_qkv_a_proj_with_mqa=lambda x: (x * 2 + 1, None),
+            kv_a_layernorm=lambda x: x / 2,
+            rotary_emb=rotary,
         )
         model = object.__new__(LingV3ForCausalLMDSparkMLA)
         model.layers = [SimpleNamespace(attention=attention)]
-        model.project_target_hidden = lambda hidden: hidden
-        pool = SimpleNamespace(set_mla_kv_buffer=Mock())
-
-        model.write_target_hidden_kv(
-            target_hidden=torch.arange(8, dtype=torch.float32).reshape(2, 4),
-            pool=pool,
-            positions=torch.arange(2),
-            cache_loc=torch.tensor([3, 4]),
-            swa_loc=torch.tensor([9, 10]),
+        model.project_target_hidden = lambda x: x + 3
+        pool = SimpleNamespace(
+            set_mla_kv_buffer=write, set_mla_kv_buffer_prefix_valid=write_prefix
         )
+        fused = (hidden + 3) * 2 + 1
+        reference = torch.empty(4, 8)
+        reference[:, :2] = fused[:, 1:3] / 2
+        for row in range(4):
+            for axis in range(3):
+                angle = positions[axis, row].item()
+                x, y = fused[row, 3 + 2 * axis : 5 + 2 * axis].tolist()
+                reference[row, 2 + 2 * axis] = x * math.cos(angle) - y * math.sin(angle)
+                reference[row, 3 + 2 * axis] = x * math.sin(angle) + y * math.cos(angle)
 
-        pool.set_mla_kv_buffer.assert_called_once()
-        _, k_nope, k_rope = pool.set_mla_kv_buffer.call_args.args[1:]
-        self.assertEqual(k_nope.shape, (2, 1, 2))
-        self.assertEqual(k_rope.shape, (2, 1, 1))
+        for prefix in (False, True):
+            with self.subTest(prefix=prefix):
+                storage.fill_(-123)
+                model.write_target_hidden_kv(
+                    target_hidden=hidden,
+                    pool=pool,
+                    positions=positions,
+                    cache_loc=slots,
+                    swa_loc=torch.tensor([9, 10, 11, 6]),
+                    cache_loc_2d=slots.reshape(2, 2) if prefix else None,
+                    commit_lens=torch.tensor([1, 2]) if prefix else None,
+                )
+                expected = torch.full_like(storage, -123)
+                rows = [0, 2, 3] if prefix else [0, 1, 2, 3]
+                expected[slots[rows]] = reference[rows]
+                torch.testing.assert_close(storage, expected)
 
     def test_draft_sampler_markov_block_runs_without_published_parallel_context(self):
         from contextlib import contextmanager
@@ -439,4 +484,4 @@ class TestDSparkDPDraftContracts(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

@@ -96,6 +96,7 @@ def _resolve_speculative_algorithm_alias(
     target_model_path: Optional[str] = None,
     target_revision: Optional[str] = None,
     model_config_parser: str = "auto",
+    speculative_draft_model_revision: Optional[str] = None,
 ) -> Optional[str]:
     """Resolve CLI speculative algorithm; NEXTN/EAGLE may become FROZEN_KV_MTP for Gemma4 assistant drafts."""
 
@@ -109,7 +110,7 @@ def _resolve_speculative_algorithm_alias(
             cfg = load_dspark_hf_config(
                 speculative_draft_model_path,
                 trust_remote_code=trust_remote_code,
-                revision=kwargs.get("revision"),
+                revision=speculative_draft_model_revision,
                 model_override_args={},
                 model_config_parser=model_config_parser,
                 target_model_path=target_model_path,
@@ -121,7 +122,7 @@ def _resolve_speculative_algorithm_alias(
             cfg = get_config(
                 speculative_draft_model_path,
                 trust_remote_code=trust_remote_code,
-                **kwargs,
+                **{"revision": speculative_draft_model_revision, **kwargs},
             )
         draft_archs = getattr(cfg, "architectures", None) or []
         is_gemma4_draft = any(
@@ -201,6 +202,7 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             cfg.speculative_draft_model_path,
             trust_remote_code=cfg.trust_remote_code,
             kwargs=kwargs,
+            speculative_draft_model_revision=cfg.speculative_draft_model_revision,
             target_model_path=getattr(cfg, "model_path", None),
             target_revision=getattr(cfg, "revision", None),
             model_config_parser=getattr(cfg, "model_config_parser", "auto"),
