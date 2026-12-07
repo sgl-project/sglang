@@ -19,9 +19,9 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import MappingProxyType
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 import msgspec
 
@@ -136,6 +136,10 @@ class PrefillBudget:
         request_rows: int = 0,
     ) -> bool:
         """Prepare pools whose admission depends on movable shared space."""
+        return True
+
+    def load_back_fits(self, **kwargs) -> bool:
+        """Whether `prepare_load_back` would succeed; reclaims nothing."""
         return True
 
     def load_back_scope(self, **kwargs):
@@ -585,6 +589,10 @@ class ChainPrefillBudget(PrefillBudget):
     # between them (`_one_memory_state`), and the evictable credit it read.
     _one_state = False
     _held_evictable: Optional[Dict[str, int]] = None
+    # What preemption counts as given back (`crediting_release`): units per
+    # sub-pool, and the request table rows of the leaving requests.
+    _released_units: Mapping[str, int] = MappingProxyType({})
+    _released_rows = 0
 
     def __init__(self, allocator, tree_cache, *, num_mixed_decode_tokens: int = 0):
         super().__init__(
@@ -729,7 +737,9 @@ class ChainPrefillBudget(PrefillBudget):
         asked of memory, since the running batch misses PD sends and microbatches."""
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
-        return kv_storage_of(None, self.allocator).others_hold_rows(req)
+        return kv_storage_of(None, self.allocator).others_hold_rows(
+            req, leaving=self._released_rows
+        )
 
     def _waiting_frees_memory(self) -> bool:
         """Whether memory comes back to a request that waits: admitted work, a
@@ -792,6 +802,7 @@ class ChainPrefillBudget(PrefillBudget):
         )
 
         evictable = None if empty_pool else self._evictable()
+        released = None if empty_pool else self._released_units or None
         # The allocator's answer depends only on the question and its pricing
         # key (`ChainAllocator.pricing_key`), so it is priced once per memory state.
         key = (
@@ -801,12 +812,16 @@ class ChainPrefillBudget(PrefillBudget):
             demand.request_rows,
             # None for the empty pool.
             None if evictable is None else tuple(evictable.items()),
+            None if released is None else tuple(released.items()),
             self.allocator.pricing_key(),
         )
         fits = self._answers.get(key)
         if fits is None:
             fits = self.allocator.admits(
-                demand, evictable=evictable, empty_pool=empty_pool
+                demand,
+                evictable=evictable,
+                empty_pool=empty_pool,
+                released=released,
             )
             self._answers[key] = fits
         return fits
@@ -840,6 +855,28 @@ class ChainPrefillBudget(PrefillBudget):
             demand.request_rows,
             **kwargs,
         )
+
+    @contextmanager
+    def crediting_release(
+        self, *, tokens: float, state_slots: int, request_rows: int
+    ) -> Iterator[None]:
+        """Answer as if running requests had left: their ``tokens`` of decode
+        headroom in `total_offset`, ``state_slots`` state slots and
+        ``request_rows`` request rows given back. Their KV rows are not
+        credited: another request may still lock them in the prefix tree."""
+        released = {name: request_rows for name in self.allocator.request_allocators}
+        if self.has_state_slots:
+            released[self.allocator.mamba_allocator.sub_pool_name] = state_slots
+        total_offset = self.total_offset
+        self.total_offset = max(total_offset - tokens, 0)
+        self._released_units = released
+        self._released_rows = request_rows
+        try:
+            yield
+        finally:
+            self.total_offset = total_offset
+            self._released_units = MappingProxyType({})
+            self._released_rows = 0
 
     @property
     def remaining_window_tokens(self):
@@ -1300,6 +1337,13 @@ class ChainPrefillBudget(PrefillBudget):
                 self.tree_cache, self.allocator, self._load_back_demand(**kwargs)
             )
             is None
+        )
+
+    def load_back_fits(self, **kwargs) -> bool:
+        return self.allocator.admits(
+            self._load_back_demand(**kwargs),
+            evictable=self._evictable(),
+            released=self._released_units or None,
         )
 
     def load_back_scope(self, **kwargs):

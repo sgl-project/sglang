@@ -1204,9 +1204,14 @@ class Req(ReqDllmMixin):
                 extend_mrope_positions_for_retracted_request,
             )
 
+            positions = self.multimodal_inputs.mrope_positions
+            # A waiting request is prepared once per pass: extend only what is missing.
             self.multimodal_inputs.mrope_positions = (
                 extend_mrope_positions_for_retracted_request(
-                    self.multimodal_inputs.mrope_positions, len(self.output_ids)
+                    positions,
+                    len(self.origin_input_ids)
+                    + len(self.output_ids)
+                    - positions.shape[1],
                 )
             )
 

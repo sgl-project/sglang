@@ -1282,17 +1282,17 @@ class MambaComponent(TreeComponent):
         *,
         req: Optional[Req] = None,
     ) -> PrepareLoadBackResult:
-        if (
-            req is None
-            or req.kv.holds_mamba
-            or not self.tree_core.component_has_host_value_only(
-                node_id, self.component_type
-            )
-        ):
+        if req is None or not self.takes_load_back_slot(node_id, req=req):
             return PrepareLoadBackResult()
         dst = self._alloc_request_state_slot(req)
         assert dst is not None, "Cannot alloc mamba for load_back"
         return PrepareLoadBackResult(allocated_mamba_slot=dst)
+
+    def takes_load_back_slot(self, node_id: NodeId, *, req: Req) -> bool:
+        """Whether loading back ``node_id`` first gives ``req`` a state slot."""
+        return not req.kv.holds_mamba and self.tree_core.component_has_host_value_only(
+            node_id, self.component_type
+        )
 
     def _alloc_request_state_slot(self, req: Req) -> Optional[torch.Tensor]:
         storage, sub_pool = self._state()

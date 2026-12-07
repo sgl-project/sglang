@@ -1,8 +1,9 @@
+import itertools
 import unittest
 from array import array
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
@@ -16,6 +17,7 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -33,9 +35,11 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
+from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import empty_request_lists, leaving_retirer
 
@@ -44,6 +48,13 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 def _req(rid):
     return Req(rid, "", array("q", [1, 2, 3]), SamplingParams())
+
+
+def _queued_req(rid, priority):
+    req = _req(rid)
+    req.priority = priority
+    req.time_stats.wait_queue_entry_time = 0.0
+    return req
 
 
 def _finish(req):
@@ -62,6 +73,64 @@ def _batch(reqs, mode, chunked_req=None):
     batch.seq_lens_cpu = torch.full((n,), 4)
     batch.orig_seq_lens = torch.full((n,), 4, dtype=torch.int32)
     return batch
+
+
+def _waiting_req():
+    return SimpleNamespace(
+        owner_list=None,
+        beam_group=None,
+        token_indices_to_pool=None,
+        init_next_round_input=Mock(),
+        kv=SimpleNamespace(holds_kv=False, holds_mamba=False),
+    )
+
+
+class _PassSeen(Exception):
+    pass
+
+
+def _prepare_preempting_pass(s, adder_class, waiting):
+    """Let `_get_new_batch_prefill_raw` of ``s`` offer ``waiting`` to
+    ``adder_class`` with priority preemption on."""
+    s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+    s.enable_priority_preemption = True
+    s.is_hybrid_swa = False
+    move(waiting, s.waiting_queue)
+    s.min_free_slots_delayer = None
+    s.policy = Mock(
+        _bounded_active=False,
+        calc_priority=lambda waiting, *args, **kwargs: list(waiting),
+        admission_candidates=lambda waiting: iter(waiting),
+        prefill_token_budget=lambda **kwargs: None,
+    )
+    s.disagg_prefill_bootstrap_queue = None
+    s.chunked_prefill_size = 8192
+    s.dynamic_chunk_sizer = None
+    s.tp_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
+    )
+    s.get_prefill_adder_class = lambda: adder_class
+    s.request_retirer = None
+    s.page_size = 1
+    s.tree_cache = SimpleNamespace(buffer_pipeline=None)
+    s.token_to_kv_pool_allocator = SimpleNamespace(
+        state_slots=None, pools_share_memory=False
+    )
+    s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
+    s.max_prefill_tokens = 1 << 20
+    s.is_mixed_chunk = False
+    s.priority_scheduling_preemption_threshold = 0
+    s.max_prefill_bs = 0
+    s.max_running_requests = 4
+    s.enable_lora = False
+    s.enable_hicache_storage = False
+    s.enable_unified_cache_external_linker = False
+    s.enable_lmcache = False
+    s.truncation_align_size = None
+    s.uocr_runtime = None
+    s._set_or_validate_priority = Mock(return_value=True)
+    s._abort_on_queued_limit = Mock(return_value=False)
+    s._prefetch_kvcache = Mock()
 
 
 class _ForwardLaunched(Exception):
@@ -366,73 +435,139 @@ class TestRunningReqsHooks(CustomTestCase):
         )
 
     def test_preemption_leaves_even_when_nothing_is_admitted(self):
+        self._assert_preempted_victim_requeued(free_rows=0)
+
+    def test_preemption_with_a_free_row_sees_the_prepared_request(self):
+        """With a row free the batch is not full, so a memory shortage itself
+        must preempt, and only once the request's prompt is prepared."""
+        self._assert_preempted_victim_requeued(free_rows=1)
+
+    def test_a_row_preemption_freed_serves_the_next_candidate(self):
+        """A release may free more rows than its request takes, so the next
+        candidate preempts for a row only if it lacks one itself."""
+        asked = []
+
+        class _Adder(PrefillAdder):
+            preempts_by_demand = True
+
+            def __init__(self, *_, **__):
+                self.can_run_list = []
+                self.preempt_list = []
+                self.preempt_aborted = []
+
+            def budget_state(self):
+                return AddReqResult.CONTINUE
+
+            def preempt_before_matching(self, req, request_retirer):
+                return True
+
+            def preempt_after_matching(self, req, request_retirer, *, needs_row, **_):
+                asked.append(needs_row)
+                if len(asked) == 2:
+                    raise _PassSeen
+                return True
+
+            def add_one_req(self, req, **_):
+                self.can_run_list.append(req)
+                return AddReqResult.CONTINUE
+
+        s = _scheduler()
+        _prepare_preempting_pass(s, _Adder, [_waiting_req(), _waiting_req()])
+        # Before the loop, then none for the first candidate; its release leaves
+        # one spare for the second.
+        s.get_num_allocatable_reqs = Mock(side_effect=[1, 0, 2])
+
+        with self.assertRaises(_PassSeen):
+            s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        self.assertEqual(asked, [True, False])
+
+    def test_a_session_turn_needs_no_free_row_for_its_parked_one(self):
+        """With every row taken, a streaming-session turn runs on the row its
+        session parked, so it must not preempt anyone for a row."""
+        for parked in (True, False):
+            with self.subTest(parked=parked):
+                asked = []
+
+                class _Adder(PrefillAdder):
+                    preempts_by_demand = True
+
+                    def __init__(self, *_, **__):
+                        self.can_run_list = []
+                        self.preempt_list = []
+                        self.preempt_aborted = []
+
+                    def budget_state(self):
+                        return AddReqResult.CONTINUE
+
+                    def preempt_before_matching(self, req, request_retirer):
+                        return True
+
+                    def preempt_after_matching(
+                        self, req, request_retirer, *, needs_row, **_
+                    ):
+                        asked.append(needs_row)
+                        raise _PassSeen
+
+                s = _scheduler()
+                turn = _waiting_req()
+                turn.session = SimpleNamespace(streaming=True, session_id="s")
+                turn.to_finish = None
+                _prepare_preempting_pass(s, _Adder, [turn])
+                session = StreamingSession(cache=None)
+                if parked:
+                    session.slots["s"] = SessionSlot(kv=SimpleNamespace(holds_kv=True))
+                s.tree_cache = SimpleNamespace(buffer_pipeline=None, session=session)
+                # No row is free: only rows requests already hold count.
+                s.get_num_allocatable_reqs = lambda *_, num_held_rows=0, **__: (
+                    num_held_rows
+                )
+                running = _req("r")
+                move([running], s.running_reqs)
+
+                with (
+                    patch(
+                        "sglang.srt.managers.scheduler.UnifiedRadixCache",
+                        SimpleNamespace,
+                    ),
+                    self.assertRaises(_PassSeen),
+                ):
+                    s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[running]))
+
+                self.assertEqual(asked, [not parked])
+
+    def _assert_preempted_victim_requeued(self, *, free_rows):
         s = _scheduler()
         victim, other = _req("v"), _req("o")
         running_batch = ScheduleBatch(reqs=[victim, other])
         move(running_batch.reqs, s.running_reqs)
-        waiting = SimpleNamespace(
-            owner_list=None,
-            beam_group=None,
-            init_next_round_input=Mock(),
-            kv=SimpleNamespace(holds_mamba=False),
-        )
+        waiting = _waiting_req()
 
         class _Adder(PrefillAdder):
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
                 self.running_batch = batch
                 self.can_run_list = []
                 self.preempt_list = []
+                self.preempt_aborted = []
+
+            preempts_by_demand = True
 
             def budget_state(self):
                 return AddReqResult.CONTINUE
 
-            def preempt_to_schedule(self, req, request_retirer):
+            def preempt_before_matching(self, req, request_retirer):
+                return True
+
+            def preempt_after_matching(self, req, request_retirer, **_):
+                req.init_next_round_input.assert_called_once()
                 self.preempt_list.append(self.running_batch.reqs.pop(0))
                 return True
 
             def add_one_req(self, req, **_):
                 return AddReqResult.NO_TOKEN
 
-        s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
-        s.enable_priority_preemption = True
-        s.is_hybrid_swa = False
-        move([waiting], s.waiting_queue)
-        s.min_free_slots_delayer = None
-        s.get_num_allocatable_reqs = lambda *args, **kwargs: 0
-        s.policy = Mock(
-            _bounded_active=False,
-            calc_priority=lambda waiting, *args, **kwargs: list(waiting),
-            admission_candidates=lambda waiting: iter(waiting),
-            prefill_token_budget=lambda **kwargs: None,
-        )
-        s.disagg_prefill_bootstrap_queue = None
-        s.chunked_prefill_size = 8192
-        s.dynamic_chunk_sizer = None
-        s.tp_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
-        )
-        s.get_prefill_adder_class = lambda: _Adder
-        s.request_retirer = None
-        s.page_size = 1
-        s.tree_cache = SimpleNamespace(buffer_pipeline=None)
-        s.token_to_kv_pool_allocator = SimpleNamespace(
-            state_slots=None, pools_share_memory=False
-        )
-        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
-        s.max_prefill_tokens = 1 << 20
-        s.is_mixed_chunk = False
-        s.priority_scheduling_preemption_threshold = 0
-        s.max_prefill_bs = 0
-        s.max_running_requests = 4
-        s.enable_lora = False
-        s.enable_hicache_storage = False
-        s.enable_unified_cache_external_linker = False
-        s.enable_lmcache = False
-        s.truncation_align_size = None
-        s.uocr_runtime = None
-        s._set_or_validate_priority = Mock(return_value=True)
-        s._abort_on_queued_limit = Mock(return_value=False)
-        s._prefetch_kvcache = Mock()
+        _prepare_preempting_pass(s, _Adder, [waiting])
+        s.get_num_allocatable_reqs = lambda *args, **kwargs: free_rows
 
         new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
 
@@ -458,6 +593,132 @@ class TestRunningReqsHooks(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, r"launched with \[\]"):
                 never_launched = _batch([_req("c")], ForwardMode.DECODE)
                 s.process_batch_result(never_launched, MagicMock())
+
+
+class TestRequeuePreempted(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology())
+
+    def test_queue_check_agrees_with_the_queue_limit(self):
+        """Preemption releases only requests the queue takes back, so the check
+        must say yes exactly when `_abort_on_queued_limit` then queues them all,
+        whatever order they come back in, and never yes to a lost request when
+        a preempted one shares a waiting request's rid."""
+        priorities = (0, 1, 2)
+        cases = itertools.product(
+            (1, 2, 3),  # limit
+            itertools.product(priorities, repeat=2),  # other waiting requests
+            ((p,) for p in priorities),  # one preempted request
+            (False, True),  # lower values first
+        )
+        two_preempted = itertools.product(
+            (1, 2, 3),
+            itertools.product(priorities, repeat=2),
+            itertools.permutations(priorities, 2),
+            (False, True),
+        )
+        # (preempted index, other index) of two requests that share a rid, or None.
+        twins = (None, *itertools.product((0, 1), repeat=2))
+        answers = set()
+        twin_lost = False
+        for (limit, others, preempted, low_first), twin in itertools.product(
+            [*cases, *two_preempted], twins
+        ):
+            for num_others in range(min(limit, len(others) + 1)):
+                s = _scheduler()
+                s.max_queued_requests = limit
+                s.enable_priority_scheduling = True
+                s.schedule_low_priority_values_first = low_first
+                aborted = []
+
+                def abort(req, *, message):
+                    aborted.append(req)
+                    if req.owner_list is s.waiting_queue:
+                        move([req], s.running_reqs)
+
+                s._abort_unavailable = abort
+                admitted = _queued_req("admitted", 2)
+                queue = [admitted] + [
+                    _queued_req(f"other{i}", p)
+                    for i, p in enumerate(others[:num_others])
+                ]
+                move(queue, s.waiting_queue)
+                victims = [
+                    _queued_req(f"victim{i}", p) for i, p in enumerate(preempted)
+                ]
+                if twin is not None:
+                    victims[twin[0] % len(victims)].rid = f"other{twin[1]}"
+                fits = s.can_requeue_preempted(victims, [admitted])
+                move([admitted], s.running_reqs)
+
+                for victim in victims:
+                    if not s._abort_on_queued_limit(victim):
+                        move([victim], s.waiting_queue)
+                        # Queued after the others, so a tie evicts it first.
+                        victim.time_stats.wait_queue_entry_time = 1.0
+
+                kept = not any(req in victims for req in aborted)
+                case = (limit, others[:num_others], preempted, low_first, twin)
+                if twin is None:
+                    self.assertEqual(fits, kept, case)
+                else:
+                    # Which preempted request evicts which depends on their order.
+                    self.assertFalse(fits and not kept, case)
+                    twin_lost |= not kept and len(aborted) > 1
+                answers.add((fits, len(aborted) > 0))
+        # Refused, queued into free slots, and queued over an outranked request.
+        self.assertEqual(answers, {(False, True), (True, False), (True, True)})
+        self.assertTrue(twin_lost)
+
+    def test_a_dllm_pass_that_admits_nothing_still_requeues(self):
+        """Preempted requests are released already, so a pass that admits no one
+        must still queue them."""
+        adder = SimpleNamespace(can_run_list=[])
+        s = MagicMock(enable_priority_preemption=True)
+        s._should_skip_prefill.return_value = False
+        s._create_dllm_prefill_adder.return_value = adder
+
+        batch = SchedulerDllmMixin.get_new_batch_dllm(s, ScheduleBatch(reqs=[]), [])
+
+        self.assertIsNone(batch)
+        s._update_state_for_batch.assert_called_once_with(adder)
+
+
+class TestPriorityPreemptionUnderUnifiedMemory(CustomTestCase):
+    """Priority preemption follows priority scheduling whether or not unified
+    memory is on, and --disable-priority-preemption turns it off."""
+
+    def _preemption(self, **fields):
+        override = get_context().override_server_args(
+            enable_priority_scheduling=True, **fields
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        s = Scheduler.__new__(Scheduler)
+        s.schedule_policy = "fcfs"
+        s.tree_cache = MagicMock()
+        s.enable_hierarchical_cache = False
+        s.enable_priority_scheduling = True
+        s.schedule_low_priority_values_first = False
+        s.chunked_prefill_size = None
+        s.metrics_reporter = SimpleNamespace(enable_metrics=False)
+        s.dllm_config = None
+        Scheduler.init_schedule_policy(s)
+        return s.enable_priority_preemption
+
+    def test_on_with_unified_memory(self):
+        self.assertTrue(self._preemption(enable_unified_memory=True))
+
+    def test_on_without_it(self):
+        self.assertTrue(self._preemption(enable_unified_memory=False))
+
+    def test_off_when_disabled_with_unified_memory(self):
+        self.assertFalse(
+            self._preemption(
+                enable_unified_memory=True, disable_priority_preemption=True
+            )
+        )
 
 
 if __name__ == "__main__":
