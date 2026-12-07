@@ -625,6 +625,13 @@ def _rows_to_blockmask_args(keep: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
 def cached_block_mask(*, grid: Magi2BlockGrid, device: torch.device) -> BlockMask:
     """Built sparsely because ``create_block_mask`` materializes a dense [seq_len, seq_len] bool first."""
     allow = _tile_occupancy(grid=grid, device=device)
+    first_padding_tile = (grid.num_valid_tokens + _TILE - 1) // _TILE
+    if 0 < first_padding_tile < grid.num_tiles:
+        # Drop all-padding K tiles. All-padding Q rows are discarded downstream,
+        # so only keep one valid K tile to avoid a fully masked softmax.
+        allow[:, first_padding_tile:] = False
+        allow[first_padding_tile:, :] = False
+        allow[first_padding_tile:, 0] = True
     full = _tile_full(grid=grid, device=device) & allow
     full_counts, full_indices = _rows_to_blockmask_args(full)
     # Only the ragged and pad-bearing pairs are left to mask elementwise.
