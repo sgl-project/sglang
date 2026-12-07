@@ -364,23 +364,25 @@ class FunctionCallParser:
         Each segment is sent text first, then calls; the segments are in
         generation order.
         """
-        segments = self._parse_stream_chunk_segments(chunk_text)
-        if finished:
-            segments.extend(self._finish_stream_segments())
-        return segments
-
-    def _parse_stream_chunk_segments(
-        self, chunk_text: str
-    ) -> list[Tuple[str, list[ToolCallItem]]]:
-        if self._stream_phase is None:
-            if not self.tools and not self.detector.parses_without_tools():
-                return [(chunk_text, [])]
-            return [
+        if self._stream_phase is not None:
+            segments = self._parse_phased_chunk_segments(chunk_text)
+        elif not self.tools and not self.detector.parses_without_tools():
+            segments = [(chunk_text, [])]
+        else:
+            # Plain auto-tool streams take main's path, with no extra call.
+            segments = [
                 (result.normal_text, result.calls)
                 for result in self.detector.parse_streaming_segments(
                     chunk_text, self.tools
                 )
             ]
+        if finished:
+            segments.extend(self._finish_stream_segments())
+        return segments
+
+    def _parse_phased_chunk_segments(
+        self, chunk_text: str
+    ) -> list[Tuple[str, list[ToolCallItem]]]:
         leading_text, chunk_text = self._advance_stream_phase(chunk_text)
         if chunk_text is None:
             return [(leading_text, [])]

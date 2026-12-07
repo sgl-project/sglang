@@ -60,6 +60,9 @@ class _DummyTokenizer:
     def encode(self, text, add_special_tokens=False):
         return list(self._token_map.get(text, []))
 
+    def decode(self, token_ids, **_):
+        return ""
+
 
 class _DummyGrammarBackend(BaseGrammarBackend):
     def __init__(self, support_token_filter=True):
@@ -1160,6 +1163,8 @@ class TestRespelledImplicitEnd(CustomTestCase):
 
     _OPEN, _TOOLS, _RESPONSE, _SEP, _CLOSE, _THINK = 3, 4, 5, 6, 7, 8
     _RES, _PONSE, _OTHER = 11, 12, 20
+    # Ordinary tokens that write out the marker tokens.
+    _BAR, _SEP_TEXT, _OPEN_TEXT = 13, 14, 15
     _PIECES = {
         3: "<|open|>",
         4: "tools",
@@ -1169,6 +1174,9 @@ class TestRespelledImplicitEnd(CustomTestCase):
         8: "think",
         11: "res",
         12: "ponse",
+        13: "<|",
+        14: "sep|>",
+        15: "open|>",
         20: "x",
     }
 
@@ -1188,6 +1196,8 @@ class TestRespelledImplicitEnd(CustomTestCase):
                 THINK_CLOSE: [self._CLOSE, self._THINK, self._SEP],
                 TOOLS_OPEN: [self._OPEN, self._TOOLS, self._SEP],
                 RESPONSE_OPEN: [self._OPEN, self._RESPONSE, self._SEP],
+                "<|sep|>": [self._SEP],
+                "sep|>": [self._SEP_TEXT],
             },
             self._PIECES,
         )
@@ -1199,14 +1209,19 @@ class TestRespelledImplicitEnd(CustomTestCase):
         )
 
     def test_split_channel_name_ends_thinking(self):
-        respelled = [self._OPEN, self._RES, self._PONSE, self._SEP]
-        obj = self._make_object()
-        for token in [self._OTHER, *respelled]:
-            obj.accept_token(token)
-        self.assertTrue(obj._is_generation())
-        self.assertEqual(obj.grammar.tokens, respelled)
-        obj.accept_token(self._OTHER)
-        self.assertEqual(obj.grammar.tokens, [*respelled, self._OTHER])
+        for respelled in (
+            [self._OPEN, self._RES, self._PONSE, self._SEP],
+            [self._OPEN, self._RESPONSE, self._BAR, self._SEP_TEXT],
+            [self._BAR, self._OPEN_TEXT, self._RES, self._PONSE, self._SEP],
+        ):
+            with self.subTest(respelled=respelled):
+                obj = self._make_object()
+                for token in [self._BAR, self._OTHER, *respelled]:
+                    obj.accept_token(token)
+                self.assertTrue(obj._is_generation())
+                self.assertEqual(obj.grammar.tokens, respelled)
+                obj.accept_token(self._OTHER)
+                self.assertEqual(obj.grammar.tokens, [*respelled, self._OTHER])
 
     def test_other_text_between_the_same_tokens_stays_thinking(self):
         for middle in ([self._RES], [self._RES, self._OTHER], [self._PONSE]):
@@ -1240,6 +1255,9 @@ class TestRespelledImplicitEnd(CustomTestCase):
         for rejected, prefix, blocked in (
             (self._RES, [self._OPEN, self._RES, self._PONSE], [self._SEP]),
             (self._RESPONSE, [self._OPEN, self._RESPONSE], [self._SEP]),
+            (self._BAR, [self._OPEN, self._RESPONSE, self._BAR], [self._SEP_TEXT]),
+            (self._BAR, [self._BAR, self._OPEN_TEXT, self._RESPONSE], [self._SEP]),
+            (None, [self._OPEN, self._RESPONSE, self._BAR], []),
             (self._RES, [self._OPEN, self._RES], []),
             (self._RES, [self._OPEN, self._PONSE], []),
             (None, [self._OPEN, self._RES, self._PONSE], []),
@@ -1261,7 +1279,7 @@ class TestRespelledImplicitEnd(CustomTestCase):
     def test_rollback_matches_fresh_replay(self):
         """Every sequence over the marker tokens, rolled back by any amount,
         leaves the state a fresh replay of the kept tokens reaches."""
-        alphabet = (self._OPEN, self._RESPONSE, self._RES, self._PONSE, self._SEP)
+        alphabet = (self._OPEN, self._RESPONSE, self._BAR, self._SEP_TEXT, self._SEP)
         fields = (
             "tokens_in_think",
             "tokens_after_end",

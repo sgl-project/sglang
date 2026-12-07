@@ -15,6 +15,7 @@ import copy
 import gc
 import itertools
 import json
+import re
 import unittest
 import uuid
 import weakref
@@ -2114,20 +2115,7 @@ class ServingChatTestCase(CustomTestCase):
             model="x",
             messages=messages,
             continue_final_message=assistant_prefix is not None,
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "read_file",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"path": {"type": "string"}},
-                            "required": ["path"],
-                        },
-                        "strict": strict,
-                    },
-                }
-            ],
+            tools=[self._read_file_tool(strict=strict)],
             tool_choice="auto",
             response_format={
                 "type": "json_schema",
@@ -2278,12 +2266,7 @@ class ServingChatTestCase(CustomTestCase):
                     (True, True),
                 ):
                     with self.subTest(raw=raw, stream=stream, incremental=incremental):
-                        served = self._served(
-                            self._stopped_on_token(raw, 1),
-                            stream,
-                            incremental=incremental,
-                            **self._json_answer_fields(),
-                        )
+                        served = self._served_answer(raw, stream, incremental)
                         self.assertEqual(served, ("", answer, []))
 
     def test_kimi_k3_json_answer_without_combined_grammar_has_no_tools_stop(self):
@@ -2348,7 +2331,12 @@ class ServingChatTestCase(CustomTestCase):
                         ),
                     )
                     self.assertNotIn("json_schema", params)
-                    self.assertIn(TOOLS_CLOSE, params["stop"] or ())
+                    # Only the closer the grammar emits after a call ends the turn.
+                    self.assertNotIn(TOOLS_CLOSE, params["stop"] or ())
+                    (tools_end,) = params["stop_regex"]
+                    self.assertIsNone(re.search(tools_end, "Then " + TOOLS_CLOSE))
+                    section_end = "<|close|>call<|sep|>" + TOOLS_CLOSE
+                    self.assertTrue(re.search(tools_end, section_end))
 
     def test_glm_auto_tools_with_json_answer_follows_effective_reasoning(self):
         """GLM-5.3 thinks even with enable_thinking=false, so the answer grammar
@@ -2372,13 +2360,8 @@ class ServingChatTestCase(CustomTestCase):
         not require a second block: the reasoning parser reads that output as
         content, so a fresh </think> ahead of a call hid the call."""
         self.chat.reasoning_parser = "glm45"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=True
-        )
-        call = (
-            "<tool_call>read_file<arg_key>path</arg_key>"
-            "<arg_value>note.txt</arg_value></tool_call>"
-        )
+        self._toggle_enable_thinking()
+        call = self._GLM_CALL
         params = self._auto_tools_with_json_answer_sampling_params(
             "glm47",
             strict=False,
@@ -2402,18 +2385,7 @@ class ServingChatTestCase(CustomTestCase):
         self.template_manager.jinja_template_content_format = "string"
         self.chat.tool_call_parser = "glm47"
         self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        tool = {
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                },
-                "strict": False,
-            },
-        }
+        tool = self._read_file_tool(strict=False)
         with envs.SGLANG_TOOL_STRICT_LEVEL.override(ToolStrictLevel.PARAMETER.value):
             req = ChatCompletionRequest(
                 model="x",
@@ -2507,9 +2479,7 @@ class ServingChatTestCase(CustomTestCase):
         """Strict thinking caps a reasoning phase through the reasoner wrapper,
         which the full-assistant grammar skips: only a request that reasons
         under a reasoning parser falls back to the plain json path."""
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=True
-        )
+        self._toggle_enable_thinking()
         for reasoning_parser, enable_thinking, combined in (
             ("glm45", True, False),
             ("glm45", False, True),
@@ -2545,6 +2515,25 @@ class ServingChatTestCase(CustomTestCase):
         },
     }
 
+    _GLM_CALL = (
+        "<tool_call>read_file<arg_key>path</arg_key>"
+        "<arg_value>note.txt</arg_value></tool_call>"
+    )
+
+    def _read_file_tool(self, **function_fields):
+        tool = self._READ_FILE_TOOL
+        return {**tool, "function": {**tool["function"], **function_fields}}
+
+    def _toggle_enable_thinking(self):
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+
+    def _served_answer(self, raw, stream, incremental, **fields):
+        output = self._stopped_on_token(raw, 1)
+        fields = {**self._json_answer_fields(), **fields}
+        return self._served(output, stream, incremental=incremental, **fields)
+
     def _json_answer_fields(self):
         return {
             "tools": [self._READ_FILE_TOOL],
@@ -2560,9 +2549,7 @@ class ServingChatTestCase(CustomTestCase):
         none is set or reasoning is not separated, is marked for the tool
         parser; without the block there is nothing to mark."""
         self.chat.tool_call_parser = "glm47"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=True
-        )
+        self._toggle_enable_thinking()
         for reasoning_parser, template_kwargs, separate, thinking_end in (
             (None, None, True, "</think>"),
             (None, {"enable_thinking": False}, True, ""),
@@ -2589,10 +2576,7 @@ class ServingChatTestCase(CustomTestCase):
         grammar opens with stays out of the content, streamed or not; a
         later quoted marker belongs to the answer."""
         self.chat.tool_call_parser = "glm47"
-        call = (
-            "<tool_call>read_file<arg_key>path</arg_key>"
-            "<arg_value>note.txt</arg_value></tool_call>"
-        )
+        call = self._GLM_CALL
         cut_off = self._stopped_on_token("Plan the", 1)
         cut_off["meta_info"]["finish_reason"] = {"type": "length", "length": 2}
         cases = (
@@ -2632,10 +2616,7 @@ class ServingChatTestCase(CustomTestCase):
         text stays in the content unless the turn answers, as without JSON,
         so an answer turn returns only the JSON it was asked for."""
         self.chat.tool_call_parser = "glm47"
-        call = (
-            "<tool_call>read_file<arg_key>path</arg_key>"
-            "<arg_value>note.txt</arg_value></tool_call>"
-        )
+        call = self._GLM_CALL
         cut_off = self._stopped_on_token("Plan the", 1)
         cut_off["meta_info"]["finish_reason"] = {"type": "length", "length": 2}
         cases = (
@@ -2700,13 +2681,8 @@ class ServingChatTestCase(CustomTestCase):
         a call ends it without </think>, as glm45 reads it."""
         self.chat.tool_call_parser = "glm47"
         self.chat.reasoning_parser = "glm45"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=True
-        )
-        call = (
-            "<tool_call>read_file<arg_key>path</arg_key>"
-            "<arg_value>note.txt</arg_value></tool_call>"
-        )
+        self._toggle_enable_thinking()
+        call = self._GLM_CALL
         quoted_call = '{"word": "<tool_call>ping</tool_call>"}'
         thinking_off = {"enable_thinking": False}
         cases = (
@@ -2869,12 +2845,8 @@ class ServingChatTestCase(CustomTestCase):
                         stream=stream,
                         incremental=incremental,
                     ):
-                        served = self._served(
-                            self._stopped_on_token(raw, 1),
-                            stream,
-                            incremental=incremental,
-                            separate_reasoning=False,
-                            **self._json_answer_fields(),
+                        served = self._served_answer(
+                            raw, stream, incremental, separate_reasoning=False
                         )
                         self.assertEqual(served, ("", answer, []))
 
@@ -2914,12 +2886,8 @@ class ServingChatTestCase(CustomTestCase):
         for raw, expected in cases:
             for stream, incremental in ((False, False), (True, False), (True, True)):
                 with self.subTest(raw=raw, stream=stream, incremental=incremental):
-                    served = self._served(
-                        self._stopped_on_token(raw, 1),
-                        stream,
-                        incremental=incremental,
-                        separate_reasoning=False,
-                        **self._json_answer_fields(),
+                    served = self._served_answer(
+                        raw, stream, incremental, separate_reasoning=False
                     )
                     self.assertEqual(served, expected)
 
@@ -2962,13 +2930,12 @@ class ServingChatTestCase(CustomTestCase):
                 with self.subTest(
                     thinking=thinking, raw=raw, stream=stream, incremental=incremental
                 ):
-                    served = self._served(
-                        self._stopped_on_token(raw, 1),
+                    served = self._served_answer(
+                        raw,
                         stream,
-                        incremental=incremental,
+                        incremental,
                         separate_reasoning=False,
                         chat_template_kwargs={"thinking": thinking},
-                        **self._json_answer_fields(),
                     )
                     self.assertEqual(served, ("", content, []))
 
@@ -2977,9 +2944,7 @@ class ServingChatTestCase(CustomTestCase):
         answer starts the text the tool parser gets, so its opener is dropped."""
         self.chat.tool_call_parser = "kimi_k3"
         self.chat.reasoning_parser = "qwen3"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=True
-        )
+        self._toggle_enable_thinking()
         answer = '{"word": "hi"}'
         raw = (
             "Plan.</think><|open|>response<|sep|>"
@@ -2988,12 +2953,7 @@ class ServingChatTestCase(CustomTestCase):
         )
         for stream, incremental in ((False, False), (True, False), (True, True)):
             with self.subTest(stream=stream, incremental=incremental):
-                served = self._served(
-                    self._stopped_on_token(raw, 1),
-                    stream,
-                    incremental=incremental,
-                    **self._json_answer_fields(),
-                )
+                served = self._served_answer(raw, stream, incremental)
                 self.assertEqual(served, ("Plan.", answer, []))
 
     def test_kimi_k3_json_answer_parser_frees_without_the_collector(self):
@@ -3090,12 +3050,8 @@ class ServingChatTestCase(CustomTestCase):
                 with self.subTest(
                     raw=raw, separate=separate, stream=stream, incremental=incremental
                 ):
-                    served = self._served(
-                        self._stopped_on_token(raw, 1),
-                        stream,
-                        incremental=incremental,
-                        separate_reasoning=separate,
-                        **self._json_answer_fields(),
+                    served = self._served_answer(
+                        raw, stream, incremental, separate_reasoning=separate
                     )
                     self.assertEqual(served, expected)
 
@@ -3105,9 +3061,7 @@ class ServingChatTestCase(CustomTestCase):
         self.chat.tool_call_parser = "kimi_k3"
         self.chat.reasoning_parser = "qwen3"
         self.chat._reasoning_detector = ReasoningParser.DetectorMap["qwen3"]()
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=True
-        )
+        self._toggle_enable_thinking()
         opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
         answer = '{"word": "hi"}'
         ending = closer + "<|close|>message<|sep|>"
@@ -3125,12 +3079,8 @@ class ServingChatTestCase(CustomTestCase):
         for raw, content, calls in cases:
             for stream, incremental in ((False, False), (True, False), (True, True)):
                 with self.subTest(raw=raw, stream=stream, incremental=incremental):
-                    served = self._served(
-                        self._stopped_on_token(raw, 1),
-                        stream,
-                        incremental=incremental,
-                        separate_reasoning=False,
-                        **self._json_answer_fields(),
+                    served = self._served_answer(
+                        raw, stream, incremental, separate_reasoning=False
                     )
                     self.assertEqual(served, ("", content, calls))
 
@@ -3140,9 +3090,7 @@ class ServingChatTestCase(CustomTestCase):
         self.chat.tool_call_parser = "kimi_k3"
         self.chat.reasoning_parser = "k2_horizon"
         self.chat._reasoning_detector = ReasoningParser.DetectorMap["k2_horizon"]()
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=True
-        )
+        self._toggle_enable_thinking()
         opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
         answer = '{"word": "hi"}'
         ending = closer + "<|close|>message<|sep|>"
@@ -3156,13 +3104,12 @@ class ServingChatTestCase(CustomTestCase):
                 with self.subTest(
                     effort=effort, stream=stream, incremental=incremental
                 ):
-                    served = self._served(
-                        self._stopped_on_token(raw, 1),
+                    served = self._served_answer(
+                        raw,
                         stream,
-                        incremental=incremental,
+                        incremental,
                         separate_reasoning=False,
                         reasoning_effort=effort,
-                        **self._json_answer_fields(),
                     )
                     self.assertEqual(served, ("", answer, []))
 

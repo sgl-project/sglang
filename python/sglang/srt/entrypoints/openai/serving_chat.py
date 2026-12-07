@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -111,7 +112,12 @@ from sglang.srt.function_call.glm4_moe_detector import GlmSpecialTokenConfig
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
-from sglang.srt.function_call.kimik3_format import THINK_CLOSE, strip_response_markers
+from sglang.srt.function_call.kimik3_format import (
+    CALL_CLOSE,
+    THINK_CLOSE,
+    TOOLS_CLOSE,
+    strip_response_markers,
+)
 from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
     hoist_json_schema_defs,
@@ -2051,6 +2057,21 @@ class OpenAIServingChat(OpenAIServingBase):
                     answer_json_schema is None or forced_call_replaces_format
                 ):
                     tool_call_stop = parser.detector.eot_token
+                    if (
+                        isinstance(parser.detector, KimiK3Detector)
+                        and tool_call_constraint is not None
+                        and tool_call_constraint[0] == "structural_tag"
+                    ):
+                        # The grammar closes the section right after a call, so
+                        # reasoning that quotes the closer does not end the turn;
+                        # unlike a stop string, the regex keeps the closer.
+                        tool_call_stop = None
+                        stop_regex = request.stop_regex or []
+                        if isinstance(stop_regex, str):
+                            stop_regex = [stop_regex]
+                        tools_end = re.escape(CALL_CLOSE + TOOLS_CLOSE)
+                        if tools_end not in stop_regex:
+                            request.stop_regex = [*stop_regex, tools_end]
             if (
                 tool_call_constraint is None
                 and not required_parsed_natively
