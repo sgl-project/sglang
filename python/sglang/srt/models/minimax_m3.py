@@ -30,6 +30,7 @@ from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     swiglu_oai_mxfp8,
     swiglu_oai_mxfp8_deepgemm,
 )
+from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.configs.model_config import (
     get_minimax_sparse_disable_value_layer_ids,
@@ -111,10 +112,6 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.deepseek_common.utils import (
-    quant_blocks_shared_experts_fusion,
-    tiny_router_gemm_max_tokens,
-)
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
     mxfp8_linear_scale_alias,
     remap_llm_compressor_nvfp4_expert,
@@ -136,6 +133,7 @@ from sglang.srt.utils import (
     is_npu,
     log_info_on_rank0,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -194,7 +192,7 @@ if _is_npu:
 
 _aiter = None
 _has_aiter_fused_qknorm = False
-if _is_hip and envs.SGLANG_USE_AITER.get():
+if use_aiter():
     try:
         import aiter as _aiter
 
@@ -2125,7 +2123,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
                 "Shared and routed experts may use different quantization formats "
                 "in mixed-precision checkpoints."
             )
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "
