@@ -212,3 +212,30 @@ def test_mask_kept_when_not_block_diagonal(flatten_batch, cu, s):
     cu_seqlens = torch.tensor(cu, dtype=torch.int32)
 
     assert backend._maskless_seq_lens(s=s, bsz=1, cu_seqlens=cu_seqlens) is None
+
+
+def test_per_sequence_sdpa_reads_prepared_host_bounds(monkeypatch):
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=True,
+    )
+    cu = [0, 5, 12, 20]
+    metadata = vision.prepare_vision_attention_metadata(
+        torch.tensor(cu, dtype=torch.int32),
+        torch.device("cpu"),
+        actual_seq_lengths_cpu=cu[1:],
+    )
+    q, k, v = _sdpa_qkv(cu[-1])
+    expected = backend(q=q, k=k, v=v, bsz=1, cu_seqlens=metadata.cu_seqlens)
+
+    def device_read(tensor):
+        raise AssertionError("the bounds were read from the tensor")
+
+    monkeypatch.setattr(torch.Tensor, "tolist", device_read)
+    actual = backend(
+        q=q, k=k, v=v, bsz=1, cu_seqlens=metadata.cu_seqlens, forward_metadata=metadata
+    )
+
+    assert torch.equal(actual, expected)

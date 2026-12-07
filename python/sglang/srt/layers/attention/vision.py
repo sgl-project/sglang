@@ -383,7 +383,11 @@ class VisionSdpaAttention(nn.Module):
         return self._generate_mask_cache(s, flatten_batch, cu_seqlens_tuple)
 
     def _maskless_seq_lens(
-        self, s: int, bsz: int, cu_seqlens: Optional[torch.Tensor]
+        self,
+        s: int,
+        bsz: int,
+        cu_seqlens: Optional[torch.Tensor],
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> Optional[List[int]]:
         """Per-sequence lengths when the patch mask would be all-True or block-diagonal,
         so one unmasked SDPA per sequence is equivalent; None when the mask is needed.
@@ -395,7 +399,15 @@ class VisionSdpaAttention(nn.Module):
             or self.num_kv_heads != self.num_heads
         ):
             return None
-        cu = cu_seqlens.tolist()
+        if (
+            forward_metadata is not None
+            and forward_metadata.cu_seqlens is cu_seqlens
+            and forward_metadata.actual_seq_lengths_cpu is not None
+        ):
+            # bounds the caller already read to the host, so no device sync per layer
+            cu = [0, *forward_metadata.actual_seq_lengths_cpu]
+        else:
+            cu = cu_seqlens.tolist()
         if cu[0] != 0 or cu[-1] != s or (len(cu) > 2 and not self.flatten_batch):
             return None
         seq_lens = [end - start for start, end in zip(cu[:-1], cu[1:]) if end > start]
@@ -455,7 +467,12 @@ class VisionSdpaAttention(nn.Module):
 
         # A mask, even an all-True one, keeps SDPA off its flash kernels.
         if attention_mask is None:
-            seq_lens = self._maskless_seq_lens(s=s, bsz=bsz, cu_seqlens=cu_seqlens)
+            seq_lens = self._maskless_seq_lens(
+                s=s,
+                bsz=bsz,
+                cu_seqlens=cu_seqlens,
+                forward_metadata=kwargs.get("forward_metadata"),
+            )
             if seq_lens is not None:
                 return self._sdpa_per_sequence(q=q, k=k, v=v, seq_lens=seq_lens)
 
@@ -1557,11 +1574,11 @@ class VisionAttention(nn.Module):
             sin = rotary_pos_emb_sin
 
         if cos is not None and sin is not None:
-            original_q_shape = q.shape
-            original_k_shape = k.shape
-            # 3-D q/k are already [total_tokens, head, head_size]; views would only add host time
-            needs_view = q.dim() != 3
-            if needs_view:
+            # The QKV-parallel projection already shaped q/k as
+            # [total_tokens, head, head_size]; only the other layout needs views.
+            if not self.use_qkv_parallel:
+                original_q_shape = q.shape
+                original_k_shape = k.shape
                 q = q.view(-1, head, self.head_size)
                 k = k.view(-1, kv_head, self.head_size)
 
@@ -1582,7 +1599,7 @@ class VisionAttention(nn.Module):
                 else apply_rotary_pos_emb
             )
             q, k = rotary_fn(q, k, cos, sin)
-            if needs_view:
+            if not self.use_qkv_parallel:
                 q = q.view(original_q_shape)
                 k = k.view(original_k_shape)
 
