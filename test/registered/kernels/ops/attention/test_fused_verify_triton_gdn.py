@@ -397,13 +397,11 @@ def test_verify_scratch_pitch_uses_allocated_steps():
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
 def test_fused_recurrent_update_strided_state_pool():
-    """A state pool whose slots are strided apart is read and updated in
-    place, with the outputs and states of a contiguous pool of the same values."""
+    """A strided state pool is updated in place and matches a contiguous pool."""
     from sglang.srt.mem_cache.kv.decl import TensorPartDecl
     from sglang.srt.mem_cache.kv.layout.state import state_entry_layout
 
-    # Jet-Nemotron-2B jet geometry, as JetNemotronConfig.mamba2_cache_params
-    # builds it: num_heads 12, head_dim 96, expand_v 2, conv_size 4.
+    # Jet-Nemotron-2B, as JetNemotronConfig.mamba2_cache_params builds it.
     H, K = 12, 96
     V = 2 * K
     conv_shape = (H * V + 2 * H * K, 4 - 1)
@@ -438,14 +436,12 @@ def test_fused_recurrent_update_strided_state_pool():
         num_slots, *temporal_shape, dtype=torch.float32, device="cuda"
     )
 
-    # The pool under test really is a strided unified-memory view: a wider
-    # slot pitch than one packed slot, with each slot's block contiguous.
+    # Slots strided apart, each slot's block contiguous.
     assert not strided_pool.is_contiguous()
     assert strided_pool.stride(0) > H * V * K
     assert strided_pool[0].is_contiguous()
 
-    # Random (non-zero) initial state, so the kernel must read the strided
-    # pool as well as write it back.
+    # A non-zero initial state, so the kernel must also read the pool.
     torch.manual_seed(20261127)
     init_state = torch.randn(
         len(slots), *temporal_shape, dtype=torch.float32, device="cuda"
@@ -499,14 +495,13 @@ def test_fused_recurrent_update_strided_state_pool():
         }
         other_slots = [s for s in range(num_slots) if s not in slots.tolist()]
 
-        # Same inputs for both pools, so any difference is the pool layout.
         torch.manual_seed(100 + step)
         out_strided = run_step(strided_pool, lens)
         torch.manual_seed(100 + step)
         out_contiguous = run_step(contiguous_pool, lens)
 
         torch.testing.assert_close(out_strided, out_contiguous, rtol=1e-2, atol=1e-2)
-        # The update must have landed in the strided pool, not in a copy.
+        # Updated in place, not in a copy.
         assert not torch.equal(strided_pool[slots], strided_before[slots])
         torch.testing.assert_close(
             strided_pool[slots],
@@ -514,8 +509,7 @@ def test_fused_recurrent_update_strided_state_pool():
             rtol=1e-5,
             atol=1e-5,
         )
-        # Nothing else may change: other slots, other layers, and every other
-        # byte of the arena.
+        # Nothing else in the arena changes.
         assert torch.equal(strided_pool[other_slots], strided_before[other_slots])
         assert torch.equal(contiguous_pool[other_slots], contiguous_before[other_slots])
         for other, before in other_layers_before.items():

@@ -1182,8 +1182,8 @@ def fused_recurrent_gated_delta_rule_update_fwd(
 
 class FusedRecurrentUpdateFunction(torch.autograd.Function):
     @staticmethod
-    # The kernel steps initial_state_source's slots by its stride(0), so a
-    # strided (unified-memory) pool is read and updated in place.
+    # The kernel steps initial_state_source's slots by stride(0) and updates
+    # them in place, so a strided pool is passed through as is.
     @input_guard(keep_strides=("initial_state_source",))
     def forward(
         ctx,
@@ -1281,7 +1281,6 @@ def fused_recurrent_gated_delta_rule_update(
     if beta is None:
         beta = torch.ones_like(q[..., 0])
     if initial_state_source is not None and not has_packed_slots(initial_state_source):
-        # The kernel addresses a slot's [H, V, K] block as packed.
         if not disable_state_update:
             raise ValueError(
                 "initial_state_source is updated in place, so each slot's state "
