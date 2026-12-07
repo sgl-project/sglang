@@ -107,7 +107,36 @@ class TestSelection:
         assert chosen.name == "safetensors"
 
 
+def test_upload_initialization_failure_reaches_consumer(tmp_path, monkeypatch):
+    path = tmp_path / "shard"
+    path.touch()
+    load = object.__new__(pinned_parallel._FileLoad)
+    load.path = str(path)
+    pool = pinned_parallel._UploadPool(torch.device("cuda"))
+
+    def unavailable(**kwargs):
+        raise RuntimeError("stream unavailable")
+
+    monkeypatch.setattr(torch.cuda, "Stream", unavailable)
+    try:
+        pool.submit(load, [pinned_parallel._Piece(0, 1, ())])
+        with pytest.raises(RuntimeError, match="stream unavailable"):
+            pool.finish(load)
+    finally:
+        pool.close()
+
+
 class TestPinnedReadPlan:
+    def test_oversized_shard_is_streamed_without_device_lookahead(self):
+        from collections import deque
+
+        spec = pinned_parallel._TensorSpec("a", torch.uint8, (32,), 0, 32)
+        upcoming = deque([("large", ([spec], [])), ("next", ([], []))])
+        pending = deque()
+        PinnedParallelReader._admit(None, upcoming, pending, None, budget=16)
+        assert list(pending) == [("large", None)]
+        assert upcoming[0][0] == "next"
+
     def test_pieces_cover_each_selected_byte_once_and_nothing_else(self, monkeypatch):
         """Tensors are filled from pieces by offset, so a gap or an overlap in
         the plan would leave bytes unwritten or written twice without an error."""
