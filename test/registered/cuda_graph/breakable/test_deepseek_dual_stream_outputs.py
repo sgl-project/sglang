@@ -6,12 +6,14 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.moe.topk import TopKOutputFormat
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.models import deepseek_v2
 from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-small")
 
 
 class DualStreamOperand:
@@ -21,6 +23,7 @@ class DualStreamOperand:
 
     def __init__(self, replicated):
         self.layer_id = 0
+        self.moe_runner_backend = MoeRunnerBackend.FLASHINFER_TRTLLM
         self._shared_expert_tp1 = replicated
         self.alt_stream = torch.cuda.Stream()
         self.num_fused_shared_experts = 0
@@ -28,7 +31,11 @@ class DualStreamOperand:
         self.shared_experts = object()
         self.is_hash = False
         self.gate = SimpleNamespace(e_score_correction_bias_vl=None)
+        self.topk = SimpleNamespace(
+            topk_config=SimpleNamespace(output_format=TopKOutputFormat.BYPASSED)
+        )
         self.experts = SimpleNamespace(
+            runner_backend=MoeRunnerBackend.FLASHINFER_TRTLLM,
             use_flashinfer_trtllm_moe=True,
             quant_method=None,
             should_fuse_routed_scaling_factor_in_topk=False,
@@ -70,14 +77,11 @@ class TestDualStreamOutputs(CustomTestCase):
                     ),
                     patch.object(
                         deepseek_v2,
-                        "get_moe_runner_backend",
-                        return_value=SimpleNamespace(is_flashinfer_trtllm=lambda: True),
-                    ),
-                    patch.object(
-                        deepseek_v2,
                         "get_exec",
                         return_value=SimpleNamespace(
-                            moe=SimpleNamespace(enable_eplb=False)
+                            moe=SimpleNamespace(
+                                enable_eplb=False, ep_dispatch_algorithm="static"
+                            )
                         ),
                     ),
                     patch.object(

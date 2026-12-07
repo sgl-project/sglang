@@ -2,25 +2,28 @@
 folded batch and the paths that consume it. CPU only."""
 
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.kernels.ops.attention.dsv4_attn_metadata_kernels import (
+from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
-from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     DeepseekV4AttnBackend,
     DSV4AttnMetadata,
+    late_layer_whole_extend,
 )
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.mm_utils import pad_mm_tokens
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.mem_cache.dsv41_request_window import window_layout
 from sglang.srt.model_executor.cuda_graph_config import (
-    Backend,
     CudaGraphConfig,
     PhaseConfig,
 )
@@ -30,20 +33,20 @@ from sglang.srt.model_executor.encoder_swa_replay import (
     drop_folded_rows,
     folded_replay_rows,
 )
-from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
-    ForwardBatch,
-    ForwardMode,
-)
-from sglang.srt.runtime_context import get_context, get_parallel, override_platform
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
-_ENV_GATE = "sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate"
+# The fake request window's zero row: past every slot the fixtures use.
+_ZERO_ROW = 64 * 2 * SWA_WINDOW
+
 MAX_CTX = 1024
 
 
@@ -85,6 +88,7 @@ class _Fixture:
             reqs=reqs,
             encoder_swa_reset=[True] * len(REQS),
             req_pool_indices=torch.tensor([s for s, _, _ in REQS]),
+            req_pool_indices_cpu=torch.tensor([s for s, _, _ in REQS]),
             prefix_lens=[p for _, p, _ in REQS],
             extend_lens=[n for _, _, n in REQS],
             extend_num_tokens=self.extend_num_tokens,
@@ -135,7 +139,7 @@ def _backend(fx):
     backend.model_runner = SimpleNamespace(spec_algorithm=SpeculativeAlgorithm.NONE)
     backend.cuda_int32_kwargs = {"dtype": torch.int32, "device": "cpu"}
     backend.token_to_kv_pool = SimpleNamespace(
-        request_window=SimpleNamespace(capacity=2 * SWA_WINDOW)
+        request_window=SimpleNamespace(capacity=2 * SWA_WINDOW, zero_row=_ZERO_ROW)
     )
     backend.req_to_token_pool = SimpleNamespace(req_to_token=fx.req_to_token)
     backend.online_c128_mtp = SimpleNamespace(prepare_forward=lambda *_, **__: 0)
@@ -155,6 +159,58 @@ def _build_metadata(fx, forward_batch, *, use_prefill_cuda_graph=False):
 
 
 class TestFoldedExtendRows(CustomTestCase):
+    def test_image_prefix_hit_reembeds_replay_rows_at_absolute_offsets(self):
+        fx = _Fixture()
+        embedding = torch.nn.Embedding(5000, 3)
+        image_id = 42
+        mm_inputs = [None]
+        expected = []
+        scheduled_ids = []
+        for i, ((slot, prefix, length), req) in enumerate(zip(REQS, fx.batch.reqs)):
+            ids = array("q", req.full_untruncated_fill_ids)
+            full_embeddings = embedding(torch.tensor(ids)).detach()
+            if i:
+                # The long hit begins replay inside an image; the short hit
+                # replays both text and image rows from the start of the prompt.
+                start, end = (380, 530) if i == 1 else (8, 75)
+                features = torch.arange((end - start + 1) * 3).reshape(-1, 3).float()
+                item = MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    hash=i,
+                    offsets=[(start, end)],
+                    precomputed_embeddings=features,
+                )
+                item.set_pad_value()
+                mm = MultimodalInputs(mm_items=[item], im_token_id=image_id)
+                mm_inputs.append(mm)
+                ids[start : end + 1] = array("q", [image_id] * len(features))
+                ids = pad_mm_tokens(ids, mm)
+                full_embeddings[start : end + 1] = features
+            req.full_untruncated_fill_ids = ids
+            scheduled_ids.extend(ids[prefix : prefix + length])
+            expected.append(full_embeddings[max(0, prefix - 128) : prefix + length])
+        fx.batch.input_ids = torch.tensor(scheduled_ids)
+        fx.batch.multimodal_inputs = mm_inputs
+        original_ids = fx.batch.input_ids.clone()
+        folded = _fold_batch(batch=fx.batch, runner=fx.runner, rows=HITS)
+        fb = SimpleNamespace(
+            mm_inputs=folded.batch.multimodal_inputs,
+            extend_prefix_lens_cpu=folded.batch.prefix_lens,
+            extend_seq_lens_cpu=folded.batch.extend_lens,
+            mm_input_embeds=None,
+        )
+        model = SimpleNamespace(
+            get_input_embeddings=lambda: embedding,
+            get_image_feature=MagicMock(side_effect=AssertionError("cached features")),
+        )
+        actual = DeepseekV4ForCausalLM._prepare_mm_embeddings(
+            model, folded.batch.input_ids, fb
+        )
+        torch.testing.assert_close(actual, torch.cat(expected))
+        torch.testing.assert_close(fx.batch.input_ids, original_ids)
+        self.assertIs(fb.mm_inputs, mm_inputs)
+        model.get_image_feature.assert_not_called()
+
     def test_mixed_hit_and_miss_fold_maps_every_row(self):
         """Hits extend from their replay start into their cached KV slots; every
         per-row view (tokens, KV slots, window floor, logprob range, hidden rows)
@@ -187,7 +243,8 @@ class TestFoldedExtendRows(CustomTestCase):
         ]
         self.assertEqual(sum(logprob_rows), fx.batch.global_num_tokens_for_logprob[0])
         # Full hidden states of the folded forward reduce to the scheduled rows.
-        out = SimpleNamespace(
+        out = LogitsProcessorOutput(
+            next_token_logits=None,
             hidden_states=fb.input_ids[:, None].float(),
             hidden_states_token_indices=None,
         )
@@ -243,6 +300,7 @@ class TestFoldWithDecoderSwaTail(CustomTestCase):
         expected = window_layout(
             req,
             tail.positions,
+            zero_row=_ZERO_ROW,
             capacity=2 * SWA_WINDOW,
             floor=floor,
             num_groups=3,
@@ -277,17 +335,19 @@ class TestFoldWithDecoderSwaTail(CustomTestCase):
         replayed rows."""
         fx = _Fixture()
         fb = fx.folded.batch
-        token_indices, _, _ = late_layer_tail_layout(
+        token_indices, tail_lens, _ = late_layer_tail_layout(
             extend_lens_cpu=list(fb.extend_lens),
             seq_lens_cpu=fx.folded_seq_lens(),
             tail_len=SWA_WINDOW,
             device=torch.device("cpu"),
         )
-        out = SimpleNamespace(
+        self.assertEqual(tail_lens, [40, 128, 84])
+        out = LogitsProcessorOutput(
+            next_token_logits=None,
             hidden_states=fb.input_ids[token_indices][:, None].float(),
             hidden_states_token_indices=token_indices,
         )
-        drop_folded_rows(logits_output=out, folded=fx.folded)
+        drop_folded_rows(logits_output=out, folded=fx.folded, tail_lens=tail_lens)
 
         # Kept: all 40 miss rows, the hit's 30 new rows, the small hit's 20.
         expected = torch.cat(
@@ -296,6 +356,42 @@ class TestFoldWithDecoderSwaTail(CustomTestCase):
         torch.testing.assert_close(out.hidden_states_token_indices, expected)
         torch.testing.assert_close(
             out.hidden_states, fx.batch.input_ids[expected][:, None].float()
+        )
+
+    def test_prompt_logprob_reader_keeps_its_whole_tail(self):
+        """A prompt-logprob reader's tail is its whole folded extend, replay rows included."""
+        fx = _Fixture()
+        fx.batch.extend_logprob_start_lens = [40, 10, 5]
+        folded = _fold_batch(batch=fx.batch, runner=fx.runner, rows=HITS)
+        fb = folded.batch
+        whole = late_layer_whole_extend(
+            SimpleNamespace(
+                extend_seq_lens_cpu=list(fb.extend_lens),
+                extend_logprob_start_lens_cpu=fb.extend_logprob_start_lens,
+                return_logprob=True,
+                capture_hidden_mode=CaptureHiddenMode.LAST,
+            ),
+            dspark=True,
+        )
+        self.assertEqual(whole, [False, True, True])
+        token_indices, tail_lens, _ = late_layer_tail_layout(
+            extend_lens_cpu=list(fb.extend_lens),
+            seq_lens_cpu=fx.folded_seq_lens(),
+            tail_len=SWA_WINDOW,
+            device=torch.device("cpu"),
+            whole_extend=whole,
+        )
+        self.assertEqual(tail_lens, [40, 158, 84])
+        out = LogitsProcessorOutput(
+            next_token_logits=None,
+            hidden_states=fb.input_ids[token_indices][:, None].float(),
+            hidden_states_token_indices=token_indices,
+        )
+        drop_folded_rows(logits_output=out, folded=folded, tail_lens=tail_lens)
+
+        torch.testing.assert_close(out.hidden_states_token_indices, torch.arange(90))
+        torch.testing.assert_close(
+            out.hidden_states, fx.batch.input_ids[:, None].float()
         )
 
 
@@ -437,42 +533,6 @@ class TestFoldedReplayUnderPrefillGraph(CustomTestCase):
         torch.testing.assert_close(raw, fb.out_cache_loc)
 
 
-class TestEncoderReplayPrefillGraphGate(CustomTestCase):
-    def _validate(self, prefill_backend):
-        args = ServerArgs(
-            model_path="local-deepseek-v41",
-            attention_backend="dsv4",
-            enable_encoder_swa_bounded_replay=True,
-            enable_decoder_swa_bounded_replay=False,
-            cuda_graph_config=CudaGraphConfig(
-                prefill=PhaseConfig(backend=prefill_backend)
-            ),
-        )
-        args._model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="deepseek_v41")
-        )
-        with patch(f"{_ENV_GATE}.is_unified_kv_triton", return_value=False):
-            deepseek_v4_hook.validate_deepseek_v41_features(args)
-
-    @override_platform(is_cuda=True, is_hip=False)
-    def test_cuda_accepts_only_the_breakable_prefill_graph(self):
-        self._validate(Backend.BREAKABLE)
-        for backend in (Backend.FULL, Backend.TC_PIECEWISE):
-            with (
-                self.subTest(backend=backend),
-                self.assertRaisesRegex(ValueError, "other than breakable"),
-            ):
-                self._validate(backend)
-
-    @override_platform(is_cuda=False, is_hip=True)
-    def test_rocm_rejects_the_prefill_graph(self):
-        with (
-            patch.object(deepseek_v4_hook, "is_gfx95_supported", return_value=True),
-            self.assertRaisesRegex(ValueError, "prefill CUDA graph on ROCm"),
-        ):
-            self._validate(Backend.BREAKABLE)
-
-
 class TestFoldMlpSync(CustomTestCase):
     """Pure TP that still syncs the MLP (e.g. TP4 with --moe-dense-tp-size 1)."""
 
@@ -540,7 +600,8 @@ class TestFoldMlpSync(CustomTestCase):
         torch.testing.assert_close(fb.input_ids[:282], fx.folded.batch.input_ids)
         self.assertEqual(fb.global_num_tokens_for_logprob_cpu, [17])
         # Hidden states of the padded forward still reduce to the scheduled rows.
-        out = SimpleNamespace(
+        out = LogitsProcessorOutput(
+            next_token_logits=None,
             hidden_states=fb.input_ids[:, None].float(),
             hidden_states_token_indices=None,
         )
@@ -603,82 +664,6 @@ class TestFoldMlpSync(CustomTestCase):
         )
         # One sampled row per replayed request, as the scheduler would count it.
         self.assertEqual(fb.global_num_tokens_for_logprob_cpu, [2])
-
-
-class _PastEncoderReplayChecks(Exception):
-    """Validation read a field the encoder replay checks do not need."""
-
-
-class _View(SimpleNamespace):
-    def __getattr__(self, name):
-        raise _PastEncoderReplayChecks(name)
-
-
-class TestEncoderReplayChunkFloor(CustomTestCase):
-    def _validate(self, chunked_prefill_size):
-        view = _View(
-            enable_encoder_swa_bounded_replay=True,
-            max_running_requests=8,
-            chunked_prefill_size=chunked_prefill_size,
-            page_size=256,
-        )
-        with patch.object(deepseek_v4_hook, "resolving_view", return_value=view):
-            deepseek_v4_hook.validate_deepseek_v41_encoder_replay_budget(object())
-
-    def test_chunk_holds_the_replay_rows_and_a_page(self):
-        self._validate(384)
-        with self.assertRaisesRegex(ValueError, "at least 384 chunked prefill"):
-            self._validate(383)
-
-
-class TestEncoderReplayDpStartupCheck(CustomTestCase):
-    """ROCm replays hits in a forward of their own, so it must refuse attention DP."""
-
-    def _validate(self, *, is_hip, attn_dp_size):
-        from sglang.srt.arg_groups import deepseek_v4_hook
-        from sglang.srt.model_executor.cuda_graph_config import Backend
-        from sglang.srt.runtime_context import override_platform
-
-        view = _View(
-            dsv4_attn_backend="dsv4",
-            cuda_graph_config=SimpleNamespace(
-                prefill=SimpleNamespace(backend=Backend.DISABLED)
-            ),
-            enable_encoder_swa_bounded_replay=True,
-            attn_cp_size=1,
-            attn_dp_size=attn_dp_size,
-            ep_join_mode=None,
-            enable_unified_cache_external_linker=False,
-            enable_unified_memory=False,
-            disaggregation_mode="null",
-            enable_mixed_chunk=False,
-            enable_lora=False,
-            enable_session_radix_cache=False,
-        )
-        model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="deepseek_v41")
-        )
-        with (
-            override_platform(
-                is_cuda=not is_hip, is_hip=is_hip, is_npu=False, is_musa=False
-            ),
-            patch.object(deepseek_v4_hook, "is_gfx95_supported", return_value=True),
-            patch.object(deepseek_v4_hook, "resolving_view", return_value=view),
-            patch.object(
-                deepseek_v4_hook, "model_config_of", return_value=model_config
-            ),
-        ):
-            deepseek_v4_hook.validate_deepseek_v41_features(object())
-
-    def test_rocm_rejects_attention_dp(self):
-        with self.assertRaisesRegex(ValueError, "DP attention on ROCm"):
-            self._validate(is_hip=True, attn_dp_size=4)
-
-    def test_rocm_without_dp_and_cuda_with_dp_pass(self):
-        for is_hip, attn_dp_size in ((True, 1), (False, 4)):
-            with self.subTest(is_hip=is_hip, attn_dp_size=attn_dp_size):
-                with self.assertRaises(_PastEncoderReplayChecks):
-                    self._validate(is_hip=is_hip, attn_dp_size=attn_dp_size)
 
 
 if __name__ == "__main__":

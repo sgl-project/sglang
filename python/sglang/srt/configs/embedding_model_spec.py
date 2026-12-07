@@ -1,20 +1,32 @@
-"""Embedding-model capabilities resolved from model architecture and server intent.
+"""Embedding capabilities resolved from checkpoint configuration and server intent.
 
 This module is deliberately declarative.  Server-argument resolution, model
 implementations, documentation, and benchmarks can consume the same contract
 without each reimplementing a partial list of embedding architectures.
+Rerank input formatting is selected explicitly by the same resolved spec.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from sglang.srt.configs.nemotron35_reranker import is_nemotron35_reranker_config
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
 
 
 class EmbeddingTask(str, Enum):
     NONE = "none"
     EMBED = "embed"
     CLASSIFY = "classify"
+    TOKEN_CLASSIFY = "token_classify"
+
+
+class RerankInputFormat(str, Enum):
+    DEFAULT = "default"
+    QUERY_DOCUMENT_CHAT = "query_document_chat"
 
 
 class PoolingStrategy(str, Enum):
@@ -83,6 +95,10 @@ class EmbeddingModelSpec:
     safe_disable_radix_cache: bool = False
     safe_disable_chunked_prefill: bool = False
     safe_disable_kv_cache: bool = False
+    rerank_input_format: RerankInputFormat = RerankInputFormat.DEFAULT
+    # Every attention layer is AttentionType.ENCODER_ONLY; with
+    # safe_disable_kv_cache, the FA prefill backend runs without a KV pool.
+    encoder_only_attention: bool = False
 
     @property
     def bcg_eligibility(self) -> BCGEligibility:
@@ -97,6 +113,7 @@ class EmbeddingModelSpec:
 
         return {
             "family": self.family,
+            "rerank_input_format": self.rerank_input_format.value,
             "task": self.task.value,
             "execution": self.execution.value,
             "attention": self.attention.value,
@@ -113,6 +130,7 @@ class EmbeddingModelSpec:
             "safe_disable_kv_cache": self.safe_disable_kv_cache,
             "safe_disable_radix_cache": self.safe_disable_radix_cache,
             "safe_disable_chunked_prefill": self.safe_disable_chunked_prefill,
+            "encoder_only_attention": self.encoder_only_attention,
         }
 
 
@@ -149,33 +167,6 @@ _CLASSIFICATION_ARCHITECTURES = {
     "Qwen3ForSequenceClassification",
     "XLMRobertaForSequenceClassification",
 }
-
-
-def embedding_support_matrix() -> list[dict[str, Any]]:
-    """Return registry-backed rows for docs, tooling, and CI coverage checks.
-
-    Entries describe architecture-level guarantees.  Runtime-only properties,
-    such as the available Matryoshka dimensions and captured BCG sizes, belong
-    to :func:`resolved_embedding_plan`.
-    """
-
-    rows = []
-    for architecture, (family, execution, pooling) in _EMBEDDING_ARCHITECTURES.items():
-        spec = _native_embedding_spec(family, execution, pooling)
-        rows.append({"architecture": architecture, **spec.as_dict()})
-    rows.append(
-        {
-            "architecture": "Gemma3TextModel (use_bidirectional_attention=true)",
-            **_embedding_gemma_spec().as_dict(),
-        }
-    )
-    rows.append(
-        {
-            "architecture": "EmbeddingGemma2Model",
-            **_embedding_gemma2_spec().as_dict(),
-        }
-    )
-    return rows
 
 
 def _embedding_gemma2_spec() -> EmbeddingModelSpec:
@@ -223,6 +214,30 @@ def _embedding_gemma_spec() -> EmbeddingModelSpec:
     )
 
 
+def _embedding_nemotron3_spec() -> EmbeddingModelSpec:
+    return EmbeddingModelSpec(
+        family="embedding_nemotron3",
+        task=EmbeddingTask.EMBED,
+        execution=EmbeddingExecution.ENCODER_ONLY,
+        attention=AttentionPattern.BIDIRECTIONAL,
+        pooling=PoolingStrategy.MEAN,
+        normalize=True,
+        postprocessor="model_defined",
+        tokenizer_special_tokens="model_default",
+        supports_dimensions=False,
+        supports_token_embeddings=False,
+        supports_multimodal=False,
+        requires_embedding_flag=False,
+        auto_enable_embedding=True,
+        bidirectional_attention=True,
+        bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        safe_disable_radix_cache=True,
+        safe_disable_chunked_prefill=True,
+        safe_disable_kv_cache=True,
+        encoder_only_attention=True,
+    )
+
+
 def _native_embedding_spec(
     family: str, execution: EmbeddingExecution, pooling: PoolingStrategy
 ) -> EmbeddingModelSpec:
@@ -245,6 +260,28 @@ def _native_embedding_spec(
         requires_embedding_flag=False,
         auto_enable_embedding=True,
         bidirectional_attention=execution != EmbeddingExecution.DECODER_POOLING,
+        bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+    )
+
+
+def _classification_spec(
+    *, family: str, task: EmbeddingTask, requires_embedding_flag: bool
+) -> EmbeddingModelSpec:
+    return EmbeddingModelSpec(
+        family=family,
+        task=task,
+        execution=EmbeddingExecution.CLASSIFICATION,
+        attention=AttentionPattern.NONE,
+        pooling=PoolingStrategy.MODEL_DEFINED,
+        normalize=False,
+        postprocessor="model_defined",
+        tokenizer_special_tokens="model_default",
+        supports_dimensions=False,
+        supports_token_embeddings=False,
+        supports_multimodal=False,
+        requires_embedding_flag=requires_embedding_flag,
+        auto_enable_embedding=False,
+        bidirectional_attention=False,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
     )
 
@@ -295,8 +332,9 @@ def resolve_embedding_model_spec(
     *,
     is_embedding_requested: bool,
     is_embedding_gemma: bool,
+    hf_config: "PretrainedConfig | None" = None,
 ) -> EmbeddingModelSpec:
-    """Resolve a conservative embedding capability description.
+    """Resolve capabilities from architecture, optional checkpoint config and intent.
 
     Unknown architectures remain ``NONE`` unless the caller explicitly asks
     for embedding mode.  This preserves today's CausalLM behavior while
@@ -311,28 +349,57 @@ def resolve_embedding_model_spec(
     if is_embedding_gemma:
         return _embedding_gemma_spec()
 
-    if architecture_set & _CLASSIFICATION_ARCHITECTURES:
+    if (
+        "Mistral3ForSequenceClassification" in architecture_set
+        and hf_config is not None
+        and is_nemotron35_reranker_config(hf_config.to_dict())
+    ):
         return EmbeddingModelSpec(
-            family="sequence_classification",
+            family="mistral3_reranker",
             task=EmbeddingTask.CLASSIFY,
-            execution=EmbeddingExecution.CLASSIFICATION,
-            attention=AttentionPattern.NONE,
-            pooling=PoolingStrategy.MODEL_DEFINED,
+            execution=EmbeddingExecution.MULTIMODAL,
+            attention=AttentionPattern.BIDIRECTIONAL,
+            pooling=PoolingStrategy.MEAN,
             normalize=False,
             postprocessor="model_defined",
             tokenizer_special_tokens="model_default",
             supports_dimensions=False,
             supports_token_embeddings=False,
-            supports_multimodal=False,
+            supports_multimodal=True,
             requires_embedding_flag=False,
-            auto_enable_embedding=False,
-            bidirectional_attention=False,
+            auto_enable_embedding=True,
+            bidirectional_attention=True,
             bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+            safe_disable_radix_cache=True,
+            safe_disable_chunked_prefill=True,
+            rerank_input_format=RerankInputFormat.QUERY_DOCUMENT_CHAT,
+        )
+
+    if "EmbeddingNemotron3Model" in architecture_set:
+        return _embedding_nemotron3_spec()
+
+    if architecture_set & _CLASSIFICATION_ARCHITECTURES:
+        return _classification_spec(
+            family="sequence_classification",
+            task=EmbeddingTask.CLASSIFY,
+            requires_embedding_flag=False,
         )
 
     for architecture, (family, execution, pooling) in _EMBEDDING_ARCHITECTURES.items():
         if architecture in architecture_set:
             return _native_embedding_spec(family, execution, pooling)
+
+    # mixed declarations keep the non-token task
+    if architecture_set and all(
+        architecture.endswith("ForTokenClassification")
+        for architecture in architecture_set
+    ):
+        return _classification_spec(
+            family="token_classification",
+            task=EmbeddingTask.TOKEN_CLASSIFY,
+            # is_generation_model does not list these, so serving needs --is-embedding.
+            requires_embedding_flag=True,
+        )
 
     if is_embedding_requested:
         return EmbeddingModelSpec(

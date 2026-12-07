@@ -3,6 +3,7 @@
 import json
 
 from sglang.srt.arg_groups.model_override_base import model_config_of
+from sglang.srt.environ import envs
 
 _RSV_ARCHITECTURES = {
     "BailingMoELinearForCausalLM",
@@ -13,6 +14,7 @@ _RSV_ARCHITECTURES = {
 }
 _AR_ARCHITECTURES = {
     "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
     "KimiK3LinearForCausalLM",
     "Qwen3ForCausalLM",
     "Qwen3ForSequenceClassification",
@@ -27,6 +29,8 @@ _AR_ARCHITECTURES = {
 
 def model_boundary_reduction(config):
     """One default for a model's dense and MoE layers, including its MTP."""
+    if getattr(config, "model_type", None) in ("deepseek_v4", "deepseek_v41"):
+        return "rs+rsv" if envs.SGLANG_DP_USE_REDUCE_SCATTER.get() else "rsv"
     architectures = set(getattr(config, "architectures", None) or ())
     if architectures & _RSV_ARCHITECTURES:
         return "rsv"
@@ -73,7 +77,7 @@ def resolve_boundary_reduction(view):
             and draft_path is not None
             and draft_path != view.model_path
         ):
-            from sglang.srt.utils.hf_transformers_utils import get_config
+            from sglang.srt.hf_transformers import get_config
 
             kwargs = {}
             if view.decrypted_draft_config_file:

@@ -28,8 +28,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Sequence
 
-from sglang.multimodal_gen.configs.pipeline_configs.base import ModelTaskType
 from sglang.multimodal_gen.configs.sample.sampling_params import normalize_quality
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.registry import (
     get_model_info,
     get_pipeline_config_classes,
@@ -60,17 +60,8 @@ class ToleranceConfig:
     @classmethod
     def load_profile(cls, all_tolerances: dict, profile_name: str) -> ToleranceConfig:
         """Load a specific tolerance profile from a dictionary of profiles."""
-        # Support both flat structure (backward compatibility) and profiled structure
-        if "e2e" in all_tolerances and not isinstance(all_tolerances["e2e"], dict):
-            tol_data = all_tolerances
-            actual_profile = "legacy/flat"
-        else:
-            tol_data = all_tolerances.get(
-                profile_name, all_tolerances.get("pr_test", {})
-            )
-            actual_profile = (
-                profile_name if profile_name in all_tolerances else "pr_test"
-            )
+        tol_data = all_tolerances.get(profile_name, all_tolerances.get("pr_test", {}))
+        actual_profile = profile_name if profile_name in all_tolerances else "pr_test"
 
         if not tol_data:
             raise ValueError(
@@ -136,11 +127,15 @@ class ScenarioConfig:
     # Anonymous-host budget caps; None skips the check (older baselines).
     load_peak_host_anon_mb: float | None = None
     runtime_peak_host_anon_mb: float | None = None
+    # sampled process memory includes dependency/allocator overhead as well as weights
+    host_anon_tolerance: float | None = None
     # Per-case override for the wall-clock tolerances (e2e, denoise and stage
     # timings) when a case's runtime is dominated by shared-runner host I/O
-    # rather than by the code under test. Memory guards keep the profile
+    # rather than by the code under test. VRAM guards keep the profile
     # tolerance -- they are what such a case actually protects.
     timing_tolerance: float | None = None
+    # auto-placement can trade resident weights for faster requests on this GPU
+    min_free_vram_mb: dict[str, float] | None = None
 
     @classmethod
     def from_dict(cls, cfg: dict[str, Any]) -> ScenarioConfig:
@@ -148,6 +143,9 @@ class ScenarioConfig:
             value = cfg.get(name)
             return float(value) if value is not None else None
 
+        floors = cfg.get("min_free_vram_mb")
+        if isinstance(floors, (int, float)):
+            floors = dict.fromkeys(("load", "warmup", "serving"), float(floors))
         return cls(
             stages_ms=cfg["stages_ms"],
             denoise_step_ms={int(k): v for k, v in cfg["denoise_step_ms"].items()},
@@ -163,7 +161,9 @@ class ScenarioConfig:
             runtime_peak_allocated_mb=optional_float("runtime_peak_allocated_mb"),
             load_peak_host_anon_mb=optional_float("load_peak_host_anon_mb"),
             runtime_peak_host_anon_mb=optional_float("runtime_peak_host_anon_mb"),
+            host_anon_tolerance=optional_float("host_anon_tolerance"),
             timing_tolerance=optional_float("timing_tolerance"),
+            min_free_vram_mb=floors,
         )
 
 
@@ -174,7 +174,6 @@ class BaselineConfig:
     scenarios: dict[str, ScenarioConfig]
     step_fractions: Sequence[float]
     tolerances: ToleranceConfig
-    improvement_threshold: float
 
     @classmethod
     def load(cls, path: Path) -> BaselineConfig:
@@ -187,7 +186,13 @@ class BaselineConfig:
         for prefix, overrides in data.get("runner_overrides", {}).items():
             if runner_name.startswith(prefix):
                 for name, metrics in overrides.items():
-                    data["scenarios"][name].update(metrics)
+                    scenario = data["scenarios"][name]
+                    for key, value in metrics.items():
+                        # merge per-stage/per-step maps so unlisted entries keep their guard
+                        if isinstance(value, dict):
+                            scenario[key] = {**scenario[key], **value}
+                        else:
+                            scenario[key] = value
                 print(f"--- Performance Runner Baseline: {prefix} ---")
                 break
 
@@ -200,15 +205,13 @@ class BaselineConfig:
         scenarios = {
             name: ScenarioConfig.from_dict(cfg)
             for name, cfg in data["scenarios"].items()
+            if set(cfg) != {"estimated_full_test_time_s"}
         }
 
         return cls(
             scenarios=scenarios,
             step_fractions=tuple(data["sampling"]["step_fractions"]),
             tolerances=tolerances,
-            improvement_threshold=data.get("improvement_reporting", {}).get(
-                "threshold", 0.2
-            ),
         )
 
     def update(self, path: Path):
@@ -220,6 +223,7 @@ class BaselineConfig:
             {
                 name: ScenarioConfig.from_dict(cfg)
                 for name, cfg in data["scenarios"].items()
+                if set(cfg) != {"estimated_full_test_time_s"}
             }
         )
         return self
@@ -299,7 +303,7 @@ class DiffusionSamplingParams:
 
     # inputs and conditioning
     prompt: str | None = None  # text prompt for generation
-    image_path: Path | str | None = None  # input image/video for editing (Path or URL)
+    image_path: Path | str | list[Path | str] | None = None  # local paths or URLs
 
     # duration
     seconds: int = 1  # for video: duration in seconds
@@ -327,6 +331,7 @@ class DiffusionSamplingParams:
     # Additional request-level parameters (e.g. enable_teacache, enable_upscaling, …)
     # merged directly into the OpenAI extra_body dict.
     extras: dict = field(default_factory=dict)
+    expect_rgba_layers: bool = False
 
 
 @dataclass(frozen=True)
@@ -341,16 +346,34 @@ class DiffusionTestCase:
     perf_repeat_requests: int = 1
     perf_warmup_requests: int = 0
     run_consistency_check: bool = True
+    # Sent first after the server warmup and checked against its own golden: the
+    # request that inherits whatever state the warmup leaves behind.
+    lead_sampling_params: DiffusionSamplingParams | None = None
     run_component_accuracy_check: bool = True
     run_models_api_check: bool = True
     expected_model_id: str | None = None
     run_t2v_input_reference_check: bool = True
+    min_input_first_frame_psnr: float | None = None
     run_lora_basic_api_check: bool = False
     run_lora_dynamic_load_check: bool = False
     run_lora_dynamic_switch_check: bool = False
     run_multi_lora_api_check: bool = False
     # Cached MiniMax goldens require its implicit-quality cache mode.
     pin_consistency_quality: bool = True
+    # GT-free checks against other requests to the same server, same seed: the
+    # output must match the request at this quality level ...
+    reference_quality: str | None = None
+    # ... and must change once the server's LoRA adapter is deactivated
+    run_lora_effect_check: bool = False
+
+    def lead_case(self) -> DiffusionTestCase:
+        """The lead request as a case named "<id>_lead" (its golden's name)."""
+        return replace(
+            self,
+            id=f"{self.id}_lead",
+            sampling_params=self.lead_sampling_params,
+            lead_sampling_params=None,
+        )
 
     def __post_init__(self) -> None:
         if self.perf_repeat_requests < 1:
@@ -441,6 +464,17 @@ class DiffusionTestCase:
                 f"{self.id}: run_multi_lora_api_check requires lora_path and second_lora_path"
             )
 
+        if self.run_lora_effect_check and not (has_startup_lora or has_dynamic_lora):
+            raise ValueError(
+                f"{self.id}: run_lora_effect_check requires lora_path or dynamic_lora_path"
+            )
+
+
+# per-key-frame bounds in 0-255 levels: lossless-tier drift is ~1 level, a
+# full-strength LoRA moves tens; the 4x gap keeps a dropped delta out of "match"
+OUTPUT_MATCH_MAX_MEAN_ABS_DIFF = 3.0
+OUTPUT_MATCH_MIN_PSNR = 30.0
+OUTPUT_CHANGE_MIN_MEAN_ABS_DIFF = 12.0
 
 _REALTIME_MODEL_COMMON_EXTRAS = {
     "seed": 42,
@@ -531,6 +565,39 @@ FLUX3_ACTION_CI_sampling_params = DiffusionSamplingParams(
 )
 
 
+# Praxis-1 first call of an episode: one frame per view and one pose8 row per arm, so
+# the server returns 21 command rows. The video guidance is the checkpoint default.
+PRAXIS_DROID_CI_sampling_params = DiffusionSamplingParams(
+    prompt="Put the red block in the bowl.",
+    extras={
+        "action_horizon": 21,
+        "action_dim": 13,
+        "state_dim": 8,
+        "image_height": 234,
+        "image_width": 416,
+        "camera_order": ("exterior", "wrist"),
+        "observation_rows": 1,
+        "state_row": [0.4, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0, 0.0],
+        "seed": 0,
+    },
+)
+
+PRAXIS_YAM_CI_sampling_params = DiffusionSamplingParams(
+    prompt="Pick up the pen from the center of the table, then place the pen in the bag",
+    extras={
+        "action_horizon": 21,
+        "action_dim": 26,
+        "state_dim": 16,
+        "image_height": 260,
+        "image_width": 416,
+        "camera_order": ("exterior", "wrist_left", "wrist_right"),
+        "observation_rows": 1,
+        "state_row": [0.4, 0.2, 0.35, 1.0, 0.0, 0.0, 0.0, 0.0] * 2,
+        "seed": 0,
+    },
+)
+
+
 def sample_step_indices(
     step_map: dict[int, float], fractions: Sequence[float]
 ) -> list[int]:
@@ -569,6 +636,14 @@ class PerformanceSummary:
     avg_frame_time_ms: float | None = None
     denoising_stages: set[str] = field(default_factory=set)
     load_time_ms: float | None = None
+    min_free_vram_by_gpu_mb: dict[str, list[float]] = field(default_factory=dict)
+
+    @property
+    def min_free_vram_mb(self) -> dict[str, float]:
+        return {
+            phase: min(samples)
+            for phase, samples in self.min_free_vram_by_gpu_mb.items()
+        }
 
     @staticmethod
     def from_req_perf_record(
@@ -747,6 +822,19 @@ TI2I_sampling_params = DiffusionSamplingParams(
     image_path=TI2I_QWEN_IMAGE_EDIT_INPUT,
 )
 
+MINIMAX_H3_IMAGE_T2I_sampling_params = DiffusionSamplingParams(
+    prompt="A quiet London street after rain, warm shop lights reflected on the pavement, detailed photograph",
+    output_size="2048x2048",
+    output_format="png",
+    extras={"num_inference_steps": 6, "seed": 42, "generator_device": "cpu"},
+)
+
+MINIMAX_H3_IMAGE_EDIT_sampling_params = replace(
+    MINIMAX_H3_IMAGE_T2I_sampling_params,
+    prompt="Keep the composition of <Picture 1> and convert it to a watercolor painting.",
+    image_path=TI2I_QWEN_IMAGE_EDIT_INPUT,
+)
+
 MULTI_IMAGE_TI2I_sampling_params = DiffusionSamplingParams(
     prompt="The magician bear is on the left, the alchemist bear is on the right, facing each other in the central park square.",
     image_path=[
@@ -770,6 +858,7 @@ MULTI_FRAME_I2I_sampling_params = DiffusionSamplingParams(
     num_frames=4,
     direct_url_test=True,
     output_format="png",
+    expect_rgba_layers=True,
 )
 
 T2V_PROMPT = "A curious raccoon"
@@ -879,6 +968,13 @@ SANA_WM_TI2V_CI_sampling_params = DiffusionSamplingParams(
     extras={"num_inference_steps": 12, "seed": 0, "guidance_scale": 4.5},
 )
 
+LINGBOT_VIDEO_TI2V_CI_sampling_params = replace(
+    LINGBOT_VIDEO_T2V_CI_sampling_params,
+    image_path="https://raw.githubusercontent.com/Robbyant/lingbot-video/dd5c231e793406c6a8893e9e4307008a9c2adfe4/assets/cases/ti2v/example_4/first_frame.png",
+    output_size="320x192",
+    direct_url_test=True,
+)
+
 LONGLIVE2_T2V_CI_sampling_params = replace(
     REALTIME_MODEL_sampling_params,
     image_path=None,
@@ -899,15 +995,6 @@ LONGLIVE2_I2V_CI_sampling_params = replace(
     realtime_perf_thresholds={},
     realtime_perf_ignore_initial_chunks=0,
     extras=dict(_REALTIME_MODEL_COMMON_EXTRAS),
-)
-
-TURBOWAN_I2V_sampling_params = DiffusionSamplingParams(
-    prompt="The man in the picture slowly turns his head, his expression enigmatic and otherworldly. The camera performs a slow, cinematic dolly out, focusing on his face. Moody lighting, neon signs glowing in the background, shallow depth of field.",
-    image_path="https://is1-ssl.mzstatic.com/image/thumb/Music114/v4/5f/fa/56/5ffa56c2-ea1f-7a17-6bad-192ff9b6476d/825646124206.jpg/600x600bb.jpg",
-    direct_url_test=True,
-    output_size="960x960",
-    num_frames=4,
-    fps=4,
 )
 
 # Wan-Animate-2 inputs; they ship in the same ci-data-diffusion commit as the GT,
@@ -936,6 +1023,17 @@ WAN_2_2_ANIMATE_2_14B_sampling_params = DiffusionSamplingParams(
         "clip_len": 37,
         "num_inference_steps": 8,
         "seed": 42,
+    },
+)
+
+# Distilled checkpoint: guidance is folded into the weights, so the request runs the
+# model's 10-step, guidance-1.0 recipe over the same inputs, canvas and clip length.
+WAN_2_2_ANIMATE_2_14B_DISTILLED_sampling_params = replace(
+    WAN_2_2_ANIMATE_2_14B_sampling_params,
+    extras={
+        **WAN_2_2_ANIMATE_2_14B_sampling_params.extras,
+        "num_inference_steps": 10,
+        "guidance_scale": 1.0,
     },
 )
 
@@ -1033,7 +1131,6 @@ def get_default_sampling_params_for_server_args(
     return get_default_sampling_params_for_model_task(task_type)
 
 
-MODELOPT_FLUX1_FP8_TRANSFORMER = "lmsys/flux1-dev-modelopt-fp8-sglang-transformer"
 MODELOPT_FLUX2_FP8_TRANSFORMER = "lmsys/flux2-dev-modelopt-fp8-sglang-transformer"
 MODELOPT_WAN22_FP8_MODEL = "nvidia/Wan2.2-T2V-A14B-Diffusers-FP8"
 MODELOPT_HUNYUANVIDEO_FP8_TRANSFORMER = (
@@ -1043,7 +1140,6 @@ MODELOPT_QWEN_IMAGE_FP8_TRANSFORMER = "lmsys/qwen-image-modelopt-fp8-sglang-tran
 MODELOPT_QWEN_IMAGE_EDIT_FP8_TRANSFORMER = (
     "lmsys/qwen-image-edit-modelopt-fp8-sglang-transformer"
 )
-MODELOPT_FLUX1_NVFP4_TRANSFORMER = "lmsys/flux1-dev-modelopt-nvfp4-sglang-transformer"
 MODELOPT_FLUX2_NVFP4_WEIGHTS = "black-forest-labs/FLUX.2-dev-NVFP4"
 MODELOPT_QWEN_IMAGE_2512_NVFP4_MODEL = "lmsys/qwen-image-2512-modelopt-nvfp4-sglang"
 MODELOPT_WAN22_NVFP4_MODEL = "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4"
@@ -1057,6 +1153,7 @@ PERF_BASELINE_FILE_BY_PLATFORM = {
     "b200": "b200.json",
     "5090": "5090.json",
     "xpu_b60": "xpu_b60.json",
+    "xpu_b70": "xpu_b70.json",
 }
 PERF_BASELINE_PLATFORM_ALIASES = {
     "sm90": "h100",
@@ -1070,6 +1167,10 @@ PERF_BASELINE_PLATFORM_ALIASES = {
     "5090": "5090",
     "xpu": "xpu_b60",
     "bmg": "xpu_b60",
+    "b60": "xpu_b60",
+    "xpub60": "xpu_b60",
+    "b70": "xpu_b70",
+    "xpub70": "xpu_b70",
 }
 
 
@@ -1085,12 +1186,24 @@ def _normalize_perf_baseline_platform(platform: str) -> str:
     return PERF_BASELINE_PLATFORM_ALIASES[normalized]
 
 
+def _xpu_perf_baseline_platform(device_name: str, total_bytes: int) -> str:
+    # CI pools mix Arc Pro B60 (24 GiB) and B70 (32 GiB) under one runner label;
+    # memory is the fallback when the driver reports a generic device name.
+    name = device_name.upper()
+    if "B70" in name or ("B60" not in name and total_bytes > 28 * 1024**3):
+        return "xpu_b70"
+    return "xpu_b60"
+
+
 def get_perf_baseline_platform() -> str:
     override = os.getenv(PERF_BASELINE_PLATFORM_ENV)
     if override:
         return _normalize_perf_baseline_platform(override)
     if current_platform.is_xpu():
-        return "xpu_b60"
+        return _xpu_perf_baseline_platform(
+            current_platform.get_device_name(),
+            current_platform.get_device_total_memory(),
+        )
     if current_platform.is_sm120():
         return "5090"
     if current_platform.is_blackwell():
@@ -1124,6 +1237,7 @@ def _make_modelopt_ci_case(
     extras: list[str],
     env_vars: dict[str, str] | None = None,
     run_consistency_check: bool = False,
+    run_perf_check: bool = False,
 ) -> DiffusionTestCase:
     return DiffusionTestCase(
         case_id,
@@ -1134,7 +1248,7 @@ def _make_modelopt_ci_case(
             env_vars=env_vars or {},
         ),
         sampling_params,
-        run_perf_check=False,
+        run_perf_check=run_perf_check,
         run_consistency_check=run_consistency_check,
         run_component_accuracy_check=False,
     )

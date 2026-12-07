@@ -24,14 +24,17 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from sglang.srt.runtime_context import attention_backends, get_context
+from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
-from sglang.srt.arg_groups.overrides import attention_backends_of, resolved_view
+from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
+    resolved_view,
+)
 
 
 class TestSplitBackendsReachTheDecisions(CustomTestCase):
@@ -48,14 +51,6 @@ class TestSplitBackendsReachTheDecisions(CustomTestCase):
         override = get_context().override_server_args(**fields)
         override.install()
         self.addCleanup(override.restore)
-
-    def test_the_pair_is_what_a_split_only_launch_configures(self):
-        self._publish(
-            attention_backend=None,
-            prefill_attention_backend="triton",
-            decode_attention_backend="trtllm_mha",
-        )
-        self.assertEqual(attention_backends(), ("triton", "trtllm_mha"))
 
     def test_chunked_prefix_cache_follows_the_prefill_backend(self):
         from sglang.srt.model_executor.model_runner_components.misc_utils import (
@@ -84,74 +79,6 @@ class TestSplitBackendsReachTheDecisions(CustomTestCase):
         maybe_disable_chunked_prefix_cache(use_mla_backend=True, is_draft_worker=False)
         self.assertTrue(get_schedule().disable_chunked_prefix_cache)
 
-    def test_inkling_selects_the_half_serving_the_forward(self):
-        from types import SimpleNamespace
-
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
-        from sglang.srt.model_executor.forward_context import (
-            ForwardContext,
-            forward_context,
-        )
-        from sglang.srt.models.inkling_common.attn import serving_attention_backend
-
-        self._publish(
-            attention_backend=None,
-            prefill_attention_backend="triton",
-            decode_attention_backend="fa4",
-            speculative_attention_mode="prefill",
-        )
-
-        def batch(mode):
-            return SimpleNamespace(forward_mode=mode)
-
-        unstamped = SimpleNamespace(
-            prefill_attention_backend_str=None, decode_attention_backend_str=None
-        )
-        with forward_context(ForwardContext(attn_backend=unstamped)):
-            self.assertEqual(
-                serving_attention_backend(batch(ForwardMode.EXTEND)), "triton"
-            )
-            self.assertEqual(
-                serving_attention_backend(batch(ForwardMode.DECODE)), "fa4"
-            )
-            self.assertEqual(serving_attention_backend(batch(ForwardMode.IDLE)), "fa4")
-            self.assertEqual(
-                serving_attention_backend(batch(ForwardMode.TARGET_VERIFY)), "triton"
-            )
-
-        # Draft-extend routes through the hybrid dispatcher's prefill branch
-        # regardless of the spec mode.
-        with forward_context(ForwardContext(attn_backend=unstamped)):
-            self.assertEqual(
-                serving_attention_backend(batch(ForwardMode.DRAFT_EXTEND_V2)),
-                "triton",
-            )
-
-        self._publish(
-            attention_backend=None,
-            prefill_attention_backend="triton",
-            decode_attention_backend="fa4",
-            speculative_attention_mode="decode",
-        )
-        with forward_context(ForwardContext(attn_backend=unstamped)):
-            self.assertEqual(
-                serving_attention_backend(batch(ForwardMode.TARGET_VERIFY)), "fa4"
-            )
-            self.assertEqual(
-                serving_attention_backend(batch(ForwardMode.DRAFT_EXTEND_V2)),
-                "triton",
-            )
-
-        # The pair the runner stamped on its backend wins over the bags: a
-        # draft runner serves every phase with its own backend.
-        stamped = SimpleNamespace(
-            prefill_attention_backend_str="fa4", decode_attention_backend_str="fa4"
-        )
-        with forward_context(ForwardContext(attn_backend=stamped)):
-            self.assertEqual(
-                serving_attention_backend(batch(ForwardMode.EXTEND)), "fa4"
-            )
-
     def test_the_flashinfer_version_guard_sees_a_split_launch(self):
         # The launcher runs before any publish, so it asks the record; the
         # member and the accessor answer the same pair.
@@ -166,12 +93,12 @@ class TestSplitBackendsReachTheDecisions(CustomTestCase):
 
     def test_support_triton_is_the_regression_being_guarded(self):
         from sglang.srt.platforms.interface import PlatformCapabilities
-        from sglang.srt.utils.common import support_triton
+        from sglang.srt.utils.triton_utils import support_triton
 
         # This is why a base-only read is not merely imprecise: the unset field
         # reads as "supported".
         with mock.patch(
-            "sglang.srt.utils.common.current_platform",
+            "sglang.srt.utils.triton_utils.current_platform",
             SimpleNamespace(capabilities=PlatformCapabilities(supports_triton=True)),
         ):
             self.assertTrue(support_triton(None))
@@ -234,46 +161,18 @@ class TestDraftFactoryStamping(CustomTestCase):
         )
         self.assertEqual(product.prefill_attention_backend_str, "trtllm_mha")
 
-    def test_cutedsl_draft_extend_stamps_the_effective_kernel(self):
-        # cutedsl_mla only supports decode; the draft-extend map builds the
-        # trtllm-mla backend, and the *constructor* answers the effective
-        # name, so the stamp says what actually runs with no rename table --
-        # and the conv-sidecar wrapper that enters the ForwardContext must
-        # answer with the wrapped backend's stamp.
-        from types import SimpleNamespace
-        from unittest import mock
-
-        from sglang.srt.layers.attention import attention_registry
-
-        self._publish(attention_backend="triton")
-        factory = self._factory(draft_backend="cutedsl_mla")
-        built = SimpleNamespace()
-        factory._create_trtllm_mla_prefill_backend = lambda: ("trtllm_mla", built)
-        wrapper = SimpleNamespace()
-        with mock.patch.object(
-            attention_registry,
-            "attn_backend_wrapper_for_draft_extend",
-            lambda runner, backend: wrapper,
-        ):
-            product = factory.create_draft_extend_backend()
-        self.assertIs(product, wrapper)
-        self.assertEqual(built.prefill_attention_backend_str, "trtllm_mla")
-        self.assertEqual(product.prefill_attention_backend_str, "trtllm_mla")
-        self.assertEqual(product.decode_attention_backend_str, "trtllm_mla")
-
     def test_a_host_dependent_alias_stamps_the_concrete_kernel(self):
-        # `hybrid_linear_attn` picks fa3/intel_amx/triton by host inside its
-        # constructor, so no static rename can say what it builds -- the
-        # constructor's own answer is the stamp. A stamp that repeats the
-        # alias crashes Inkling's per-forward kwargs assembly, which asserts
-        # the name is a concrete kernel.
+        # A backend constructor that picks its kernel by host cannot be renamed
+        # statically -- the constructor's own answer is the stamp. A stamp that
+        # repeats the alias crashes Inkling's per-forward kwargs assembly, which
+        # asserts the name is a concrete kernel.
         from types import SimpleNamespace
 
-        self._publish(attention_backend="hybrid_linear_attn")
+        self._publish(attention_backend="host_dependent_alias")
         concrete = SimpleNamespace(attn_backends=[SimpleNamespace()])
         product = self._factory()._create_backend(
             "decode_attention_backend",
-            {"hybrid_linear_attn": lambda: ("triton", concrete)},
+            {"host_dependent_alias": lambda: ("triton", concrete)},
             "unsupported {backend_type}",
             stamps_children=True,
         )
