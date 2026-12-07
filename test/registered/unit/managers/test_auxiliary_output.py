@@ -1,11 +1,13 @@
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskOutput,
@@ -31,7 +33,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @dataclass
@@ -146,8 +148,20 @@ def test_auxiliary_host_outputs_are_owned_by_each_generation_result():
     assert first_device.copy_count == second_device.copy_count == 1
 
 
-def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
-    host_output = HostOutput(torch.tensor([1.0]))
+@pytest.mark.parametrize(
+    "with_auxiliary_output, bootstrap_host, send_follows_consumption",
+    [
+        (True, "decode-host", True),
+        # A request prefill answers by itself: no decode reads its row, and
+        # the consumer's additions are for its client, not for the row.
+        (True, None, False),
+        (False, "decode-host", False),
+    ],
+)
+def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
+    with_auxiliary_output, bootstrap_host, send_follows_consumption
+):
+    host_output = HostOutput(torch.tensor([1.0])) if with_auxiliary_output else None
     copy_done = SimpleNamespace(synchronize=Mock())
     result = GenerationBatchResult(
         logits_output=None,
@@ -163,6 +177,8 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
         finished_reason=None,
         discard_output_reason=None,
         pending_bootstrap=False,
+        bootstrap_host=bootstrap_host,
+        sampling_params=SimpleNamespace(max_new_tokens=1),
         return_logprob=False,
         return_sampling_mask=False,
         grammar=None,
@@ -181,9 +197,10 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
     snapshot_auxiliary_output_starts = Mock(
         side_effect=SchedulerBatchResultProcessor.snapshot_auxiliary_output_starts
     )
+    steps = Mock()
     processor = SimpleNamespace(
         move_logprobs_to_cpu=Mock(),
-        consume_auxiliary_output=Mock(),
+        consume_auxiliary_output=steps.consume_auxiliary_output,
         snapshot_auxiliary_output_starts=snapshot_auxiliary_output_starts,
         _maybe_collect_customized_info=Mock(),
     )
@@ -194,9 +211,11 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
         disagg_prefill_transfer_queue=IndexedReqList(ListKind.PD_SENDING),
         prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
         checkpoint_disagg_prefill=Mock(),
-        send_kv=Mock(),
+        send_kv=steps.send_kv,
         metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
         maybe_send_health_check_signal=Mock(),
+        disaggregation_mode=DisaggregationMode.PREFILL,
+        transfer_backend=TransferBackend.MOONCAKE,
     )
 
     move([req], scheduler.prefill_launched_reqs)
@@ -210,11 +229,16 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
     scheduler.checkpoint_disagg_prefill.assert_called_once_with(req)
     copy_done.synchronize.assert_called_once_with()
     snapshot_auxiliary_output_starts.assert_called_once_with(batch, result)
-    processor.consume_auxiliary_output.assert_called_once_with(
-        batch,
-        host_output,
-        [0],
-    )
+    # The final send writes the request's customized_info for decode, which
+    # the consumer of the auxiliary output may add to.
+    final_send = call.send_kv(req)
+    consumption = call.consume_auxiliary_output(batch, host_output, [0])
+    if send_follows_consumption:
+        assert steps.mock_calls == [consumption, final_send]
+    elif with_auxiliary_output:
+        assert steps.mock_calls == [final_send, consumption]
+    else:
+        assert steps.mock_calls == [final_send]
     scheduler.maybe_send_health_check_signal.assert_called_once_with()
 
 

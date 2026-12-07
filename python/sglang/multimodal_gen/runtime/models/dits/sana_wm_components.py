@@ -27,6 +27,10 @@ _SANA_WM_CONV_POST = BitExactFusionGate(
     "SANA-WM conv post-processing", per_signature=True
 )
 
+_SANA_WM_RMS_WEIGHT = BitExactFusionGate(
+    "SANA-WM FP32 RMSNorm weight", per_signature=True
+)
+
 _SANA_WM_GDN_REVERSE = BitExactFusionGate(
     "SANA-WM reverse GDN scan", per_signature=True
 )
@@ -121,10 +125,33 @@ class _RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Upstream Sana RMSNorm does both normalization and weight multiply in
         # fp32 before casting back to the input dtype.
-        x_in = x
         x32 = x.float()
-        rms = x32.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
-        return (x32 * rms * self.weight.to(dtype=x32.dtype)).type_as(x_in)
+        rstd = x32.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+
+        def reference():
+            return (x32 * rstd * self.weight.float()).to(x.dtype)
+
+        if (
+            x.dtype == torch.bfloat16
+            and x.is_cuda
+            and torch.version.hip is None
+            and x.ndim == 3
+            and x.shape[-1] == 2240
+            and x.numel() > 0
+            and x32.is_contiguous()
+            and self.weight.is_contiguous()
+            and self.weight.dtype in (torch.bfloat16, torch.float32)
+            and self.weight.device == x.device
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            return _SANA_WM_RMS_WEIGHT.run(
+                lambda: diffusion_ops.apply_rms_weight_bf16(x32, rstd, self.weight),
+                reference,
+                sig=(x.device, x.shape, x.stride(), self.weight.dtype, self.eps),
+                logger=logger,
+            )
+        return reference()
 
 
 class _ShortConvolution(nn.Module):
@@ -978,6 +1005,9 @@ class TimestepEmbedder(nn.Module):
 # ---------------------------------------------------------------------------
 
 _INT32_SAFE_CONV_ELEMENTS = 1 << 30
+_SANA_WM_SPATIAL_GLU = BitExactFusionGate(
+    "SANA-WM NCHW depthwise GLU", per_signature=True
+)
 
 
 class _ConvLayer(nn.Module):
@@ -1048,6 +1078,64 @@ class GLUMBConvTemp(nn.Module):
         a, g = x.chunk(2, dim=1)
         return a * self.glu_act(g)
 
+    def _depthwise_glu(self, hidden: torch.Tensor, sig: tuple) -> torch.Tensor:
+        """Preserve Conv2d hooks and overrides when bypassing its forward would change behavior."""
+        layer = self.depth_conv
+
+        def reference():
+            return diffusion_ops.fused_bias_glu(layer(hidden), None)
+
+        if (
+            _SANA_WM_SPATIAL_GLU.disabled
+            or not 2**24 <= hidden.numel() < 2**31
+            or type(layer) is not _ConvLayer
+            or type(layer.conv) is not nn.Conv2d
+            or layer.act is not None
+            or torch.version.hip is not None
+            or torch.cuda.get_device_capability(hidden.device) != (10, 0)
+        ):
+            return reference()
+        conv = layer.conv
+        if (
+            conv.groups != hidden.shape[1]
+            or conv.kernel_size != (3, 3)
+            or conv.stride != (1, 1)
+            or conv.padding != (1, 1)
+            or conv.dilation != (1, 1)
+            or conv.padding_mode != "zeros"
+            or conv.bias is None
+            or conv.weight.shape != (hidden.shape[1], 1, 3, 3)
+            or conv.bias.shape != (hidden.shape[1],)
+            or not hidden.is_contiguous()
+            or conv.bias.device != hidden.device
+            or conv.weight.device != hidden.device
+            or not (conv.weight.dtype == conv.bias.dtype == hidden.dtype)
+            or not conv.bias.is_contiguous()
+            or not conv.weight.is_contiguous()
+            or "_conv_forward" in conv.__dict__
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or any(
+                m._forward_hooks
+                or m._forward_pre_hooks
+                or m._compiled_call_impl is not None
+                or "forward" in m.__dict__
+                for m in (layer, conv)
+            )
+        ):
+            return reference()
+        return _SANA_WM_SPATIAL_GLU.run(
+            lambda: diffusion_ops.sana_wm_spatial_glu(hidden, conv.weight, conv.bias),
+            reference,
+            sig=(
+                sig,
+                hidden.shape,
+                hidden.stride(),
+                torch.are_deterministic_algorithms_enabled(),
+            ),
+            logger=logger,
+        )
+
     def _spatial_glu(self, x: torch.Tensor) -> torch.Tensor:
         if (
             not _SANA_WM_CONV_POST.disabled
@@ -1085,9 +1173,7 @@ class GLUMBConvTemp(nn.Module):
                         conv.groups,
                     )
                     hidden = diffusion_ops.fused_bias_silu(raw, conv.bias)
-                    # Native depthwise conv accumulates bias before rounding;
-                    # preserve it and fuse only its following SiLU/multiply.
-                    out = diffusion_ops.fused_bias_glu(self.depth_conv(hidden), None)
+                    out = self._depthwise_glu(hidden, sig)
                 except Exception as exc:
                     _SANA_WM_CONV_POST.on_exception(exc, logger=logger)
                 else:

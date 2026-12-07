@@ -67,7 +67,13 @@ class NoSafetensorsWeightsError(FileNotFoundError):
 def is_metadata_only_component(name: str) -> bool:
     return any(
         hint in name.lower()
-        for hint in ("tokenizer", "scheduler", "processor", "feature_extractor")
+        for hint in (
+            "tokenizer",
+            "scheduler",
+            "processor",
+            "feature_extractor",
+            "guider",
+        )
     )
 
 

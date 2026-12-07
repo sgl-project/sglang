@@ -28,6 +28,7 @@ from sglang.srt.configs.speculators import (
 )
 from sglang.srt.hf_transformers.common import (
     _patch_text_config,
+    attach_additional_stop_token_ids,
     check_gguf_file,
     get_hf_text_config,
     resolve_hf_gguf_reference,
@@ -40,7 +41,7 @@ from sglang.srt.utils import hf_transformers_patches
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestSpeculatorsDsparkConfig(CustomTestCase):
@@ -706,6 +707,40 @@ class TestGetHfTextConfig(CustomTestCase):
 # ---------------------------------------------------------------------------
 # attach_additional_stop_token_ids
 # ---------------------------------------------------------------------------
+
+
+class TestAttachAdditionalStopTokenIds(CustomTestCase):
+    """Cover model turn boundaries that can be missing from checkpoint EOS metadata."""
+
+    @staticmethod
+    def _tokenizer(added, chat_template=None):
+        return SimpleNamespace(
+            get_added_vocab=lambda: added,
+            chat_template=chat_template,
+        )
+
+    def test_glm53_assistant_turn_marker_ends_generation(self):
+        # A generated assistant turn opener can start a duplicate answer (#50119).
+        template = (
+            "[gMASK]<sop>Reasoning Effort: {{ reasoning_effort }}"
+            "<tool_call><arg_key><arg_value>"
+        )
+        tokenizer = self._tokenizer({"<|assistant|>": 154828}, template)
+
+        attach_additional_stop_token_ids(tokenizer)
+
+        self.assertEqual(tokenizer.additional_stop_token_ids, {154828})
+
+    def test_glm45_assistant_turn_marker_keeps_existing_behavior(self):
+        template = (
+            "[gMASK]<sop>{% if enable_thinking %}{% endif %}"
+            "<tool_call><arg_key><arg_value>"
+        )
+        tokenizer = self._tokenizer({"<|assistant|>": 151337}, template)
+
+        attach_additional_stop_token_ids(tokenizer)
+
+        self.assertIsNone(tokenizer.additional_stop_token_ids)
 
 
 # ---------------------------------------------------------------------------
