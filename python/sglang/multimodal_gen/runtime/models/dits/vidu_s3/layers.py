@@ -7,6 +7,8 @@ from __future__ import annotations
 import math
 
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor, nn
 from torch.nn import functional as F
 
@@ -44,6 +46,99 @@ def _swiglu(packed: Tensor, dtype: torch.dtype) -> Tensor:
             logger=logger,
         )
     return eager()
+
+
+@triton.jit
+def _rmsnorm_scale_kernel(
+    X,
+    SCALE,
+    SELECTOR,
+    RESIDUAL,
+    OUT,
+    HIDDEN,
+    SCALE_ROW,
+    BLOCK: tl.constexpr,
+    HAS_SELECTOR: tl.constexpr,
+    ADD_RESIDUAL: tl.constexpr,
+    ROUND_NORM: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    valid = col < HIDDEN
+    value = tl.load(X + token * HIDDEN + col, valid, other=0).to(tl.float32)
+    normalized = value * tl.rsqrt(tl.sum(value * value, axis=0) / HIDDEN + 1e-6)
+    if ROUND_NORM:
+        normalized = normalized.to(tl.bfloat16, fp_downcast_rounding="rtne").to(
+            tl.float32
+        )
+    scale = SCALE
+    if HAS_SELECTOR:
+        scale += tl.load(SELECTOR + token).to(tl.int64) * SCALE_ROW
+    delta = normalized * tl.load(scale + col, valid, other=0).to(tl.float32)
+    delta = delta.to(tl.bfloat16, fp_downcast_rounding="rtne")
+    if ADD_RESIDUAL:
+        original = tl.load(RESIDUAL + token * HIDDEN + col, valid, other=0)
+        delta = (original.to(tl.float32) + delta.to(tl.float32)).to(
+            tl.bfloat16, fp_downcast_rounding="rtne"
+        )
+    tl.store(OUT + token * HIDDEN + col, delta, valid)
+
+
+def fused_rmsnorm_scale(
+    x: Tensor,
+    scale: Tensor,
+    residual: Tensor | None = None,
+    *,
+    selector: Tensor | None = None,
+    round_norm: bool,
+) -> Tensor | None:
+    """``[residual +] rmsnorm(x) * scale`` in one pass, or None if unsupported.
+
+    Keeps the caller's BF16 rounding points (after the norm when round_norm,
+    after the scale, after the residual add) and FP32 statistics; only the
+    order of the sum of squares differs from ATen. Callers gate this on
+    request_allows_lossless().
+    """
+    hidden = x.shape[-1] if x.dim() else 0
+    if not (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and 0 < hidden <= 8192
+        and scale.stride(-1) == 1
+        and scale.dim() == (1 if selector is None else 2)
+        and scale.shape[-1] == hidden
+        and (
+            residual is None
+            or (
+                residual.is_contiguous()
+                and residual.shape == x.shape
+                and residual.dtype == x.dtype
+            )
+        )
+        and (selector is None or selector.numel() * hidden == x.numel())
+    ):
+        return None
+    out = torch.empty_like(x)
+    tokens = x.numel() // hidden
+    if tokens:
+        with torch.cuda.device(x.device):
+            _rmsnorm_scale_kernel[(tokens,)](
+                x,
+                scale,
+                scale if selector is None else selector.contiguous(),
+                x if residual is None else residual,
+                out,
+                hidden,
+                scale.stride(0) if selector is not None else 0,
+                triton.next_power_of_2(hidden),
+                selector is not None,
+                residual is not None,
+                round_norm,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+    return out
 
 
 class ViduS3BackboneBlock(nn.Module):

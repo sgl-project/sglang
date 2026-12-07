@@ -156,6 +156,25 @@ The B300 kernel in this comparison loads aligned tiles with TMA and computes exa
 
 The Pro backbone also uses packed W4A8 expert and dense projections. Each K128 partial dot is converted back to INT32 before accumulating across tiles. In a separate comparison on the same workloads, this reduced warm Editing Pro latency from 9.92 s to 5.49 s and Avatar Pro latency from 7.86 s to 5.05 s. All 32 responses matched their first native outputs.
 
+On H200, select FlashAttention 3 with `--attention-backend fa`. The next table lists warm HTTP medians with resident weights, the native quantized checkpoint and seed 42. Editing used a 1280×720 source, and Avatar used a portrait with a 5.0-second driving clip. Pro also runs on one or two GPUs, where each GPU holds several of the four exported weight slices; one H200 peaked at about 100 GB for Avatar Pro.
+
+| Variant | Hardware | Output (W×H at 24 fps) | Warm median |
+| --- | --- | --- | ---: |
+| Editing Mini | 4 × H200 | 1344×768, 96 frames | 7.72 s |
+| Avatar Mini | 4 × H200 | 768×1376, 121 frames | 6.64 s |
+| Editing Pro | 4 × H200 | 1344×768, 96 frames | 10.33 s |
+| Avatar Pro | 4 × H200 | 768×1376, 121 frames | 9.25 s |
+| Editing Mini | 1 × H200 | 1344×768, 96 frames | 15.35 s |
+| Avatar Mini | 1 × H200 | 768×1376, 121 frames | 17.08 s |
+| Editing Pro | 2 × H200 | 1344×768, 96 frames | 17.35 s |
+| Avatar Pro | 2 × H200 | 768×1376, 121 frames | 17.08 s |
+| Editing Pro | 1 × H200 | 1344×768, 96 frames | 25.78 s |
+| Avatar Pro | 1 × H200 | 768×1376, 121 frames | 27.72 s |
+
+For the lowest Mini latency on H200, add `--component-precisions.transformer bf16 --component-precisions.transformer_2 bf16`. It dequantizes the INT8 backbone and refiner weights to BF16 at load time and runs the projections without activation quantization. Outputs differ from the native INT8 path (about 36.5 dB PSNR for Editing and 37.9 dB for Avatar, visually equivalent frames), and each GPU holds about 11 GB (Editing) to 20 GB (Avatar) more weights. Pro rejects this option. On four H200s with the reference examples and the conditioning cache disabled, Editing Mini rendered 4 s of video in 5.46 s and Avatar Mini rendered 5.04 s in 3.63 s, against 6.06 s and 4.23 s on the native INT8 path.
+
+Editing Mini also accepts `--enable-breakable-cuda-graph`. Each backbone denoising step is captured the second time its shapes appear at a quality level, which is once the rolling key-value window is full, and later windows replay the graph. On four H200s with the reference example, conditioning cache disabled and the native INT8 path, warm Editing latency fell from 5.13 to 4.51 s at the default quality and from 5.66 to 5.02 s with `quality: exact` (backbone 1.85 to 1.12 s). At both levels the MP4s matched the eager output byte for byte, including after the same server served the other level. Avatar keeps eager steps: copying its key-value window into the captured buffers outweighed the saved launches, both offline and in streaming.
+
 The resident INT8 Editing Mini backbone reuses the current source frame’s attention keys and values during its denoising steps. On the single-B300 workload above, reuse reduced warm latency from 7.90 s to 7.30 s and increased reported peak memory from 24,472 MB to 24,698 MB. Offloaded backbones recompute the source features.
 
 The spatial VAE encoder moves each GPU’s source slice and its neighboring pixels to the device. On four NVLink-connected B300s, encoding a 145-frame, 416×624 source reduced the largest per-rank increase in allocated GPU memory from 657.7 to 437.3 MiB. The gathered latents matched for both split axes, and Editing Pro produced the same 832×1248 MP4 as the first native implementation. With one B300 and a 49-frame aligned source, both versions used 1,237 MiB during encoding. [VAE implementation and boundary tests](https://github.com/mickqian/sglang/commit/63eba4ee2c1f69afb5d49f8245b1488b5d2d4afd)
@@ -212,13 +231,15 @@ sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
   </Tab>
 </Tabs>
 
-For Pro, select `--model-variant editing-pro` or `--model-variant avatar-pro` and add `--num-gpus 4`. On four RTX 5090 GPUs, add `--dit-cpu-offload true`.
+For Pro, select `--model-variant editing-pro` or `--model-variant avatar-pro` and add `--num-gpus 4`. Pro also accepts `--num-gpus 1` or `--num-gpus 2` when the GPUs hold its weights (Editing Pro: 77 GB backbone and 8 GB refiner; Avatar Pro: 83 GB backbone and 16 GB refiner). On four RTX 5090 GPUs, add `--dit-cpu-offload true`.
 
 The Mini backbone uses INT8 weights with grouped scales. Pro uses a W4A8 mixture of experts whose weights are partitioned across four ranks. Both variants load the same refiner for a given task.
 
 Use the root model directory containing `model_index.json`. The variant selects the quantized backbone and the matching refiner. A fully offline snapshot also contains `local/text_encoder/`, `local/video_vae/Wan2.2_VAE.pth`, and, for Avatar, `local/wav2vec/`. Download these components following the [Vidu S3 model instructions](https://huggingface.co/GensPI/Vidu-S3). The Vidu and third-party checkpoint terms apply separately.
 
-For Avatar, pass the portrait to `--image-path` and the driving audio to `--audio-path`. A two-second audio interval produces 49 video frames, including the initial portrait. For a 30-second soundtrack, use `--num-frames 721` and a prompt or timeline covering each half-second sample from 0 through 29.5 seconds. Ranges include their start and exclude their end. For example, a range ending at 1.75 seconds followed by one starting at 2 seconds covers both the 1.5- and 2-second samples. Choose at least one second and increase duration in half-second increments. You can pass a longer soundtrack and set the requested frame count to use its beginning. The loader reads the required audio prefix at 48 kHz and preserves the original interpolation grid when resampling. The CLI and server check the rounded sample count at 48 kHz. For a one-second Avatar request, a 96 kHz recording with 95,999 samples rounds to 48,000 and is accepted. With 95,998 samples it rounds to 47,999 and is too short. For Editing, pass the source to `--video-path` and optionally supply images in order with `--image-path first.png second.png`. Editing reads the source at 24 fps. Omit `--num-frames` to edit the full input, or specify a frame count up to the number available at 24 fps. The default output follows the displayed orientation of the source and aligns the backbone dimensions to multiples of 16.
+For Avatar, pass the portrait to `--image-path` and the driving audio to `--audio-path`. Without `--num-frames`, Avatar renders the whole driving audio rounded down to a half-second. A two-second audio interval produces 49 video frames, including the initial portrait. For a 30-second soundtrack, use `--num-frames 721` and a prompt or timeline covering each half-second sample from 0 through 29.5 seconds. Ranges include their start and exclude their end. For example, a range ending at 1.75 seconds followed by one starting at 2 seconds covers both the 1.5- and 2-second samples. Choose at least one second and increase duration in half-second increments. You can pass a longer soundtrack and set the requested frame count to use its beginning. The loader reads the required audio prefix at 48 kHz and preserves the original interpolation grid when resampling. The CLI and server check the rounded sample count at 48 kHz. For a one-second Avatar request, a 96 kHz recording with 95,999 samples rounds to 48,000 and is accepted. With 95,998 samples it rounds to 47,999 and is too short. For Editing, pass the source to `--video-path` and optionally supply images in order with `--image-path first.png second.png`. Editing reads the source at 24 fps, taking the source frame at or before each output timestamp, and resizes it like the reference implementation. Omit `--num-frames` to edit the full input, or specify a frame count up to the number available at 24 fps. The default output follows the displayed orientation of the source and aligns the backbone dimensions to multiples of 16.
+
+Write the prompt in the six-section format of the official [Editing prompt-writing guide](https://github.com/shengshu-ai/Vidu-S3/blob/main/.agents/skills/s3-editing-prompt-writing/SKILL.md), labeling the source `<Video1>` and the references `<Image1>` and `<Image2>` in the order they are passed. Mini in particular follows that format: a one-sentence instruction such as "make the jacket green" can return the source almost unchanged.
 
 Avatar selects the active prompt at body times 0, 0.5, 1.0 seconds, and so on. Segments include their start time and exclude their end time. A segment that falls entirely between two selection times is skipped. To change the prompt at exactly one second, pass this JSON as `--prompt` or read it from a file:
 
@@ -278,6 +299,29 @@ Use eager execution for this recipe. Vidu S3 requires task media for warmup, and
 The default recipe runs the text and audio encoders on the CPU. Multiple GPUs exchange video token shards across the replica. To stream transformer blocks from host memory, use `--layerwise-offload-components dit` and omit `--dit-cpu-offload`. Use `all` to stream the encoders and VAE as well. This moves conditioning to the GPU and can change the output at a fixed seed.
 
 On four GPUs, Mini also supports `--tp-size 2 --sp-degree 2 --ulysses-degree 2` to shard the feed-forward weights while exchanging attention heads across each sequence group. Add `--encoder-parallel fold` to shard T5Gemma projections across the replica. Pro uses all four exported weight slices. The default VAE follows the released tile boundaries. Use `--vae-config.parallel-decode-mode spatial_shard` to run the native Wan spatially sharded causal decoder. When comparing outputs at a fixed seed, also hold the TP/SP topology, encoder placement and VAE decode mode fixed.
+
+### Stream Avatar in real time
+
+An Avatar server also streams over `ws://HOST:PORT/v1/realtime_video/generate`. Messages are msgpack maps. The first message starts the session with the portrait and caption; after that the client sends driving speech as 24 kHz mono little-endian int16 PCM. Every 0.5 s of audio becomes one chunk of 12 frames at 24 fps, and the first chunk adds the portrait frame. A `prompt` event replaces the caption from the next chunk, and `end` renders any partial audio and closes the session. Frames return as `frame_batch` messages; the client plays its own audio against them.
+
+```python Stream Avatar Mini
+import asyncio, msgspec, websockets
+
+async def stream(portrait: bytes, caption: str, pcm: bytes):
+    async with websockets.connect("ws://127.0.0.1:30000/v1/realtime_video/generate",
+                                  max_size=1 << 30) as ws:
+        await ws.send(msgspec.msgpack.encode({"type": "init", "prompt": caption,
+                                              "first_frame": portrait, "seed": 42,
+                                              "realtime_output_format": "raw"}))
+        for i in range(0, len(pcm), 24000):  # 0.5 s per message
+            await ws.send(msgspec.msgpack.encode({"type": "event", "kind": "audio",
+                                                  "payload": {"pcm": pcm[i:i + 24000]}}))
+        await ws.send(msgspec.msgpack.encode({"type": "event", "kind": "end"}))
+        async for message in ws:
+            ...  # frame_batch headers and RGB payloads, one chunk at a time
+```
+
+Add `--async-output-save` to the serve command for streaming. The server keeps two chunks queued, and with this flag the output GPU converts each chunk to RGB24 bytes and sends it on a background thread while the next chunk runs. Without the flag, the GPUs wait about 40 ms per chunk for that transfer. On four H200s with FlashAttention 3, Avatar Mini at 768×1376 produced 2.60 chunks per second with the flag and 2.44 without it; real time needs 2.0. The frames were identical in both cases. With speech sent at its own pace, each chunk arrived 0.5–0.7 s after its audio and the delay did not grow. Streaming follows the reference live engine, which sees only the previous 0.5 s of speech per chunk, so its frames differ from an offline request on the same inputs.
 
 ## 4. Run in ComfyUI
 

@@ -2,13 +2,12 @@
 import math
 import subprocess
 import sys
-from collections import deque
 from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 
 from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import (
     resolve_ffmpeg_exe,
@@ -21,6 +20,12 @@ def _size(width, height, side=512):
     return max(16, round(side * math.sqrt(ratio) / 16) * 16), max(
         16, round(side / math.sqrt(ratio) / 16) * 16
     )
+
+
+def _editing_size(width, height, side=512):
+    # Editing floors the 512x512-area preset to multiples of 16, unlike Avatar.
+    scale = math.sqrt(side * side / (width * height))
+    return max(1, int(width * scale / 16)) * 16, max(1, int(height * scale / 16)) * 16
 
 
 def _read_video(path, filters, limit, output, *, block_bytes=64 * 1024):
@@ -71,7 +76,10 @@ def _editing_source_metadata(path, frame_limit):
     # framecrc reports oriented dimensions and one record per sampled frame.
     # wrapped_avframe avoids encoding or transferring the pixels during admission.
     metadata = _read_video(
-        path, "fps=24", frame_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"]
+        path,
+        "fps=24:round=up",
+        frame_limit,
+        ["-c:v", "wrapped_avframe", "-f", "framecrc"],
     )
     records = b"".join(metadata).decode("ascii").splitlines()
     frames = sum(line.startswith("0,") for line in records)
@@ -94,8 +102,12 @@ def image_size(path, label):
         raise ValueError(f"{label} requires a readable local image: {path}") from exc
 
 
-def probe_source(path, *, avatar, frame_limit, requested=None):
-    """Return the refiner canvas and the number of video frames probed."""
+def probe_source(path, *, avatar, frame_limit, requested=None, source_size=None):
+    """Return the refiner canvas and the number of video frames probed.
+
+    ``source_size``, when a list, receives the oriented source width and height
+    so the media stage can decode without probing the file again.
+    """
     if isinstance(path, list):
         path = path[0]
     if avatar:
@@ -111,58 +123,102 @@ def probe_source(path, *, avatar, frame_limit, requested=None):
             width, height, frames = _editing_source_metadata(path, frame_limit)
         except (OSError, subprocess.CalledProcessError) as exc:
             raise ValueError(f"Cannot read Editing source video: {path}") from exc
+    if source_size is not None:
+        source_size[:] = [width, height]
     if requested is not None:
         return requested, frames
-    low_width, low_height = _size(width, height)
+    low_width, low_height = (_size if avatar else _editing_size)(width, height)
     return (2 * low_width, 2 * low_height), frames
 
 
-def _image(path, size=None):
+def _bicubic(image, size):
+    rgb = np.asarray(image.resize(size, Image.Resampling.BICUBIC), dtype=np.float32)
+    return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def _portrait(path, size=None):
+    """Return the Avatar portrait at ``size`` and at twice that size.
+
+    Both come from one decode; a large PNG takes about 50 ms to decode.
+    """
     with Image.open(path) as source:
-        size = size or _size(*source.size)
+        rgb = source.convert("RGB")
+    width, height = size or _size(*rgb.size)
+    return _bicubic(rgb, (width, height)), _bicubic(rgb, (2 * width, 2 * height))
+
+
+def _reference_image(path):
+    """Load an Editing reference: EXIF orientation, white matte, bilinear resize."""
+    with Image.open(path) as source:
+        image = ImageOps.exif_transpose(source)
+        if image.mode == "RGBA":
+            matte = Image.new("RGB", image.size, "white")
+            matte.paste(image, mask=image.getchannel("A"))
+            image = matte
         rgb = np.asarray(
-            source.convert("RGB").resize(size, Image.Resampling.BICUBIC),
+            image.convert("RGB").resize(
+                _editing_size(*image.size), Image.Resampling.BILINEAR
+            ),
             dtype=np.float32,
         )
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
 
 
-def _video(path, size, limit):
+def _video(path, size, limit, source_size=None, device=None):
+    """Sample at 24 fps, then resize full-resolution frames in float.
+
+    Each output timestamp takes the source frame at or before it, and frames
+    are resized with antialiased bilinear interpolation, as in the reference.
+    ``device`` moves the RGB bytes there and resizes on it; a GPU resize
+    rounds differently from the CPU one (about 4e-5 at most), so callers pass
+    it only above quality="exact".
+    """
     width, height = size
-    frame_bytes = width * height * 3
-    block_frames = max(1, (4 * 1024 * 1024) // frame_bytes)
-    blocks = deque(
-        _read_video(
-            path,
-            f"fps=24,scale={width}:{height}:flags=bicubic",
-            limit,
-            ["-f", "rawvideo", "-pix_fmt", "rgb24"],
-            block_bytes=block_frames * frame_bytes,
+    if source_size is None:
+        source_width, source_height, _ = _editing_source_metadata(path, limit)
+    else:
+        source_width, source_height = source_size
+    frame_bytes = source_width * source_height * 3
+    # Read about 4 MiB at a time in whole groups of eight frames, and resize
+    # each group of eight as FFmpeg delivers it.
+    block_frames = 8 * max(1, (4 << 20) // (8 * frame_bytes))
+    chunks = []
+    for data in _read_video(
+        path,
+        "fps=24:round=up",
+        limit,
+        ["-f", "rawvideo", "-pix_fmt", "rgb24"],
+        block_bytes=block_frames * frame_bytes,
+    ):
+        if len(data) % frame_bytes:
+            raise ValueError("Incomplete RGB frame from Editing source")
+        rgb = torch.frombuffer(bytearray(data), dtype=torch.uint8).view(
+            -1, source_height, source_width, 3
         )
-    )
-    frames, partial_frame = divmod(sum(map(len, blocks)), frame_bytes)
-    if partial_frame:
-        raise ValueError("Incomplete RGB frame from Editing source")
+        if device is not None:
+            rgb = rgb.to(device)
+        for start in range(0, len(rgb), 8):
+            chunk = torch.nn.functional.interpolate(
+                rgb[start : start + 8].permute(0, 3, 1, 2).float(),
+                size=(height, width),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            chunks.append(chunk.div_(127.5).sub_(1))
+    frames = sum(len(chunk) for chunk in chunks)
     _check_frames(frames, limit)
 
     # The VAE consumes at least nine frames and then groups of four.
     padded = max(9, frames)
     padded += (1 - padded) % 4
-    if padded == frames:
-        pixels = np.empty((frames, height, width, 3), dtype=np.uint8).transpose(
-            3, 0, 1, 2
-        )
-    else:
-        pixels = np.empty((3, padded, height, width), dtype=np.uint8)
-    # Release each FFmpeg block as its frames enter the final tensor. This
-    # preserves the input strides without retaining a second full clip.
+    pixels = torch.empty(
+        (1, 3, padded, height, width), dtype=torch.float32, device=device
+    )
     start = 0
-    while blocks:
-        rgb = np.frombuffer(blocks.popleft(), np.uint8).reshape(-1, height, width, 3)
-        stop = start + len(rgb)
-        pixels[:, start:stop] = rgb.transpose(3, 0, 1, 2)
-        start = stop
-    if padded > frames:
-        pixels[:, frames:] = pixels[:, frames - 1 : frames]
-    # Keep the clip in RGB bytes across the media stage's rank broadcast.
-    return torch.from_numpy(pixels)[None], frames
+    for chunk in chunks:
+        pixels[0, :, start : start + len(chunk)] = chunk.transpose(0, 1)
+        start += len(chunk)
+    del chunks
+    pixels[:, :, frames:] = pixels[:, :, frames - 1 : frames]
+    return pixels, frames

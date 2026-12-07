@@ -9,6 +9,18 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 VIDU_S3_HF_ID = "GensPI/Vidu-S3"
 
 
+def fold_text_encoder(server_args) -> bool:
+    """Shard T5Gemma across a multi-GPU replica unless the user chose otherwise.
+
+    On the CPU the encoder takes seconds per prompt, which dominates a request;
+    folded across the replica it takes tens of milliseconds.
+    """
+    return server_args.num_gpus > 1 and server_args.encoder_parallel in (
+        "auto",
+        "fold",
+    )
+
+
 def is_vidu_s3_model(model_path: str) -> bool:
     if model_path.rstrip("/").casefold() == VIDU_S3_HF_ID.casefold():
         return True
@@ -41,19 +53,18 @@ class ViduS3PipelineConfig(PipelineConfig):
         "audio_vae",
     )
 
+    # The Mini Editing backbone captures each window step on its second sighting.
+    bcg_captures_on_repeat = True
+
     def validate_server_args(self, server_args):
         variant = server_args.model_variant
         if variant not in ("avatar-mini", "avatar-pro", "editing-mini", "editing-pro"):
             raise ValueError(
                 "Select --model-variant avatar-mini, avatar-pro, editing-mini or editing-pro"
             )
-        if (
-            server_args.warmup_mode == "server"
-            or server_args.warmup_resolutions is not None
-        ):
+        if server_args.warmup_resolutions is not None:
             raise ValueError(
-                "Vidu S3 requires task media for warmup. Use --warmup-mode off "
-                "and omit --warmup-resolutions to disable synthetic warmup."
+                "Vidu S3 warms up on a synthetic 720p clip; omit --warmup-resolutions."
             )
         self.task_type = (
             ModelTaskType.S2V if variant.startswith("avatar-") else ModelTaskType.V2V
@@ -74,12 +85,13 @@ class ViduS3PipelineConfig(PipelineConfig):
                 "Vidu S3 processes one clip per request; use --encoder-parallel fold for sharded text encoding"
             )
         if variant.endswith("-pro") and (
-            server_args.num_gpus != 4 or server_args.tp_size not in (None, 1, 4)
+            server_args.num_gpus not in (1, 2, 4)
+            or server_args.tp_size not in (None, 1, server_args.num_gpus)
         ):
             raise ValueError(
-                "Vidu S3 Pro is exported with four tensor-parallel weight slices"
+                "Vidu S3 Pro runs its four exported weight slices on 1, 2 or 4 GPUs"
             )
-        if server_args.num_gpus not in (1, 4):
+        if variant.endswith("-mini") and server_args.num_gpus not in (1, 4):
             raise ValueError("Vidu S3 Mini supports one or four GPUs")
 
     def get_model_deployment_config(self):

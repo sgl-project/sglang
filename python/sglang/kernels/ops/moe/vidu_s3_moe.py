@@ -359,6 +359,11 @@ def grouped_w4a8_linear(
         )
         block_n = 128 if exact_bf16_dot else 64
         row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
+        stages = 3
+        if torch.cuda.get_device_capability(x.device) == (9, 0):
+            # H200: wider expert output tiles reuse each quantized row block;
+            # INT32 dots and the epilogue are unchanged (bit-identical output).
+            block_n, stages = 128, (2 if padded_k >= 4096 else 3)
         col_tiles = triton.cdiv(n, block_n)
         grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
         with torch.cuda.device(x.device):
@@ -383,7 +388,7 @@ def grouped_w4a8_linear(
                 128,
                 EXACT_BF16_DOT=exact_bf16_dot,
                 num_warps=4,
-                num_stages=3,
+                num_stages=stages,
                 enable_fp_fusion=False,
             )
     return output

@@ -18,9 +18,12 @@ from sglang.multimodal_gen.runtime.distributed.vidu_s3 import (
     sequence_to_heads,
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
-from .layers import AdaLN, GatedMLP, ViduS3BackboneBlock
+from .layers import AdaLN, GatedMLP, ViduS3BackboneBlock, fused_rmsnorm_scale
 from .quantized import Int8Linear
 
 
@@ -66,6 +69,20 @@ def history_parts(
     return keys, values
 
 
+def norm_scale(norm, x, scale, residual=None):
+    """``[residual +] norm(x) * scale`` (eager rounding), fused at lossless."""
+    if (
+        getattr(norm, "weight", None) is None
+        and scale.dtype == x.dtype
+        and request_allows_lossless()
+    ):
+        out = fused_rmsnorm_scale(x, scale, residual, round_norm=True)
+        if out is not None:
+            return out
+    out = norm(x) * scale
+    return out if residual is None else residual + out
+
+
 class RMSNorm(nn.Module):
     def __init__(
         self, width: int, *, affine: bool = True, dtype: torch.dtype | None = None
@@ -98,6 +115,7 @@ class DenseAttention(nn.Module):
             self.head_dim,
             compute_dtype=torch.bfloat16,
             default_attention_backend=AttentionBackendEnum.TORCH_SDPA,
+            capture_dense_attention="local",
         )
         self.cp_group = cp_group
         self.local_heads = heads // (
@@ -404,10 +422,10 @@ class DenseBlock(ViduS3BackboneBlock):
         reference_input = None
         if reference is not None:
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
-            reference_input = self.norm(reference) * rs
+            reference_input = norm_scale(self.norm, reference, rs)
         cx, ax, rx, conditions, raw_audio = self.self_attention.prepare_conditions(
-            self.norm(caption) * cs,
-            self.norm(audio) * audio_attn_scale,
+            norm_scale(self.norm, caption, cs),
+            norm_scale(self.norm, audio, audio_attn_scale),
             reference_input,
             history,
             audio_rope,
@@ -417,14 +435,21 @@ class DenseBlock(ViduS3BackboneBlock):
             caption_counts,
         )
         if self.c_mlp is not None:
-            caption = caption + self.norm(cx) * cg
-            caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms)) * cmg
-        audio = audio + self.norm(ax) * ag
-        audio = audio + self.norm(self.a_mlp(self.norm(audio) * ams)) * amg
+            caption = norm_scale(self.norm, cx, cg, caption)
+            caption = norm_scale(
+                self.norm, self.c_mlp(norm_scale(self.norm, caption, cms)), cmg, caption
+            )
+        audio = norm_scale(self.norm, ax, ag, audio)
+        audio = norm_scale(
+            self.norm, self.a_mlp(norm_scale(self.norm, audio, ams)), amg, audio
+        )
         if reference is not None:
-            reference = reference + self.norm(rx) * rg
-            reference = (
-                reference + self.norm(self.x_mlp(self.norm(reference) * rms)) * rmg
+            reference = norm_scale(self.norm, rx, rg, reference)
+            reference = norm_scale(
+                self.norm,
+                self.x_mlp(norm_scale(self.norm, reference, rms)),
+                rmg,
+                reference,
             )
         return caption, audio, reference, conditions, raw_audio
 
@@ -433,26 +458,39 @@ class DenseBlock(ViduS3BackboneBlock):
     ):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
         attended, kv = self.self_attention(
-            self.norm(video) * scale, conditions, history, video_rope, history_rope
+            norm_scale(self.norm, video, scale),
+            conditions,
+            history,
+            video_rope,
+            history_rope,
         )
-        video = video + self.norm(attended) * gate
-        video = video + self.norm(self.x_mlp(self.norm(video) * mlp_scale)) * mlp_gate
+        video = norm_scale(self.norm, attended, gate, video)
+        video = norm_scale(
+            self.norm,
+            self.x_mlp(norm_scale(self.norm, video, mlp_scale)),
+            mlp_gate,
+            video,
+        )
         return video, kv
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
         rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
         cs, cg, cms, cmg = self.c_modulation.unbind(0)
         rx, cx, conditions = self.self_attention.prefill_editing(
-            self.norm(reference) * rs,
-            self.norm(caption) * cs,
+            norm_scale(self.norm, reference, rs),
+            norm_scale(self.norm, caption, cs),
             reference_rope,
             reference_segment,
         )
-        reference = reference + self.norm(rx) * rg
-        reference = reference + self.norm(self.x_mlp(self.norm(reference) * rms)) * rmg
+        reference = norm_scale(self.norm, rx, rg, reference)
+        reference = norm_scale(
+            self.norm, self.x_mlp(norm_scale(self.norm, reference, rms)), rmg, reference
+        )
         if self.c_mlp is not None:
-            caption = caption + self.norm(cx) * cg
-            caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms)) * cmg
+            caption = norm_scale(self.norm, cx, cg, caption)
+            caption = norm_scale(
+                self.norm, self.c_mlp(norm_scale(self.norm, caption, cms)), cmg, caption
+            )
         return reference, caption, conditions
 
     def forward_editing(
@@ -470,26 +508,26 @@ class DenseBlock(ViduS3BackboneBlock):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         ns, ng, nms, nmg = self.x_modulation[0].unbind(0)
         vx, nx, video_kv, source_kv = self.self_attention.forward_editing(
-            self.norm(target) * xs,
-            self.norm(source) * ns if source is not None else None,
+            norm_scale(self.norm, target, xs),
+            norm_scale(self.norm, source, ns) if source is not None else None,
             conditions,
             history,
             pos,
             cache_sink=cache_sink,
             source_kv=source_kv,
         )
-        target = target + self.norm(vx) * xg
-        target_in = self.norm(target) * xms
+        target = norm_scale(self.norm, vx, xg, target)
+        target_in = norm_scale(self.norm, target, xms)
         if source is None:
             target_out = self.x_mlp(target_in)
         else:
-            source = source + self.norm(nx) * ng
-            source_in = self.norm(source) * nms
+            source = norm_scale(self.norm, nx, ng, source)
+            source_in = norm_scale(self.norm, source, nms)
             target_out, source_out = self.x_mlp(
                 torch.cat((target_in, source_in))
             ).split((len(target), len(source)))
-            source = source + self.norm(source_out) * nmg
-        target = target + self.norm(target_out) * xmg
+            source = norm_scale(self.norm, source_out, nmg, source)
+        target = norm_scale(self.norm, target_out, xmg, target)
         return target, source, video_kv, source_kv
 
 
@@ -511,4 +549,4 @@ class FinalLayer(nn.Module):
         self.adaln_modulation = None
 
     def forward(self, video: Tensor, step: int) -> Tensor:
-        return self.linear(self.norm(video) * self.scale[step])
+        return self.linear(norm_scale(self.norm, video, self.scale[step]))

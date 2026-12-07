@@ -410,6 +410,49 @@ def test_avatar_prompt_gap_at_sample_time(end, start, accepted):
             parse_prompt_timeline(prompt, duration=2)
 
 
+@pytest.mark.parametrize(
+    "seconds,explicit,frames",
+    [(2.7, False, 61), (1.0, False, 25), (2.7, True, 25), (0.9, False, None)],
+)
+def test_avatar_length_defaults_to_driving_audio(tmp_path, seconds, explicit, frames):
+    """Without an explicit length, Avatar renders the audio in half-second steps."""
+    portrait = tmp_path / "portrait.png"
+    Image.new("RGB", (64, 64)).save(portrait)
+    audio = tmp_path / "audio.wav"
+    sf.write(audio, np.zeros(round(8000 * seconds)), 8000)
+    sampling = ViduS3SamplingParams(
+        task_type=ModelTaskType.S2V,
+        image_path=str(portrait),
+        audio_path=str(audio),
+        num_frames=25,
+    )
+    request = SimpleNamespace(
+        extra={"explicit_fields": ["num_frames"]} if explicit else {}, prompt="talk"
+    )
+    if frames is None:
+        with pytest.raises(ValueError, match="shorter than one second"):
+            sampling.prepare_video_request_for_queue(request)
+        return
+    sampling.prepare_video_request_for_queue(request)
+    assert sampling.num_frames == frames
+
+
+def test_editing_reference_matches_reference_preprocessing(tmp_path):
+    """Transparent pixels become white and the canvas floors the 512x512 area."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.media import (
+        _editing_size,
+        _reference_image,
+    )
+
+    path = tmp_path / "subject.png"
+    Image.new("RGBA", (300, 200), (255, 0, 0, 0)).save(path)
+    pixels = _reference_image(path)
+    width, height = _editing_size(300, 200)
+    assert (width, height) == (624, 416)
+    assert pixels.shape == (1, 3, 1, height, width)
+    assert torch.equal(pixels, torch.ones_like(pixels))
+
+
 @pytest.fixture(scope="module")
 def rotated_clip(tmp_path_factory):
     # Three 12-fps frames become six at the model's 24 fps.
@@ -462,14 +505,17 @@ def test_editing_rotated_clip_admission(rotated_clip, limit):
             media._video(rotated_clip, (32, 64), limit)
     else:
         params.prepare_video_request_for_queue(req)
-        assert (params.width, params.height) == (736, 1440)
+        # Editing floors the 512x512-area canvas to multiples of 16 (352x720 low-res).
+        assert (params.width, params.height) == (704, 1440)
         pixels, frames = media._video(rotated_clip, (32, 64), limit)
         assert frames == (limit or 6)
         assert pixels.shape == (1, 3, 9, 64, 32)
 
 
 @pytest.mark.parametrize("frames", [1, 9, 12, 13])
-def test_editing_video_rgb_bytes_and_tail(monkeypatch, frames):
+def test_editing_video_normalization_and_tail(monkeypatch, frames):
+    # Same-size bilinear resampling is the identity, so the normalized source
+    # comes back exactly; the reference resizes in float, not in RGB bytes.
     rgb = np.arange(frames * 8 * 16 * 3, dtype=np.uint8).reshape(frames, 8, 16, 3)
 
     def read_blocks(*args, block_bytes):
@@ -477,15 +523,18 @@ def test_editing_video_rgb_bytes_and_tail(monkeypatch, frames):
         return (rgb[start : start + 3].tobytes() for start in range(0, frames, 3))
 
     monkeypatch.setattr(media, "_read_video", read_blocks)
+    monkeypatch.setattr(
+        media, "_editing_source_metadata", lambda *args: (16, 8, frames)
+    )
     actual, valid = media._video("clip.mp4", (16, 8), frames)
-    expected = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None]
-    assert actual.dtype == torch.uint8
+    assert torch.equal(
+        media._video("clip.mp4", (16, 8), frames, source_size=(16, 8))[0], actual
+    )
+    expected = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None].float() / 127.5 - 1
+    assert actual.dtype == torch.float32
     padded = 9 if frames <= 9 else 13
     assert valid == frames
     assert actual.shape == (1, 3, padded, 8, 16)
-    assert actual.stride() == (
-        expected.stride() if padded == frames else actual.contiguous().stride()
-    )
     assert torch.equal(actual[:, :, :frames], expected)
     assert torch.equal(
         actual[:, :, frames:],
@@ -499,6 +548,7 @@ def test_editing_incomplete_rgb_frame(monkeypatch):
         yield b"x"
 
     monkeypatch.setattr(media, "_read_video", truncated_blocks)
+    monkeypatch.setattr(media, "_editing_source_metadata", lambda *args: (16, 8, 2))
     with pytest.raises(ValueError, match="Incomplete RGB frame"):
         media._video("clip.mp4", (16, 8), None)
 

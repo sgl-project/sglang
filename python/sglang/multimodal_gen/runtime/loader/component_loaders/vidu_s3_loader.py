@@ -23,7 +23,34 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency 
 class ViduS3TransformerLoader(ComponentLoader):
     expected_library = "diffusers"
 
+    def component_load_precision(self, server_args, component_name):
+        precision = server_args.component_precisions.get(component_name)
+        if precision is None:
+            return None
+        variant = server_args.model_variant.split("-")[1]
+        if precision != "bf16" or (
+            component_name == "transformer" and variant == "pro"
+        ):
+            raise ValueError(
+                "Vidu S3 accepts --component-precisions bf16 only for the INT8 Mini "
+                "backbone and the refiners"
+            )
+        return precision
+
     def load_customized(self, component_model_path, server_args, component_name):
+        model = self._build(component_model_path, server_args, component_name)
+        if self.component_load_precision(server_args, component_name) == "bf16":
+            # Approximate: dense BF16 weights and unquantized activations
+            # instead of the checkpoint's groupwise W8A8 projections.
+            from sglang.multimodal_gen.runtime.models.dits.vidu_s3.quantized import (
+                dequantize_int8_linears,
+            )
+
+            dequantize_int8_linears(model, torch.bfloat16)
+            torch.cuda.empty_cache()
+        return model
+
+    def _build(self, component_model_path, server_args, component_name):
         from sglang.multimodal_gen.runtime.models.dits.vidu_s3.dense_backbone import (
             ViduS3DenseBackbone,
         )
@@ -89,11 +116,14 @@ class ViduS3TextLoader(ComponentLoader):
     expected_library = "transformers"
 
     def load_customized(self, component_model_path, server_args, component_name):
+        from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+            fold_text_encoder,
+        )
         from sglang.multimodal_gen.runtime.models.encoders.vidu_s3_text import (
             ViduS3TextEncoder,
         )
 
-        fold = server_args.encoder_parallel == "fold" and server_args.num_gpus > 1
+        fold = fold_text_encoder(server_args)
         self._native_load_manages_placement = (
             not fold and server_args.explicit_residency_mode(component_name) is None
         )
@@ -114,19 +144,25 @@ class ViduS3AudioLoader(ComponentLoader):
     expected_library = ("diffusers", "transformers")
 
     def load_customized(self, component_model_path, server_args, component_name):
+        # Without an explicit residency the small audio encoders stay on the GPU,
+        # as in the reference live engine; on the CPU they take about a second
+        # per request.
         self._native_load_manages_placement = (
             server_args.explicit_residency_mode(component_name) is None
+        )
+        device = (
+            get_local_torch_device() if self._native_load_manages_placement else "cpu"
         )
         if component_name == "audio_vae":
             from sglang.multimodal_gen.runtime.models.vaes.vidu_s3_audio.dac import (
                 DacAudioVAE,
             )
 
-            model = DacAudioVAE(component_model_path, device="cpu", dtype="fp32")
+            model = DacAudioVAE(component_model_path, device=device, dtype="fp32")
         else:
             from sglang.multimodal_gen.runtime.models.encoders.vidu_s3_speech import (
                 Wav2Vec2Encoder,
             )
 
-            model = Wav2Vec2Encoder(component_model_path, device="cpu", dtype="bf16")
+            model = Wav2Vec2Encoder(component_model_path, device=device, dtype="bf16")
         return model

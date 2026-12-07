@@ -39,12 +39,14 @@ def quantize_groups(
     X,
     QUANTIZED,
     SCALES,
-    M: tl.constexpr,
+    M,
     K: tl.constexpr,
     GROUPS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SCALE_ROW_STRIDE=None,
+    SCALE_GROUP_STRIDE=None,
 ):
     rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     group = tl.program_id(1).to(tl.int64)
@@ -59,7 +61,14 @@ def quantize_groups(
     quantized = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
     # BF16 holds every INT8 value exactly; the cast is a no-op for INT8 storage.
     tl.store(QUANTIZED + offsets, quantized.to(QUANTIZED.dtype.element_ty), valid)
-    tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
+    if SCALE_ROW_STRIDE is None:
+        tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
+    else:
+        tl.store(
+            SCALES + rows * SCALE_ROW_STRIDE + group * SCALE_GROUP_STRIDE,
+            scale,
+            rows < M,
+        )
 
 
 @triton.jit
@@ -69,7 +78,7 @@ def grouped_matmul(
     WEIGHT,
     WEIGHT_SCALES,
     OUTPUT,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     K: tl.constexpr,
     GROUPS: tl.constexpr,
@@ -233,6 +242,13 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
                 if large_projection:
                     exact_bf16_dot = True
                     block_n, stages = 128, 3
+            elif sm == (9, 0):
+                # H200: wider output tiles and a deeper pipeline keep the
+                # per-group INT32 dots and in-order FP32 accumulation unchanged.
+                block_m, block_n, warps = (
+                    (128, 128, 8) if group_size == 64 and k > 8192 else (64, 256, 8)
+                )
+                stages = 3
             # TMA feeds both SM100's native INT8 MMA and SM103's BF16 MMA.
             # Each K stride is a multiple of its 64- or 128-byte group.
             if (
@@ -302,6 +318,87 @@ def bf16_integer_matmul(quantized, scales, weight, weight_scale, output):
     )
 
 
+_SM90_MODULE = None
+
+
+def _sm90_module():
+    """JIT-build the SM90 WGMMA kernel once; None if it cannot be built here."""
+    global _SM90_MODULE
+    if _SM90_MODULE is None:
+        try:
+            from sglang.kernels.jit.utils import load_jit
+
+            _SM90_MODULE = load_jit(
+                "vidu_s3_int8_sm90",
+                cuda_files=["gemm/vidu_s3_int8_sm90.cuh"],
+                cuda_wrappers=[("group_gemm", "vidu_s3_int8_group_gemm")],
+                extra_dependencies=["cutlass"],
+                extra_cuda_cflags=["-DNDEBUG", "--expt-relaxed-constexpr"],
+                cuda_arch_policy="specific",
+            )
+        except Exception:  # missing toolchain or headers: keep the Triton path
+            _SM90_MODULE = False
+    return _SM90_MODULE or None
+
+
+def _transposed_weight_scale(weight_scale: Tensor) -> Tensor:
+    # [N, groups] -> [groups, N] once per weight; refreshed if offload moves it.
+    cached = getattr(weight_scale, "_vidu_s3_sm90_scale_t", None)
+    if cached is None or cached[0] != weight_scale.data_ptr():
+        cached = (weight_scale.data_ptr(), weight_scale.t().contiguous())
+        weight_scale._vidu_s3_sm90_scale_t = cached
+    return cached[1]
+
+
+def _int8_linear_sm90(
+    flat: Tensor, weight: Tensor, weight_scale: Tensor, output: Tensor
+) -> bool:
+    m, k = flat.shape
+    n, groups = weight_scale.shape
+    group_size = k // groups
+    if (
+        weight.dtype != torch.int8
+        or group_size not in (64, 128)
+        or k % 128
+        or groups % 2
+        or n % 8
+        or output.dtype != torch.bfloat16
+        or torch.cuda.get_device_capability(flat.device) != (9, 0)
+    ):
+        return False
+    module = _sm90_module()
+    if module is None:
+        return False
+    quantized = torch.empty((m, k), device=flat.device, dtype=torch.int8)
+    padded_m = (m + 3) // 4 * 4  # TMA needs 16-byte row strides for the scales
+    scales = torch.empty((groups, padded_m), device=flat.device, dtype=torch.float32)
+    block_k = max(32, triton.next_power_of_2(group_size))
+    quantize_groups[(triton.cdiv(m, 16), groups)](
+        flat,
+        quantized,
+        scales,
+        m,
+        k,
+        groups,
+        group_size,
+        16,
+        block_k,
+        1,
+        padded_m,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    module.group_gemm(
+        output,
+        quantized,
+        scales,
+        weight,
+        _transposed_weight_scale(weight_scale),
+        group_size,
+    )
+    return True
+
+
 def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape.
 
@@ -322,7 +419,9 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
             if weight.dtype == torch.bfloat16:
                 quantized, scales = quantize_rows(flat, k // groups, torch.bfloat16)
                 bf16_integer_matmul(quantized, scales, weight, weight_scale, output)
-            else:
+            # H200: TMA + WGMMA kernel with the same INT32 group dots and FP32
+            # order as the Triton kernel, so the output is bit-identical.
+            elif not _int8_linear_sm90(flat, weight, weight_scale, output):
                 quantized, scales = quantize_rows(flat, k // groups)
                 int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*x.shape[:-1], n)

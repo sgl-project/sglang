@@ -45,6 +45,28 @@ class ViduS3SamplingParams(SamplingParams):
         )
 
         avatar = self.task_type == ModelTaskType.S2V
+        explicit = req.extra.get("explicit_fields", ())
+        if avatar and "num_frames" not in explicit:
+            # Without an explicit length, render the whole driving audio in the
+            # half-second steps the Avatar timeline uses (at least one second),
+            # counted on the rounded 48 kHz grid the duration check uses.
+            import soundfile as sf
+
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.audio import (
+                _AUDIO_SAMPLE_RATE,
+            )
+
+            try:
+                info = sf.info(str(Path(self.audio_path).resolve(strict=True)))
+            except (OSError, RuntimeError, TypeError) as exc:
+                raise ValueError("Avatar requires a readable local audio file") from exc
+            samples = round(info.frames * _AUDIO_SAMPLE_RATE / info.samplerate)
+            half_seconds = samples // (_AUDIO_SAMPLE_RATE // 2)
+            if half_seconds < 2:
+                raise ValueError(
+                    "Driving audio is shorter than one second, the Avatar minimum"
+                )
+            self.num_frames = half_seconds * 12 + 1
         duration = (self.num_frames - 1) / 24 if avatar else None
         segments = parse_prompt_timeline(req.prompt, duration)
         if not avatar and len(segments) != 1:
@@ -69,19 +91,94 @@ class ViduS3SamplingParams(SamplingParams):
         # Saved outputs provide their exact count during final validation. Only a
         # memory-only full-clip request needs a complete count before dispatch.
         probe_limit = 1 if self.save_output else None
-        if "num_frames" in req.extra.get("explicit_fields", ()):
+        if "num_frames" in explicit:
             probe_limit = self.num_frames
         for index, path in enumerate(self.reference_images, start=1):
             image_size(path, f"Editing reference image {index}")
+        source_size = []
         (self.width, self.height), frames = probe_source(
             self.image_path if avatar else self.video_path,
             avatar=avatar,
             frame_limit=probe_limit,
             requested=(self.width, self.height) if self.width is not None else None,
+            source_size=source_size,
         )
+        if not avatar:
+            req.extra["vidu_source_size"] = tuple(source_size)
         if not avatar and probe_limit is None:
             self.num_frames = frames
         req.extra["vidu_caption_segments"] = segments
+
+    def prepare_synthetic_warmup_request_for_queue(self, req, server_args):
+        """Give server warmup a short synthetic clip so it runs the real path.
+
+        Vidu S3 cannot run without task media. Generate a two-second 720p
+        source (or portrait and tone for Avatar) and admit it like a request.
+        """
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import (
+            resolve_ffmpeg_exe,
+        )
+
+        root = Path(tempfile.mkdtemp(prefix="vidu_s3_warmup_"))
+        ffmpeg = [resolve_ffmpeg_exe(), "-v", "error", "-y"]
+        if self.task_type == ModelTaskType.S2V:
+            portrait, audio = root / "portrait.png", root / "speech.wav"
+            subprocess.run(
+                [
+                    *ffmpeg,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=720x1280",
+                    "-frames:v",
+                    "1",
+                    str(portrait),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    *ffmpeg,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=220:sample_rate=48000:duration=2",
+                    str(audio),
+                ],
+                check=True,
+            )
+            self.image_path, self.audio_path = str(portrait), str(audio)
+            self.video_path, self.reference_images = None, []
+            self.num_frames = 49
+            req.prompt = "A person talks to the camera."
+        else:
+            source, reference = root / "source.mp4", root / "reference.png"
+            subprocess.run(
+                [
+                    *ffmpeg,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=1280x720:rate=24:duration=2",
+                    str(source),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [*ffmpeg, "-i", str(source), "-frames:v", "1", str(reference)],
+                check=True,
+            )
+            self.video_path, self.reference_images = str(source), [str(reference)]
+            self.image_path, self.audio_path = None, None
+            self.num_frames = 48
+            req.prompt = "Change the colors of the moving shapes."
+        self.width = self.height = None
+        req.extra["explicit_fields"] = ["num_frames"]
+        self.prepare_video_request_for_queue(req)
 
     def validate_video_final_outputs(self, output_paths, req):
         import av
@@ -150,7 +247,21 @@ class ViduS3SamplingParams(SamplingParams):
         super()._adjust(server_args)
 
     def _validate_with_pipeline_config(self, config):
-        super()._validate_with_pipeline_config(config)
+        # Realtime Avatar chunks carry their driving audio as PCM instead of a
+        # file; satisfy the generic audio-input check without a path.
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.realtime import (
+            VIDU_REALTIME_PCM_CONDITION,
+        )
+
+        live = VIDU_REALTIME_PCM_CONDITION in (self.condition_inputs or {})
+        if live and self.audio_path is None:
+            self.audio_path = ""
+            try:
+                super()._validate_with_pipeline_config(config)
+            finally:
+                self.audio_path = None
+        else:
+            super()._validate_with_pipeline_config(config)
         if self.enable_frame_interpolation or self.enable_upscaling:
             raise ValueError(
                 "Vidu S3 uses its built-in refiner and does not support "

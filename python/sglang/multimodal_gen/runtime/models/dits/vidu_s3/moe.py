@@ -12,6 +12,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.attention.vidu_s3_rope import RotaryPhases, apply_rotary
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.kernels.ops.moe.shuffle_weighted_sum import shuffle_weighted_sum
 from sglang.kernels.ops.moe.vidu_s3_moe import (
     ExpertRouting,
@@ -26,9 +27,15 @@ from sglang.multimodal_gen.runtime.distributed.vidu_s3 import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 from .layers import AdaLN, ViduS3BackboneBlock
 from .quantized import GroupedW4A8Linear, W4A8Linear
+
+logger = init_logger(__name__)
+# The 4096-wide norms keep ATen's mean, whose reduction can depend on the
+# shape, so every shape is verified against the eager chain on first sight.
+_MOE_RMSNORM = BitExactFusionGate("Vidu S3 MoE RMSNorm", per_signature=True)
 
 
 class AvatarPositions(NamedTuple):
@@ -88,23 +95,59 @@ class RMSNorm(nn.Module):
         )
 
     def forward(self, x: Tensor) -> Tensor:
-        fp32 = x.float()
-        normalized = (
-            fp32 * torch.rsqrt(fp32.square().mean(dim=-1, keepdim=True) + 1e-6)
-        ).to(x.dtype)
-        return (
-            normalized if self.weight is None else normalized * self.weight.to(x.dtype)
-        )
+        def eager():
+            fp32 = x.float()
+            normalized = (
+                fp32 * torch.rsqrt(fp32.square().mean(dim=-1, keepdim=True) + 1e-6)
+            ).to(x.dtype)
+            return (
+                normalized
+                if self.weight is None
+                else normalized * self.weight.to(x.dtype)
+            )
+
+        # The eager chain launches seven kernels; Pro runs it ~13k times per
+        # Editing request on a launch-bound backbone.
+        if (
+            x.is_cuda
+            and torch.version.hip is None
+            and x.dtype == torch.bfloat16
+            and x.ndim >= 2
+            and x.numel() > 0
+            and not torch.compiler.is_compiling()
+            and not (torch.is_grad_enabled() and x.requires_grad)
+        ):
+            from sglang.kernels.ops.diffusion.norm.rmsnorm_cast_before_weight_bitexact import (
+                rmsnorm_cast_before_weight_bitexact,
+            )
+
+            weight = self.weight
+            if weight is None:
+                # x * 1.0 rounds to x, so a unit weight matches the plain norm.
+                weight = self.__dict__.get("_unit_weight")
+                if weight is None or weight.device != x.device:
+                    weight = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
+                    self.__dict__["_unit_weight"] = weight
+            return _MOE_RMSNORM.run(
+                lambda: rmsnorm_cast_before_weight_bitexact(x.contiguous(), weight),
+                eager,
+                sig=(x.device, tuple(x.shape)),
+                logger=logger,
+            )
+        return eager()
 
 
 class Router(nn.Module):
-    def __init__(self, hidden: int, experts: int, top_k: int, tp_group=None):
+    def __init__(
+        self, hidden: int, experts: int, top_k: int, tp_group=None, slices: int = 1
+    ):
         super().__init__()
         self.tp_group = tp_group
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         self.proj = nn.Linear(hidden, hidden // size, bias=False, dtype=torch.bfloat16)
         self.gate = nn.Linear(hidden // size, experts, bias=False, dtype=torch.bfloat16)
-        if tp_group is not None:
+        self.proj.tp_slices = self.gate.tp_slices = slices
+        if tp_group is not None or slices > 1:
             self.proj.tp_partition, self.gate.tp_partition = "column", "row"
         self.register_buffer("expert_bias", torch.empty(experts, dtype=torch.float32))
         self.top_k = top_k
@@ -128,15 +171,18 @@ class MoE(nn.Module):
         expert_hidden: int,
         top_k: int,
         tp_group=None,
+        slices: int = 1,
     ):
         super().__init__()
         self.tp_group = tp_group
-        self.router = Router(hidden, experts, top_k, tp_group)
-        if tp_group is not None:
-            size = dist.get_world_size(tp_group)
+        self.router = Router(hidden, experts, top_k, tp_group, slices)
+        if tp_group is not None or slices > 1:
+            size = slices * (
+                dist.get_world_size(tp_group) if tp_group is not None else 1
+            )
             expert_hidden = (expert_hidden + size * 128 - 1) // (size * 128) * 128
-        self.experts = GroupedMLP(experts, hidden, expert_hidden)
-        if tp_group is not None:
+        self.experts = GroupedMLP(experts, hidden, expert_hidden, slices)
+        if tp_group is not None or slices > 1:
             self.experts.linear_fc1.tp_partition = "column"
             self.experts.linear_fc2.tp_partition = "row"
 
@@ -197,11 +243,13 @@ class MoE(nn.Module):
 
 
 class GroupedMLP(nn.Module):
-    def __init__(self, experts: int, hidden: int, ffn: int):
+    def __init__(self, experts: int, hidden: int, ffn: int, slices: int = 1):
         super().__init__()
+        # ffn is one export slice; column slices concatenate, row slices sum.
         linear = GroupedW4A8Linear
-        self.linear_fc1 = linear(experts, hidden, ffn)
-        self.linear_fc2 = linear(experts, ffn, hidden)
+        self.linear_fc1 = linear(experts, hidden, slices * ffn)
+        self.linear_fc2 = linear(experts, ffn, hidden, slices=slices)
+        self.linear_fc1.tp_slices = self.linear_fc2.tp_slices = slices
 
     def forward(self, x: Tensor, routing: ExpertRouting) -> Tensor:
         hidden = self.linear_fc1(x, routing, gather=True)
@@ -209,16 +257,21 @@ class GroupedMLP(nn.Module):
 
 
 class MLP(nn.Module):
-    def __init__(self, hidden: int, ffn: int, tp_group=None):
+    def __init__(self, hidden: int, ffn: int, tp_group=None, slices: int = 1):
         super().__init__()
         self.tp_group = tp_group
-        if tp_group is not None:
-            size = dist.get_world_size(tp_group)
+        if tp_group is not None or slices > 1:
+            size = slices * (
+                dist.get_world_size(tp_group) if tp_group is not None else 1
+            )
             ffn = (ffn + size * 128 - 1) // (size * 128) * 128
         linear = W4A8Linear
-        self.linear_fc1 = linear(hidden, ffn, bias=False, dtype=torch.bfloat16)
-        self.linear_fc2 = linear(ffn, hidden, bias=False, dtype=torch.bfloat16)
-        if tp_group is not None:
+        self.linear_fc1 = linear(hidden, slices * ffn, bias=False, dtype=torch.bfloat16)
+        self.linear_fc2 = linear(
+            ffn, hidden, bias=False, dtype=torch.bfloat16, slices=slices
+        )
+        self.linear_fc1.tp_slices = self.linear_fc2.tp_slices = slices
+        if tp_group is not None or slices > 1:
             self.linear_fc1.tp_partition, self.linear_fc2.tp_partition = "column", "row"
 
     def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
@@ -243,6 +296,7 @@ class MoEAttention(nn.Module):
         avatar: bool,
         last: bool,
         tp_group=None,
+        slices: int = 1,
     ):
         super().__init__()
         self.tp_group = tp_group
@@ -269,10 +323,11 @@ class MoEAttention(nn.Module):
             None
             if last
             else linear(
-                hidden // size if avatar else hidden,
+                hidden // (size * slices) if avatar else hidden,
                 hidden,
                 bias=False,
                 dtype=torch.bfloat16,
+                slices=slices if avatar else 1,
             )
         )
         self.q_layernorm, self.k_layernorm = (
@@ -288,7 +343,11 @@ class MoEAttention(nn.Module):
                 hidden, 3 * hidden // size, bias=False, dtype=torch.bfloat16
             )
             self.a_proj = linear(
-                hidden // size, hidden, bias=False, dtype=torch.bfloat16
+                hidden // (size * slices),
+                hidden,
+                bias=False,
+                dtype=torch.bfloat16,
+                slices=slices,
             )
             self.a_q_layernorm, self.a_k_layernorm = (
                 RMSNorm(self.head_dim),
@@ -297,7 +356,16 @@ class MoEAttention(nn.Module):
             self.r_embed = nn.Embedding(
                 reference_embeddings, self.head_dim, dtype=torch.bfloat16
             )
-        if tp_group is not None:
+        for layer in (
+            self.x_qkv,
+            self.c_qkv,
+            self.c_proj,
+            getattr(self, "a_qkv", None),
+            getattr(self, "a_proj", None),
+        ):
+            if layer is not None:
+                layer.tp_slices = slices
+        if tp_group is not None or slices > 1:
             self.x_qkv.tp_partition = self.c_qkv.tp_partition = "column"
             if avatar:
                 self.a_qkv.tp_partition, self.a_proj.tp_partition = "column", "row"
@@ -534,6 +602,7 @@ class MoEBlock(ViduS3BackboneBlock):
         first: bool,
         last: bool,
         tp_group=None,
+        slices: int = 1,
     ):
         super().__init__()
         self.last = last
@@ -550,9 +619,12 @@ class MoEBlock(ViduS3BackboneBlock):
             avatar=avatar,
             last=last,
             tp_group=tp_group,
+            slices=slices,
         )
         if first:
-            self.x_mlp = MLP(hidden, ffn, tp_group if avatar else None)
+            self.x_mlp = (
+                MLP(hidden, ffn, tp_group, slices) if avatar else MLP(hidden, ffn)
+            )
         else:
             self.x_mlp = MoE(
                 hidden,
@@ -560,11 +632,12 @@ class MoEBlock(ViduS3BackboneBlock):
                 expert_hidden_size,
                 top_k,
                 tp_group,
+                slices,
             )
-        self.c_mlp = None if last else MLP(hidden, condition_ffn, tp_group)
+        self.c_mlp = None if last else MLP(hidden, condition_ffn, tp_group, slices)
         self.a_adamod = AdaLN(hidden, dtype=torch.bfloat16) if avatar else None
         if avatar:
-            self.a_mlp = MLP(hidden, condition_ffn, tp_group)
+            self.a_mlp = MLP(hidden, condition_ffn, tp_group, slices)
 
     def precompute_adaln(self, times: tuple[Tensor, ...]) -> None:
         # Each GEMM keeps its single-timestep row shape; tables are runtime activations.

@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 
+from .cuda_graph import graph_runner, graphs_enabled
 from .dense import (
     KV,
     ChunkKV,
@@ -590,6 +591,42 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         )
         return self.final_layer(video, step).float(), saved
 
+    def _editing_step_graphed(
+        self,
+        *,
+        video,
+        source,
+        step,
+        pos,
+        cache,
+        cache_sink,
+        write,
+        conditions,
+        source_kv,
+    ):
+        """editing_step with every tensor it reads or produces as an argument or result.
+
+        A captured graph replays fixed addresses, so the prefill conditions and the
+        reused source KV come in as inputs and fresh source KV goes out as a result.
+        """
+        collect = source_kv == ()
+        source_cache = list(source_kv) if source_kv is not None else None
+        held, self.static_conditions = self.static_conditions, conditions
+        try:
+            velocity, saved = self.editing_step(
+                video,
+                source,
+                step,
+                pos,
+                cache,
+                cache_sink=cache_sink,
+                write=write,
+                source_cache=source_cache,
+            )
+        finally:
+            self.static_conditions = held
+        return velocity, saved, tuple(source_cache) if collect else None
+
     def editing_denoise(self, video, source, pos, cache, *, cache_sink, on_step=None):
         # Source frames attend only to themselves and use modulation at t=0.
         # Keep their per-layer keys and values for this single denoising window.
@@ -598,16 +635,32 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             if on_step is not None and step < len(self.timesteps) - 1:
                 on_step()
             s, t = self.timesteps[step - 1], self.timesteps[step]
-            velocity, current = self.editing_step(
-                video.to(self.dtype),
-                source,
-                step,
-                pos,
-                cache,
-                cache_sink=cache_sink,
-                write=step == 1,
-                source_cache=source_cache,
-            )
+            if graphs_enabled(video.device):
+                runner = graph_runner(self, "_bcg_editing", self._editing_step_graphed)
+                velocity, current, fresh = runner(
+                    video=video.to(self.dtype),
+                    source=source,
+                    step=step,
+                    pos=pos,
+                    cache=cache,
+                    cache_sink=cache_sink,
+                    write=step == 1,
+                    conditions=self.static_conditions,
+                    source_kv=None if source_cache is None else tuple(source_cache),
+                )
+                if fresh is not None:
+                    source_cache.extend(fresh)
+            else:
+                velocity, current = self.editing_step(
+                    video.to(self.dtype),
+                    source,
+                    step,
+                    pos,
+                    cache,
+                    cache_sink=cache_sink,
+                    write=step == 1,
+                    source_cache=source_cache,
+                )
             video = video + velocity * (s - t)
         return video, current
 
