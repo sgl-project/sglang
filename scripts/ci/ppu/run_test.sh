@@ -87,6 +87,14 @@ done
 
 # Always run this in a child. The parent owns every lease through chown.
 docker_exec() { release_devices; exec docker "$@" 3>&- 8>&- 9>&-; }
+timed_docker() { local limit=$1; shift; (release_devices; exec timeout -k 0.2 "$limit" docker "$@" 3>&- 8>&- 9>&-); }
+now_ms() { date +%s%3N; }
+remaining_sec() {
+    local reserve_ms=${1:-0} rem_ms
+    rem_ms=$(( deadline_ms - $(now_ms) - reserve_ms ))
+    (( rem_ms > 200 )) || return 1
+    printf '%d.%03d' "$((rem_ms / 1000))" "$((rem_ms % 1000))"
+}
 private=$(mktemp -d "$artifact_parent/runtime.XXXXXXXX")
 uid=$(id -u)
 gid=$(id -g)
@@ -94,35 +102,53 @@ prefix="sglang-ppu-ci-$uid-$$-${private##*.}"
 containers=() pids=() dirs=() jit_mount=() jit_paths=()
 image_id='' pull_pid=''
 cleanup() {
-    local code=$? failed=0 pid container
+    local code=$? failed=0 pid container limit
+    local budget_ms=${PPU_CI_CLEANUP_BUDGET_MS:-6000}
+    local deadline_ms=$(( $(now_ms) + budget_ms ))
     local stops=()
     trap - EXIT
     trap '' INT TERM
     set +e
     for container in "${containers[@]}"; do
-        docker_exec stop --time=2 "$container" >/dev/null & stops+=("$!")
+        timed_docker 2.5 stop --time=2 "$container" >/dev/null & stops+=("$!")
     done
     for pid in "${stops[@]}"; do wait "$pid"; done
     for container in "${containers[@]}"; do
-        (docker_exec rm --force "$container") >/dev/null || failed=1
+        if limit=$(remaining_sec 800); then
+            timed_docker "$limit" rm --force "$container" >/dev/null || failed=1
+        else
+            failed=1
+        fi
     done
     for pid in ${pull_pid:+"$pull_pid"} "${pids[@]}"; do
-        kill "$pid"; wait "$pid"
+        kill "$pid" 2>/dev/null
+        wait "$pid"
     done
     if [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-        (docker_exec run --rm --name "$prefix-ownership" --runtime=runc --network=none \
+        if limit=$(remaining_sec 600) && timed_docker "$limit" run --rm --name "$prefix-ownership" --runtime=runc --network=none \
             --env NVIDIA_VISIBLE_DEVICES=void --user 0:0 \
             --mount "type=bind,source=$private,target=/artifacts" "${jit_mount[@]}" \
-            --entrypoint chown "$image_id" -hR -- "$uid:$gid" /artifacts "${jit_paths[@]}") \
-            >/dev/null || failed=1
+            --entrypoint chown "$image_id" -hR -- "$uid:$gid" /artifacts "${jit_paths[@]}" \
+            >/dev/null; then
+            :
+        else
+            failed=1
+            timed_docker 0.4 rm --force "$prefix-ownership" >/dev/null || true
+        fi
     fi
     # A shard can leave root-owned counts unreadable to the runner until chown.
-    if (( code == 0 && failed == 0 && num_shards > 1 )); then
+    if (( code == 0 && failed == 0 )); then
         host_runtime summarize "$private" "$num_shards" || code=1
     fi
     if [[ -n "$jit_cache_dir" ]]; then
         exec 8>&- 9>&-
-        host_runtime prune "$jit_cache_dir" || failed=1
+        if (( code != 130 && code != 143 )); then
+            if limit=$(remaining_sec 200); then
+                timeout -k 0.2 "$limit" python3 "$helpers/host_runtime.py" prune "$jit_cache_dir" 2>&3 || failed=1
+            else
+                failed=1
+            fi
+        fi
     fi
     release_devices
     if (( failed )); then

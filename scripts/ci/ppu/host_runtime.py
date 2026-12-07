@@ -18,9 +18,10 @@ JIT_INPUTS = (
     "python/sglang/srt/hardware_backend/sail",
     "python/sglang/srt/layers/deep_gemm_wrapper",
     "python/sglang/srt/layers/moe",
-    "python/sglang/srt/layers/quantization/*sail*",
-    "python/sglang/kernels/jit",
+    "python/sglang/srt/layers/quantization",
     "python/sglang/srt/compilation",
+    "python/sglang/kernels/jit",
+    "python/sglang/kernels/ops",
 )
 
 
@@ -141,9 +142,13 @@ def pull_log(repo, mounts):
 
 
 def summarize(private, count):
-    paths = [private / f"shard-{i}/summary-counts.txt" for i in range(count)]
-    if not any(p.exists() or p.is_symlink() for p in paths):
-        return
+    if count < 1:
+        raise InvalidInput("Invalid shard count")
+    paths = (
+        [private / "summary-counts.txt"]
+        if count == 1
+        else [private / f"shard-{i}/summary-counts.txt" for i in range(count)]
+    )
     results = []
     for i, path in enumerate(paths):
         if path.is_symlink() or not path.is_file():
@@ -153,9 +158,10 @@ def summarize(private, count):
             raise InvalidInput(f"Invalid summary for shard {i}")
         total = int(match[1])
         results.append(dict(shard=i, passed=total, total=total))
-    total = sum(r["total"] for r in results)
-    summary = dict(shards=results, passed=total, total=total)
-    (private / "shards-summary.json").write_text(json.dumps(summary) + "\n")
+    if count > 1:
+        total = sum(r["total"] for r in results)
+        summary = dict(shards=results, passed=total, total=total)
+        (private / "shards-summary.json").write_text(json.dumps(summary) + "\n")
 
 
 if __name__ == "__main__":

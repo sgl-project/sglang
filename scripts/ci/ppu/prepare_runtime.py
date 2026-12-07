@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 import argparse
+import ast
 import hashlib
 import importlib.util
 import json
@@ -145,6 +148,12 @@ def resolve_model(model, hub):
             validate_symlinks(source, env)
             target = checkpoint = "/models/" + env.split("_")[2].lower()
             ref = "main"
+            mounts = [
+                {
+                    "source": str(mount_path(source, model)),
+                    "target": str(mount_path(target, model)),
+                }
+            ]
         else:
             repo = (hub / ("models--" + slug)).resolve(strict=True)
             if not repo.is_dir() or not repo.is_relative_to(hub) or repo == hub:
@@ -160,8 +169,70 @@ def resolve_model(model, hub):
             snapshot = entry.resolve(strict=True)
             target = "/models/" + slug
             if snapshot.is_relative_to(repo):
-                source = repo  # Keep the snapshot's relative links to blobs/ intact.
+                snapshots_root = (repo / "snapshots").resolve(strict=True)
+                if (
+                    entry.is_symlink()
+                    or not snapshot.is_dir()
+                    or snapshot.parent != snapshots_root
+                ):
+                    raise InvalidInput(f"Invalid internal snapshot for {model}")
+                blobs_candidate = repo / "blobs"
+                blobs_dir = None
+                if blobs_candidate.exists() or blobs_candidate.is_symlink():
+                    if blobs_candidate.is_symlink() or not blobs_candidate.is_dir():
+                        raise InvalidInput(f"Invalid blobs directory for {model}")
+                    blobs_dir = blobs_candidate.resolve(strict=True)
+                referenced_blobs = set()
+
+                def walk_error(error):
+                    raise error
+
+                with private_paths(f"symlink in {model}"):
+                    for directory, dirs, files in os.walk(snapshot, onerror=walk_error):
+                        resolved_dir = Path(directory).resolve(strict=True)
+                        for name in dirs + files:
+                            link = Path(directory, name)
+                            if not link.is_symlink():
+                                continue
+                            raw_target = link.readlink()
+                            if raw_target.is_absolute():
+                                raise InvalidInput(
+                                    f"Absolute or escaping symlink in {model}"
+                                )
+                            direct = Path(os.path.normpath(resolved_dir / raw_target))
+                            resolved = link.resolve(strict=True)
+                            if direct.is_relative_to(
+                                snapshot
+                            ) and resolved.is_relative_to(snapshot):
+                                continue
+                            if (
+                                blobs_dir is not None
+                                and direct.parent == blobs_dir
+                                and not direct.is_symlink()
+                                and resolved == direct
+                                and resolved.is_file()
+                            ):
+                                referenced_blobs.add(resolved)
+                                continue
+                            raise InvalidInput(
+                                f"Absolute or escaping symlink in {model}"
+                            )
                 checkpoint = f"{target}/snapshots/{ref}"
+                mounts = [
+                    {
+                        "source": str(mount_path(snapshot, model)),
+                        "target": str(mount_path(checkpoint, model)),
+                    }
+                ]
+                for blob in sorted(referenced_blobs, key=lambda p: p.name):
+                    mounts.append(
+                        {
+                            "source": str(mount_path(blob, model)),
+                            "target": str(
+                                mount_path(f"{target}/blobs/{blob.name}", model)
+                            ),
+                        }
+                    )
             else:
                 # Only the snapshot entry may point out of the HF repository.
                 if (
@@ -171,16 +242,18 @@ def resolve_model(model, hub):
                     or hub.is_relative_to(snapshot)
                 ):
                     raise InvalidInput(f"Invalid external snapshot symlink for {model}")
-                source, checkpoint = snapshot, target
-            validate_symlinks(source, model)
+                validate_symlinks(snapshot, model)
+                checkpoint = target
+                mounts = [
+                    {
+                        "source": str(mount_path(snapshot, model)),
+                        "target": str(mount_path(target, model)),
+                    }
+                ]
         config = snapshot / "config.json"
         if not config.is_file():
             raise InvalidInput(f"Missing config.json for {model}")
-        mount = {
-            "source": str(mount_path(source, model)),
-            "target": str(mount_path(target, model)),
-        }
-        return mount, checkpoint, {"ref": ref, "config_sha256": sha256(config)}
+        return mounts, checkpoint, {"ref": ref, "config_sha256": sha256(config)}
 
 
 def resolve_host_mounts(repo):
@@ -202,8 +275,8 @@ def resolve_host_mounts(repo):
     )
     mounts, model_map, provenance = [], {}, {}
     for model in requested_models():
-        mount, model_map[model], provenance[model] = resolve_model(model, hub)
-        mounts.append(mount)
+        model_mounts, model_map[model], provenance[model] = resolve_model(model, hub)
+        mounts.extend(model_mounts)
     roots = [wheels, cache, *(Path(m["source"]) for m in mounts)]
     if hub:
         roots.append(hub)
@@ -227,38 +300,158 @@ def load_ci_register():
     return module
 
 
+def _blob_has_ppu_registration(content: bytes, registry, blob: Path) -> bool:
+    blob.write_bytes(content)
+    try:
+        regs, _ = registry.ut_parse_one_file(str(blob))
+        return any(reg.backend == registry.HWBackend.PPU for reg in regs)
+    except (SyntaxError, ValueError):
+        pass
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return b"register_ppu_ci" in content
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            name = (
+                fn.id
+                if isinstance(fn, ast.Name)
+                else fn.attr
+                if isinstance(fn, ast.Attribute)
+                else None
+            )
+            if name == "register_ppu_ci":
+                return True
+    return False
+
+
+def _imported_kernel_paths(content: bytes) -> set[str]:
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return set()
+    modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "sglang.kernels" or alias.name.startswith(
+                    "sglang.kernels."
+                ):
+                    modules.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module == "sglang.kernels" or node.module.startswith(
+                "sglang.kernels."
+            ):
+                modules.add(node.module)
+                for alias in node.names:
+                    if alias.name != "*":
+                        modules.add(f"{node.module}.{alias.name}")
+    paths = set()
+    for module in modules:
+        rel = Path("python", *module.split(".")).as_posix()
+        paths.add(rel + ".py")
+        paths.add(rel + "/__init__.py")
+    return paths
+
+
+def _read_rev_file(repo: Path, git: list[str], rev: str, rel: str) -> bytes | None:
+    if rev == "WORKTREE":
+        path = repo / rel
+        return path.read_bytes() if path.is_file() else None
+    if not subprocess.check_output(
+        [*git, "ls-tree", rev, "--", rel], stderr=subprocess.DEVNULL
+    ):
+        return None
+    return subprocess.check_output(
+        [*git, "show", f"{rev}:{rel}"], stderr=subprocess.DEVNULL
+    )
+
+
+def _iter_ppu_candidate_test_files(repo: Path, git: list[str], rev: str):
+    if rev == "WORKTREE":
+        root = repo / "test/registered"
+        if not root.is_dir():
+            return
+        for path in sorted(root.rglob("*.py")):
+            if path.name in ("conftest.py", "__init__.py") or not path.is_file():
+                continue
+            raw = path.read_bytes()
+            if b"ppu" in raw.lower():
+                yield raw
+        return
+    proc = subprocess.run(
+        [*git, "grep", "-I", "-l", "-z", "-i", "ppu", rev, "--", "test/registered/"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(proc.returncode, proc.args)
+    for entry in filter(None, os.fsdecode(proc.stdout).split("\0")):
+        # Output format from `git grep <rev> --`: "<rev>:<path>".
+        _, _, rel = entry.partition(":")
+        rel = rel or entry
+        path = Path(rel)
+        if path.suffix != ".py" or path.name in ("conftest.py", "__init__.py"):
+            continue
+        content = _read_rev_file(repo, git, rev, rel)
+        if content is not None:
+            yield content
+
+
 def detect_ppu_test_changes(repo: Path, base_sha: str, head_rev: str = "HEAD") -> bool:
     registry = load_ci_register()
     git = ["git", "-C", str(repo)]
     worktree = head_rev == "WORKTREE"
     revision = base_sha if worktree else f"{base_sha}...{head_rev}"
-    scope = ["--", "test/registered/"]
+    scope = ["--", "test/registered/", "python/sglang/kernels/"]
     names = subprocess.check_output(
-        [*git, "diff", "--no-renames", "--name-only", "-z", revision, *scope]
+        [*git, "diff", "--no-renames", "--name-only", "-z", revision, *scope],
+        stderr=subprocess.DEVNULL,
     )
     if worktree:
         names += subprocess.check_output(
-            [*git, "ls-files", "--others", "--exclude-standard", "-z", *scope]
+            [*git, "ls-files", "--others", "--exclude-standard", "-z", *scope],
+            stderr=subprocess.DEVNULL,
         )
+    changed = sorted(set(filter(None, os.fsdecode(names).split("\0"))))
+    changed_tests = [
+        name
+        for name in changed
+        if name.startswith("test/registered/")
+        and Path(name).suffix == ".py"
+        and Path(name).name not in ("conftest.py", "__init__.py")
+    ]
+    changed_kernels = {
+        name
+        for name in changed
+        if name.startswith("python/sglang/kernels/") and Path(name).suffix == ".py"
+    }
+    sail_dispatch = re.compile(
+        rb"\bis_sail\b|csrc/sail|hardware_backend[./]sail|platforms[./]sail|HWBackend\.PPU"
+    )
     with tempfile.TemporaryDirectory() as tmp:
         blob = Path(tmp) / "test.py"
-        for name in filter(None, os.fsdecode(names).split("\0")):
-            path = Path(name)
-            if path.suffix != ".py" or path.name in ("conftest.py", "__init__.py"):
-                continue
+        for name in changed_tests:
             for rev in (base_sha, head_rev):
-                if rev == "WORKTREE":
-                    if not (repo / path).is_file():
-                        continue
-                    content = (repo / path).read_bytes()
-                else:
-                    if not subprocess.check_output([*git, "ls-tree", rev, "--", name]):
-                        continue  # Added or deleted file.
-                    content = subprocess.check_output([*git, "show", f"{rev}:{name}"])
-                blob.write_bytes(content)
-                regs, _ = registry.ut_parse_one_file(str(blob))
-                if any(reg.backend == registry.HWBackend.PPU for reg in regs):
+                content = _read_rev_file(repo, git, rev, name)
+                if content is not None and _blob_has_ppu_registration(
+                    content, registry, blob
+                ):
                     return True
+        if changed_kernels:
+            for name in sorted(changed_kernels):
+                for rev in (base_sha, head_rev):
+                    content = _read_rev_file(repo, git, rev, name)
+                    if content is not None and sail_dispatch.search(content):
+                        return True
+            imported_by_ppu_tests = set()
+            for rev in (base_sha, head_rev):
+                for content in _iter_ppu_candidate_test_files(repo, git, rev):
+                    if _blob_has_ppu_registration(content, registry, blob):
+                        imported_by_ppu_tests.update(_imported_kernel_paths(content))
+            if changed_kernels & imported_by_ppu_tests:
+                return True
     return False
 
 
@@ -338,12 +531,26 @@ def cli():
         except (OSError, RuntimeError, ValueError):
             parser.exit(2, "PPU CI: Invalid or inaccessible mount input\n")
     elif args.command == "detect-ppu-tests":
-        result = detect_ppu_test_changes(args.repo, args.base, args.head)
-        line = f"ppu={str(result).lower()}"
-        print(line)
-        if args.github_output:
-            with args.github_output.open("a") as output:
-                print(line, file=output)
+        try:
+            with private_paths("PR test changes"):
+                result = detect_ppu_test_changes(
+                    args.repo.resolve(strict=True), args.base, args.head
+                )
+                line = f"ppu={str(result).lower()}"
+                print(line)
+                if args.github_output:
+                    with args.github_output.open("a") as output:
+                        print(line, file=output)
+        except InvalidInput as error:
+            parser.exit(2, f"PPU CI: {error}\n")
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            SyntaxError,
+            subprocess.SubprocessError,
+        ):
+            parser.exit(2, "PPU CI: Failed to inspect PR test changes\n")
     else:
         main()
 

@@ -277,6 +277,112 @@ class TestPPUCISuite(unittest.TestCase):
                     else:
                         self.assertFalse(counts.exists())
 
+    def test_jit_cache_environment_redirects_sail_and_third_party_caches(self):
+        python_bin = next(
+            (
+                path
+                for name in ("python3.12", "python3.11", "python3.10")
+                if (path := shutil.which(name))
+            ),
+            sys.executable if sys.version_info >= (3, 10) else None,
+        )
+        if not python_bin:
+            self.skipTest("sglang.srt.environ requires Python 3.10+")
+        source = Path(__file__).with_name("build_and_test.sh").read_text()
+        start = 'if [[ -n "${PPU_CI_JIT_CACHE_CONTAINER_DIR:-}" ]]; then'
+        end = "\nfi\n"
+        self.assertIn(start, source)
+        snippet = source.split(start, 1)[1].split(end, 1)[0]
+        script = f"set -euo pipefail\n{start}\n{snippet}{end}"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "ephemeral-home"
+            jit_dir = root / "jit-cache"
+            home.mkdir()
+            jit_dir.mkdir()
+            repo_root = RUNNER.parents[1]
+            probe = (
+                "import importlib.util, json, os, sys; from pathlib import Path\n"
+                "from types import SimpleNamespace\n"
+                "class _Struct:\n"
+                "    def __init_subclass__(cls, **kwargs):\n"
+                "        pass\n"
+                "env_spec = importlib.util.spec_from_file_location('environ', sys.argv[1])\n"
+                "environ = importlib.util.module_from_spec(env_spec)\n"
+                "env_spec.loader.exec_module(environ)\n"
+                "sys.modules['sglang'] = SimpleNamespace()\n"
+                "sys.modules['sglang.srt'] = SimpleNamespace()\n"
+                "sys.modules['sglang.srt.environ'] = environ\n"
+                "sys.modules['sglang.kernels'] = SimpleNamespace()\n"
+                "sys.modules['sglang.kernels.jit'] = SimpleNamespace()\n"
+                "sys.modules['sglang.kernels.jit.utils'] = SimpleNamespace()\n"
+                "sys.modules['sglang.kernels.jit.utils.arch'] = SimpleNamespace(CompileArch=object, get_compile_arch=lambda *a, **k: None)\n"
+                "sys.modules['sglang.kernels.jit.utils.common'] = SimpleNamespace(cache_once=lambda f: f, is_hip_runtime=lambda: False, is_musa_runtime=lambda: False, is_sail_runtime=lambda: True)\n"
+                "compile_pkg = SimpleNamespace(toolchain=SimpleNamespace())\n"
+                "sys.modules['sglang.kernels.jit.utils.compile'] = compile_pkg\n"
+                "sys.modules['sglang.kernels.jit.utils.compile.toolchain'] = compile_pkg.toolchain\n"
+                "sys.modules['sglang.kernels.jit.utils.compile.paths'] = SimpleNamespace(KERNEL_PATH=Path('.'))\n"
+                "sys.modules['sglang.kernels.jit.utils.compile.spec'] = SimpleNamespace(BuildSpec=object)\n"
+                "sys.modules['msgspec'] = SimpleNamespace(Struct=_Struct, json=SimpleNamespace(decode=lambda *a, **k: []))\n"
+                "c_spec = importlib.util.spec_from_file_location('cache', sys.argv[2])\n"
+                "cache = importlib.util.module_from_spec(c_spec)\n"
+                "c_spec.loader.exec_module(cache)\n"
+                "s_spec = importlib.util.spec_from_file_location('sailify', sys.argv[3])\n"
+                "sailify = importlib.util.module_from_spec(s_spec)\n"
+                "s_spec.loader.exec_module(sailify)\n"
+                "print(json.dumps({\n"
+                "  'cache_root': str(cache.cache_root().resolve()),\n"
+                "  'sailify_root': str(sailify._sailify_root().resolve()),\n"
+                "  'third_party': {k: str(Path(v).resolve()) for k, v in environ.third_party_cache_defaults().items()},\n"
+                "  'env': {k: os.environ[k] for k in ('SGLANG_CACHE_DIR', 'SGLANG_JIT_CACHE_DIR', 'SGLANG_DG_CACHE_DIR', 'DG_JIT_CACHE_DIR', 'TRITON_CACHE_DIR', 'TORCHINDUCTOR_CACHE_DIR', 'FLASHINFER_WORKSPACE_BASE')},\n"
+                "}))\n"
+            )
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'{script}\n"{python_bin}" - "$1" "$2" "$3" <<\'PY\'\n{probe}PY',
+                    "probe",
+                    str(repo_root / "python/sglang/srt/environ.py"),
+                    str(repo_root / "python/sglang/kernels/jit/utils/compile/cache.py"),
+                    str(
+                        repo_root / "python/sglang/kernels/jit/utils/compile/sailify.py"
+                    ),
+                ],
+                env={
+                    **{
+                        k: v
+                        for k, v in os.environ.items()
+                        if not k.startswith(
+                            (
+                                "SGLANG_",
+                                "DG_",
+                                "TRITON_",
+                                "TORCHINDUCTOR_",
+                                "FLASHINFER_",
+                            )
+                        )
+                    },
+                    "HOME": str(home),
+                    "PPU_CI_JIT_CACHE_CONTAINER_DIR": str(jit_dir),
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            data = json.loads(result.stdout)
+            for label, value in (
+                ("cache_root", data["cache_root"]),
+                ("sailify_root", data["sailify_root"]),
+                *data["third_party"].items(),
+                *data["env"].items(),
+            ):
+                with self.subTest(key=label):
+                    resolved = Path(value).resolve()
+                    self.assertTrue(resolved.is_relative_to(jit_dir), value)
+                    self.assertFalse(resolved.is_relative_to(home), value)
+
 
 class TestPPUCIWorkflow(unittest.TestCase):
     @classmethod
@@ -290,7 +396,14 @@ class TestPPUCIWorkflow(unittest.TestCase):
         self.assertNotIn("push", workflow["on"])
         for event in ("workflow_dispatch", "workflow_call"):
             self.assertNotIn("runtime_image", workflow["on"][event]["inputs"])
-        self.assertNotIn("PPU_CI_RUNTIME_IMAGE", path.read_text())
+        text = path.read_text()
+        for key in (
+            "PPU_CI_RUNTIME_IMAGE",
+            "PPU_CI_HF_HUB_DIR",
+            "PPU_CI_JIT_CACHE_ROOT",
+            "PPU_CI_DEVICES",
+        ):
+            self.assertNotIn(key, text)
 
     def test_shared_ci_changes_do_not_require_ppu_labels(self):
         """Shared CI edits must not opt unrelated PRs into the PPU label gate."""
@@ -309,6 +422,8 @@ class TestPPUCIWorkflow(unittest.TestCase):
             ("python/sglang/srt/platforms/sail.py", True),
             ("scripts/ci/ppu/test_ppu_ci_suite.py", True),
             ("test/registered/core/test_basic_sanity_eagle3.py", False),
+            ("python/sglang/kernels/ops/quantization/per_token_quant_fp8.py", True),
+            ("python/sglang/kernels/ops/activation/silu_mul_quant.py", True),
             *(
                 (str(p.relative_to(RUNNER.parents[1])), True)
                 for p in (RUNNER.parents[1] / "python/sglang").rglob("*sail*")
@@ -357,6 +472,128 @@ class TestPPUCIWorkflow(unittest.TestCase):
                         prepare.detect_ppu_test_changes(repo, base, head), expected
                     )
                     base = head
+
+    def test_detects_operator_changes_for_registered_ppu_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = GitFixture(repo)
+            ppu_test = repo / "test/registered/kernels/ops/test_silu_op.py"
+            cuda_test = repo / "test/registered/kernels/ops/test_cuda_only.py"
+            ppu_op = repo / "python/sglang/kernels/ops/custom/op.py"
+            fp8_op = (
+                repo / "python/sglang/kernels/ops/quantization/per_token_quant_fp8.py"
+            )
+            cuda_op = repo / "python/sglang/kernels/ops/custom/cuda_op.py"
+            shared_ci = repo / "python/sglang/test/ci/ci_register.py"
+            for p in (ppu_test, cuda_test, ppu_op, fp8_op, cuda_op, shared_ci):
+                p.parent.mkdir(parents=True, exist_ok=True)
+            ppu_test.write_text(
+                "from sglang.kernels.ops.custom import op\n"
+                f'register_ppu_ci(est_time=1, suite="{SUITE}")\n'
+            )
+            cuda_test.write_text(
+                "from sglang.kernels.ops.custom.cuda_op import run\n"
+                'register_cuda_ci(est_time=1, suite="base-b-test-1-gpu-small")\n'
+            )
+            ppu_op.write_text("def op(): return 1\n")
+            fp8_op.write_text("def quant():\n    if is_sail():\n        return 1\n")
+            cuda_op.write_text("def run(): return 1\n")
+            shared_ci.write_text("# ci\n")
+            base = git.snapshot()
+
+            # Counterexample 1: PPU-dispatched kernel entrypoint modified -> True
+            fp8_op.write_text("def quant():\n    if is_sail():\n        return 2\n")
+            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, "WORKTREE"))
+            head = git.snapshot()
+            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, head))
+            base = head
+
+            # Counterexample 2: Operator module imported by registered PPU test -> True
+            ppu_op.write_text("def op(): return 2\n")
+            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, "WORKTREE"))
+            head = git.snapshot()
+            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, head))
+            base = head
+
+            # Positive controls: CUDA-only operator and shared CI helper -> False
+            for target_file in (cuda_op, shared_ci):
+                target_file.write_text("# updated\n")
+                self.assertFalse(
+                    prepare.detect_ppu_test_changes(repo, base, "WORKTREE")
+                )
+                head = git.snapshot()
+                self.assertFalse(prepare.detect_ppu_test_changes(repo, base, head))
+                base = head
+
+    def test_detect_ppu_tests_cli_sanitizes_errors(self):
+        script = RUNNER.parent.parent / "scripts/ci/ppu/prepare_runtime.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            git = GitFixture(repo)
+            base = git.snapshot()
+            bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "detect-ppu-tests",
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    "not-a-valid-sha",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("PPU CI:", bad.stderr)
+            self.assertNotIn(str(repo), bad.stdout + bad.stderr)
+            self.assertNotIn(tmp, bad.stdout + bad.stderr)
+
+            non_literal = repo / "test/registered/ppu/test_non_literal.py"
+            non_literal.parent.mkdir(parents=True, exist_ok=True)
+            non_literal.write_text(
+                f'EST = 1\nregister_ppu_ci(est_time=EST, suite="{SUITE}")\n'
+            )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "detect-ppu-tests",
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    base,
+                    "--head",
+                    "WORKTREE",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "ppu=true")
+            self.assertEqual(res.stderr, "")
+            non_literal.write_text("def broken(:\n")
+            broken = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "detect-ppu-tests",
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    base,
+                    "--head",
+                    "WORKTREE",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(broken.returncode, 0, broken.stderr)
+            self.assertEqual(broken.stdout.strip(), "ppu=false")
+            self.assertEqual(broken.stderr, "")
 
     def test_device_jobs_require_build_but_not_manual_checks(self):
         self.assertNotIn("ppu-ci-selftest", self.jobs)
@@ -616,27 +853,40 @@ class TestPPURuntimeCache(unittest.TestCase):
     def assert_offline(self, plan, configs):
         from huggingface_hub import hf_hub_download
 
-        # Translate just the selected binds back onto this host; never point the
-        # offline client at the original hub. Include the nested snapshots path.
+        # Materialize an isolated container root strictly from selected mounts so
+        # sibling snapshots and unreferenced blobs cannot resolve through host paths.
+        container_root = self.root / "container-view"
+        if container_root.exists():
+            shutil.rmtree(container_root)
+        container_root.mkdir()
+        for mount in plan["mounts"]:
+            src = Path(mount["source"])
+            dst = container_root / mount["target"].lstrip("/")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_dir():
+                shutil.copytree(src, dst, symlinks=True)
+            else:
+                shutil.copyfile(src, dst, follow_symlinks=True)
+
         checkpoints = {}
-        for mount, (model, checkpoint) in zip(
-            plan["mounts"], plan["model_map"].items()
-        ):
-            relative = Path(checkpoint).relative_to(mount["target"])
-            checkpoints[model] = Path(mount["source"]) / relative
+        for model, checkpoint in plan["model_map"].items():
+            checkpoints[model] = container_root / checkpoint.lstrip("/")
         hub = self.root / "offline-hub"
+        if hub.exists():
+            shutil.rmtree(hub)
         prepare.prepare_model_cache(hub, checkpoints)
         self.assertEqual(configs.keys(), checkpoints.keys())
         for model, config in configs.items():
             resolved = hf_hub_download(
                 model, "config.json", cache_dir=hub, local_files_only=True
             )
-            self.assertTrue(config.samefile(resolved))
+            self.assertEqual(Path(resolved).read_text(), model)
             self.assertEqual(config.read_text(), model)
             self.assertEqual(
                 plan["provenance"][model]["config_sha256"],
                 hashlib.sha256(model.encode()).hexdigest(),
             )
+        return container_root
 
     def test_legacy_mounts_prepare_every_model(self):
         configs = {}
@@ -715,6 +965,8 @@ class TestPPURuntimeCache(unittest.TestCase):
         )
         configs = {}
         expected = []
+        internal_snapshots = []
+        external_roots = []
         for i, model in enumerate((*prepare.PUBLIC_HF_MODELS, "test/extra")):
             slug = model.replace("/", "--")
             repo = hub / ("models--" + slug)
@@ -727,30 +979,64 @@ class TestPPURuntimeCache(unittest.TestCase):
                 (repo / "blobs").mkdir()
                 config = repo / "blobs/config"
                 (snapshot / "config.json").symlink_to("../../blobs/config")
-                expected.append(repo)
+                # Sibling snapshot and unreferenced blob must stay excluded.
+                sibling_snap = repo / "snapshots/unselected"
+                sibling_snap.mkdir()
+                secret_blob = repo / "blobs/unreferenced-secret"
+                secret_blob.write_text("secret-sibling")
+                (sibling_snap / "config.json").symlink_to(
+                    "../../blobs/unreferenced-secret"
+                )
+                expected.extend([snapshot, config])
+                internal_snapshots.append(snapshot)
             else:
                 external = self.root / "checkpoints" / slug
                 external.mkdir(parents=True)
                 snapshot.symlink_to(os.path.relpath(external, snapshot.parent))
                 config = external / "config.json"
                 expected.append(external)
+                external_roots.append(external)
             config.write_text(model)
             configs[model] = config
         plan = prepare.resolve_host_mounts(self.repo)
-        self.assertEqual([Path(m["source"]) for m in plan["mounts"]], expected)
+        mount_sources = [Path(m["source"]) for m in plan["mounts"]]
+        self.assertEqual(mount_sources, expected)
+        self.assertNotIn("unselected", " ".join(str(p) for p in mount_sources))
+        self.assertNotIn("unreferenced-secret", " ".join(str(p) for p in mount_sources))
         self.assertTrue(
             all(p["ref"] == "revision" for p in plan["provenance"].values())
         )
-        self.assert_offline(plan, configs)
-        for path in expected[:2]:
-            for target in (self.root, "..", "dangling"):
-                with self.subTest(layout=path.name, target=str(target)):
-                    bad = path / "bad"
-                    bad.symlink_to(target)
+        container_root = self.assert_offline(plan, configs)
+        self.assertEqual(list(container_root.rglob("unselected")), [])
+        self.assertEqual(list(container_root.rglob("unreferenced-secret")), [])
+        for target in (
+            self.root,
+            "..",
+            "../unselected/config.json",
+            "../../refs/main",
+            "dangling",
+        ):
+            with self.subTest(layout="internal-snapshot", target=str(target)):
+                bad = internal_snapshots[0] / "bad"
+                bad.unlink(missing_ok=True)
+                bad.symlink_to(target)
+                try:
                     with self.assertRaisesRegex(prepare.InvalidInput, "symlink") as ctx:
                         prepare.resolve_host_mounts(self.repo)
                     self.assertNotIn(str(self.root), str(ctx.exception))
-                    bad.unlink()
+                finally:
+                    bad.unlink(missing_ok=True)
+        for target in (self.root, "..", "dangling"):
+            with self.subTest(layout="external", target=str(target)):
+                bad = external_roots[0] / "bad"
+                bad.unlink(missing_ok=True)
+                bad.symlink_to(target)
+                try:
+                    with self.assertRaisesRegex(prepare.InvalidInput, "symlink") as ctx:
+                        prepare.resolve_host_mounts(self.repo)
+                    self.assertNotIn(str(self.root), str(ctx.exception))
+                finally:
+                    bad.unlink(missing_ok=True)
 
     def test_invalid_extra_ids(self):
         os.environ["PPU_CI_HF_HUB_DIR"] = "configured"

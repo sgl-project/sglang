@@ -82,8 +82,11 @@ jobs:
               - "python/sglang/srt/platforms/sail.py"
               - "python/sglang/srt/hardware_backend/sail/**"
               - "python/sglang/srt/layers/deep_gemm_wrapper/**"
-              - "python/sglang/srt/layers/quantization/*sail*"
-              - "python/sglang/kernels/ops/quantization/*sail*"
+              - "python/sglang/srt/layers/moe/**"
+              - "python/sglang/srt/layers/quantization/**"
+              - "python/sglang/kernels/ops/activation/**"
+              - "python/sglang/kernels/ops/moe/**"
+              - "python/sglang/kernels/ops/quantization/**"
               - "python/sglang/srt/layers/attention/flashmla_backend.py"
               - "python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py"
               - "python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py"
@@ -93,9 +96,8 @@ jobs:
               - "python/sglang/kernels/aot/setup_sail.py"
               - "python/sglang/kernels/aot/pyproject_sail.toml"
               - "python/sglang/kernels/aot/csrc/common_extension_sail.cc"
-              - "python/sglang/kernels/jit/utils/compile/sailify.py"
-              - "python/sglang/kernels/jit/utils/sail_flags.py"
-              - "python/sglang/kernels/jit/utils/compile/sail_flags.py"
+              - "python/sglang/kernels/jit/utils/**"
+              - "python/sglang/kernels/jit/include/**"
               - "python/sglang/kernels/jit/csrc/sail/**"
               - "test/registered/ppu/**"
 
@@ -226,9 +228,6 @@ jobs:
       - name: Run the PPU model sanity suite in isolated Docker
         env:
           CONFIG_PPU_CI_DEVICE: ${{ vars.PPU_CI_DEVICE }}
-          CONFIG_PPU_CI_DEVICES: ${{ vars.PPU_CI_DEVICES }}
-          CONFIG_PPU_CI_HF_HUB_DIR: ${{ vars.PPU_CI_HF_HUB_DIR }}
-          CONFIG_PPU_CI_JIT_CACHE_ROOT: ${{ vars.PPU_CI_JIT_CACHE_ROOT }}
           CONFIG_PPU_CI_TARGET_MODEL_PATH: ${{ vars.PPU_CI_TARGET_MODEL_PATH }}
           CONFIG_PPU_CI_EAGLE3_MODEL_PATH: ${{ vars.PPU_CI_EAGLE3_MODEL_PATH }}
           CONFIG_PPU_CI_DFLASH_MODEL_PATH: ${{ vars.PPU_CI_DFLASH_MODEL_PATH }}
@@ -236,7 +235,7 @@ jobs:
           CONFIG_PPU_CI_SMALL_MODEL_PATH: ${{ vars.PPU_CI_SMALL_MODEL_PATH }}
           CONFIG_PPU_CI_EVAL_CACHE: ${{ vars.PPU_CI_EVAL_CACHE }}
         run: |
-          for key in PPU_CI_DEVICE PPU_CI_DEVICES PPU_CI_HF_HUB_DIR PPU_CI_JIT_CACHE_ROOT PPU_CI_TARGET_MODEL_PATH PPU_CI_EAGLE3_MODEL_PATH PPU_CI_DFLASH_MODEL_PATH PPU_CI_MLA_MODEL_PATH PPU_CI_SMALL_MODEL_PATH PPU_CI_EVAL_CACHE; do
+          for key in PPU_CI_DEVICE PPU_CI_TARGET_MODEL_PATH PPU_CI_EAGLE3_MODEL_PATH PPU_CI_DFLASH_MODEL_PATH PPU_CI_MLA_MODEL_PATH PPU_CI_SMALL_MODEL_PATH PPU_CI_EVAL_CACHE; do
             override="CONFIG_$key"
             if [[ -n "${!override}" ]]; then
               export "$key=${!override}"
