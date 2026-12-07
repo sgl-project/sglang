@@ -281,6 +281,17 @@ message GetLoadRequest {
   // Optional assertion of the addressed listener's DP rank. A different rank
   // is INVALID_ARGUMENT. Discover the other listeners through GetServerInfo.
   optional uint32 dp_rank = 1;
+  // Include the listener's live admission budget for a new resumable Generate.
+  bool include_decode_replay_capacity = 2;
+}
+
+message DecodeReplayCapacity {
+  // Opaque identity of the underlying slot pool for its lifetime. Reports with
+  // the same pool_id describe one budget, even through different endpoints.
+  string pool_id = 1;
+  // How many new resumable generations the pool can admit at the time of this
+  // read. Zero means full or draining. Existing handles do not need a new slot.
+  uint32 available_slots = 2;
 }
 
 message GetLoadResponse {
@@ -296,6 +307,10 @@ message GetLoadResponse {
   uint64 num_used_tokens = 7;
   uint64 max_total_num_tokens = 8;
   uint64 max_running_requests = 9;
+  // Present only when requested and supported by this Decode listener. The
+  // listener samples this during the RPC, separately from snapshot_unix_seconds.
+  // An absent message means unknown. A sample does not reserve a slot.
+  DecodeReplayCapacity decode_replay_capacity = 10;
 }
 
 message GetServerInfoResponse {

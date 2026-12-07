@@ -24878,6 +24878,11 @@ impl ::serde::Serialize for GetLoadRequest {
         if let Some(v) = &self.dp_rank {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "dp_rank", v)?;
         }
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "include_decode_replay_capacity",
+            &self.include_decode_replay_capacity,
+        )?;
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24895,6 +24900,7 @@ impl<'de> ::serde::Deserialize<'de> for GetLoadRequest {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut f_dp_rank = None;
+                let mut f_include_decode_replay_capacity = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "dp_rank" => {
@@ -24903,6 +24909,14 @@ impl<'de> ::serde::Deserialize<'de> for GetLoadRequest {
                             }
                             f_dp_rank = Some(map.next_value::<Option<u32>>()?);
                         }
+                        "include_decode_replay_capacity" => {
+                            if f_include_decode_replay_capacity.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "include_decode_replay_capacity",
+                                ));
+                            }
+                            f_include_decode_replay_capacity = Some(map.next_value::<bool>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -24910,6 +24924,64 @@ impl<'de> ::serde::Deserialize<'de> for GetLoadRequest {
                 }
                 Ok(GetLoadRequest {
                     dp_rank: f_dp_rank.flatten(),
+                    include_decode_replay_capacity: f_include_decode_replay_capacity
+                        .unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for DecodeReplayCapacity {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "pool_id", &self.pool_id)?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "available_slots",
+            &self.available_slots,
+        )?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for DecodeReplayCapacity {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = DecodeReplayCapacity;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct DecodeReplayCapacity")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_pool_id = None;
+                let mut f_available_slots = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "pool_id" => {
+                            if f_pool_id.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("pool_id"));
+                            }
+                            f_pool_id = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "available_slots" => {
+                            if f_available_slots.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("available_slots"));
+                            }
+                            f_available_slots = Some(map.next_value::<u32>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(DecodeReplayCapacity {
+                    pool_id: f_pool_id.unwrap_or_default(),
+                    available_slots: f_available_slots.unwrap_or_default(),
                 })
             }
         }
@@ -24957,6 +25029,9 @@ impl ::serde::Serialize for GetLoadResponse {
             "max_running_requests",
             &self.max_running_requests,
         )?;
+        if let Some(v) = &self.decode_replay_capacity {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "decode_replay_capacity", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24982,6 +25057,7 @@ impl<'de> ::serde::Deserialize<'de> for GetLoadResponse {
                 let mut f_num_used_tokens = None;
                 let mut f_max_total_num_tokens = None;
                 let mut f_max_running_requests = None;
+                let mut f_decode_replay_capacity = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "dp_rank" => {
@@ -25051,6 +25127,15 @@ impl<'de> ::serde::Deserialize<'de> for GetLoadResponse {
                             }
                             f_max_running_requests = Some(map.next_value::<u64>()?);
                         }
+                        "decode_replay_capacity" => {
+                            if f_decode_replay_capacity.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "decode_replay_capacity",
+                                ));
+                            }
+                            f_decode_replay_capacity =
+                                Some(map.next_value::<Option<DecodeReplayCapacity>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -25066,6 +25151,7 @@ impl<'de> ::serde::Deserialize<'de> for GetLoadResponse {
                     num_used_tokens: f_num_used_tokens.unwrap_or_default(),
                     max_total_num_tokens: f_max_total_num_tokens.unwrap_or_default(),
                     max_running_requests: f_max_running_requests.unwrap_or_default(),
+                    decode_replay_capacity: f_decode_replay_capacity.flatten(),
                 })
             }
         }

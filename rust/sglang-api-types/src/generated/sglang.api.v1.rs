@@ -3972,6 +3972,20 @@ pub struct GetLoadRequest {
     /// is INVALID_ARGUMENT. Discover the other listeners through GetServerInfo.
     #[prost(uint32, optional, tag = "1")]
     pub dp_rank: ::core::option::Option<u32>,
+    /// Include the listener's live admission budget for a new resumable Generate.
+    #[prost(bool, tag = "2")]
+    pub include_decode_replay_capacity: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DecodeReplayCapacity {
+    /// Opaque identity of the underlying slot pool for its lifetime. Reports with
+    /// the same pool_id describe one budget, even through different endpoints.
+    #[prost(string, tag = "1")]
+    pub pool_id: ::prost::alloc::string::String,
+    /// How many new resumable generations the pool can admit at the time of this
+    /// read. Zero means full or draining. Existing handles do not need a new slot.
+    #[prost(uint32, tag = "2")]
+    pub available_slots: u32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLoadResponse {
@@ -3996,6 +4010,11 @@ pub struct GetLoadResponse {
     pub max_total_num_tokens: u64,
     #[prost(uint64, tag = "9")]
     pub max_running_requests: u64,
+    /// Present only when requested and supported by this Decode listener. The
+    /// listener samples this during the RPC, separately from snapshot_unix_seconds.
+    /// An absent message means unknown. A sample does not reserve a slot.
+    #[prost(message, optional, tag = "10")]
+    pub decode_replay_capacity: ::core::option::Option<DecodeReplayCapacity>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetServerInfoResponse {

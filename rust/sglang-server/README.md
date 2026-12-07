@@ -89,3 +89,13 @@ The RPC does not enqueue scheduler work. It returns `UNAVAILABLE` until a
 snapshot is usable, including when shared-memory publication is disabled or a
 publisher holds the snapshot lock. Clients can use the sample time to reject
 stale load data according to their own routing policy.
+
+For a new resumable Decode request, set `include_decode_replay_capacity` on
+`GetLoad`. A caller can skip a listener reporting zero `available_slots` and try
+another. An omitted `decode_replay_capacity` means the budget is unknown.
+Reports with the same `pool_id` draw on the same slots and should be counted
+once. The listener samples its pool during the RPC. Another caller can claim
+the last slot before `Generate`, which then returns `RESOURCE_EXHAUSTED`.
+Send `ResumeGenerate` and ACKs to the original owner even when its pool is
+full. To exercise the pre-dispatch check on a P/D pair, pass
+`--require-replay-slot` to `verify_decode_resume`.

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use rustix::fs::FlockOperation;
 use serde::Deserialize;
-use sglang_api_types::api::v1::{GetLoadRequest, GetLoadResponse};
+use sglang_api_types::api::v1::GetLoadResponse;
 use tonic::Status;
 
 use crate::api_server::load_snapshot::read_snapshots;
@@ -26,12 +26,9 @@ pub(super) async fn get_load(
     args: &ServerArgs,
     dp_rank: u32,
     instance_id: &str,
-    request: GetLoadRequest,
+    requested_rank: Option<u32>,
 ) -> Result<GetLoadResponse, Status> {
-    if request
-        .dp_rank
-        .is_some_and(|requested| requested != dp_rank)
-    {
+    if requested_rank.is_some_and(|requested| requested != dp_rank) {
         return Err(Status::invalid_argument(
             "DP rank is not served by this listener",
         ));
@@ -74,6 +71,7 @@ pub(super) async fn get_load(
         num_used_tokens: snapshot.num_used_tokens,
         max_total_num_tokens: snapshot.max_total_num_tokens,
         max_running_requests: snapshot.max_running_requests,
+        decode_replay_capacity: None,
     })
 }
 
@@ -104,9 +102,7 @@ mod tests {
             load_snapshot_dp_rank: 1,
             ..Default::default()
         };
-        let load = get_load(&args, 1, "boot", GetLoadRequest { dp_rank: Some(1) })
-            .await
-            .unwrap();
+        let load = get_load(&args, 1, "boot", Some(1)).await.unwrap();
         assert_eq!(load.dp_rank, 1);
         assert_eq!(load.instance_id, "boot");
         assert_eq!(load.snapshot_unix_seconds, 1.25);
@@ -114,7 +110,7 @@ mod tests {
         assert_eq!(load.num_waiting_requests, 3);
         assert_eq!(load.num_used_tokens, 128);
         assert_eq!(
-            get_load(&args, 1, "boot", GetLoadRequest { dp_rank: Some(0) })
+            get_load(&args, 1, "boot", Some(0))
                 .await
                 .unwrap_err()
                 .code(),
@@ -130,9 +126,7 @@ mod tests {
             (Some(1), Code::Unavailable),
             (None, Code::Unavailable),
         ] {
-            let status = get_load(&args, 1, "boot", GetLoadRequest { dp_rank: rank })
-                .await
-                .unwrap_err();
+            let status = get_load(&args, 1, "boot", rank).await.unwrap_err();
             assert_eq!(status.code(), expected);
         }
     }
@@ -148,27 +142,17 @@ mod tests {
         };
         // The fixture's second slot has been initialized but never sampled.
         assert_eq!(
-            get_load(&args, 1, "boot", GetLoadRequest::default())
-                .await
-                .unwrap_err()
-                .code(),
+            get_load(&args, 1, "boot", None).await.unwrap_err().code(),
             Code::Unavailable
         );
         args.load_snapshot_dp_rank = 0;
         let writer = File::open(&file.0).unwrap();
         flock(&writer, FlockOperation::LockExclusive).unwrap();
         assert_eq!(
-            get_load(&args, 0, "boot", GetLoadRequest::default())
-                .await
-                .unwrap_err()
-                .code(),
+            get_load(&args, 0, "boot", None).await.unwrap_err().code(),
             Code::Unavailable
         );
         drop(writer);
-        assert!(
-            get_load(&args, 0, "boot", GetLoadRequest::default())
-                .await
-                .is_ok()
-        );
+        assert!(get_load(&args, 0, "boot", None).await.is_ok());
     }
 }

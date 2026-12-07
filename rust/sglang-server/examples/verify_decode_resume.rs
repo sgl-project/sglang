@@ -19,7 +19,8 @@ type Client = SglangServiceClient<Channel>;
 
 const USAGE: &str = "verify_decode_resume --prefill-endpoint http://P:30001 \
     --decode-endpoint http://D:30001 --bootstrap-host P --bootstrap-port 30000 \
-    [--max-new-tokens 1300] [--disconnect-after-acked-tokens 800] [--pause-ms 250]";
+    [--max-new-tokens 1300] [--disconnect-after-acked-tokens 800] [--pause-ms 250] \
+    [--require-replay-slot]";
 
 struct Options {
     prefill: String,
@@ -29,13 +30,19 @@ struct Options {
     length: i64,
     disconnect: usize,
     pause: Duration,
+    require_replay_slot: bool,
 }
 
 impl Options {
     fn parse() -> ProbeResult<Self> {
         let mut args = std::env::args().skip(1);
         let mut values = HashMap::new();
+        let mut require_replay_slot = false;
         while let Some(name) = args.next() {
+            if name == "--require-replay-slot" {
+                require_replay_slot = true;
+                continue;
+            }
             let value = args
                 .next()
                 .ok_or_else(|| format!("missing value for {name}"))?;
@@ -48,6 +55,7 @@ impl Options {
                 .ok_or_else(|| format!("missing required option {name}"))
         };
         let options = Self {
+            require_replay_slot,
             prefill: required(&mut values, "--prefill-endpoint")?,
             decode: required(&mut values, "--decode-endpoint")?,
             bootstrap_host: required(&mut values, "--bootstrap-host")?,
@@ -235,6 +243,25 @@ async fn probe(options: Options) -> ProbeResult<()> {
         || decode_info.decode_resume != Some(true)
     {
         return Err("expected a Prefill listener and a Decode listener advertising resume".into());
+    }
+    if options.require_replay_slot {
+        let report = decode
+            .get_load(api::GetLoadRequest {
+                dp_rank: Some(decode_rank),
+                include_decode_replay_capacity: true,
+            })
+            .await?
+            .into_inner();
+        let capacity = report
+            .decode_replay_capacity
+            .ok_or("Decode did not report replay capacity")?;
+        if capacity.available_slots == 0 {
+            return Err(format!(
+                "Decode replay pool {} has no available slots",
+                capacity.pool_id
+            )
+            .into());
+        }
     }
 
     let uuid = Uuid::new_v4();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::api_server::SnapshotFile;
 use crate::api_server::grpc::retained_generate::Limits;
 use crate::message::config::DisaggregationMode;
 use proto::generate_stream_item::Item;
@@ -10,15 +11,45 @@ type Client = SglangServiceClient<tonic::transport::Channel>;
 type Stream = Streaming<proto::GenerateStreamItem>;
 
 fn decode(limits: Limits) -> (Runtime, SocketAddr) {
+    start_decode(Some(limits), test_server_args())
+}
+
+fn start_decode(limits: Option<Limits>, args: ServerArgs) -> (Runtime, SocketAddr) {
     let (http, grpc) = free_loopback_addrs();
     let mut cfg = test_config(http, Some(grpc));
     cfg.server_args = Arc::new(ServerArgs {
         disaggregation_mode: DisaggregationMode::Decode,
-        ..test_server_args()
+        ..args
     });
-    let rt = start_with_resume(cfg, None, Some(limits)).expect("start Decode listener");
+    let rt = start_with_resume(cfg, None, limits).expect("start Decode listener");
     take_startup_freeze_gc(&rt);
     (rt, grpc)
+}
+
+fn reporting_decode(
+    limits: Option<Limits>,
+    rank: u32,
+    file: &SnapshotFile,
+) -> (Runtime, SocketAddr) {
+    let mut args = test_server_args();
+    args.deployment_info.dp_size = 2;
+    args.deployment_info.dp_rank = Some(rank);
+    args.load_snapshot_path = Some(file.0.display().to_string());
+    args.load_snapshot_dp_rank = rank as usize;
+    args.load_snapshot_dp_size = 2;
+    start_decode(limits, args)
+}
+
+async fn read_capacity(client: &mut Client) -> Option<proto::DecodeReplayCapacity> {
+    client
+        .get_load(proto::GetLoadRequest {
+            include_decode_replay_capacity: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .decode_replay_capacity
 }
 
 fn run(test: impl std::future::Future<Output = ()>) {
@@ -471,21 +502,43 @@ fn grpc_resume_unacknowledged_terminals_hold_admission_slots() {
     }
 
     run(async {
-        let (rt, addr) = decode(Limits {
-            executions: 2,
-            ..Limits::default()
-        });
+        let snapshot = SnapshotFile::new(2);
+        let (rt, addr) = reporting_decode(
+            Some(Limits {
+                executions: 2,
+                ..Limits::default()
+            }),
+            0,
+            &snapshot,
+        );
         let mut client = connect_grpc(addr).await;
+        assert!(
+            client
+                .get_load(proto::GetLoadRequest::default())
+                .await
+                .unwrap()
+                .into_inner()
+                .decode_replay_capacity
+                .is_none()
+        );
+        let initial = read_capacity(&mut client).await.unwrap();
+        assert_eq!(initial.available_slots, 2);
         let first = finish(&rt, &mut client, "first", 11).await;
+        assert_eq!(read_capacity(&mut client).await.unwrap().available_slots, 1);
         let second = finish(&rt, &mut client, "second", 22).await;
+        assert_eq!(read_capacity(&mut client).await.unwrap().available_slots, 0);
 
         let rejected = client.generate(request("third")).await.unwrap_err();
         assert_eq!(rejected.code(), Code::ResourceExhausted);
         no_scheduler_messages(&rt);
 
         confirm(&mut client, &first, 1).await;
+        assert_eq!(read_capacity(&mut client).await.unwrap().available_slots, 1);
         let third = finish(&rt, &mut client, "third", 33).await;
         let mut reader = connect_grpc(addr).await;
+        let full = read_capacity(&mut reader).await.unwrap();
+        assert_eq!(full.pool_id, initial.pool_id);
+        assert_eq!(full.available_slots, 0);
         let mut stream = reader
             .resume_generate(resume(&second, 0))
             .await
@@ -503,9 +556,60 @@ fn grpc_resume_unacknowledged_terminals_hold_admission_slots() {
         for token in 1..=3 {
             let lease = finish(&rt, &mut client, &format!("prompt-ack-{token}"), token).await;
             confirm(&mut client, &lease, 1).await;
+            assert_eq!(read_capacity(&mut client).await.unwrap(), initial);
         }
         no_scheduler_messages(&rt);
         rt.request_shutdown();
+    });
+}
+
+#[test]
+fn grpc_resume_capacity_is_scoped_to_the_decode_pool() {
+    run(async {
+        let snapshot = SnapshotFile::from_payloads(&[0, 1].map(|rank| {
+            rmp_serde::to_vec_named(&serde_json::json!({"dp_rank": rank, "timestamp": 1.25}))
+                .unwrap()
+        }));
+        let limits = Some(Limits {
+            executions: 1,
+            ..Limits::default()
+        });
+        let (first_rt, first_addr) = reporting_decode(limits, 0, &snapshot);
+        let (second_rt, second_addr) = reporting_decode(limits, 1, &snapshot);
+        let mut first = connect_grpc(first_addr).await;
+        let mut second = connect_grpc(second_addr).await;
+        let mut held = first.generate(request("held")).await.unwrap().into_inner();
+        let first_lease = attached(&mut held, 0).await;
+        emit(&first_rt, &only_generate(&first_rt), &[5], true);
+        assert_eq!(next_frame(&mut held, 1).await, (vec![5], true));
+        let full = read_capacity(&mut first).await.unwrap();
+        let free = read_capacity(&mut second).await.unwrap();
+        assert_ne!(full.pool_id, free.pool_id);
+        assert_eq!((full.available_slots, free.available_slots), (0, 1));
+
+        // Select directly from the two gRPC reports before dispatch.
+        let mut candidates = [(first, full, 0), (second, free, 1)];
+        let (target, _, rank) = candidates
+            .iter_mut()
+            .find(|(_, cap, _)| cap.available_slots > 0)
+            .unwrap();
+        let mut req = request("new");
+        req.routed_dp_rank = Some(*rank);
+        let mut stream = target.generate(req).await.unwrap().into_inner();
+        let lease = attached(&mut stream, 0).await;
+        assert_eq!(lease.handle.as_ref().unwrap().dp_rank, 1);
+        emit(&second_rt, &only_generate(&second_rt), &[7], true);
+        assert_eq!(next_frame(&mut stream, 1).await, (vec![7], true));
+        confirm(target, &lease, 1).await;
+        no_scheduler_messages(&first_rt);
+        confirm(&mut candidates[0].0, &first_lease, 1).await;
+        no_scheduler_messages(&second_rt);
+        first_rt.request_shutdown();
+        second_rt.request_shutdown();
+
+        let (disabled, addr) = reporting_decode(None, 0, &snapshot);
+        assert!(read_capacity(&mut connect_grpc(addr).await).await.is_none());
+        disabled.request_shutdown();
     });
 }
 

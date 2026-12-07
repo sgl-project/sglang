@@ -413,13 +413,19 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::GetLoadRequest>,
     ) -> Result<Response<api::GetLoadResponse>, Status> {
-        let response = loads::get_load(
+        let request = request.into_inner();
+        let mut response = loads::get_load(
             &self.server_args,
             self.core.listener_dp_rank(),
             self.core.instance_id(),
-            request.into_inner(),
+            request.dp_rank,
         )
         .await?;
+        if request.include_decode_replay_capacity
+            && let Some(pool) = &self.retained
+        {
+            response.decode_replay_capacity = Some(pool.capacity(self.core.is_draining()));
+        }
         Ok(Response::new(response))
     }
 

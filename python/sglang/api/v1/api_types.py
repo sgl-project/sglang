@@ -4358,6 +4358,7 @@ class GetLoadRequest(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.GetLoadRequest: JSON object (unknown keys ignored)."""
 
     dp_rank: Optional[int] = None
+    include_decode_replay_capacity: bool = False
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetLoadRequest":
@@ -4367,6 +4368,22 @@ class GetLoadRequest(msgspec.Struct, kw_only=True, frozen=True):
     def to_json_value(self) -> Dict[str, Any]:
         """Encode to a JSON-ready value (json.dumps-compatible)."""
         return encode_GetLoadRequest(self)
+
+
+class DecodeReplayCapacity(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.DecodeReplayCapacity: JSON object (unknown keys ignored)."""
+
+    pool_id: str = ""
+    available_slots: int = 0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "DecodeReplayCapacity":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_DecodeReplayCapacity(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_DecodeReplayCapacity(self)
 
 
 class GetLoadResponse(msgspec.Struct, kw_only=True, frozen=True):
@@ -4381,6 +4398,7 @@ class GetLoadResponse(msgspec.Struct, kw_only=True, frozen=True):
     num_used_tokens: int = 0
     max_total_num_tokens: int = 0
     max_running_requests: int = 0
+    decode_replay_capacity: Optional[DecodeReplayCapacity] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetLoadResponse":
@@ -12397,6 +12415,8 @@ def decode_GetLoadRequest(value: Any) -> GetLoadRequest:
     for key, x in m.items():
         if key == "dp_rank":
             kw["dp_rank"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "include_decode_replay_capacity":
+            kw["include_decode_replay_capacity"] = _expect_bool(x, expected="a boolean")
     return GetLoadRequest(**kw)
 
 
@@ -12404,6 +12424,25 @@ def encode_GetLoadRequest(v: GetLoadRequest) -> Dict[str, Any]:
     d: Dict[str, Any] = {}
     if v.dp_rank is not None:
         d["dp_rank"] = v.dp_rank
+    d["include_decode_replay_capacity"] = v.include_decode_replay_capacity
+    return d
+
+
+def decode_DecodeReplayCapacity(value: Any) -> DecodeReplayCapacity:
+    m = _expect_map(value, expected="struct DecodeReplayCapacity")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "pool_id":
+            kw["pool_id"] = _expect_str(x, expected="a string")
+        elif key == "available_slots":
+            kw["available_slots"] = _expect_uint(x, expected="u32")
+    return DecodeReplayCapacity(**kw)
+
+
+def encode_DecodeReplayCapacity(v: DecodeReplayCapacity) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["pool_id"] = v.pool_id
+    d["available_slots"] = v.available_slots
     return d
 
 
@@ -12429,6 +12468,8 @@ def decode_GetLoadResponse(value: Any) -> GetLoadResponse:
             kw["max_total_num_tokens"] = _expect_uint(x, expected="u64")
         elif key == "max_running_requests":
             kw["max_running_requests"] = _expect_uint(x, expected="u64")
+        elif key == "decode_replay_capacity":
+            kw["decode_replay_capacity"] = None if x is None else decode_DecodeReplayCapacity(x)
     return GetLoadResponse(**kw)
 
 
@@ -12443,6 +12484,8 @@ def encode_GetLoadResponse(v: GetLoadResponse) -> Dict[str, Any]:
     d["num_used_tokens"] = v.num_used_tokens
     d["max_total_num_tokens"] = v.max_total_num_tokens
     d["max_running_requests"] = v.max_running_requests
+    if v.decode_replay_capacity is not None:
+        d["decode_replay_capacity"] = encode_DecodeReplayCapacity(v.decode_replay_capacity)
     return d
 
 

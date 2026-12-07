@@ -111,6 +111,7 @@ fn limit(name: &str, default: usize, min: usize, max: usize) -> Result<usize, St
 pub(crate) struct RetainedGenerations {
     instance_id: String,
     dp_rank: u32,
+    pool_id: Uuid,
     limits: Limits,
     state: Mutex<State>,
 }
@@ -224,8 +225,32 @@ impl RetainedGenerations {
         Self {
             instance_id,
             dp_rank,
+            pool_id: Uuid::new_v4(),
             limits,
             state: Mutex::default(),
+        }
+    }
+
+    pub(super) fn capacity(&self, draining: bool) -> api::DecodeReplayCapacity {
+        let state = self.state.lock().unwrap();
+        let available_slots = if draining || state.closed {
+            0
+        } else if state.occupied_slots == 0 {
+            self.limits.executions
+        } else {
+            // reserve() reaps expired entries before counting occupied slots.
+            // Observe the same budget without cancelling or extending any lease.
+            let now = Instant::now();
+            let occupied = state
+                .executions
+                .values()
+                .filter(|e| !e.tombstone() && !e.expired(now))
+                .count();
+            self.limits.executions - occupied
+        };
+        api::DecodeReplayCapacity {
+            pool_id: self.pool_id.to_string(),
+            available_slots: available_slots as u32,
         }
     }
 
@@ -705,5 +730,51 @@ impl Drop for Subscription {
                 "detached Decode subscription"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grpc_resume_capacity_tracks_expiry_without_reaping_and_stops_on_drain() {
+        let pool = Arc::new(RetainedGenerations::new(
+            "boot".into(),
+            0,
+            Limits {
+                executions: 1,
+                ..Limits::default()
+            },
+        ));
+        let first = pool.reserve().unwrap();
+        assert_eq!(pool.capacity(false).available_slots, 0);
+        pool.state
+            .lock()
+            .unwrap()
+            .executions
+            .get_mut(&first.id)
+            .unwrap()
+            .expires_at = Some(Instant::now());
+        assert_eq!(pool.capacity(false).available_slots, 1);
+        assert!(
+            !*pool.state.lock().unwrap().executions[&first.id]
+                .stop
+                .borrow()
+        );
+        let next = pool.reserve().unwrap();
+        assert!(
+            !pool
+                .state
+                .lock()
+                .unwrap()
+                .executions
+                .contains_key(&first.id)
+        );
+        drop(next);
+        assert_eq!(pool.capacity(false).available_slots, 1);
+        assert_eq!(pool.capacity(true).available_slots, 0);
+        pool.close();
+        assert_eq!(pool.capacity(false).available_slots, 0);
     }
 }
