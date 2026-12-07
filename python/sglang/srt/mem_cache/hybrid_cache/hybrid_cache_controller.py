@@ -518,10 +518,6 @@ class HybridCacheController(BaseHiCacheController):
         """Only opt in backends whose FULL object is the complete shared page."""
         return storage_backend in (None, "mori", "file")
 
-    # The per-pool v2 burst runs after super() returns; on_host_pools_registered()
-    # fires at its end, so the base class leaves the firing to us.
-    _registers_host_pools_after_super_attach = True
-
     def attach_storage_backend(
         self,
         storage_backend: str,
@@ -560,6 +556,7 @@ class HybridCacheController(BaseHiCacheController):
                 prefetch_threshold=prefetch_threshold,
                 model_name=model_name,
                 storage_backend_extra_config=storage_backend_extra_config,
+                host_pools=host_pools,
             )
         except Exception:
             if self.pp_prefetch_command_group is not None:
@@ -577,10 +574,6 @@ class HybridCacheController(BaseHiCacheController):
                 "carry hints; set extra_config interface_v1=1 so reads do too.",
                 storage_backend,
             )
-
-        for entry in host_pools or []:
-            self._register_storage_pool(entry)
-        self.storage_backend.on_host_pools_registered()
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
@@ -604,18 +597,6 @@ class HybridCacheController(BaseHiCacheController):
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
         if storage_attached:
             self._register_storage_pool(entry)
-
-    def _register_storage_pool(self, entry: PoolEntry) -> None:
-        if self._uses_unified_keys() and entry is not self.mem_pool_host.anchor_entry:
-            suffixes, chunk_spans = self._unified_sidecar_chunks(
-                entry,
-                model_name=self.storage_config.model_name,
-                attn_cp_size=self.storage_config.attn_cp_size,
-            )
-            self.storage_backend.register_unified_sidecar(
-                str(entry.name), suffixes, chunk_spans
-            )
-        self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
 
     @staticmethod
     def parse_storage_backend_extra_config(

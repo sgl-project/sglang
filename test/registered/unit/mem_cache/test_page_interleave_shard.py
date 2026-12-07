@@ -1976,13 +1976,16 @@ class TestShardedStorageAttach(CustomTestCase):
         self._check_owner_rotation(is_mla=False)
 
     def test_attach_rejects_sidecars_before_creating_a_backend(self):
-        for backend in ("file", "mooncake"):
+        for backend, error in (
+            ("file", "Unified file storage does not support sidecar pools"),
+            ("mooncake", "SWA sidecar pools only"),
+        ):
             with (
                 self.subTest(backend=backend),
                 unittest.mock.patch.object(
                     StorageBackendFactory, "create_backend"
                 ) as create_backend,
-                self.assertRaisesRegex(NotImplementedError, "SWA sidecar pools only"),
+                self.assertRaisesRegex(NotImplementedError, error),
             ):
                 self._attach(self._controller(0, sidecar=True), storage_backend=backend)
             create_backend.assert_not_called()

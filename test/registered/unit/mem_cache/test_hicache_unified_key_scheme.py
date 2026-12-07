@@ -483,7 +483,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
         )
         digest = namespace_digest(namespace)
         anchor_suffixes, sidecar_chunks = self._hybrid_plans(self._hybrid_controller())
-        self.assertEqual(anchor_suffixes, [f"{digest}_L0-4_H1"])
+        self.assertEqual(anchor_suffixes, [f"{digest}_full_L0-4_H1"])
         self.assertEqual(sidecar_chunks, ([f"{digest}_swa_L0-4_H1"], [(0, 65536)]))
 
     def test_sidecar_chunks_reach_the_backend_before_its_buffers(self):
