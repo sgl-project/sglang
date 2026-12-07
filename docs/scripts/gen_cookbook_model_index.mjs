@@ -39,6 +39,7 @@ export const VOCABULARY = {
     robotics: "Robotics & Physical AI",
     ocr: "OCR & Document Parsing",
     "embeddings-reranking": "Embeddings & Reranking",
+    "decision-making": "Decision Making",
     "image-generation": "Image Generation & Editing",
     "video-generation": "Video Generation & Enhancement",
   },

@@ -93,6 +93,7 @@ const DIRECTORY = [
   '<div id="action" />',
   '<div id="video" />',
   '<div id="robotics" />',
+  '<div id="decision-making" />',
   '<div id="action-policies" />',
   '<div id="world-models-and-simulation" />',
   '<ModelDirectory index={cookbookModelIndex} mode="modalities" />',

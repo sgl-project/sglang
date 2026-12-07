@@ -257,6 +257,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   const useCaseBlurbs = {
     ocr: "Dedicated optical character recognition and document-parsing models for multi-page text, tables, formulas, and charts.",
     "embeddings-reranking": "Text and multimodal embedding models alongside neural rerankers for retrieval and search pipelines.",
+    "decision-making": "Models trained to score choices, yes-or-no questions, and ordered ratings without generating text.",
     "image-generation": "Text-to-image generators, instruction-guided image editors, and layered design models.",
     "video-generation": "Text-to-video, image-to-video, joint video-and-audio, character animation, and video super-resolution models.",
   };
