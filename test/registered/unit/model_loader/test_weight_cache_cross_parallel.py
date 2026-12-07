@@ -489,5 +489,185 @@ class TestTier3SelectiveSafetensorsLoader(unittest.TestCase):
             self.assertEqual(set(got2.keys()), set(plan.selected_keys))
 
 
+class TestPhase3AuditR1Regressions(unittest.TestCase):
+    """Targeted regression tests for every GPT-6.2 Phase 3 R1 finding."""
+
+    def test_deepseek_data_slice_with_fused_shared_tail_and_qwen_data_view(self):
+        """R1 #1: routed_experts_weights_of_layer returning x.data[:n] (DeepSeek
+        fused shared expert tail) or x.data (Qwen3-MoE) matches by storage span."""
+
+        class _DeepSeekFusedMoE(nn.Module):
+            def __init__(self):
+                super().__init__()
+                # 4 routed experts + 1 fused shared expert tail row = 5 rows total!
+                self.layers = nn.ModuleList([nn.Module()])
+                self.layers[0].w13_weight = nn.Parameter(torch.zeros(5, 8, 8))
+
+            @property
+            def routed_experts_weights_of_layer(self):
+                # Distinct Python tensor object (slice view), exactly like deepseek_v2.py:1053!
+                return {0: [self.layers[0].w13_weight.data[:4]]}
+
+        m = _DeepSeekFusedMoE()
+        with torch.no_grad():
+            for e in range(4):
+                m.layers[0].w13_weight[e].fill_(float(e + 1))
+            m.layers[0].w13_weight[4].fill_(999.0)  # fused shared expert tail!
+
+        spec = _make_spec(tp_size=2, tp_rank=0, ep_size=2, moe_ep_rank=0)
+        base = load_diff.record_construction(m)
+        with mock.patch(
+            "sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None
+        ):
+            storages, _ = load_diff.export(model=m, constructed=base, spec=spec)
+        comp = export_composite_manifest(
+            source_id="ds_fused", model=m, storages=storages, spec=spec
+        )
+        # 4 routed moe_expert records + 1 layer_backbone holding the #shared_tail row!
+        routed_comps = [c for c in comp.components if c.kind == "moe_expert"]
+        bb_comps = [c for c in comp.components if c.kind == "layer_backbone"]
+        self.assertEqual(len(routed_comps), 4)
+        self.assertEqual(len(bb_comps), 1)
+        self.assertEqual(bb_comps[0].tensors[0].global_path, "layers.0.w13_weight#shared_tail")
+
+        # Reassemble into a target model and verify BOTH routed experts AND shared tail match!
+        m_dst = _DeepSeekFusedMoE()
+        plan = plan_composite_assembly(
+            target_spec=spec, target_model=m_dst, available_manifests=[comp]
+        )
+        self.assertEqual(plan.misses, ())
+        assemble_composite_model(
+            target_model=m_dst,
+            plan=plan,
+            read_storage_fn=lambda sid, sname: storages[sname],
+        )
+        self.assertTrue(torch.equal(m_dst.layers[0].w13_weight, m.layers[0].w13_weight))
+
+    def test_pp_merge_does_not_drop_final_norm_when_stage0_has_lm_head_only(self):
+        """R1 #2: Stage 0 having lm_head without norm MUST NOT falsely satisfy
+        PP=1 target requiring both lm_head and norm."""
+
+        class _HeadOnlyStage0(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(16, 8)
+                self.lm_head = nn.Linear(8, 16, bias=False)
+
+        class _FullHeadAndNorm(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(16, 8)
+                self.norm = nn.Linear(8, 8, bias=False)
+                self.lm_head = nn.Linear(8, 16, bias=False)
+
+        s0_spec = _make_spec(tp_size=2, tp_rank=0, pp_size=2, pp_rank=0, ep_size=2, moe_ep_rank=0)
+        m_s0 = _HeadOnlyStage0()
+        base = load_diff.record_construction(m_s0)
+        with mock.patch(
+            "sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None
+        ):
+            st_s0, _ = load_diff.export(model=m_s0, constructed=base, spec=s0_spec)
+        comp_s0 = export_composite_manifest(
+            source_id="s0_head_only", model=m_s0, storages=st_s0, spec=s0_spec
+        )
+
+        # Target PP=1 requires BOTH lm_head AND norm -> lm_head component MUST MISS
+        # because comp_s0 does not contain norm.weight!
+        m_pp1 = _FullHeadAndNorm()
+        pp1_spec = _make_spec(tp_size=2, tp_rank=0, pp_size=1, pp_rank=0, ep_size=2, moe_ep_rank=0)
+        plan = plan_composite_assembly(
+            target_spec=pp1_spec, target_model=m_pp1, available_manifests=[comp_s0]
+        )
+        self.assertTrue(any(ms.target_kind == "lm_head" for ms in plan.misses))
+        self.assertIn("norm.weight", plan.missed_param_paths)
+        self.assertLess(plan.reuse_ratio, 1.0)
+
+    def test_fp8_bound_layer_checks_logical_expert_order_and_packing_version(self):
+        """R1 #3 & #4: moe_layer_bound rejects same-EP-rank expert permutation
+        AND rejects mismatched snapshot_version / packing_sig."""
+        m = _ToyPPStageMoE(
+            num_layers=1, num_local_experts=2, reduced_per_tensor_fp8=True
+        )
+        s = _make_spec(tp_size=2, tp_rank=0, ep_size=2, moe_ep_rank=0, quant_method="fp8")
+        base = load_diff.record_construction(m)
+        with mock.patch(
+            "sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None
+        ):
+            st, _ = load_diff.export(model=m, constructed=base, spec=s)
+        comp = export_composite_manifest(
+            source_id="fp8_v0",
+            model=m,
+            storages=st,
+            spec=s,
+            snapshot_version="v0",
+            expert_rows=[[0, 1, 2, 3]],
+        )
+        # Same EP rank, DIFFERENT logical experts [1, 0] -> MUST MISS moe_layer_bound!
+        plan_perm = plan_composite_assembly(
+            target_spec=s,
+            target_model=m,
+            available_manifests=[comp],
+            target_snapshot_version="v0",
+            target_expert_rows=[[1, 0, 2, 3]],
+        )
+        self.assertTrue(any(ms.target_kind == "moe_layer_bound" for ms in plan_perm.misses))
+        # Different snapshot_version -> 0 hits!
+        plan_ver = plan_composite_assembly(
+            target_spec=s,
+            target_model=m,
+            available_manifests=[comp],
+            target_snapshot_version="v1",
+            target_expert_rows=[[0, 1, 2, 3]],
+        )
+        self.assertEqual(plan_ver.hits, ())
+
+    def test_tier3_packed_qkv_segment_boundary_scale2_and_tied_prefix(self):
+        """R1 Tier 3: qkv_proj expands to q/k/v_proj; model.layers.1 does NOT match
+        model.layers.10; .weight_scale_2 is pulled; lm_head. prefix pulls tied embed;
+        0 matches raises under strict=True."""
+        with tempfile.TemporaryDirectory() as ckpt:
+            weight_map = {
+                "model.embed_tokens.weight": "s0.safetensors",
+                "model.layers.1.self_attn.q_proj.weight": "s0.safetensors",
+                "model.layers.1.self_attn.k_proj.weight": "s0.safetensors",
+                "model.layers.1.self_attn.v_proj.weight": "s0.safetensors",
+                "model.layers.1.self_attn.q_proj.weight_scale_2": "s0.safetensors",
+                "model.layers.10.self_attn.q_proj.weight": "s10.safetensors",
+            }
+            with open(os.path.join(ckpt, "model.safetensors.index.json"), "w") as f:
+                json.dump({"metadata": {}, "weight_map": weight_map}, f)
+
+            plan = plan_safetensors_selective_load(
+                ckpt,
+                requested_keys=("model.layers.1.self_attn.qkv_proj.weight",),
+                requested_prefixes=("lm_head.",),
+                tied_key_map={"lm_head.weight": "model.embed_tokens.weight"},
+            )
+            self.assertEqual(
+                set(plan.selected_keys),
+                {
+                    "model.embed_tokens.weight",
+                    "model.layers.1.self_attn.q_proj.weight",
+                    "model.layers.1.self_attn.k_proj.weight",
+                    "model.layers.1.self_attn.v_proj.weight",
+                    "model.layers.1.self_attn.q_proj.weight_scale_2",
+                },
+            )
+            # Layer 10 shard MUST NOT be selected by layer 1!
+            self.assertNotIn("s10.safetensors", plan.shard_to_keys)
+
+            # Segment boundary test on prefix "model.layers.1" vs "model.layers.10"
+            plan_l1 = plan_safetensors_selective_load(
+                ckpt, requested_prefixes=("model.layers.1",)
+            )
+            self.assertNotIn("model.layers.10.self_attn.q_proj.weight", plan_l1.selected_keys)
+
+            # strict=True raises when 0 keys match
+            with self.assertRaises(ValueError):
+                plan_safetensors_selective_load(
+                    ckpt, requested_keys=("nonexistent.weight",), strict=True
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

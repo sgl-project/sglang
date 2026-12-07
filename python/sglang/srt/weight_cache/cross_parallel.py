@@ -1,26 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """Phase 3 prototype: Cross-parallelism weight reuse and switching (Tier 0 / Tier 1 / Tier 3).
 
-Implements the audited three-tier specification:
+Implements the audited three-tier specification (with R1 audit fixes):
 - **Tier 0 (`EffectiveShardKey` & `tier0_content_digest`)**: decouples pure-replica
   ``dp_size`` from snapshot identity while preserving all 6 actual effective
   submodule shard coordinates (``embed``, ``lm_head``, ``attn_q``, ``attn_kv``,
-  ``dense_mlp``, ``moe_expert``) — never conflating CP-only with attn_DP.
+  ``dense_mlp``, ``moe_expert``) plus ``dcp_size`` and model-specific embedding
+  replication overrides (Qwen3.5 replicated embedding vs DeepSeek attn_DP/CP).
 - **Tier 1 (`CompositeManifest` & `plan_composite_assembly` / `assemble_composite_model`)**:
-  global-namespace component decomposition (``embed``, ``lm_head``, per-layer
-  ``layer_backbone`` including layernorms & router, and self-contained per-expert
-  ``moe_expert`` slices for BF16 / 128x128 Block-FP8 / MXFP4; static per-tensor
-  FP8 reduced-scale layers stay bound to their EP group so cross-EP never loses
-  precision). Enables:
-    * PP=1 <-> PP=2/4 arbitrary resharding (~100% Tier 1 reuse, 0 disk reads)
-    * Cross-EP and P<->D switching (e.g. TP=4/EP=4 -> TP=8/EP=8 with moe_tp=1):
-      reuses ~90% MoE routed expert weights zero-recompute via Tier 1, handing
-      only the ~10% mismatched Attention/Embed/LM-head submodules to Tier 3.
+  global-namespace component decomposition matching routed experts by storage
+  span + view slice (supporting DeepSeek ``x.data[:n]`` and Qwen3-MoE ``x.data``
+  while preserving fused shared expert tails), verifying exact per-tensor
+  ``(global_path, shape, dtype)`` coverage (never silently dropping ``model.norm``
+  on PP merges), binding ``weight_files`` / ``snapshot_version`` / backend packing
+  digests, and binding static per-tensor FP8 reduced scales together with ordered
+  local expert placement into ``moe_layer_bound``.
 - **Tier 3 (`plan_safetensors_selective_load` & `selective_safetensors_weight_iterator`)**:
-  reads ``model.safetensors.index.json`` BEFORE opening any shard file, computes
-  the minimal shard files + exact tensor keys (including tied sources and quant
-  scale sidecars) for ONLY the missed submodules, and streams only those tensors
-  (with optional host-RAM slice cache for repeated role switches).
+  reads ``model.safetensors.index.json`` BEFORE opening any shard file, expands
+  fused runtime projections (e.g. ``qkv_proj`` -> ``q/k/v_proj``) and tied keys
+  even under prefix queries, matches prefixes strictly on dot segment boundaries
+  (``model.layers.1`` never matches ``model.layers.10``), pulls ModelOpt FP4
+  ``.weight_scale_2`` & FP8 scale sidecars, verifies non-empty resolution, and
+  keys ``HostSafetensorsSliceCache`` by ``(checkpoint_dir, weight_files_digest, key)``.
 """
 
 from __future__ import annotations
@@ -47,13 +48,7 @@ from .schema import LoadSpec
 
 @dataclasses.dataclass(frozen=True)
 class EffectiveShardKey:
-    """Actual effective sharding coordinates of the 6 weight submodule classes.
-
-    Separates pure-replica ``dp_size`` (which changes no weights on any rank)
-    from true sharding widths while preserving the ``attn_dp_size`` vs
-    ``attn_cp_size`` distinction required by VocabParallelEmbedding on
-    DeepSeek / Qwen3.5.
-    """
+    """Actual effective sharding coordinates of the 6 weight submodule classes."""
 
     embed_shard: Tuple[int, int]  # (world_size, rank)
     lm_head_shard: Tuple[int, int]  # (world_size, rank)
@@ -66,6 +61,7 @@ class EffectiveShardKey:
     pp_layer_partition: Optional[str]
     attn_dp_size: int
     attn_cp_size: int
+    dcp_size: int = 1
     dcp_replicate_q_proj: bool = False
     enable_dense_mlp_attn_tp: bool = False
 
@@ -83,6 +79,7 @@ class EffectiveShardKey:
             "pp_layer_partition": self.pp_layer_partition,
             "attn_dp_size": self.attn_dp_size,
             "attn_cp_size": self.attn_cp_size,
+            "dcp_size": self.dcp_size,
             "dcp_replicate_q_proj": self.dcp_replicate_q_proj,
             "enable_dense_mlp_attn_tp": self.enable_dense_mlp_attn_tp,
         }
@@ -109,12 +106,16 @@ def compute_effective_shard_key(
     *,
     enable_dense_mlp_attn_tp: bool = False,
     dcp_replicate_q_proj: bool = False,
+    dcp_size: int = 1,
+    embed_tp_size_override: Optional[int] = None,
 ) -> EffectiveShardKey:
     """Compute the 6 effective submodule shard coordinates from ``spec``.
 
     Pure-replica ``spec.dp_size`` (when ``attn_dp_size == 1`` and
     ``moe_dp_size == 1`` and ``not enable_dp_lm_head``) does NOT appear in the
     returned key, so ``DP=1 <-> DP=2/4/8`` produce identical Tier 0 keys.
+    Model-specific overrides (e.g. ``embed_tp_size_override=1`` for Qwen3.5
+    replicated embeddings under attn_DP, or ``dcp_size > 1``) are preserved.
     """
     tp = int(spec.tp_size)
     tp_r = int(spec.tp_rank)
@@ -122,6 +123,7 @@ def compute_effective_shard_key(
     attn_cp = max(1, int(spec.attn_cp_size))
     ep = max(1, int(spec.ep_size))
     moe_dp = max(1, int(spec.moe_dp_size))
+    dcp = max(1, int(dcp_size))
 
     if tp % (attn_dp * attn_cp) != 0:
         raise ValueError(
@@ -137,9 +139,10 @@ def compute_effective_shard_key(
     moe_tp = tp // (ep * moe_dp)
     moe_tp_r = tp_r % moe_tp
 
-    # DeepSeek / Qwen3.5 VocabParallelEmbedding uses attn_tp under attn_dp > 1,
-    # whereas under CP-only (attn_dp == 1, attn_cp > 1) it stays full tp_size.
-    if attn_dp > 1:
+    if embed_tp_size_override is not None:
+        ew = max(1, int(embed_tp_size_override))
+        embed_shard = (ew, tp_r % ew)
+    elif attn_dp > 1:
         embed_shard = (attn_tp, attn_tp_r)
     else:
         embed_shard = (tp, tp_r)
@@ -149,8 +152,10 @@ def compute_effective_shard_key(
     else:
         lm_head_shard = (tp, tp_r)
 
-    attn_kv_shard = (attn_tp, attn_tp_r)
-    attn_q_shard = (1, 0) if dcp_replicate_q_proj else (attn_tp, attn_tp_r)
+    # Under DCP > 1, K/V heads may replicate within the DCP subgroup
+    kv_tp = max(1, attn_tp // dcp) if dcp > 1 and attn_tp % dcp == 0 else attn_tp
+    attn_kv_shard = (kv_tp, attn_tp_r % kv_tp)
+    attn_q_shard = (attn_tp, attn_tp_r)
 
     if spec.moe_dense_tp_size is not None:
         dense_tp = int(spec.moe_dense_tp_size)
@@ -173,6 +178,7 @@ def compute_effective_shard_key(
         pp_layer_partition=spec.pp_layer_partition,
         attn_dp_size=attn_dp,
         attn_cp_size=attn_cp,
+        dcp_size=dcp,
         dcp_replicate_q_proj=bool(dcp_replicate_q_proj),
         enable_dense_mlp_attn_tp=bool(enable_dense_mlp_attn_tp),
     )
@@ -180,9 +186,7 @@ def compute_effective_shard_key(
 
 _TIER0_EXCLUDED_FIELDS = frozenset(
     {
-        # Pure-replica deployment count does not alter any rank's weights.
         "dp_size",
-        # Replaced by exact 6-group EffectiveShardKey coordinates.
         "tp_size",
         "pp_size",
         "ep_size",
@@ -207,12 +211,10 @@ def tier0_content_digest(
     include_rank: bool = True,
     enable_dense_mlp_attn_tp: bool = False,
     dcp_replicate_q_proj: bool = False,
+    dcp_size: int = 1,
+    embed_tp_size_override: Optional[int] = None,
 ) -> str:
-    """Compute the Tier 0 content-sharding digest for ``spec``.
-
-    Identical for pure-replica DP scaling (``DP=1 <-> DP=2/4/8``) while still
-    separating every layout difference that actually changes tensor bytes.
-    """
+    """Compute the Tier 0 content-sharding digest for ``spec``."""
     raw = msgspec.to_builtins(spec)
     for field_name in _TIER0_EXCLUDED_FIELDS:
         raw.pop(field_name, None)
@@ -220,6 +222,8 @@ def tier0_content_digest(
         spec,
         enable_dense_mlp_attn_tp=enable_dense_mlp_attn_tp,
         dcp_replicate_q_proj=dcp_replicate_q_proj,
+        dcp_size=dcp_size,
+        embed_tp_size_override=embed_tp_size_override,
     )
     raw["_effective_shard"] = eff.with_ranks() if include_rank else eff.without_ranks()
     return hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
@@ -231,6 +235,8 @@ def is_tier0_compatible(
     *,
     enable_dense_mlp_attn_tp: bool = False,
     dcp_replicate_q_proj: bool = False,
+    dcp_size: int = 1,
+    embed_tp_size_override: Optional[int] = None,
 ) -> bool:
     """True when ``src_spec`` and ``dst_spec`` can share a snapshot 100% zero-copy on Tier 0."""
     return tier0_content_digest(
@@ -238,11 +244,15 @@ def is_tier0_compatible(
         include_rank=True,
         enable_dense_mlp_attn_tp=enable_dense_mlp_attn_tp,
         dcp_replicate_q_proj=dcp_replicate_q_proj,
+        dcp_size=dcp_size,
+        embed_tp_size_override=embed_tp_size_override,
     ) == tier0_content_digest(
         dst_spec,
         include_rank=True,
         enable_dense_mlp_attn_tp=enable_dense_mlp_attn_tp,
         dcp_replicate_q_proj=dcp_replicate_q_proj,
+        dcp_size=dcp_size,
+        embed_tp_size_override=embed_tp_size_override,
     )
 
 
@@ -250,20 +260,29 @@ def is_tier0_compatible(
 # Tier 1: Global-namespace CompositeManifest (PP resharding + 90% MoE P<->D reuse)
 # ---------------------------------------------------------------------------
 
-_LAYER_PATH_RE = re.compile(r"^(?:model\.)?layers\.(\d+)\.(.+)$")
+_LAYER_PATH_RE = re.compile(r"^(model\.layers|layers)\.(\d+)\.(.+)$")
+
+
+def _canonical_global_path(path: str, layer_id_offset: int) -> Tuple[str, Optional[int]]:
+    """Map a local parameter path to its canonical global path and global layer ID."""
+    m = _LAYER_PATH_RE.match(path)
+    if not m:
+        return path, None
+    prefix, lid_str, suffix = m.group(1), m.group(2), m.group(3)
+    glid = int(lid_str) + int(layer_id_offset)
+    return f"{prefix}.{glid}.{suffix}", glid
 
 
 class TensorSliceDesc(msgspec.Struct, frozen=True, kw_only=True):
     """Address of one tensor (or single logical expert row) inside a source storage."""
 
-    param_path: str
+    global_path: str
     storage_name: str
     byte_offset: int
     nbytes: int
     dtype: str
     shape: Tuple[int, ...]
     stride: Tuple[int, ...]
-    # For per-expert slices: row index inside the packed [E_local, ...] tensor.
     expert_row_index: Optional[int] = None
 
 
@@ -272,38 +291,55 @@ class ComponentRecord(msgspec.Struct, frozen=True, kw_only=True):
 
     # kind: "embed" | "lm_head" | "layer_backbone" | "moe_expert" | "moe_layer_bound"
     kind: str
-    # Global layer index (None for embed / lm_head).
     global_layer_id: Optional[int] = None
-    # Global logical expert ID (only set when kind == "moe_expert").
     logical_expert_id: Optional[int] = None
-    # Exact shard signature required to reuse this component verbatim.
     shard_sig: str
-    # Module path prefixes covered by this component (for Tier 3 diffing).
     module_prefixes: Tuple[str, ...]
     tensors: Tuple[TensorSliceDesc, ...]
     total_nbytes: int
-    # Non-None when this component's storage is tied to another parameter path.
     tied_to: Optional[str] = None
 
     @property
     def key(self) -> Tuple[str, Optional[int], Optional[int], str]:
         return (self.kind, self.global_layer_id, self.logical_expert_id, self.shard_sig)
 
+    def tensor_signature_map(self) -> Dict[str, Tuple[Tuple[int, ...], str]]:
+        return {t.global_path: (t.shape, t.dtype) for t in self.tensors}
+
 
 class CompositeManifest(msgspec.Struct, frozen=True, kw_only=True):
-    """Tier 1 component-level manifest enabling cross-PP and cross-EP/P<->D reuse."""
+    """Tier 1 component-level manifest bound to exact checkpoint version & packing."""
 
-    source_id: str  # identifies source daemon rank / store snapshot
+    source_id: str
+    snapshot_version: str
     checkpoint_id: str
+    weight_files: str
     model_arch: str
     dtype: str
     quant_method: str
     quant_config_hash: str
     device_capability: str
-    # Whether routed experts on this checkpoint/quantization are per-expert self-contained
-    # (True for BF16, 128x128 Block-FP8, MXFP4; False for static per-tensor FP8 reduced scales).
+    # Backend/packing signature preventing reuse across incompatible weight packings
+    packing_sig: str
     experts_self_contained: bool
     components: Tuple[ComponentRecord, ...]
+
+
+def _spec_packing_sig(spec: LoadSpec, packing_digest: str = "") -> str:
+    return json.dumps(
+        {
+            "moe_a2a": spec.moe_a2a_backend,
+            "moe_runner": spec.moe_runner_backend,
+            "fp4": spec.fp4_gemm_runner_backend,
+            "fp8": spec.fp8_gemm_runner_backend,
+            "bf16": spec.bf16_gemm_backend,
+            "swap_ab": spec.flashinfer_cutedsl_swap_ab,
+            "fp32_lm_head": spec.enable_fp32_lm_head,
+            "lora": spec.enable_lora,
+            "packing_digest": packing_digest,
+        },
+        sort_keys=True,
+    )
 
 
 def _backbone_shard_sig(eff: EffectiveShardKey) -> str:
@@ -312,6 +348,8 @@ def _backbone_shard_sig(eff: EffectiveShardKey) -> str:
             "q": eff.attn_q_shard,
             "kv": eff.attn_kv_shard,
             "mlp": eff.dense_mlp_shard,
+            "dcp": eff.dcp_size,
+            "dcp_rep_q": eff.dcp_replicate_q_proj,
         },
         sort_keys=True,
     )
@@ -322,8 +360,18 @@ def _moe_tp_shard_sig(eff: EffectiveShardKey) -> str:
     return json.dumps({"moe_tp": [moe_tp_size, moe_tp_rank]}, sort_keys=True)
 
 
-def _moe_bound_shard_sig(eff: EffectiveShardKey) -> str:
-    return json.dumps({"moe_bound": list(eff.moe_expert_shard)}, sort_keys=True)
+def _moe_bound_shard_sig(
+    eff: EffectiveShardKey, ordered_local_logical_ids: Sequence[int]
+) -> str:
+    """Bind non-self-contained FP8 layers to BOTH their EP/TP coordinates AND
+    the exact ordered logical expert IDs resident on this rank."""
+    return json.dumps(
+        {
+            "moe_bound": list(eff.moe_expert_shard),
+            "local_logical_ids": [int(v) for v in ordered_local_logical_ids],
+        },
+        sort_keys=True,
+    )
 
 
 def _embed_shard_sig(eff: EffectiveShardKey) -> str:
@@ -348,33 +396,66 @@ def _match_storage_span(
     return None
 
 
+def _discover_routed_views_by_storage(
+    model: nn.Module, layer_id_offset: int
+) -> Dict[int, List[Tuple[int, int, int, torch.Tensor]]]:
+    """Index routed expert views by ``storage.data_ptr()`` (NOT Python ``id(t)``!)
+    so DeepSeek's ``x.data[:n]`` slices and Qwen3-MoE's ``x.data`` views match
+    their underlying registered ``nn.Parameter`` cleanly while keeping any
+    fused-shared-expert tail outside ``[0:n]`` excluded from routed rows."""
+    raw_routed = getattr(model, "routed_experts_weights_of_layer", None)
+    if raw_routed is not None and not isinstance(raw_routed, Mapping):
+        if hasattr(raw_routed, "value"):
+            raw_routed = raw_routed.value
+    by_storage_ptr: Dict[int, List[Tuple[int, int, int, torch.Tensor]]] = {}
+    if isinstance(raw_routed, Mapping):
+        for lid, tlist in raw_routed.items():
+            glid = int(lid) + int(layer_id_offset)
+            for t in tlist:
+                if not isinstance(t, torch.Tensor) or t.dim() < 1:
+                    continue
+                st = t.untyped_storage()
+                if st.nbytes() == 0:
+                    continue
+                t_start = st.data_ptr() + t.storage_offset() * t.element_size()
+                by_storage_ptr.setdefault(st.data_ptr(), []).append(
+                    (glid, t_start, t.shape[0], t)
+                )
+    return by_storage_ptr
+
+
+def _is_reduced_fp8_input_scale_path(path: str, tensor: torch.Tensor) -> bool:
+    leaf = path.rsplit(".", 1)[-1]
+    return leaf in ("w13_input_scale", "w2_input_scale") and tensor.numel() == 1
+
+
 def export_composite_manifest(
     *,
     source_id: str,
     model: nn.Module,
     storages: Mapping[str, torch.Tensor],
     spec: LoadSpec,
+    snapshot_version: str = "v0",
+    packing_digest: str = "",
     layer_id_offset: int = 0,
     expert_rows: Optional[Sequence[Sequence[int]]] = None,
     enable_dense_mlp_attn_tp: bool = False,
     dcp_replicate_q_proj: bool = False,
+    dcp_size: int = 1,
+    embed_tp_size_override: Optional[int] = None,
 ) -> CompositeManifest:
     """Decompose ``model``'s exported ``storages`` into a Tier 1 ``CompositeManifest``.
 
-    - Every parameter/buffer in ``model`` is assigned to an explicit global
-      component (100% coverage: embed, lm_head/final-norm, per-layer backbone
-      including layernorms & MoE router, and routed experts).
-    - Routed experts (via ``model.routed_experts_weights_of_layer``, unwrapping
-      ``LazyValue``) are emitted as per-logical-expert ``moe_expert`` records
-      when self-contained (BF16 / Block-FP8 / MXFP4), or as EP-bound
-      ``moe_layer_bound`` records when static per-tensor FP8 reduced scales
-      are detected.
-    - Detects tied ``lm_head`` <-> ``embed_tokens`` storage sharing explicitly.
+    Matches routed expert views by underlying storage pointer + byte offset so
+    real DeepSeek ``x.data[:n]`` slices and Qwen3-MoE ``x.data`` views are
+    classified as routed experts (not backbone!).
     """
     eff = compute_effective_shard_key(
         spec,
         enable_dense_mlp_attn_tp=enable_dense_mlp_attn_tp,
         dcp_replicate_q_proj=dcp_replicate_q_proj,
+        dcp_size=dcp_size,
+        embed_tp_size_override=embed_tp_size_override,
     )
     has_reduced_fp8 = _detect_reduced_per_tensor_fp8_moe_scales(model)
     experts_self_contained = not has_reduced_fp8
@@ -387,24 +468,13 @@ def export_composite_manifest(
         start = st.data_ptr()
         spans.append((str(st.device), start, start + st.nbytes(), name))
 
-    # Discover routed expert tensors by data_ptr/object id so they are routed
-    # into moe_expert / moe_layer_bound instead of layer_backbone.
-    raw_routed = getattr(model, "routed_experts_weights_of_layer", None)
-    if raw_routed is not None and not isinstance(raw_routed, Mapping):
-        if hasattr(raw_routed, "value"):
-            raw_routed = raw_routed.value
-    routed_tensor_layer: Dict[int, int] = {}
-    if isinstance(raw_routed, Mapping):
-        for lid, tlist in raw_routed.items():
-            for t in tlist:
-                if isinstance(t, torch.Tensor):
-                    routed_tensor_layer[id(t)] = int(lid) + int(layer_id_offset)
+    routed_by_ptr = _discover_routed_views_by_storage(model, layer_id_offset)
 
-    # Collect all named parameters and buffers (including tied duplicates via remove_duplicate=False)
     embed_tensors: List[TensorSliceDesc] = []
     lm_head_tensors: List[TensorSliceDesc] = []
     backbone_by_layer: Dict[int, List[TensorSliceDesc]] = {}
     routed_by_layer: Dict[int, List[Tuple[str, torch.Tensor, str, int]]] = {}
+    bound_scales_by_layer: Dict[int, List[TensorSliceDesc]] = {}
 
     embed_storage_ptrs: Dict[int, str] = {}
     lm_head_tied_to: Optional[str] = None
@@ -413,40 +483,70 @@ def export_composite_manifest(
         model.named_parameters(remove_duplicate=False)
     ) + list(model.named_buffers(remove_duplicate=False))
 
-    for path, tensor in named_all:
+    for local_path, tensor in named_all:
         matched = _match_storage_span(tensor, spans)
         if matched is None:
             continue
         st_name, byte_off = matched
-        nbytes = tensor.numel() * tensor.element_size()
+        gpath, glid = _canonical_global_path(local_path, layer_id_offset)
+
+        # Match against routed_experts_weights_of_layer by storage pointer + byte start
+        t_st = tensor.untyped_storage()
+        t_start = t_st.data_ptr() + tensor.storage_offset() * tensor.element_size()
+        routed_hit = None
+        for r_glid, r_start, _, r_view in routed_by_ptr.get(t_st.data_ptr(), ()):
+            if r_start == t_start and r_view.dtype == tensor.dtype:
+                routed_hit = (r_glid, r_view)
+                break
+        if routed_hit is not None:
+            r_glid, r_view = routed_hit
+            # Use r_view (e.g. DeepSeek x.data[:n_routed]) so fused shared-expert
+            # tail rows are never exported as routed experts!
+            routed_by_layer.setdefault(r_glid, []).append(
+                (gpath, r_view, st_name, byte_off)
+            )
+            # If tensor had extra fused-shared-expert tail rows beyond r_view.shape[0],
+            # export that tail slice cleanly into layer_backbone!
+            if tensor.dim() >= 1 and tensor.shape[0] > r_view.shape[0]:
+                tail = tensor[r_view.shape[0] :]
+                tail_off = byte_off + r_view.shape[0] * int(tensor.stride(0)) * tensor.element_size()
+                backbone_by_layer.setdefault(r_glid, []).append(
+                    TensorSliceDesc(
+                        global_path=f"{gpath}#shared_tail",
+                        storage_name=st_name,
+                        byte_offset=tail_off,
+                        nbytes=tail.numel() * tail.element_size(),
+                        dtype=dtype_name(tail.dtype),
+                        shape=tuple(int(v) for v in tail.shape),
+                        stride=tuple(int(v) for v in tail.stride()),
+                    )
+                )
+            continue
+
         desc = TensorSliceDesc(
-            param_path=path,
+            global_path=gpath,
             storage_name=st_name,
             byte_offset=byte_off,
-            nbytes=nbytes,
+            nbytes=tensor.numel() * tensor.element_size(),
             dtype=dtype_name(tensor.dtype),
             shape=tuple(int(v) for v in tensor.shape),
             stride=tuple(int(v) for v in tensor.stride()),
         )
 
-        if id(tensor) in routed_tensor_layer:
-            glid = routed_tensor_layer[id(tensor)]
-            routed_by_layer.setdefault(glid, []).append((path, tensor, st_name, byte_off))
+        # Keep reduced static per-tensor FP8 input scales bound to moe_layer_bound
+        if glid is not None and has_reduced_fp8 and _is_reduced_fp8_input_scale_path(local_path, tensor):
+            bound_scales_by_layer.setdefault(glid, []).append(desc)
             continue
 
-        m_layer = _LAYER_PATH_RE.match(path)
-        if m_layer:
-            glid = int(m_layer.group(1)) + int(layer_id_offset)
+        if glid is not None:
             backbone_by_layer.setdefault(glid, []).append(desc)
-        elif "embed_tokens" in path or path.startswith("embed"):
+        elif "embed_tokens" in gpath or gpath.startswith("embed"):
             embed_tensors.append(desc)
-            embed_storage_ptrs[tensor.untyped_storage().data_ptr()] = path
+            embed_storage_ptrs[t_st.data_ptr()] = gpath
         else:
-            # lm_head, final norm (model.norm), or any other top-level tail weight
-            if "lm_head" in path:
-                ptr = tensor.untyped_storage().data_ptr()
-                if ptr in embed_storage_ptrs:
-                    lm_head_tied_to = embed_storage_ptrs[ptr]
+            if "lm_head" in gpath:
+                if t_st.data_ptr() in embed_storage_ptrs:
+                    lm_head_tied_to = embed_storage_ptrs[t_st.data_ptr()]
             lm_head_tensors.append(desc)
 
     components: List[ComponentRecord] = []
@@ -471,7 +571,7 @@ def export_composite_manifest(
                 global_layer_id=None,
                 logical_expert_id=None,
                 shard_sig=_lm_head_shard_sig(eff),
-                module_prefixes=("lm_head", "model.norm"),
+                module_prefixes=("lm_head", "model.norm", "norm"),
                 tensors=tuple(lm_head_tensors),
                 total_nbytes=sum(t.nbytes for t in lm_head_tensors),
                 tied_to=lm_head_tied_to,
@@ -486,44 +586,16 @@ def export_composite_manifest(
                 global_layer_id=glid,
                 logical_expert_id=None,
                 shard_sig=bb_sig,
-                module_prefixes=(f"model.layers.{glid}.", f"layers.{glid}."),
+                module_prefixes=(f"model.layers.{glid}", f"layers.{glid}"),
                 tensors=tuple(tlist),
                 total_nbytes=sum(t.nbytes for t in tlist),
             )
         )
 
-    ep_size, ep_rank, _, _ = eff.moe_expert_shard
+    _, ep_rank, _, _ = eff.moe_expert_shard
     moe_tp_sig = _moe_tp_shard_sig(eff)
-    moe_bound_sig = _moe_bound_shard_sig(eff)
 
     for glid, rlist in sorted(routed_by_layer.items()):
-        if not experts_self_contained:
-            descs = tuple(
-                TensorSliceDesc(
-                    param_path=path,
-                    storage_name=st_name,
-                    byte_offset=byte_off,
-                    nbytes=t.numel() * t.element_size(),
-                    dtype=dtype_name(t.dtype),
-                    shape=tuple(int(v) for v in t.shape),
-                    stride=tuple(int(v) for v in t.stride()),
-                )
-                for path, t, st_name, byte_off in rlist
-            )
-            components.append(
-                ComponentRecord(
-                    kind="moe_layer_bound",
-                    global_layer_id=glid,
-                    logical_expert_id=None,
-                    shard_sig=moe_bound_sig,
-                    module_prefixes=tuple(sorted({p for p, _, _, _ in rlist})),
-                    tensors=descs,
-                    total_nbytes=sum(d.nbytes for d in descs),
-                )
-            )
-            continue
-
-        # Emit one self-contained ComponentRecord per logical expert resident on this rank!
         num_local = int(rlist[0][1].shape[0])
         if expert_rows is not None and glid < len(expert_rows):
             row = expert_rows[glid]
@@ -532,21 +604,47 @@ def export_composite_manifest(
         else:
             local_logical_ids = [ep_rank * num_local + s for s in range(num_local)]
 
+        if not experts_self_contained:
+            descs = [
+                TensorSliceDesc(
+                    global_path=gpath,
+                    storage_name=st_name,
+                    byte_offset=byte_off,
+                    nbytes=t.numel() * t.element_size(),
+                    dtype=dtype_name(t.dtype),
+                    shape=tuple(int(v) for v in t.shape),
+                    stride=tuple(int(v) for v in t.stride()),
+                )
+                for gpath, t, st_name, byte_off in rlist
+            ]
+            descs.extend(bound_scales_by_layer.get(glid, ()))
+            components.append(
+                ComponentRecord(
+                    kind="moe_layer_bound",
+                    global_layer_id=glid,
+                    logical_expert_id=None,
+                    shard_sig=_moe_bound_shard_sig(eff, local_logical_ids),
+                    module_prefixes=tuple(sorted({d.global_path for d in descs})),
+                    tensors=tuple(descs),
+                    total_nbytes=sum(d.nbytes for d in descs),
+                )
+            )
+            continue
+
         seen_logical: Set[int] = set()
         for local_slot, logical_id in enumerate(local_logical_ids):
             if logical_id in seen_logical:
-                # Redundant duplicate on the same rank: first physical copy suffices
                 continue
             seen_logical.add(logical_id)
             per_expert_descs: List[TensorSliceDesc] = []
-            for path, t, st_name, byte_off in rlist:
+            for gpath, t, st_name, byte_off in rlist:
                 row_stride_bytes = int(t.stride(0)) * t.element_size()
                 row_shape = tuple(int(v) for v in t.shape[1:])
                 row_stride = tuple(int(v) for v in t.stride()[1:])
                 row_nbytes = int(t[local_slot].numel()) * t.element_size()
                 per_expert_descs.append(
                     TensorSliceDesc(
-                        param_path=path,
+                        global_path=gpath,
                         storage_name=st_name,
                         byte_offset=byte_off + local_slot * row_stride_bytes,
                         nbytes=row_nbytes,
@@ -570,12 +668,15 @@ def export_composite_manifest(
 
     return CompositeManifest(
         source_id=source_id,
+        snapshot_version=snapshot_version,
         checkpoint_id=spec.checkpoint_id,
+        weight_files=spec.weight_files,
         model_arch=spec.model_arch,
         dtype=spec.dtype,
         quant_method=spec.quant_method,
         quant_config_hash=spec.quant_config_hash,
         device_capability=spec.device_capability,
+        packing_sig=_spec_packing_sig(spec, packing_digest),
         experts_self_contained=experts_self_contained,
         components=tuple(components),
     )
@@ -588,7 +689,7 @@ class ComponentHit:
     target_kind: str
     global_layer_id: Optional[int]
     logical_expert_id: Optional[int]
-    target_local_slot: Optional[int]  # for moe_expert placement into [E_local, ...]
+    target_local_slot: Optional[int]
     source_id: str
     record: ComponentRecord
 
@@ -634,95 +735,135 @@ def plan_composite_assembly(
     target_spec: LoadSpec,
     target_model: nn.Module,
     available_manifests: Sequence[CompositeManifest],
+    target_snapshot_version: Optional[str] = None,
+    target_packing_digest: str = "",
     target_layer_id_offset: int = 0,
     target_expert_rows: Optional[Sequence[Sequence[int]]] = None,
     enable_dense_mlp_attn_tp: bool = False,
     dcp_replicate_q_proj: bool = False,
+    dcp_size: int = 1,
+    embed_tp_size_override: Optional[int] = None,
 ) -> CompositeAssemblyPlan:
-    """Plan Tier 1 reuse for ``target_model`` under ``target_spec`` using
-    ``available_manifests`` from any compatible checkpoint/quantization.
+    """Plan Tier 1 reuse for ``target_model`` under ``target_spec``.
 
-    Supports:
-    - PP=1 <-> PP=2/4 arbitrary layer-range resharding (~100% hit)
-    - Cross-EP / P<->D switching (e.g. TP=4/EP=4 -> TP=8/EP=8 with moe_tp=1):
-      hits 100% of self-contained routed experts (~90% bytes) and isolates
-      only the mismatched attention/embed/lm_head parameters into ``misses``.
+    Verifies exact ``(weight_files, packing_sig, snapshot_version)`` compatibility
+    and per-tensor ``(global_path, shape, dtype)`` coverage so a partial stage
+    record (e.g. PP stage 0 with ``lm_head`` but no ``model.norm``) can NEVER
+    falsely satisfy a target requiring both!
     """
     eff = compute_effective_shard_key(
         target_spec,
         enable_dense_mlp_attn_tp=enable_dense_mlp_attn_tp,
         dcp_replicate_q_proj=dcp_replicate_q_proj,
+        dcp_size=dcp_size,
+        embed_tp_size_override=embed_tp_size_override,
     )
+    want_packing_sig = _spec_packing_sig(target_spec, target_packing_digest)
     target_reduced_fp8 = _detect_reduced_per_tensor_fp8_moe_scales(target_model)
 
-    # Index compatible source components by (kind, global_layer_id, logical_expert_id, shard_sig)
-    source_index: Dict[
-        Tuple[str, Optional[int], Optional[int], str], Tuple[str, ComponentRecord]
+    # Collect ALL candidate records per component key (not just the first!) so
+    # coverage check can pick the source that covers 100% of required paths.
+    source_candidates: Dict[
+        Tuple[str, Optional[int], Optional[int], str], List[Tuple[str, ComponentRecord]]
     ] = {}
     for man in available_manifests:
         if (
             man.checkpoint_id != target_spec.checkpoint_id
+            or man.weight_files != target_spec.weight_files
             or man.model_arch != target_spec.model_arch
             or man.dtype != target_spec.dtype
             or man.quant_method != target_spec.quant_method
             or man.quant_config_hash != target_spec.quant_config_hash
             or man.device_capability != target_spec.device_capability
+            or man.packing_sig != want_packing_sig
+        ):
+            continue
+        if (
+            target_snapshot_version is not None
+            and man.snapshot_version != target_snapshot_version
         ):
             continue
         for comp in man.components:
-            source_index.setdefault(comp.key, (man.source_id, comp))
+            source_candidates.setdefault(comp.key, []).append((man.source_id, comp))
 
-    # Classify target model parameters/buffers into required components
-    raw_routed = getattr(target_model, "routed_experts_weights_of_layer", None)
-    if raw_routed is not None and not isinstance(raw_routed, Mapping):
-        if hasattr(raw_routed, "value"):
-            raw_routed = raw_routed.value
-    routed_ids: Dict[int, int] = {}
-    if isinstance(raw_routed, Mapping):
-        for lid, tlist in raw_routed.items():
-            for t in tlist:
-                if isinstance(t, torch.Tensor):
-                    routed_ids[id(t)] = int(lid) + int(target_layer_id_offset)
+    routed_by_ptr = _discover_routed_views_by_storage(target_model, target_layer_id_offset)
 
-    embed_paths: List[Tuple[str, int]] = []
-    lm_head_paths: List[Tuple[str, int]] = []
-    backbone_paths: Dict[int, List[Tuple[str, int]]] = {}
-    routed_paths: Dict[int, List[Tuple[str, torch.Tensor]]] = {}
+    # Track exact required (global_path, shape, dtype, nbytes) per component
+    embed_reqs: List[Tuple[str, Tuple[int, ...], str, int]] = []
+    lm_head_reqs: List[Tuple[str, Tuple[int, ...], str, int]] = []
+    backbone_reqs: Dict[int, List[Tuple[str, Tuple[int, ...], str, int]]] = {}
+    routed_reqs: Dict[int, List[Tuple[str, torch.Tensor]]] = {}
+    bound_scale_reqs: Dict[int, List[Tuple[str, Tuple[int, ...], str, int]]] = {}
 
     named_all: List[Tuple[str, torch.Tensor]] = list(
         target_model.named_parameters(remove_duplicate=False)
     ) + list(target_model.named_buffers(remove_duplicate=False))
 
-    for path, t in named_all:
+    for local_path, t in named_all:
         nbytes = t.numel() * t.element_size()
         if nbytes == 0:
             continue
-        if id(t) in routed_ids:
-            glid = routed_ids[id(t)]
-            routed_paths.setdefault(glid, []).append((path, t))
+        gpath, glid = _canonical_global_path(local_path, target_layer_id_offset)
+        t_st = t.untyped_storage()
+        t_start = t_st.data_ptr() + t.storage_offset() * t.element_size()
+        routed_hit = None
+        for r_glid, r_start, _, r_view in routed_by_ptr.get(t_st.data_ptr(), ()):
+            if r_start == t_start and r_view.dtype == t.dtype:
+                routed_hit = (r_glid, r_view)
+                break
+        if routed_hit is not None:
+            r_glid, r_view = routed_hit
+            routed_reqs.setdefault(r_glid, []).append((gpath, r_view))
+            if t.dim() >= 1 and t.shape[0] > r_view.shape[0]:
+                tail = t[r_view.shape[0] :]
+                backbone_reqs.setdefault(r_glid, []).append(
+                    (
+                        f"{gpath}#shared_tail",
+                        tuple(int(v) for v in tail.shape),
+                        dtype_name(tail.dtype),
+                        tail.numel() * tail.element_size(),
+                    )
+                )
             continue
-        m_layer = _LAYER_PATH_RE.match(path)
-        if m_layer:
-            glid = int(m_layer.group(1)) + int(target_layer_id_offset)
-            backbone_paths.setdefault(glid, []).append((path, nbytes))
-        elif "embed_tokens" in path or path.startswith("embed"):
-            embed_paths.append((path, nbytes))
+
+        req = (gpath, tuple(int(v) for v in t.shape), dtype_name(t.dtype), nbytes)
+        if glid is not None and target_reduced_fp8 and _is_reduced_fp8_input_scale_path(local_path, t):
+            bound_scale_reqs.setdefault(glid, []).append(req)
+            continue
+        if glid is not None:
+            backbone_reqs.setdefault(glid, []).append(req)
+        elif "embed_tokens" in gpath or gpath.startswith("embed"):
+            embed_reqs.append(req)
         else:
-            lm_head_paths.append((path, nbytes))
+            lm_head_reqs.append(req)
 
     hits: List[ComponentHit] = []
     misses: List[ComponentMiss] = []
     hit_bytes = 0
     miss_bytes = 0
 
+    def _find_exact_covering_candidate(
+        key: Tuple[str, Optional[int], Optional[int], str],
+        required: List[Tuple[str, Tuple[int, ...], str, int]],
+    ) -> Optional[Tuple[str, ComponentRecord]]:
+        want_map = {gp: (sh, dt) for gp, sh, dt, _ in required}
+        for src_id, rec in source_candidates.get(key, ()):
+            have = rec.tensor_signature_map()
+            if all(have.get(gp) == sig for gp, sig in want_map.items()):
+                return src_id, rec
+        return None
+
     def _match_whole(
-        kind: str, glid: Optional[int], sig: str, items: List[Tuple[str, int]]
+        kind: str,
+        glid: Optional[int],
+        sig: str,
+        required: List[Tuple[str, Tuple[int, ...], str, int]],
     ) -> None:
         nonlocal hit_bytes, miss_bytes
-        if not items:
+        if not required:
             return
-        total = sum(nb for _, nb in items)
-        found = source_index.get((kind, glid, None, sig))
+        total = sum(nb for _, _, _, nb in required)
+        found = _find_exact_covering_candidate((kind, glid, None, sig), required)
         if found is not None:
             src_id, rec = found
             hits.append(
@@ -742,29 +883,22 @@ def plan_composite_assembly(
                     target_kind=kind,
                     global_layer_id=glid,
                     logical_expert_id=None,
-                    param_paths=tuple(p for p, _ in items),
+                    param_paths=tuple(gp for gp, _, _, _ in required),
                     nbytes=total,
                 )
             )
             miss_bytes += total
 
-    _match_whole("embed", None, _embed_shard_sig(eff), embed_paths)
-    _match_whole("lm_head", None, _lm_head_shard_sig(eff), lm_head_paths)
+    _match_whole("embed", None, _embed_shard_sig(eff), embed_reqs)
+    _match_whole("lm_head", None, _lm_head_shard_sig(eff), lm_head_reqs)
     bb_sig = _backbone_shard_sig(eff)
-    for glid, items in sorted(backbone_paths.items()):
-        _match_whole("layer_backbone", glid, bb_sig, items)
+    for glid, reqs in sorted(backbone_reqs.items()):
+        _match_whole("layer_backbone", glid, bb_sig, reqs)
 
-    # Match routed MoE experts
     _, ep_rank, _, _ = eff.moe_expert_shard
     moe_tp_sig = _moe_tp_shard_sig(eff)
-    moe_bound_sig = _moe_bound_shard_sig(eff)
 
-    for glid, rlist in sorted(routed_paths.items()):
-        if target_reduced_fp8:
-            items = [(p, t.numel() * t.element_size()) for p, t in rlist]
-            _match_whole("moe_layer_bound", glid, moe_bound_sig, items)
-            continue
-
+    for glid, rlist in sorted(routed_reqs.items()):
         num_local = int(rlist[0][1].shape[0])
         if target_expert_rows is not None and glid < len(target_expert_rows):
             row = target_expert_rows[glid]
@@ -773,10 +907,35 @@ def plan_composite_assembly(
         else:
             wanted_logical = [ep_rank * num_local + s for s in range(num_local)]
 
-        per_slot_bytes = sum(int(t[0].numel()) * t.element_size() for _, t in rlist)
-        all_paths = tuple(p for p, _ in rlist)
+        if target_reduced_fp8:
+            reqs = [
+                (gp, tuple(int(v) for v in t.shape), dtype_name(t.dtype), t.numel() * t.element_size())
+                for gp, t in rlist
+            ]
+            reqs.extend(bound_scale_reqs.get(glid, ()))
+            _match_whole(
+                "moe_layer_bound",
+                glid,
+                _moe_bound_shard_sig(eff, wanted_logical),
+                reqs,
+            )
+            continue
+
+        per_slot_reqs = [
+            (
+                gp,
+                tuple(int(v) for v in t.shape[1:]),
+                dtype_name(t.dtype),
+                int(t[0].numel()) * t.element_size(),
+            )
+            for gp, t in rlist
+        ]
+        per_slot_bytes = sum(nb for _, _, _, nb in per_slot_reqs)
+        all_paths = tuple(gp for gp, _ in rlist)
         for local_slot, lid in enumerate(wanted_logical):
-            found = source_index.get(("moe_expert", glid, lid, moe_tp_sig))
+            found = _find_exact_covering_candidate(
+                ("moe_expert", glid, lid, moe_tp_sig), per_slot_reqs
+            )
             if found is not None:
                 src_id, rec = found
                 hits.append(
@@ -817,7 +976,7 @@ def _tensor_view_from_u8(
     itemsize = dtype.itemsize
     if desc.byte_offset % itemsize != 0:
         raise ValueError(
-            f"tensor {desc.param_path!r} byte_offset={desc.byte_offset} not aligned to {itemsize}"
+            f"tensor {desc.global_path!r} byte_offset={desc.byte_offset} not aligned to {itemsize}"
         )
     return torch.empty(0, dtype=dtype, device=storage_u8.device).set_(
         storage_u8.untyped_storage(),
@@ -835,53 +994,42 @@ def assemble_composite_model(
     tier3_load_fn: Optional[Callable[[Tuple[str, ...]], None]] = None,
     layer_id_offset: int = 0,
 ) -> Dict[str, Any]:
-    """Assemble ``target_model`` in place from Tier 1 ``plan.hits`` + Tier 3 ``plan.misses``.
+    """Assemble ``target_model`` in place from Tier 1 ``plan.hits`` + Tier 3 ``plan.misses``."""
+    params_by_global: Dict[str, torch.Tensor] = {}
+    routed_views_by_global: Dict[str, torch.Tensor] = {}
+    routed_by_ptr = _discover_routed_views_by_storage(target_model, layer_id_offset)
 
-    - Copies every hit component's tensors (mapping global layer IDs back to
-      ``target_model``'s local layer index ``glid - layer_id_offset`` for PP!).
-    - For ``moe_expert`` hits, writes each logical expert's slice directly into
-      ``target_param[hit.target_local_slot]`` so the target's packed expert
-      tensor stays contiguous for Triton/FlashInfer kernels.
-    - Invokes ``tier3_load_fn(plan.missed_param_paths)`` for ONLY the missed
-      submodules (e.g. ~10% Attention/Embed/LM-Head on P<->D switch).
-    """
-    params_and_bufs: Dict[str, torch.Tensor] = {}
-    for p, t in target_model.named_parameters(remove_duplicate=False):
-        params_and_bufs[p] = t
-    for p, t in target_model.named_buffers(remove_duplicate=False):
-        params_and_bufs[p] = t
+    named_all: List[Tuple[str, torch.Tensor]] = list(
+        target_model.named_parameters(remove_duplicate=False)
+    ) + list(target_model.named_buffers(remove_duplicate=False))
 
-    def _resolve_target_path(src_path: str, glid: Optional[int]) -> str:
-        # Always remap layer paths via global_layer_id - layer_id_offset first
-        # so PP=2 Stage 1's local "layers.0.*" maps to global "layers.2.*" on PP=1!
-        if glid is not None:
-            local_lid = glid - int(layer_id_offset)
-            m = _LAYER_PATH_RE.match(src_path)
-            if m:
-                suffix = m.group(2)
-                for prefix in ("model.layers.", "layers."):
-                    cand = f"{prefix}{local_lid}.{suffix}"
-                    if cand in params_and_bufs:
-                        return cand
-        if src_path in params_and_bufs:
-            return src_path
-        raise KeyError(
-            f"cannot map source param {src_path!r} (glid={glid}, offset={layer_id_offset}) "
-            "to target_model"
-        )
+    for local_path, t in named_all:
+        gpath, _ = _canonical_global_path(local_path, layer_id_offset)
+        params_by_global[gpath] = t
+        t_st = t.untyped_storage()
+        t_start = t_st.data_ptr() + t.storage_offset() * t.element_size()
+        for _, r_start, _, r_view in routed_by_ptr.get(t_st.data_ptr(), ()):
+            if r_start == t_start and r_view.dtype == t.dtype:
+                routed_views_by_global[gpath] = r_view
+                if t.dim() >= 1 and t.shape[0] > r_view.shape[0]:
+                    params_by_global[f"{gpath}#shared_tail"] = t[r_view.shape[0] :]
+                break
 
     copied_hits = 0
     with torch.no_grad():
         for hit in plan.hits:
             for tdesc in hit.record.tensors:
+                if tdesc.global_path not in params_by_global:
+                    # Source record may hold extra tensors (e.g. PP=1 lm_head+norm when target only has lm_head)
+                    continue
                 st_u8 = read_storage_fn(hit.source_id, tdesc.storage_name)
                 src_view = _tensor_view_from_u8(st_u8, tdesc)
-                target_path = _resolve_target_path(tdesc.param_path, hit.global_layer_id)
-                dst_t = params_and_bufs[target_path]
                 if hit.target_kind == "moe_expert":
                     assert hit.target_local_slot is not None
-                    dst_t[hit.target_local_slot].copy_(src_view.to(dst_t.device))
+                    dst_routed = routed_views_by_global[tdesc.global_path]
+                    dst_routed[hit.target_local_slot].copy_(src_view.to(dst_routed.device))
                 else:
+                    dst_t = params_by_global[tdesc.global_path]
                     dst_t.copy_(src_view.to(dst_t.device))
             copied_hits += 1
 
@@ -908,13 +1056,23 @@ def assemble_composite_model(
 
 _AUX_SCALE_SUFFIXES = (
     ".weight_scale_inv",
+    ".weight_scale_2",
     ".weight_scale",
+    ".input_scale_2",
     ".input_scale",
     ".scale_inv",
     ".scales",
+    ".k_scale",
+    ".v_scale",
     ".qzeros",
     ".g_idx",
 )
+
+# Common runtime fused module names -> original checkpoint projection names
+DEFAULT_PACKED_MODULES_MAPPING: Dict[str, Tuple[str, ...]] = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -922,6 +1080,7 @@ class SelectiveSafetensorsPlan:
     """Minimal safetensors shards + keys needed for Tier 3 missed submodules."""
 
     checkpoint_dir: str
+    weight_files_digest: str
     selected_keys: Tuple[str, ...]
     shard_to_keys: Dict[str, Tuple[str, ...]]
     total_index_keys: int
@@ -932,6 +1091,28 @@ class SelectiveSafetensorsPlan:
         return self.total_index_shards - len(self.shard_to_keys)
 
 
+def _segment_prefix_matches(key: str, prefix: str) -> bool:
+    """Match on dot-segment boundaries so ``model.layers.1`` NEVER matches ``model.layers.10``."""
+    clean = prefix.rstrip(".")
+    return key == clean or key.startswith(clean + ".")
+
+
+def _expand_packed_key(
+    key: str, packed_mapping: Mapping[str, Sequence[str]]
+) -> List[str]:
+    out = [key]
+    for packed_name, parts in packed_mapping.items():
+        token = f".{packed_name}."
+        if token in key:
+            for part in parts:
+                out.append(key.replace(token, f".{part}."))
+        elif key.endswith(f".{packed_name}"):
+            stem = key[: -len(packed_name)]
+            for part in parts:
+                out.append(f"{stem}{part}")
+    return out
+
+
 def _key_matches_requested(
     ckpt_key: str,
     requested_exact: Set[str],
@@ -940,14 +1121,16 @@ def _key_matches_requested(
     if ckpt_key in requested_exact:
         return True
     for pref in requested_prefixes:
-        if ckpt_key.startswith(pref):
+        if _segment_prefix_matches(ckpt_key, pref):
             return True
-    # Also include quantization scale sidecars for any requested weight key
     for sfx in _AUX_SCALE_SUFFIXES:
         if ckpt_key.endswith(sfx):
             stem = ckpt_key[: -len(sfx)]
             if f"{stem}.weight" in requested_exact or stem in requested_exact:
                 return True
+            for pref in requested_prefixes:
+                if _segment_prefix_matches(stem, pref):
+                    return True
     return False
 
 
@@ -957,22 +1140,42 @@ def plan_safetensors_selective_load(
     requested_keys: Sequence[str] = (),
     requested_prefixes: Sequence[str] = (),
     tied_key_map: Optional[Mapping[str, str]] = None,
+    packed_modules_mapping: Optional[Mapping[str, Sequence[str]]] = None,
+    strict: bool = True,
 ) -> SelectiveSafetensorsPlan:
     """Read ``model.safetensors.index.json`` (or inspect single-file header)
-    BEFORE opening/prefetching any shard weights, returning ONLY the minimal
-    shard files and keys required for the Tier 3 missed submodules."""
-    req_exact: Set[str] = set(requested_keys)
-    # Pull in tied source keys (e.g. lm_head.weight -> model.embed_tokens.weight)
+    BEFORE opening/prefetching any shard weights, expanding fused runtime names
+    (``qkv_proj`` -> ``q/k/v_proj``), tied sources (even under prefix queries),
+    and ModelOpt/FP8 scale sidecars (including ``.weight_scale_2``)."""
+    packing = (
+        DEFAULT_PACKED_MODULES_MAPPING
+        if packed_modules_mapping is None
+        else packed_modules_mapping
+    )
+    req_exact: Set[str] = set()
+    for k in requested_keys:
+        req_exact.update(_expand_packed_key(k, packing))
+    req_prefs_list: List[str] = []
+    for p in requested_prefixes:
+        req_prefs_list.extend(_expand_packed_key(p, packing))
+    req_prefs = tuple(sorted(set(req_prefs_list)))
+
+    # Pull in tied source keys for BOTH exact AND prefix requests (e.g. "lm_head.")
     if tied_key_map:
         for dst_k, src_k in tied_key_map.items():
-            if dst_k in req_exact:
+            if dst_k in req_exact or any(
+                _segment_prefix_matches(dst_k, p) for p in req_prefs
+            ):
                 req_exact.add(src_k)
-    req_prefs = tuple(requested_prefixes)
 
     index_path = os.path.join(checkpoint_dir, "model.safetensors.index.json")
     if os.path.isfile(index_path):
-        with open(index_path, "r", encoding="utf-8") as f:
-            weight_map: Dict[str, str] = json.load(f).get("weight_map", {})
+        with open(index_path, "rb") as fb:
+            raw_index = fb.read()
+        weight_files_digest = hashlib.sha256(raw_index).hexdigest()
+        weight_map: Dict[str, str] = json.loads(raw_index.decode("utf-8")).get(
+            "weight_map", {}
+        )
     else:
         single = os.path.join(checkpoint_dir, "model.safetensors")
         if not os.path.isfile(single):
@@ -981,6 +1184,10 @@ def plan_safetensors_selective_load(
             )
         from safetensors import safe_open
 
+        st_stat = os.stat(single)
+        weight_files_digest = hashlib.sha256(
+            f"{st_stat.st_size}:{st_stat.st_mtime_ns}".encode()
+        ).hexdigest()
         with safe_open(single, framework="pt", device="cpu") as sf:
             weight_map = {k: "model.safetensors" for k in sf.keys()}
 
@@ -992,8 +1199,15 @@ def plan_safetensors_selective_load(
             selected.append(ckpt_key)
             shard_buckets.setdefault(shard_name, []).append(ckpt_key)
 
+    if strict and (requested_keys or requested_prefixes) and not selected:
+        raise ValueError(
+            f"Tier 3 selective safetensors plan matched 0 keys in {checkpoint_dir!r} "
+            f"(requested_keys={list(requested_keys)[:5]}, requested_prefixes={list(requested_prefixes)[:5]})"
+        )
+
     return SelectiveSafetensorsPlan(
         checkpoint_dir=checkpoint_dir,
+        weight_files_digest=weight_files_digest,
         selected_keys=tuple(selected),
         shard_to_keys={s: tuple(ks) for s, ks in sorted(shard_buckets.items())},
         total_index_keys=len(weight_map),
@@ -1002,16 +1216,27 @@ def plan_safetensors_selective_load(
 
 
 class HostSafetensorsSliceCache:
-    """Optional host-RAM cache of Tier 3 slices for sub-second repeated P<->D switches."""
+    """Host-RAM cache keyed by ``(checkpoint_dir, weight_files_digest, key)`` so
+    in-place checkpoint updates never return stale tensors."""
 
     def __init__(self) -> None:
-        self._cache: Dict[Tuple[str, str], torch.Tensor] = {}
+        self._cache: Dict[Tuple[str, str, str], torch.Tensor] = {}
 
-    def get(self, checkpoint_dir: str, key: str) -> Optional[torch.Tensor]:
-        return self._cache.get((checkpoint_dir, key))
+    def get(
+        self, checkpoint_dir: str, weight_files_digest: str, key: str
+    ) -> Optional[torch.Tensor]:
+        return self._cache.get((checkpoint_dir, weight_files_digest, key))
 
-    def put(self, checkpoint_dir: str, key: str, tensor: torch.Tensor) -> None:
-        self._cache[(checkpoint_dir, key)] = tensor.detach().cpu().contiguous()
+    def put(
+        self,
+        checkpoint_dir: str,
+        weight_files_digest: str,
+        key: str,
+        tensor: torch.Tensor,
+    ) -> None:
+        self._cache[(checkpoint_dir, weight_files_digest, key)] = (
+            tensor.detach().cpu().contiguous()
+        )
 
     def __len__(self) -> int:
         return len(self._cache)
@@ -1033,7 +1258,7 @@ def selective_safetensors_weight_iterator(
         uncached: List[str] = []
         for k in keys:
             if host_cache is not None:
-                hit = host_cache.get(plan.checkpoint_dir, k)
+                hit = host_cache.get(plan.checkpoint_dir, plan.weight_files_digest, k)
                 if hit is not None:
                     yield k, hit
                     continue
@@ -1047,5 +1272,5 @@ def selective_safetensors_weight_iterator(
             for k in uncached:
                 t = sf.get_tensor(k)
                 if host_cache is not None:
-                    host_cache.put(plan.checkpoint_dir, k, t)
+                    host_cache.put(plan.checkpoint_dir, plan.weight_files_digest, k, t)
                 yield k, t
