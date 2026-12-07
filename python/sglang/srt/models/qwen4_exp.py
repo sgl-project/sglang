@@ -127,6 +127,7 @@ from sglang.srt.utils import (
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
