@@ -33,7 +33,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 import msgspec
 import zmq
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel
 
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import NetworkAddress
@@ -774,11 +774,6 @@ class KVEventsConfig(BaseModel):
     """Emit BlockStored.token_ids. False supports base-model events only and
     replaces their IDs with [] before live encoding and replay retention."""
 
-    lora_name: Optional[str] = None
-    """Named LoRA enabled for this publisher, if any. When set,
-    include_token_ids=false is rejected at configuration time so a named LoRA
-    BlockStored event cannot stop the scheduler on first publish."""
-
     replay_endpoint: Optional[str] = None
     """The zmq endpoint to use for replaying kv events.
     """
@@ -808,15 +803,6 @@ class KVEventsConfig(BaseModel):
     cache_salt (see ``namespaced_block_hash``), and BlockStored has lora_name
     and, for requests with mm_routing_labels, mm_routing_spans.
     """
-
-    @model_validator(mode="after")
-    def reject_lora_without_token_ids(self) -> "KVEventsConfig":
-        if not self.include_token_ids and self.lora_name is not None:
-            raise ValueError(
-                "include_token_ids=false does not support named LoRA "
-                "BlockStored events"
-            )
-        return self
 
     @classmethod
     def from_cli(cls, cli_value: str) -> "KVEventsConfig":

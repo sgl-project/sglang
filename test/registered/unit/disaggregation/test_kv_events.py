@@ -19,6 +19,7 @@ from unittest.mock import patch
 import msgspec
 import zmq
 
+from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
@@ -503,25 +504,45 @@ class TestTokenIdSuppression(unittest.TestCase):
         self.assertEqual(stored.block_size, 4)
         self.assertEqual(stored.cache_salt, "synthetic-salt")
         self.assertEqual(stored.session_id, "synthetic-session")
+        self.assertEqual(stored.medium, StorageMedium.CPU)
 
-    def test_lora_config_rejected_at_startup_when_token_ids_disabled(self):
-        with self.assertRaises(ValueError):
-            KVEventsConfig(
-                publisher="zmq", lora_name="my-lora", include_token_ids=False
+    @staticmethod
+    def _resolve_server_args(include_token_ids, **overrides):
+        args = ServerArgs(
+            model_path="dummy",
+            page_size=16,
+            kv_events_config=json.dumps(
+                {"publisher": "zmq", "include_token_ids": include_token_ids}
+            ),
+            **overrides,
+        )
+        args.resolve_once()
+        check_lora_server_args(args)
+        return args
+
+    def test_enabled_lora_rejects_suppression_at_startup(self):
+        with self.assertRaisesRegex(ValueError, "include_token_ids=false.*LoRA"):
+            self._resolve_server_args(
+                False,
+                enable_lora=True,
+                max_lora_rank=8,
+                lora_target_modules=["down_proj"],
             )
 
-    def test_lora_config_allowed_when_token_ids_enabled(self):
-        config = KVEventsConfig(
-            publisher="zmq", lora_name="my-lora", include_token_ids=True
-        )
-        self.assertEqual(config.lora_name, "my-lora")
-        self.assertTrue(config.include_token_ids)
+    def test_lora_paths_reject_suppression_at_startup(self):
+        with self.assertRaisesRegex(ValueError, "include_token_ids=false.*LoRA"):
+            self._resolve_server_args(False, lora_paths=["adapter=/adapter"])
 
-    def test_base_model_config_allowed_when_token_ids_disabled(self):
-        config = KVEventsConfig(publisher="zmq", include_token_ids=False)
-        self.assertIsNone(config.lora_name)
-        self.assertFalse(config.include_token_ids)
-        self.assertEqual(stored.medium, StorageMedium.CPU)
+    def test_enabled_lora_allows_token_ids_at_startup(self):
+        self._resolve_server_args(
+            True,
+            enable_lora=True,
+            max_lora_rank=8,
+            lora_target_modules=["down_proj"],
+        )
+
+    def test_base_model_allows_suppression_at_startup(self):
+        self._resolve_server_args(False)
 
     def test_empty_lora_name_is_base(self):
         stored = self._decode(
