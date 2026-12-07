@@ -2127,6 +2127,28 @@ class TestLoadBalanceMethod(unittest.TestCase):
             str(context.exception),
         )
 
+    def test_pd_decode_radix_cache_prompt_only_needs_the_decode_radix_cache(self):
+        for mode, radix in (("decode", False), ("prefill", False), ("null", False)):
+            server_args = ServerArgs(
+                model_path="dummy",
+                disaggregation_mode=mode,
+                disaggregation_decode_enable_radix_cache=radix,
+                disaggregation_decode_radix_cache_prompt_only=True,
+                disaggregation_transfer_backend="nixl",
+            )
+            with self.assertRaisesRegex(
+                ValueError, "--disaggregation-decode-radix-cache-prompt-only requires"
+            ):
+                handle_pd_disaggregation(server_args)
+
+        server_args = self._load_balance_args(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_radix_cache_prompt_only=True,
+            disaggregation_transfer_backend="nixl",
+        )
+        self.assertFalse(resolution_result(server_args, "disable_radix_cache"))
+
     def test_pd_decode_radix_cache_allows_mooncake_tcp(self):
         server_args = self._load_balance_args(
             disaggregation_mode="decode",
@@ -2459,6 +2481,7 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
         )
 
         with (
+            override_platform(is_xpu=False),
             patch(
                 "sglang.srt.arg_groups.hisparse_hook.model_config_of",
                 return_value=model_config,

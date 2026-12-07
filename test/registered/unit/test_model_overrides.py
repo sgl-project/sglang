@@ -750,6 +750,44 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         )
         return server_args, outer_config
 
+    def test_nemotron_h_modelopt_fp8_keeps_auto_moe_on_xpu(self):
+        hf_config = SimpleNamespace(
+            architectures=["NemotronHForCausalLM"],
+            mlp_hidden_act="relu2",
+        )
+        model_config = SimpleNamespace(
+            quantization="modelopt_fp8",
+            hf_config=hf_config,
+            hf_text_config=hf_config,
+        )
+        server_args = SimpleNamespace(
+            quantization=None,
+            moe_runner_backend="auto",
+            moe_a2a_backend="none",
+            attention_backend=None,
+            enable_eplb=False,
+            ep_num_redundant_experts=0,
+            init_expert_location="trivial",
+            _model_config=model_config,
+        )
+
+        # flashinfer_cutlass is CUDA-only; XPU keeps the auto MoE runner.
+        with override_platform(
+            is_xpu=True,
+            is_cuda=False,
+            is_hip=False,
+            is_sm100=False,
+            is_blackwell=False,
+        ):
+            self.assertEqual(
+                collect_model_override_declarations(
+                    "NemotronHForCausalLM",
+                    server_args,
+                    hf_config,
+                ),
+                [("_nemotron_h_overrides", {"quantization": "modelopt_fp8"})],
+            )
+
     # The mini config's two layers: one sliding-window layer, one full layer.
     _SWA_MIX = {
         "layer_types": ["sliding_attention", "full_attention"],
@@ -1629,6 +1667,38 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+class TestNemotron35RerankerPlatformOverride(CustomTestCase):
+    def test_rocm_guard_is_registered_and_scoped_to_the_supported_layout(self):
+        """Reject ROCm instead of silently returning causal reranker scores."""
+        from transformers import Mistral3Config
+
+        config = Mistral3Config(
+            architectures=["Mistral3ForSequenceClassification"],
+            text_config={
+                "model_type": "ministral3",
+                "is_causal": False,
+                "pooling": "avg",
+            },
+            vision_config={"model_type": "pixtral"},
+            is_causal=False,
+            pooling="avg",
+            num_labels=1,
+        )
+        args = SimpleNamespace()
+        architecture = "Mistral3ForSequenceClassification"
+        with override_platform(is_cuda=True, is_hip=False):
+            self.assertEqual(
+                collect_model_override_declarations(architecture, args, config), []
+            )
+        with override_platform(is_cuda=False, is_hip=True):
+            with self.assertRaisesRegex(ValueError, "not supported on ROCm"):
+                collect_model_override_declarations(architecture, args, config)
+            config.pooling = "last"
+            self.assertEqual(
+                collect_model_override_declarations(architecture, args, config), []
+            )
 
 
 class TestBeamMoeRunnerDefaults(CustomTestCase):

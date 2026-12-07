@@ -740,11 +740,13 @@ async fn errors_arrive_as_grpc_status() {
         })
         .start()
         .await;
-    let mut client = serve_grpc(router_ctx(&[
+    let mut ctx = router_ctx(&[
         (WorkerMode::Plain, "http://127.0.0.1:1", Some(port)),
         (WorkerMode::Plain, "http://127.0.0.1:2", None),
-    ]))
-    .await;
+    ]);
+    // Each worker's own status must reach the client, so no retry.
+    Arc::get_mut(&mut ctx).unwrap().config.proxy.max_attempts = std::num::NonZeroU32::MIN;
+    let mut client = serve_grpc(ctx).await;
     let mut codes = Vec::new();
     for _ in 0..2 {
         codes.push(
@@ -756,4 +758,64 @@ async fn errors_arrive_as_grpc_status() {
     }
     codes.sort_by_key(|code| *code as i32);
     assert_eq!(codes, [Code::Internal, Code::Unavailable]);
+}
+
+#[tokio::test]
+async fn pd_decode_failure_aborts_grpc_prefill() {
+    let (generates, aborts) = (Seen::new(), Seen::new());
+    let (record_generate, record_abort) = (generates.record(), aborts.record());
+    let release_decode = Arc::new(tokio::sync::Notify::new());
+    let prefill = MockEngine::default()
+        .stream(
+            "Generate",
+            move |request: tonic::Request<proto::GenerateRequest>| {
+                record_generate(request.into_inner());
+                stream::pending::<Result<proto::GenerateStreamItem, Status>>().boxed()
+            },
+        )
+        .unary("Abort", move |request: proto::AbortRequest| {
+            record_abort(request);
+            proto::AbortResponse::default()
+        })
+        .start()
+        .await;
+    let release = Arc::clone(&release_decode);
+    let decode = MockEngine::default()
+        .stream(
+            "Generate",
+            move |_: tonic::Request<proto::GenerateRequest>| {
+                let release = Arc::clone(&release);
+                stream::once(async move {
+                    release.notified().await;
+                    Err::<proto::GenerateStreamItem, _>(Status::resource_exhausted("queue full"))
+                })
+                .boxed()
+            },
+        )
+        .start()
+        .await;
+    let ctx = router_ctx(&[
+        (WorkerMode::Prefill, "http://127.0.0.1:1", Some(prefill)),
+        (WorkerMode::Decode, "http://127.0.0.1:2", Some(decode)),
+    ]);
+    let mut client = serve_grpc(ctx.clone()).await;
+    let call = tokio::spawn(async move { collect(client.generate(generate(false)).await).await });
+    let prefill_req = generates.last().await;
+    release_decode.notify_one();
+    let status = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(status.code(), Code::ResourceExhausted);
+    let rid = prefill_req.rid.unwrap().value.unwrap();
+    assert_eq!(rid, string_or_list::Value::One(aborts.last().await.rid));
+    let workers = ctx.registry.workers_for(&ModelId("tiny".into()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while workers.iter().any(|w| w.router_inflight_load() != 0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
