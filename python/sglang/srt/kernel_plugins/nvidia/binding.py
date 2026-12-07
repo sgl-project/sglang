@@ -42,11 +42,11 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     registered_architectures,
     spec_registered,
 )
-from sglang.kernels.plugin_kernels.nvidia.spec import ENTRY_POINT, FLAG, FLAG_SETS_ENV
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
+from sglang.srt.kernel_plugins.nvidia.settings import ENTRY_POINT, FLAG, FLAG_SETS_ENV
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,

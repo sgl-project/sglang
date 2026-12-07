@@ -15,10 +15,10 @@ The code is split at the kernel/runtime boundary.
 ```
 kernels/plugin_kernels/      # provider contracts and registration
   megakernel/spec.py         #   shared megakernel contract and target-aware registry
-  nvidia/spec.py             #   NVIDIA settings and compatibility imports
   amd/spec.py                #   AMD monokernel contract and registry
   <hardware>/<model>/        #   thin wrappers around the library's kernels
 srt/kernel_plugins/          # SGLang's integration
+  nvidia/settings.py         #   NVIDIA provider launch settings
   <hardware>/binding.py      #   startup checks, weight observation, TP agreement,
                              #   CUDA graph coverage, forward dispatch and fallback,
                              #   and the runtime state handed to the plugin
@@ -41,9 +41,7 @@ With its server flag set, `srt/kernel_plugins/<hardware>/binding.py`:
   runs the model's own forward.
 
 The kernels stay in their libraries. Megakernel providers import the shared
-contract from `sglang.kernels.plugin_kernels.megakernel.spec`. Existing NVIDIA
-providers can keep importing `sglang.kernels.plugin_kernels.nvidia.spec`. AMD
-monokernel providers import `sglang.kernels.plugin_kernels.amd.spec`. The
+contract from `sglang.kernels.plugin_kernels.megakernel.spec`. AMD monokernel providers import `sglang.kernels.plugin_kernels.amd.spec`. The
 runtime integrations live in `sglang.srt.kernel_plugins.<hardware>`. Unit tests are in
 `test/registered/unit/kernel_plugins/<hardware>/`.
 
