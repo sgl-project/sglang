@@ -75,6 +75,9 @@ class _RatioCache:
         self.prefix_nodes = []
         self.alloc_evict_params = []
 
+    def window_slots(self):
+        return ()
+
     def kv_storage(self):
         # Static pools: the component's slot takes reach the bounded allocator.
         return kv_storage_of(None, self.token_to_kv_pool_allocator)
