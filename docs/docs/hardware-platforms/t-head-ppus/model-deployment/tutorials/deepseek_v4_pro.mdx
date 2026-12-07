@@ -13,6 +13,23 @@ This document demonstrates the deployment of DeepSeek-V4-Pro-0813 on T-Head PPUs
 For tuned launch commands and platform-measured performance, see
 [DeepSeek-V4-Pro-0813 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_pro).
 
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Pipeline Parallelism | `--pp-size 2` (2-node prefill, PP2 × CP8 × EP8) |
+| Expert Parallelism | `--ep-size 32` (4-node decode) / EP8 (prefill) |
+| Context Parallelism | `--cp-size 8` |
+| Quantization | MXFP4 (ZhenWu M890); W8A8-INT8 (ZhenWu 810E) |
+| Speculative Decoding | `--speculative-algorithm DSPARK` (prefill nodes) |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
 ## Prerequisites
 
 ### Environment

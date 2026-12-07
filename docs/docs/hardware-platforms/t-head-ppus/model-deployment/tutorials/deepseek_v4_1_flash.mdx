@@ -13,6 +13,24 @@ This document demonstrates the deployment of DeepSeek-V4.1-Flash-1017 on T-Head 
 For tuned launch commands and platform-measured performance, see
 [DeepSeek-V4.1-Flash-1017 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_1_flash).
 
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Expert Parallelism | EP8 prefill (single node) / EP16 decode (2 nodes) |
+| Context Parallelism | `--cp-size 8` (prefill) |
+| Data Parallelism | `--dp-size 16` with `--attn-dp-size` (decode) |
+| PD Disaggregation | `--disaggregation-mode prefill/decode --disaggregation-transfer-backend mooncake` |
+| Quantization | MXFP4 (ZhenWu M890) |
+| HugePage | Required for engram lookup tables (see the best practice page) |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
 ## Prerequisites
 
 ### Environment

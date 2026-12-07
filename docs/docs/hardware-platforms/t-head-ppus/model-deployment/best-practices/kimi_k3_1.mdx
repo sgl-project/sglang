@@ -24,42 +24,42 @@ See the hardware and parallelism combinations in each section below — they dif
 ## Optimal Configuration
 
 
-本文提供了在真武 M890 及 810E 运行 Kimi-K3.1 的最佳配置与运行方法。
+This page provides the optimal configuration and instructions for running Kimi-K3.1 on ZhenWu M890 and ZhenWu 810E.
 
-## 1. 真武 M890 最佳实践
+## ZhenWu M890
 
-### 1.1 模型权重
+### Model weights
 
-| 权重 | 说明 | 下载地址 |
+| Weights | Description | Download |
 | --- | --- | --- |
-| Kimi-K3.1-Pro | 官方权重（MXFP4-W4A4 / MXFP4-W4A8／MXFP4-W4A16 配置使用） | [modelscope](https://www.modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) |
-| Kimi-K3.1-Dflash2-Preview | RadixArk 权重 | [modelscope](https://modelscope.cn/models/RadixArk/Kimi-K3.1-Dflash2-Preview) |
+| Kimi-K3.1-Pro | Official weights (used for the MXFP4-W4A4 / MXFP4-W4A8 / MXFP4-W4A16 configurations) | [modelscope](https://www.modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) |
+| Kimi-K3.1-Dflash2-Preview | RadixArk weights | [modelscope](https://modelscope.cn/models/RadixArk/Kimi-K3.1-Dflash2-Preview) |
 
-### 1.2 SGLang v0.5.23 运行步骤
+### SGLang v0.5.23 deployment
 
-#### 1.2.1 环境准备
+### Environment
 
-| 配置类型 | 详情 |
+| Item | Value |
 | --- | --- |
-| 硬件配置 | 真武 M890 |
-| 推理框架 | SGLang-for-SAIL 0.5.23 |
-| 镜像 | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+| Hardware | ZhenWu M890 |
+| Framework | SGLang-for-SAIL 0.5.23 |
+| Image | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
 
-#### 1.2.2 非 P/D 分离 Prefill Case
+#### Prefill (non-PD)
 
-##### 1.2.2.1 CP8-EP8-PP2 运行步骤
+##### 1.2.2.1 CP8-EP8-PP2 Deployment Steps
 
-###### 1.2.2.1.1 server 命令
+###### 1.2.2.1.1 server command
 
 ```shell
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # 对应不同 node rank 0,1
+NODE_ID=0 # corresponds to different node ranks: 0,1
 
 # mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
-# 可不设置，或设置对应网卡
+# Optional; set to the actual NIC if needed
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -75,7 +75,7 @@ export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# token 总数、max batch size、显存利用率，都可根据需要调整
+# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
   --ep-size 8 --moe-a2a-backend megamoe \
@@ -88,17 +88,17 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --watchdog-timeout 3600 --served-model-name Kimi-K3.1
 ```
 
-###### 1.2.2.1.2 client 命令
+###### 1.2.2.1.2 client command
 
 ```shell
 #!/bin/bash
-# 长文本 prefill 压测（短序列）：input 4k / 16k, output 1, concurrency 1；32k 档未测试
+# Long-input prefill benchmark (short sequences): input 4k / 16k, output 1, concurrency 1; the 32k tier was not tested
 set -euo pipefail
 
 PORT=30000
 CONCURRENCY=1
 OUTPUT_LEN=1
-NUM_PROMPTS=10          # 并发为1时每轮跑10条，可按需调整
+NUM_PROMPTS=10          # 10 prompts per round at concurrency 1; adjust as needed
 RESULT_DIR="./bench_results"
 
 MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
@@ -136,32 +136,32 @@ echo "All benchmarks done."
 
 ```
 
-###### 1.2.2.1.3 性能结果
+###### 1.2.2.1.3 Performance Results
 
-平台实测（SGLang 0.5.23，MXFP4-W4A8，2 节点 16 卡，吞吐为单卡值）：
+Measured on the platform (SGLang 0.5.23, MXFP4-W4A8, 2 nodes, 16 cards, throughput reported per card):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | CP8 EP8 PP2 | 2-8 | 4000 / 1 | 1 | 647.37 | — | 385.33 | — |
 | CP8 EP8 PP2 | 2-8 | 16000 / 1 | 1 | 1634.58 | — | 610.97 | — |
 | CP8 EP8 PP2 | 2-8 | 64000 / 1 | 1 | 5075.24 | — | 787.84 | — |
 | CP8 EP8 PP2 | 2-8 | 100000 / 1 | 1 | 7819.85 | — | 799.04 | — |
 
-#### 1.2.3 非 P/D 分离 Decode Case
+#### Decode (non-PD)
 
-##### 1.2.3.1 TP32-DP4-EP32 运行步骤
+##### 1.2.3.1 TP32-DP4-EP32 Deployment Steps
 
-###### 1.2.3.1.1 server 命令
+###### 1.2.3.1.1 server command
 
 ```shell
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # 对应不同 node rank 0,1,2,3
+NODE_ID=0 # corresponds to different node ranks: 0,1,2,3
 
 # mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
-# 可不设置，或设置对应网卡
+# Optional; set to the actual NIC if needed
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -174,7 +174,7 @@ export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# max batch size、显存利用率，可根据需要调整
+# max batch size and memory utilization can be adjusted as needed
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 32 \
   --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
@@ -188,11 +188,11 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --watchdog-timeout 3600 --served-model-name Kimi-K3.1
 ```
 
-###### 1.2.3.1.2 client 命令
+###### 1.2.3.1.2 client command
 
 ```shell
 #!/bin/bash
-# decode 压测（对应性能表 2 行）：16/1000 conc64、4000/1500 conc64
+# Decode benchmark (2 rows of the performance table): 16/1000 conc64, 4000/1500 conc64
 set -euo pipefail
 
 PORT=30000
@@ -203,7 +203,7 @@ echo "Model: ${MODEL}, Port: ${PORT}"
 
 mkdir -p "${RESULT_DIR}"
 
-# 每行 = 性能表一行：input output concurrency
+# Each line = one row of the performance table: input output concurrency
 for CASE in "16 1000 64" "4000 1500 64"; do
     set -- ${CASE}
     INPUT_LEN=$1
@@ -240,30 +240,30 @@ echo "All benchmarks done."
 
 ```
 
-###### 1.2.3.1.3 性能结果
+###### 1.2.3.1.3 Performance Results
 
-平台实测（SGLang 0.5.23，MXFP4，4 节点 32 卡，吞吐为单卡值）：
+Measured on the platform (SGLang 0.5.23, MXFP4, 4 nodes, 32 cards, throughput reported per card):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | EP32 TP32 DP4 | 4-8 | 16 / 1000 | 64 | 1113.02 | 67.88 | 29.48 | 29.01 |
 | EP32 TP32 DP4 | 4-8 | 4000 / 1500 | 64 | 8730.61 | 76.91 | 88.69 | 24.19 |
 
-##### 1.2.3.2 TP32-DP4-EP32 + DFLASH 运行步骤
+##### 1.2.3.2 TP32-DP4-EP32 + DFLASH Deployment Steps
 
-###### 1.2.3.2.1 server 命令
+###### 1.2.3.2.1 server command
 
 ```shell
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # 对应不同 node rank 0,1,2,3
+NODE_ID=0 # corresponds to different node ranks: 0,1,2,3
 
 # mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
 DFLASH_PATH=<path-to-DFLASH>
 
-# 可不设置，或设置对应网卡
+# Optional; set to the actual NIC if needed
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -276,7 +276,7 @@ export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# max batch size、显存利用率，可根据需要调整
+# max batch size and memory utilization can be adjusted as needed
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 32 \
   --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
@@ -291,11 +291,11 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --speculative-algorithm DFLASH --speculative-draft-model-path ${DFLASH_PATH} --speculative-draft-attention-backend flashmla --speculative-num-draft-tokens 6 --enable-linear-replayssm-spec
 ```
 
-###### 1.2.3.2.2 client 命令
+###### 1.2.3.2.2 client command
 
 ```shell
 #!/bin/bash
-# decode 压测（对应性能表 2 行）：16/1000 conc64、4000/1500 conc64
+# Decode benchmark (2 rows of the performance table): 16/1000 conc64, 4000/1500 conc64
 set -euo pipefail
 
 PORT=30000
@@ -306,7 +306,7 @@ echo "Model: ${MODEL}, Port: ${PORT}"
 
 mkdir -p "${RESULT_DIR}"
 
-# 每行 = 性能表一行：input output concurrency
+# Each line = one row of the performance table: input output concurrency
 for CASE in "16 1000 64" "4000 1500 64"; do
     set -- ${CASE}
     INPUT_LEN=$1
@@ -343,32 +343,32 @@ echo "All benchmarks done."
 
 ```
 
-###### 1.2.3.2.3 性能结果
+###### 1.2.3.2.3 Performance Results
 
-平台实测（SGLang 0.5.23，MXFP4，DFLASH，4 节点 32 卡，吞吐为单卡值）：
+Measured on the platform (SGLang 0.5.23, MXFP4, DFLASH, 4 nodes, 32 cards, throughput reported per card):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | EP32 TP32 DP4 | 4-8 | 16 / 1000 | 64 | 937.60 | 36.95 | 49.78 | 48.99 |
 | EP32 TP32 DP4 | 4-8 | 4000 / 1500 | 64 | 3897.33 | 40.16 | 167.77 | 45.75 |
 
-#### 1.2.4 PD分离 E2E Case
+#### P/D disaggregation (E2E)
 
-##### 1.2.4.1 1P1D 运行步骤
+##### 1.2.4.1 1P1D Deployment Steps
 
-###### 1.2.4.1.1 server 命令
+###### 1.2.4.1.1 server command
 
-**Prefill 节点（CP8-EP8-PP2）**
+**Prefill node (CP8-EP8-PP2)**
 
 ```shell
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # 对应不同 node rank 0,1
+NODE_ID=0 # corresponds to different node ranks: 0,1
 
 # mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
-# 可不设置，或设置对应网卡
+# Optional; set to the actual NIC if needed
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -384,7 +384,7 @@ export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# token 总数、max batch size、显存利用率，都可根据需要调整
+# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
   --ep-size 8 --moe-a2a-backend megamoe \
@@ -398,17 +398,17 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --disaggregation-mode prefill --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
 ```
 
-**Decode 节点（TP32-DP4-EP32）**
+**Decode node (TP32-DP4-EP32)**
 
 ```shell
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # 对应不同 node rank 0,1,2,3
+NODE_ID=0 # corresponds to different node ranks: 0,1,2,3
 
 # mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
-# 可不设置，或设置对应网卡
+# Optional; set to the actual NIC if needed
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -421,7 +421,7 @@ export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# max batch size、显存利用率，可根据需要调整
+# max batch size and memory utilization can be adjusted as needed
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 32 \
   --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
@@ -439,28 +439,28 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
 **Router**
 
 ```shell
-# router 运行在 Prefill Node0 节点
+# The router runs on the Prefill Node0 node
 PREFILL_NODE=<prefill node0 ip>
-PREFILL_PORT=<prefill node0 port> #P节点设置的服务端口，如30000
+PREFILL_PORT=<prefill node0 port> # service port set on the P node, e.g. 30000
 DECODE_NODE=<decode node0 ip>
-DECODE_PORT=<decode node0 port> #D节点设置的服务端口，如30000
-PORT=7000 # router 服务端口
+DECODE_PORT=<decode node0 port> # service port set on the D node, e.g. 30000
+PORT=7000 # router service port
 
-# 启动router服务需要指明Prefill Node和Decode Node的服务接口
+# Starting the router service requires specifying the service endpoints of the Prefill Node and Decode Node
 python -m sglang_router.launch_router --pd-disaggregation \
   --host 0.0.0.0 --mini-lb \
   --port ${PORT} --prefill "http://$PREFILL_NODE:$PREFILL_PORT" \
   --decode "http://$DECODE_NODE:$DECODE_PORT"
 ```
 
-###### 1.2.4.1.2 client 命令
+###### 1.2.4.1.2 client command
 
 ```shell
 #!/bin/bash
-# PD E2E 压测（对应性能表 3 行）：4000/1500、8000/1000、64000/1500，concurrency 48
+# P/D E2E benchmark (3 rows of the performance table): 4000/1500, 8000/1000, 64000/1500, concurrency 48
 set -euo pipefail
 
-PORT=7000 # 指向 router 的服务端口（P/D 部署下 client 打 router，不是 Prefill/Decode 的服务端口）
+PORT=7000 # points to the router service port (in a P/D deployment the client targets the router, not the Prefill/Decode service ports)
 RESULT_DIR="./bench_results"
 
 MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
@@ -503,53 +503,53 @@ echo "All benchmarks done."
 
 ```
 
-###### 1.2.4.1.3 性能结果
+###### 1.2.4.1.3 Performance Results
 
-平台实测（SGLang 0.5.23，MXFP4-W4A8，6 节点 48 卡，吞吐为单卡值，两列均按 48 卡折算）：
+Measured on the platform (SGLang 0.5.23, MXFP4-W4A8, 6 nodes, 48 cards, throughput reported per card; both throughput columns are normalized to 48 cards):
 
-| Prefill 并行 | Decode 并行 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | CP8 EP8 PP2 | EP32 TP32 DP4 | 6-8 | 4000 / 1500 | 48 | 34844.80 | 66.49 | 40.04 | 10.92 |
 | CP8 EP8 PP2 | EP32 TP32 DP4 | 6-8 | 8000 / 1000 | 48 | 6249.73 | 64.81 | 123.38 | 13.71 |
 | CP8 EP8 PP2 | EP32 TP32 DP4 | 6-8 | 64000 / 1500 | 48 | 159726.93 | 56.78 | 255.34 | 5.85 |
 
-## 2. 真武 810E 最佳实践
+## ZhenWu 810E
 
 <Note>
-第 2.2.4 节的 PD 分离传输配置仅适用于 Mellanox RDMA 网卡，使用 EIC 网卡时请自行调整配置。
+The P/D disaggregation transfer configuration in Section 2.2.4 only applies to Mellanox RDMA NICs; adjust the configuration accordingly if you use EIC NICs.
 
-### 2.1 模型权重
+### Model weights
 
-| 权重 | 说明 | 下载地址 |
+| Weights | Description | Download |
 | --- | --- | --- |
-| Kimi-K3.1-Pro | 官方权重（MXFP4-W4A16 配置使用） | [modelscope](https://www.modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) |
-| Kimi-K3.1-Dflash2-Preview | RadixArk 权重 | [modelscope](https://modelscope.cn/models/RadixArk/Kimi-K3.1-Dflash2-Preview) |
+| Kimi-K3.1-Pro | Official weights (used for the MXFP4-W4A16 configuration) | [modelscope](https://www.modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) |
+| Kimi-K3.1-Dflash2-Preview | RadixArk weights | [modelscope](https://modelscope.cn/models/RadixArk/Kimi-K3.1-Dflash2-Preview) |
 
-### 2.2 SGLang v0.5.23 运行步骤
+### SGLang v0.5.23 deployment
 
-#### 2.2.1 环境准备
+### Environment
 
-| 配置类型 | 详情 |
+| Item | Value |
 | --- | --- |
-| 硬件配置 | 真武 810E |
-| 推理框架 | SGLang-for-SAIL 0.5.23 |
-| 镜像 | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+| Hardware | ZhenWu 810E |
+| Framework | SGLang-for-SAIL 0.5.23 |
+| Image | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
 
-#### 2.2.2 非 P/D 分离 Prefill Case
+#### 2.2.2 Non-P/D Disaggregation Prefill Case
 
-##### 2.2.2.1 CP8-PP4 运行步骤
+##### 2.2.2.1 CP8-PP4 Deployment Steps
 
-###### 2.2.2.1.1 server 命令
+###### 2.2.2.1.1 server command
 
 ```shell
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # 对应不同 node rank 0,1
+NODE_ID=0 # corresponds to different node ranks: 0,1
 
 # mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
-# 可不设置，或设置对应网卡
+# Optional; set to the actual NIC if needed
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -563,7 +563,7 @@ export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# token 总数、max batch size、显存利用率，都可根据需要调整
+# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 8 \
   --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
@@ -577,17 +577,17 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --moe-runner-backend deep_gemm
 ```
 
-###### 2.2.2.1.2 client 命令
+###### 2.2.2.1.2 client command
 
 ```shell
 #!/bin/bash
-# 长文本 prefill 压测（短序列）：input 4k / 16k, output 1, concurrency 1；32k 档未测试
+# Long-input prefill benchmark (short sequences): input 4k / 16k, output 1, concurrency 1; the 32k tier was not tested
 set -euo pipefail
 
 PORT=30000
 CONCURRENCY=1
 OUTPUT_LEN=1
-NUM_PROMPTS=10          # 并发为1时每轮跑10条，可按需调整
+NUM_PROMPTS=10          # 10 prompts per round at concurrency 1; adjust as needed
 RESULT_DIR="./bench_results"
 
 MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
@@ -625,32 +625,32 @@ echo "All benchmarks done."
 
 ```
 
-###### 2.2.2.1.3 性能结果
+###### 2.2.2.1.3 Performance Results
 
-平台实测（MXFP4-W4A16，2 节点 32 卡，吞吐为单卡值）：
+Measured on the platform (MXFP4-W4A16, 2 nodes, 32 cards, throughput reported per card):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | CP8 PP4 | 2-16 | 4000 / 1 | 1 | 1997.3 | — | 62.506 | 0.015 |
 | CP8 PP4 | 2-16 | 16000 / 1 | 1 | 4314.27 | — | 115.835 | 0.007 |
 | CP8 PP4 | 2-16 | 64000 / 1 | 1 | 9649.6 | — | 207.21 | 0.003 |
 | CP8 PP4 | 2-16 | 100000 / 1 | 1 | 13734.46 | — | 227.494 | 0.002 |
 
-#### 2.2.3 非 P/D 分离 Decode Case
+#### 2.2.3 Non-P/D Disaggregation Decode Case
 
-##### 2.2.3.1 TP32-EP32 运行步骤
+##### 2.2.3.1 TP32-EP32 Deployment Steps
 
-###### 2.2.3.1.1 server 命令
+###### 2.2.3.1.1 server command
 
 ```shell
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # 对应不同 node rank 0,1
+NODE_ID=0 # corresponds to different node ranks: 0,1
 
 # mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
-# 可不设置，或设置对应网卡
+# Optional; set to the actual NIC if needed
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -661,7 +661,7 @@ export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# max batch size、显存利用率，可根据需要调整
+# max batch size and memory utilization can be adjusted as needed
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 32 \
   --ep-size 32 \
@@ -674,11 +674,11 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --moe-runner-backend deep_gemm
 ```
 
-###### 2.2.3.1.2 client 命令
+###### 2.2.3.1.2 client command
 
 ```shell
 #!/bin/bash
-# decode 压测（对应性能表 2 行）：16/1000 conc1、4096/1500 conc1
+# Decode benchmark (2 rows of the performance table): 16/1000 conc1, 4096/1500 conc1
 set -euo pipefail
 
 PORT=30000
@@ -689,7 +689,7 @@ echo "Model: ${MODEL}, Port: ${PORT}"
 
 mkdir -p "${RESULT_DIR}"
 
-# 每行 = 性能表一行：input output concurrency
+# Each line = one row of the performance table: input output concurrency
 for CASE in "16 1000 32"; do
     set -- ${CASE}
     INPUT_LEN=$1
@@ -726,29 +726,29 @@ echo "All benchmarks done."
 
 ```
 
-###### 2.2.3.1.3 性能结果
+###### 2.2.3.1.3 Performance Results
 
-平台实测（MXFP4-W4A16，2 节点 32 卡，吞吐为单卡值）：
+Measured on the platform (MXFP4-W4A16, 2 nodes, 32 cards, throughput reported per card):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | EP32 TP32 | 2-16 | 16 / 1000 | 32 | 697.4 | 111.27 | 9.082 | 8.939 |
 
-##### 2.2.3.2 TP32-EP32 + DFLASH 运行步骤
+##### 2.2.3.2 TP32-EP32 + DFLASH Deployment Steps
 
-###### 2.2.3.2.1 server 命令
+###### 2.2.3.2.1 server command
 
 ```shell
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # 对应不同 node rank 0,1
+NODE_ID=0 # corresponds to different node ranks: 0,1
 
 # mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
 DFLASH_PATH=<path-to-DFLASH>
 
-# 可不设置，或设置对应网卡
+# Optional; set to the actual NIC if needed
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -759,7 +759,7 @@ export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# max batch size、显存利用率，可根据需要调整
+# max batch size and memory utilization can be adjusted as needed
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 32 \
   --ep-size 32 \
@@ -773,11 +773,11 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --speculative-algorithm DFLASH --speculative-draft-model-path ${DFLASH_PATH} --speculative-draft-attention-backend flashmla --speculative-num-draft-tokens 6 --enable-linear-replayssm-spec
 ```
 
-###### 2.2.3.2.2 client 命令
+###### 2.2.3.2.2 client command
 
 ```shell
 #!/bin/bash
-# decode 压测（对应性能表 2 行）：16/1000 conc1、4096/1500 conc1
+# Decode benchmark (2 rows of the performance table): 16/1000 conc1, 4096/1500 conc1
 set -euo pipefail
 
 PORT=30000
@@ -788,7 +788,7 @@ echo "Model: ${MODEL}, Port: ${PORT}"
 
 mkdir -p "${RESULT_DIR}"
 
-# 每行 = 性能表一行：input output concurrency
+# Each line = one row of the performance table: input output concurrency
 for CASE in "4000 1500 8"; do
     set -- ${CASE}
     INPUT_LEN=$1
@@ -825,31 +825,31 @@ echo "All benchmarks done."
 
 ```
 
-###### 2.2.3.2.3 性能结果
+###### 2.2.3.2.3 Performance Results
 
-平台实测（MXFP4-W4A16，2 节点 32 卡，吞吐为单卡值）：
+Measured on the platform (MXFP4-W4A16, 2 nodes, 32 cards, throughput reported per card):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | EP32 TP32 | 2-16 | 4000 / 1500 | 8 | 4030.35 | 26.59 | 30.502 | 8.318 |
 
-#### 2.2.4 PD分离 E2E Case
+#### 2.2.4 P/D Disaggregation E2E Case
 
-##### 2.2.4.1 1P1D 运行步骤
+##### 2.2.4.1 1P1D Deployment Steps
 
-###### 2.2.4.1.1 server 命令
+###### 2.2.4.1.1 server command
 
-**Prefill 节点（CP8-PP4）**
+**Prefill node (CP8-PP4)**
 
 ```shell
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # 对应不同 node rank 0,1
+NODE_ID=0 # corresponds to different node ranks: 0,1
 
 # mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
-# 可不设置，或设置对应网卡
+# Optional; set to the actual NIC if needed
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -863,7 +863,7 @@ export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# token 总数、max batch size、显存利用率，都可根据需要调整
+# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 8 \
   --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
@@ -878,17 +878,17 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --disaggregation-mode prefill --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
 ```
 
-**Decode 节点（TP32-EP32）**
+**Decode node (TP32-EP32)**
 
 ```shell
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # 对应不同 node rank 0,1
+NODE_ID=0 # corresponds to different node ranks: 0,1
 
 # mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
-# 可不设置，或设置对应网卡
+# Optional; set to the actual NIC if needed
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -899,7 +899,7 @@ export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# max batch size、显存利用率，可根据需要调整
+# max batch size and memory utilization can be adjusted as needed
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 32 \
   --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
@@ -917,28 +917,28 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
 **Router**
 
 ```shell
-# router 运行在 Prefill Node0 节点
+# The router runs on the Prefill Node0 node
 PREFILL_NODE=<prefill node0 ip>
-PREFILL_PORT=<prefill node0 port> #P节点设置的服务端口，如30000
+PREFILL_PORT=<prefill node0 port> # service port set on the P node, e.g. 30000
 DECODE_NODE=<decode node0 ip>
-DECODE_PORT=<decode node0 port> #D节点设置的服务端口，如30000
-PORT=7000 # router 服务端口
+DECODE_PORT=<decode node0 port> # service port set on the D node, e.g. 30000
+PORT=7000 # router service port
 
-# 启动router服务需要指明Prefill Node和Decode Node的服务接口
+# Starting the router service requires specifying the service endpoints of the Prefill Node and Decode Node
 python -m sglang_router.launch_router --pd-disaggregation \
   --host 0.0.0.0 --mini-lb \
   --port ${PORT} --prefill "http://$PREFILL_NODE:$PREFILL_PORT" \
   --decode "http://$DECODE_NODE:$DECODE_PORT"
 ```
 
-###### 2.2.4.1.2 client 命令
+###### 2.2.4.1.2 client command
 
 ```shell
 #!/bin/bash
-# decode 压测：input 16, output 1000, concurrency 32/64/128
+# Decode benchmark: input 16, output 1000, concurrency 32/64/128
 set -euo pipefail
 
-PORT=7000 # 指向 router 的服务端口（P/D 部署下 client 打 router，不是 Prefill/Decode 的服务端口）
+PORT=7000 # points to the router service port (in a P/D deployment the client targets the router, not the Prefill/Decode service ports)
 INPUT_LEN=4000
 OUTPUT_LEN=1500
 RESULT_DIR="./bench_results"
@@ -979,11 +979,11 @@ echo "All benchmarks done."
 
 ```
 
-###### 2.2.4.1.3 性能结果
+###### 2.2.4.1.3 Performance Results
 
-平台实测（SGLang 0.5.23，MXFP4-W4A16，4 节点 64 卡，吞吐为单卡值）：
+Measured on the platform (SGLang 0.5.23, MXFP4-W4A16, 4 nodes, 64 cards, throughput reported per card):
 
-| Prefill 并行 | Decode 并行 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | CP8 PP4 | EP32 TP32 | 4-16 | 4000 / 1500 | 32 | 7922.96 | 116.99 | 14.85 | 8.10 |
 </Note>

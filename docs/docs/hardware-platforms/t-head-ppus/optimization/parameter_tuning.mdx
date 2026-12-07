@@ -343,21 +343,6 @@ The following environment variables are used in other best practice configuratio
       <td>Used in Qwen MoE, DeepSeek R1, Kimi K2.6, and MiMo configurations</td>
     </tr>
     <tr>
-      <td>`SGLANG_PPU_USE_MLAPO=1`</td>
-      <td><strong>(DeepSeek MLA-specific)</strong> Adopts the `MLAPO` fusion operator in the MLA (Multi-Head Latent Attention) preprocessing stage for DeepSeek models with MLA architecture.</td>
-      <td>Used with DeepSeek R1</td>
-    </tr>
-    <tr>
-      <td>`SGLANG_USE_FIA_NZ=1`</td>
-      <td><strong>(DeepSeek MLA-specific)</strong> Reshapes the KV Cache into FIA NZ format for improved memory access efficiency. Must be used together with `SGLANG_PPU_USE_MLAPO=1`.</td>
-      <td>Used with DeepSeek R1</td>
-    </tr>
-    <tr>
-      <td>`SGLANG_PPU_USE_MULTI_STREAM=1`</td>
-      <td><strong>(DeepSeek MoE-specific)</strong> Enables dual-stream computation for shared experts and routing experts in DeepSeek MoE models, allowing the two expert types to execute concurrently on separate streams.</td>
-      <td>Used with DeepSeek R1</td>
-    </tr>
-    <tr>
       <td>`SGLANG_USE_AG_AFTER_QLORA=1`</td>
       <td>Delays the all-gather operation until after Q-LoRA processing. This reduces communication overhead by performing Q-LoRA projection before the all-gather, requiring fewer bytes to be transferred.</td>
       <td>Used with DeepSeek V3.2/R1 prefill</td>
@@ -392,19 +377,16 @@ The symbols used are defined as follows:
       <th>PrefixCache</th>
       <th>Overlap Schedule</th>
       <th>DP LM Head</th>
-      <th>MLAPO</th>
-      <th>Multistream MoE</th>
-      <th>EPLB</th>
-      <th>NZ Weight Format</th>
+            <th>EPLB</th>
     </tr>
   </thead>
   <tbody>
     <tr>
       <td>Tensor Parallelism</td>
       <td></td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
+      
+      
+      
       <td>🟢</td>
       <td>🟢</td>
       <td>🟠</td>
@@ -420,11 +402,11 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>Data Parallelism</td>
-      <td>🟢</td>
+      
       <td></td>
-      <td>🟢</td>
+      
       <td>🟠</td>
-      <td>🟢</td>
+      
       <td>🟢</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -439,11 +421,11 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>Expert Parallelism</td>
-      <td>🟢</td>
-      <td>🟢</td>
+      
+      
       <td></td>
       <td>🟠</td>
-      <td>🟢</td>
+      
       <td>🟢</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -458,12 +440,12 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>Context Parallelism</td>
-      <td>🟢</td>
+      
       <td>🟠</td>
       <td>🟠</td>
       <td></td>
-      <td>🟢</td>
-      <td>🟢</td>
+      
+      
       <td>🟠</td>
       <td>🟠</td>
       <td>🟢</td>
@@ -477,13 +459,13 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>PD Disaggregation</td>
-      <td>🟢</td>
-      <td>🟢</td>
+      
+      
       <td>🟢</td>
       <td>🟢</td>
       <td></td>
       <td>🟢</td>
-      <td>🟠</td>
+      
       <td>🟠</td>
       <td>🟢</td>
       <td>🟠</td>
@@ -496,9 +478,9 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>Quantization</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
+      
+      
+      
       <td>🟢</td>
       <td>🟢</td>
       <td></td>
@@ -515,8 +497,8 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>Chunked Prefill</td>
-      <td>🟠</td>
-      <td>🟠</td>
+      
+      
       <td>🟠</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -524,7 +506,7 @@ The symbols used are defined as follows:
       <td></td>
       <td>🟠</td>
       <td>🟠</td>
-      <td>🟢</td>
+      
       <td>🟠</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -534,9 +516,9 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>PPU Graph</td>
-      <td>🟠</td>
-      <td>🟠</td>
-      <td>🟠</td>
+      
+      
+      
       <td>🟠</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -553,9 +535,9 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>Speculative Decoding</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
+      
+      
+      
       <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
@@ -572,9 +554,9 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>PrefixCache</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
+      
+      
+      
       <td>🟢</td>
       <td>🟠</td>
       <td>🟢</td>
@@ -591,9 +573,9 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>Overlap Schedule</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
+      
+      
+      
       <td>🟠</td>
       <td>🟢</td>
       <td>🟠</td>
@@ -610,9 +592,9 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>DP LM Head</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟠</td>
+      
+      
+      
       <td>❔</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -625,44 +607,6 @@ The symbols used are defined as follows:
       <td>🟢</td>
       <td>🟢</td>
       <td>🟠</td>
-      <td>🟢</td>
-    </tr>
-    <tr>
-      <td>MLAPO</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟠</td>
-      <td>🟢</td>
-      <td>🟠</td>
-      <td>🟠</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td></td>
-      <td>🟢</td>
-      <td>❔</td>
-      <td>🟢</td>
-    </tr>
-    <tr>
-      <td>Multistream MoE</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟠</td>
-      <td>🟠</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td></td>
-      <td>❔</td>
       <td>🟢</td>
     </tr>
     <tr>
@@ -671,7 +615,7 @@ The symbols used are defined as follows:
       <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
-      <td>🟠</td>
+      
       <td>🟢</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -679,29 +623,10 @@ The symbols used are defined as follows:
       <td>🟢</td>
       <td>🟢</td>
       <td>🟠</td>
+      
       <td>❔</td>
-      <td>❔</td>
-      <td></td>
+      
       <td>🟠</td>
-    </tr>
-    <tr>
-      <td>NZ Weight Format</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟠</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟠</td>
-      <td></td>
     </tr>
   </tbody>
 </table>
@@ -762,21 +687,9 @@ Overlaps CPU scheduling work with PPU compute so the next batch is prepared whil
 
 Shards the language model head (the final vocabulary projection layer) across DP ranks to reduce memory consumption and improve decode throughput. Without this, each DP rank holds a full copy of the LM head, which is wasteful for large vocabularies. Typically used together with `--attn-dp-size`.
 
-### MLAPO (`SGLANG_PPU_USE_MLAPO=1`)
-
-Enables the MLAPO (MLA Pre-Processing Optimization) fusion operator for DeepSeek-style Multi-head Latent Attention models, replacing multiple separate kernels with a single fused kernel for Q/K/V projection and absorption. Reduces prefill latency and memory bandwidth usage. Used in most DeepSeek best-practice configurations.
-
-### Multistream MoE (`SGLANG_PPU_USE_MULTI_STREAM=1`)
-
-Enables dual-stream parallel execution for MoE layers, where shared experts and routing experts run concurrently on separate PPU streams. This overlaps shared-expert computation with routed-expert dispatch, improving MoE layer throughput.
-
 ### EPLB (`--enable-eplb`)
 
 Enables Expert Parallelism Load Balancing to dynamically redistribute experts across devices based on workload, ensuring even expert utilization and preventing hotspots. Uses the `deepseek` balancing algorithm. Compatible with the `deepep` MoE A2A backend.
-
-### NZ Weight Format (`SGLANG_PPU_DISABLE_ACL_FORMAT_WEIGHT`)
-
-Casts model weight tensors to the T-Head PPU ACL FRACTAL_NZ format (format 29) for improved memory access efficiency on PPU AI cores. Enabled by default globally; disable with `SGLANG_PPU_DISABLE_ACL_FORMAT_WEIGHT=1` when the format conflicts with other features (e.g., EPLB). Applied to linear weights, MoE weights, quantized weights, MLA QKV projections, and KV Cache (via `PA_NZ` / `nzcache` modes for FIA). Related env var: `SGLANG_USE_FIA_NZ=1` (requires `SGLANG_PPU_USE_MLAPO=1`).
 
 ## DeepGEMM Autotune
 
