@@ -524,7 +524,7 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             for width, height in image_sizes
         ]
 
-        if allow_gpu and self.preprocesses_on_gpu:
+        if images and allow_gpu and self.preprocesses_on_gpu:
             pixel_values, grid_thws = retry_on_cpu_after_gpu_oom(
                 lambda: self._gpu_preprocess(images, resize_configs),
                 lambda: self._checkpoint_preprocess(images),
