@@ -774,6 +774,49 @@ def test_avatar_audio_cache_tracks_waveform_and_both_encoders(tmp_path, monkeypa
     assert len(calls) == 11
 
 
+@pytest.mark.parametrize("placement", [None, "component-offload"])
+def test_avatar_driver_text_encoder_respects_placement(monkeypatch, placement):
+    from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+        ComponentResidencyStrategy,
+    )
+    from sglang.multimodal_gen.runtime.pipelines.vidu_s3 import ViduS3Pipeline
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
+        StageParallelismType,
+    )
+
+    stages = []
+    pipeline = SimpleNamespace(
+        snapshot=SimpleNamespace(task="avatar"),
+        modules={
+            name: torch.nn.Identity()
+            for name in ViduS3Pipeline._required_config_modules
+        },
+        component_residency_strategies={},
+        add_stage=stages.append,
+    )
+    args = SimpleNamespace(
+        encoder_parallel="auto",
+        num_gpus=4,
+        explicit_residency_mode={"text_encoder": placement}.get,
+        should_configure_layerwise_offload_for_lazy_component=lambda name: False,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+        lambda: args,
+    )
+    ViduS3Pipeline.create_pipeline_stages(pipeline, args)
+    assert (
+        stages[0].parallelism_type
+        == StageParallelismType.MAIN_RANK_ONLY_AND_SEND_TO_OTHERS
+    )
+    strategies = pipeline.component_residency_strategies
+    if placement is None:
+        assert type(strategies["text_encoder"]) is ComponentResidencyStrategy
+    else:
+        # The component manager applies the explicit placement at stage entry.
+        assert "text_encoder" not in strategies
+
+
 def test_vidu_native_precision_defaults():
     from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
         ViduS3PipelineConfig,

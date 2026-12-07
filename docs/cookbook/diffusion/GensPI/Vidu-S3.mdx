@@ -77,6 +77,13 @@ Copy the `id` from the request response and paste it at the prompt. If the serve
 
 ### Measured HTTP latency
 
+On one B300, we compared the integrated Mini kernels and VAE feedback graphs with the previous integration on identical inputs. Each arm ran in two fresh servers in A/B/B/A order, using PyTorch SDPA, the CPU text encoder, and the native quantized checkpoints. Each median contains six warm HTTP requests. The four seeds produced the same complete MP4s in both arms. The first request in each server is excluded from the medians. [Contributor implementation and RTX PRO 6000 measurements](https://github.com/mickqian/sglang/pull/21)
+
+| Mini variant | Repeat seed 42, before → after | New seed per request, before → after |
+| --- | ---: | ---: |
+| Editing, 48 frames | 6.70 → 4.68 s | 6.69 → 5.08 s |
+| Avatar, 49 frames with stereo audio | 5.04 → 4.44 s | 5.04 → 4.64 s |
+
 The branch at `a541eed9a8c4` includes BBuf's GB300 changes. On SM103, dense projections can retain their integer-valued weights in BF16 and use Tensor Cores. This increases resident weight memory. The comparison below uses `2c11fd6ad568`, which already includes FP32 Q/K head normalization, as the control.
 
 | Variant | Hardware | Warm HTTP, before → after (s) | Service peak, before → after (MB) |
@@ -189,7 +196,7 @@ To run the Editing Mini prompt encoder on one RTX 5090 (32 GB), replace the pick
 
 On a single RTX 5090 with DiT CPU offload, Mini recomputes each block’s attention prefix during denoising. Keeping all prefixes on the GPU let the two-second Avatar example finish but exhausted memory on the six-second example. Recomputing them produced a 145-frame, 48 kHz stereo Avatar MP4 identical to the first native run. Six-second Editing Mini also matched its 144-frame baseline; peak PyTorch reserved memory fell from 25,996 to 19,554 MiB. Resident backbones retain the prefixes across denoising steps.
 
-Thirty-second synthetic clips also reproduced the first native MP4 on the same card for Editing (720 frames) and Avatar (721 frames with 48 kHz stereo audio). In one first request per version, Editing took 214.6 s on the first native revision and 180.0 s on the candidate. Avatar took 185.3 s and 154.1 s respectively. Peak device memory sampled during the candidate requests was 21,244 MiB for Editing and 31,490 MiB for Avatar, including other device allocations.
+Thirty-second synthetic clips also reproduced the first native MP4 on the same card for Editing (720 frames) and Avatar (721 frames with 48 kHz stereo audio). With PyTorch SDPA, CPU text encoding and DiT offload, Editing took 214.6 s on the first native revision and 147.0 s with the integrated kernels. Avatar took 185.3 s and 136.0 s respectively. These are first requests on fresh servers, one observation per version. Peak device memory sampled during the integrated requests was 20,036 MiB for Editing and 31,158 MiB for Avatar, including other device allocations.
 
 The resident INT8 Editing Mini backbone reuses the current source frame’s attention keys and values during its denoising steps. On the single-B300 workload above, reuse reduced warm latency from 7.90 s to 7.30 s and increased reported peak memory from 24,472 MB to 24,698 MB. Offloaded backbones recompute the source features.
 
@@ -286,7 +293,7 @@ On one B200 with an Intel Xeon 6960P host, the Avatar Mini loader ran T5Gemma on
 | Native default, CPU | 30.11 s | 128.18 s | 40,066 MB |
 | `--component-residency text_encoder=resident`, B200 | 0.57 s | 94.70 s | 57,448 MB |
 
-To run T5Gemma on the replica's first GPU while it encodes the captions and move it back to host memory before denoising, set `--component-residency text_encoder=component-offload`. To keep it on that GPU throughout the request, use `text_encoder=resident`. For either GPU placement, run the precision comparison with the same placement on both versions.
+The offline Avatar implementation supports the [author’s driver-GPU text encoder](https://github.com/firefly0022/sglang/commit/0b39ffc56a011a691944f60a731bb6a45868eed9). The default keeps the CPU text encoder used for first-native precision comparisons. To run T5Gemma on the replica's first GPU while it encodes the captions and move it back to host memory before denoising, set `--component-residency text_encoder=component-offload`. To keep it on that GPU throughout the request, use `text_encoder=resident`. For either GPU placement, run the precision comparison with the same placement on both versions.
 
 Each row is one full generation with BF16 weights and Torch SDPA. Moving the encoder to the GPU changed the video (23.53 dB RGB PSNR against the default) and preserved the decoded audio samples. On the same host, using 16 or 24 CPU threads also changed all ten hidden states. Use the same device and thread count on both sides of a precision comparison.
 
