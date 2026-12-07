@@ -881,6 +881,167 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
 
 @unittest.skipUnless(_HAS_KIT, "cache fixture kit not importable")
 @unittest.skipUnless(torch.cuda.is_available(), "cache fixtures require CUDA")
+class TestPeekLpmHiCacheFuzz(UnifiedRadixCacheFixtures, CustomTestCase):
+    """Randomized parity under a host tier: arrivals (output appended, as after
+    retraction), admission, device and host eviction, backup, load back through
+    admission and reset, on a 4-token vocabulary so nodes split constantly, with
+    lpm and peek-lpm taking turns to match first. Every pass must walk and give
+    lpm's order and num_matched_prefix_tokens."""
+
+    def _run(self, seed, write_policy, threshold):
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+
+        self.cfg = CacheConfig(page_size=1, kv_size=2048, max_context_len=1024)
+        cache, alloc, pool = build_fixture(self.cfg, tree_core_backend="python")
+        self._init_hicache(cache, write_policy=write_policy)
+        if threshold is not None:
+            cache.write_through_threshold = threshold
+        rng = random.Random(seed)
+        peek = SchedulePolicy(
+            policy="peek-lpm",
+            tree_cache=cache,
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        lpm = SchedulePolicy(
+            policy="lpm",
+            tree_cache=cache,
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        walks = _count_walks(peek)
+
+        def toks(n):
+            return [rng.randrange(1, 5) for _ in range(n)]
+
+        heads = [toks(rng.randrange(20, 60)) for _ in range(5)]
+        pq, lq, nid, passes, host_passes = {}, {}, 0, 0, 0
+        for step in range(150):
+            op = rng.random()
+            if op < 0.25:
+                for _ in range(rng.randrange(1, 6)):
+                    nid += 1
+                    ids = rng.choice(heads)[: rng.randrange(1, 60)] + toks(
+                        rng.randrange(1, 10)
+                    )
+                    pq[f"r{nid}"] = _make_req(f"r{nid}", ids)
+                    lq[f"r{nid}"] = _make_req(f"r{nid}", ids)
+            elif op < 0.40 and pq:
+                rid = rng.choice(list(pq))
+                r = pq.pop(rid)
+                lq.pop(rid)
+                self._insert(cache, alloc, pool, list(r.origin_input_ids) + toks(3))
+            elif op < 0.48 and pq:
+                rid = rng.choice(list(pq))
+                extra = toks(rng.randrange(1, 40))
+                for d in (pq, lq):
+                    d[rid].output_ids = array("q", list(d[rid].output_ids) + extra)
+            elif op < 0.62:
+                cache.evict(EvictParams(num_tokens=rng.randrange(1, 200)))
+            elif op < 0.70:
+                cache.evict_host(rng.randrange(1, 200))
+            elif op < 0.80:
+                self._backup_tree(cache)
+            elif op < 0.90:
+                r = self._load_back_through_admission(
+                    cache, pool, rng.choice(heads) + toks(2)
+                )
+                if r.host_hit_length:
+                    self._finish_pending_loads(cache)
+                self._release_ongoing_load_back_locks(cache)
+            elif op < 0.92:
+                cache.reset()
+            try:
+                cache.writing_check()
+            except Exception:
+                pass
+            if not pq:
+                continue
+            order = list(pq)
+            if step % 2 == 0:
+                lo = lpm.calc_priority([lq[k] for k in order])
+                po = peek.calc_priority([pq[k] for k in order])
+            else:
+                po = peek.calc_priority([pq[k] for k in order])
+                lo = lpm.calc_priority([lq[k] for k in order])
+            passes += 1
+            host_passes += any(r.host_hit_length > 0 for r in lo)
+            self.assertEqual(
+                [(r.rid, r.num_matched_prefix_tokens) for r in po],
+                [(r.rid, r.num_matched_prefix_tokens) for r in lo],
+                f"seed {seed} {write_policy} {threshold} step {step}",
+            )
+        self.assertEqual(len(walks), passes)
+        return host_passes
+
+    def test_order_equals_lpm(self):
+        host_passes = 0
+        for seed in range(4):
+            for policy, threshold in (
+                ("write_through", 1),
+                ("write_through", None),
+                ("write_back", None),
+            ):
+                host_passes += self._run(seed, policy, threshold)
+                torch.cuda.empty_cache()
+        self.assertGreater(host_passes, 0)
+
+
+class TestPeekLpmOutsideTheTree(CustomTestCase):
+    """Matches that do not come from the tree make the pass lpm's."""
+
+    def _cache(self):
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+
+        cfg = CacheConfig(page_size=1, kv_size=4096, max_context_len=1024)
+        return build_fixture(cfg, tree_core_backend="python")
+
+    def test_streaming_session_turn_equals_lpm(self):
+        # A turn matches its session slot's committed KV, which the tree does
+        # not hold: lpm ranks it by those 200 tokens.
+        from sglang.srt.session.streaming_session import SessionSlot
+
+        cache, alloc, pool = self._cache()
+        peek, lpm = _policy("peek-lpm", cache), _policy("lpm", cache)
+        walks = _count_walks(peek)
+        slot = SessionSlot()
+        slot.kv.req_pool_idx = 0
+        slot.kv.kv_committed_len = 200
+        slot.kv.kv_allocated_len = 200
+        cache.session.slots["s"] = slot
+        cache.session._free_tail = lambda kv, n: None
+        history, other = list(range(10, 210)), list(range(5000, 5100))
+        cache.insert(
+            InsertParams(
+                key=RadixKey(token_ids=array("q", other[:80])),
+                value=alloc.alloc(80),
+            )
+        )
+
+        def reqs():
+            turn = _make_req("turn", history + [7, 8, 9])
+            turn.session = SimpleNamespace(streaming=True, session_id="s")
+            return [_make_req("plain", other + [1]), turn]
+
+        po = [(r.rid, r.num_matched_prefix_tokens) for r in peek.calc_priority(reqs())]
+        lo = [(r.rid, r.num_matched_prefix_tokens) for r in lpm.calc_priority(reqs())]
+        self.assertEqual(lo[0], ("turn", 200))
+        self.assertEqual(po, lo)
+        self.assertEqual(walks, [])
+
+    def test_document_reuse_makes_the_pass_lpm(self):
+        cache, _, _ = self._cache()
+        peek = _policy("peek-lpm", cache)
+        self.assertTrue(peek.pending_tree.walkable())
+        cache.session.uocr_doc_reuse = SimpleNamespace()
+        self.addCleanup(setattr, cache.session, "uocr_doc_reuse", None)
+        self.assertFalse(peek.pending_tree.walkable())
+
+
 class TestPeekLpmWithL3Storage(UnifiedRadixCacheStorageFixtures, CustomTestCase):
     """A HiCache storage backend (L3, the file backend) is in scope: a prefetch
     from L3 lands as host nodes the mirror sees, so peek-lpm equals lpm."""
