@@ -18,9 +18,9 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
-        op="mm.lanczos_resize",
+        op="mm.resize_rgb",
         backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.mm.process.lanczos:lanczos_resize",
+        target="sglang.kernels.ops.mm.process.resize:resize_rgb",
         capabilities=CUDA_ONLY,
     )
 )

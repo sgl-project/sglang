@@ -53,6 +53,7 @@ from sglang.srt.layers.moe.utils import (
     filter_moe_weight_param_global_expert,
     is_deepep_class_backend,
 )
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding, get_rope
@@ -66,12 +67,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.qwen2_moe import Qwen2MoeMLP as Qwen3MoeMLP
 from sglang.srt.models.qwen2_moe import Qwen2MoeModel
-from sglang.srt.models.utils import (
-    apply_qk_norm,
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-    is_non_idle_and_non_empty,
-)
+from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     LazyValue,
@@ -558,9 +554,6 @@ class Qwen3MoeAttention(nn.Module):
             base=rope_theta,
             rope_scaling=rope_scaling,
         )
-        self.compatible_with_fused_kv_buffer = (
-            False if isinstance(self.rotary_emb, MRotaryEmbedding) else True
-        )
         self.compatible_with_fused_qk_norm_rope = not isinstance(
             self.rotary_emb, MRotaryEmbedding
         ) and self.head_dim in (64, 128, 256)
@@ -587,7 +580,6 @@ class Qwen3MoeAttention(nn.Module):
             and self.rotary_emb.rotary_dim % 2 == 0
             and _has_cpu_fused_qk_norm_rope()
         )
-        self._used_fused_qk_norm_rope_last_call = False
 
         self.attn = RadixAttention(
             self.num_heads,
@@ -597,6 +589,7 @@ class Qwen3MoeAttention(nn.Module):
             layer_id=layer_id,
             sliding_window_size=sliding_window_size,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
         )
         if (
             _is_npu
@@ -644,7 +637,7 @@ class Qwen3MoeAttention(nn.Module):
             k_bias=getattr(self.k_norm, "bias", None),
         )
 
-        inner_state = q, k, v, forward_batch
+        inner_state = q, k, v, forward_batch, None
         return None, forward_batch, inner_state
 
     def forward_prepare_native(
@@ -655,12 +648,13 @@ class Qwen3MoeAttention(nn.Module):
     ):
         qkv, _ = self.qkv_proj(hidden_states)
 
-        q, k, v = self.apply_qk_norm_rope(qkv, positions, forward_batch)
+        q, k, v, rope_positions = self.apply_qk_norm_rope(qkv, positions, forward_batch)
 
-        inner_state = q, k, v, forward_batch
+        inner_state = q, k, v, forward_batch, rope_positions
         return None, forward_batch, inner_state
 
     def apply_qk_norm_rope(self, qkv, positions, forward_batch):
+        """Return q, k, v and the positions RoPE still needs (None once applied)."""
         use_fused = (self.use_fused_qk_norm_rope and qkv.dtype == torch.bfloat16) or (
             self.use_fused_qk_norm_rope_cpu
             and qkv.dtype in (torch.bfloat16, torch.float16)
@@ -722,7 +716,7 @@ class Qwen3MoeAttention(nn.Module):
                     self.rotary_emb.cos_sin_cache,
                     self.rotary_emb.rotary_dim,
                 )
-            self._used_fused_qk_norm_rope_last_call = True
+            rope_positions = None
         else:
             # Fallback to non-fused QK Norm & RoPE implementation
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -734,23 +728,8 @@ class Qwen3MoeAttention(nn.Module):
                 head_dim=self.head_dim,
                 alt_stream=self.alt_stream,
             )
-            q, k = self.rotary_emb(
-                positions,
-                q,
-                k,
-                fused_set_kv_buffer_arg=(
-                    create_fused_set_kv_buffer_arg(
-                        value=v,
-                        layer=self.attn,
-                        forward_batch=forward_batch,
-                    )
-                    if enable_fused_set_kv_buffer(forward_batch)
-                    and self.compatible_with_fused_kv_buffer
-                    else None
-                ),
-            )
-            self._used_fused_qk_norm_rope_last_call = False
-        return q, k, v
+            rope_positions = positions
+        return q, k, v, rope_positions
 
     def forward_prepare(
         self,
@@ -774,24 +753,12 @@ class Qwen3MoeAttention(nn.Module):
             )
 
     def forward_core(self, intermediate_state):
-        hidden_states, forward_batch, inner_state = intermediate_state
+        hidden_states, _, inner_state = intermediate_state
         if inner_state is None:
             return hidden_states
 
-        q, k, v, fb = inner_state
-
-        must_save_kv = self._used_fused_qk_norm_rope_last_call
-        save_kv_cache = must_save_kv or not (
-            enable_fused_set_kv_buffer(forward_batch)
-            and self.compatible_with_fused_kv_buffer
-        )
-        attn_output = self.attn(
-            q,
-            k,
-            v,
-            fb,
-            save_kv_cache=save_kv_cache,
-        )
+        q, k, v, fb, positions = inner_state
+        attn_output = self.attn(q, k, v, fb, positions=positions)
         output, _ = self.o_proj(attn_output)
         return output
 
