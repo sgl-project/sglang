@@ -992,6 +992,12 @@ class SchedulePolicy:
             age_budget_s=PEEK_AGE_BUDGET_S,
             min_cluster_depth=PEEK_MIN_CLUSTER_DEPTH,
         )
+        for r, hit, tok_len in zip(waiting_queue, resident_hits, tok_lens):
+            # As peek-lpm's walk: a miss stays 0. Set before any fallback, so
+            # the load snapshot never reads a stale count.
+            r.num_matched_prefix_tokens = hit and min(
+                hit, r._compute_max_prefix_len(tok_len)
+            )
         if out is None or not _is_permutation(out[0], len(waiting_queue)):
             # Stale tree tokens or a bad permutation: rank this pass as lpm,
             # including its FCFS fallback above the cutoff.
@@ -1010,11 +1016,6 @@ class SchedulePolicy:
             SchedulePolicy._sort_by_longest_prefix(waiting_queue, deprioritized)
             return
         order, share = out
-        for r, hit, tok_len in zip(waiting_queue, resident_hits, tok_lens):
-            # As peek-lpm's walk: a miss stays 0.
-            r.num_matched_prefix_tokens = hit and min(
-                hit, r._compute_max_prefix_len(tok_len)
-            )
         self.peek_fairness_share = share
         waiting_queue[:] = [waiting_queue[i] for i in order]
 

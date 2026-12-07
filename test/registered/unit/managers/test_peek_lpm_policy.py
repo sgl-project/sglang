@@ -1020,11 +1020,28 @@ class TestPeekOrder(CustomTestCase):
     def _insert(self, tokens):
         self.kit._insert(self.cache, self.allocator, self.pool, tokens)
 
-    def _peek(self, name="peek", **kw):
+    def _peek(self, name="peek", native=True, **kw):
         # One mirror per cache tree: detach the previous policy's first.
         self.cache.tree_core.structure_observer = None
         sp = _policy(name, self.cache, **kw)
         self.assertIsNotNone(sp.pending_tree, "walk is not in scope")
+        if name == "peek" and native:
+            # lpm's in-batch check can give the same pioneers and siblings, so
+            # an order test must show that peek's cluster order ranked it.
+            results = []
+            real = sp.pending_tree.cluster_order
+
+            def cluster_order(*args, **kwargs):
+                out = real(*args, **kwargs)
+                results.append(out is not None)
+                return out
+
+            sp.pending_tree.cluster_order = cluster_order
+            self.addCleanup(
+                lambda: self.assertTrue(
+                    results and all(results), f"cluster order ran: {results}"
+                )
+            )
         return sp
 
     @staticmethod
@@ -1150,7 +1167,7 @@ class TestPeekOrder(CustomTestCase):
             return q
 
         peek_q, lpm_q = queue(), queue()
-        sp = self._peek()
+        sp = self._peek(native=False)
         peek_order = [r.rid for r in sp.calc_priority(peek_q)]
         self.assertFalse(sp.pending_tree.walkable())
         lpm_order = [r.rid for r in _policy("lpm", self.cache).calc_priority(lpm_q)]
@@ -1160,7 +1177,7 @@ class TestPeekOrder(CustomTestCase):
         """If the native order is unusable (stale tokens or a malformed
         permutation), the pass ranks exactly as lpm, dropping no request."""
         for bad in (None, ([0, 0, 1], 0.3)):
-            sp = self._peek()
+            sp = self._peek(native=False)
             with patch.object(sp.pending_tree, "cluster_order", return_value=bad):
                 peek_order = [r.rid for r in sp.calc_priority(self._queue())]
             lpm_sp = _policy("lpm", self.cache)
@@ -1177,7 +1194,7 @@ class TestPeekOrder(CustomTestCase):
             _req(f"r{i}", (shared if i % 2 else [20000 + 3 * i]) + [i], 10.0 + i)
             for i in range(n)
         ]
-        sp = self._peek()
+        sp = self._peek(native=False)
         with patch.object(sp.pending_tree, "cluster_order", return_value=None):
             order = [r.rid for r in sp.calc_priority(list(q))]
         self.assertEqual(order, [r.rid for r in q])
@@ -1198,6 +1215,44 @@ class TestPeekOrder(CustomTestCase):
         order = [r.rid for r in sp.calc_priority(list(q))]
         self.assertNotEqual(order, [r.rid for r in q])  # not FCFS
         self.assertEqual(order[0], "c1")  # the cluster's pioneer leads
+
+    def test_rank_invariant_clock_with_disagreeing_stamps(self):
+        # Two TP ranks whose wall-clock stamps disagree in order: the
+        # rank-invariant clock (processed tokens) gives both the same order.
+        orders = []
+        for stamps in ((100.0, 101.0, 102.0), (102.5, 101.0, 100.0)):
+            sp = self._peek(peek_rank_invariant=True)
+            sp.peek_fairness_share = 0.6
+            q = self._queue()
+            for i, r in enumerate(q):
+                r.arrival_processed_tokens = 10 * i
+                r.time_stats.wait_queue_entry_time = stamps[i] if i < 3 else 200.0 + i
+            with patch.object(spm.time, "perf_counter", return_value=103.0):
+                orders.append(
+                    [r.rid for r in sp.calc_priority(q, processed_tokens=5000)]
+                )
+        self.assertEqual(orders[0], orders[1])
+
+    def test_request_with_output_keeps_the_cluster_order(self):
+        # A retracted request returns with output_ids; the tree holds prompt +
+        # output, so the pass still ranks by the cluster order.
+        sp = self._peek()
+        q = self._queue()
+        q[0].output_ids = array("q", [1, 2, 3])
+        sp.calc_priority(q)
+        sp.calc_priority(q)
+
+    def test_fallback_above_cutoff_sets_match_counts(self):
+        warm = list(range(300, 360))
+        self._insert(warm)
+        sp = self._peek(native=False)
+        sp.pending_tree.cluster_order = lambda *a, **k: None
+        q = [_req("w", warm + [7], 500.0)] + [
+            _req(f"c{i}", [7000 + 40 * i + j for j in range(30)], 501.0 + i)
+            for i in range(spm.WAITING_QUEUE_PREFIX_MATCH_MAX)
+        ]
+        sp.calc_priority(q)
+        self.assertEqual(q[0].num_matched_prefix_tokens, 60)
 
     def test_random_queues_are_permutations_and_deterministic(self):
         rng = random.Random(3)
