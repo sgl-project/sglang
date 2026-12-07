@@ -1243,7 +1243,7 @@ impl ChatResponder {
         if self.roles_sent.insert(index) {
             events.push(self.chunk(
                 index,
-                json!({"reasoning_content": null, "role": "assistant", "content": ""}),
+                self.delta_without_reasoning(json!({"role": "assistant", "content": ""})),
                 None,
                 self.kimi_messages_stream.then(|| {
                     super::wire::usage(
@@ -1311,17 +1311,9 @@ impl ChatResponder {
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
-            // `ChatCompletionResponseStreamChoice._serialize` omits absent tool calls.
-            let delta = |content: Value, tool_calls: Option<Value>| {
-                let mut delta =
-                    json!({"role": null, "content": content, "reasoning_content": null});
-                if let Some(tool_calls) = tool_calls {
-                    delta["tool_calls"] = tool_calls;
-                }
-                delta
-            };
             if !normal.is_empty() {
-                let mut chunk = self.chunk_json(index, delta(normal.into(), None), None, None);
+                let mut chunk =
+                    self.chunk_json(index, self.tool_delta(normal.into(), None), None, None);
                 chunk["usage"] = usage.clone();
                 events.push(format!("data: {chunk}\n\n"));
             }
@@ -1334,7 +1326,8 @@ impl ChatResponder {
                     tool_call["function"]["name"] = Value::Null;
                 }
                 let calls = json!([tool_call]);
-                let mut chunk = self.chunk_json(index, delta(Value::Null, Some(calls)), None, None);
+                let mut chunk =
+                    self.chunk_json(index, self.tool_delta(Value::Null, Some(calls)), None, None);
                 chunk["usage"] = usage.clone();
                 events.push(format!("data: {chunk}\n\n"));
             }
@@ -1342,7 +1335,7 @@ impl ChatResponder {
             let usage = self.chunk_usage(index);
             events.push(self.chunk(
                 index,
-                json!({"reasoning_content": null, "content": delta}),
+                self.delta_without_reasoning(json!({"content": delta})),
                 remaining_logprobs.take(),
                 usage,
             ));
@@ -1353,7 +1346,7 @@ impl ChatResponder {
             let usage = self.chunk_usage(index);
             events.push(self.chunk(
                 index,
-                json!({"reasoning_content": null}),
+                self.delta_without_reasoning(json!({})),
                 remaining_logprobs,
                 usage,
             ));
@@ -1377,7 +1370,7 @@ impl ChatResponder {
             events.push(self.chunk(index, delta, logprobs.take(), usage.clone()));
         }
         if !content.is_empty() {
-            let delta = json!({"reasoning_content": null, "content": content});
+            let delta = self.delta_without_reasoning(json!({"content": content}));
             events.push(self.chunk(index, delta, logprobs.take(), usage.clone()));
         }
         for piece in pieces {
@@ -1392,18 +1385,18 @@ impl ChatResponder {
                     "arguments": piece.parameters,
                 },
             });
-            let delta = json!({
-                "role": null,
-                "content": null,
-                "reasoning_content": null,
-                "tool_calls": [tool_call],
-            });
+            let delta = self.tool_delta(Value::Null, Some(json!([tool_call])));
             let mut chunk = self.chunk_json(index, delta, None, None);
             chunk["usage"] = usage.clone().unwrap_or(Value::Null);
             events.push(format!("data: {chunk}\n\n"));
         }
         if logprobs.is_some() {
-            events.push(self.chunk(index, json!({"reasoning_content": null}), logprobs, usage));
+            events.push(self.chunk(
+                index,
+                self.delta_without_reasoning(json!({})),
+                logprobs,
+                usage,
+            ));
         }
         events
     }
@@ -1417,7 +1410,7 @@ impl ChatResponder {
         if !self.stream.failed && self.stream.started {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
                 let mut chunk =
-                    self.chunk_json(index, json!({"reasoning_content": null}), None, None);
+                    self.chunk_json(index, self.delta_without_reasoning(json!({})), None, None);
                 let tool_calls = self.has_tool_calls.contains(&index);
                 chunk["choices"][0]["finish_reason"] = if finish_type == "stop" && tool_calls {
                     "tool_calls".into()
@@ -1490,19 +1483,28 @@ impl ChatResponder {
         )
     }
 
+    fn tool_delta(&self, content: Value, calls: Option<Value>) -> Value {
+        let mut delta = self.delta_without_reasoning(json!({"role": null, "content": content}));
+        if let Some(calls) = calls {
+            delta["tool_calls"] = calls;
+        }
+        delta
+    }
+
+    fn delta_without_reasoning(&self, mut delta: Value) -> Value {
+        if !self.kimi_messages_stream {
+            delta["reasoning_content"] = Value::Null;
+        }
+        delta
+    }
+
     fn chunk_json(
         &self,
         index: u64,
-        mut delta: Value,
+        delta: Value,
         logprobs: Option<Value>,
         usage: Option<Value>,
     ) -> Value {
-        if self.kimi_messages_stream
-            && let Some(fields) = delta.as_object_mut()
-            && fields.get("reasoning_content").is_some_and(Value::is_null)
-        {
-            fields.remove("reasoning_content");
-        }
         let mut chunk = json!({
             "id": self.stream.last_id,
             "object": "chat.completion.chunk",
