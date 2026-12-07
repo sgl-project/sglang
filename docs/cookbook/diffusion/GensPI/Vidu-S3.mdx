@@ -1,6 +1,6 @@
 ---
 title: Vidu S3
-description: Generate offline Avatar and Editing videos with the Vidu S3 backbone and high-resolution refiner.
+description: Serve Vidu S3 for reference-guided video editing and speech-driven avatar generation.
 tag: NEW
 modalities: [video, audio]
 ---
@@ -13,28 +13,21 @@ import { config } from '/src/snippets/configs/GensPI/vidu-s3.jsx';
 
 ## 1. Quick start
 
-On Linux with NVIDIA CUDA, both Mini variants ran on one B200, one B300, and four NVLink-connected B300s. Both Pro variants ran on a single B300 and on four NVLink-connected B300s. On one B300 with PyTorch SDPA and the CPU text encoder, Editing Pro produced 48 frames and Avatar Pro produced 49 frames with 48 kHz audio. On a single 32 GB RTX 5090 with DiT CPU offload and PyTorch SDPA, the two-second synthetic examples below produced a 48-frame Editing Mini video and a 49-frame Avatar Mini video with 48 kHz stereo audio. Both MP4 files matched the first native implementation byte for byte on the same card and inputs. The four-RTX-5090 configuration from the original port still awaits validation. Install the [diffusion dependencies](/docs/sglang-diffusion/installation) and set `ASSETS` to the directory containing the request media on the server. The commands below can also create a synthetic two-second clip and driving soundtrack. Use an authorized local snapshot or sign in to Hugging Face with access to Vidu S3 and Google T5Gemma. To write an MP4 directly, use the [offline commands](#3-generate-offline). The builder shows the local server and a matching request using `jq`.
+Prepare a Linux CUDA environment using the [diffusion installation guide](/docs/sglang-diffusion/installation), then install from the [Vidu S3 integration branch](https://github.com/mickqian/sglang/tree/codex/vidu-s3-day0). Sign in with an account that can read Vidu S3 and Google T5Gemma, or set `MODEL_PATH` to a complete local snapshot.
 
-```bash Install and select the example assets
-uv pip install -e "python[diffusion]" --prerelease=allow
+```bash
+git clone --depth 1 --branch codex/vidu-s3-day0 https://github.com/mickqian/sglang.git
+cd sglang && uv pip install -e "python[diffusion]" --prerelease=allow
+```
+
+Choose a GPU and model variant. Run **Serve**, prepare the sample inputs below in a second shell on the same host, then run **Request** there. The response contains the video job ID.
+
+<Deployment config={config} />
+
+<Accordion title="1. Prepare sample inputs">
+
+```bash
 export ASSETS="$PWD/vidu-example"
-# For a local checkpoint, set MODEL_PATH to its root directory.
-# export MODEL_PATH=/path/to/Vidu-S3
-```
-
-For the single-B200 Avatar Mini precision baseline, run `export OMP_NUM_THREADS=8` in the shell that launches `sglang generate` or `sglang serve` and keep the default text encoder placement. Record both settings when comparing outputs. [Text encoder measurements](#text-encoder-placement-and-precision)
-
-Vidu uses `quality="exact"` by default for compatibility with the first native release. Set `quality` to `lossless` in the video request to enable the quality-gated fused operations and VAE paths. Keep the quality setting, attention backend, GPU count, and encoder placement fixed for comparisons at a given seed. On one B300 with PyTorch SDPA and the CPU text encoder, the default and explicit `exact` each reproduced the first native MP4 twice for Editing Mini (48 frames) and Avatar Mini (49 frames). The complete 30-second, 721-frame Avatar Mini sample also matched the first native MP4 byte for byte on one B300. Switching to `lossless` on the two short inputs gave 36.37 dB RGB PSNR for Editing and 18.98 dB for Avatar against that baseline. The decoded Avatar audio stayed byte-identical.
-
-For Editing, the default preprocessing uses the native release's RGB-byte resize. To use the author's frame sampling, float bilinear resize, canvas rounding and reference image handling, create the configuration below and add `--pipeline-config-path vidu-reference.json` to the server or offline generation command.
-
-```bash
-echo '{"reference_preprocessing": true}' > vidu-reference.json
-```
-
-<Accordion title="Create example media with FFmpeg">
-
-```bash
 mkdir -p "$ASSETS"
 ffmpeg -v error -f lavfi -i 'testsrc2=size=128x192:rate=24:duration=2' \
   -f lavfi -i 'aevalsrc=0.2*sin(2*PI*(220*t+110*t*t))|0.2*sin(2*PI*(660*t-80*t*t)):s=48000:d=2' \
@@ -49,9 +42,7 @@ echo '[[0, 2, "The subject speaks and moves."]]' > "$ASSETS/avatar_example_promp
 
 </Accordion>
 
-<Deployment config={config} />
-
-<Accordion title="Download the completed video">
+<Accordion title="2. Save the MP4">
 
 Copy the `id` from the request response and paste it at the prompt. If the server uses a different address, set `SGLANG_BASE_URL` to its origin. The script saves the MP4 in the current directory.
 
@@ -75,159 +66,22 @@ Copy the `id` from the request response and paste it at the prompt. If the serve
 
 </Accordion>
 
-### Measured HTTP latency
-
-On one B300, we compared the integrated Mini kernels and VAE feedback graphs with the previous integration on identical inputs. Each arm ran in two fresh servers in A/B/B/A order, using PyTorch SDPA, the CPU text encoder, and the native quantized checkpoints. Each median contains six warm HTTP requests. The four seeds produced the same complete MP4s in both arms. The first request in each server is excluded from the medians. [Contributor implementation and RTX PRO 6000 measurements](https://github.com/mickqian/sglang/pull/21)
-
-| Mini variant | Repeat seed 42, before → after | New seed per request, before → after |
-| --- | ---: | ---: |
-| Editing, 48 frames | 6.70 → 4.68 s | 6.69 → 5.08 s |
-| Avatar, 49 frames with stereo audio | 5.04 → 4.44 s | 5.04 → 4.64 s |
-
-The branch at `a541eed9a8c4` includes BBuf's GB300 changes. On SM103, dense projections can retain their integer-valued weights in BF16 and use Tensor Cores. This increases resident weight memory. The comparison below uses `2c11fd6ad568`, which already includes FP32 Q/K head normalization, as the control.
-
-| Variant | Hardware | Warm HTTP, before → after (s) | Service peak, before → after (MB) |
-| --- | --- | ---: | ---: |
-| Editing Mini | 1 × B200 | 5.784 → 5.759 | 23,810 → 23,810 |
-| Avatar Mini | 1 × B200 | 5.764 → 5.768 | 35,898 → 35,898 |
-| Editing Mini | 1 × B300 | 7.274 → 4.926 | 23,810 → 35,816 |
-| Avatar Mini | 1 × B300 | 7.173 → 4.973 | 35,898 → 57,142 |
-| Editing Pro | 4 × B300 | 4.482 → 4.103 | 26,412 → 31,094 |
-| Avatar Pro | 4 × B300 | 4.730 → 3.905 | 31,096 → 40,212 |
-
-Each version ran twice in A/B/B/A order with identical inputs, seed, residency and topology. The median covers six warm requests, including MP4 download. All 96 files and 312 rank/window tensors matched their first native counterparts. The warm ranges overlapped for Editing Mini (1 × B200), Avatar Mini (1 × B200). [Combined runtime](https://github.com/mickqian/sglang/commit/a541eed9a8c4232f5962e0d2990552c1f2e91a34)
-
-#### Q/K head normalization
-
-These measurements compare the indexed RMSNorm runtime `a94790d95c4b` with the Q/K runtime `2c11fd6ad568`. A subsequent change trades extra SM103 weight storage for faster dense projections. Its author measured 36.6 GiB after Editing Mini and 57.4 GiB after Avatar Mini on one GB300. [GB300 results and configuration](https://github.com/mickqian/sglang/pull/19)
-
-Refiner attention normalizes each 128-channel Q and K head and applies its learned weight in FP32. A single kernel now reads the BF16 projection, performs the ordered reduction and writes FP32 in the layout expected by the rotary kernel.
-
-| Variant | Hardware | W×H, frames | Warm HTTP, previous → fused (s) | Service peak, previous → fused (MB) | First requests with fusion (s) |
-| --- | --- | --- | ---: | ---: | ---: |
-| Editing Mini | 1 × B200 | 832×1248, 48 | 6.036 → 5.767 | 23,810 → 23,810 | 15.47, 11.46 |
-| Avatar Mini | 1 × B200 | 768×1376, 49 | 5.905 → 5.756 | 35,898 → 35,898 | 8.24, 8.26 |
-| Editing Mini | 1 × B300 | 832×1248, 48 | 7.484 → 7.271 | 23,810 → 23,810 | 19.15, 13.23 |
-| Avatar Mini | 1 × B300 | 768×1376, 49 | 7.297 → 7.153 | 35,898 → 35,898 | 10.68, 10.78 |
-| Editing Pro | 4 × B300 | 832×1248, 48 | 4.592 → 4.460 | 26,412 → 26,412 | 16.42, 10.89 |
-| Avatar Pro | 4 × B300 | 768×1376, 49 | 4.773 → 4.758 | 31,096 → 31,096 | 10.84, 10.94 |
-
-Each version ran in two fresh processes in A/B/B/A order, with resident weights, PyTorch SDPA, seed 42 and shared disk compilation caches. Each warm median includes six completed HTTP requests and MP4 downloads. All 96 files matched the first native implementation on the same topology. The warm ranges overlapped for Avatar Mini (1 × B300), Avatar Pro (4 × B300). On one B200, 624 Q/K normalization calls in a 48-frame Editing Mini trace used 644 GPU launches and 22.4 ms, including first-use comparisons. Previously those calls used 4,368 launches and 179.2 ms, excluding the input cast outside the module. At 16,512 tokens and 32 heads, the standalone call's extra peak allocation dropped from 774 MiB to 258 MiB. In that shape, PyTorch's FP32 functional RMSNorm returned matching values with different strides, and full-graph compilation of the eager expression retained the layout but differed on 177,393 FP32 values. [Runtime and tests](https://github.com/mickqian/sglang/commit/2c11fd6ad568be78b87ba9ad1f0ac7e21feb89ae)
-
-Each first request below used an independent empty Triton cache. The checkpoint was on disk, and the driver and SGLang CUDA JIT caches were warm. The prebuild ran in a separate process using the serving assembler and covered each Q/K kernel key produced by the unseeded workers. Times exclude server startup.
-
-| Workload | Previous first requests (s) | Fused first requests (s) | First requests after prebuild (s) | Separate prebuild process (s) |
-| --- | ---: | ---: | ---: | ---: |
-| Editing Mini, 1 × B200 | 21.14, 21.10 | 21.25, 20.98 | 20.19, 20.26 | 3.55, 3.35 |
-| Editing Pro, 4 × B300 | 32.92, 33.17 | 33.60, 33.03 | 32.36, 32.36 | 3.72, 3.68 |
-
-<Accordion title="Earlier refiner, MLP, projection and video-path measurements">
-
-The refiner uses a single CUDA kernel for RMS normalization, per-token scaling and the optional residual addition. It follows the PyTorch FP32 reduction order and rounds to BF16 immediately before the residual addition.
-
-| Variant | Hardware | W×H, frames | Warm HTTP, previous → fused (s) | Service peak, previous → fused (MB) | First requests with fusion (s) |
-| --- | --- | --- | ---: | ---: | ---: |
-| Editing Mini | 1 × B200 | 832×1248, 48 | 6.404 → 5.976 | 23,810 → 23,810 | 17.89, 10.51 |
-| Avatar Mini | 1 × B200 | 768×1376, 49 | 6.180 → 5.918 | 36,028 → 35,898 | 8.36, 8.37 |
-| Editing Mini | 1 × B300 | 832×1248, 48 | 7.888 → 7.475 | 23,810 → 23,810 | 22.56, 13.55 |
-| Avatar Mini | 1 × B300 | 768×1376, 49 | 7.536 → 7.280 | 36,028 → 35,898 | 10.88, 10.89 |
-| Editing Pro | 4 × B300 | 832×1248, 48 | 4.709 → 4.559 | 26,412 → 26,412 | 10.83, 10.79 |
-| Avatar Pro | 4 × B300 | 768×1376, 49 | 4.829 → 4.719 | 31,096 → 31,096 | 11.09, 11.05 |
-
-Each version ran twice in A/B/B/A order with resident weights, PyTorch SDPA, synthetic inputs and seed 42. The medians use six warm requests per version and include MP4 download. Disk compilation caches were shared across starts. All 96 MP4s matched the first native output for the same input and GPU topology. The observed warm ranges overlapped for Editing Pro (4 × B300). [Runtime and tests](https://github.com/mickqian/sglang/commit/a94790d95c4b8846a98b688729e4a8c6653c329c)
-
-Each of the following server starts used an independent empty Triton cache with the checkpoint already on disk. The prebuild process ran before the server, with the same assembler and cache directory. We matched the worker-generated binary keys from the empty-cache control and verified that the worker created no additional RMSNorm binaries after prebuilding. Prebuild time is separate from first-request time and is paid once per matching persistent cache. The CUDA driver and SGLang CUDA JIT caches were warm.
-
-| Workload | Previous first requests (s) | Fused first requests (s) | First requests after prebuild (s) | Separate prebuild process (s) |
-| --- | ---: | ---: | ---: | ---: |
-| Editing Mini, 1 × B200 | 18.60, 24.92 | 20.89, 20.66 | 17.97, 17.92 | 8.83, 8.49 |
-| Editing Pro, 4 × B300 | 31.77, 31.30 | 32.82, 32.80 | 30.68, 30.74 | 9.71, 9.77 |
-
-The dense MLP runs its packed SwiGLU in one CUDA kernel. It computes SiLU and the gate product in FP32 and rounds the result once to BF16. The first call at each projected width on a device verifies the output against PyTorch.
-
-| Variant | Hardware | Width×height, frames | Warm HTTP, previous → fused (s) | Service peak, previous → fused (MB) | First request with fusion, two starts (s) |
-| --- | --- | --- | ---: | ---: | ---: |
-| Editing Mini | 1 × B200 | 832×1248, 48 | 6.735 → 6.430 | 25,194 → 23,810 | 15.64, 10.93 |
-| Avatar Mini | 1 × B200 | 768×1376, 49 | 6.423 → 6.204 | 36,880 → 36,028 | 8.67, 8.70 |
-| Editing Mini | 1 × B300 | 832×1248, 48 | 8.206 → 7.899 | 25,194 → 23,810 | 20.41, 14.43 |
-| Editing Pro | 4 × B300, NVLink | 832×1248, 48 | 4.671 → 4.636 | 26,412 → 26,412 | 11.20, 10.88 |
-| Avatar Mini | 1 × B300 | 768×1376, 49 | 7.770 → 7.531 | 36,880 → 36,028 | 11.04, 11.14 |
-| Avatar Pro | 4 × B300, NVLink | 768×1376, 49 | 4.848 → 4.799 | 31,612 → 31,096 | 10.90, 11.21 |
-
-Each median covers six warm requests across two starts per version in A/B/B/A order with disk compilation caches shared across starts. One client on the server host timed submission through MP4 download. The servers used resident weights, PyTorch SDPA, fixed synthetic media and seed 42. The warm ranges overlapped for Editing Pro and Avatar Pro on four B300s. All 96 HTTP responses matched their same-device first native outputs.
-
-On one B200 with the checkpoint already on disk, an independent empty SGLang CUDA JIT cache for each server start gave first Editing Mini requests of 15.99, 16.04 s before fusion and 22.75, 22.69 s with fusion. The Triton and driver caches were reused. [Runtime change](https://github.com/mickqian/sglang/commit/85e39ce429606e2e13a05e8e65ce9653b928ec7b)
-
-The following HTTP timings include generation, MP4 encoding and retrieval by one client on the server host. The servers used resident weights, the native quantized checkpoint, PyTorch SDPA, fixed synthetic inputs and seed 42. Each warm median covers six requests across two fresh servers in an A/B/B/A comparison. The first request after each restart is reported separately.
-
-| Variant | Hardware | Output (W×H at 24 fps) | Ordinary loads | TMA loads | First request on two fresh servers |
-| --- | --- | --- | ---: | ---: | ---: |
-| Editing Mini | 1 × B300 | 832×1248, 24 frames | 4.88 s | 4.48 s | 20.81 s, 9.13 s |
-| Editing Pro | 4 × B300, NVLink | 832×1248, 48 frames | 5.49 s | 5.29 s | 11.95 s, 11.55 s |
-| Avatar Mini | 1 × B300 | 768×1376, 49 frames | 8.46 s | 7.86 s | 11.31 s, 11.31 s |
-| Avatar Pro | 4 × B300, NVLink | 768×1376, 49 frames | 5.04 s | 4.84 s | 10.90 s, 11.30 s |
-
-The B300 kernel in this comparison loads aligned tiles with TMA and computes exact group dots on BF16 Tensor Cores. All 64 responses in this comparison reproduced the first native MP4 for their workload.
-
-The Pro backbone also uses packed W4A8 expert and dense projections. Each K128 partial dot is converted back to INT32 before accumulating across tiles. In a separate comparison on the same workloads, this reduced warm Editing Pro latency from 9.92 s to 5.49 s and Avatar Pro latency from 7.86 s to 5.05 s. All 32 responses matched their first native outputs.
-
-Mini also supports Ulysses sequence parallelism across two NVLink-connected GPUs. On two B300s, the contributor measured warm Editing Mini at 4.396 s with `exact` and 3.197 s with `lossless`. On two H200s, the corresponding times were 5.616 s and 4.520 s. These measurements used the contributor's branch before combining it with the H200 reference-preprocessing changes. [Two-GPU tests and benchmark conditions](https://github.com/mickqian/sglang/pull/20)
-
-On H200, select FlashAttention 3 with `--attention-backend fa`. [The H200 contributor](https://github.com/mickqian/sglang/pull/18) measured the next table on the reference-preprocessing path with resident weights, the native quantized checkpoint and seed 42. Editing used a 1280×720 source, and Avatar used a portrait with a 5.0-second driving clip. Pro also runs on one or two GPUs, where each GPU holds several of the four exported weight slices; one H200 peaked at about 100 GB for Avatar Pro.
-
-| Variant | Hardware | Output (W×H at 24 fps) | Warm median |
-| --- | --- | --- | ---: |
-| Editing Mini | 4 × H200 | 1344×768, 96 frames | 7.72 s |
-| Avatar Mini | 4 × H200 | 768×1376, 121 frames | 6.64 s |
-| Editing Pro | 4 × H200 | 1344×768, 96 frames | 10.33 s |
-| Avatar Pro | 4 × H200 | 768×1376, 121 frames | 9.25 s |
-| Editing Mini | 1 × H200 | 1344×768, 96 frames | 15.35 s |
-| Avatar Mini | 1 × H200 | 768×1376, 121 frames | 17.08 s |
-| Editing Pro | 2 × H200 | 1344×768, 96 frames | 17.35 s |
-| Avatar Pro | 2 × H200 | 768×1376, 121 frames | 17.08 s |
-| Editing Pro | 1 × H200 | 1344×768, 96 frames | 25.78 s |
-| Avatar Pro | 1 × H200 | 768×1376, 121 frames | 27.72 s |
-
-For the lowest Mini latency on H200, add `--component-precisions.transformer bf16 --component-precisions.transformer_2 bf16`. It dequantizes the INT8 backbone and refiner weights to BF16 at load time and runs the projections without activation quantization. Outputs differ from the native INT8 path (about 36.5 dB PSNR for Editing and 37.9 dB for Avatar, visually equivalent frames), and each GPU holds about 11 GB (Editing) to 20 GB (Avatar) more weights. Pro rejects this option. On four H200s with the reference examples and the conditioning cache disabled, Editing Mini rendered 4 s of video in 5.46 s and Avatar Mini rendered 5.04 s in 3.63 s, against 6.06 s and 4.23 s on the native INT8 path.
-
-Editing Mini also accepts `--enable-breakable-cuda-graph`. Each backbone denoising step is captured the second time its shapes appear at a quality level, which is once the rolling key-value window is full, and later windows replay the graph. On four H200s with the reference example, conditioning cache disabled and the native INT8 path, warm Editing latency fell from 5.13 to 4.51 s at the default quality and from 5.66 to 5.02 s with `quality: exact` (backbone 1.85 to 1.12 s). At both levels the MP4s matched the eager output byte for byte, including after the same server served the other level. On one B300 with the two-second synthetic Editing fixture, eager and graph execution took 6.70 s and 6.99 s respectively (six warm requests each in A/B/B/A order). All 16 MP4s, including first requests, were identical. Avatar keeps eager steps: copying its key-value window into the captured buffers outweighed the saved launches, both offline and in streaming.
-
-To run the Editing Mini prompt encoder on one RTX 5090 (32 GB), replace the picker’s `--dit-cpu-offload true` with `--text-encoder-cpu-offload true`. The server moves the INT8 backbone and refiner to the GPU for their stages, and T5Gemma moves to the GPU only to encode the prompt. With PyTorch SDPA, the reference example (832×1248, 96 frames) and the conditioning cache disabled, a warm request took 23.3 s and peaked at 19.9 GB of GPU memory. With `--dit-cpu-offload true` instead, T5Gemma encodes on the CPU and the request took 25.7 s. The contributor measured 32 dB RGB PSNR against the four-H200 default output. On the two-second synthetic fixtures, moving the prompt encoder from CPU to GPU yielded 32.71 dB RGB PSNR for Editing Mini and 20.80 dB for Avatar Mini. The decoded Avatar PCM stayed identical. In both placements, each Mini MP4 matched the first native implementation on that card when the baseline used the same encoder placement.
-
-On a single RTX 5090 with DiT CPU offload, Mini recomputes each block’s attention prefix during denoising. Keeping all prefixes on the GPU let the two-second Avatar example finish but exhausted memory on the six-second example. Recomputing them produced a 145-frame, 48 kHz stereo Avatar MP4 identical to the first native run. Six-second Editing Mini also matched its 144-frame baseline; peak PyTorch reserved memory fell from 25,996 to 19,554 MiB. Resident backbones retain the prefixes across denoising steps.
-
-Thirty-second synthetic clips also reproduced the first native MP4 on the same card for Editing (720 frames) and Avatar (721 frames with 48 kHz stereo audio). With PyTorch SDPA, CPU text encoding and DiT offload, Editing took 214.6 s on the first native revision and 147.0 s with the integrated kernels. Avatar took 185.3 s and 136.0 s respectively. These are first requests on fresh servers, one observation per version. Peak device memory sampled during the integrated requests was 20,036 MiB for Editing and 31,158 MiB for Avatar, including other device allocations.
-
-If other applications share the 32 GB card, setting `PYTORCH_ALLOC_CONF=expandable_segments:True` before starting the server can leave more memory available. On the six-second Avatar Mini clip, the sampled device peak fell from 31,144 to 28,508 MiB, and Editing Mini fell from 19,206 to 18,544 MiB, reproduced on two fresh servers per setting. In one 30-second Avatar run per setting the peak fell from 31,158 to 28,670 MiB and latency increased from 136.0 to 162.8 s. Editing fell from 20,036 to 19,556 MiB and took 147.0 versus 152.9 s. All outputs matched their same-GPU first-native MP4. The command picker uses the ordinary allocator.
-
-The resident INT8 Editing Mini backbone reuses the current source frame’s attention keys and values during its denoising steps. On the single-B300 workload above, reuse reduced warm latency from 7.90 s to 7.30 s and increased reported peak memory from 24,472 MB to 24,698 MB. Offloaded backbones recompute the source features.
-
-The spatial VAE encoder moves each GPU’s source slice and its neighboring pixels to the device. On four NVLink-connected B300s, encoding a 145-frame, 416×624 source reduced the largest per-rank increase in allocated GPU memory from 657.7 to 437.3 MiB. The gathered latents matched for both split axes, and Editing Pro produced the same 832×1248 MP4 as the first native implementation. With one B300 and a 49-frame aligned source, both versions used 1,237 MiB during encoding. [VAE implementation and boundary tests](https://github.com/mickqian/sglang/commit/63eba4ee2c1f69afb5d49f8245b1488b5d2d4afd)
-
-Editing keeps FFmpeg’s decoded RGB bytes through the CPU broadcast. Each VAE rank normalizes just its source region. On four B300s the serialized batch for a 145-frame 416×624 source fell from 454.8 to 116.1 MB. For 832×1248 Editing Pro output, warm HTTP latency fell from 14.75 to 12.82 s with repeated input and from 15.33 to 13.47 s with fresh 144/145-frame clips. Each version ran on two fresh servers, with six repeated and four fresh-input measurements. All 24 downloaded MP4s matched the first native output for their input. [RGB transport and precision tests](https://github.com/mickqian/sglang/commit/d4fa5aaaef555bda4fcc62385c904feda3c065ea)
-
-For a 721-frame Editing source at 416×624, reading whole-frame blocks reduced the sampled increase in peak RSS of the Python decoder process from 1,070 to 541 MiB. Median time to decode and assemble the source tensor was 2.74 s before and 1.31 s after the change (four fresh processes per version, Linux x86-64). Linux uses a 1 MiB FFmpeg output pipe when permitted. On one B200, the 721-frame HTTP request spent 2.35 s versus 1.08 s in the media stage and took 110.50 s versus 112.01 s through download (one request per version). The end-to-end ranges overlapped at 144 and 145 frames. All 22 HTTP downloads matched the first native MP4 for 48, 144, 145 and 721 frames.
-
-For the same 721-frame interleaved RGB tensor, hashing the existing storage for a VAE conditioning cache hit took 86 ms versus 213 ms and added less than 0.1 MiB versus 535 MiB peak process RSS (six hits per version). The already-planar input took 76 ms on both versions. On one B200, two complete 721-frame Editing requests per version took 108.6 and 114.9 s before, and 108.0 and 113.6 s after. All 24 Editing downloads across four lengths matched their first native output. [VAE input cache change](https://github.com/mickqian/sglang/commit/11ca8518d0b9ed10280ca8b4d90510f056508419)
-
-On one B200, Vidu S3 uses TMA to load INT8 tiles for native integer Tensor Core projections. Warm HTTP latency including MP4 download fell from 7.78 to 6.78 s for Editing Mini (832×1248, 48 frames) and from 7.21 to 6.45 s for Avatar Mini (768×1376, 49 frames). Each median covers six warm requests across two independent server starts. With the shared disk compilation cache, the first requests on the two TMA servers took 19.68 and 11.26 s for Editing, and 12.07 and 8.82 s for Avatar. All 32 responses matched the first native B200 output for their workload.
-
-With a separate empty Triton cache on each of four Editing server starts, the first request took 21.12 and 21.21 s on the previous runtime and 19.12 and 18.94 s with TMA. The model files and the host and driver caches were already in place. [Kernel and dispatch](https://github.com/mickqian/sglang/commit/66568f215eb1f47677b1acb1f575962cae533177)
-
-</Accordion>
-
 ## 2. Model capabilities
 
-Avatar animates a portrait from a driving soundtrack and a caption. It accepts timestamped captions for changes during the clip. The generated MP4 includes the input audio with one frame of leading silence for alignment with the initial portrait.
+**Editing** transforms a source clip with a written instruction and up to two ordered reference images. Use the references to specify which subject or background to change.
 
-Editing transforms a source video according to one static prompt and up to two ordered reference images. With no reference images, the backbone uses the first temporal slice of the encoded source video. Each variant generates low-resolution latents, refines them at twice the spatial resolution, and feeds the last decoded frame back into the next window. Both models export video at 24 fps with a visible AI-generated mark.
+**Avatar** animates a portrait from speech and a caption. Avatar accepts timed captions and includes the soundtrack in the exported MP4. Both modes produce video at 24 fps.
 
-- Choose `avatar-mini` or `avatar-pro` for video with stereo audio.
-- Choose `editing-mini` or `editing-pro` for video editing.
+| Task | Variants | Two-second example |
+| --- | --- | --- |
+| Edit a video | `editing-mini`, `editing-pro` | 48 frames, with optional subject and background references |
+| Animate a portrait | `avatar-mini`, `avatar-pro` | 49 frames including the initial portrait, with stereo audio |
 
-The Vidu S3 Community Model License Agreement governs the Avatar and Editing backbone and refiner weights, including when you use them through SGLang. Review the license and usage terms in the [Vidu S3 model card](https://huggingface.co/GensPI/Vidu-S3) before using these weights.
+Mini uses an INT8 backbone. Pro uses a larger W4A8 mixture of experts. Each variant loads the matching task refiner. On a 32 GB RTX 5090, choose Mini with the picker's DiT CPU offload recipe. On one B300, both Mini and Pro can run. See the [model card and checkpoint terms](https://huggingface.co/GensPI/Vidu-S3).
 
 ## 3. Generate offline
+
+These commands use the sample inputs above and write the video directly. They target one B200 or B300. For Mini on one RTX 5090, add `--dit-cpu-offload true`.
 
 <Tabs>
   <Tab title="Editing">
@@ -256,96 +110,23 @@ sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
   </Tab>
 </Tabs>
 
-For Pro, select `--model-variant editing-pro` or `--model-variant avatar-pro`. Pro loads the four exported weight slices on one, two, or four GPUs. The original four-GPU recipe uses `--num-gpus 4`. Pro also accepts `--num-gpus 1` or `--num-gpus 2` when the GPUs hold its weights (Editing Pro: 77 GB backbone and 8 GB refiner; Avatar Pro: 83 GB backbone and 16 GB refiner). On four RTX 5090 GPUs, add `--dit-cpu-offload true`.
+For a 30-second Avatar clip, supply 30 seconds of audio and request 721 frames. For two ordered Editing references over HTTP, pass both paths in `reference_images` in the same order you refer to them in the prompt. JSON paths must be readable by the server. For a remote server, upload files as multipart form data. [Video API](/docs/sglang-diffusion/api/openai_api)
 
-The Mini backbone uses INT8 weights with grouped scales. Pro uses a W4A8 mixture of experts whose weights are partitioned across four ranks. Both variants load the same refiner for a given task.
+<Accordion title="Match the author’s Editing preprocessing">
 
-Use the root model directory containing `model_index.json`. The variant selects the quantized backbone and the matching refiner. A fully offline snapshot also contains `local/text_encoder/`, `local/video_vae/Wan2.2_VAE.pth`, and, for Avatar, `local/wav2vec/`. Download these components following the [Vidu S3 model instructions](https://huggingface.co/GensPI/Vidu-S3). The Vidu and third-party checkpoint terms apply separately.
-
-For Avatar, pass the portrait to `--image-path` and the driving audio to `--audio-path`. Without `--num-frames`, Avatar renders the whole driving audio rounded down to a half-second. A two-second audio interval produces 49 video frames, including the initial portrait. For a 30-second soundtrack, use `--num-frames 721` and a prompt or timeline covering each half-second sample from 0 through 29.5 seconds. Ranges include their start and exclude their end. For example, a range ending at 1.75 seconds followed by one starting at 2 seconds covers both the 1.5- and 2-second samples. Choose at least one second and increase duration in half-second increments. You can pass a longer soundtrack and set the requested frame count to use its beginning. The loader reads the required audio prefix at 48 kHz and preserves the original interpolation grid when resampling. The CLI and server check the rounded sample count at 48 kHz. For a one-second Avatar request, a 96 kHz recording with 95,999 samples rounds to 48,000 and is accepted. With 95,998 samples it rounds to 47,999 and is too short. For Editing, pass the source to `--video-path` and optionally supply images in order with `--image-path first.png second.png`. Editing samples the source at 24 fps. The native default uses FFmpeg’s bicubic RGB-byte resize. With reference preprocessing enabled, Editing takes the source frame at or before each output timestamp and applies antialiased bilinear resizing in floating point. Omit `--num-frames` to edit the full input, or specify a frame count up to the number available at 24 fps. The default output follows the displayed orientation of the source and aligns the backbone dimensions to multiples of 16.
-
-For an Editing prompt, label the source `<Video1>` and the references `<Image1>` and `<Image2>` in upload order. Describe what each reference supplies, which subject to change, and what motion, framing, and background to preserve. For example, “In <Video1>, give the moving object the striped surface shown in <Image1>. Keep its outline, speed, and trajectory. Preserve the background and the fixed camera.” The contributor observed that a short prompt could leave the source nearly unchanged on Mini. [Editing prompt and quality observations](https://github.com/mickqian/sglang/pull/18)
-
-Avatar selects the active prompt at body times 0, 0.5, 1.0 seconds, and so on. Segments include their start time and exclude their end time. A segment that falls entirely between two selection times is skipped. To change the prompt at exactly one second, pass this JSON as `--prompt` or read it from a file:
-
-```json
-[[0, 1, "Look at the camera."], [1, 2, "Wave at the camera."]]
-```
-
-If a prompt-writing tool gives you a JSON array of objects, pass the array as the prompt file content. An entry such as `{"time_range":[0,1],"prompt":"Look at the camera."}` selects the same text and interval as the first entry above. Preserve embedded newlines when passing a multiline prompt through the HTTP API; the builder uses `jq --rawfile` for this.
-
-For offline Avatar Mini and Pro, `--image-path` supplies the initial portrait. To condition generation on additional objects, pass up to three ordered paths with `--reference-images`. Refer to them in the caption as `<Image1>`, `<Image2>`, and `<Image3>`.
-
-To change references during the clip, use `--reference-timeline` instead. Each entry replaces the whole active set at the first half-second body boundary at or after `start`. Pass an empty list to clear the set.
+The default uses the first native release’s RGB-byte resize. To use the reference frame sampling and float bilinear resize, create the config below and add `--pipeline-config-path vidu-reference.json` to the Serve or Generate command.
 
 ```bash
---reference-timeline '[{"start":0,"images":["mug.png"]},{"start":1,"images":["fan.png","bag.png"]},{"start":2,"images":[]}]'
+echo '{"reference_preprocessing": true}' > vidu-reference.json
 ```
-
-The CLI also accepts a JSON file path, resolving its image paths relative to that file. With the Python or HTTP API, pass the array directly as `reference_timeline` or supply static paths as `reference_images`. Use image paths readable by the inference process.
-
-The first native precision baseline uses `--i0-renoise-t 0` and `--sink-clean`. Set `--i0-renoise-t 0.1` to prepare an alternative portrait video KV at prefill and use it once the history window fills. The output portrait and cached audio are preserved. By default, the backbone writes sink body KV from a separate forward at timestep zero after denoising. Pass `--no-sink-clean` to commit KV from the last denoising evaluation.
-
-### Text encoder placement and precision
-
-On one B200 with an Intel Xeon 6960P host, the Avatar Mini loader ran T5Gemma on CPU by default. With eight CPU threads, its token IDs, masks and ten text hidden states matched the author's standalone CPU encoder running in the same Python and PyTorch environment for the 30-second example. The first native SGLang implementation and the current implementation produced the same 721-frame MP4 with seed 42.
-
-| T5Gemma placement | Text stage | Generation time | Peak GPU memory |
-| --- | ---: | ---: | ---: |
-| Native default, CPU | 30.11 s | 128.18 s | 40,066 MB |
-| `--component-residency text_encoder=resident`, B200 | 0.57 s | 94.70 s | 57,448 MB |
-
-The offline Avatar implementation supports the [author’s driver-GPU text encoder](https://github.com/firefly0022/sglang/commit/0b39ffc56a011a691944f60a731bb6a45868eed9). The default keeps the CPU text encoder used for first-native precision comparisons. To run T5Gemma on the replica's first GPU while it encodes the captions and move it back to host memory before denoising, set `--component-residency text_encoder=component-offload`. To keep it on that GPU throughout the request, use `text_encoder=resident`. For either GPU placement, run the precision comparison with the same placement on both versions.
-
-Each row is one full generation with BF16 weights and Torch SDPA. Moving the encoder to the GPU changed the video (23.53 dB RGB PSNR against the default) and preserved the decoded audio samples. On the same host, using 16 or 24 CPU threads also changed all ten hidden states. Use the same device and thread count on both sides of a precision comparison.
-
-Across the author's pinned environment (PyTorch 2.11.0) and the native environment (2.14.1), the ten CPU hidden states differed by 5.09% in aggregate relative L2 with eight threads in both runs. Replaying only the pinned CPU hidden states in native Avatar Mini gave 25.34 dB RGB PSNR against the first native output across 721 frames, with the same decoded audio samples.
-
-On one B200, the standalone 2.11 encoder dispatched 42 efficient-attention calls. The standalone 2.14 encoder dispatched 42 cuDNN attention calls for the same inputs. With cuDNN SDPA disabled in the standalone 2.14 process, as it is in the SGLang CUDA worker, all 42 calls used efficient attention. All ten text hidden states then matched both the pinned GPU encoder and the resident SGLang worker byte for byte. Four-GPU pipeline-parallel encoding requires a separate comparison.
-
-Keep the ordered caption batch when checking a text edit. In the same 30-second example, editing one of ten captions at fixed padded width left the other nine text tensors byte-identical. Increasing the padded width changed all nine. Recomputing just the edited row at the original padded width produced a different video from full-batch encoding (31.83 dB RGB PSNR across 721 frames, 23.48 dB for the worst frame). The decoded audio matched exactly. Moving only a time boundary preserved the ordered caption texts. For a six-second request, reusing those texts took 0.002 s in the text stage, versus 30.54 s with forced encoding, and both 145-frame MP4s matched byte for byte.
-
-With the default CPU placement for both audio encoders, Avatar can reuse driving-audio features across requests. The worker hashes the decoded waveform prefix. A copy uploaded under another filename can hit the same entry, and replacing samples at the same path triggers a new encode. The existing conditioning-cache budget and request settings control reuse.
-
-On the single-B200 Avatar Mini setup above, one 30-second prompt edit retained the same soundtrack under another filename. The audio stage took 5.495 s with fresh encoding and 0.025 s on a hit. On a six-second clip, replacing the waveform at the same path triggered a miss. Repeating the replacement then took 0.009 s versus 1.406 s for fresh encoding. These are individual audio-stage measurements. Including generation and MP4 download, the edited request took 119.17 s with fresh audio encoding and 113.21 s with reuse. The first request in each fresh server took 129.48 s and 131.66 s respectively. Both peaked at 40,066 MB of GPU memory. All five requests produced the same audio features and MP4 bytes as the control for their corresponding inputs.
-
-<Accordion title="Reproduce an Avatar prompt change after the first cache eviction">
-
-Generate a portrait and six seconds of stereo audio. The following command makes 145 frames, including the initial portrait. It uses one GPU for Avatar Mini. For Avatar Pro, select `avatar-pro` and add `--num-gpus 4`.
-
-```bash
-mkdir -p "$ASSETS"
-ffmpeg -v error -y -f lavfi -i 'testsrc2=size=90x160' -frames:v 1 -threads 1 "$ASSETS/portrait.png"
-ffmpeg -v error -y -f lavfi -i 'aevalsrc=0.2*sin(2*PI*(220*t+11*t*t))|0.2*sin(2*PI*(460*t-8*t*t)):s=48000:d=6' "$ASSETS/speech.wav"
-timeline='[[0,2,"The subject looks left and speaks."],[2,4,"The subject looks right and smiles."],[4,6,"The subject looks left and speaks."]]'
-sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
-  --revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd \
-  --model-variant avatar-mini --attention-backend torch_sdpa \
-  --image-path "$ASSETS/portrait.png" --audio-path "$ASSETS/speech.wav" \
-  --prompt "$timeline" --num-frames 145 --seed 42 --output-file-path avatar-aba.mp4
-```
-
-To test whether a prompt change affects only subsequent windows, repeat with the third caption set to the second caption and save to a different path. At the default resolution, the first 97 raw decoded frames and the entire soundtrack match across these two requests. Compare frames before H.264 encoding, since the encoder can use future frames for rate control.
 
 </Accordion>
 
-The video VAE defaults to BF16. Set `--vae-precision` to `bf16`, `fp16`, or `fp32` for both encoding and decoding. Set `--vae-decode-precision` to override decoding separately.
+## 4. Stream Avatar
 
-With either a JSON request or a multipart upload, omit `num_frames` and `seconds` to edit the full source clip. To edit only the beginning, set `num_frames` or `seconds`. For Avatar, omitting both fields renders the driving audio to the last whole half-second. Two seconds produce 49 frames including the portrait.
+Start an Avatar server with the generated Serve command and add `--async-output-save`. Connect to `/v1/realtime_video/generate` over WebSocket. The client sends 24 kHz mono PCM and receives batches of RGB24 frames. The first half-second returns 13 frames including the initial portrait. Each subsequent half-second returns 12. Play the original audio on the client.
 
-All four variants include their own high-resolution refiner. Leave the optional SGLang postprocessing flags `--enable-frame-interpolation` and `--enable-upscaling` off for Vidu S3.
-
-The picker uses eager execution and sets `--warmup-mode off`. For synthetic server warmup, use `--warmup-mode server` and omit `--warmup-resolutions`. Editing prepares a two-second source video and reference image. Avatar prepares a portrait and two seconds of audio. Editing Mini also supports opt-in Breakable CUDA Graphs for its rolling backbone.
-
-The default recipe runs the text and audio encoders on the CPU. Multiple GPUs exchange video token shards across the replica. To stream transformer blocks from host memory, use `--layerwise-offload-components dit` and omit `--dit-cpu-offload`. Use `all` to stream the encoders and VAE as well. This moves conditioning to the GPU and can change the output at a fixed seed.
-
-On four GPUs, Mini also supports `--tp-size 2 --sp-degree 2 --ulysses-degree 2` to shard the feed-forward weights while exchanging attention heads across each sequence group. Add `--encoder-parallel fold` to shard T5Gemma projections across the replica. Pro uses all four exported weight slices. The default VAE follows the released tile boundaries. Use `--vae-config.parallel-decode-mode spatial_shard` to run the native Wan spatially sharded causal decoder. When comparing outputs at a fixed seed, also hold the TP/SP topology, encoder placement and VAE decode mode fixed.
-
-### Stream Avatar in real time
-
-For the low-latency H200 encoder placement reported by the contributor, pass `--encoder-parallel fold` on multiple GPUs and, for Avatar, `--component-residency audio_vae=resident audio_encoder=resident`. Compare this placement separately from the native CPU conditioning baseline.
-
-An Avatar server also streams over `ws://HOST:PORT/v1/realtime_video/generate`. Messages are msgpack maps. The first message starts the session with the portrait and caption; after that the client sends driving speech as 24 kHz mono little-endian int16 PCM. Every 0.5 s of audio becomes one chunk of 12 frames at 24 fps, and the first chunk adds the portrait frame. A `prompt` event replaces the caption from the next chunk, and `end` renders any partial audio and closes the session. The client plays its own audio against the returned frames. A small batch arrives as one `frame_batch` message with a `payload` field. For a `frame_batch_header`, read the next binary WebSocket message as its payload.
+<Accordion title="Run the Python streaming client">
 
 ```python Stream Avatar Mini
 import asyncio
@@ -399,9 +180,9 @@ async def stream(assets):
 asyncio.run(stream(Path(os.environ["ASSETS"])))
 ```
 
-Add `--async-output-save` to the serve command for streaming. The server keeps two chunks queued, and with this flag the output GPU converts each chunk to RGB24 bytes and sends it on a background thread while the next chunk runs. Without the flag, the GPUs wait about 40 ms per chunk for that transfer. On four H200s with FlashAttention 3, Avatar Mini at 768×1376 produced 2.60 chunks per second with the flag and 2.44 without it; real time needs 2.0. The frames were identical in both cases. With speech sent at its own pace, each chunk arrived 0.5–0.7 s after its audio and the delay did not grow. Streaming follows the reference live engine, which sees only the previous 0.5 s of speech per chunk, so its frames differ from an offline request on the same inputs.
+</Accordion>
 
-## 4. Run in ComfyUI
+## 5. ComfyUI
 
 Install the `ComfyUI_SGLDiffusion` custom nodes from the same SGLang checkout as the server. Start the server with the variant you want to run. In ComfyUI, open the JSON file from the plugin’s `workflows/` directory, then set **SGLDiffusion Server Model → base_url** to the server address reachable from ComfyUI (for example, `http://127.0.0.1:30000/v1`). Copy the example files from section 1 into `ComfyUI/input/`, or select your own files in the load nodes.
 
@@ -412,97 +193,17 @@ Install the `ComfyUI_SGLDiffusion` custom nodes from the same SGLang checkout as
 
 Click **Run**. The video appears under `ComfyUI/output/video/`. ComfyUI sends the media to SGLang, so the two processes can use separate filesystems. The Avatar example uses two seconds of audio, three steps and CFG 1. Editing uses two steps and CFG 1. Select a frame count covered by the source clip at 24 fps. Connect the subject to `image` and the background to `reference_image_2`. Disconnect the second image for single-reference Editing, or both images to use the source video alone. A direct HTTP client can post both images, in order, as repeated `reference_image_files` multipart parts alongside `video_reference`.
 
-## 5. Develop without model weights
+## 6. Performance and reproducibility
 
-The Vidu model, loader and request tests generate their own fixtures. On x86-64 Linux with uv, Python 3.12, a Rust/Cargo and C/C++ toolchain, and FFmpeg, run the following from the public SGLang checkout. The PyPI install supplies the CUDA build of PyTorch. The model suite passed all 113 tests with an empty model cache and all GPUs hidden.
+On one B300, these are median warm HTTP times for the Mini checkpoints with the CPU text encoder, PyTorch SDPA and the default `exact` quality. Each cell covers six requests across two fresh servers. Startup and the first request are excluded.
 
-```bash
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install -e "python[diffusion]" pytest --prerelease=allow --default-index https://pypi.org/simple
-(
-  export HF_HOME="$(mktemp -d)" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-  CUDA_VISIBLE_DEVICES="" python -m pytest -q \
-    python/sglang/multimodal_gen/test/unit/test_vidu_s3*.py
-)
-```
+| Output | Same seed | New seed on each request |
+| --- | ---: | ---: |
+| Editing Mini · 832×1248 · 48 frames | 4.68 s | 5.08 s |
+| Avatar Mini · 768×1376 · 49 frames with audio | 4.44 s | 4.64 s |
 
-With one NVIDIA GPU, the RoPE, quantized projection, MoE, FP32 SwiGLU and refiner RMSNorm tests also run on synthetic tensors.
+Keep quality, GPU topology, attention backend and encoder placement fixed when reproducing an output. The default `exact` recipe reproduced the first native MP4s on these examples. Switching to `lossless` changed the decoded pixels for both examples. Moving the text encoder to the GPU can also change the output at a fixed seed.
 
-```bash
-python test/registered/kernels/ops/attention/test_vidu_s3_rope.py -f
-python test/registered/kernels/ops/gemm/test_vidu_s3_quantized_linear.py -f
-python test/registered/kernels/ops/moe/test_vidu_s3_moe.py -f
-python -m pytest -q test/registered/kernels/ops/activation/test_activation.py \
-  -k test_silu_and_mul_fp32_gate_rounds_only_the_final_product
-python -m pytest -q test/registered/kernels/ops/diffusion/test_norm.py -k rmsnorm_indexed_scale
-python -m pytest -q test/registered/kernels/ops/diffusion/test_norm.py -k head_rmsnorm_fp32
-```
+On a 32 GB RTX 5090 with memory pressure, `PYTORCH_ALLOC_CONF=expandable_segments:True` reduced peak device use for a six-second Avatar Mini job from 31,144 to 28,508 MiB. For a 30-second Avatar Mini job it increased latency from 136.0 to 162.8 s. Keep the default allocator when latency matters more.
 
-### Prebuild Q/K head normalization
-
-Set the same persistent Triton directory and Blackwell assembler for prebuild and serving. On the tested B200 worker, the assembler was the CUDA 13.0 Toolkit binary. On the tested B300 worker, it was the Triton wheel's 13.3 binary. Select the matching command for the image.
-
-```bash
-export TRITON_CACHE_DIR="$HOME/.cache/triton/vidu-s3"
-# For the tested B200 worker
-export TRITON_PTXAS_BLACKWELL_PATH="$(command -v ptxas)"
-# For the tested B300 worker
-# export TRITON_PTXAS_BLACKWELL_PATH="$(python -c 'from pathlib import Path; import triton; print(Path(triton.__file__).parent / "backends/nvidia/bin/ptxas-blackwell")')"
-python - <<'PYTHON'
-import torch
-
-from sglang.kernels.ops.diffusion.norm.head_rmsnorm_fp32_bitexact import (
-    head_rmsnorm_fp32_bitexact,
-)
-
-with torch.inference_mode():
-    weight = torch.ones(128, device="cuda", dtype=torch.bfloat16)
-    # Both row-count alignment classes occur for eight-head shards.
-    for tokens in (2, 3):
-        packed = torch.ones((tokens, 8, 3, 128), device="cuda", dtype=torch.bfloat16)
-        q = packed[:, :, 0].transpose(0, 1).unsqueeze(0)
-        head_rmsnorm_fp32_bitexact(q, weight)
-    torch.cuda.synchronize()
-PYTHON
-```
-
-### Prebuild the refiner RMSNorm kernel
-
-Use a GPU with the same architecture and software environment as the serving workers. Keep the exported Triton cache directory on a persistent filesystem and use the same assembler in both processes. On the tested B200 image, run `export TRITON_PTXAS_BLACKWELL_PATH="$(command -v ptxas)"` before the snippet and before serving. On the tested B300 image, the worker used Triton’s bundled ptxas. For prebuilding on that image, point `TRITON_PTXAS_BLACKWELL_PATH` to the wheel’s `triton/backends/nvidia/bin/ptxas-blackwell` executable. The command compiles the shared-scale and per-token paths, with and without a residual, using synthetic BF16 rows.
-
-```bash
-export TRITON_CACHE_DIR="$HOME/.cache/triton/vidu-s3"
-python - <<'PYTHON'
-import torch
-from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import rmsnorm_indexed_scale_bitexact
-with torch.inference_mode():
-    table = torch.ones((2, 4096), dtype=torch.float32, device="cuda")
-    for rows in (16, 17):
-        x = torch.ones((1, rows, 4096), dtype=torch.bfloat16, device="cuda")
-        mask = torch.zeros(rows, dtype=torch.bool, device="cuda")
-        for scale, selector in ((table[0], None), (table, mask)):
-            for residual in (None, x):
-                rmsnorm_indexed_scale_bitexact(x, scale, selector, residual)
-    torch.cuda.synchronize()
-PYTHON
-```
-
-### Prebuild the CUDA activation
-
-To move the activation build out of the first request, run the following in the serving environment before starting the server. Use the same GPU architecture, software versions and persistent `SGLANG_JIT_CACHE_DIR` for both processes. Only a 32-element BF16 tensor is needed. In two independent B200 starts, prebuilding took 10.25, 10.36 s. First requests then took 15.63, 15.59 s, and both servers reused the compiled module.
-
-```bash
-export SGLANG_JIT_CACHE_DIR="$HOME/.cache/sglang/vidu-jit"
-python - <<'PYTHON'
-import torch
-from sglang.kernels.ops.activation.activation import silu_and_mul_with_fp32_gate
-
-with torch.inference_mode():
-    packed = torch.ones((1, 32), device="cuda", dtype=torch.bfloat16)
-    silu_and_mul_with_fp32_gate(packed)
-    torch.cuda.synchronize()
-PYTHON
-```
-
-To validate an optimization with the released weights, keep the checkpoint revision, input media, prompt, seed, GPU model and GPU count fixed. Compare backbone and refiner windows, decoded frames and the final MP4 with the first native revision. For Avatar, compare the audio track as well. [First native revision](https://github.com/mickqian/sglang/tree/a78f1e181c179e98be1ff44dd7cef6d80efb2d35)
+For checkpoint layout, tests that run without weights, and full benchmark conditions, see the [developer handoff](https://github.com/mickqian/sglang/pull/17#user-content-开发资源). Additional flags are in the [CLI reference](/docs/sglang-diffusion/api/cli).
