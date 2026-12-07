@@ -2513,6 +2513,7 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         decode=None,
         page_size=1,
         kv_cache_dtype="auto",
+        head_dim=128,
     ):
         args = ServerArgs(model_path="dummy")
         args.attention_backend = attention_backend
@@ -2524,7 +2525,12 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         # use_mla_backend() (mocked) and override_platform(is_sm100=...), not a
         # real model_config. Pre-set the attribute so get_model_config returns
         # early without touching ModelConfig.from_server_args.
-        args._model_config = MagicMock()
+        args._model_config = MagicMock(
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+            swa_head_dim=head_dim,
+            swa_v_head_dim=head_dim,
+        )
         return args
 
     @override_platform(is_sm100=True)
@@ -2554,10 +2560,9 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
 
     @override_platform(is_sm100=True)
     def test_fa4_on_one_phase_keeps_the_other_backends_page_size(self):
-        """FA4 reads any page size, so fa4 on one phase must not move the other
-        phase off its page size: Gemma-4 with `--prefill-attention-backend fa4`
-        got trtllm_mha decode at page 128, where trtllm-gen has no head_dim 512
-        decode kernel, and failed at startup."""
+        """FA4's general kernels read any page size, so fa4 on one phase of a
+        head_dim 128 model must not move the other phase off its page size
+        (e.g. Qwen3 fa4 prefill with trtllm_mha decode keeps page 64)."""
         from sglang.srt.arg_groups.model_override_base import resolved_view
 
         for prefill, decode in (("fa4", None), (None, "fa4")):
@@ -2572,6 +2577,27 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
                 handle_attention_backend_compatibility(args)
 
                 self.assertEqual(resolved_view(args).page_size, 64)
+
+    @override_platform(is_sm100=True)
+    def test_fa4_on_one_phase_at_head_dim_256_forces_page_size_128(self):
+        """FA4's dedicated head_dim 256 kernel (Gemma 3, Gemma 4 sliding
+        layers) asserts page_size == 128, so fa4 on one phase of an hd256
+        model must still force 128 rather than keep the other backend's 64."""
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        for prefill, decode in (("fa4", None), (None, "fa4")):
+            with self.subTest(prefill=prefill, decode=decode):
+                args = self._make_args(
+                    attention_backend="trtllm_mha",
+                    prefill=prefill,
+                    decode=decode,
+                    page_size=64,
+                    head_dim=256,
+                )
+
+                handle_attention_backend_compatibility(args)
+
+                self.assertEqual(resolved_view(args).page_size, 128)
 
     @override_platform(is_sm100=True)
     def test_fa4_on_one_phase_with_mxfp8_kv_forces_page_size_128(self):

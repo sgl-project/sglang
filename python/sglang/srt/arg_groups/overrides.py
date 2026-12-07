@@ -1585,18 +1585,32 @@ def _attention_backend_fa3_fp8_fallback(view: Any) -> dict:
     return {}
 
 
+def _has_fa4_hd256_layers(view: Any) -> bool:
+    # On SM10x/11x FA4 runs head_dim 256 layers on its dedicated hd256 kernel,
+    # which asserts page_size == 128 (sm100_hd256_2cta_fmha_forward.py).
+    config = model_config_of(view)
+    return (config.head_dim, config.v_head_dim) == (256, 256) or (
+        config.swa_head_dim,
+        config.swa_v_head_dim,
+    ) == (256, 256)
+
+
 @register_post_process
 def _fa4_page_constraint(view: Any) -> dict:
-    # FA4 reads any page size: page_size == 128 (its n-block) takes the TMA
-    # paged-KV path, other sizes the cp.async path, a few percent slower. So
-    # 128 is forced only where FA4 owns the cache layout: every phase runs fa4,
-    # or the MXFP8 cache, whose interleaved scales need 128. With fa4 on one
-    # phase only, the other phase's backend keeps its page size (trtllm-gen has
-    # no page-128 decode kernel at head_dim 512, for example).
+    # FA4's general kernels read any page size: page_size == 128 (their
+    # n-block) takes the TMA paged-KV path, other sizes the cp.async path, a
+    # few percent slower. So 128 is forced only where FA4 needs it: every
+    # phase runs fa4, the MXFP8 cache (interleaved scales exist only at 128),
+    # or a head_dim 256 model (the dedicated hd256 kernel). With fa4 on one
+    # phase only, the other phase's backend otherwise keeps its page size.
     backends = set(attention_backends_of(view))
     if (
         "fa4" in backends
-        and (backends == {"fa4"} or view.kv_cache_dtype == "mxfp8")
+        and (
+            backends == {"fa4"}
+            or view.kv_cache_dtype == "mxfp8"
+            or _has_fa4_hd256_layers(view)
+        )
         and not use_mla_backend(view)
         and get_platform().is_sm100
         # EAGLE topk>1 spec runs the two-pass page-tree cascade, which the FA4
