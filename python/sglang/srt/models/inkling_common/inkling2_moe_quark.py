@@ -13,7 +13,6 @@ from sglang.srt.layers.quantization.inkling2_quark import (
     MXFP4_BLOCK_SIZE,
     UINT4_GROUP_SIZE,
 )
-from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.models.inkling_common.inkling2_moe import Inkling2Experts, RoutedOutput
 from sglang.srt.runtime_context import get_parallel, get_platform
@@ -60,13 +59,6 @@ def packed_parameter_specs(
     }
 
 
-def mxfp4_pair_table(device) -> torch.Tensor:
-    """BF16 [256, 2]: packed byte -> its two E2M1 values, low (even) nibble first."""
-    values = torch.tensor(E2M1_VALUES, dtype=torch.bfloat16, device=device)
-    byte = torch.arange(256, device=device)
-    return torch.stack((values[byte & 0xF], values[byte >> 4]), dim=-1)
-
-
 class Inkling2QuarkExperts(nn.Module):
     def __init__(self, config, num_experts, checkpoint_prefix, quant_config):
         super().__init__()
@@ -108,7 +100,6 @@ class Inkling2QuarkExperts(nn.Module):
         # Inkling2MoE's SM120 low-M route is for the native NVFP4/MXFP8 experts
         self.native_sm120 = False
         self._identity = None
-        self.pair_table = None
 
     # The native loader without a TP dimension: copies this rank's experts in place, as
     # CUDA graphs hold the parameter addresses.
@@ -136,8 +127,12 @@ class Inkling2QuarkExperts(nn.Module):
             self._identity = torch.arange(
                 IDENTITY_ROWS, dtype=torch.int32, device=self.w13_weight.device
             )
-        if self.expert_format == "mxfp4" and self.pair_table is None:
-            self.pair_table = mxfp4_pair_table(self.w13_weight.device)
+        if self.expert_format == "mxfp4" and self.w13_weight.is_cuda:
+            from sglang.srt.models.inkling_common.inkling2_moe_quark_mxfp4 import (
+                prepare_weights,
+            )
+
+            prepare_weights(self)
 
     @staticmethod
     def log_load_summary(model: nn.Module) -> None:
@@ -149,7 +144,9 @@ class Inkling2QuarkExperts(nn.Module):
             experts[0].expert_format,
             len(experts),
             sum(module.packed_bytes() for module in experts) / (1 << 30),
-            expert_gemm_quark.__module__,
+            "aiter.fused_moe"
+            if experts[0].expert_format == "mxfp4"
+            else expert_gemm_quark.__module__,
         )
 
     def finish_forward(self, sums, combine, out_dtype):

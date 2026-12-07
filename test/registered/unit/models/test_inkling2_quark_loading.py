@@ -206,8 +206,12 @@ def test_experts_run_on_gfx950_only(monkeypatch):
         with override_platform(**facts):
             with pytest.raises(ValueError, match="ROCm gfx950 only"):
                 experts.finalize_load()
+    prepared = []
+    _kernels(monkeypatch, "mxfp4", None)  # stands in for the aiter weight transform
+    sys.modules[FORWARD_MODULES["mxfp4"]].prepare_weights = prepared.append
     with override_platform(is_hip=True, is_gfx95=True):
         experts.finalize_load()
+    assert prepared == [experts]  # the checkpoint layout is turned into aiter's once
 
 
 # the modules that provide forward_experts for each expert format
@@ -222,16 +226,6 @@ def _kernels(monkeypatch, expert_format, forward_experts):
     module = types.ModuleType(name)
     module.forward_experts = forward_experts
     monkeypatch.setitem(sys.modules, name, module)
-
-
-def test_the_pair_table_decodes_the_low_nibble_first():
-    table = quark_moe.mxfp4_pair_table("cpu")
-    assert table.shape == (256, 2) and table.dtype == BF16
-    # E2M1 codes 0-7 are 0, .5, 1, 1.5, 2, 3, 4, 6 and 8-15 their negatives
-    for byte, pair in ((0x00, (0, 0)), (0x10, (0, 0.5)), (0x01, (0.5, 0))):
-        assert table[byte].tolist() == list(pair)
-    assert table[0x92].tolist() == [1.0, -0.5]
-    assert table[0x7F].tolist() == [-6.0, 6.0]
 
 
 def test_a_decode_epilogue_longer_than_the_identity_is_refused(monkeypatch):
