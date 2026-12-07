@@ -34,9 +34,8 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.utils import is_hip, is_sm100_supported
+from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -49,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
+_device_sm = get_device_sm()
 
 
 def _use_amd_flydsl_mega_moe(a2a_backend: MoeA2ABackend) -> bool:
@@ -67,8 +67,8 @@ def _mega_moe_mma_type(experts) -> str:
     return "fp8xfp8" if experts.w13_weight.dtype == torch.float8_e4m3fn else "fp8xfp4"
 
 
-@functools.lru_cache(maxsize=1)
-def _mega_moe_max_num_sms() -> Optional[int]:
+@functools.lru_cache(maxsize=4)
+def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
     if _device_sm < 100:
         # The SM90 MegaMoE implementation does not use the whole-grid clustered
         # launch that needs a residency margin.
@@ -77,13 +77,15 @@ def _mega_moe_max_num_sms() -> Optional[int]:
     # Physical count, not deep_gemm.get_num_sms(): two-batch overlap and the DSA
     # indexer reconfigure that process-wide, so reserving on top would compound.
     num_sms = torch.cuda.get_device_properties(device="cuda").multi_processor_count
-    reserved_num_sms = max(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), 0)
+    reserved_num_sms = max(
+        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), min_reserved_num_sms, 0
+    )
     return max(2, num_sms - reserved_num_sms)
 
 
 @contextmanager
-def _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
-    max_num_sms = _mega_moe_max_num_sms()
+def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int = 0):
+    max_num_sms = _mega_moe_max_num_sms(min_reserved_num_sms)
     if max_num_sms is None:
         yield
         return
@@ -162,6 +164,9 @@ def _get_mega_moe_symm_buffer(
 ) -> SymmBuffer:
     import deep_gemm
 
+    # Allocate the symmetric buffer at the full (min_reserved_num_sms=0) SM budget
+    # so launching fp8_fp4_mega_moe with a lower active SM cap during CUDA graph
+    # capture reuses this buffer instead of triggering a fresh NVSHMEM allocation.
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         key = (
             id(group),
@@ -294,7 +299,8 @@ def forward_mega_moe(
     fused_shared = moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
         moe.alt_stream is not None
-        and (fused_shared or moe.num_fused_shared_experts == 0)
+        and not fused_shared
+        and moe.num_fused_shared_experts == 0
         and num_tokens > 0
         and get_is_capture_mode()
     )
@@ -572,8 +578,10 @@ def run_mega_routed_experts(
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
+    min_reserved_num_sms: int = 0,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
+    # min_reserved_num_sms: SMs to leave for kernels the caller overlaps on another stream.
     import deep_gemm
 
     from sglang.srt.runtime_context import get_parallel
@@ -723,7 +731,7 @@ def run_mega_routed_experts(
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
-    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms):
         deep_gemm.fp8_fp4_mega_moe(
             y,
             experts.mega_l1_weights,

@@ -7,7 +7,6 @@ import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz, scaled_fp8_quant
-from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmFp8MoeQuantInfo,
@@ -26,6 +25,10 @@ from sglang.srt.layers.quantization.fp8_utils import (
     can_use_xpu_fp8_moe,
     normalize_e4m3fn_to_e4m3fnuz,
 )
+from sglang.srt.layers.quantization.marlin_utils_fp8 import (
+    check_lora_marlin_fp8_moe_layer,
+    repack_moe_fp8_layer_for_marlin,
+)
 from sglang.srt.layers.quantization.utils import (
     all_close_1d,
     per_tensor_dequantize,
@@ -33,6 +36,7 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.utils import is_hip, is_sail, is_xpu
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -46,7 +50,7 @@ __all__ = ["CompressedTensorsW8A8Fp8MoE"]
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_sail = is_sail()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
@@ -87,6 +91,8 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 "For FP8 Fused MoE layer, we require either per tensor or "
                 "channelwise, dynamic per token quantization."
             )
+        # lora_marlin: the LoRA MoE runner serves the experts W8A16 from Marlin tiles.
+        self.use_marlin = get_moe_runner_backend().is_lora_marlin()
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -103,6 +109,11 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         **extra_weight_attrs,
     ):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+
+        if self.use_marlin:
+            check_lora_marlin_fp8_moe_layer(
+                params_dtype, with_bias=extra_weight_attrs.get("with_bias", False)
+            )
 
         params_dtype = torch.float8_e4m3fn
 
@@ -253,6 +264,18 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             layer.w2_input_scale = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module | FusedMoE) -> None:
+        if self.use_marlin:
+            # No activation scales or gate/up requant in W8A16: repack before any fold.
+            if self.weight_quant.strategy == QuantizationStrategy.TENSOR:
+                repack_moe_fp8_layer_for_marlin(layer, "tensor")
+            elif self.block_quant:
+                repack_moe_fp8_layer_for_marlin(
+                    layer, "block", block_n=self.weight_block_size[0]
+                )
+            else:
+                repack_moe_fp8_layer_for_marlin(layer, "channel")
+            return
+
         # Fp8 moe kernels require a single activation scale.
         # We take the max of all the scales in case they differ.
         if self.static_input_scales:
@@ -407,7 +430,8 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             or (_is_sail and moe_runner_backend.is_deep_gemm())
         ):
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
-        else:
+        elif not moe_runner_backend.is_lora():
+            # Under a lora_* runner the LoRA MoE runner owns the expert forward.
             raise ValueError(
                 "compressed-tensors FP8 MoE supports --moe-runner-backend auto, "
                 "aiter, triton, intel_xpu, flashinfer_trtllm and "
