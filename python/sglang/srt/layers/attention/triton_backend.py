@@ -38,6 +38,10 @@ from sglang.srt.layers.dcp import (
     create_triton_kv_indices_for_dcp_triton,
     get_dcp_lens,
 )
+from sglang.srt.layers.dp_attention import (
+    get_cuda_graph_max_batch_size,
+    get_eager_max_batch_size,
+)
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -98,6 +102,13 @@ def _mla_decode_kv_splits_cap(
     sm_cap = next_power_of_2(sm_count)
     ctx_cap = next_power_of_2(triton.cdiv(max_kv_len, _MLA_DECODE_MIN_BLOCK_KV))
     return max(base_max_kv_splits, min(sm_cap, ctx_cap))
+
+
+def _padded_max_bs(pool_size: int) -> int:
+    # Eager and CUDA-graph batches are padded past the pool size under MLP sync.
+    return max(
+        get_eager_max_batch_size(pool_size), get_cuda_graph_max_batch_size(pool_size)
+    )
 
 
 def _should_use_verify_shared_kv(model_config, topk, use_mla, use_verify_splitkv):
@@ -270,7 +281,7 @@ class TritonAttnBackend(AttentionBackend):
 
         # Parse args
         self.skip_prefill = skip_prefill
-        max_bs = model_runner.req_to_token_pool.size
+        max_bs = self.max_bs = _padded_max_bs(model_runner.req_to_token_pool.size)
         self.sliding_window_size = model_runner.sliding_window_size
         self.is_gfx950_m31_draft = self.verify_reads_window_kv_only = False
         if _is_hip:
@@ -2160,7 +2171,7 @@ class TritonAttnBackend(AttentionBackend):
                 sinks=sinks,
                 window_kv_offsets=window_kv_offsets,
                 xai_temperature_len=layer.xai_temperature_len,
-                max_bs=self.req_to_token_pool.size,
+                max_bs=self.max_bs,
                 **verify_options,
             )
         ):
@@ -2901,7 +2912,7 @@ class TritonMultiStepDraftBackend:
     ):
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
-        max_bs = model_runner.req_to_token_pool.size * self.topk
+        max_bs = _padded_max_bs(model_runner.req_to_token_pool.size) * self.topk
         self.kv_indptr = torch.zeros(
             (
                 self.speculative_num_steps,
