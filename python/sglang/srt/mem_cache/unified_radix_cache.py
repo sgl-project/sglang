@@ -1945,6 +1945,22 @@ class UnifiedRadixCache(BasePrefixCache):
                 last_node=last_node,
             )
 
+        if (
+            envs.SGLANG_LOG_MAMBA_PREFIX_MATCH.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_parallel().tp_rank == 0
+        ):
+            logger.info(
+                "Radix prefix insert rid=%s page_size=%d input_cache_len=%d "
+                "effective_cache_len=%d inserted_key_len=%d is_bigram=%s",
+                req.rid,
+                self.page_size,
+                len(token_ids),
+                effective_cache_len,
+                page_aligned_len,
+                radix_key.is_bigram,
+            )
+
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
