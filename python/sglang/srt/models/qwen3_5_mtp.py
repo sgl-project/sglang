@@ -23,6 +23,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
@@ -30,6 +31,7 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -40,16 +42,12 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.models.qwen3_5 import QWEN3_5_KV_SCALE_MAPPER, Qwen3_5ForCausalLM
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
-    get_model,
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils import get_bool_env_var, is_hip, is_npu
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
-
-_is_hip = is_hip()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 
 
 def _mtp_quant_config(quant_config):
@@ -125,11 +123,19 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
     def own_quant_config(hf_config, quant_config):
         return _mtp_quant_config(quant_config)
 
+    shared_experts_appended_by_layer = True
+
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         return Qwen3_5ForCausalLM.shared_experts_fusion_disable_reason(
             getattr(hf_config, "text_config", hf_config),
             _mtp_quant_config(quant_config),
+        )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return Qwen3_5ForCausalLM.num_fusable_shared_experts(
+            getattr(hf_config, "text_config", hf_config)
         )
 
     def __init__(
@@ -151,6 +157,8 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         self.config = config
         self.quant_config = quant_config
         self.pp_group = get_parallel().pp_group
+        # A fused shared expert is loaded into routed slot `num_experts`.
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
 
         RMSNorm_cls = GemmaRMSNorm
         self.pre_fc_norm_embedding = RMSNorm_cls(
@@ -230,7 +238,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         if (
             is_npu()
             and self.quant_config is None
-            and get_model().quantization is not None
+            and target_model_quantization() is not None
         ):
             # ascend mtp unquant
             exit_stack.enter_context(envs.SGLANG_DEEPEP_BF16_DISPATCH.override(True))
@@ -311,13 +319,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         # Params for MoE experts (non-fused/fused)
         num_experts = getattr(self.config, "num_experts", None)
         # A fused shared expert lives in routed slot `num_experts`.
-        num_fused_shared_experts = 0
-        if _use_aiter:
-            for module in self.modules():
-                fused = getattr(module, "num_fused_shared_experts", 0)
-                if fused:
-                    num_fused_shared_experts = fused
-                    break
+        num_fused_shared_experts = self.num_fused_shared_experts
         if num_experts is not None:
             expert_params_mapping = FusedMoE.make_expert_params_mapping(
                 ckpt_gate_proj_name="gate_proj",
@@ -413,11 +415,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 if name is None:
                     continue
 
-            if (
-                _use_aiter
-                and num_fused_shared_experts > 0
-                and "mlp.shared_expert." in name
-            ):
+            if num_fused_shared_experts > 0 and "mlp.shared_expert." in name:
                 # Map mlp.shared_expert.xx_proj to mlp.experts.{num_experts}.xx_proj
                 name = name.replace(
                     "mlp.shared_expert.",
