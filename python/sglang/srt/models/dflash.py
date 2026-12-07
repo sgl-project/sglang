@@ -1120,7 +1120,7 @@ _DRAFT_LAUNCH_AR = {}
 
 def _draft_launch_ar(device):
     """The launches' all-reduce buffers over the TP group (built on every rank together, at the first launch), or
-    None when the group's ranks are one process (the single-GPU tier: its collectives pass a rank's partial
+    None when the group's ranks are one process (single-GPU tests: its collectives pass a rank's partial
     through, and so do the launches)."""
     import torch.distributed as dist
     from sgl_amd_mono.ergo.gfx950 import draft_layer as DL

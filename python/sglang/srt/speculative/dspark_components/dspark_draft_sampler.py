@@ -403,7 +403,7 @@ def _markov_chain_applies(model, gamma: int) -> bool:
 
 def _build_markov_chain(model, device) -> _ChainLaunch:
     """The rank's chain launches: its vocab shard of markov_w2 and the peer buffers over the TP group (one rank when
-    the group's ranks are one process: the single-GPU tier)."""
+    the group's ranks are one process: single-GPU tests)."""
     import torch.distributed as dist
     from sgl_amd_mono.ergo.gfx950 import markov_chain as MC
 

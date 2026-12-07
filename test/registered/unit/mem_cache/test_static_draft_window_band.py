@@ -579,7 +579,7 @@ def _band_tree(*, band_rows=_TREE_POOL, pool=_TREE_POOL):
 
 
 class TestBandSlotInTheTree(CustomTestCase):
-    """Test-plan items 2 (gating) and 6 (floor)."""
+    """A band's slot in the tree: its gating and floor."""
 
     def setUp(self):
         self.cache, self.allocator = _band_tree()
@@ -703,7 +703,7 @@ class TestBandSlotInTheTree(CustomTestCase):
 
 
 class TestBandAdmission(CustomTestCase):
-    """Test-plan item 7: each band is admitted against its own rows."""
+    """Each band is admitted against its own rows."""
 
     def setUp(self):
         self.cache, self.allocator = _band_tree()

@@ -6,10 +6,10 @@ run both all-reduces of their layers; the layers outside them (layer 0, the last
 boundary kernels included.
 
 Launch L runs layer L-1's routes (every workgroup, from layer L-1's router logits), routed experts, shared down and
-route sum, layer L-1's MoE out-norm with layer L's attention norm, then layer L's attention, block norm and lowb's MoE
+route sum, layer L-1's MoE out-norm with layer L's attention norm, then layer L's attention, block norm and the MoE
 front (router logits and shared-up rows: ``sgl_amd_mono.ergo.gfx950.layer``'s span). At 3 to 8 requests (21 to
-56 rows, the launches' wide layout) the routed experts run between the launches instead, on moe's experts kernel
-(``ergo_decode_experts``, as int-v2 runs them) over the routes launch L-1's front sorted (its row owners route from
+56 rows, the launches' wide layout) the routed experts run between the launches instead, on the MoE experts kernel
+(``ergo_decode_experts``) over the routes launch L-1's front sorted (its row owners route from
 the logits): launch L starts with layer L-1's route sum and shared down from that kernel's outputs. The dense layer 0
 runs on the model's own forward. The first launch (layer 1, or a window's first sliding-window layer) starts without the MoE
 tail: the model's input stream and attention input go in instead. A global layer launches only after a launched
@@ -17,9 +17,9 @@ layer. Before a layer that is not launched, and after the window's last layer, t
 model's own path (its FFN parts and the out-norm kernel): a launched layer's FFN thus runs in the next launch, or in
 that close.
 
-All-reduces: at TP 4 on 4 processes the launches run both all-reduces in the launch on ar-glue's stages (``ArStages``,
+All-reduces: at TP 4 on 4 processes the launches run both all-reduces in the launch on its AR stages (``ArStages``,
 one a device; its epoch advances once a step, at the step's start, a captured add in a graph), and a close sums its
-MoE parts with the attention TP group's all-reduce. On one GPU standing in for a TP 4 rank (the single-GPU tier: its
+MoE parts with the attention TP group's all-reduce. On one GPU standing in for a TP 4 rank (single-GPU tests: its
 groups' collectives pass this rank's partial through), the launches pass their partials through too. The MoE stages
 route this rank's experts (the AR stages' rank; on one GPU, rank 0's).
 
@@ -32,7 +32,7 @@ tags tell its launches apart: they grow from launch to launch of one kind, while
 live until the next launch or close reads them. The FFN input rows sit in the launch state's one buffer: launch L+1's
 experts load them before any workgroup passes the out-norm, so before a block norm on that state overwrites them.
 
-``layer_routes(layer, rows, routes)``: a tier that forces routes replaces it (module attribute) with one that returns
+``layer_routes(layer, rows, routes)``: a test that forces routes replaces it (module attribute) with one that returns
 its tables in the same format; a launch's MoE stages (sliding-window or global) then read that table instead of
 routing from the logits.
 """
@@ -65,7 +65,7 @@ def layer_routes(layer: int, rows: int, routes: dict) -> dict:
 
 def colocate_front_weights(ffn) -> None:
     """The MoE layer's router gate right after its shared-up weight in one allocation (both parameters become views of
-    it; values unchanged), so lowb's front reaches this rank's shared-up slice and the gate through one buffer
+    it; values unchanged), so the low-batch front reaches this rank's shared-up slice and the gate through one buffer
     descriptor. Before any graph is captured: it moves both weights."""
     up, gate = ffn.shared_up_proj.weight, ffn.gate_kernel
     assert up.dtype == gate.dtype == torch.bfloat16 and up.shape[1] == gate.shape[1]
@@ -82,7 +82,7 @@ def is_swa(block) -> bool:
 
 def launches_ffn(ffn) -> bool:
     """Whether a MoE layer's FFN has the shapes the launches are built for: gfx950 (256 CUs), attention TP 4 with the
-    shared expert sharded over it and lowb's front and MoE stages' expert and slice shapes."""
+    shared expert sharded over it and the low-batch front and MoE stages' expert and slice shapes."""
     from sgl_amd_mono.ergo.gfx950 import moe_stream as em
     from sglang.srt.utils import is_gfx95_supported, is_hip
 
@@ -168,7 +168,7 @@ class LayerRun:
                 gate=ffn.gate_kernel,
                 bias=ffn.router_bias,
                 shared_up=shared_up,
-                # lowb's front: router logits out, routed by the next launch's every workgroup
+                # the low-batch front: router logits out, routed by the next launch's every workgroup
                 lowb=True,
                 scale=ffn.routed_scaling_factor,
                 num_local=ffn.end_local_expert_id - ffn.first_local_expert_id,
@@ -180,8 +180,8 @@ class LayerRun:
 
     def _moe(self, block, fouts, swa: bool) -> dict:
         """Layer ``block``'s MoE stages' inputs in a sliding-window (``swa``) or global launch: its FFN input rows, weights, shared-up rows and routes: its router
-        logits and bias, from which the stages route into ``route_out``, or a ``layer_routes`` table when the tier
-        hands one back (forced routes). In the wide layout: its routed experts run here, on moe's experts kernel over
+        logits and bias, from which the stages route into ``route_out``, or a ``layer_routes`` table when a test
+        hands one back (forced routes). In the wide layout: its routed experts run here, on the MoE experts kernel over
         the routes its launch's front sorted (or the forced table), and the inputs are that kernel's outputs with the
         routes, the shared-up rows and the shared down weight."""
         from sgl_amd_mono.ergo.gfx950 import moe_stream as em
@@ -352,7 +352,7 @@ _ARS = {}
 
 
 def ar_stages(device: torch.device):
-    """The device's ``ArStages`` (ar-glue's in-launch all-reduces over the attention TP group, built on first use, on
+    """The device's ``ArStages`` (the in-launch all-reduces over the attention TP group, built on first use, on
     every rank together) when the group's ranks are real processes, else None (one GPU standing in for a rank)."""
     import torch.distributed as dist
 
