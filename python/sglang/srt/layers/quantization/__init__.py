@@ -3,8 +3,9 @@
 # Adapted from https://raw.githubusercontent.com/vllm-project/vllm/v0.5.5/vllm/model_executor/layers/quantization/__init__.py
 from __future__ import annotations
 
-from typing import Dict, Type
+from typing import Any, Dict, Optional, Type
 
+import sglang.srt.platforms as _platforms
 from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
 from sglang.srt.layers.quantization.awq import (
     AWQConfig,
@@ -47,7 +48,6 @@ from sglang.srt.layers.quantization.quark_int4fp8_moe import QuarkInt4Fp8Config
 from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config
 from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8Config
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
-from sglang.srt.platforms import current_platform
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
@@ -171,9 +171,45 @@ CPU_QUANTIZATION_METHODS = {
 
 QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
 
+# Exposed via module ``__getattr__`` (matching ``sglang.srt.platforms``) so
+# ``quantization.current_platform`` is always a live ``SRTPlatform`` instance
+# for attribute reads and method-level patches, while patches on either
+# ``sglang.srt.platforms.current_platform`` or
+# ``sglang.srt.layers.quantization.current_platform`` take effect dynamically.
+current_platform: Any
+
+
+def _active_platform() -> Any:
+    if "current_platform" in globals():
+        return globals()["current_platform"]
+    return _platforms.current_platform
+
+
+def __getattr__(name: str) -> Any:
+    if name == "current_platform":
+        return _platforms.current_platform
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def get_platform_quantization_config(
+    quantization: str,
+) -> Optional[Type[QuantizationConfig]]:
+    """Ask the active platform for a quantization config class, or None to defer."""
+    if not quantization:
+        return None
+    normalized = quantization.lower()
+    if normalized == "unquant":
+        return None
+    return _active_platform().get_quantization_config(normalized)
+
 
 def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
-    if quantization not in QUANTIZATION_METHODS:
+    normalized = quantization.lower()
+    config = get_platform_quantization_config(normalized)
+    if config is not None:
+        return config
+
+    if normalized not in QUANTIZATION_METHODS:
         raise ValueError(
             f"Invalid quantization method: {quantization}. "
             f"Available methods: {list(QUANTIZATION_METHODS.keys())}"
@@ -181,19 +217,12 @@ def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
     from sglang.srt.utils import is_cpu
 
     if is_cpu() and cpu_has_amx_support():
-        if quantization not in CPU_QUANTIZATION_METHODS:
+        if normalized not in CPU_QUANTIZATION_METHODS:
             raise ValueError(
                 f"Invalid quantization method on CPU: {quantization}. "
                 f"Available methods on CPU: {list(CPU_QUANTIZATION_METHODS.keys())}"
             )
         else:
-            return CPU_QUANTIZATION_METHODS[quantization]
+            return CPU_QUANTIZATION_METHODS[normalized]
 
-    if current_platform.is_out_of_tree():
-        config = current_platform.get_quantization_config(quantization)
-
-        # If the platform has a quantization config, use it else use the default
-        if config is not None:
-            return config
-
-    return QUANTIZATION_METHODS[quantization]
+    return QUANTIZATION_METHODS[normalized]
