@@ -1,12 +1,10 @@
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
-from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
-import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 from prometheus_client import CollectorRegistry
@@ -15,6 +13,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 import sglang.multimodal_gen.runtime.layers.linear as linear
 from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
+from sglang.multimodal_gen.runtime.distributed import group_coordinator, parallel_state
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
 from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
@@ -30,6 +29,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.peft_adapter import (
     load_peft_config,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
+from sglang.multimodal_gen.runtime.pipelines_core.lora.request_adapters import (
+    RequestLoRARegistry,
+)
+from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
 from sglang.multimodal_gen.runtime.post_training.weights_updater import WeightsUpdater
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_lora
 from sglang.srt.layers import amx_utils
@@ -71,6 +74,7 @@ def _make_pipeline(layer: BaseLayerWithLoRA) -> _TestLoRAPipeline:
     pipeline.lora_layers_transformer_2 = {}
     pipeline.lora_layers_critic = {}
     pipeline.is_lora_merged = {}
+    pipeline._request_registry = RequestLoRARegistry({}, capacity=8)
 
     pipeline.lora_adapters["adapter"]["linear.lora_A"] = torch.ones(1, 2)
     pipeline.lora_adapters["adapter"]["linear.lora_B"] = torch.ones(2, 1)
@@ -707,13 +711,15 @@ def test_lora_alpha_override_updates_cached_adapter_scale():
 
 
 def _rank0_download_fails(rank, init_method):
-    dist.init_process_group(
-        "gloo",
-        rank=rank,
-        world_size=2,
-        init_method=init_method,
-        timeout=timedelta(seconds=30),
-    )
+    with patch.object(group_coordinator, "current_platform", CpuPlatform()):
+        parallel_state.init_distributed_environment(
+            world_size=2,
+            rank=rank,
+            local_rank=rank,
+            distributed_init_method=init_method,
+            backend="gloo",
+            timeout=30,
+        )
     try:
         pipeline = _make_pipeline(_make_layer())
         pipeline.server_args.lora_path = None
@@ -730,7 +736,7 @@ def _rank0_download_fails(rank, init_method):
         ):
             pipeline.load_lora_adapter("org/typo", "typo", rank=rank)
     finally:
-        dist.destroy_process_group()
+        parallel_state.destroy_distributed_environment()
 
 
 def test_rank0_download_failure_raises_on_every_rank(tmp_path):
