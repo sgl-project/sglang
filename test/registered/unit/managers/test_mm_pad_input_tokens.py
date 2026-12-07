@@ -2,6 +2,7 @@
 
 import unittest
 from array import array
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 
@@ -23,6 +24,22 @@ IMAGE_TOKEN_ID = 9
 
 
 class TestMultimodalTokensPadding(CustomTestCase):
+    def test_llava_image_offsets_survive_session_append_and_branch(self):
+        # LLaVA records the position of each padded image in the current turn.
+        parent = MultimodalInputs(mm_items=[], image_pad_len=[4])
+        parent.image_offsets = [3]
+        SessionController.adjust_mm_offsets(60, parent)
+        self.assertEqual(parent.image_offsets, [63])
+
+        appended = MultimodalInputs(mm_items=[], image_pad_len=[2, 4])
+        appended.image_offsets = [0, 3]
+        SessionController.adjust_mm_offsets(70, appended)
+        branch = replace(parent)
+        branch.merge(appended)
+        self.assertEqual(branch.image_offsets, [63, 70, 73])
+        self.assertEqual(branch.image_pad_len, [4, 2, 4])
+        self.assertEqual(parent.image_offsets, [63])
+
     def test_appended_turn_preserves_saved_image_keys(self):
         # Branch twice from A, first with B and then with A. The tokens and
         # feature positions must agree with one-shot padding on both branches.

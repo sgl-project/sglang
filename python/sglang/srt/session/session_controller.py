@@ -479,6 +479,10 @@ class SessionController:
     def adjust_mm_offsets(prefix_len: int, image_inputs):
         # Padding runs in turn-local coordinates. Publish absolute positions
         # only after it finishes, including starts recorded by token-pair models.
+        if image_inputs.image_offsets:
+            image_inputs.image_offsets = [
+                x + prefix_len for x in image_inputs.image_offsets
+            ]
         if getattr(image_inputs, "data_offsets", None):
             image_inputs.data_offsets = [
                 x + prefix_len for x in image_inputs.data_offsets
