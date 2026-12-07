@@ -2378,6 +2378,33 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 else:
                     self.assertEqual(_deterministic_rocm_rccl_check(view), {})
 
+    def test_deterministic_bf16_moe_leaves_flashinfer_trtllm(self):
+        """An auto-picked BF16 flashinfer_trtllm MoE becomes triton; an explicit one is refused."""
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_moe_runner_backend
+
+        def view(*, raw="auto", resolved="flashinfer_trtllm", det=True, quant=None):
+            return ResolvedView(
+                SimpleNamespace(
+                    enable_deterministic_inference=det,
+                    quantization=quant,
+                    moe_runner_backend=raw,
+                ),
+                overlay={"moe_runner_backend": resolved},
+            )
+
+        self.assertEqual(
+            _deterministic_moe_runner_backend(view()), {"moe_runner_backend": "triton"}
+        )
+        self.assertRaises(
+            ValueError,
+            _deterministic_moe_runner_backend,
+            view(raw="flashinfer_trtllm"),
+        )
+        self.assertEqual(_deterministic_moe_runner_backend(view(det=False)), {})
+        self.assertEqual(_deterministic_moe_runner_backend(view(quant="fp8")), {})
+        self.assertEqual(_deterministic_moe_runner_backend(view(resolved="triton")), {})
+
     def test_dllm_forces_flashinfer_with_cuda_graph(self):
         # CUDA path: cuda graph enabled by default -> dllm forces flashinfer.
         # A real dllm arch: the page pass now runs regardless of the radix
