@@ -1587,12 +1587,16 @@ def _attention_backend_fa3_fp8_fallback(view: Any) -> dict:
 
 @register_post_process
 def _fa4_page_constraint(view: Any) -> dict:
+    # FA4 reads any page size: page_size == 128 (its n-block) takes the TMA
+    # paged-KV path, other sizes the cp.async path, a few percent slower. So
+    # 128 is forced only where FA4 owns the cache layout: every phase runs fa4,
+    # or the MXFP8 cache, whose interleaved scales need 128. With fa4 on one
+    # phase only, the other phase's backend keeps its page size (trtllm-gen has
+    # no page-128 decode kernel at head_dim 512, for example).
+    backends = set(attention_backends_of(view))
     if (
-        (
-            view.attention_backend == "fa4"
-            or view.decode_attention_backend == "fa4"
-            or view.prefill_attention_backend == "fa4"
-        )
+        "fa4" in backends
+        and (backends == {"fa4"} or view.kv_cache_dtype == "mxfp8")
         and not use_mla_backend(view)
         and get_platform().is_sm100
         # EAGLE topk>1 spec runs the two-pass page-tree cascade, which the FA4
@@ -1606,7 +1610,7 @@ def _fa4_page_constraint(view: Any) -> dict:
         ):
             return {"page_size": 1}
         logger.warning(
-            f"FA4 backend only supports page size 128 for non-MLA model architectures, changing page_size from {view.page_size} to 128."
+            f"FA4 backend uses page size 128 for non-MLA model architectures, changing page_size from {view.page_size} to 128."
         )
         return {"page_size": 128}
     return {}
