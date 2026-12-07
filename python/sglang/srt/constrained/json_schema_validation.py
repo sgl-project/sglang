@@ -113,22 +113,25 @@ def _iter_subschemas(
             yield from _iter_subschemas(child, f"{pointer}/{keyword}")
         elif keyword == "items" and isinstance(child, list):
             for index, item in enumerate(child):
-                yield from _iter_subschemas(item, f"{pointer}/{keyword}/{index}")
+                if isinstance(item, dict):
+                    yield from _iter_subschemas(item, f"{pointer}/{keyword}/{index}")
 
     for keyword in _SUBSCHEMA_ARRAY_KEYWORDS:
         children = schema.get(keyword)
         if isinstance(children, list):
             for index, child in enumerate(children):
-                yield from _iter_subschemas(child, f"{pointer}/{keyword}/{index}")
+                if isinstance(child, dict):
+                    yield from _iter_subschemas(child, f"{pointer}/{keyword}/{index}")
 
     for keyword in _SUBSCHEMA_MAP_KEYWORDS:
         children = schema.get(keyword)
         if isinstance(children, dict):
             for name, child in children.items():
-                escaped_name = _escape_json_pointer(name)
-                yield from _iter_subschemas(
-                    child, f"{pointer}/{keyword}/{escaped_name}"
-                )
+                if isinstance(child, dict):
+                    escaped_name = _escape_json_pointer(name)
+                    yield from _iter_subschemas(
+                        child, f"{pointer}/{keyword}/{escaped_name}"
+                    )
 
     dependencies = schema.get("dependencies")
     if isinstance(dependencies, dict):

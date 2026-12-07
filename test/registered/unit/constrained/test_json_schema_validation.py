@@ -122,8 +122,9 @@ class TestXGrammarJSONSchemaValidation(unittest.TestCase):
             "additionalItems": {"uniqueItems": True},
             "allOf": [{"not": {}}],
             "anyOf": [{"contains": {}}],
-            "$defs": {"a": {"multipleOf": 3}},
-            "properties": {"b": {"uniqueItems": True}},
+            "$defs": {"a": {"multipleOf": 3}, "bool_def": True},
+            "properties": {"b": {"uniqueItems": True}, "flag": False},
+            "prefixItems": [True],
             "dependencies": {"b": False, "a": {"multipleOf": 4}},
         }
         pointers = [pointer for _, pointer in _iter_subschemas(schema)]
@@ -142,10 +143,12 @@ class TestXGrammarJSONSchemaValidation(unittest.TestCase):
                 "#/dependencies/a",
             ],
         )
-        with self.assertRaisesRegex(
-            UnsupportedJSONSchemaFeature, "#/additionalItems"
-        ):
+        with self.assertRaisesRegex(UnsupportedJSONSchemaFeature, "#/additionalItems"):
             validate_xgrammar_json_schema(schema)
+        with self.assertRaisesRegex(UnsupportedJSONSchemaFeature, "#/additionalItems"):
+            validate_outlines_json_schema(
+                {"additionalItems": {"minimum": 0}, "items": {"maximum": 10}}
+            )
 
 
 class TestOutlinesJSONSchemaValidation(unittest.TestCase):
