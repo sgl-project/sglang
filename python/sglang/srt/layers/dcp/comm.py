@@ -21,6 +21,7 @@ PR #25090 vs #14194):
 """
 
 import logging
+import os
 from typing import Optional
 
 import torch
@@ -162,6 +163,159 @@ def cp_lse_ag_out_rs_mla_npu(
     return merged.view(batch_size, local_heads, head_dim).to(cp_attn_out.dtype)
 
 
+class DirectDCPKVGatherWorkspace:
+    def __init__(self, group: GroupCoordinator, max_gathered_tokens: int, token_dim: int):
+        import torch.distributed._symmetric_memory as symm_mem
+
+        torch.ops.load_library(os.environ["SGLANG_DCP_DIRECT_KV_GATHER_LIB"])
+        self.group = group
+        self.world_size = group.world_size
+        self.rank = group.rank_in_group
+        self.max_gathered_tokens = max_gathered_tokens
+        self.epoch = torch.zeros(1, dtype=torch.int64, device=group.device)
+        self._allocations = []
+        self.received_kv, self.kv_multicast_ptr = self._allocate(
+            (2, max_gathered_tokens, token_dim), torch.float8_e4m3fn, symm_mem
+        )
+        self.received_signal, self.signal_multicast_ptr = self._allocate(
+            (2, self.world_size), torch.int32, symm_mem
+        )
+        self.completion = self.received_signal.new_zeros(2)
+        if not self.kv_multicast_ptr or not self.signal_multicast_ptr:
+            raise RuntimeError("Direct DCP KV gather requires NVLS multicast")
+        torch.cuda.synchronize(group.device)
+
+    def _allocate(self, shape, dtype, symm_mem):
+        storage = symm_mem.empty(shape, dtype=dtype, device=self.group.device)
+        storage.zero_()
+        torch.cuda.synchronize(self.group.device)
+        handle = symm_mem.rendezvous(storage, self.group.device_group.group_name)
+        handle.barrier()
+        views = [
+            handle.get_buffer(peer, list(shape), dtype, 0)
+            for peer in range(self.world_size)
+        ]
+        self._allocations.append((storage, handle, views))
+        return storage, handle.multicast_ptr
+
+    def gather(self, gathered_kv: torch.Tensor, local_kv: torch.Tensor) -> None:
+        torch.ops._C.direct_dcp_kv_gather(
+            local_kv,
+            self.received_kv,
+            self.received_signal,
+            self.completion,
+            self.epoch,
+            gathered_kv,
+            self.world_size,
+            self.rank,
+            self.max_gathered_tokens,
+            self.kv_multicast_ptr,
+            self.signal_multicast_ptr,
+        )
+
+
+_DIRECT_KV_GATHER = None
+
+
+def init_direct_dcp_kv_gather(max_gathered_tokens: int, token_dim: int) -> None:
+    global _DIRECT_KV_GATHER
+    if os.environ.get("SGLANG_DCP_DIRECT_KV_GATHER") != "1":
+        return
+    assert _DIRECT_KV_GATHER is None
+    _DIRECT_KV_GATHER = DirectDCPKVGatherWorkspace(
+        get_parallel().dcp_group, max_gathered_tokens, token_dim
+    )
+
+
+class DirectDCPQGatherWorkspace:
+    def __init__(self, group: GroupCoordinator, max_num_tokens: int, heads_per_rank: int, head_dim: int):
+        import torch.distributed._symmetric_memory as symm_mem
+
+        torch.ops.load_library(os.environ["SGLANG_DCP_DIRECT_Q_GATHER_LIB"])
+        self.group = group
+        self.world_size = group.world_size
+        self.rank = group.rank_in_group
+        self.max_num_tokens = max_num_tokens
+        self.heads_per_rank = heads_per_rank
+        self.gathered_num_heads = self.world_size * heads_per_rank
+        self.head_dim = head_dim
+        self.epoch = torch.zeros(1, dtype=torch.int64, device=group.device)
+        self._allocations = []
+        self.final_query, self.query_multicast_ptr = self._allocate(
+            (max_num_tokens, self.gathered_num_heads, head_dim),
+            torch.float8_e4m3fn,
+            symm_mem,
+        )
+        self.received_signal, self.signal_multicast_ptr = self._allocate(
+            (2, self.world_size), torch.int32, symm_mem
+        )
+        self.completion = self.received_signal.new_zeros(1)
+        if not self.query_multicast_ptr or not self.signal_multicast_ptr:
+            raise RuntimeError("Direct DCP Q gather requires NVLS multicast")
+        torch.cuda.synchronize(group.device)
+
+    def _allocate(self, shape, dtype, symm_mem):
+        storage = symm_mem.empty(shape, dtype=dtype, device=self.group.device)
+        storage.zero_()
+        torch.cuda.synchronize(self.group.device)
+        handle = symm_mem.rendezvous(storage, self.group.device_group.group_name)
+        handle.barrier()
+        views = [
+            handle.get_buffer(peer, list(shape), dtype, 0)
+            for peer in range(self.world_size)
+        ]
+        self._allocations.append((storage, handle, views))
+        return storage, handle.multicast_ptr
+
+    def gather(self, local_query: torch.Tensor) -> torch.Tensor:
+        num_tokens = local_query.shape[0]
+        if local_query.shape[1] == self.gathered_num_heads:
+            return local_query.contiguous()
+        if local_query.shape[1] != self.heads_per_rank:
+            raise ValueError(
+                f"Direct DCP Q gather expected {self.heads_per_rank} local heads, "
+                f"got shape {tuple(local_query.shape)}"
+            )
+        output = torch.as_strided(
+            self.final_query,
+            size=(num_tokens, self.gathered_num_heads, self.head_dim),
+            stride=(self.gathered_num_heads * self.head_dim, self.head_dim, 1),
+        )
+        torch.ops._C.direct_dcp_q_gather(
+            local_query.contiguous(),
+            output,
+            self.received_signal,
+            self.completion,
+            self.epoch,
+            self.world_size,
+            self.rank,
+            self.max_num_tokens,
+            self.gathered_num_heads,
+            self.query_multicast_ptr,
+            self.signal_multicast_ptr,
+        )
+        return output
+
+
+_DIRECT_Q_GATHER = None
+
+
+def init_direct_dcp_q_gather(max_num_tokens: int, heads_per_rank: int, head_dim: int) -> None:
+    global _DIRECT_Q_GATHER
+    if os.environ.get("SGLANG_DCP_DIRECT_Q_GATHER") != "1":
+        return
+    assert _DIRECT_Q_GATHER is None
+    _DIRECT_Q_GATHER = DirectDCPQGatherWorkspace(
+        get_parallel().dcp_group, max_num_tokens, heads_per_rank, head_dim
+    )
+
+
+def direct_dcp_q_gather(local_query: torch.Tensor) -> torch.Tensor:
+    if _DIRECT_Q_GATHER is None or local_query.shape[0] > _DIRECT_Q_GATHER.max_num_tokens:
+        return get_parallel().dcp_group.all_gather(local_query, dim=1)
+    return _DIRECT_Q_GATHER.gather(local_query)
+
+
 def _all_gather_dcp_kv_cache(kv_a: torch.Tensor):
     parallel = get_parallel()
     dcp_world_size = parallel.dcp_size
@@ -169,6 +323,21 @@ def _all_gather_dcp_kv_cache(kv_a: torch.Tensor):
     gathered_kv_a = kv_a.new_empty(
         (kv_a.shape[0] * dcp_world_size, *kv_a.shape[1:]),
     )
+    if (
+        _DIRECT_KV_GATHER is not None
+        and kv_a.dtype == torch.uint8
+        and gathered_kv_a.shape[0] <= _DIRECT_KV_GATHER.max_gathered_tokens
+        and kv_a.shape[-1] % 16 == 0
+    ):
+        _DIRECT_KV_GATHER.gather(
+            gathered_kv_a.view(torch.float8_e4m3fn),
+            kv_a.contiguous().view(torch.float8_e4m3fn),
+        )
+        return (
+            gathered_kv_a.reshape((dcp_world_size,) + kv_a.shape)
+            .transpose(0, 1)
+            .reshape(-1, *kv_a.shape[1:])
+        )
     # pynccl has no fp8 dtype; all-gather is a byte copy, so transport an fp8 KV
     # cache as raw bytes via a uint8 view (works with --kv-cache-dtype fp8_*).
     if kv_a.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):

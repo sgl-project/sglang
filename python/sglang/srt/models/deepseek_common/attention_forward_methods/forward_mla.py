@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -13,6 +14,9 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa.dsa_prefill_attn_graph import (
+    select_bcg_mla_bmm_then_attention,
+)
 from sglang.srt.layers.attention.dsa.utils import is_graph_dsa_split_op_surface
 from sglang.srt.layers.attention.dsa_backend import (
     prepare_kv_for_attention,
@@ -162,6 +166,22 @@ def _apply_attention_output_gate(module, attn_output, gate):
 
 
 def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_indices):
+    gate_hidden = getattr(module, "_gate_hidden_states", None)
+    gate_rows = (
+        attention_output_gate.shape[0]
+        if attention_output_gate is not None
+        else gate_hidden.shape[0]
+        if isinstance(gate_hidden, torch.Tensor)
+        else attn_bmm_output.shape[0]
+    )
+    if (
+        os.environ.get("SGLANG_DCP_DIRECT_Q_GATHER") == "1"
+        and attn_bmm_output.shape[0] < gate_rows
+    ):
+        pad_rows = gate_rows - attn_bmm_output.shape[0]
+        attn_bmm_output = torch.cat(
+            [attn_bmm_output, attn_bmm_output.new_zeros(pad_rows, *attn_bmm_output.shape[1:])]
+        )
     if attention_output_gate is not None:
         attn_bmm_output = _apply_attention_output_gate(
             module, attn_bmm_output, attention_output_gate
@@ -201,6 +221,11 @@ class DeepseekMLAForwardMixin:
             or mode.is_draft_extend_v2()
             # K3.1's sharded DSA prefill attends over the gathered KV instead
             or (self.use_dsa and mode.is_extend() and not dsa_shards_index_k())
+            or (
+                self.use_dsa
+                and mode.is_extend_without_speculative()
+                and os.environ.get("SGLANG_DCP_DIRECT_Q_GATHER") == "1"
+            )
         )
 
     def is_dcp_q_replicate_phase(
@@ -823,7 +848,10 @@ class DeepseekMLAForwardMixin:
         # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
         if self.dcp_size > 1:
             if self.is_dcp_mla_decode_phase(forward_batch):
-                if not q_replicate_active:
+                if not q_replicate_active and not (
+                    forward_batch.forward_mode.is_extend_without_speculative()
+                    and os.environ.get("SGLANG_DCP_DIRECT_Q_GATHER") == "1"
+                ):
                     q_nope_out, q_pe = all_gather_q_for_mla_decode(
                         q_nope_out=q_nope_out,
                         q_pe=q_pe,
@@ -891,7 +919,7 @@ class DeepseekMLAForwardMixin:
                     llama_4_scaling=llama_4_scaling,
                 )
             if fusion_plan is not None:
-                self._eager_bmm_attention(
+                bmm_args = (
                     fusion_plan.q_nope_t,
                     self.w_kc,
                     fusion_plan.q_nope_out_buf,
@@ -899,16 +927,35 @@ class DeepseekMLAForwardMixin:
                     k_nope,
                     fusion_plan.attn_output_buf,
                     save_kv_cache,
-                    q_pe,
-                    k_pe,
+                )
+                bmm_kwargs = dict(
                     cos_sin_cache=extra_args.get("cos_sin_cache"),
                     is_neox=extra_args.get("is_neox"),
                     llama_4_scaling=extra_args.get("llama_4_scaling"),
                     topk_indices=topk_indices,
                 )
+                if is_in_breakable_cuda_graph():
+                    # SGLANG_OPT_DSA_PREFILL_CG: the captured lane, when armed
+                    # for this capture, takes layer_id after save_kv_cache;
+                    # otherwise this resolves to the upstream eager break.
+                    eager_break = self._eager_bmm_attention
+
+                    def _eager_break_with_layer_id(*args, **kwargs):
+                        eager_break(*args[:7], *args[8:], **kwargs)
+
+                    select_bcg_mla_bmm_then_attention(_eager_break_with_layer_id)(
+                        *bmm_args, self.layer_id, q_pe, k_pe, **bmm_kwargs
+                    )
+                else:
+                    self._eager_bmm_attention(*bmm_args, q_pe, k_pe, **bmm_kwargs)
                 attn_output = fusion_plan.attn_output_buf
             elif self.is_dcp_mla_decode_phase(forward_batch):
                 # set return_lse=True to correct attn_output
+                if (
+                    forward_batch.forward_mode.is_extend_without_speculative()
+                    and os.environ.get("SGLANG_DCP_DIRECT_Q_GATHER") == "1"
+                ):
+                    forward_batch.mha_return_lse = True
                 attn_output, lse = self.attn_mqa_for_dcp_decode(
                     q_nope_out,
                     k_nope,

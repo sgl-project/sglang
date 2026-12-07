@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import os
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
@@ -137,6 +138,10 @@ class RadixAttention(nn.Module):
             and is_in_prefill_graph_scope()
             and forward_batch.forward_mode.is_extend()
             and (breakable_cg or full_cg)
+            and not (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and os.environ.get("SGLANG_DCP_DIRECT_Q_GATHER") == "1"
+            )
         )
         if use_eager_attention:
             is_sparse = kwargs.get("idx_q") is not None

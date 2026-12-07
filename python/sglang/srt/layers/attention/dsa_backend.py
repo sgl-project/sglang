@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -83,6 +84,10 @@ from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetad
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
     DSAMetadataManagementMixin,
 )
+from sglang.srt.layers.attention.dsa.dsa_prefill_attn_graph import (
+    DSAPrefillAttnGraph,
+    dsa_prefill_attn_graph_ineligible_reason,
+)
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
@@ -115,6 +120,11 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.dcp.comm import (
+    direct_dcp_q_gather,
+    init_direct_dcp_kv_gather,
+    init_direct_dcp_q_gather,
+)
 from sglang.srt.layers.dcp.layout import (
     dsa_shards_index_k,
     filter_dcp_local_chunk_kv_indices,
@@ -892,6 +902,12 @@ class DeepseekSparseAttnBackend(
                 self.speculative_num_draft_tokens or 1, 1
             )
             init_dcp_candidate_all_gather(max_rows, self.dsa_index_topk)
+            init_direct_dcp_kv_gather(1048576, self.kv_cache_dim)
+            init_direct_dcp_q_gather(
+                16384,
+                self.local_num_q_heads,
+                self.kv_lora_rank + self.qk_rope_head_dim,
+            )
             if not get_exec().features.enable_return_indexer_topk:
                 init_dcp_topk_merge(max_rows, self.dsa_index_topk)
 
@@ -1009,6 +1025,7 @@ class DeepseekSparseAttnBackend(
             )
         else:
             self.workspace_buffer = None
+        self._init_dsa_prefill_attn_graph(model_runner)
 
     def _make_aiter_dsa_decode_metadata_buffer(
         self,
@@ -2438,6 +2455,81 @@ class DeepseekSparseAttnBackend(
         )
 
         self.forward_metadata = metadata
+
+    # ----- SGLANG_OPT_DSA_PREFILL_CG: captured sparse prefill attention -----
+
+    def _init_dsa_prefill_attn_graph(self, model_runner: ModelRunner) -> None:
+        reason = dsa_prefill_attn_graph_ineligible_reason(
+            enabled=envs.SGLANG_OPT_DSA_PREFILL_CG.get(),
+            is_cuda=is_cuda(),
+            is_draft_worker=model_runner.is_draft_worker,
+            prefill_impl=self.dsa_prefill_impl,
+            has_trtllm_workspace=self._multi_ctas_kv_counter_buffer is not None,
+            kv_cache_dtype=self.kv_cache_dtype,
+            use_fused_topk=self.use_fused_topk,
+            index_kpool=self.dsa_index_kpool,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            prefill_cp=is_dsa_enable_prefill_cp(),
+            dcp=get_parallel().dcp_enabled,
+            dp_attention=get_parallel().enable_dp_attention,
+        )
+        self.dsa_prefill_attn_graph: Optional[DSAPrefillAttnGraph] = None
+        if reason is not None:
+            if envs.SGLANG_OPT_DSA_PREFILL_CG.get():
+                logger.warning("DSA prefill attention graph off: %s", reason)
+            return
+        self.dsa_prefill_attn_graph = DSAPrefillAttnGraph(
+            device=torch.device(self.device),
+            max_seq_len=self.req_to_token.shape[1],
+        )
+        # Opt into the runner's per-bucket capture/refresh metadata contract.
+        self.use_captured_forward_metadata_for_breakable_cuda_graph = True
+
+    def _dsa_prefill_attn_graph_sealed(self) -> dict[str, torch.Tensor]:
+        return {
+            "workspace": self.workspace_buffer,
+            "multi_ctas_kv_counter": self._multi_ctas_kv_counter_buffer,
+        }
+
+    def init_forward_metadata_for_breakable_cuda_graph_capture(
+        self, forward_batch: ForwardBatch
+    ):
+        self.init_forward_metadata(forward_batch)
+        num_tokens = forward_batch.out_cache_loc.shape[0]
+        bucket_ok = (
+            forward_batch.forward_mode.is_extend_without_speculative()
+            and not forward_batch.attn_tp_sequence_sharded
+            and self.hisparse_coordinator is None
+            and not self.use_mha
+            # A wider bucket would take a temporary counter; keep its eager break.
+            and self._multi_ctas_kv_counter_for(num_tokens)
+            is self._multi_ctas_kv_counter_buffer
+        )
+        return self.dsa_prefill_attn_graph.on_capture(
+            num_tokens=num_tokens,
+            metadata=self.forward_metadata,
+            dsa_cache_seqlens=self.forward_metadata.dsa_cache_seqlens_int32,
+            sealed=self._dsa_prefill_attn_graph_sealed(),
+            bucket_ok=bucket_ok,
+        )
+
+    def prepare_forward_metadata_for_breakable_cuda_graph_replay(
+        self,
+        capture_metadata,
+        forward_batch: ForwardBatch,
+        *,
+        static_forward_batch: Optional[ForwardBatch] = None,
+    ) -> None:
+        self.init_forward_metadata(forward_batch)
+        self.dsa_prefill_attn_graph.on_replay(
+            capture_metadata,
+            dsa_cache_seqlens=self.forward_metadata.dsa_cache_seqlens_int32,
+            layer_transfer_counter=self.token_to_kv_pool.layer_transfer_counter,
+        )
+
+    def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
+        lane = self.dsa_prefill_attn_graph
+        return lane is None or lane.seal_intact(self._dsa_prefill_attn_graph_sealed())
 
     def forward_extend(
         self,
@@ -4235,6 +4327,7 @@ class DeepseekSparseAttnBackend(
         is_neox: Optional[bool] = False,
         llama_4_scaling: Optional[torch.Tensor] = None,
         is_prefill: bool = False,
+        max_seq_len: Optional[int] = None,
         use_prims_ts: bool = False,
     ) -> torch.Tensor:
         """Forward using TRT-LLM sparse MLA kernel, or Prims-TS with use_prims_ts."""
@@ -4248,8 +4341,16 @@ class DeepseekSparseAttnBackend(
         # KV and return a partial for the merge; prefill attends over the
         # gathered KV.
         sharded_dcp = self.attn_dcp_size > 1
+        direct_q_prefill = (
+            sharded_dcp
+            and is_prefill
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and os.environ.get("SGLANG_DCP_DIRECT_Q_GATHER") == "1"
+        )
         dcp_partial = sharded_dcp and (
-            not is_prefill or forward_batch.forward_mode.is_target_verify()
+            not is_prefill
+            or forward_batch.forward_mode.is_target_verify()
+            or direct_q_prefill
         )
         if (dcp_partial or self.dcp_size > 1) and get_in_autotune_dummy_run():
             # Like dense MLA, skip attention only when this warmup discards its
@@ -4278,7 +4379,7 @@ class DeepseekSparseAttnBackend(
             # One fused concat-cast into the (head-padded) fp8 q. The pool casts
             # k on write, the same values as casting it here.
             q_all = self._trtllm_q_fp8(
-                q, q_rope, layer.tp_q_head_num, pad_heads=not use_prims_ts
+                q, q_rope, layer.tp_q_head_num, pad_heads=not use_prims_ts and not direct_q_prefill
             )
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
@@ -4362,6 +4463,9 @@ class DeepseekSparseAttnBackend(
             q_all = concat_mla_absorb_q_general(q_nope, q_rope_reshaped)
         else:
             q_all = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+
+        if direct_q_prefill:
+            q_all = direct_dcp_q_gather(q_all)
 
         shared_topk_indices = topk_indices
 
@@ -4471,7 +4575,7 @@ class DeepseekSparseAttnBackend(
             qk_nope_head_dim=self.qk_nope_head_dim,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
-            max_seq_len=metadata.max_seq_len_k,
+            max_seq_len=metadata.max_seq_len_k if max_seq_len is None else max_seq_len,
             sparse_mla_top_k=sparse_mla_top_k,
             bmm1_scale=bmm1_scale,
             backend="trtllm-gen",
@@ -4490,7 +4594,7 @@ class DeepseekSparseAttnBackend(
             )
             # Q may already contain head padding from the fused FP8 builder.
             # Restore the layer's logical head count for both Q preparation paths.
-            output_heads = layer.tp_q_head_num
+            output_heads = num_heads if direct_q_prefill else layer.tp_q_head_num
             if kernel_heads != output_heads:
                 if dcp_partial:
                     out = out.view(batch_size, kernel_heads, -1)[:, :output_heads]
@@ -4568,8 +4672,8 @@ class DeepseekSparseAttnBackend(
         num_heads: int,
         pad_heads: bool = True,
     ) -> torch.Tensor:
-        q_nope = q_nope.view(-1, num_heads, self.kv_lora_rank)
-        q_rope = q_rope.view(-1, num_heads, self.qk_rope_head_dim)
+        q_nope = q_nope.reshape(-1, num_heads, self.kv_lora_rank)
+        q_rope = q_rope.reshape(-1, num_heads, self.qk_rope_head_dim)
         rows = q_nope.shape[0]
         # Prims-TS runs any head count natively; trtllm-gen needs the padding.
         target = _trtllm_padded_heads(num_heads) if pad_heads else num_heads
