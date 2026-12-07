@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Optional
+from typing import Any, Optional
 
 import msgspec
 import torch
@@ -67,6 +67,7 @@ class AcceptSampling:
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         block_verification: bool = False,
+        split_group=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling(
             candidates=candidates,
@@ -78,6 +79,7 @@ class AcceptSampling:
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            split_group=split_group,
         )
 
     @classmethod
@@ -93,6 +95,7 @@ class AcceptSampling:
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         block_verification: bool = False,
+        split_group=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling_triton(
             candidates=candidates,
@@ -104,6 +107,7 @@ class AcceptSampling:
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            split_group=split_group,
         )
 
 
@@ -240,9 +244,27 @@ def accept_sampling(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
+    split_group=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
+    if _split_eligible(
+        group=split_group,
+        sampling_info=sampling_info,
+        num_logits=target_logits.numel(),
+    ):
+        return _accept_sampling_split(
+            group=split_group,
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_probs=draft_probs,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            gamma=gamma,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            cutoff_verify_lens=cutoff_verify_lens,
+            block_verification=block_verification,
+        )
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         candidates=candidates,
         target_logits=target_logits,
@@ -258,6 +280,163 @@ def accept_sampling(
     accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)
     bonus = predicts[accept_pos].to(torch.int64)
     return correct_len, bonus, cap_trim_lens
+
+
+def _split_eligible(*, group, sampling_info, num_logits: int) -> bool:
+    if group is None or _is_npu or _SPLIT_ACCEPT:
+        return False
+    # The sparse top-k path's tie-breaking and compiled top-p rescale can round
+    # differently with the batch shape; only the dense path is per-request exact.
+    if sampling_info.facts.need_top_k or not sampling_info.facts.need_top_p:
+        return False
+    # The split costs a near-fixed time whatever the group size, while the unsplit
+    # accept scales with bs * verify tokens * vocab; that product decides.
+    return num_logits >= envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.get()
+
+
+class _RequestSlice(msgspec.Struct, frozen=True):
+    # The sampling fields build_speculative_verify_target_probs reads, for a slice.
+
+    temperatures: torch.Tensor
+    top_ps: torch.Tensor
+    top_ks: torch.Tensor
+    min_ps: Optional[torch.Tensor]
+    sampling_seeds: Optional[torch.Tensor]
+    # The batch's SamplingFacts, which every slice shares.
+    facts: Any
+
+
+def _accept_sampling_rows(
+    *,
+    start: int,
+    end: int,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_probs: torch.Tensor,
+    sampling_info,
+    draft_input: DFlashDraftInputV2,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor],
+    block_verification: bool,
+    uniform_samples: torch.Tensor,
+    uniform_samples_final: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    n = end - start
+    device = candidates.device
+    seed = sampling_info.sampling_seeds
+    min_ps = sampling_info.min_ps
+    target_probs = build_speculative_verify_target_probs(
+        next_token_logits=target_logits[
+            start * verify_num_draft_tokens : end * verify_num_draft_tokens
+        ],
+        sampling_info=_RequestSlice(
+            temperatures=sampling_info.temperatures[start:end],
+            top_ps=sampling_info.top_ps[start:end],
+            top_ks=sampling_info.top_ks[start:end],
+            min_ps=None if min_ps is None else min_ps[start:end],
+            sampling_seeds=None if seed is None else seed[start:end],
+            facts=sampling_info.facts,
+        ),
+        draft_token_num=verify_num_draft_tokens,
+        bs=n,
+        max_top_k=draft_input.max_top_k,
+        uniform_top_k_value=draft_input.uniform_top_k_value,
+    )
+    (
+        retrieve_index,
+        retrieve_next_token,
+        retrieve_next_sibling,
+        predicts,
+        accept_index,
+        accept_token_num,
+    ) = _get_or_create_chain_verify_buffers(
+        bs=n, draft_token_num=verify_num_draft_tokens, device=device
+    )
+    sampling_fn = chain_speculative_sampling_triton
+    if block_verification:
+        sampling_fn = partial(sampling_fn, block_verification=True)
+    sampling_fn(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_token_num,
+        candidates=candidates[start:end].contiguous(),
+        retrive_index=retrieve_index,
+        retrive_next_token=retrieve_next_token,
+        retrive_next_sibling=retrieve_next_sibling,
+        uniform_samples=uniform_samples[start:end].contiguous(),
+        uniform_samples_for_final_sampling=uniform_samples_final[
+            start:end
+        ].contiguous(),
+        target_probs=target_probs,
+        draft_probs=draft_probs[start:end],
+        threshold_single=1.0,
+        threshold_acc=1.0,
+        deterministic=True,
+    )
+    correct_len = accept_token_num
+    if cutoff_verify_lens is not None:
+        correct_len, cap_trim_lens = CapCorrectLen.execute(
+            correct_len=correct_len, verify_lens=cutoff_verify_lens[start:end]
+        )
+    else:
+        cap_trim_lens = torch.zeros_like(correct_len)
+    row_ids = torch.arange(n, dtype=torch.long, device=device)
+    accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)
+    return correct_len, predicts[accept_pos].to(torch.int64), cap_trim_lens
+
+
+def _accept_sampling_split(
+    *,
+    group,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_probs: torch.Tensor,
+    sampling_info,
+    draft_input: DFlashDraftInputV2,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor],
+    block_verification: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    bs = candidates.shape[0]
+    device = candidates.device
+    # The probability build draws none, so these draws match _accept_sampling_core,
+    # keeping every rank's RNG and every request's coins unchanged.
+    uniform_samples = torch.rand((bs, gamma), dtype=torch.float32, device=device)
+    uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+    chunk = (bs + group.world_size - 1) // group.world_size
+    start = min(group.rank_in_group * chunk, bs)
+    end = min(start + chunk, bs)
+    # Columns: correct_len, bonus, cap_trim_lens; ranks past the batch send padding.
+    local = torch.zeros((chunk, 3), dtype=torch.int64, device=device)
+    if end > start:
+        correct_len, bonus, cap_trim_lens = _accept_sampling_rows(
+            start=start,
+            end=end,
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_probs=draft_probs,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            gamma=gamma,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            cutoff_verify_lens=cutoff_verify_lens,
+            block_verification=block_verification,
+            uniform_samples=uniform_samples,
+            uniform_samples_final=uniform_samples_final,
+        )
+        local[: end - start, 0] = correct_len.to(torch.int64)
+        local[: end - start, 1] = bonus
+        local[: end - start, 2] = cap_trim_lens.to(torch.int64)
+    gathered = group.all_gather(local, dim=0)[:bs]
+    # One fresh contiguous allocation per field, as the unsplit path returns:
+    # callers broadcast them (NCCL rejects strided views), some overwriting in place.
+    return (
+        gathered[:, 0].to(torch.int32),
+        gathered[:, 1].clone(memory_format=torch.contiguous_format),
+        gathered[:, 2].to(torch.int32),
+    )
 
 
 @triton.jit
@@ -310,7 +489,25 @@ def accept_sampling_triton(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
+    split_group=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if _split_eligible(
+        group=split_group,
+        sampling_info=sampling_info,
+        num_logits=target_logits.numel(),
+    ):
+        return _accept_sampling_split(
+            group=split_group,
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_probs=draft_probs,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            gamma=gamma,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            cutoff_verify_lens=cutoff_verify_lens,
+            block_verification=block_verification,
+        )
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         candidates=candidates,
         target_logits=target_logits,

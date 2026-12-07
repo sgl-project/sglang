@@ -21,6 +21,9 @@ from sglang.kernels.ops.speculative.dspark import (
     dspark_schedule,
     dspark_verify_window,
 )
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_context, reset_context
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dspark_components.dspark_planner import (
     DSparkScheduleConfig,
 )
@@ -98,6 +101,133 @@ def _case_accept_sampling(tc):
         accept_index=accept_index, predicts=predicts, correct_len=correct_len
     )
     tc._eq(got, ref)
+
+
+def _case_accept_sampling_row_split(tc):
+    # Each rank runs _accept_sampling_rows on its slice with the full batch's coins;
+    # the slices must reassemble the full-batch result bitwise.
+    reset_context()
+    tc.addCleanup(reset_context)
+    g = torch.Generator(device=DEVICE).manual_seed(21)
+    bs, t = 13, 6
+    gamma = t - 1
+    logits = torch.randn(bs * t, VOCAB, device=DEVICE, generator=g) * 2.0
+    candidates = _ri(0, VOCAB, (bs, t), g=g)
+    # Peak each verify row on the next draft so most drafts are accepted.
+    hit = torch.rand(bs, gamma, device=DEVICE, generator=g) < 0.8
+    for i in range(gamma):
+        rows = hit[:, i].nonzero().flatten()
+        logits.view(bs, t, VOCAB)[rows, i, candidates[rows, i + 1]] += 16.0
+    draft_ids = torch.cat(
+        [candidates[:, 1:, None], _ri(0, VOCAB, (bs, gamma, 3), g=g)], dim=-1
+    )
+    draft_probs = torch.zeros(bs, gamma, VOCAB, device=DEVICE)
+    draft_probs.scatter_(
+        -1, draft_ids, torch.rand(bs, gamma, 4, device=DEVICE, generator=g).softmax(-1)
+    )
+    rows = dict(
+        temperatures=torch.rand(bs, 1, device=DEVICE, generator=g) + 0.5,
+        top_ps=torch.full((bs,), 0.9, device=DEVICE),
+        top_ks=torch.zeros(bs, dtype=torch.int32, device=DEVICE),
+        sampling_seeds=None,
+    )
+    sampling_infos = (
+        types.SimpleNamespace(
+            **rows, min_ps=None, facts=SamplingFacts(need_top_p=True)
+        ),
+        # Top-p with min-p: each slice must carry its rows' min_ps.
+        types.SimpleNamespace(
+            **rows,
+            min_ps=torch.rand(bs, device=DEVICE, generator=g) * 0.2,
+            facts=SamplingFacts(need_top_p=True, need_min_p=True),
+        ),
+    )
+    draft_input = types.SimpleNamespace(max_top_k=None, uniform_top_k_value=None)
+    cutoff = _ri(1, t + 1, (bs,), torch.int32, g=g)
+    # tp_size > 1 selects the deterministic top-p renorm, as on the split ranks.
+    with get_context().override_server_args(tp_size=2):
+        for sampling_info in sampling_infos:
+            for block_verification in (False, True):
+                for cutoff_verify_lens in (None, cutoff):
+                    kw = dict(
+                        candidates=candidates,
+                        target_logits=logits,
+                        draft_probs=draft_probs,
+                        sampling_info=sampling_info,
+                        draft_input=draft_input,
+                        gamma=gamma,
+                        verify_num_draft_tokens=t,
+                        cutoff_verify_lens=cutoff_verify_lens,
+                        block_verification=block_verification,
+                    )
+                    torch.manual_seed(5)
+                    ref = [x.clone() for x in dspark_accept.accept_sampling(**kw)]
+                    # A one-rank group runs the split's own coin draws and packing.
+                    one_rank = types.SimpleNamespace(
+                        world_size=1, rank_in_group=0, all_gather=lambda x, dim: x
+                    )
+                    torch.manual_seed(5)
+                    split = dspark_accept._accept_sampling_split(group=one_rank, **kw)
+                    for got, want in zip(split, ref):
+                        tc.assertTrue(
+                            torch.equal(got.to(torch.int64), want.to(torch.int64))
+                        )
+                    torch.manual_seed(5)
+                    uniform_samples = torch.rand((bs, gamma), device=DEVICE)
+                    uniform_samples_final = torch.rand((bs,), device=DEVICE)
+                    for world in (3, 8):
+                        chunk = (bs + world - 1) // world
+                        parts = []
+                        for rank in range(world):
+                            start = min(rank * chunk, bs)
+                            end = min(start + chunk, bs)
+                            if end > start:
+                                parts.append(
+                                    [
+                                        x.clone()
+                                        for x in dspark_accept._accept_sampling_rows(
+                                            start=start,
+                                            end=end,
+                                            uniform_samples=uniform_samples,
+                                            uniform_samples_final=uniform_samples_final,
+                                            **kw,
+                                        )
+                                    ]
+                                )
+                        for k in range(3):
+                            got = torch.cat([p[k] for p in parts]).to(torch.int64)
+                            tc.assertTrue(torch.equal(got, ref[k].to(torch.int64)))
+
+
+def _case_accept_sampling_split_gate(tc):
+    dense = types.SimpleNamespace(facts=SamplingFacts(need_top_p=True))
+    group = types.SimpleNamespace(world_size=4)
+    gate = dspark_accept._split_eligible
+    # Far above any threshold, so only the group and sampling checks can refuse.
+    many = 10**12
+    tc.assertFalse(gate(group=None, sampling_info=dense, num_logits=many))
+    with envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.override(1000):
+        # The threshold counts the batch's logits, whatever the group size.
+        for world_size in (2, 8):
+            sized = types.SimpleNamespace(world_size=world_size)
+            tc.assertFalse(gate(group=sized, sampling_info=dense, num_logits=999))
+            tc.assertTrue(gate(group=sized, sampling_info=dense, num_logits=1000))
+    tc.assertFalse(
+        gate(
+            group=group,
+            sampling_info=types.SimpleNamespace(
+                facts=SamplingFacts(need_top_k=True, need_top_p=True)
+            ),
+            num_logits=many,
+        )
+    )
+    tc.assertFalse(
+        gate(
+            group=group,
+            sampling_info=types.SimpleNamespace(facts=SamplingFacts()),
+            num_logits=many,
+        )
+    )
 
 
 def _case_build_block_seq_lens_causal(tc):
@@ -534,6 +664,8 @@ def _case_softmax_temp(tc):
 _CASES = [
     ("accept_greedy", _case_accept_greedy),
     ("accept_sampling", _case_accept_sampling),
+    ("accept_sampling_row_split", _case_accept_sampling_row_split),
+    ("accept_sampling_split_gate", _case_accept_sampling_split_gate),
     ("build_block_seq_lens_causal", _case_build_block_seq_lens_causal),
     ("build_out_tokens", _case_build_out_tokens),
     ("build_ragged_verify_window", _case_build_ragged_verify_window),
