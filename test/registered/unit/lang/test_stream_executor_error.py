@@ -80,6 +80,7 @@ class TestStreamExecutorError(CustomTestCase):
 
         with self.assertRaises(KeyError):
             self._run_with_timeout(lambda: exe.get_var("second"))
+        self.assertIsNone(self._run_with_timeout(lambda: exe.get_meta_info("second")))
 
     def test_multi_step_sgl_function_error_does_not_deadlock(self):
         @sgl.function
