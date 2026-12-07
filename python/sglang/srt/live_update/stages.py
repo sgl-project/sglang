@@ -2,24 +2,72 @@
 
 A captured CUDA graph replays the kernels the old code launched, and attention
 backends and kernel handles keep what the old code built. After a Model Forward
-swap the graphs are released and the stages run again through their markers,
-so the recorder files the new code under them too.
+swap the graphs are released, memos are reset, KV is flushed, and once every
+TP rank succeeds, the stages run again through their markers in collective
+order so the recorder files the new code under them too.
 """
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from sglang.srt.live_update.recorder import Stage
 from sglang.srt.live_update.scheduler import RankScheduler
 
 
-def rebuild(*, scheduler: RankScheduler, rerun: Sequence[Stage]) -> None:
-    """Release every CUDA graph, clear what earlier runs memoized, then re-run
-    ``rerun`` (BACKENDS, GRAPHS) in order.
+class WeightCorruptedError(RuntimeError):
+    """Shared weight storage mutated during rebuild; recovery must reload weights."""
 
-    Raises if an old backend or graph runner is still referenced, or a weight
-    tensor moved. Once the graphs are released a failure cannot be undone in
-    place, and the ranks warm-restart from the old tree.
+
+class ResetRegistry:
+    """Per-rank registry of memo resets and cross-layer derived-value checks (Part 3.4)."""
+
+    def register_reset(self, name: str, fn: Callable[[], None]) -> None:
+        """Register ``fn`` to clear cached dispatchers or factories before rebuild."""
+        raise NotImplementedError
+
+    def register_derived_check(
+        self,
+        name: str,
+        *,
+        recompute: Callable[[], Any],
+        current: Callable[[], Any],
+    ) -> None:
+        """Register an init-derived value (e.g. FutureMap flags) verified after rebuild."""
+        raise NotImplementedError
+
+    def run_resets(self) -> None:
+        """Run every registered reset callback."""
+        raise NotImplementedError
+
+    def verify_derived(self) -> tuple[str, ...]:
+        """Return mismatch descriptions for any derived value that drifted."""
+        raise NotImplementedError
+
+
+def teardown_before_swap(
+    *,
+    scheduler: RankScheduler,
+    invalidate_archive: bool = False,
+    release_graphs: bool = True,
+) -> bytes:
+    """Capture baseline model signature, invalidate archive if needed, and release graphs."""
+    raise NotImplementedError
+
+
+def rebuild(
+    *,
+    scheduler: RankScheduler,
+    rerun: Sequence[Stage],
+    baseline_signature: bytes,
+    resets: Optional[ResetRegistry] = None,
+) -> None:
+    """Re-run ``rerun`` (BACKENDS, GRAPHS) in collective order and verify cold-start parity.
+
+    Called only after every TP rank has completed ``swap.apply``, kernel
+    activation, ``resets.run_resets()``, and ``scheduler.flush_cache()``, so a
+    single rank failing pre-rebuild never deadlocks peer ranks in collectives.
+    Raises if an old backend or graph runner is still referenced, a derived
+    value drifted, or a weight tensor moved (``WeightCorruptedError``).
     """
     raise NotImplementedError

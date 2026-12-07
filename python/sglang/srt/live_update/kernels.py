@@ -8,15 +8,19 @@ full restart.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Mapping, Sequence
+from typing import Sequence
 
 import msgspec
+
+from sglang.srt.live_update.source_tree import SourceTree
 
 
 class KernelBuild(msgspec.Struct, frozen=True, kw_only=True):
     name: str  # what the engine loads the kernel by
-    path: str  # the built library, named by digest and never overwritten
-    digest: str  # of the sources it was built from
+    path: str  # the built library, named by digest and never overwritten ("" for baseline)
+    digest: str  # binary/source digest verified on activation
+    family: str = ""
+    is_baseline: bool = False  # True for the initial cold-start dispatch binding
 
 
 class KernelAdapter(ABC):
@@ -24,13 +28,28 @@ class KernelAdapter(ABC):
 
     @abstractmethod
     def owns(self, path: str) -> bool:
-        """Whether ``path`` in the engine tree is a source of this family."""
+        """Whether ``path`` in the engine tree is a source or header of this family."""
 
     @abstractmethod
-    def prepare(self, *, files: Mapping[str, str]) -> list[KernelBuild]:
-        """Build every loaded kernel that ``files`` change, in a subprocess."""
+    def prepare(
+        self,
+        *,
+        staged_tree: SourceTree,
+        changed_paths: Sequence[str],
+        active_kernels: Sequence[str],
+    ) -> list[KernelBuild]:
+        """Build every specialization in ``active_kernels`` affected by ``changed_paths``.
+
+        Runs once in an isolated subprocess from the parent coordinator against
+        ``staged_tree``, never duplicated across TP ranks.
+        """
 
     @abstractmethod
-    def activate(self, builds: Sequence[KernelBuild]) -> None:
-        """Switch to ``builds`` at commit without compiling anything; the graphs
-        that launch them are captured again afterwards."""
+    def activate(self, builds: Sequence[KernelBuild]) -> list[KernelBuild]:
+        """Switch to ``builds`` on this rank without compiling anything, and return
+        the bindings they replaced (including ``is_baseline=True`` defaults):
+        activating that list restores the previous kernels on rollback."""
+
+    @abstractmethod
+    def verify(self, builds: Sequence[KernelBuild]) -> None:
+        """Raise if any specialization in ``builds`` is not bound to ``digest``."""

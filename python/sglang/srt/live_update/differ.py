@@ -12,11 +12,35 @@ from typing import Optional
 import msgspec
 
 
+class AddedFunction(msgspec.Struct, frozen=True, kw_only=True):
+    """A new module-private helper whose stage obligation derives from its callers."""
+
+    qualname: str
+    callers: tuple[str, ...] = ()
+    has_unknown_callers: bool = False
+
+
+class ImportChange(msgspec.Struct, frozen=True, kw_only=True):
+    """An added or updated absolute import binding in a Python module."""
+
+    module: str
+    bound_name: str
+    # Attribute imported from ``module`` (``from module import imported_name as bound_name``),
+    # or None for a plain ``import module as bound_name``.
+    imported_name: Optional[str] = None
+    # Empty when referenced at module/class scope rather than only inside swapped functions.
+    used_only_by: tuple[str, ...] = ()
+
+
 class FileDiff(msgspec.Struct, frozen=True, kw_only=True):
     """What an edit of one file changes, and what it refuses."""
 
-    # The outermost functions whose body changed; a code swap applies these.
+    # The outermost functions whose body or literal defaults changed; a code swap applies these.
     changed: tuple[str, ...] = ()
+    # Newly added module-private helpers installed alongside changed functions.
+    added: tuple[AddedFunction, ...] = ()
+    # Added or updated import bindings.
+    imports: tuple[ImportChange, ...] = ()
     # "<where>: <reason>" for each change a code swap cannot express.
     refused: tuple[str, ...] = ()
     # The functions a refusal covers. They are not swapped, but their stage
@@ -27,7 +51,8 @@ class FileDiff(msgspec.Struct, frozen=True, kw_only=True):
 def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
     """Compare two versions of one file; None stands for an absent file.
 
-    A changed signature, decorator, class body or module-level statement is
-    refused, and so is an added or removed definition.
+    A changed signature, decorator, class body, module-level statement, or
+    removed definition is refused; added module-private helpers and scoped
+    imports are reported in ``added`` and ``imports``.
     """
     raise NotImplementedError

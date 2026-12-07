@@ -17,9 +17,20 @@ import msgspec
 
 SCHED = "srt/managers/scheduler.py"
 LOADER = "srt/model_loader/loader.py"
+LOAD_MODEL_UTILS = "srt/model_executor/model_runner_components/load_model_utils.py"
 RUNNER = "srt/model_executor/model_runner.py"
 EXPERT_PACK_LOADER = "srt/model_loader/expert_pack_loader.py"
 IPC_LOADER = "srt/weight_cache/ipc_loader.py"
+WEIGHT_DAEMON = "srt/weight_cache/daemon.py"
+
+
+class ProcessRole(str, enum.Enum):
+    """Role of a recorded process in an engine instance."""
+
+    HTTP = "http"  # surviving parent process; edits here need FULL_RESTART
+    DETOKENIZER = "detokenizer"  # restarted with the ranks on WARM_RESTART (Part 2.1)
+    RANK = "rank"  # TP Scheduler worker
+    WEIGHT_DAEMON = "weight_daemon"  # WeightCacheDaemon owner (Part 2.3 / #50943)
 
 
 class Stage(str, enum.Enum):
@@ -43,10 +54,13 @@ class Stage(str, enum.Enum):
 STAGE_MARKERS: dict[tuple[str, str], Stage] = {
     (SCHED, "Scheduler.init_tp_model_worker"): Stage.LOAD_OTHER,
     (LOADER, "_initialize_model"): Stage.CONSTRUCT,
-    # Each loader's whole load_model; some never call load_weights_and_postprocess.
+    # Covers custom and snapshot loaders dispatched through load_model_with_memory_saver,
+    # plus direct loader entry points and the standalone WeightCacheDaemon.
+    (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
     (LOADER, "*.load_model"): Stage.WEIGHTS,
     (EXPERT_PACK_LOADER, "ExpertPackModelLoader.load_model"): Stage.WEIGHTS,
     (IPC_LOADER, "WeightCacheModelLoader.load_model"): Stage.WEIGHTS,
+    (WEIGHT_DAEMON, "WeightCacheDaemon.load"): Stage.WEIGHTS,
     (LOADER, "*.load_weights_and_postprocess"): Stage.WEIGHTS,
     (SCHED, "Scheduler.init_memory_pools"): Stage.POOLS,
     (SCHED, "Scheduler.init_all_attention_backends"): Stage.BACKENDS,
@@ -64,11 +78,25 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
     """What one process ran, by stage; kept as ``<out_dir>/record-<pid>.json``."""
 
     pid: int
-    is_rank: bool
+    role: ProcessRole
+    rank: int = 0
+    generation: int = 0
+    # True only when the recorder armed before engine imports and saw startup end.
+    coverage_complete: bool = False
     # "<file>::<qualname>" -> {stage it ran in: the first chain of callers seen}
     functions: dict[str, dict[Stage, tuple[str, ...]]] = {}
+    # "<file>::<qualname>" registered on dispatch tables (e.g. FastAPI routes) before first call.
+    registered: tuple[str, ...] = ()
+    # Relative paths under sglang imported by this process.
+    loaded_files: tuple[str, ...] = ()
+    # Active kernel specialization names loaded on this process (Part 4).
+    loaded_kernels: tuple[str, ...] = ()
     # Stages of STAGE_MARKERS that a serving rank never opened: the table is stale.
     missing: tuple[Stage, ...] = ()
+
+    @property
+    def is_rank(self) -> bool:
+        return self.role == ProcessRole.RANK
 
 
 def arm(out_dir: str) -> None:

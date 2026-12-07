@@ -1,24 +1,30 @@
-"""The live-update transaction on one TP rank.
+"""Parent coordinator and rank-side lockstep steps for live code updates (Part 1.6).
 
-The scheduler's request dispatcher calls one method per phase, on every TP rank
-in the same step. The ranks agree through ``all_gather`` before anything
-changes, so they commit together or not at all. ``files`` maps a path relative
-to the sglang package to its new text, or to None to delete it. RESTART never
-reaches the ranks: the HTTP process writes the files into the engine tree and
-restarts the ranks from it (Part 2).
+``LiveUpdateManager`` lives in the surviving HTTP / ``TokenizerManager`` parent
+process: it owns the single ``SourceTree``, runs out-of-rank kernel builds at
+``prepare``, serializes write transactions, drives TP ranks across four named
+quorum barriers (``QUIESCE -> SWAP_AND_FLUSH -> REBUILD_AND_VERIFY -> FINALIZE``),
+and warm-restarts the worker group if a rank fails after releasing CUDA graphs.
+
+``RankUpdater`` lives in each TP ``Scheduler`` process and executes rank-local
+steps, turning worker exceptions into structured ``RankStepReply`` payloads so
+no error kills ``Scheduler`` with ``SIGQUIT`` (while letting
+``LiveUpdateLoopReentry`` unwind the loop in Part 5).
 """
 
 from __future__ import annotations
 
 import enum
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Mapping, Optional, Protocol, Sequence
 
 import msgspec
 
-from sglang.srt.live_update.kernels import KernelAdapter
+from sglang.srt.live_update.kernels import KernelAdapter, KernelBuild
 from sglang.srt.live_update.plan import Plan
+from sglang.srt.live_update.recorder import StageRecord
 from sglang.srt.live_update.scheduler import RankScheduler
 from sglang.srt.live_update.source_tree import SourceTree
+from sglang.srt.live_update.stages import ResetRegistry
 
 
 class Phase(str, enum.Enum):
@@ -27,58 +33,197 @@ class Phase(str, enum.Enum):
     COMMIT = "commit"
     ROLLBACK = "rollback"
     RESTART = "restart"
+    STATUS = "status"
+
+
+class EngineState(str, enum.Enum):
+    SERVING = "serving"
+    PREPARING = "preparing"
+    UPDATING = "updating"
+    RESTARTING = "restarting"
+    UNHEALTHY = "unhealthy"
+
+
+class RankStep(str, enum.Enum):
+    QUIESCE = "quiesce"
+    ABORT = "abort"
+    SWAP_AND_FLUSH = "swap_and_flush"
+    REBUILD_AND_VERIFY = "rebuild_and_verify"
+    FINALIZE = "finalize"
+    UNDO = "undo"
+
+
+class RankStepReply(msgspec.Struct, frozen=True, kw_only=True):
+    rank: int
+    pid: int
+    generation: int
+    tx_id: str
+    step: RankStep
+    ok: bool = True
+    busy: bool = False
+    weights_corrupted: bool = False
+    error: str = ""
+    record: Optional[StageRecord] = None
+    previous_kernels: tuple[KernelBuild, ...] = ()
+
+
+class PreparedUpdate(msgspec.Struct, frozen=True, kw_only=True):
+    tx_id: str
+    base_digest: str
+    candidate_digest: str
+    weight_digest: str
+    forward_digest: str
+    plan: Plan
+    kernel_builds: tuple[KernelBuild, ...] = ()
 
 
 class LiveUpdateReply(msgspec.Struct, frozen=True, kw_only=True):
     success: bool
     message: str = ""
-    tree_digest: str = ""  # of the tree the ranks run after the phase
+    tx_id: str = ""
+    tree_digest: str = ""  # of the tree the engine runs after the phase
     plan: Optional[Plan] = None
+    status: Optional[LiveUpdateStatus] = None
 
 
 class LiveUpdateStatus(msgspec.Struct, frozen=True, kw_only=True):
     tree_digest: str
+    state: EngineState = EngineState.SERVING
+    weight_digest: str = ""
+    forward_digest: str = ""
     # Live updates since the ranks started; 0 means they run as after a cold start.
     updates: int = 0
+    last_error: str = ""
 
 
-class LiveUpdateManager:
+class WorkerSupervisor(Protocol):
+    """Parent-process transport and lifecycle hooks implemented by the engine host."""
+
+    def collect_records(self, *, deadline_s: float = 30.0) -> list[StageRecord]:
+        """Snapshot StageRecords of HTTP, Detokenizer, all TP ranks, and WeightDaemon."""
+
+    def run_rank_step(
+        self,
+        *,
+        tx_id: str,
+        step: RankStep,
+        files: Optional[Mapping[str, Optional[str]]] = None,
+        plan: Optional[Plan] = None,
+        kernel_builds: Sequence[KernelBuild] = (),
+        deadline_s: float = 120.0,
+    ) -> list[RankStepReply]:
+        """Broadcast ``step`` to every TP rank in lockstep and collect named replies."""
+
+    def warm_restart(
+        self,
+        *,
+        tree_digest: str,
+        weight_digest: str,
+        forward_digest: str,
+        reload_weights: bool,
+        invalidate_graph_archive: bool,
+        active_kernels: Sequence[KernelBuild] = (),
+        deadline_s: float = 120.0,
+    ) -> None:
+        """Respawn TP ranks and detokenizer on ``tree_digest`` while HTTP stays up (Part 2)."""
+
+
+class RankUpdater:
+    """Rank-local executor hosted inside each TP ``Scheduler`` process."""
+
     def __init__(
         self,
         *,
+        rank: int,
         scheduler: RankScheduler,
+        kernels: Sequence[KernelAdapter] = (),
+        resets: Optional[ResetRegistry] = None,
+    ):
+        self._rank = rank
+        self._scheduler = scheduler
+        self._kernels = kernels
+        self._resets = resets
+
+    def handle_step(
+        self,
+        *,
+        tx_id: str,
+        step: RankStep,
+        files: Optional[Mapping[str, Optional[str]]] = None,
+        plan: Optional[Plan] = None,
+        kernel_builds: Sequence[KernelBuild] = (),
+    ) -> RankStepReply:
+        """Execute one lockstep barrier step on this rank without crashing Scheduler."""
+        raise NotImplementedError
+
+
+class LiveUpdateManager:
+    """Parent-process coordinator serialized across admin requests."""
+
+    def __init__(
+        self,
+        *,
         source_tree: SourceTree,
-        all_gather: Callable[[Any], list[Any]],
+        supervisor: WorkerSupervisor,
         kernels: Sequence[KernelAdapter] = (),
     ):
-        self._scheduler = scheduler
         self._source_tree = source_tree
-        # One object per TP rank, in rank order: control_request_all_gather_object.
-        self._all_gather = all_gather
+        self._supervisor = supervisor
         self._kernels = kernels
 
-    def check(self, *, files: Mapping[str, Optional[str]]) -> LiveUpdateReply:
+    def check(
+        self, *, files: Mapping[str, Optional[str]], deadline_s: float = 30.0
+    ) -> LiveUpdateReply:
         """Plan ``files`` against every process's stage records; changes nothing."""
         raise NotImplementedError
 
-    def prepare(self, *, files: Mapping[str, Optional[str]]) -> LiveUpdateReply:
-        """Build the kernels that ``files`` change while the engine serves (Part 4)."""
+    def prepare(
+        self,
+        *,
+        files: Mapping[str, Optional[str]],
+        base_digest: str,
+        deadline_s: float = 120.0,
+    ) -> LiveUpdateReply:
+        """Stage ``files`` and build affected kernels out-of-process while serving (Part 4)."""
         raise NotImplementedError
 
     def commit(
-        self, *, files: Mapping[str, Optional[str]], base_digest: str
+        self,
+        *,
+        base_digest: str,
+        tx_id: str = "",
+        files: Optional[Mapping[str, Optional[str]]] = None,
+        deadline_s: float = 120.0,
     ) -> LiveUpdateReply:
-        """Apply a live plan on an idle engine: swap the code, switch to the
-        prepared kernels, do what the level asks for, and write ``files`` into the
-        engine tree.
+        """Apply a prepared ``tx_id`` or direct ``files`` edit on an idle engine.
 
-        Refuses a plan that needs a restart, an engine that is not idle, and a
-        ``base_digest`` other than that of the tree the engine runs.
+        Re-verifies the plan after quiescence, swaps code and activates kernels
+        across all ranks before entering collective stage rebuilds, promotes
+        ``source_tree`` before opening ingress, and warm-restarts to the last
+        good tree if any rank fails after releasing CUDA graphs.
         """
         raise NotImplementedError
 
-    def rollback(self) -> LiveUpdateReply:
-        """Return to the tree before the last commit, or drop what prepare built."""
+    def rollback(
+        self,
+        *,
+        tx_id: str = "",
+        base_digest: str = "",
+        deadline_s: float = 120.0,
+    ) -> LiveUpdateReply:
+        """Discard a pending ``tx_id`` built by ``prepare``, or when ``tx_id`` is
+        empty, reverse-plan and return the serving engine to the previous commit."""
+        raise NotImplementedError
+
+    def restart(
+        self,
+        *,
+        base_digest: str = "",
+        target_digest: str = "",
+        files: Optional[Mapping[str, Optional[str]]] = None,
+        deadline_s: float = 120.0,
+    ) -> LiveUpdateReply:
+        """Warm-restart the worker group onto ``files``, ``target_digest``, or last-good recovery."""
         raise NotImplementedError
 
     def status(self) -> LiveUpdateStatus:
