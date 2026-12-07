@@ -4243,6 +4243,31 @@ class TestLing3Detector(unittest.TestCase):
                     tc["parameters"] += tool_call_chunk.parameters
         return tool_calls
 
+    def test_stream_end_preserves_text_with_tools(self):
+        call = "<tool_call>get_date</tool_call>"
+        cases = [
+            (["hello!\n" + call], "hello!", ["get_date"]),
+            (["hello!\n<tool_", "call>get_date</tool_call>"], "hello!", ["get_date"]),
+            (["hello <tool_"], "hello <tool_", []),
+            (["hello ", "<tool_"], "hello <tool_", []),
+            (["hello!\n<tool_call>get_da"], "hello!", []),
+            (["hello!\n", call], "hello!", ["get_date"]),
+            (["ok\u3000", call, "\u00a0"], "ok", ["get_date"]),
+            (["a\n", call + call, "b"], "a\nb", ["get_date", "get_date"]),
+            (["a", "\n", "b", "\n"], "a\nb", []),
+        ]
+        for chunks, expected_text, expected_names in cases:
+            with self.subTest(chunks=chunks):
+                parser = FunctionCallParser(self.tools, "ling3")
+                output = [parser.parse_stream_chunk(chunk) for chunk in chunks]
+                output.append(parser.parse_stream_end())
+                self.assertEqual("".join(text for text, _ in output), expected_text)
+                self.assertEqual(
+                    [call.name for _, calls in output for call in calls if call.name],
+                    expected_names,
+                )
+                self.assertEqual(parser.parse_stream_end(), ("", []))
+
     def test_detect_and_parse_newline_and_compact_tool_call(self):
         cases = {
             "newline": (

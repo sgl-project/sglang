@@ -1,5 +1,7 @@
 import re
 
+from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.function_call.core_types import StreamingParseResult
 from sglang.srt.function_call.glm4_moe_detector import Glm4MoeDetector
 
 
@@ -23,8 +25,39 @@ class Ling3Detector(Glm4MoeDetector):
 
     def __init__(self):
         super().__init__()
+        self._pending_whitespace = ""
         self.func_detail_regex = re.compile(
             r"\A<tool_call>\s*(.*?)(?:(?:\\n|\n)\s*|(?=<arg_key>)|(?=</tool_call>))"
             r"(<arg_key>.*?)?</tool_call>",
             re.DOTALL,
         )
+
+    def parse_streaming_increment(
+        self, new_text: str, tools: list[Tool]
+    ) -> StreamingParseResult:
+        self._buffer += new_text
+        prefix = ""
+        if not self._buffer.startswith(self.bot_token):
+            start = self._buffer.find(self.bot_token)
+            if start > 0:
+                prefix, self._buffer = self._buffer[:start], self._buffer[start:]
+
+        result = super().parse_streaming_increment("", tools)
+        # Keep separators between text fragments, but omit framing whitespace
+        # if the response ends with a tool call.
+        text = (
+            self._pending_whitespace
+            + prefix.replace(self.eot_token, "")
+            + result.normal_text
+        )
+        result.normal_text = text.rstrip()
+        self._pending_whitespace = text[len(result.normal_text) :]
+        return result
+
+    def finish(self, tools: list[Tool]) -> StreamingParseResult:
+        # A partial opening tag is ordinary text at EOF. A full opening tag
+        # starts a call, whose unfinished payload must stay out of content.
+        tail = self._buffer.partition(self.bot_token)[0].replace(self.eot_token, "")
+        text = (self._pending_whitespace + tail).rstrip()
+        self._buffer = self._pending_whitespace = ""
+        return StreamingParseResult(normal_text=text)

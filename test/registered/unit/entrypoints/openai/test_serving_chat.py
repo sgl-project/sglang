@@ -2846,6 +2846,54 @@ class ServingChatTestCase(CustomTestCase):
                 order.append(part)
         self.assertEqual(order, ["Sure.", "<call>", " Done."])
 
+    def test_ling3_stream_keeps_text_and_calls_in_wire_order(self):
+        self.chat.tool_call_parser = "ling3"
+        req = ChatCompletionRequest(
+            model="ling",
+            messages=[{"role": "user", "content": "test"}],
+            tools=[{"type": "function", "function": {"name": "get_date"}}],
+            stream=True,
+        )
+        call = "<tool_call>get_date</tool_call>"
+        wire = f"A \n{call}B{call}尾文 <tool_"
+
+        async def read_stream(chunks):
+            parsers, has_calls = {}, {}
+            order, arguments = [], {}
+            for i, chunk in enumerate(chunks):
+                async for line in self.chat._process_tool_call_stream(
+                    index=0,
+                    delta=chunk,
+                    parser_dict=parsers,
+                    content={"meta_info": {"id": "chatcmpl-test"}},
+                    request=req,
+                    has_tool_calls=has_calls,
+                    created=123,
+                    flush=i == len(chunks) - 1,
+                ):
+                    delta = json.loads(line.removeprefix("data: "))["choices"][0][
+                        "delta"
+                    ]
+                    if delta.get("content"):
+                        order.extend(delta["content"])
+                    for item in delta.get("tool_calls") or []:
+                        index, fn = item["index"], item["function"]
+                        if fn.get("name"):
+                            order.append((index, fn["name"]))
+                        arguments[index] = arguments.get(index, "") + fn["arguments"]
+            return order, arguments
+
+        for chunks in ([wire], list(wire)):
+            with self.subTest(chunks=chunks):
+                order, arguments = get_or_create_event_loop().run_until_complete(
+                    read_stream(chunks)
+                )
+                self.assertEqual(
+                    order,
+                    ["A", (0, "get_date"), *" \nB", (1, "get_date"), *"尾文 <tool_"],
+                )
+                self.assertEqual(arguments, {0: "{}", 1: "{}"})
+
     def test_template_messages_thinking_replay(self):
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
         from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
