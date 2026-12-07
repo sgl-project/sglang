@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 import torch
+import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from sglang.multimodal_gen.runtime.layers import linear
@@ -17,6 +18,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.quantization import fp8 as fp8_module
 from sglang.multimodal_gen.runtime.layers.quantization.lightx2v_fp8 import (
     LightX2VFp8Config,
     LightX2VFp8LinearMethod,
@@ -185,6 +187,37 @@ class TestLightX2VFp8(unittest.TestCase):
             weight = torch.ones(8, 8, dtype=torch.float8_e4m3fn)
             replicated.weight.weight_loader(replicated.weight, weight)
             torch.testing.assert_close(replicated.weight.float(), weight.float())
+
+    def test_weights_are_decoded_when_scaled_mm_fails(self):
+        """gfx1151-class devices run the layer as bf16 instead of raising."""
+        config = LightX2VFp8Config(format_version="1.1", fp8_layers=frozenset({PREFIX}))
+        with mock.patch.object(
+            fp8_module, "fp8_linear_gemm_supported", return_value=False
+        ):
+            layer = ReplicatedLinear(
+                8,
+                4,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=config,
+                prefix=PREFIX[:-2],
+            )
+        weight = (torch.randn(4, 8) * 0.5).to(torch.float8_e4m3fn)
+        scale = torch.rand(4) + 0.5
+        layer.weight.data.copy_(weight)
+        layer.weight_scale.data.copy_(scale)
+
+        layer.quant_method.process_weights_after_loading(layer)
+
+        self.assertEqual(layer.weight.dtype, torch.bfloat16)
+        self.assertEqual(tuple(layer.weight.shape), (8, 4))
+        x = torch.randn(2, 8, dtype=torch.bfloat16)
+        torch.testing.assert_close(
+            layer.quant_method.apply(layer, x),
+            F.linear(x, (weight.float() * scale[:, None]).to(torch.bfloat16)),
+            rtol=0,
+            atol=0,
+        )
 
 
 if __name__ == "__main__":
