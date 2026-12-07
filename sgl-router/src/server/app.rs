@@ -307,9 +307,11 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
         )
         .route(
             "/flush_cache",
-            // SGLang serves both methods; its test kits flush with GET.
+            // SGLang serves both methods; its test kits flush with GET. axum
+            // would also run the GET handler for HEAD, so HEAD gets its own 405.
             post(crate::server::routes::cache::flush_cache)
-                .get(crate::server::routes::cache::flush_cache),
+                .get(crate::server::routes::cache::flush_cache)
+                .head(crate::server::routes::cache::flush_cache_head),
         )
         .route(
             crate::state::kv_events::bootstrap::SNAPSHOT_PATH,

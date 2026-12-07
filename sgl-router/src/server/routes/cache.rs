@@ -228,6 +228,17 @@ pub struct FlushParams {
 /// Status: `200 OK` when every worker flushed successfully (or the fleet is
 /// empty); `502 BAD_GATEWAY` when at least one worker failed. The JSON body
 /// always carries the full breakdown so a partial failure is actionable.
+/// HEAD on `/flush_cache`: 405. Without this route axum answers HEAD with the
+/// GET handler, so an uptime check or a proxy probing the URL would flush
+/// every worker.
+pub async fn flush_cache_head() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, HeaderValue::from_static("GET,POST"))],
+    )
+        .into_response()
+}
+
 pub async fn flush_cache(
     State(ctx): State<Arc<AppContext>>,
     headers: HeaderMap,
@@ -439,6 +450,51 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["total_workers"], 1);
         assert_eq!(body["successful"].as_array().unwrap().len(), 1);
+    }
+
+    /// axum runs a GET handler for HEAD; HEAD must not flush anything.
+    #[tokio::test]
+    async fn head_is_rejected_without_flushing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let counter = hits.clone();
+        let worker = Router::new().route(
+            "/flush_cache",
+            post(move || async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }),
+        );
+        let (_tx, rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, worker)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let res = crate::server::app::build_router(ctx_with_workers(&[&url]))
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/flush_cache")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(res.headers()[header::ALLOW], "GET,POST");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // The same worker does count a GET flush.
+        let (status, _) = flush_with(ctx_with_workers(&[&url]), "GET").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
