@@ -36,7 +36,7 @@ export const config = {
         nodes: { min: 1, max: 1 },
         gpus_per_node: {
           min: 1, max: 4,
-          allowedValues: (s) => s.weights?.endsWith("-pro") ? (s.hw === "h200" ? [1, 2, 4] : [4]) : [1, 4],
+          allowedValues: (s) => s.weights?.endsWith("-pro") ? (s.hw === "h200" ? [1, 2, 4] : [4]) : (s.hw === "rtx5090" ? [1] : [1, 4]),
         },
       },
       verifiedRecipes: [
@@ -46,6 +46,7 @@ export const config = {
         { id: "b300-mini-four", hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
         { id: "h200-mini", hw: "h200", weights: "editing-mini", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
         { id: "h200-pro", hw: "h200", weights: "editing-pro", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
+        { id: "rtx5090-mini", hw: "rtx5090", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
       ],
       autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
       validateTopology: (s, t) => {
@@ -67,10 +68,11 @@ export const config = {
         '--model-path "${MODEL_PATH:-GensPI/Vidu-S3}"', "--revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd",
         "--model-variant " + s.weights,
         ...(gpus > 1 ? ["--num-gpus " + gpus] : []),
-        ...(s.hw === "rtx5090" ? ["--dit-cpu-offload true"] : []),
+        ...(s.hw === "rtx5090" ? ["--text-encoder-cpu-offload true"] : []),
         "--attention-backend " + (s.hw === "h200" ? "fa" : "torch_sdpa"), "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
       ];
-      const verified = errors.length === 0 && (s.hw === "b300" || (s.hw === "b200" && gpus === 1) || s.hw === "h200");
+      const verified = errors.length === 0 && (s.hw === "b300" || (s.hw === "b200" && gpus === 1) || s.hw === "h200" ||
+        (s.hw === "rtx5090" && s.weights === "editing-mini"));
       const status = errors.length ? "error" : verified ? "verified" : "unverified";
       return { match: { hw: s.hw }, nnodes: 1, verified, flags,
         builder: { topology: t, topologySummary: gpus + (gpus === 1 ? " GPU" : " GPUs") + " on one host",
