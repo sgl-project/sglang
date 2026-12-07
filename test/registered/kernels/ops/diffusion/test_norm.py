@@ -77,6 +77,50 @@ def _cl3d(shape, dtype):
     )
 
 
+@pytest.mark.parametrize("batch,heads", [(1, 32), (1, 8), (2, 8)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_one_pass_rmsnorm_packed_heads(batch, heads, dtype):
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+
+    packed = torch.randn(batch, 33, 48, 128, device=DEVICE, dtype=dtype)
+    start = 0 if heads == 32 else 32
+    x = packed[:, :, start : start + heads]
+    norm = RMSNorm(128, eps=1e-6).to(device=DEVICE, dtype=dtype)
+    with torch.no_grad():
+        norm.weight.normal_()
+        expected = norm(x.contiguous().reshape(-1, 128)).view_as(x)
+        actual = norm(x)
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_one_pass_rmsnorm_with_batch_padding():
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+
+    packed = torch.randn(2, 35, 48, 128, device=DEVICE, dtype=torch.bfloat16)
+    x = packed[:, 1:34, 32:40]
+    norm = RMSNorm(128, eps=1e-6).to(device=DEVICE, dtype=x.dtype)
+    with torch.no_grad():
+        expected = norm(x.contiguous()).view_as(x)
+        actual = norm(x)
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_one_pass_rmsnorm_packed_fake_layout():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from sglang.kernels.ops.diffusion import triton_one_pass_rms_norm
+
+    with FakeTensorMode():
+        packed = torch.empty(2, 17, 48, 128, device=DEVICE, dtype=torch.bfloat16)
+        x = packed[:, :, 32:40]
+        weight = torch.ones(128, device=DEVICE, dtype=x.dtype)
+        result = triton_one_pass_rms_norm(x, weight)
+        assert result.shape == x.shape
+        assert result.is_contiguous()
+
+
 # ---------------------------------------------------------------------------
 # GroupNorm + SiLU
 # ---------------------------------------------------------------------------

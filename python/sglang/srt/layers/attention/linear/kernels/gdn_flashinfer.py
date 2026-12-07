@@ -23,6 +23,9 @@ from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
     gather_pool_states,
     scatter_pool_states,
 )
+from sglang.srt.layers.attention.linear.selection import (
+    flashinfer_gdn_verify_supported,
+)
 from sglang.srt.runtime_context import (
     mamba_cache_chunk_size,
 )
@@ -274,7 +277,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # The SM120 chunked-prefill kernel only accepts float32 initial
         # states; SM100 accepts the state-pool dtype directly.
         self._prefill_needs_fp32_state = sm_major >= 12
-        self.supports_target_verify = sm_major in (9, 10)
+        self.supports_target_verify = flashinfer_gdn_verify_supported(
+            torch.cuda.get_device_capability()
+        )
         self._aligned_input_buffers: dict[tuple, torch.Tensor] = {}
         self._aligned_parameter_cache: dict[
             tuple, tuple[torch.Tensor, torch.Tensor]
