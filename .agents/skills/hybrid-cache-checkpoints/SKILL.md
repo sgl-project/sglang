@@ -16,7 +16,7 @@ A hybrid model can resume a prefix only from a position where the tree holds a r
 
 ## Where it lives
 
-- `MambaComponent._defers_checkpoint` / `prepare_for_caching_req` (`mem_cache/unified_cache/components/mamba.py`): below level 3 a running request's checkpoint donates nothing and inserts nothing, except at its fork point or once its prompt is complete (the last tracked boundary within the prompt). `InsertParams.mamba_checkpoint_deferred` tells `cleanup_after_caching_req` to keep `mamba_last_track_seqlen`, so the finished insert still lands the prompt-end state.
+- `MambaComponent._defers_checkpoint` / `prepare_for_caching_req` (`mem_cache/unified_cache/components/mamba.py`): below level 3 a running request's checkpoint donates nothing and inserts nothing, except at its fork point or once its prompt is complete (the last tracked boundary within the prompt). `InsertParams.mamba_checkpoint_deferred` tells `cleanup_after_caching_req` to keep `mamba_last_track_seqlen`, so the finished insert still lands the prompt-end state. A checkpoint that finds no free state slot is deferred the same way, except in a tree with window slots: there it sets `mamba_checkpoint_dropped`, because a kept checkpoint would hold window rows behind it, and window retirement measures from the request's frontier instead.
 - `exec.mamba.mamba_path_state_cap` (derived, `arg_groups/overrides.py::mamba_path_state_cap_of`) feeds the cap to both tree cores.
 - A tree with sliding-window slots keeps checkpointing every chunk at level 2: prefill frees window rows only behind a checkpoint the tree takes.
 
