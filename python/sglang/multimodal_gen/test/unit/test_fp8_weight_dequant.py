@@ -11,9 +11,12 @@ from sglang.multimodal_gen.runtime.layers.quantization import fp8 as fp8_module
 from sglang.multimodal_gen.runtime.layers.quantization import weight_only_fp8
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8Config,
+    _dequantize_block_weight,
     _dequantize_serialized_weight,
+    validate_fp8_block_device,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8_capability import (
+    block_fp8_gemm_supported,
     fp8_linear_gemm_supported,
     scaled_mm_fp8_supported,
 )
@@ -36,8 +39,13 @@ def _rand_scale():
 def _build_linear(config, supported, bias=False, prefix="proj"):
     # The decision is taken when the quant method is built, so the capability
     # patch has to wrap layer construction.
-    with mock.patch.object(
-        fp8_module, "fp8_linear_gemm_supported", return_value=supported
+    with (
+        mock.patch.object(
+            fp8_module, "fp8_linear_gemm_supported", return_value=supported
+        ),
+        mock.patch.object(
+            fp8_module, "block_fp8_gemm_supported", return_value=supported
+        ),
     ):
         layer = ReplicatedLinear(
             _IN_FEATURES,
@@ -60,6 +68,119 @@ def _rowwise_layer(supported):
 def _per_tensor_layer(supported):
     config = Fp8Config(is_checkpoint_fp8_serialized=True, activation_scheme="static")
     return _build_linear(config, supported)
+
+
+_BLOCK_IN = 256
+_BLOCK_OUT = 128
+_BLOCK_SIZE = (128, 128)
+
+
+def _block_layer(supported, activation_block_size=None):
+    kwargs = dict(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=list(_BLOCK_SIZE),
+    )
+    if activation_block_size is not None:
+        kwargs["activation_block_size"] = activation_block_size
+    with (
+        mock.patch.object(
+            fp8_module, "fp8_linear_gemm_supported", return_value=supported
+        ),
+        mock.patch.object(
+            fp8_module, "block_fp8_gemm_supported", return_value=supported
+        ),
+        # Block weight creation reads the tensor-parallel size.
+        mock.patch.object(
+            fp8_module, "get_tensor_model_parallel_world_size", return_value=1
+        ),
+    ):
+        return ReplicatedLinear(
+            _BLOCK_IN,
+            _BLOCK_OUT,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=Fp8Config(**kwargs),
+            prefix="proj",
+        )
+
+
+def _rand_block_weight():
+    return (torch.randn(_BLOCK_OUT, _BLOCK_IN) * 0.5).to(torch.float8_e4m3fn)
+
+
+def _rand_block_scale():
+    return torch.rand(1, _BLOCK_IN // _BLOCK_SIZE[1]) + 0.5
+
+
+def _reference_block_dequant(weight, scale_inv, dtype=torch.bfloat16):
+    rows, columns = weight.shape
+    expanded = scale_inv.float().repeat_interleave(_BLOCK_SIZE[0], 0)[:rows]
+    expanded = expanded.repeat_interleave(_BLOCK_SIZE[1], 1)[:, :columns]
+    return (weight.float() * expanded).to(dtype)
+
+
+class TestBlockSerializedFp8(unittest.TestCase):
+    def _loaded(self, supported, activation_block_size=None):
+        layer = _block_layer(supported, activation_block_size)
+        weight, scale = _rand_block_weight(), _rand_block_scale()
+        layer.weight.data.copy_(weight)
+        layer.weight_scale_inv.data.copy_(scale)
+        layer.quant_method.process_weights_after_loading(layer)
+        return layer, weight, scale
+
+    def test_block_weight_is_decoded_when_the_block_gemm_is_missing(self):
+        layer, weight, scale = self._loaded(supported=False)
+
+        self.assertEqual(layer.weight.dtype, torch.bfloat16)
+        self.assertEqual(tuple(layer.weight.shape), (_BLOCK_IN, _BLOCK_OUT))
+        expected = _reference_block_dequant(weight, scale)
+        torch.testing.assert_close(layer.weight.t(), expected, rtol=0, atol=0)
+
+    def test_block_apply_matches_the_reference_dequantized_gemm(self):
+        layer, weight, scale = self._loaded(supported=False)
+
+        x = torch.randn(2, 3, _BLOCK_IN, dtype=torch.bfloat16)
+        output = layer.quant_method.apply(layer, x)
+
+        reference = F.linear(x, _reference_block_dequant(weight, scale))
+        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+
+    def test_shared_activation_scales_skip_quantization(self):
+        layer, weight, scale = self._loaded(
+            supported=False, activation_block_size=tuple(_BLOCK_SIZE)
+        )
+        method = layer.quant_method
+
+        x = torch.randn(2, _BLOCK_IN, dtype=torch.bfloat16)
+        # The fused two-projection callers share one activation quantization.
+        self.assertIsNone(method.prepare_input(layer, x))
+        reference = F.linear(x, _reference_block_dequant(weight, scale))
+        torch.testing.assert_close(
+            method.apply_prepared(layer, x, None), reference, rtol=0, atol=0
+        )
+        torch.testing.assert_close(method.apply(layer, x), reference, rtol=0, atol=0)
+
+    def test_supported_device_keeps_the_block_gemm(self):
+        self.assertFalse(
+            _block_layer(supported=True).quant_method.use_dequantized_weight
+        )
+        self.assertTrue(
+            _block_layer(supported=False).quant_method.use_dequantized_weight
+        )
+
+
+class TestDequantizeBlockWeight(unittest.TestCase):
+    def test_padded_output_rows_are_trimmed(self):
+        weight = (torch.randn(100, _BLOCK_IN) * 0.5).to(torch.float8_e4m3fn)
+        scale = _rand_block_scale()
+
+        decoded = _dequantize_block_weight(weight, scale, _BLOCK_SIZE, torch.bfloat16)
+
+        self.assertEqual(tuple(decoded.shape), (100, _BLOCK_IN))
+        torch.testing.assert_close(
+            decoded, _reference_block_dequant(weight, scale), rtol=0, atol=0
+        )
 
 
 class TestRowwiseSerializedFp8(unittest.TestCase):
@@ -240,6 +361,18 @@ class TestFp8Capability(unittest.TestCase):
     def test_probe_is_false_without_a_device(self):
         scaled_mm_fp8_supported.cache_clear()
         self.assertFalse(scaled_mm_fp8_supported())
+
+    @unittest.skipIf(torch.version.hip is not None, "ROCm builds gate by architecture")
+    def test_non_rocm_block_gate_keeps_its_existing_dispatch(self):
+        self.assertTrue(block_fp8_gemm_supported())
+
+    @unittest.skipIf(torch.version.hip is None, "ROCm-only gate")
+    def test_block_device_gate_rejects_a_device_without_the_gemm(self):
+        with mock.patch.object(
+            fp8_module, "block_fp8_gemm_supported", return_value=False
+        ):
+            with self.assertRaises(RuntimeError):
+                validate_fp8_block_device("cuda")
 
 
 if __name__ == "__main__":

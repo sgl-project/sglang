@@ -139,6 +139,16 @@ class TestLinears(unittest.TestCase):
         want = weight.float() * scale[rows][:, columns]
         self.assertTrue(torch.equal(got, want))
 
+    def test_decoded_weights_are_not_wrapped(self):
+        """A layer already running 16 bits on every step needs no override."""
+        method = step_precision.Fp8LinearMethod.__new__(step_precision.Fp8LinearMethod)
+        method.block_quant = True
+        method.use_marlin = False
+        method.use_gfx1250_triton_fp8 = False
+        method.use_dequantized_weight = True
+        layer = SimpleNamespace(weight_scale_inv=None)
+        self.assertFalse(step_precision._covered(method, layer))
+
 
 class _Layer:
     """The fields apply_attention_backend_override reads."""
