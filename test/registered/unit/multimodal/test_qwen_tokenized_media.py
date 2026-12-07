@@ -93,7 +93,7 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 IMAGE, VIDEO, AUDIO, START, END, EOS = 101, 102, 103, 104, 105, 106
 TOKEN_TEXT = {
@@ -485,6 +485,43 @@ class TestQwenTokenizedMedia(CustomTestCase):
                 for item in legacy.mm_items
             ],
         )
+
+    def test_epd_image_identity_tracks_its_own_mrope_grid(self):
+        hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy", mm_process_config={}, mm_feature_transport="cpu"
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
+        self.addCleanup(processor.shutdown)
+
+        prompt = [START, IMAGE, END, 2]
+        rows = torch.arange(24, dtype=torch.float32).reshape(8, 3)
+        grid = torch.tensor([[1, 4, 8]])
+        rotated_grid = grid[:, [0, 2, 1]]
+        first = processor.get_validated_mm_data(
+            prompt, {Modality.IMAGE: rows}, img_grid_thw=grid
+        )
+        rotated = processor.get_validated_mm_data(
+            prompt, {Modality.IMAGE: rows}, img_grid_thw=rotated_grid
+        )
+        self.assertEqual(first.input_ids, rotated.input_ids)
+        self.assertFalse(torch.equal(first.mrope_positions, rotated.mrope_positions))
+        self.assertNotEqual(first.mm_items[0].cache_key, rotated.mm_items[0].cache_key)
+
+        appended = processor.get_validated_mm_data(
+            prompt + [START, VIDEO, END, 2] + prompt,
+            {Modality.IMAGE: torch.cat([rows, rows]), Modality.VIDEO: rows},
+            img_grid_thw=torch.cat([grid, rotated_grid]),
+            video_grid_thw=grid,
+        )
+        torch.testing.assert_close(
+            first.mrope_positions, appended.mrope_positions[:, : len(first.input_ids)]
+        )
+        self.assertEqual(first.mm_items[0].cache_key, appended.mm_items[0].cache_key)
+        self.assertEqual(rotated.mm_items[0].cache_key, appended.mm_items[2].cache_key)
 
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))

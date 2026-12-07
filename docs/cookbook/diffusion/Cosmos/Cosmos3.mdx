@@ -184,10 +184,25 @@ supports Ulysses without TP or Ring; Sim-Auto supports TP and Ulysses subject to
 the checkpoint's query/KV head divisibility, but not Ring or CFG parallelism.
 Causal pipelines use the exported fixed-step schedule and require guidance `1.0`.
 
+At the default `quality="lossless"`, Sim-Auto computes each chunk's control tokens
+once and reuses them in the chunk's later forwards, and Transfer-Auto, Sim-Auto,
+Sim-Transfer and Bimanual decode with the fused VAE normalization kernel. Send
+`quality="exact"` to turn both off.
+
 Use `--component-residency` for memory-constrained deployments. Joint checkpoints
 register `lidar_encoder` and `lidar_decoder` separately from the camera `vae`.
 Bimanual overlaps causal VAE decode only when the VAE is resident; offloaded VAEs
-use the final serial decode stage. The causal pipelines default to `history_mode: auto`,
+use the final serial decode stage. While it overlaps, a request that only saves its
+video also encodes the MP4 during the rollout.
+Sim-Transfer starts decoding the control clip ahead of prompt encoding and
+overlaps causal VAE encoding with decoding when conditioning reuse is inactive
+(such as on multi-rank deployments or when the conditioning cache is disabled).
+On single-rank deployments (`world_size == 1`) with the conditioning cache
+enabled, repeated clips with identical consumed frames and fit parameters reuse
+cached control posteriors. A request that only saves its video also encodes
+the MP4 during the VAE decode, unless it sets `show_control_condition` or
+`transfer_output_size="original"`.
+The causal pipelines default to `history_mode: auto`,
 which follows the export's training K/V window: a sliding cache over the artifact's
 `window_frames` and `sink_frames` when the export records `kv_cache_inference_size`, the
 whole clip otherwise; frustum retrieval needs `history_mode: full`. History-window

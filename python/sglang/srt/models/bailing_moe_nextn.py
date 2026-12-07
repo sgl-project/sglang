@@ -80,7 +80,6 @@ class BailingMoEModelNextN(nn.Module):
         self.end_layer = 1
         self.total_num_layers = 1
         self.vocab_size = config.vocab_size
-        config.for_nextn_model = True
 
         if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
             logger.debug(
@@ -218,6 +217,13 @@ class BailingMoeForCausalLMNextN(nn.Module):
         if not _is_bailing_moe_v3_config(hf_config):
             return 0
         return BailingMoeV3ForCausalLM.num_fusable_shared_experts(hf_config)
+
+    @classmethod
+    def shared_experts_unfused_layers(cls, hf_config):
+        # The MTP layer's limits sit after the target decoder layers' entries.
+        if not _is_bailing_moe_v3_config(hf_config):
+            return ()
+        return BailingMoeV3ForCausalLM.shared_experts_unfused_layers(hf_config)
 
     def __init__(
         self,
