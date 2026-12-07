@@ -53,6 +53,8 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         `graph_token_ids`: tokens a CUDA graph already sampled from these
         logits; they replace the stages after the watermark.
         """
+        if logits_output.screened_token_ids is not None:
+            return logits_output.screened_token_ids
         sampling_info = forward_batch.sampling_info
         if observer is not None and not observer.is_active(sampling_info):
             observer = None

@@ -556,6 +556,8 @@ class Envs:
     # numerical / index violations instead of getting silent NaN cascades.
     SGLANG_ENABLE_ASYNC_ASSERT = EnvBool(False)
     SGLANG_ENABLE_NAN_LOGITS_CHECK = EnvBool(False)
+    SGLANG_QWEN4_SCREENED_GREEDY_HEAD = EnvBool(False)
+    SGLANG_ALLOW_BF16_REDUCED_PRECISION_REDUCTION = EnvBool(None)
     # Signal level for value/index validity checks (nan/inf/oob/...); see
     # invariants.py. OFF (prod default) runs only the free data layer, WARN
     # adds throttled logging, STRICT (CI default) crashes on violations.
