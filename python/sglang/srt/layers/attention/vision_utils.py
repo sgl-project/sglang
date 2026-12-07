@@ -55,7 +55,10 @@ class _SegmentPlan(NamedTuple):
 
 
 @functools.lru_cache(maxsize=256)
-def _segment_plan(bounds: tuple[int, ...], max_batched_len: int) -> _SegmentPlan:
+def _segment_plan(
+    layout: tuple[int, ...], max_batched_len: int, *, from_lengths: bool = False
+) -> _SegmentPlan:
+    bounds = tuple(itertools.accumulate(layout, initial=0)) if from_lengths else layout
     singles, starts_by_len = [], {}
     for start, stop in zip(bounds[:-1], bounds[1:]):
         if start < stop <= start + max_batched_len:
@@ -148,9 +151,9 @@ def sdpa_packed_segments(
     on them. Without batching, this runs the loop SRT or Kimi-K3 had. The
     result may be a non-contiguous ``[tokens, heads, head_dim]`` view.
     """
-    if not dropout_p and can_batch_packed_segments(query):
+    if len(lengths) != 1 and not dropout_p and can_batch_packed_segments(query):
         plan = _segment_plan(
-            (0, *itertools.accumulate(lengths)), _flash_key_block(query.shape[-1])
+            tuple(lengths), _flash_key_block(query.shape[-1]), from_lengths=True
         )
         # batch only when that at least halves the attention calls: a batch
         # adds gathers and copies that a few saved calls do not pay for

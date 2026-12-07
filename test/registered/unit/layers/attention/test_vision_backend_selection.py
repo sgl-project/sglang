@@ -199,6 +199,8 @@ def test_per_sequence_sdpa_matches_masked(flatten_batch, cu):
 def test_packed_segment_plan_groups_short_equal_segments():
     bounds = (0, 4, 8, 8, 10, 14, 30, 32)
     plan = vision_utils._segment_plan(bounds, 8)
+    lengths = (4, 4, 0, 2, 4, 16, 2)
+    assert vision_utils._segment_plan(lengths, 8, from_lengths=True) == plan
     # lengths 4, 4, 0, 2, 4, 16, 2: the 16-token segment exceeds the block
     assert plan.singles == ((14, 30),) and plan.segments == 6
     assert plan.groups == ((4, (0, 4, 10)), (2, (8, 30)))
@@ -224,6 +226,18 @@ def test_packed_segment_batching_needs_the_flash_kernel(
     )
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index: capability)
     assert vision_utils._flash_serves.__wrapped__(0, head_dim) is served
+
+
+def test_single_sdpa_segment_skips_batch_planning(monkeypatch):
+    probe = Mock(side_effect=AssertionError("single segment cannot be batched"))
+    monkeypatch.setattr(vision_utils, "can_batch_packed_segments", probe)
+    q, k, v = torch.randn(5, 3, 2, 4).unbind(1)
+    expected = F.scaled_dot_product_attention(
+        *(t.transpose(0, 1).unsqueeze(0) for t in (q, k, v))
+    )[0].transpose(0, 1)
+    actual = vision_utils.sdpa_packed_segments(q, k, v, [5])
+    assert torch.equal(actual, expected)
+    assert actual.stride() == expected.stride()
 
 
 def test_attend_packed_segments_matches_per_segment_calls():
