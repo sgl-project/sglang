@@ -74,13 +74,17 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
         return [self._patchify_image(image) for image in images]
 
     def _patchify_image(self, image):
+        plan = None
         if self.preprocess_backend == "gpu":
             patches, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
             h = plan["height"] // plan["patch_size"]
             w = plan["width"] // plan["patch_size"]
-            return patches, plan, h, w, lh, lw
-        patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
-        return patches, None, h, w, lh, lw
+        else:
+            patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        if self.keep_mm_features_on_device:
+            # Before the next image is prepared, so one host copy is live at a time.
+            patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+        return patches, plan, h, w, lh, lw
 
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
@@ -115,8 +119,6 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                 tokens.append(token)
                 continue
             patches, plan, h, w, lh, lw = next(patchified)
-            if self.keep_mm_features_on_device:
-                patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
             metadata = {"n_vit_h": h, "n_vit_w": w}
             if plan is not None:
                 metadata[GPU_PLAN_KEY] = plan

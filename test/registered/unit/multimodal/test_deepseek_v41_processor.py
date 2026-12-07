@@ -3,9 +3,10 @@
 import asyncio
 import base64
 import io
+import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from PIL import Image
 
@@ -164,6 +165,45 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         ids, images = self._prompt([_image("wide"), _text(literal)])
         with self.assertRaisesRegex(ValueError, "placeholders and images must match"):
             self._process(ids, images * 2)
+
+    def test_each_image_moves_to_the_device_before_the_next_is_prepared(self):
+        """With features kept on the device, the worker copies each image to the
+        device as soon as it is prepared. Copying them after the whole request was
+        prepared held a host copy of every image at once, and ran the copies on
+        the event loop."""
+        live, peak, copy_threads = [0], [0], []
+        prepare = self.processor.cpu_patchify
+
+        class StagedPatches:
+            def __init__(self, patches):
+                self.patches = patches
+                live[0] += 1
+
+            def to(self, device):
+                peak[0] = max(peak[0], live[0])
+                live[0] -= 1
+                copy_threads.append(threading.current_thread())
+                return self.patches
+
+        def staged_patchify(image, config):
+            patches, *grid = prepare(image, config)
+            return (StagedPatches(patches), *grid)
+
+        ids, images = self._prompt([_image("tall"), _image("wide"), _image("square")])
+        with (
+            patch.object(self.processor, "cpu_patchify", staged_patchify),
+            patch.object(
+                DeepseekV41ImageProcessor,
+                "keep_mm_features_on_device",
+                new_callable=PropertyMock,
+                return_value=True,
+            ),
+        ):
+            output = self._process(ids, images)
+        self.assertEqual(len(output.mm_items), 3)
+        self.assertEqual(len(copy_threads), 3)
+        self.assertEqual(peak[0], 1)
+        self.assertNotIn(threading.current_thread(), copy_threads)
 
     def test_text_prompt_counts_placeholders_by_spelling(self):
         """A text prompt has only spellings, so each one needs an image."""
