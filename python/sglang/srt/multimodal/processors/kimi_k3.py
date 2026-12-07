@@ -32,6 +32,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
     KimiK3DeferredPreprocessing,
     composite_transparent_bg,
     k3_source_hwc,
+    resizes_on_host,
     to_chw_uint8,
 )
 from sglang.srt.multimodal.media_artifacts import (
@@ -273,6 +274,9 @@ def _preprocess_k3_video(
         len(video), video.avg_fps, width, height, media_proc_cfg, config
     )
     lut = normalization_lut(config.image_mean, config.image_std)
+    if pixel_values_dtype is not None:
+        # Each gathered value is cast alike, so the gather writes the transport dtype.
+        lut = lut.to(pixel_values_dtype)
     _, grid_h, grid_w = _grid_thw_from_resize_config(resize_config, config.patch_size)
     chunk_size = media_proc_cfg["temporal_merge_kernel_size"]
     timestamps, chunks = [], []
@@ -282,8 +286,6 @@ def _preprocess_k3_video(
         pixel_values = _host_preprocess_frames(
             frames, resize_config, lut=lut, patch_size=config.patch_size
         )
-        if pixel_values_dtype is not None:
-            pixel_values = pixel_values.to(pixel_values_dtype)
         timestamps.append(_format_k3_timestamp(chunk[0], video.avg_fps))
         chunks.append((pixel_values, (len(chunk), grid_h, grid_w)))
     return (width, height), timestamps, resize_config["num_tokens"], chunks
@@ -606,6 +608,9 @@ class KimiK3ImageProcessor(
                     and ("A" in image.getbands() or "transparency" in image.info)
                     else 3
                 )
+                if resizes_on_host(image):
+                    width = resize_config["new_width"]
+                    height = resize_config["new_height"]
             raw_bytes += channels * width * height
             padded_width = resize_config["new_width"] + resize_config["pad_width"]
             padded_height = resize_config["new_height"] + resize_config["pad_height"]

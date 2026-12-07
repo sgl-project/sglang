@@ -242,6 +242,13 @@ def to_hwc_uint8(image: Union[torch.Tensor, Image.Image]) -> torch.Tensor:
 _CONVERT_BEFORE_RESIZE = {"RGB": "RGB", "RGBA": "RGBA", "L": "RGB", "LA": "RGBA"}
 
 
+def resizes_on_host(image: Image.Image) -> bool:
+    """Whether ``to_chw_uint8`` stages this image at its resized size."""
+    return image.mode not in _CONVERT_BEFORE_RESIZE or (
+        image.mode == "L" and "transparency" in image.info
+    )
+
+
 def _pil_source_pixels(image: Image.Image, resize_config: dict) -> np.ndarray:
     """HWC uint8 RGB or RGBA that resizes to what the checkpoint composites.
 
@@ -250,12 +257,13 @@ def _pil_source_pixels(image: Image.Image, resize_config: dict) -> np.ndarray:
     resized on the host with the checkpoint's own call, so the GPU only
     composites, pads and normalizes.
     """
-    mode = _CONVERT_BEFORE_RESIZE.get(image.mode)
-    if mode is None or (image.mode == "L" and "transparency" in image.info):
+    if resizes_on_host(image):
         size = (resize_config["new_width"], resize_config["new_height"])
         image = image.resize(size, resample=Image.Resampling.BICUBIC)
         has_alpha = "A" in image.getbands() or "transparency" in image.info
         mode = "RGBA" if has_alpha else "RGB"
+    else:
+        mode = _CONVERT_BEFORE_RESIZE[image.mode]
     return np.array(image.convert(mode), copy=True)
 
 
