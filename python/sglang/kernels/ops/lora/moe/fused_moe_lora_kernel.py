@@ -191,7 +191,11 @@ def _fused_moe_lora_kernel(
     accumulator = accumulator.to(c_ptr.dtype.element_ty)
     # Write back the block of the output
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = cur_c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+    c_ptrs = (
+        cur_c_ptr
+        + stride_cm * offs_token[:, None].to(tl.int64)
+        + stride_cn * offs_cn[None, :]
+    )
     c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
 
     if ADD_TO_OUTPUT:
@@ -380,6 +384,7 @@ def _fused_moe_lora_expand(
         -1, a_intermediate_cache1.shape[3]
     )
 
+    use_gdc = current_arch().supports_pdl
     expand_config = {
         "BLOCK_SIZE_M": block_size_m,
         "BLOCK_SIZE_N": block_size_n,
@@ -388,11 +393,8 @@ def _fused_moe_lora_expand(
         "num_warps": num_warps,
         "num_stages": num_stages,
         "SPLIT_K": split_k,  # direct-add output requires SPLIT_K == 1
-        # The expand kernel is the first writer of this output region after the
-        # base MoE GEMM (and, for the gate_up path, the shrink kernel). Keep it
-        # in plain stream order instead of relying on a cross-kernel PDL proof.
-        "USE_GDC": False,
-        "launch_pdl": False,
+        "USE_GDC": use_gdc,
+        "launch_pdl": use_gdc,  # triton kernel metadata
     }
 
     grid = lambda META: (
