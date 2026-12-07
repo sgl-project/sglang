@@ -18,6 +18,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8_capability import (
     fp8_linear_gemm_supported,
 )
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
+from sglang.multimodal_gen.runtime.utils.device_errors import (
+    is_unrecoverable_device_error,
+)
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
 
 FP8_WEIGHT_DTYPE = torch.float8_e4m3fn
@@ -106,12 +109,14 @@ def _apply_weight_only_fp8_linear(
         except (ImportError, NotImplementedError):
             pass
         except RuntimeError as error:
-            # A device without an FP8 matrix core (RDNA, e.g. gfx1151) raises
-            # RuntimeError from torch._scaled_mm rather than
-            # NotImplementedError; the weight-only path below is correct there.
-            # Real failures -- an OOM in particular -- must still surface.
-            if "out of memory" in str(error).lower() or isinstance(
-                error, getattr(torch, "OutOfMemoryError", ())
+            # torch._scaled_mm rejects a device without an FP8 matrix core with
+            # a RuntimeError rather than NotImplementedError; the weight-only
+            # GEMM below is correct there. Allocator and device failures --
+            # an OOM in particular -- must still surface.
+            if (
+                isinstance(error, torch.OutOfMemoryError)
+                or "out of memory" in str(error).lower()
+                or is_unrecoverable_device_error(error)
             ):
                 raise
 
