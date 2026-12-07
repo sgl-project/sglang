@@ -1070,6 +1070,8 @@ class ServerArgsAutoTuner:
             deployment_config.auto_enable_cfg_parallel
             and args.enable_cfg_parallel is None
             and not self._has_explicit_parallel_policy()
+            # _adjust_parallelism fits CFG parallel to an explicit K/V gather
+            and args.kv_gather_degree is None
             and args._model_default_uses_cfg()
         ):
             args.enable_cfg_parallel = True

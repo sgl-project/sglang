@@ -51,15 +51,39 @@ _CUDA_SM9X_SM10X = frozenset(
 # ---------------------------------------------------------------------------
 _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
     (
+        "diffusion.lingbot_vla_rmsnorm",
+        KernelBackend.TRITON,
+        "norm.lingbot_vla_rmsnorm_triton:lingbot_vla_rmsnorm",
+        _CUDA,
+    ),
+    (
+        "diffusion.lingbot_vla_routed_experts",
+        KernelBackend.TRITON,
+        "gemm.lingbot_vla_moe_triton:lingbot_vla_routed_experts",
+        frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    ),
+    (
         "diffusion.rmsnorm_mean_square_bitexact",
         KernelBackend.TRITON,
         "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_mean_square_bitexact",
         _CUDA,
     ),
     (
+        "diffusion.winograd_conv3d",
+        KernelBackend.TRITON,
+        "conv.winograd_conv3d_triton:try_winograd_conv3d",
+        _CUDA,
+    ),
+    (
         "diffusion.depthwise_conv3x3_bias_glu",
         KernelBackend.KDA,
         "sglang.kernels.kda_kernels.sana_depthwise_glu_triton:fused_depthwise_conv3x3_bias_glu",
+        _CUDA,
+    ),
+    (
+        "diffusion.sana_wm_spatial_glu",
+        KernelBackend.KDA,
+        "sglang.kernels.kda_kernels.sana_wm_spatial_glu:sana_wm_spatial_glu",
         _CUDA,
     ),
     (
@@ -90,6 +114,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.gelu_tanh_cat",
         KernelBackend.JIT,
         "activation.gelu_tanh_cat_jit:fused_gelu_tanh_cat",
+        _CUDA,
+    ),
+    (
+        "diffusion.apply_rms_weight_bf16",
+        KernelBackend.TRITON,
+        "norm.rmsnorm_cast_before_weight_bitexact:apply_rms_weight_bf16",
         _CUDA,
     ),
     (
@@ -477,6 +507,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.sana_wm_bidirectional_short_conv",
+        KernelBackend.KDA,
+        "sglang.kernels.kda_kernels.sana_wm_temporal_k:sana_wm_bidirectional_short_conv",
+        _CUDA_SM10X,
+    ),
+    (
         "diffusion.situ_softcap_mul",
         KernelBackend.TRITON,
         "activation.situ_softcap_mul_bitexact:fused_situ_softcap_mul_bitexact",
@@ -546,6 +582,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.bias_residual_add",
         KernelBackend.JIT,
         "norm.bias_residual_add_jit:bias_residual_add",
+        _CUDA,
+    ),
+    (
+        "diffusion.pixel_norm_silu",
+        KernelBackend.TRITON,
+        "norm.pixel_norm_silu_bitexact:pixel_norm_silu",
         _CUDA,
     ),
     (
@@ -784,6 +826,8 @@ _EXPORTS: dict[str, str] = {
     "is_channels_last_dense": "norm.channel_rmsnorm_silu_nhwc_jit",
     "bias_residual_add": "norm.bias_residual_add_jit",
     "can_use_bias_residual_add": "norm.bias_residual_add_jit",
+    "can_use_pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
+    "pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
     "can_use_fused_rmsnorm_modulation": "norm.rmsnorm_scale_shift_bitexact",
     "can_use_fused_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_bitexact",
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
@@ -796,7 +840,9 @@ _EXPORTS: dict[str, str] = {
     "try_fused_scale_residual_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "validate_scale_shift": "norm.scale_residual_norm_cutedsl",
     "try_fused_scale_residual_norm_scale_shift_nvfp4": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
+    "apply_rms_weight_bf16": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_mean_square": "norm.rmsnorm_cast_before_weight_bitexact",
+    "lingbot_vla_rmsnorm": "norm.lingbot_vla_rmsnorm_triton",
     "rmsnorm_mean_square_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_cast_before_weight": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_cast_before_weight_scale": "norm.rmsnorm_cast_before_weight_bitexact",
@@ -890,6 +936,7 @@ _EXPORTS: dict[str, str] = {
     # Activation-function fusions
     "fused_bias_glu": "activation.sana_conv_post_triton",
     "fused_bias_silu": "activation.sana_conv_post_triton",
+    "sana_wm_spatial_glu": "sglang.kernels.kda_kernels.sana_wm_spatial_glu",
     "fused_depthwise_conv3x3_bias_glu": "sglang.kernels.kda_kernels.sana_depthwise_glu_triton",
     "fused_packed_silu_mul_bitexact": "activation.silu_mul_bitexact",
     "fused_silu_mul_bitexact": "activation.silu_mul_bitexact",
@@ -898,6 +945,7 @@ _EXPORTS: dict[str, str] = {
     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
+    "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
     "fused_bigdn_func": "attention.sana_wm_gdn_triton",
     "fused_qk_inv_rms": "attention.sana_wm_gdn_triton",
     "prepare_rope_tables": "attention.sana_wm_gdn_triton",
@@ -922,6 +970,8 @@ _EXPORTS: dict[str, str] = {
     "flux3_nvfp4_linear_swiglu_fp4": "gemm.flux3_nvfp4_prims_ts",
     "flux3_nvfp4_qkv_qknorm_rope": "gemm.flux3_nvfp4_prims_ts",
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
+    "lingbot_vla_routed_experts": "gemm.lingbot_vla_moe_triton",
+    "try_winograd_conv3d": "conv.winograd_conv3d_triton",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
     # Data movement: bitwise identical to the aten chains they replace
