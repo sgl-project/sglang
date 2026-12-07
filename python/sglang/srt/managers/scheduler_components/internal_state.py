@@ -103,6 +103,13 @@ class SchedulerInternalStateController:
         state["decode_cuda_graph_memory_gb"] = round(
             sum(graph_memory[phase] for phase in _DECODE_GRAPH_PHASES), 3
         )
+        prealloc_queue = self.scheduler.disagg_decode_prealloc_queue
+        if prealloc_queue is not None:
+            state["decode_prefix_reuse"] = {
+                "published": prealloc_queue.published_destinations,
+                "prefix": prealloc_queue.prefix_destinations,
+                "prefix_tokens": prealloc_queue.prefix_destination_tokens,
+            }
 
     def _add_elastic_ep(self, state: Dict[str, Any]) -> None:
         if get_exec().moe.elastic_ep_backend is None:

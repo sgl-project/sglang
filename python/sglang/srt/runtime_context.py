@@ -606,7 +606,6 @@ class MoeFlags(_FlagGroupBase):
     sbo_enabled: bool | None = None
     tbo_token_distribution_threshold: float | None = None
     disable_fp4_allgather: bool | None = None
-    quantization: str | None = None
 
 
 class DpFlags(_FlagGroupBase):
@@ -688,8 +687,14 @@ class Resources(_FlagGroupBase):
     experts_capturer: Any = None
     # The shared TCPStore created during distributed initialization.
     tcp_store: Any = None
+    # The FlashInfer managed autotune store this process tunes into and serves
+    # from, as its target runner decided: a root, or False for the per-rank JSON
+    # cache (owning accessor in model_executor.runner.flashinfer_autotune).
+    flashinfer_autotune_root: Any = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
+    # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
+    attn_tp_push_comm: Any = None
 
 
 class LoRABatchLayout(Enum):
@@ -2100,6 +2105,14 @@ def process_model_config():
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
     return model_config_of(get_server_args())
+
+
+def published_quantization() -> Optional[str]:
+    """The launch's resolved quantization method, independent of model scope.
+    Unlike ``get_model().quantization``, this never answers for a draft."""
+    from sglang.srt.arg_groups.overrides import resolution_result
+
+    return resolution_result(get_server_args(), "quantization")
 
 
 def reports_expert_balancedness() -> bool:
