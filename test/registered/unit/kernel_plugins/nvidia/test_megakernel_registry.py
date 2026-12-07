@@ -25,7 +25,6 @@ def make_spec(name, *targets):
         requires=registry.Requirements(
             device_targets=frozenset(targets), tp_sizes=frozenset()
         ),
-        features=frozenset(),
         numerics=registry.Numerics(kind=registry.NumericsKind.BITWISE),
         max_rows=1,
         build=lambda model, config, context: None,
@@ -147,6 +146,7 @@ class TestMegakernelRegistry(unittest.TestCase):
         )
         config = SimpleNamespace(architectures=[OTHER_ARCH])
         with (
+            patch.object(binding, "get_device", return_value=SimpleNamespace(gpu_id=3)),
             patch.object(binding, "device_isa", return_value=CUDA) as device_isa,
             patch.object(binding, "_gather_tp", side_effect=lambda result: [result]),
             patch.object(
@@ -158,6 +158,7 @@ class TestMegakernelRegistry(unittest.TestCase):
             self.assertIsNone(
                 binding._find_spec_on_every_rank(hf_config=config, is_draft=True)
             )
+            device_isa.assert_called_once_with(3)
             device_isa.return_value = OOT
             with self.assertRaisesRegex(ValueError, "provider unavailable"):
                 binding._find_spec_on_every_rank(hf_config=config, is_draft=True)
