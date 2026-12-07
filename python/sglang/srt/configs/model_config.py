@@ -28,7 +28,10 @@ from transformers.utils import cached_file
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
-from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
+from sglang.srt.configs.bailing_hybrid import (
+    BailingHybridConfig,
+    is_bailing_multi_gate_enabled,
+)
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.ernie55 import (
     ERNIE5_5_ARCHS,
@@ -816,6 +819,7 @@ class ModelConfig:
             self.hf_config.architectures,
             is_embedding_requested=bool(is_embedding),
             is_embedding_gemma=self.is_embedding_gemma,
+            hf_config=self.hf_config,
         )
 
         rope_scaling = getattr(self.hf_text_config, "rope_parameters", None) or getattr(
@@ -930,6 +934,15 @@ class ModelConfig:
             n_group = getattr(self.hf_config, "n_group", None)
             if n_group is not None:
                 self.hf_config.topk_group = n_group
+
+        # ERNIE 5.5 mxfp4 ckpts may declare the routed-expert layout via expert_dtype.
+        if (
+            not self.is_fp4_experts
+            and is_ernie5_5(self.hf_config)
+            and str(quantization_config.get("expert_dtype") or "").lower() == "mxfp4"
+        ):
+            self.is_fp4_experts = True
+            logger.info("Detected ERNIE 5.5 mxfp4 routed-expert layout.")
 
         # Handle hybrid NVFP4 moe (nvidia/DeepSeek-V4-Pro-NVFP4)
         self.nvfp4_moe_meta: Optional[dict] = None
@@ -1063,6 +1076,7 @@ class ModelConfig:
         self.hf_eos_token_id = self._get_hf_eos_token_id()
         # Set by scheduler when reasoning_parser is enabled
         self.think_end_ids: Optional[List[int]] = None
+        self.think_end_lookahead_id: Optional[int] = None
         self.self_opened_think_start_ids: Optional[List[int]] = None
         self.request_selectable_think_end_id_sequences: Optional[List[List[int]]] = None
 
@@ -1342,6 +1356,14 @@ class ModelConfig:
             "BailingMoeV3ForCausalLM",
         ]:
             self.hf_config.architectures[0] = "BailingMoeForCausalLMNextN"
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0] == "BailingMoeForCausalLMNextN"
+            and isinstance(self.hf_config, BailingHybridConfig)
+        ):
+            # The NextN draft builds one full-attention layer; set the layout
+            # before anything sizes it.
+            self.hf_config.for_nextn_model = True
         if (
             is_draft_model
             and self.hf_config.architectures[0] == "Ernie4_5_MoeForCausalLM"
@@ -2324,6 +2346,7 @@ class ModelConfig:
             "auto-round-int8",
             "quark_int4fp8_moe",
             "quark_mxfp4",
+            "inkling2",
             "minimax_m3_nvfp4",
         ]
         if is_gfx95_supported():
@@ -2679,6 +2702,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
     if (
         "LlamaEmbeddingModel" in model_architectures
         or "MistralModel" in model_architectures
+        or "Mistral3ForSequenceClassification" in model_architectures
         or "LlamaForSequenceClassification" in model_architectures
         or "LlamaForSequenceClassificationWithNormal_Weights" in model_architectures
         or "InternLM2ForRewardModel" in model_architectures
@@ -2689,6 +2713,8 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "Qwen3Model" in model_architectures
         or "CLIPModel" in model_architectures
         or "BertModel" in model_architectures
+        or "ModernBertModel" in model_architectures
+        or "ModernBertForMaskedLM" in model_architectures
         or "EmbeddingNemotron3Model" in model_architectures
         or "Contriever" in model_architectures
         or "BertForSequenceClassification" in model_architectures
@@ -2737,11 +2763,13 @@ multimodal_model_archs = [
     "Lfm3AudioForConditionalGeneration",
     "Lfm3OmniForConditionalGeneration",
     "LightOnOCRForConditionalGeneration",
+    "RadioMBartPrefixForCausalLM",
     *MIMO_V2_MULTIMODAL_ARCHS,
     "MiMoV2ASRForCausalLM",
     "MiniCPMO",
     "MiniCPMV",
     "Mistral3ForConditionalGeneration",
+    "Mistral3ForSequenceClassification",
     "MultiModalityCausalLM",
     "MllamaForConditionalGeneration",
     "MossVLForConditionalGeneration",
@@ -2825,6 +2853,8 @@ multimodal_piecewise_cuda_graph_supported_model_archs = [
 multimodal_breakable_cuda_graph_supported_model_archs = [
     "MiniMaxM3SparseForConditionalGeneration",
     "Cohere2VisionForConditionalGeneration",
+    "Gemma4ForConditionalGeneration",
+    "Gemma4UnifiedForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
     "InternS2MobiusForConditionalGeneration",
     "PaddleOCRVLForConditionalGeneration",
@@ -2832,6 +2862,8 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
+    "Qwen3VLForConditionalGeneration",
+    "Qwen3VLMoeForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
@@ -2923,6 +2955,19 @@ _cross_encoding_pooler_archs = [
 
 def is_cross_encoding_pooler_model(model_architectures: List[str]) -> bool:
     return any(arch in _cross_encoding_pooler_archs for arch in model_architectures)
+
+
+# --language-only builds no encoder for these, so images cannot fall back to local work
+_encoderless_language_only_archs = [
+    "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+    "MuseSparkForConditionalGeneration",
+    *INKLING2_ARCHS,
+]
+
+
+def is_encoderless_language_only_model(model_architectures: List[str]) -> bool:
+    return any(arch in _encoderless_language_only_archs for arch in model_architectures)
 
 
 # SequenceClassification models whose forward routes the head through

@@ -3988,9 +3988,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d9d7216e715b2cf4a7860edf836fb60792e1407b3c0360a1241d9c390c21797"
+checksum = "6edef65bd27791a43ef77d3a31b61469e3b98022e06cf1e120c96fd8f3fb30de"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -4011,9 +4011,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe-core"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fbe1e10dc8ec8248ac0276adcaaf0ed3bd3144b4643a6986a634830c720bbf5"
+checksum = "4674d7f5d87878e3525adfe24e0861f5207455b077be255a817193f730a9cb16"
 dependencies = [
  "serde",
  "serde_json",
@@ -4022,9 +4022,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe-encoding"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "febd90c09508323617de22aae68d4ecf5655fe94258e846462c7ed1cb1855f89"
+checksum = "d1eeb2a844faa20387d13295d1249ecba15dbb4ebfc9009c08e9d38ac992e400"
 dependencies = [
  "aho-corasick",
  "serde",
@@ -4037,9 +4037,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe-macros"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2f667efef4ee7a84bf688b04600beaa92b8ed50e3a409e07317f9a3207e7992"
+checksum = "9beed3a02499be64426c4a938606bf7d9e292f79cd62781531065f4d6df00770"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4059,7 +4059,7 @@ dependencies = [
 
 [[package]]
 name = "sglang-api-types"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "prost",

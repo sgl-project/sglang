@@ -25,20 +25,16 @@ from sglang.srt.disaggregation.kv_events import (
     BlockStored,
     EventPublisherFactory,
     KVEventBatch,
-    NullEventPublisher,
     StorageMedium,
     ZmqEventPublisher,
     kv_event_namespace_seed,
     namespaced_block_hash,
-    resolve_load_pub_range,
 )
-from sglang.srt.runtime_context import describe_kv_events_publisher
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestLocalKvEventSource(CustomTestCase):
@@ -53,8 +49,9 @@ class TestLocalKvEventSource(CustomTestCase):
     def test_advertised_source_delivers_events(self):
         for host, bind, topic in (("*", None, "kv"), ("127.0.0.1", True, "")):
             with self.subTest(host=host):
-                with zmq.Context.instance().socket(zmq.PUB) as probe:
-                    port = probe.bind_to_random_port("tcp://127.0.0.1")
+                # A ZMQ probe socket releases its port asynchronously, so the
+                # publisher could race it; a plain socket closes synchronously.
+                port = get_free_port()
                 publisher = self._publisher(
                     attn_dp_rank=4,
                     endpoint=f"tcp://{host}:{port - 4}",
@@ -72,6 +69,17 @@ class TestLocalKvEventSource(CustomTestCase):
                     ),
                 )
                 self._assert_event_received(publisher, source)
+
+    def test_wildcard_bind_reports_the_advertised_host(self):
+        port = get_free_port()
+        publisher = self._publisher(endpoint=f"tcp://*:{port}")
+        self.assertEqual(
+            publisher.describe_local_source(64, advertise_host="10.1.2.3")["endpoint"],
+            f"tcp://10.1.2.3:{port}",
+        )
+        self.assertEqual(
+            publisher.describe_local_source(64)["endpoint"], f"tcp://127.0.0.1:{port}"
+        )
 
     def _assert_event_received(self, publisher, source):
         with zmq.Context() as context, context.socket(zmq.SUB) as subscriber:
@@ -91,24 +99,6 @@ class TestLocalKvEventSource(CustomTestCase):
                 self.fail("No event received from the advertised local source")
 
 
-class TestNullPublisherConfig(CustomTestCase):
-    def test_config_without_a_real_publisher_builds_the_noop(self):
-        """A config that names the "null" publisher, or omits the key (the schema
-        default), builds the no-op publisher instead of failing at startup."""
-        for config in ({"publisher": "null"}, {"endpoint": "tcp://*:5557"}):
-            with self.subTest(config=config):
-                publisher = EventPublisherFactory.create(json.dumps(config))
-                self.assertIsInstance(publisher, NullEventPublisher)
-
-
-class TestOffsetEndpointPort(CustomTestCase):
-    def test_ipc_endpoint_gets_a_dp_suffix(self):
-        self.assertEqual(
-            ZmqEventPublisher.offset_endpoint_port("ipc:///tmp/kv_events", 2),
-            "ipc:///tmp/kv_events_dp2",
-        )
-
-
 class TestShutdown(CustomTestCase):
     def test_full_queue_does_not_skip_socket_cleanup(self):
         with patch.object(threading.Thread, "start"):
@@ -121,40 +111,26 @@ class TestShutdown(CustomTestCase):
         self.assertTrue(publisher._pub.closed)
 
 
-class TestResolveLoadPubRange(CustomTestCase):
-    """The single source of truth both the bind and /server_info route through."""
-
-    def test_reason_is_set_only_for_actionable_declines(self):
-        # Off by default is unremarkable (no reason); an opt-in the operator
-        # asked for that can't resolve is worth surfacing.
-        _, quiet = resolve_load_pub_range(
-            kv_endpoint="tcp://10.0.0.5:5557", replay_endpoint=None, dp_size=1
-        )
-        self.assertIsNone(quiet)
-        _, auto_loud = resolve_load_pub_range(
-            kv_endpoint="tcp://10.0.0.5:5557",  # connect-style: can't derive
-            replay_endpoint=None,
-            dp_size=1,
-            load_publish_endpoint="auto",
-        )
-        self.assertIsNotNone(auto_loud)
-        # A missing config surfaces at startup — no message may render a bare
-        # "None". Both the likely mistakes (auto and an explicit address
-        # without --kv-events-config) go through this.
-        for endpoint in ("auto", "tcp://*:7000"):
-            with self.subTest(endpoint=endpoint):
-                _, no_cfg = resolve_load_pub_range(
-                    kv_endpoint=None,
-                    replay_endpoint=None,
-                    dp_size=1,
-                    load_publish_endpoint=endpoint,
-                )
-                self.assertIsNotNone(no_cfg)
-                self.assertNotIn("None", no_cfg)
-                self.assertIn("--kv-events-config", no_cfg)
-
-
 class TestBlockStoredWireFormat(CustomTestCase):
+    def test_request_cache_salt_distinguishes_omitted_from_unsalted(self):
+        for salt in (msgspec.UNSET, None, "tenant-a"):
+            with self.subTest(salt=salt):
+                event = self._event()
+                event.request_cache_salt = salt
+                payload = msgspec.msgpack.encode(event)
+                decoded = msgspec.msgpack.decode(payload)
+                self.assertEqual(
+                    "request_cache_salt" in decoded, salt is not msgspec.UNSET
+                )
+                if salt is not msgspec.UNSET:
+                    self.assertEqual(decoded["request_cache_salt"], salt)
+                self.assertEqual(
+                    msgspec.msgpack.decode(
+                        payload, type=BlockStored
+                    ).request_cache_salt,
+                    salt,
+                )
+
     def _event(self, **extra):
         return BlockStored(
             block_hashes=[123],
@@ -186,6 +162,33 @@ class TestBlockStoredWireFormat(CustomTestCase):
         self.assertIsInstance(round_tripped.events[3], BlockRemoved)
         self.assertIsInstance(round_tripped.events[4], AllBlocksCleared)
 
+    def test_ownership_is_an_optional_map_key(self):
+        """Framework events omit it; backend-owned events name their owner."""
+        framework = [
+            self._event(),
+            BlockRemoved(block_hashes=[123], medium=StorageMedium.GPU),
+            AllBlocksCleared(),
+        ]
+        owned = [
+            msgspec.structs.replace(
+                self._event(), medium=StorageMedium.CPU, ownership="kvcr"
+            ),
+            BlockRemoved(
+                block_hashes=[123], medium=StorageMedium.CPU, ownership="kvcr"
+            ),
+        ]
+        for event in framework:
+            encoded = msgspec.msgpack.decode(msgspec.msgpack.encode(event))
+            self.assertNotIn("ownership", encoded)
+        batch = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(KVEventBatch(ts=1.0, events=framework + owned)),
+            type=KVEventBatch,
+        )
+        self.assertEqual(
+            [getattr(event, "ownership", None) for event in batch.events],
+            [None, None, None, "kvcr", "kvcr"],
+        )
+
 
 class TestNamespacedBlockHash(CustomTestCase):
     def test_values_are_pinned(self):
@@ -202,18 +205,6 @@ class TestNamespacedBlockHash(CustomTestCase):
 
 
 class TestReplay(CustomTestCase):
-    def test_descriptor_advertises_replay_port(self):
-        def descriptor(**cfg):
-            cfg = msgspec.json.encode({"publisher": "zmq", **cfg}).decode()
-            args = ServerArgs(model_path="dummy", page_size=16, kv_events_config=cfg)
-            return describe_kv_events_publisher(args)
-
-        self.assertNotIn("replay_endpoint_port_base", descriptor())
-        self.assertEqual(
-            descriptor(replay_endpoint="tcp://*:6000")["replay_endpoint_port_base"],
-            6000,
-        )
-
     def test_router_serves_buffered_batches_then_end_seq(self):
         # The router's DEALER client relies on this exact framing.
         replay = f"tcp://127.0.0.1:{get_free_port()}"

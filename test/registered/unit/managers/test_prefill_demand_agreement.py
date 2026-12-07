@@ -11,7 +11,7 @@ import torch
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
 )
@@ -54,7 +54,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
@@ -653,8 +653,8 @@ class TestDecodeCeiling(CustomTestCase):
         queue.scheduler = SimpleNamespace(
             enable_hisparse=False,
             output_streamer=MagicMock(),
-            request_retirer=MagicMock(),
         )
+        queue.request_retirer = MagicMock()
         return queue
 
     def test_ceiling_prices_the_state_slots_a_request_takes(self):

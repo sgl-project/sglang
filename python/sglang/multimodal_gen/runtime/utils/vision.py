@@ -2,14 +2,14 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import os
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from io import BytesIO
 from typing import BinaryIO
-from urllib.parse import unquote, urlparse
-from urllib.request import DataHandler, Request
+from urllib.parse import unquote, unquote_to_bytes, urlparse
 
 import numpy as np
 import PIL.Image
@@ -21,6 +21,7 @@ from packaging import version
 from sglang.kernels import get_kernel
 from sglang.multimodal_gen.runtime.utils.image_io import temporary_media_directory
 from sglang.srt.environ import envs
+from sglang.srt.multimodal.media_budget import charge_base64, charge_media_bytes
 from sglang.srt.multimodal.media_io import get_image_bytes as srt_get_image_bytes
 from sglang.srt.multimodal.media_io import media_url_timeout, open_remote_media
 
@@ -191,6 +192,7 @@ def load_image(
     """
     if isinstance(image, (str, bytes)):
         if isinstance(image, str) and os.path.isfile(image):
+            charge_media_bytes(os.stat(image).st_size)
             image = PIL.Image.open(image)
         else:
             # in-memory loading path
@@ -254,10 +256,18 @@ def open_video_source(video: str) -> Iterator[BinaryIO]:
                 download_video_to_stream(video, stream)
                 stream.seek(0)
             elif scheme == "data":
-                # DataHandler only reads inline bytes; it does not dispatch URLs.
-                stream = files.enter_context(DataHandler().data_open(Request(video)))
+                metadata, encoded = video.split(",", 1)
+                payload = unquote_to_bytes(encoded)
+                if metadata.lower().endswith(";base64"):
+                    encoded = b"".join(payload.split()).decode("ascii")
+                    charge_base64(encoded)
+                    payload = base64.b64decode(encoded, validate=True)
+                else:
+                    charge_media_bytes(len(payload))
+                stream = files.enter_context(BytesIO(payload))
             elif not scheme or len(scheme) == 1:
                 stream = files.enter_context(open(video, "rb"))
+                charge_media_bytes(os.fstat(stream.fileno()).st_size)
             else:
                 stream = None
         except (ValueError, OSError) as exc:
@@ -305,6 +315,8 @@ def local_video_path(video: str) -> Iterator[str]:
     """A local file for a client-supplied video: an http(s) URL is downloaded to
     a temp file that lives for the ``with`` body; anything else is yielded as is."""
     if not video.lower().startswith(("http://", "https://")):
+        if os.path.isfile(video):
+            charge_media_bytes(os.stat(video).st_size)
         yield video
         return
     parsed_url = call_with_sanitized_media_errors(
@@ -342,24 +354,56 @@ def _read_video_frames(
             pass
 
     else:
-        import imageio
-
-        try:
-            imageio.plugins.ffmpeg.get_exe()
-        except AttributeError:
-            raise AttributeError(
-                "`Unable to find an ffmpeg installation on your machine. Please install via `pip install imageio-ffmpeg"
-            ) from None
-
-        with imageio.get_reader(video) as reader:
-            # Closing the reader early stops the ffmpeg subprocess, so a prefix
-            # costs only the frames it needs.
-            for frame in reader:
-                pil_images.append(PIL.Image.fromarray(frame))
-                if max_frames is not None and len(pil_images) >= max_frames:
-                    break
+        pil_images = [
+            PIL.Image.fromarray(frame)
+            for frame in _iter_ffmpeg_frames(video, max_frames)
+        ]
 
     return pil_images
+
+
+def _iter_ffmpeg_frames(video: str, max_frames: int | None) -> Iterator[np.ndarray]:
+    import imageio
+
+    try:
+        imageio.plugins.ffmpeg.get_exe()
+    except AttributeError:
+        raise AttributeError(
+            "`Unable to find an ffmpeg installation on your machine. Please install via `pip install imageio-ffmpeg"
+        ) from None
+
+    with imageio.get_reader(video) as reader:
+        # Closing the reader early stops the ffmpeg subprocess, so a prefix
+        # costs only the frames it needs.
+        for count, frame in enumerate(reader, start=1):
+            yield frame
+            if max_frames is not None and count >= max_frames:
+                break
+
+
+def iter_video_frames(
+    video: str, max_frames: int | None = None
+) -> Iterator[np.ndarray | PIL.Image.Image]:
+    """Yield the frames :func:`load_video` returns, one at a time as they decode.
+
+    A local non-GIF clip yields the decoder's ``uint8 [H, W, C]`` arrays, and URLs
+    and GIFs yield :func:`load_video`'s PIL images.
+    """
+    if max_frames is not None and max_frames <= 0:
+        raise ValueError(f"max_frames must be positive, got {max_frames}.")
+    if video.endswith(".gif") or not os.path.isfile(video):
+        yield from load_video(video, max_frames=max_frames)
+        return
+    for frame in _iter_ffmpeg_frames(video, max_frames):
+        yield np.asarray(frame)
+
+
+def rgb_hwc_uint8(frame: np.ndarray | PIL.Image.Image) -> np.ndarray:
+    if isinstance(frame, np.ndarray):
+        if frame.dtype == np.uint8 and frame.ndim == 3 and frame.shape[2] == 3:
+            return frame
+        frame = PIL.Image.fromarray(frame)
+    return np.asarray(frame.convert("RGB"), dtype=np.uint8)
 
 
 def get_default_height_width(

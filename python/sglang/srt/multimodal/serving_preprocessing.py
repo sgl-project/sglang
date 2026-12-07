@@ -13,6 +13,17 @@ _is_npu = is_npu()
 _is_xpu = is_xpu()
 
 
+def is_cuda_out_of_memory(exc: BaseException) -> bool:
+    """Whether `exc` is a GPU out-of-memory error.
+
+    Matches the caching allocator's OutOfMemoryError and a RuntimeError (such
+    as torch.AcceleratorError) raised by a CUDA call that ran out of memory.
+    """
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
 def preprocessing_competes_with_the_scheduler(
     processor,
     *,

@@ -38,7 +38,8 @@ pub use message::config::{
 };
 pub use message::multimodal::{MediaHints, MmItem};
 pub use message::request::{
-    DispatchFinishTime, GenerateRequest, MediaAdmission, MmCancellation, MmData, ProcessorFetch,
+    DispatchFinishTime, FlatTopLogprobs, GenerateRequest, MediaAdmission, MmCancellation, MmData,
+    ProcessorFetch,
 };
 pub use message::sampling::SamplingParams;
 pub use message::types::TokenIds;
@@ -59,6 +60,9 @@ use pyo3::types::PyBytes;
 use crate::message::config::RuntimeConfig;
 use crate::utils::startup::{advertise_listener_ports, grpc_listen_addr, listen_addr, value_error};
 use crate::utils::{logging, runtime, shm::ShmSegment};
+
+/// Data past which `push_decode_result_batch` builds its frame without the GIL.
+const DETACHED_FRAME_BYTES: usize = 1 << 20;
 
 /// One drained request handed to Python by [`Server::recv_requests`]: the
 /// msgpack scalar header plus every non-scalar payload as a named buffer --
@@ -332,10 +336,17 @@ impl Server {
         data_cols: Vec<PyBackedBytes>,
     ) -> bool {
         let cols: Vec<&[u8]> = data_cols.iter().map(|d| d.as_ref()).collect();
-        self.push_frame(
-            py,
-            crate::message::response::frame_decode_batch_cols(header, &cols),
-        )
+        let frame = || crate::message::response::frame_decode_batch_cols(header, &cols);
+        // A frame of prompt logprobs can carry hundreds of MiB, whose copy
+        // would hold the scheduler's GIL. A decode step's small frame is copied
+        // in place: releasing the GIL would make the scheduler wait to take it
+        // back on every step.
+        let frame = if cols.iter().map(|c| c.len()).sum::<usize>() > DETACHED_FRAME_BYTES {
+            py.detach(frame)
+        } else {
+            frame()
+        };
+        self.push_frame(py, frame)
     }
 
     /// Push a control-request result. Blocks for backpressure; `False` only on
@@ -381,11 +392,11 @@ impl Server {
         );
     }
 
-    /// Block, without the GIL, until the startup warmup fails (its error) or
-    /// the server shuts down (`None`, whether the warmup succeeded, was
-    /// skipped, or never finished).
-    pub fn wait_startup_failure(&self, py: Python<'_>) -> Option<String> {
-        py.detach(|| self.rt.wait_startup_failure())
+    /// Block, without the GIL, until the server fails fatally (the error: a
+    /// failed startup warmup, or the panic of a stage it cannot serve
+    /// without) or shuts down (`None`).
+    pub fn wait_fatal_failure(&self, py: Python<'_>) -> Option<String> {
+        py.detach(|| self.rt.wait_fatal_failure())
     }
 
     /// The requests a crash dump writes, as JSON: the finished requests of the

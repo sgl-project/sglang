@@ -92,6 +92,26 @@ def test_layerwise_usage_tracker_observes_only_executed_groups():
     assert all(not layer._forward_pre_hooks for layer in module.decoder)
 
 
+def test_layerwise_usage_tracker_leaves_layers_hook_free_while_counting():
+    # models gate fast paths on hook-free blocks; warmup must take them too
+    module = _UsageTrackedVAE()
+    seen_hooks = []
+
+    class Probe(torch.nn.Module):
+        def forward(self, value):
+            seen_hooks.append(any(layer._forward_pre_hooks for layer in module.decoder))
+            return value
+
+    module.decoder.append(Probe())
+    tracker = LayerwiseUsageTracker({"vae": module})
+
+    module(torch.zeros(1))
+    uses = tracker.finish()
+
+    assert seen_hooks == [False]
+    assert uses["vae"]["decoder"] == (1, 1, 1, 1)
+
+
 def test_layerwise_usage_tracker_attributes_calls_to_stages():
     module = _UsageTrackedVAE()
     stage = "encode"
@@ -2298,7 +2318,6 @@ def test_replacing_an_anonymous_original_is_not_charged_as_new(tmp_path, monkeyp
         ),
         prefetch_size=1,
     )
-    pinned = {i for i in range(4) if 0 in manager._consolidated_cpu_weights}
     on_mapping = {i for i in range(4) if manager._mapped_cpu_weights.get(i)}
     assert not on_mapping, (
         "the net addition is three pinned mapped-halves plus one pageable "

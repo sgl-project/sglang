@@ -24,9 +24,7 @@ from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.fused_op import BaseFusedOp
-from sglang.srt.distributed import (
-    divide,
-)
+from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
@@ -124,8 +122,9 @@ elif _is_musa:
 if _use_aiter:
     from aiter import silu_and_mul as _aiter_silu_and_mul
 
-if is_npu():
-    import torch_npu
+
+if _is_npu:
+    from sgl_kernel_npu.operators import activation as npu_activation_ops
 
 if is_mlu():
     import torch_mlu_ops
@@ -170,7 +169,7 @@ class SiluAndMul(BaseFusedOp):
             return self.forward_native(x)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch_npu.npu_swiglu(x)
+        out = npu_activation_ops.swiglu(x)
         return out
 
     def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
@@ -291,7 +290,7 @@ class GeluAndMul(BaseFusedOp):
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
         if envs.SGLANG_NPU_FORWARD_NATIVE_GELUTANH.get():
             return self.forward_native(x)
-        y_npu, gelu_npu = torch_npu.npu_geglu(
+        y_npu, gelu_npu = npu_activation_ops.geglu(
             x,
             dim=-1,
             approximate=1 if self.approximate == "tanh" else 0,
@@ -374,7 +373,7 @@ class QuickGELU(BaseFusedOp):
         return out
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        return torch_npu.npu_fast_gelu(x)
+        return npu_activation_ops.fast_gelu(x)
 
     def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
         if (

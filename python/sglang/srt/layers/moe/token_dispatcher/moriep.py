@@ -508,11 +508,6 @@ class CommStreamPool:
             cls._streams[key] = stream
         return stream
 
-    @classmethod
-    def clear_group(cls, group):
-        key = (torch.cuda.current_device(), id(group))
-        cls._streams.pop(key, None)
-
 
 def _init_cco_communicator(group, instance_id: int, per_rank_vmm_gb: int):
     from mori.cco import Communicator

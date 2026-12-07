@@ -2,6 +2,7 @@
 title: DeepSeek-R1
 metatags:
     description: "Deploy DeepSeek-R1 reasoning model with SGLang - advanced step-by-step reasoning with FP8/FP4 quantization for NVIDIA and AMD GPUs."
+modalities: [text]
 ---
 
 import { DeepSeekR1BasicDeployment } from '/src/snippets/autoregressive/deepseek-r1-basic-deployment.jsx';

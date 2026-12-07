@@ -49,6 +49,9 @@ _is_hip = is_hip()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 
+if _is_npu:
+    from sgl_kernel_npu.operators.attention import fused_infer_attention_score
+
 if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 
@@ -74,14 +77,16 @@ if _is_cpu and _is_cpu_amx_available:
 if _is_musa:
     from flash_attn_interface import flash_attn_varlen_func
 
-if _is_npu:
-    import torch_npu
+    def flash_attn_func(*args, ver: int = 3, **kwargs):
+        # flash_attn_interface ships only the fa3-style varlen entry; the
+        # ver=4 caller (VisionFlash4Attention) is gated to CUDA.
+        return flash_attn_varlen_func(*args, **kwargs)
+
+
 if _is_xpu:
     from sgl_kernel.flash_attn import flash_attn_varlen_func
 
-from sglang.kernels.ops.attention.prefill_attention import (
-    context_attention_fwd,
-)
+from sglang.kernels.ops.attention.prefill_attention import context_attention_fwd
 from sglang.srt.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
@@ -983,7 +988,7 @@ class VisionAscendAttention(nn.Module):
                 k = k[valid_indices]
                 v = v[valid_indices]
 
-        attn_output = torch_npu.npu_fused_infer_attention_score(
+        attn_output = fused_infer_attention_score(
             query=q,
             key=k,
             value=v,

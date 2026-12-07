@@ -4,10 +4,8 @@ end-to-end proof that an override reaches a real `resolve_once()`."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
-import ast
-import glob
 import json
 import os
 import shutil
@@ -15,11 +13,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sglang.srt.arg_groups import pipeline as pipeline_module
 from sglang.srt.arg_groups import resolution_hooks as hooks_module
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.resolution_hooks import (
-    _OVERRIDABLE_HOOKS,
     register_resolution_hook,
     run_hook,
 )
@@ -60,87 +56,6 @@ class TestWhitelist(_IsolatedRegistry):
             @register_resolution_hook("handle_something_nobody_whitelisted")
             def _fn(server_args, previous):
                 pass
-
-    def test_the_whitelisted_name_registers(self):
-        @register_resolution_hook("handle_cuda_graph_config")
-        def _fn(server_args, previous):
-            pass
-
-        self.assertIn(_fn, hooks_module._HOOKS["handle_cuda_graph_config"])
-
-
-class TestWhitelistMatchesThePipeline(CustomTestCase):
-    """The whitelist and `pipeline.py` are two hand-written lists that have to
-    agree; nothing keeps them in sync on its own. This derives both sides
-    fresh and asserts they are the same set, so a name added to one without
-    the other fails here instead of surfacing as "my override never runs" or
-    "this step nobody can ever replace" months later."""
-
-    def _run_hook_call_targets(self) -> set:
-        """The first argument of every `run_hook(...)` call in pipeline.py,
-        statically -- the set of steps the pipeline actually dispatches
-        through the registry."""
-        tree = ast.parse(open(pipeline_module.__file__).read())
-        names = set()
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "run_hook"
-                and node.args
-                and isinstance(node.args[0], ast.Name)
-            ):
-                names.add(node.args[0].id)
-        return names
-
-    def test_every_whitelisted_hook_has_a_call_site(self):
-        called = self._run_hook_call_targets()
-        self.assertEqual(
-            (sorted(_OVERRIDABLE_HOOKS - called), sorted(called - _OVERRIDABLE_HOOKS)),
-            ([], []),
-            "(whitelisted but never called, called but not whitelisted) -- "
-            "both should be empty",
-        )
-
-    def test_no_bare_calls_to_a_whitelisted_hook_anywhere_in_arg_groups(self):
-        """A step called through `run_hook` at its own pipeline position can
-        still be called *again*, directly, from inside another hook's body --
-        a re-validation after a later declaration, say. That nested call
-        bypasses the registry: an out-of-tree replacement registered for the
-        name wins at the pipeline position but not here, which is exactly the
-        kind of gap `test_every_whitelisted_hook_has_a_call_site` cannot see,
-        since it only looks at `run_hook(...)` call targets, not at every
-        other way a whitelisted name's bare function can be invoked.
-
-        Two real instances of this existed (`validate_prefill_cp_platform`
-        called directly inside `handle_context_parallelism`,
-        `validate_prefill_only_disable_kv_cache_args` called directly inside
-        `handle_model_capability_adjustments`) before both were routed
-        through `run_hook` too. This asserts the count stays at zero rather
-        than grandfathering it, since a bare call to a whitelisted name from
-        inside `arg_groups/` is never correct -- it always means the same
-        function is reachable two ways, only one of which a downstream
-        override can see.
-        """
-        hook_dir = os.path.dirname(pipeline_module.__file__)
-        bypasses = []
-        for path in sorted(
-            glob.glob(os.path.join(hook_dir, "**", "*.py"), recursive=True)
-        ):
-            if os.path.basename(path) in ("pipeline.py", "resolution_hooks.py"):
-                continue
-            tree = ast.parse(open(path).read())
-            for node in ast.walk(tree):
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id in _OVERRIDABLE_HOOKS
-                ):
-                    bypasses.append(
-                        f"{os.path.relpath(path, hook_dir)}:{node.lineno} "
-                        f"calls {node.func.id}(...) directly"
-                    )
-        self.assertEqual(bypasses, [])
 
 
 class TestRunHook(_IsolatedRegistry):

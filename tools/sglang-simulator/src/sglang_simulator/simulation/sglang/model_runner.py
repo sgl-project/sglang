@@ -42,11 +42,15 @@ class C_ModelRunnerHook(BaseHook):
     @classmethod
     def hook(cls, target):
         def override_load_model(self):
+            from sglang.srt.configs.shared_experts import SharedExpertsConfig
             from sglang.srt.model_executor.model_runner import (
                 resolve_sliding_window_size,
             )
 
             self.model = _MockModel()
+            # The runner's model scope selects the model's shared-expert layout;
+            # the mock fuses none.
+            self.model.shared_experts_config = SharedExpertsConfig()
             self.dtype = self.model_config.dtype
             self.sliding_window_size = resolve_sliding_window_size(
                 self.model, self.model_config

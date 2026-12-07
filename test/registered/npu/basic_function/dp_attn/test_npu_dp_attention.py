@@ -26,7 +26,7 @@ from sglang.test.test_utils import (
 )
 
 register_npu_ci(
-    est_time=400,
+    est_time=900,
     suite="extra-b-test-4-npu-a3",
 )
 register_npu_ci(est_time=2700, suite="nightly-test-4-npu-a3", nightly=True)

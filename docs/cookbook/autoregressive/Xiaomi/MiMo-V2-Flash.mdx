@@ -2,6 +2,7 @@
 title: MiMo-V2-Flash
 metatags:
     description: "Deploy MiMo-V2-Flash 309B MoE model with SGLang - hybrid attention, multi-token prediction, and 256K context for efficient inference."
+modalities: [text]
 ---
 
 ## Introduction

@@ -846,19 +846,6 @@ class MiniCPMBaseModel(nn.Module):
 
         return resampler.to(device=get_device(), dtype=torch.get_default_dtype())
 
-    def get_vision_embedding(
-        self,
-        pixel_values: List[torch.Tensor],
-        patch_attn_mask: Optional[torch.Tensor] = None,
-        tgt_sizes: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        vision_embedding = self.vpm(
-            pixel_values,
-            patch_attention_mask=patch_attn_mask,
-            tgt_sizes=tgt_sizes,
-        )
-        return vision_embedding
-
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         if items and items[0].format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
             result = torch.cat([item.feature for item in items])
@@ -1279,19 +1266,6 @@ class MiniCPMV4_6(MiniCPMBaseModel):
             )
         return merger.to(device=get_device(), dtype=torch.get_default_dtype())
 
-    def get_vision_embedding(
-        self,
-        pixel_values: List[torch.Tensor],
-        patch_attn_mask: Optional[torch.Tensor] = None,
-        tgt_sizes: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        hidden, _ = self.vpm(
-            pixel_values,
-            patch_attention_mask=patch_attn_mask,
-            target_sizes=tgt_sizes,
-        )
-        return hidden
-
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         if items and items[0].format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
             result = torch.cat([item.feature for item in items])
@@ -1529,6 +1503,13 @@ class MiniCPMV:
         if name == "minicpmv":
             return None
         return getattr(self.minicpmv, name)
+
+    def __setattr__(self, name, value):
+        # eval() returns the inner model, so attributes the loader sets must land on it.
+        if name in ("minicpmv", "config"):
+            super().__setattr__(name, value)
+        else:
+            setattr(self.minicpmv, name, value)
 
     def __call__(self, *args, **kwargs):
         return self.minicpmv(*args, **kwargs)

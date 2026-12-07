@@ -45,6 +45,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_packed_decode_triton,
     sparse_gqa_paged_prefill_triton,
 )
+from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout, qsa_all_to_all
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.utils import (
     ContextParallelStrategyKind,
@@ -56,7 +57,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_spec, get_stream
+from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -95,13 +96,20 @@ def _npu_sparse_attention(
     token_slots: torch.Tensor,
     softmax_scale: Optional[float] = None,
 ) -> torch.Tensor:
-    """Adapt NPU KV pools and call the model-contract sparse attention kernel."""
+    """Adapt the KV pools and run SFA for a query or its TP head fragments."""
     from sgl_kernel_npu.operators.attention import (
         qsa_sparse_attention as sparse_attention,
     )
 
     k_cache = _flatten_qsa_kv_cache(k_cache, "k_cache")
     v_cache = _flatten_qsa_kv_cache(v_cache, "v_cache")
+    if q.ndim == 4:
+        return torch.cat(
+            [
+                sparse_attention(fragment, k_cache, v_cache, token_slots, softmax_scale)
+                for fragment in q.unbind(0)
+            ]
+        )
     return sparse_attention(q, k_cache, v_cache, token_slots, softmax_scale)
 
 
@@ -871,6 +879,26 @@ class QwenSparseAttnBackend(AttentionBackend):
                         sequence_ids=group_sequence_ids.long(),
                         compress_ratio=self.compress_ratio,
                     )
+        prefill_tp_layout = None
+        if (
+            _is_npu
+            and self.qsa_profile is not None
+            and forward_batch.forward_mode.is_context_parallel_extend()
+            and forward_batch.attn_cp_metadata is None
+            and not self.runner.is_draft_worker
+        ):
+            parallel = get_parallel()
+            tp_size = parallel.attn_tp_size
+            num_rows = token_to_batch_idx.numel()
+            kv_groups = self.runner.model_config.get_total_num_kv_heads()
+            if (
+                not parallel.dcp_enabled
+                and 1 < tp_size <= num_rows
+                and tp_size % kv_groups == 0
+            ):
+                prefill_tp_layout = QSAPrefillTPLayout.build(
+                    num_rows, tp_size, parallel.attn_tp_rank, kv_groups
+                )
         indexer_metadata = QSAIndexerMetadata(
             sequence_lengths=sequence_lengths,
             token_to_batch_idx=token_to_batch_idx,
@@ -895,6 +923,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 and decode_logical_positions is not None
             ),
             prefill_sequence_lengths_cpu=prefill_sequence_lengths_cpu,
+            prefill_tp_layout=prefill_tp_layout,
         )
         return QwenSparseAttnMetadata(
             sequence_lengths=sequence_lengths,
@@ -1495,9 +1524,14 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     @staticmethod
     def _logical_to_physical(
-        logical_indices: torch.Tensor, metadata: QwenSparseAttnMetadata
+        logical_indices: torch.Tensor,
+        metadata: QwenSparseAttnMetadata,
+        row_slice: Optional[slice] = None,
     ) -> torch.Tensor:
-        sequence_ids = metadata.token_to_batch_idx.long()
+        sequence_ids = metadata.token_to_batch_idx
+        if row_slice is not None:
+            sequence_ids = sequence_ids[row_slice]
+        sequence_ids = sequence_ids.long()
         if sequence_ids.numel() != logical_indices.shape[0]:
             raise ValueError("QSA top-k rows do not match query rows")
         row_lengths = metadata.sequence_lengths.to(torch.int32).index_select(
@@ -1664,7 +1698,19 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
         num_output_rows = q.shape[0]
-        num_valid_rows = topk_indices.shape[0]
+        metadata = self.forward_metadata
+        layout = None
+        if self.qsa_profile is not None and metadata is not None:
+            layout = metadata.indexer_metadata.prefill_tp_layout
+            if layout is not None and layout.num_kv_groups >= len(
+                layout.attention_splits
+            ):
+                layout = None
+        num_valid_rows = (
+            metadata.token_to_batch_idx.numel()
+            if layout is not None
+            else topk_indices.shape[0]
+        )
         if num_valid_rows > num_output_rows:
             raise ValueError(
                 "QSA top-k rows exceed query rows: "
@@ -1673,26 +1719,46 @@ class QwenSparseAttnBackend(AttentionBackend):
         # DP attention may pad q beyond the indexer's query rows.
         # The kernels see only valid rows; the output is zero-padded to q's row count.
         q = q[:num_valid_rows]
-        if self._is_speculative_paged_mode(forward_batch.forward_mode):
+        if layout is None and self._is_speculative_paged_mode(
+            forward_batch.forward_mode
+        ):
             output = self._forward_paged_attention(
                 q, layer, forward_batch, topk_indices
             )
             return self._pad_extend_output(output, num_output_rows)
         if _is_npu or not q.is_cuda:
             metadata = self._resolve_metadata(forward_batch)
-            slots = self._logical_to_physical(topk_indices, metadata)
+            if layout is not None:
+                padded_rows = sum(layout.attention_splits)
+                if num_valid_rows != padded_rows:
+                    q = F.pad(q, (0, 0, 0, 0, 0, padded_rows - num_valid_rows))
+                q = qsa_all_to_all(q.contiguous(), layout.attention_splits)
+
+            slots = self._logical_to_physical(
+                topk_indices,
+                metadata,
+                layout.attention_slice if layout is not None else None,
+            )
+            if layout is not None:
+                local_rows = layout.num_kv_groups * layout.rows_per_rank
+                if slots.shape[0] != local_rows:
+                    padded = slots.new_full((local_rows, slots.shape[1]), -1)
+                    padded[: slots.shape[0]].copy_(slots)
+                    slots = padded
+                # Preserve the per-rank head shape for each SFA invocation.
+                q = q.view(-1, local_rows, *q.shape[1:])
+
             pool = self.token_to_kv_pool
             if _is_npu:
                 attention = _npu_sparse_attention
             else:
                 attention = qsa_sparse_attention
-            output = attention(
-                q,
-                pool.layer_router.read(layer.layer_id).key(),
-                pool.layer_router.read(layer.layer_id).value(),
-                slots,
-                layer.scaling,
-            )
+            kv = pool.layer_router.read(layer.layer_id)
+            output = attention(q, kv.key(), kv.value(), slots, layer.scaling)
+            if layout is not None:
+                output = qsa_all_to_all(output, layout.attention_splits)[
+                    :num_valid_rows
+                ]
             return self._pad_extend_output(output, num_output_rows)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()

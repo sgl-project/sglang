@@ -9,6 +9,7 @@ import torch
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 from torchvision import transforms
 
+from sglang.srt.multimodal.media_budget import charge_media_bytes
 from sglang.srt.multimodal.media_io import (
     media_url_timeout,
     open_remote_media,
@@ -115,6 +116,7 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
             return path
         if not os.path.exists(value):
             raise FileNotFoundError(f"{field_name} not found: {value}")
+        charge_media_bytes(os.stat(value).st_size)
         return value
 
     def _generate_seed_and_generator(self, batch: Req) -> None:
@@ -262,7 +264,6 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
         original_fps = vr.get_avg_fps()
         total_frames = len(vr)
         interval = max(1, round(original_fps / self.transformer.fps))
-        required_span = (infer_frames - 1) * interval
         start_frame = 0
         sampled_indices = []
         for i in range(infer_frames):

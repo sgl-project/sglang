@@ -45,6 +45,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -107,6 +108,20 @@ def _load_fa4_kernels(device_capability):
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
+
+
+def _forward_splitkv_policy(
+    *,
+    forward_mode: ForwardMode,
+    prefill_num_splits: int,
+    decode_num_splits: int,
+    target_verify_uses_decode_policy: bool,
+    max_seqlen_k: int,
+) -> tuple[int, Optional[int]]:
+    """Select the runtime-owned split policy and its planning KV length."""
+    if forward_mode.is_target_verify() and target_verify_uses_decode_policy:
+        return decode_num_splits, max_seqlen_k
+    return prefill_num_splits, None
 
 
 @dataclass
@@ -230,11 +245,13 @@ class FlashAttentionBackend(AttentionBackend):
         self.kv_cache_dtype_str = model_runner.kv_cache_dtype_str
         self.kv_cache_is_mxfp8 = self.kv_cache_dtype_str == "mxfp8"
         self.page_size = model_runner.page_size
-        self.mxfp8_via_bf16 = self.kv_cache_is_mxfp8 and get_platform().is_sm120
+        self.mxfp8_via_bf16 = self.kv_cache_is_mxfp8 and mxfp8_kv_via_bf16(
+            platform=get_platform()
+        )
         if self.mxfp8_via_bf16 and self.page_size != 128:
             raise ValueError(
-                "MXFP8 KV cache on SM120 requires --page-size 128, got "
-                f"{self.page_size}."
+                f"MXFP8 KV cache on SM{get_platform().device_sm} requires "
+                f"--page-size 128, got {self.page_size}."
             )
         self.max_kv_len = self.req_to_token_pool.row_width
         # Static page-table width (upper bound). The device-side page-table build
@@ -325,6 +342,7 @@ class FlashAttentionBackend(AttentionBackend):
         self._anchor_window_cache = {}
         self._anchor_first_layer = {}
         device_capability = get_device_capability()
+        self.device_capability = device_capability
         if self.fa3_upgrades_to_fa4 and device_capability[0] < 9:
             raise ValueError(
                 f"The fa3 backend runs head_dim {model_head_dim} layers on FA4, "
@@ -561,8 +579,8 @@ class FlashAttentionBackend(AttentionBackend):
         if self.mxfp8_via_bf16:
             if q_descale is not None:
                 raise RuntimeError(
-                    "MXFP8 KV cache on SM120 attends with a BF16 query; FA4 reads "
-                    "a BF16 copy of the cache, so Q must not be quantized."
+                    "MXFP8 KV cache on SM90 / SM120 attends with a BF16 query; FA4 "
+                    "reads a BF16 copy of the cache, so Q must not be quantized."
                 )
             return {}
         if self.fa_impl_ver != 4:
@@ -1037,7 +1055,7 @@ class FlashAttentionBackend(AttentionBackend):
             or self.topk > 1
         ):
             raise ValueError(
-                "fa4 reads only a paged ring on a plain MHA pool with topk 1."
+                "FlashAttention reads only a paged ring on a plain MHA pool with topk 1."
             )
         self._draft_kv_ring = ring
         self._ring_page_cols = (
@@ -2014,7 +2032,7 @@ class FlashAttentionBackend(AttentionBackend):
                     or layer.is_cross_attention
                 ):
                     raise NotImplementedError(
-                        "MXFP8 KV cache on SM120 supports paged self-attention "
+                        "MXFP8 KV cache on SM90 / SM120 supports paged self-attention "
                         "without context parallelism, chunked local or cascade "
                         "attention, anchored windows or a skipped KV cache."
                     )
@@ -2025,6 +2043,37 @@ class FlashAttentionBackend(AttentionBackend):
                     cu_seqlens_q=cu_seqlens_q,
                     window_left=window_size[0],
                 )
+
+            target_verify_uses_decode_policy = (
+                ver == 4
+                and self.device_capability[0] == 12
+                and forward_batch.forward_mode.is_target_verify()
+                and not cp_active
+                and q.dtype == torch.bfloat16
+                and key_cache.dtype == torch.bfloat16
+                and value_cache.dtype == torch.bfloat16
+                and causal
+                and not use_cascade_attn
+                and not use_local_attn
+                and not is_swa_layer
+                and not self.fa_skip_kv_cache
+                and not layer.is_cross_attention
+                and score_mod is None
+                and sinks is None
+                and rel_bias is None
+                and layer.logit_cap in (None, 0.0)
+            )
+            forward_num_splits, forward_max_seqlen_k = _forward_splitkv_policy(
+                forward_mode=forward_batch.forward_mode,
+                prefill_num_splits=num_splits,
+                decode_num_splits=(
+                    self.decode_num_splits
+                    if layer.num_splits is None
+                    else layer.num_splits
+                ),
+                target_verify_uses_decode_policy=target_verify_uses_decode_policy,
+                max_seqlen_k=metadata.max_seq_len_k,
+            )
 
             if cp_active:
 
@@ -2141,6 +2190,10 @@ class FlashAttentionBackend(AttentionBackend):
                 )
             else:
                 q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                # Only the SM120 FA4 verify policy plans on max_seqlen_k; the FA3
+                # wrapper does not take the argument.
+                if forward_max_seqlen_k is not None:
+                    kwargs["max_seqlen_k"] = forward_max_seqlen_k
                 result = self.flash_attn_with_kvcache(
                     q=q,
                     k_cache=key_cache,
@@ -2155,7 +2208,7 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
-                    num_splits=num_splits,
+                    num_splits=forward_num_splits,
                     out=_fa_out,
                     **kwargs,
                     ver=ver,
@@ -2583,7 +2636,7 @@ class FlashAttentionBackend(AttentionBackend):
             )
             if self.mxfp8_via_bf16 and (layer.is_cross_attention or use_local_attn):
                 raise NotImplementedError(
-                    "MXFP8 KV cache on SM120 does not support cross or chunked "
+                    "MXFP8 KV cache on SM90 / SM120 does not support cross or chunked "
                     "local attention."
                 )
 
@@ -2697,7 +2750,7 @@ class FlashAttentionBackend(AttentionBackend):
                         # FA4 would dequantize every sequence's whole context
                         # into the workspace on each step.
                         raise NotImplementedError(
-                            "MXFP8 KV cache on SM120 decodes only through the "
+                            "MXFP8 KV cache on SM90 / SM120 decodes only through the "
                             "relative-bias decode kernel."
                         )
                     result = self.flash_attn_with_kvcache(

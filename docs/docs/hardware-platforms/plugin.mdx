@@ -79,7 +79,7 @@ entry_points("sglang.srt.platforms")  → Enumerate ALL plugins by name (metadat
   │   └─ activate() returns None      → RuntimeError (hardware unavailable)
   │
   └─ SGLANG_PLATFORM unset (auto-discover, activate all):
-      ├─ 0 activated + SGLANG_USE_CPU_ENGINE=1 → fallback CpuSRTPlatform
+      ├─ 0 activated + supported CPU + (sglang-cpu installed or SGLANG_USE_CPU_ENGINE=1) → fallback CpuSRTPlatform
       ├─ 0 activated + CUDA available          → fallback CudaSRTPlatform
       ├─ 0 activated + ROCm available          → fallback RocmSRTPlatform
       ├─ 0 activated + XPU available           → fallback XpuSRTPlatform
@@ -580,6 +580,16 @@ field defaults to the conservative answer.
       <td><code>supports_pynccl</code></td>
       <td><code>False</code></td>
       <td>Model-parallel groups create a PyNccl communicator when the caller does not choose. Set it to True only if the device runs NCCL (or an NCCL-compatible library PyNccl loads).</td>
+    </tr>
+    <tr>
+      <td><code>supports_flashinfer</code></td>
+      <td><code>False</code></td>
+      <td>Allows SGLang to consider FlashInfer available when the package is installed (import check) and enabled. (`SGLANG_IS_FLASHINFER_AVAILABLE=1`)</td>
+    </tr>
+    <tr>
+      <td><code>prefill_only_noop_kv_pool</code></td>
+      <td><code>False</code></td>
+      <td><code>--prefill-only-disable-kv-cache</code> accepts the platform and swaps in <code>NoOpMHATokenToKVPool</code>. Set it to True only if the platform builds its plain MHA KV pool through core's <code>_build_mha_kv_pool</code> (its pool class comes from <code>get_mha_kv_pool_cls()</code>); otherwise the server refuses to start.</td>
     </tr>
   </tbody>
 </table>

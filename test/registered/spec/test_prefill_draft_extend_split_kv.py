@@ -22,7 +22,7 @@ import torch
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=62, stage="base-b", runner_config="1-gpu-large")
 
 # DeepSeek-V3.2's attention and indexer shapes, with a small hidden size and MoE. The
 # target architecture lets the server arguments resolve as for a DSA server.
@@ -161,7 +161,8 @@ def _draft_worker(runner):
 
 def _prefill_batch(runner, extend_lens):
     from sglang.benchmark.one_batch import TreeCacheNamespace
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.runtime_context import get_schedule
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -193,7 +194,6 @@ def _prefill_batch(runner, extend_lens):
         token_to_kv_pool_allocator=runner.token_to_kv_pool_allocator,
         tree_cache=tree_cache,
         model_config=runner.model_config,
-        enable_overlap=False,
         spec_algorithm=SpeculativeAlgorithm.EAGLE,
     )
     batch.prepare_for_extend()

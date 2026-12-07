@@ -269,7 +269,7 @@ class LLaDAImageTextEncoderRunner:
         self, prompts: list[str], max_sequence_length: int, component_context
     ):
         from sglang.srt.managers.overlap_utils import resolve_forward_inputs
-        from sglang.srt.managers.schedule_batch import Req as SRTReq
+        from sglang.srt.managers.req import Req as SRTReq
         from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
         from sglang.srt.mem_cache.common import release_kv_cache
@@ -346,7 +346,6 @@ class LLaDAImageTextEncoderRunner:
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             model_config=self.worker.model_config,
-            enable_overlap=False,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             dllm_config=None,
         )

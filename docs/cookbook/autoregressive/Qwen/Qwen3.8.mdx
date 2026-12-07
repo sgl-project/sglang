@@ -1,6 +1,7 @@
 ---
 title: Qwen3.8
 description: "Deploy Qwen3.8 with SGLang — day-0 recipes for Qwen's 2.4T-parameter (95B active) hybrid GDN/GQA Mixture-of-Experts model on NVIDIA and AMD."
+modalities: [text]
 ---
 
 ## Deployment

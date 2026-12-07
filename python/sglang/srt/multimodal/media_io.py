@@ -45,6 +45,11 @@ from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
+from sglang.srt.multimodal.media_budget import (
+    charge_base64,
+    charge_media_buffer,
+    charge_media_bytes,
+)
 from sglang.srt.utils.device import is_cuda, is_npu
 from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
 
@@ -80,6 +85,7 @@ _media_url_timeout: Optional[float] = None
 
 
 _allow_local_media_files = True
+_allowed_local_media_paths: Optional[frozenset[str]] = None
 
 
 # Client-supplied media URLs that resolve to private, loopback, link-local,
@@ -130,6 +136,7 @@ def configure_media_url_security(
     timeout: Optional[float] = None,
     allow_local_files: bool = True,
     allow_private_media_hosts: bool = False,
+    allowed_local_media_paths: Optional[Sequence[str]] = None,
 ) -> list[str]:
     """Configure process-wide safeguards for client-supplied media URLs.
 
@@ -148,17 +155,31 @@ def configure_media_url_security(
     if timeout is not None and timeout <= 0:
         raise ValueError("media_url_timeout must be positive")
 
+    if allowed_local_media_paths is not None and any(
+        not isinstance(path, str) or not path.strip()
+        for path in allowed_local_media_paths
+    ):
+        raise ValueError("allowed_local_media_paths entries must be non-empty paths")
+
     normalized_domains = sorted(
         {_normalize_media_domain(domain) for domain in allowed_media_domains or []}
     )
     global _allowed_media_domains, _media_url_max_file_size_bytes
     global _media_url_timeout, _allow_local_media_files
-    global _allow_private_media_hosts
+    global _allow_private_media_hosts, _allowed_local_media_paths
     _allowed_media_domains = frozenset(normalized_domains)
     _media_url_max_file_size_bytes = max_file_size_mb * 1024 * 1024
     _media_url_timeout = timeout
     _allow_local_media_files = allow_local_files
     _allow_private_media_hosts = allow_private_media_hosts
+    _allowed_local_media_paths = (
+        None
+        if allowed_local_media_paths is None
+        else frozenset(
+            os.path.realpath(os.path.expanduser(path))
+            for path in allowed_local_media_paths
+        )
+    )
     return normalized_domains
 
 
@@ -169,18 +190,22 @@ def configure_worker_media_policy(config):
         config.media_url_timeout,
         config.allow_local_media_files,
         config.allow_private_media_hosts,
+        allowed_local_media_paths=config.allowed_local_media_paths,
     )
 
 
 def media_url_security_config() -> tuple:
     """The configured policy, as ``configure_media_url_security`` arguments."""
-    return (
+    config = (
         sorted(_allowed_media_domains),
         _media_url_max_file_size_bytes // (1024 * 1024),
         _media_url_timeout,
         _allow_local_media_files,
         _allow_private_media_hosts,
     )
+    if _allowed_local_media_paths is None:
+        return config
+    return (*config, sorted(_allowed_local_media_paths))
 
 
 def _resolve_host_ips(
@@ -429,6 +454,7 @@ def open_remote_media(url: str, timeout: float):
                         raise ValueError(
                             f"Remote media exceeds the {max_bytes} byte download limit"
                         )
+                    charge_media_bytes(len(chunk))
                     yield chunk
 
             yield response.headers, chunks()
@@ -597,12 +623,47 @@ def shorten_media_source(value: str) -> str:
     return value if len(value) <= 100 else value[:100] + "..."
 
 
+def _open_allowlisted_path(path: str, flags: int) -> int:
+    # Walk the already-authorized canonical path relative to open directories.
+    # A replaced component must never redirect the read to a different tree.
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parts = path.split(os.sep)[1:]
+    parent = os.open(os.sep, directory_flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, directory_flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(
+            parts[-1] or ".", flags | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent
+        )
+    finally:
+        os.close(parent)
+
+
 def _open_local_media_file(path: str) -> BinaryIO:
     if not _allow_local_media_files:
         raise ValueError("Local media files are not allowed")
+    if _allowed_local_media_paths is not None:
+        real_path = os.path.realpath(os.path.expanduser(path))
+        if not any(
+            real_path == allowed or os.path.commonpath([real_path, allowed]) == allowed
+            for allowed in _allowed_local_media_paths
+        ):
+            raise ValueError(f"Local media path is not within allowed paths: {path!r}")
+        path = real_path
+    elif _allowed_media_domains:
+        raise ValueError(
+            "Local media access is disabled when allowed_media_domains is configured"
+        )
     try:
         # A FIFO opens at once instead of waiting for a writer; fstat rejects it.
-        f = open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK))
+        if _allowed_local_media_paths is not None:
+            f = open(path, "rb", opener=_open_allowlisted_path)
+        else:
+            f = open(
+                path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)
+            )
     except OSError as e:
         if e.errno not in _CLIENT_PATH_ERRNOS:
             raise
@@ -627,20 +688,29 @@ def _open_local_media_file(path: str) -> BinaryIO:
 
 def check_local_media_file(path: str) -> str:
     """Raise ValueError unless ``path`` is an allowed, in-cap regular file."""
-    _open_local_media_file(path).close()
+    with _open_local_media_file(path) as f:
+        charge_media_bytes(os.fstat(f.fileno()).st_size)
     return path
+
+
+def local_media_decoder_source(path: str) -> Union[str, bytes]:
+    """Give codecs a snapshot of an allowlisted file, or a vetted ordinary path."""
+    if _allowed_local_media_paths is not None:
+        return read_local_media_file(path)
+    return check_local_media_file(path)
 
 
 def read_local_media_file(path: str) -> bytes:
     max_bytes = _media_url_max_file_size_bytes
     with _open_local_media_file(path) as f:
         # Bounded even when st_size understates the content (e.g. /proc files).
-        data = f.read(max_bytes + 1) if max_bytes else f.read()
-    if max_bytes and len(data) > max_bytes:
-        raise ValueError(
-            f"Media file exceeds the {max_bytes} byte limit: {shorten_media_source(path)}"
-        )
-    return data
+        blocks = bytearray()
+        while chunk := f.read(64 * 1024):
+            if max_bytes and len(blocks) + len(chunk) > max_bytes:
+                raise ValueError("Local media exceeds the byte limit")
+            charge_media_bytes(len(chunk))
+            blocks.extend(chunk)
+        return bytes(blocks)
 
 
 def is_local_media_path(value: str) -> bool:
@@ -650,6 +720,7 @@ def is_local_media_path(value: str) -> bool:
 
 
 def _decode_bare_base64(value: str) -> bytes:
+    charge_base64(value)
     try:
         return pybase64.b64decode(value, validate=True)
     except ValueError as e:
@@ -674,18 +745,19 @@ def load_audio(
 
     # Normalize input: resolve URL / base64 / file:// to bytes or path
     if isinstance(audio_file, bytes):
+        charge_media_buffer(audio_file)
         source = audio_file
     elif isinstance(audio_file, str) and audio_file.startswith("data:"):
-        source = pybase64.b64decode(audio_file.split(",")[1], validate=True)
+        source = _decode_bare_base64(audio_file.split(",", 1)[1])
     elif isinstance(audio_file, str) and (
         audio_file.startswith("http://") or audio_file.startswith("https://")
     ):
         timeout = media_url_timeout(5)
         source = download_remote_media(audio_file, timeout=timeout)
     elif isinstance(audio_file, str) and audio_file.startswith("file://"):
-        source = check_local_media_file(unquote(urlparse(audio_file).path))
+        source = local_media_decoder_source(unquote(urlparse(audio_file).path))
     elif isinstance(audio_file, str):
-        source = check_local_media_file(audio_file)
+        source = local_media_decoder_source(audio_file)
     else:
         raise ValueError(f"Invalid audio format: {audio_file}")
 
@@ -947,6 +1019,7 @@ def load_image(
         image = _fully_load_pil_image(image_file)
         image_size = (image.width, image.height)
     elif isinstance(image_file, bytes):
+        charge_media_buffer(image_file)
         image = _load_image(image_bytes=image_file, gpu_image_decode=gpu_image_decode)
     elif isinstance(image_file, str) and image_file.startswith(("http://", "https://")):
         image = _load_image(image_file=image_file, gpu_image_decode=gpu_image_decode)
@@ -975,6 +1048,7 @@ def load_image(
 def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
     """Normalize various image inputs into raw bytes."""
     if isinstance(image_file, bytes):
+        charge_media_buffer(image_file)
         return image_file
     if image_file.startswith(("http://", "https://")):
         timeout = media_url_timeout(3)
@@ -987,14 +1061,14 @@ def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
         return read_local_media_file(image_file)
     if isinstance(image_file, str) and image_file.startswith("data:"):
         _, encoded = image_file.split(",", 1)
-        return pybase64.b64decode(encoded, validate=True)
+        return _decode_bare_base64(encoded)
     if isinstance(image_file, str):
         return _decode_bare_base64(image_file)
     raise NotImplementedError(f"Invalid image: {image_file}")
 
 
 def _normalize_video_input(
-    video_file: Union[str, bytes],
+    video_file: Union[str, bytes], *, read_local_bytes: bool = False
 ) -> Union[str, bytes, None]:
     """Normalize video input (URL, base64, file://, etc.) to a file path or bytes.
 
@@ -1003,6 +1077,7 @@ def _normalize_video_input(
     torchcodec and VideoDecoderWrapper accept bytes natively).
     """
     if isinstance(video_file, bytes):
+        charge_media_buffer(video_file)
         return video_file
     elif isinstance(video_file, str):
         if video_file.startswith(("http://", "https://")):
@@ -1010,13 +1085,18 @@ def _normalize_video_input(
             return download_remote_media(video_file, timeout=timeout)
         elif video_file.startswith("data:"):
             _, encoded = video_file.split(",", 1)
-            return pybase64.b64decode(encoded, validate=True)
+            return _decode_bare_base64(encoded)
         elif video_file.startswith("file://"):
-            return check_local_media_file(unquote(urlparse(video_file).path))
+            path = unquote(urlparse(video_file).path)
         elif is_local_media_path(video_file):
-            return check_local_media_file(video_file)
+            path = video_file
         else:
             return _decode_bare_base64(video_file)
+        return (
+            read_local_media_file(path)
+            if read_local_bytes
+            else local_media_decoder_source(path)
+        )
     else:
         return None
 
@@ -1026,11 +1106,9 @@ def get_video_bytes(video_file: Union[str, bytes, VideoData]) -> bytes:
     if isinstance(video_file, VideoData):
         video_file = video_file.url
 
-    source = _normalize_video_input(video_file)
+    source = _normalize_video_input(video_file, read_local_bytes=True)
     if isinstance(source, bytes):
         return source
-    if isinstance(source, str):
-        return read_local_media_file(source)
     raise ValueError(f"Unsupported video input type: {type(video_file)}")
 
 

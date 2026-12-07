@@ -140,7 +140,8 @@ AISimulate environment with the real SDK installed.
 ## Serving mode
 
 Choose a fresh output directory and export it in the server terminal before
-starting the server:
+starting the server (`SGLANG_USE_CPU_ENGINE=1` can be omitted when `sglang-cpu`
+is installed):
 
 ```bash
 export SGLANG_USE_CPU_ENGINE=1

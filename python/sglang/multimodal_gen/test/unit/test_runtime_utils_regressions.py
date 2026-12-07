@@ -160,3 +160,16 @@ def test_bool_env_var_warning_is_deduplicated_per_variable(monkeypatch):
         common.get_bool_env_var("SGLANG_TEST_FLAG_B")
 
     assert warning.call_count == 2
+
+
+def test_seekable_video_sources_reserve_the_encoded_input(tmp_path):
+    from sglang.multimodal_gen.runtime.utils.vision import open_video_source
+    from sglang.srt.multimodal.media_budget import media_budget
+
+    content = b"hello"
+    path = tmp_path / "fixture.mp4"
+    path.write_bytes(content)
+    for source in (str(path), "data:video/mp4;base64,aGVsbG8=", "data:video/mp4,hello"):
+        with media_budget(len(content)) as budget, open_video_source(source) as stream:
+            assert stream.read() == content
+            assert budget.remaining == 0

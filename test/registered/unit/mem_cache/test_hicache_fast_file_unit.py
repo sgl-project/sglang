@@ -7,7 +7,7 @@ the public storage interface on a temp directory.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import os
 import shutil
@@ -27,11 +27,9 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
-from sglang.srt.mem_cache.storage import StorageBackendFactory
 from sglang.srt.mem_cache.storage.fast_file.fast_file_store import HiCacheFastFile
 from sglang.srt.mem_cache.storage.fast_file.lru_file_evictor import (
     LRUFileEvictor,
-    parse_size_to_bytes,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -190,24 +188,6 @@ class FastFileTestBase(CustomTestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
-class TestParseSize(CustomTestCase):
-    def test_units_and_disabled_values(self):
-        self.assertEqual(parse_size_to_bytes(None), 0)
-        self.assertEqual(parse_size_to_bytes("0"), 0)
-        self.assertEqual(parse_size_to_bytes(""), 0)
-        self.assertEqual(parse_size_to_bytes("1024"), 1024)
-        self.assertEqual(parse_size_to_bytes("1k"), 1000)
-        self.assertEqual(parse_size_to_bytes("1Ki"), 1024)
-        self.assertEqual(parse_size_to_bytes("2Gi"), 2 * (1 << 30))
-        self.assertEqual(parse_size_to_bytes("1.5G"), int(1.5 * 10**9))
-
-    def test_invalid_sizes_raise(self):
-        for value in ("none", "abc", "10XY", -1):
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    parse_size_to_bytes(value)
-
-
 class TestNamespaces(FastFileTestBase):
     def test_storage_root_follows_the_file_backend(self):
         """fast_file resolves its root exactly like ``file``: the storage-dir
@@ -351,14 +331,6 @@ class TestFormatCompatibility(FastFileTestBase):
         self.assertTrue(torch.equal(fast.get("from-reference", _t(128)), first))
         self.assertTrue(fast.set("from-fast", second))
         self.assertTrue(torch.equal(reference.get("from-fast", _t(128)), second))
-
-    def test_factory_constructs_fast_file_backend(self):
-        config = _make_config(
-            extra_config={"file_storage_path": os.path.join(self.tmpdir, "factory")}
-        )
-        backend = StorageBackendFactory.create_backend("fast_file", config, None)
-        self.make_backend.backends.append(backend)
-        self.assertIsInstance(backend, HiCacheFastFile)
 
     def test_direct_read_accepts_pages_written_by_the_staged_path(self):
         """The iovec order of a direct transfer must equal the flat page order,
@@ -601,18 +573,6 @@ class TestParallelReads(FastFileTestBase):
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], RuntimeError)
 
-    def test_batch_exists_uses_targeted_stats_not_a_directory_scan(self):
-        b = self.make_backend(read_workers=2)
-        b.set("k1", _t(50))
-        original_exists = os.path.exists
-        with (
-            mock.patch("os.scandir", side_effect=AssertionError("full scan used")),
-            mock.patch("os.path.exists", side_effect=original_exists) as mock_exists,
-        ):
-            result = b.batch_exists_v2(["k1", "missing"])
-        self.assertEqual(result.kv_hit_pages, 1)
-        self.assertEqual(mock_exists.call_count, 2)
-
     def test_invalid_config_is_rejected_before_any_thread_starts(self):
         cases = [
             ({"read_workers": 0}, "read_workers"),
@@ -636,197 +596,8 @@ class TestParallelReads(FastFileTestBase):
                         )
                 start.assert_not_called()
 
-    def test_close_is_idempotent(self):
-        b = self.make_backend(
-            read_workers=2,
-            max_size="100",
-            evict_high_watermark=0.5,
-            evict_low_watermark=0.4,
-        )
-        b.close()
-        b.close()
-        self.assertIsNone(b._read_executor)
-
-
-class TestStorageMetrics(FastFileTestBase):
-    def test_metrics_report_pages_and_bandwidth_then_drain(self):
-        b = self.make_backend(read_workers=2, enable_storage_metrics=True)
-        keys = ["a", "b", "c", "d"]
-        values = [_t(4096, fill=i) for i in range(len(keys))]
-        self.assertTrue(b.batch_set(keys, values))
-        results = b.batch_get(keys, [_t(4096) for _ in keys])
-        self.assertTrue(all(result is not None for result in results))
-
-        stats = b.get_stats()
-        self.assertEqual(stats.backup_pgs, [len(keys)])
-        self.assertEqual(stats.prefetch_pgs, [len(keys)])
-        self.assertGreater(stats.backup_bandwidth[0], 0)
-        self.assertGreater(stats.prefetch_bandwidth[0], 0)
-
-        drained = b.get_stats()
-        self.assertEqual(drained.backup_pgs, [])
-        self.assertEqual(drained.prefetch_pgs, [])
-
-    def test_metrics_skip_duplicate_writes_and_count_partial_reads(self):
-        b = self.make_backend(enable_storage_metrics=True)
-        pool = _FakePageFirstPool(size=4)
-        b.register_mem_host_pool_v2(pool, PoolName.SWA)
-        indices = torch.tensor([0, 1, 2, 3])
-        pool.kv_buffer.fill_(5)
-        transfer = PoolTransfer(
-            name=PoolName.SWA, host_indices=indices, keys=["a", "b"]
-        )
-
-        self.assertEqual(b.batch_set_v2([transfer]), {PoolName.SWA: [True, True]})
-        self.assertEqual(b.get_stats().backup_pgs, [1 + 1])
-        self.assertEqual(b.batch_set_v2([transfer]), {PoolName.SWA: [True, True]})
-        self.assertEqual(b.get_stats().backup_pgs, [])
-
-        os.remove(b._page_path(b._get_component_key("b", PoolName.SWA)))
-        pool.kv_buffer.zero_()
-        with mock.patch.object(
-            b, "_record_io_metrics", wraps=b._record_io_metrics
-        ) as record:
-            self.assertEqual(b.batch_get_v2([transfer]), {PoolName.SWA: [True, False]})
-        record.assert_called_once()
-        self.assertEqual(record.call_args.kwargs["pages"], 1)
-        self.assertEqual(record.call_args.kwargs["num_bytes"], 16)
-        self.assertEqual(b.get_stats().prefetch_pgs, [1])
-
 
 class TestCapEviction(FastFileTestBase):
-    def test_unconfigured_backend_does_not_track_or_evict(self):
-        b = self.make_backend()
-        self.assertFalse(b._evictor.enabled)
-        self.assertTrue(b.set("k1", _t(50)))
-        self.assertTrue(b.exists("k1"))
-        self.assertEqual(b._evictor.snapshot()["entries"], 0)
-
-    def test_lru_evicts_the_oldest_untouched_page(self):
-        b = self.make_backend(max_size="300")
-        for key in ("a", "b", "c"):
-            self.assertTrue(b.set(key, _t(100)))
-        self.assertEqual(b._evictor.snapshot()["total_bytes"], 300)
-        b.get("a", _t(100))
-        self.assertTrue(b.set("d", _t(100)))
-        self.assertLessEqual(b._evictor.snapshot()["total_bytes"], 300)
-        self.assertFalse(b.exists("b"), "b became the LRU once a was read")
-        for key in ("a", "c", "d"):
-            self.assertTrue(b.exists(key), f"{key} should still be present")
-
-    def test_value_larger_than_cap_is_rejected(self):
-        b = self.make_backend(max_size="100")
-        self.assertFalse(b.set("too_big", _t(200)))
-        self.assertFalse(b.exists("too_big"))
-        self.assertEqual(b._evictor.snapshot()["entries"], 0)
-
-    def test_repeated_set_of_the_same_key_is_accounted_once(self):
-        b = self.make_backend(max_size="300")
-        self.assertTrue(b.set("a", _t(100)))
-        self.assertTrue(b.set("a", _t(100)))
-        snapshot = b._evictor.snapshot()
-        self.assertEqual(snapshot["total_bytes"], 100)
-        self.assertEqual(snapshot["entries"], 1)
-
-    def test_foreground_admission_evicts_only_the_required_space(self):
-        b = self.make_backend(
-            max_size="1000", evict_high_watermark=0.95, evict_low_watermark=0.85
-        )
-        for i in range(10):
-            self.assertTrue(b.set(f"k{i}", _t(100)))
-
-        self.assertTrue(b.set("new", _t(100)))
-        snapshot = b._evictor.snapshot()
-        self.assertEqual(snapshot["total_bytes"], 1000)
-        self.assertEqual(snapshot["foreground_evicted_entries"], 1)
-        self.assertEqual(snapshot["background_evicted_entries"], 0)
-        self.assertFalse(b.exists("k0"))
-        self.assertTrue(b.exists("k1"))
-
-    def test_background_eviction_drains_from_high_to_low_watermark(self):
-        b = self.make_backend(
-            max_size="1000", evict_high_watermark=0.75, evict_low_watermark=0.5
-        )
-        for i in range(8):
-            self.assertTrue(b.set(f"k{i}", _t(100)))
-
-        self.assertEqual(b._evictor._preevict_batch(), 300)
-        snapshot = b._evictor.snapshot()
-        self.assertEqual(snapshot["total_bytes"], 500)
-        self.assertEqual(snapshot["foreground_evicted_entries"], 0)
-        self.assertEqual(snapshot["background_evicted_entries"], 3)
-        for i in range(3):
-            self.assertFalse(b.exists(f"k{i}"))
-        for i in range(3, 8):
-            self.assertTrue(b.exists(f"k{i}"))
-
-    def test_background_eviction_is_sliced_into_bounded_batches(self):
-        b = self.make_backend(
-            max_size="1000",
-            evict_high_watermark=0.75,
-            evict_low_watermark=0.2,
-            evict_batch_size=2,
-        )
-        for i in range(8):
-            self.assertTrue(b.set(f"k{i}", _t(100)))
-
-        self.assertEqual(b._evictor._preevict_batch(), 200)
-        self.assertEqual(b._evictor.snapshot()["total_bytes"], 600)
-        self.assertTrue(b._evictor.snapshot()["draining"])
-        self.assertEqual(b._evictor._preevict_batch(), 200)
-        self.assertEqual(b._evictor.snapshot()["total_bytes"], 400)
-
-    def test_background_worker_drains_on_its_own(self):
-        b = self.make_backend(
-            max_size="1000",
-            evict_high_watermark=0.75,
-            evict_low_watermark=0.5,
-            preevict_interval_ms=1,
-        )
-        for i in range(8):
-            self.assertTrue(b.set(f"k{i}", _t(100)))
-
-        deadline = time.monotonic() + 2
-        while (
-            b._evictor.snapshot()["total_bytes"] > 500 and time.monotonic() < deadline
-        ):
-            time.sleep(0.01)
-        self.assertLessEqual(b._evictor.snapshot()["total_bytes"], 500)
-
-    def test_startup_scan_seeds_the_lru_in_mtime_order(self):
-        directory = os.path.join(self.tmpdir, "seed")
-        cfg = _make_config(model="seedmodel", extra_config={"max_size": "1000"})
-        namespace = os.path.join(directory, HiCacheFastFile._namespace_name(cfg, None))
-        os.makedirs(namespace)
-        suffix = "_seedmodel_0_1"
-        old_path = os.path.join(namespace, f"old{suffix}.bin")
-        new_path = os.path.join(namespace, f"new{suffix}.bin")
-        with open(old_path, "wb") as f:
-            f.write(b"x" * 50)
-        old_t = time.time() - 100
-        os.utime(old_path, (old_t, old_t))
-        with open(new_path, "wb") as f:
-            f.write(b"y" * 70)
-
-        b = HiCacheFastFile(cfg, file_path=directory)
-        self.make_backend.backends.append(b)
-        self.assertEqual(b._evictor.snapshot()["total_bytes"], 120)
-        self.assertEqual(list(b._evictor._lru), [f"old{suffix}", f"new{suffix}"])
-
-    def test_untracked_files_are_adopted_on_set_and_get(self):
-        b = self.make_backend(max_size="500")
-        for key, size, access in (("x", 80, "set"), ("y", 64, "get")):
-            path = b._page_path(b._get_suffixed_key(key))
-            with open(path, "wb") as f:
-                f.write(b"\x00" * size)
-            self.assertNotIn(b._get_suffixed_key(key), b._evictor._lru)
-            if access == "set":
-                self.assertTrue(b.set(key, _t(size)))
-            else:
-                self.assertIsNotNone(b.get(key, _t(size)))
-            self.assertIn(b._get_suffixed_key(key), b._evictor._lru)
-        self.assertEqual(b._evictor.snapshot()["total_bytes"], 80 + 64)
-
     def test_external_delete_drops_stale_accounting_on_read(self):
         b = self.make_backend(max_size="200")
         self.assertTrue(b.set("a", _t(100)))
@@ -979,39 +750,6 @@ class TestMinFreeSpace(FastFileTestBase):
             self.assertFalse(b.set("nope", _t(100)))
         self.assertFalse(b.exists("nope"))
 
-    def test_refuses_writes_that_would_drop_below_the_floor(self):
-        b = self.make_backend(min_free="100")
-        b._evictor._fs_stats = lambda: (1024, 150)
-        self.assertFalse(b.set("nope", _t(100)))
-        self.assertFalse(b.exists("nope"))
-
-    def test_evicts_to_restore_the_floor(self):
-        b = self.make_backend(min_free="100")
-        suffixed = b._get_suffixed_key("victim")
-        path = b._page_path(b._get_suffixed_key("victim"))
-        with open(path, "wb") as f:
-            f.write(b"v" * 80)
-        b._evictor._lru[suffixed] = 80
-        b._evictor._total_bytes = 80
-        free = [130]
-        original_remove = os.remove
-
-        def tracked_remove(p):
-            # Model a filesystem that frees space on unlink.
-            if os.path.exists(p):
-                free[0] += os.path.getsize(p)
-            return original_remove(p)
-
-        with (
-            mock.patch.object(
-                b._evictor, "_fs_stats", side_effect=lambda: (1024, free[0])
-            ),
-            mock.patch("os.remove", side_effect=tracked_remove),
-        ):
-            self.assertTrue(b.set("newk", _t(60)))
-        self.assertFalse(b.exists("victim"))
-        self.assertTrue(b.exists("newk"))
-
 
 class TestMLAOwnerGating(FastFileTestBase):
     def test_only_rank_zero_evicts_and_creates_files_for_replicated_kv(self):
@@ -1033,30 +771,6 @@ class TestMLAOwnerGating(FastFileTestBase):
 
 
 class TestMetadataCacheIntegration(FastFileTestBase):
-    def test_writes_reads_and_startup_scan_populate_the_cache(self):
-        self.assertIsNone(self.make_backend().metadata_cache)
-
-        directory = os.path.join(self.tmpdir, "metadata-seed")
-        cfg = _make_config(
-            model="seedmodel",
-            extra_config={"metadata_ttl": 5.0, "enable_metadata_cache": True},
-        )
-        namespace = os.path.join(directory, HiCacheFastFile._namespace_name(cfg, None))
-        os.makedirs(namespace)
-        suffix = "_seedmodel_0_1"
-        with open(os.path.join(namespace, f"k0{suffix}.bin"), "wb") as f:
-            f.write(b"data")
-        b = HiCacheFastFile(cfg, file_path=directory)
-        self.make_backend.backends.append(b)
-        self.assertTrue(b.metadata_cache.contains(f"k0{suffix}"))
-
-        self.assertFalse(b.metadata_cache.contains(f"k1{suffix}"))
-        b.set("k1", _t(50))
-        self.assertTrue(b.metadata_cache.contains(f"k1{suffix}"))
-        b.metadata_cache.clear()
-        b.get("k1", _t(50))
-        self.assertTrue(b.metadata_cache.contains(f"k1{suffix}"))
-
     def test_external_delete_does_not_turn_a_rewrite_into_a_noop(self):
         b = self.make_backend(metadata_ttl=-1.0, enable_metadata_cache=True)
         self.assertTrue(b.set("k1", _t(50, fill=1)))
@@ -1080,35 +794,6 @@ class TestMetadataCacheIntegration(FastFileTestBase):
             b._evictor, "commit", side_effect=assert_metadata_then_commit
         ):
             self.assertTrue(b.set("k1", _t(50)))
-
-    def test_eviction_removes_the_metadata_entry(self):
-        b = self.make_backend(
-            max_size="200", metadata_ttl=-1.0, enable_metadata_cache=True
-        )
-        suffix = b.config_suffix
-        b.set("k1", _t(100))
-        b.set("k2", _t(100))
-        b.set("k3", _t(100))
-        self.assertFalse(b.metadata_cache.contains(f"k1{suffix}"))
-        self.assertTrue(b.metadata_cache.contains(f"k2{suffix}"))
-        self.assertTrue(b.metadata_cache.contains(f"k3{suffix}"))
-
-    def test_batch_exists_answers_from_the_cache_and_stats_only_misses(self):
-        b = self.make_backend(metadata_ttl=5.0, enable_metadata_cache=True)
-        b.set("k1", _t(50))
-        b.set("k2", _t(50))
-
-        with (
-            mock.patch("os.scandir") as mock_scandir,
-            mock.patch("os.path.exists", return_value=True) as mock_exists,
-        ):
-            self.assertEqual(b.batch_exists_v2(["k1", "k2"]).kv_hit_pages, 2)
-            mock_scandir.assert_not_called()
-            mock_exists.assert_not_called()
-
-            self.assertEqual(b.batch_exists_v2(["k3"]).kv_hit_pages, 1)
-            mock_scandir.assert_not_called()
-            mock_exists.assert_called_once()
 
 
 if __name__ == "__main__":

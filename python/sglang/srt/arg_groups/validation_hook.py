@@ -128,10 +128,7 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "ssl_ca_certs",
     "ssl_keyfile_password",
     "enable_ssl_refresh",
-    "allowed_media_domains",
-    "allow_private_media_hosts",
-    # The Rust media fetcher caps a download at this field's default, 64 MiB.
-    "media_url_max_file_size_mb",
+    "allowed_local_media_paths",
     "enable_trace",
     "completion_template",
     "hf_chat_template_name",
@@ -146,7 +143,8 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # Python's changes the pad values of the items it serves. A model package
     # whose Rust server caches honors it (`rust_server_unsupported_args`).
     "mm_preprocess_cache_size_mb",
-    # The Rust server has no encoder dispatch.
+    # The Rust server has no encoder dispatch; an external router can supply
+    # one (SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF).
     "language_only",
     # The Rust listener reports ready without waiting for weight updates.
     "checkpoint_engine_wait_weights_before_ready",
@@ -164,18 +162,23 @@ def rust_server_unsupported_args(
     except those a model package's Rust server ``honored`` itself.
 
     An argument counts as set when it differs from its default; where the
-    default is off (``None``, ``False`` or empty), any falsy value is off too.
+    default is off (``None``, ``False`` or empty), a falsy value is normally off too.
     """
     cfg = resolving_view(server_args)
     defaults = {
         field.name: _field_default(field) for field in record_fields(type(server_args))
     }
+    if envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
+        honored = (*honored, "language_only")
     offending = []
     for name in RUST_SERVER_UNSUPPORTED_ARGS:
         if name in honored:
             continue
         value, default = getattr(cfg, name), defaults[name]
-        if default is None or default is False or default == []:
+        if name == "allowed_local_media_paths":
+            # An explicit empty allowlist denies every local media file.
+            is_set = value is not None
+        elif default is None or default is False or default == []:
             is_set = bool(value)
         else:
             is_set = value != default
@@ -199,9 +202,31 @@ def rust_server_refusal(offending: List[str], separator: str = ", ") -> ValueErr
     )
 
 
+def _validate_external_encoder_handoff(cfg: Any) -> None:
+    if not cfg.language_only or not envs.SGLANG_RUST_SERVER.get():
+        raise ValueError(
+            "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF requires --language-only and "
+            "SGLANG_RUST_SERVER=1."
+        )
+    if cfg.pp_size != 1 or num_dp_ranks_of(cfg) != 1:
+        raise ValueError("External encoder handoff requires PP=1 and one DP rank.")
+    if cfg.encoder_transfer_backend not in ("auto", "zmq_to_scheduler"):
+        raise ValueError(
+            "External encoder handoff requires --encoder-transfer-backend "
+            f"zmq_to_scheduler, got {cfg.encoder_transfer_backend}."
+        )
+    if cfg.enable_adaptive_dispatch_to_encoder:
+        raise ValueError(
+            "--enable-adaptive-dispatch-to-encoder is incompatible with external "
+            "encoder handoff."
+        )
+
+
 def validate_rust_server_unsupported_args(server_args: Any) -> None:
     """Refuse, in Rust-server mode, every argument the Rust server would ignore
     (``rust_server_unsupported_args``)."""
+    if envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
+        _validate_external_encoder_handoff(resolving_view(server_args))
     if not envs.SGLANG_RUST_SERVER.get():
         return
     offending = rust_server_unsupported_args(server_args)

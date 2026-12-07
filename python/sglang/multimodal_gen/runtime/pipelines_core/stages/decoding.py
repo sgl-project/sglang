@@ -10,9 +10,7 @@ import weakref
 import torch
 import torch.nn as nn
 
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    quality_allows,
-)
+from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.runtime.distributed import (
     get_decode_parallel_world_size,
     get_local_torch_device,
@@ -24,7 +22,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
-    use_vae_fast_path,
+    use_vae_decode_quality,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
@@ -253,8 +251,7 @@ class DecodingStage(PipelineStage):
         normalized_on_frames = (
             (lambda frames: on_frames(_to_unit_range(frames)))
             if on_frames is not None
-            and isinstance(self.vae, ParallelTiledVAE)
-            and self.vae.supports_decode_on_frames
+            and getattr(self.vae, "supports_decode_on_frames", False)
             else None
         )
         image = self.decode_raw(
@@ -318,10 +315,7 @@ class DecodingStage(PipelineStage):
             if not vae_autocast_enabled:
                 latents = latents.to(vae_dtype)
             decode_kwargs = {}
-            streams_frames = (
-                isinstance(self.vae, ParallelTiledVAE)
-                and self.vae.supports_decode_on_frames
-            )
+            streams_frames = getattr(self.vae, "supports_decode_on_frames", False)
             if on_frames is not None and streams_frames:
                 decode_kwargs["on_frames"] = on_frames
             with temporary_module_dtype(
@@ -398,7 +392,9 @@ class DecodingStage(PipelineStage):
         )
         if save_file_path is None:
             return None
-        return EncodeWhileDecoding(save_file_path, batch)
+        return EncodeWhileDecoding(
+            save_file_path, batch, use_nvenc=diffusion_envs.SGLANG_USE_NVENC
+        )
 
     @torch.no_grad()
     def forward(
@@ -431,12 +427,7 @@ class DecodingStage(PipelineStage):
             assert vae is not None
             self.vae = vae
 
-            # The decoder fast paths re-associate the reference operators
-            # without lowering any precision, so they belong to "lossless".
-            with use_vae_fast_path(
-                vae,
-                quality_allows(batch.sampling_params.quality, "lossless"),
-            ):
+            with use_vae_decode_quality(vae, batch.sampling_params.quality):
                 decode_latents = server_args.pipeline_config.prepare_decoding_latents(
                     batch, server_args=server_args, vae=vae
                 )
