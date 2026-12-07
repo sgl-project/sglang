@@ -71,7 +71,8 @@ export const config = {
         "--model-variant " + s.weights,
         ...(gpus > 1 ? ["--num-gpus " + gpus] : []),
         ...(s.hw === "rtx5090" ? ["--text-encoder-cpu-offload true"] : []),
-        "--attention-backend " + (s.hw === "h200" ? "fa" : "torch_sdpa"), "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
+        ...(s.hw === "b300" ? [] : ["--attention-backend " + (s.hw === "h200" ? "fa" : "torch_sdpa")]),
+        "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
       ];
       const verified = errors.length === 0 && (s.hw === "b300" || (s.hw === "b200" && gpus === 1) || s.hw === "h200" ||
         (s.hw === "rtxpro6000" && s.weights.endsWith("-mini")) || (s.hw === "rtx5090" && s.weights === "editing-mini"));

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from functools import cached_property
 
 import torch
 import torch.nn.functional as F
@@ -18,6 +19,11 @@ from sglang.multimodal_gen.runtime.cache.conditioning import (
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
     get_replica_group,
+)
+from sglang.multimodal_gen.runtime.layers.attention.layer import (
+    LocalAttention,
+    apply_attention_backend_override,
+    prepare_attention_backend_override,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -36,6 +42,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     toggle_quality_fusions,
+)
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
 )
 
 from .vidu_s3_media import (
@@ -391,7 +401,51 @@ class ViduS3VisualEncodingStage(PipelineStage):
         return batch
 
 
-class ViduS3BackboneStage(PipelineStage):
+class _ViduS3DenoisingStage(PipelineStage):
+    attention_component: str
+
+    @cached_property
+    def _automatic_fa4_layers(self) -> tuple[LocalAttention, ...]:
+        if (
+            not current_platform.is_cuda()
+            or current_platform.get_device_capability() != (10, 3)
+        ):
+            return ()
+        args = self.server_args
+        backend, _ = args.resolve_component_attention_backend(self.attention_component)
+        if (
+            args.attention_backend
+            or backend
+            or args.resolve_component_backend_by_role(self.attention_component)
+        ):
+            return ()
+        return tuple(
+            layer for layer in self.model.modules() if isinstance(layer, LocalAttention)
+        )
+
+    def _set_quality(self, quality: str) -> None:
+        if not isinstance(self.model, torch.nn.Module):
+            return
+        # A B300 exact request uses the original SDPA implementation. The rolling
+        # CUDA graphs already keep separate runners for each request quality.
+        layers = self._automatic_fa4_layers
+        target = (
+            AttentionBackendEnum.FA
+            if quality_allows(quality, "lossless")
+            else AttentionBackendEnum.TORCH_SDPA
+        )
+        if layers and layers[0].backend != target:
+            for layer in layers:
+                prepare_attention_backend_override(layer, target)
+            for layer in layers:
+                apply_attention_backend_override(layer, target)
+            self.log_debug("Selected %s attention for %s quality", target.name, quality)
+        toggle_quality_fusions([self.model], quality)
+
+
+class ViduS3BackboneStage(_ViduS3DenoisingStage):
+    attention_component = "transformer"
+
     def __init__(self, model, avatar):
         super().__init__()
         self.model, self.avatar = model, avatar
@@ -454,9 +508,7 @@ class ViduS3BackboneStage(PipelineStage):
         return batch
 
     def forward(self, batch, server_args):
-        # Mount the lossless fused kernels per request (realtime chunks too).
-        if isinstance(self.model, torch.nn.Module):
-            toggle_quality_fusions([self.model], batch.quality)
+        self._set_quality(batch.quality)
         if getattr(batch, "session", None) is not None and self.avatar:
             return self._forward_realtime(batch)
         extra = batch.extra
@@ -531,7 +583,9 @@ class ViduS3BackboneStage(PipelineStage):
         return batch
 
 
-class ViduS3RefineDecodeStage(PipelineStage):
+class ViduS3RefineDecodeStage(_ViduS3DenoisingStage):
+    attention_component = "transformer_2"
+
     def __init__(self, model, vae, avatar):
         super().__init__()
         self.model, self.vae, self.avatar = model, vae, avatar
@@ -597,8 +651,7 @@ class ViduS3RefineDecodeStage(PipelineStage):
 
         from .vidu_s3_media import marked_video
 
-        if isinstance(self.model, torch.nn.Module):
-            toggle_quality_fusions([self.model], batch.quality)
+        self._set_quality(batch.quality)
         if getattr(batch, "session", None) is not None and self.avatar:
             return self._forward_realtime(batch, marked_video)
         extra = batch.extra

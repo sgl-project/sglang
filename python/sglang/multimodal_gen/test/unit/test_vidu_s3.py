@@ -43,6 +43,65 @@ from sglang.multimodal_gen.test.unit.test_multiple_task_types import (
 )
 
 
+@pytest.mark.parametrize(
+    ("capability", "global_backend", "component_backend", "expected_fa"),
+    [
+        ((10, 3), None, None, (True, True)),
+        ((10, 3), "torch_sdpa", None, (False, False)),
+        ((10, 3), None, "transformer_2", (True, False)),
+        ((10, 0), None, None, (False, False)),
+    ],
+)
+def test_automatic_attention_restores_exact(
+    monkeypatch, capability, global_backend, component_backend, expected_fa
+):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages import base
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+        vidu_s3,
+    )
+    from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum as Backend
+
+    args = SimpleNamespace(
+        attention_backend=global_backend,
+        resolve_component_attention_backend=lambda name: (
+            Backend.TORCH_SDPA if name == component_backend else None,
+            name,
+        ),
+        resolve_component_backend_by_role=lambda name: {},
+    )
+    monkeypatch.setattr(base, "get_global_server_args", lambda: args)
+    monkeypatch.setattr(
+        vidu_s3,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            get_device_capability=lambda: capability,
+        ),
+    )
+    monkeypatch.setattr(vidu_s3, "LocalAttention", torch.nn.Identity)
+    for stage_cls, expected in zip(
+        (vidu_s3.ViduS3BackboneStage, vidu_s3.ViduS3RefineDecodeStage), expected_fa
+    ):
+        layer = torch.nn.Identity()
+        layer.backend = layer._default_attn_backend = Backend.TORCH_SDPA
+        layer._required_attention_backend = None
+        layer._attn_impl_by_backend = {
+            Backend.FA: object(),
+            Backend.TORCH_SDPA: object(),
+        }
+        model = torch.nn.Sequential(layer)
+        stage = (
+            stage_cls(model, avatar=False)
+            if stage_cls is vidu_s3.ViduS3BackboneStage
+            else stage_cls(model, vae=None, avatar=False)
+        )
+        for quality in ("lossless", "exact", "high", "exact"):
+            stage._set_quality(quality)
+            assert layer.backend is (
+                Backend.FA if expected and quality != "exact" else Backend.TORCH_SDPA
+            )
+
+
 def test_native_root_without_diffusers_metadata(tmp_path):
     (tmp_path / "refiner").mkdir()
     (tmp_path / "model_index.json").write_text(

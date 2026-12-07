@@ -84,7 +84,7 @@ The Vidu S3 Community Model License Agreement governs the backbone and refiner w
   <Tab title="Editing">
 ```bash Editing Mini on one GPU
 sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
-  --model-variant editing-mini --attention-backend torch_sdpa \
+  --model-variant editing-mini \
   --video-path "$ASSETS/editing_example_source.mp4" \
   --image-path "$ASSETS/editing_example_ref_img.png" \
   --prompt "$(cat "$ASSETS/editing_example_prompt.txt")" \
@@ -96,7 +96,7 @@ To edit with just a prompt and the source video, omit `--image-path`.
   <Tab title="Avatar">
 ```bash Avatar Mini on one GPU
 sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
-  --model-variant avatar-mini --attention-backend torch_sdpa \
+  --model-variant avatar-mini \
   --image-path "$ASSETS/avatar_example_image.png" \
   --audio-path "$ASSETS/avatar_example_audio.wav" \
   --prompt "$(cat "$ASSETS/avatar_example_prompt.json")" \
@@ -105,7 +105,7 @@ sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
   </Tab>
 </Tabs>
 
-For Pro, select `editing-pro` or `avatar-pro` and add `--num-gpus 4` (or 1 or 2 when the GPUs hold its weights). On H200, use `--attention-backend fa` (FlashAttention 3).
+For Pro, select `editing-pro` or `avatar-pro` and add `--num-gpus 4` (or 1 or 2 when the GPUs hold its weights). On B300, the default quality uses FlashAttention 4 for the backbone and refiner. Leave the attention backend unset to allow `quality="exact"` requests to use the original PyTorch SDPA path. To force FA4 at every quality, pass `--attention-backend fa4`. On H200, use `--attention-backend fa` (FlashAttention 3).
 
 - **Model path.** Use the root directory containing `model_index.json`; the variant selects the backbone and matching refiner. A fully offline snapshot also needs `local/text_encoder/`, `local/video_vae/Wan2.2_VAE.pth` and, for Avatar, `local/wav2vec/`, following the [model instructions](https://huggingface.co/GensPI/Vidu-S3).
 - **Avatar length.** Without `--num-frames`, Avatar renders the whole driving audio in half-second steps (at least one second); two seconds of audio give 49 frames, including the portrait.
@@ -135,17 +135,17 @@ Warm HTTP latency at the default quality, including MP4 download:
 | Variant | GPUs | Input | Latency |
 | --- | --- | --- | ---: |
 | Editing Mini | 1 × RTX PRO 6000 | 832×1248, 48 frames | 5.57 s |
-| Editing Mini | 1 × B300 | 832×1248, 48 frames | 4.93 s |
+| Editing Mini | 1 × B300 | 832×1248, 48 frames | 3.71 s |
 | Editing Mini | 4 × H200 | 30 s source | 29.0 s |
 | Avatar Mini | 1 × RTX PRO 6000 | 768×1376, 49 frames | 5.26 s |
-| Avatar Mini | 1 × B300 | 768×1376, 49 frames | 4.97 s |
+| Avatar Mini | 1 × B300 | 768×1376, 49 frames | 3.23 s |
 | Avatar Mini | 4 × H200 | 10 s | 7.1 s |
-| Editing Pro | 4 × B300 | 832×1248, 48 frames | 4.10 s |
+| Editing Pro | 4 × B300 | 832×1248, 48 frames | 3.68 s |
 | Editing Pro | 4 × H200 | 30 s source | 47.5 s |
-| Avatar Pro | 4 × B300 | 768×1376, 49 frames | 3.91 s |
+| Avatar Pro | 4 × B300 | 768×1376, 49 frames | 2.63 s |
 | Avatar Pro | 4 × H200 | 10 s | 10.4 s |
 
-RTX PRO 6000 and B300 use PyTorch SDPA; H200 uses FlashAttention 3.
+The B300 rows use FA4 and report the median of three warm requests per variant at seed 42. RTX PRO 6000 used PyTorch SDPA and H200 used FlashAttention 3. On B300, switching the same server back to `exact` reproduced the SDPA reference MP4 for all four examples.
 
 ## 4. Stream Avatar in real time
 

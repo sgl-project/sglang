@@ -632,6 +632,8 @@ test("Vidu S3 verification follows the measured GPU and variant", () => {
         const expected = !valid ? "error" : measured ? "verified" : "unverified";
         assert.deepEqual(cell.builder.verification, { serve: expected, request: expected });
         assert.ok(!cell.flags.some((flag) => flag.startsWith("--revision")));
+        assert.deepEqual(cell.flags.filter((flag) => flag.startsWith("--attention-backend")),
+          hw === "b300" ? [] : ["--attention-backend torch_sdpa"]);
         assert.equal(cell.flags.includes("--text-encoder-cpu-offload true"), hw === "rtx5090");
       }
     }
