@@ -164,7 +164,27 @@ class AscendRunnerCore(MoeRunnerCore):
 
         super().__init__(config)
 
+        w13_kernel = config.layer.w13_kernel
         kernel = config.layer.w2_kernel
+        self._fused_int8_swiglu_limit: Optional[float] = None
+        swiglu_limit = config.swiglu_limit
+        if (
+            envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get()
+            and isinstance(w13_kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
+            and isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
+            and config.activation == "silu"
+            and config.is_gated
+            and config.gemm1_alpha is None
+            and config.gemm1_clamp_limit is None
+            and not config.use_tp_all_gather_activation
+            and (swiglu_limit is None or 0 < swiglu_limit < float("inf"))
+            # The W4A8 integration was validated with clipped SwiGLU.
+            and (
+                swiglu_limit is not None or isinstance(w13_kernel, NPUW8A8Int8MoEMethod)
+            )
+        ):
+            self._fused_int8_swiglu_limit = swiglu_limit or 0.0
+
         # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
         # Leave the A5 MX and existing unclipped activation paths unchanged.
         swiglu_limit = (
@@ -178,7 +198,7 @@ class AscendRunnerCore(MoeRunnerCore):
         )
 
         # W13 decides fusion; W2 determines the separate activation's format.
-        if _uses_fused_gmm1(config.layer.w13_kernel, config):
+        if _uses_fused_gmm1(w13_kernel, config):
             # Fused methods (MXFP8, W4A8, and no-A2A W4A4) fold
             # gate/up + swiglu + requant into gmm1, so there is no separate
             # activation step — run() skips it. Left None on purpose so that
@@ -291,7 +311,21 @@ class AscendRunnerCore(MoeRunnerCore):
 
         w13_kernel = self.config.layer.w13_kernel
 
-        if _uses_fused_gmm1(w13_kernel, self.config):
+        fused_int8 = None
+        swiglu_limit = self._fused_int8_swiglu_limit
+        if swiglu_limit is not None:
+            fused_int8 = w13_kernel.try_apply_fused_gmm1_swiglu(
+                quant_info,
+                x,
+                expert_tokens,
+                pertoken_scale=runner_input.hidden_states_scale,
+                group_list_type=group_list_type,
+                swiglu_limit=swiglu_limit,
+            )
+
+        if fused_int8 is not None:
+            hidden_states, pertoken_scale = fused_int8
+        elif _uses_fused_gmm1(w13_kernel, self.config):
             # --- w13 projection + activation, fused into one kernel ---
             # The fused gmm1 returns activations already requantised for gmm2,
             # so there is no separate activation step to run.
