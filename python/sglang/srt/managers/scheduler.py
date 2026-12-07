@@ -4814,6 +4814,7 @@ class Scheduler(
             model_config=self.model_config,
             spec_algorithm=self.spec_algorithm,
         )
+        batch.multimodal_inputs = [req.multimodal_inputs for req in reqs]
 
         req_pool_indices = [r.kv.req_pool_idx for r in reqs]
         batch.req_pool_indices = torch.tensor(
@@ -4841,7 +4842,7 @@ class Scheduler(
 
         if batch.return_logprob:
             batch.top_logprobs_nums = [r.logprob.top_logprobs_num for r in reqs]
-            batch.token_ids_logprobs = [list(r.origin_input_ids) for r in reqs]
+            batch.token_ids_logprobs = [r.logprob.token_ids_logprob for r in reqs]
 
         batch.sampling_info = SamplingBatchInfo(
             vocab_size=self.model_config.vocab_size, device=batch.device

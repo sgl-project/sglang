@@ -123,14 +123,26 @@ def validate_hisparse(server_args: ServerArgs) -> None:
         is_deepseek_v4,
         is_minimax_sparse,
     )
+    from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
     hf_config = model_config_of(server_args).hf_config
     is_v4_hisparse = is_deepseek_v4(hf_config)
     is_m3_hisparse = is_minimax_sparse(hf_config)
+    is_qsa_fp4_hisparse = (
+        "Qwen4ExpForConditionalGeneration" in (hf_config.architectures or ())
+        and resolved_view(server_args).kv_cache_dtype == "fp4_e4m3_block16"
+        and is_qwen_qsa(hf_config)
+    )
     is_hip = get_platform().is_hip
-    assert is_deepseek_dsa(hf_config) or is_v4_hisparse or is_m3_hisparse, (
+    assert (
+        is_deepseek_dsa(hf_config)
+        or is_v4_hisparse
+        or is_m3_hisparse
+        or is_qsa_fp4_hisparse
+    ), (
         "--enable-hisparse is only supported for DSA (DeepSeek Sparse Attention) "
-        "models (e.g., DeepSeek V3.2, GLM-5), DeepSeek V4, and MiniMax M3 now. "
+        "models (e.g., DeepSeek V3.2, GLM-5), DeepSeek V4, MiniMax M3, "
+        "and Qwen4 QSA with fp4_e4m3_block16 KV. "
     )
 
     assert cfg.disable_radix_cache, (
@@ -139,6 +151,15 @@ def validate_hisparse(server_args: ServerArgs) -> None:
     validate_hisparse_feature_combos(server_args)
 
     algorithm = cfg.speculative_algorithm
+    if is_qsa_fp4_hisparse:
+        if algorithm is not None and algorithm.upper() != "NONE":
+            raise ValueError(
+                "Qwen4 FP4 KV HiSparse requires speculative decoding disabled."
+            )
+        if cfg.dcp_size > 1:
+            raise ValueError("Qwen4 FP4 KV HiSparse does not support DCP.")
+        return
+
     if algorithm is not None and algorithm.upper() != "NONE":
         if algorithm.upper() not in HISPARSE_VALIDATED_SPEC_ALGORITHMS:
             raise ValueError(

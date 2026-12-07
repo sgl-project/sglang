@@ -48,6 +48,9 @@ else:
 
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
 from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    FP4E4M3Block16KVCacheMethod,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -66,8 +69,12 @@ from sglang.srt.mem_cache.memory_pool import (
     ReqToTokenPool,
 )
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
-from sglang.srt.mem_cache.pool_host.mha import HiSparseMHATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mha import (
+    HiSparseFP4TokenToKVPoolHost,
+    HiSparseMHATokenToKVPoolHost,
+)
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -589,7 +596,6 @@ class HiSparseCoordinator:
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.top_k = top_k
         self.device_buffer_size = device_buffer_size
         self.device = device
         self.swap_in_block_size = swap_in_block_size
@@ -610,6 +616,25 @@ class HiSparseCoordinator:
         )
         self.is_m3_hisparse = isinstance(kvcache, MiniMaxSparseKVPool)
         self.mem_pool_device = self.token_to_kv_pool_allocator.get_hisparse_kvcache()
+        self.is_qsa_hisparse = isinstance(kvcache, QSATokenToKVPool) and isinstance(
+            getattr(self.mem_pool_device, "quant_method", None),
+            FP4E4M3Block16KVCacheMethod,
+        )
+        if self.is_qsa_hisparse:
+            top_k = kvcache.qsa_token_topk + kvcache.qsa_compress_ratio - 1
+            page_size = self.mem_pool_device.page_size
+            max_hot_slots = torch.iinfo(torch.int16).max + 1
+            if device_buffer_size > max_hot_slots:
+                raise ValueError(
+                    f"Qwen4 FP4 KV HiSparse device_buffer_size must be at most "
+                    f"{max_hot_slots} for int16 LRU slot IDs."
+                )
+            if device_buffer_size < top_k or device_buffer_size % page_size:
+                raise ValueError(
+                    f"Qwen4 HiSparse device_buffer_size must be a multiple of "
+                    f"{page_size} and fit {top_k} selected tokens including the tail."
+                )
+        self.top_k = top_k
         if self.is_dsv4_hisparse:
             page_size = self.mem_pool_device.page_size
             num_host_pages = (
@@ -652,6 +677,18 @@ class HiSparseCoordinator:
                     page_size=self.mem_pool_device.page_size,
                 )
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
+            elif self.is_qsa_hisparse:
+                self.mem_pool_host = HiSparseFP4TokenToKVPoolHost(
+                    buffer_info=self.mem_pool_device.get_device_pool_infos()[
+                        0
+                    ].buffer_info,
+                    device_capacity_tokens=self.mem_pool_device.size,
+                    start_layer=self.mem_pool_device.start_layer,
+                    end_layer=self.mem_pool_device.end_layer,
+                    host_to_device_ratio=host_to_device_ratio,
+                    page_size=self.mem_pool_device.page_size,
+                )
+                self.item_size_bytes = self.mem_pool_host.token_stride_size
             else:
                 self.mem_pool_host = MLATokenToKVPoolHost(
                     buffer_info=self.mem_pool_device.get_device_pool_infos()[
@@ -772,6 +809,13 @@ class HiSparseCoordinator:
         self.raw_indices_buffer = torch.full(
             (max_num_req_slots, self.top_k), -1, dtype=torch.int32, device=device
         )
+        if self.is_qsa_hisparse:
+            shape = (max_num_req_slots, self.top_k)
+            self._qsa_miss_src = torch.empty(shape, dtype=torch.int64, device=device)
+            self._qsa_miss_dst = torch.empty(shape, dtype=torch.int32, device=device)
+            self._qsa_miss_count = torch.zeros(
+                max_num_req_slots, dtype=torch.int32, device=device
+            )
         # Scalar tensor: number of real (non-padded) requests in the batch.
         # Updated before each graph replay so padded blocks early-return.
         self.num_real_reqs = torch.zeros(1, dtype=torch.int32, device=device)
@@ -1478,6 +1522,56 @@ class HiSparseCoordinator:
             **plan,
         )
         return top_k_indices
+
+    def swap_in_qsa_tokens(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        top_k_tokens: torch.Tensor,
+        layer_id: int,
+    ) -> torch.Tensor:
+        """Resolve QSA's ordered token selection and move all four FP4 planes."""
+        num_reqs, top_k = top_k_tokens.shape
+        if top_k != self.top_k:
+            raise ValueError(f"Expected {self.top_k} QSA token columns, got {top_k}.")
+        pool_layer = self._pool_layer_index[layer_id]
+        host, device = self.mem_pool_host.fp4_transfer_buffers(pool_layer)
+        device_locs = self.top_k_device_locs_buffer[:num_reqs]
+        miss_plan = dict(
+            miss_src=self._qsa_miss_src[:num_reqs],
+            miss_dst=self._qsa_miss_dst[:num_reqs],
+            miss_count=self._qsa_miss_count[:num_reqs],
+        )
+        # Plan residency once so all four planes occupy the same physical slots.
+        load_cache_to_device_buffer_mla(
+            top_k_tokens=top_k_tokens,
+            device_buffer_tokens=self.req_device_buffer_tokens[pool_layer],
+            host_cache_locs=self.req_to_host_pool,
+            device_buffer_locs=self.req_device_buffer_token_locs[pool_layer],
+            host_cache=host[0],
+            device_buffer=device[0],
+            top_k_device_locs=device_locs,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            lru_slots=self.lru_slots[pool_layer],
+            item_size_bytes=self.item_size_bytes,
+            num_top_k=self.top_k,
+            hot_buffer_size=self.device_buffer_size,
+            block_size=self.swap_in_block_size,
+            num_real_reqs=self.num_real_reqs,
+            skip_io=True,
+            **miss_plan,
+        )
+        for host_plane, device_plane in zip(host, device):
+            copy_cache_planned_mla(
+                num_real_reqs=self.num_real_reqs,
+                host_cache=host_plane,
+                device_buffer=device_plane,
+                item_size_bytes=host_plane.stride(0) * host_plane.element_size(),
+                skip_io=self.skip_io,
+                **miss_plan,
+            )
+        return device_locs
 
     def swap_in_selected_blocks(
         self,

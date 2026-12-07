@@ -1849,6 +1849,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_scales = (None, None)
         else:
             k_cache, v_cache, kv_scales = fp4_kv
+        slot_mapping = None
+        if fp4_kv is not None and isinstance(pool, QSATokenToKVPool):
+            slot_mapping = getattr(
+                pool.full_kv_pool, "full_to_hisparse_device_index_mapping", None
+            )
         packed_k, packed_v = pack_qsa_prefill_kv(
             k=k_cache,
             v=v_cache,
@@ -1860,6 +1865,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             output_dtype=q.dtype,
             k_scales=kv_scales[0],
             v_scales=kv_scales[1],
+            slot_mapping=slot_mapping,
         )
         output = sparse_gqa_fwd_interface_triton_ck(
             q.contiguous(),
@@ -2083,6 +2089,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         trtllm_decode,
         new_kv=None,
         kv_scales=None,
+        device_slots=None,
     ) -> torch.Tensor:
         """Pack selected KV at page-aligned row strides for FlashInfer's paged decode,
         driven by a static arange block table and the per-row valid counts."""
@@ -2173,6 +2180,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk,
                 stride,
                 page,
+                device_slots=device_slots,
             )
         elif new_kv is not None:
             k, v, loc, width = new_kv
@@ -2219,6 +2227,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 zero_fill_cols=stride,
                 k_scales=None if kv_scales is None else kv_scales[0],
                 v_scales=None if kv_scales is None else kv_scales[1],
+                device_slots=device_slots,
             )
         if native_fp4:
 
@@ -2414,6 +2423,26 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        device_slots = None
+        if (
+            fp4_kv is not None
+            and isinstance(pool, QSATokenToKVPool)
+            and getattr(
+                pool.full_kv_pool, "full_to_hisparse_device_index_mapping", None
+            )
+            is not None
+        ):
+            coordinator = getattr(self.runner, "hisparse_coordinator", None)
+            if coordinator is None:
+                raise RuntimeError(
+                    "Qwen4 HiSparse decode requires the swap coordinator."
+                )
+            device_slots = coordinator.swap_in_qsa_tokens(
+                forward_batch.req_pool_indices,
+                metadata.sequence_lengths,
+                topk_indices,
+                layer.layer_id,
+            )
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             return self._forward_trtllm_sparse(
@@ -2426,6 +2455,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 trtllm_decode,
                 kv_scales=kv_scales,
+                device_slots=device_slots,
             )
 
         flydsl_decode = _resolve_flydsl_sparse_decode()
@@ -2496,6 +2526,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             topk,
             k_scales=None if kv_scales is None else kv_scales[0],
             v_scales=None if kv_scales is None else kv_scales[1],
+            device_slots=device_slots,
         )
         if is_hip():
             relative_indices = torch.arange(

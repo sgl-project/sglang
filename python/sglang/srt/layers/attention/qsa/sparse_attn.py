@@ -296,6 +296,7 @@ def _pack_qsa_prefill_kv(
     packed_k,
     packed_v,
     req_to_token,
+    slot_mapping,
     req_indices,
     cu_k,
     SK0: tl.constexpr,
@@ -313,6 +314,7 @@ def _pack_qsa_prefill_kv(
     BS,
     COMPACT: tl.constexpr,
     FP4: tl.constexpr,
+    MAP_SLOTS: tl.constexpr,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     token = offsets // (HEADS * DIM)
@@ -342,6 +344,8 @@ def _pack_qsa_prefill_kv(
     head = offsets // DIM % HEADS
     dim = offsets % DIM
     slot = tl.load(req_to_token + req * SR0 + token * SR1, valid, 0).to(tl.int64)
+    if MAP_SLOTS:
+        slot = tl.load(slot_mapping + slot, valid, 0)
     if FP4:
         high = dim % 2 == 1
         sf = (slot * HEADS + head) * (DIM // 16) + dim // 16
@@ -374,6 +378,7 @@ def pack_qsa_prefill_kv(
     output_dtype=None,
     k_scales=None,
     v_scales=None,
+    slot_mapping=None,
 ):
     fp4 = k_scales is not None
     heads, dim = k.shape[1:]
@@ -405,6 +410,7 @@ def pack_qsa_prefill_kv(
         packed_k,
         packed_v,
         req_to_token,
+        slot_mapping if slot_mapping is not None else req_to_token,
         req_indices,
         cu_k,
         *k.stride(),
@@ -417,6 +423,7 @@ def pack_qsa_prefill_kv(
         BS=batch_size,
         COMPACT=compact,
         FP4=fp4,
+        MAP_SLOTS=slot_mapping is not None,
     )
     return packed_k, packed_v
 
@@ -702,6 +709,7 @@ def _compact_kv(
     req_to_token,
     req_indices,
     indices,
+    device_slots,
     seq_lens,
     cu_k,
     out_k,
@@ -711,26 +719,32 @@ def _compact_kv(
     dim: tl.constexpr,
     req_stride: tl.constexpr,
     idx_stride: tl.constexpr,
+    slot_stride: tl.constexpr,
     pad_cols,
     BLOCK_TOPK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     ZERO_FILL: tl.constexpr,
     FP4: tl.constexpr,
+    USE_DEVICE_SLOTS: tl.constexpr,
 ):
     batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
     dims = tl.arange(0, BLOCK_D)
     length = tl.load(seq_lens + batch)
-    req = tl.load(req_indices + batch)
     pack_start = tl.load(cu_k + batch)
     valid_count = tl.load(cu_k + batch + 1) - pack_start
     positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
     valid = (cols < valid_count) & (positions >= 0) & (positions < length)
-    slots = tl.load(
-        req_to_token + req * req_stride + tl.where(valid, positions, 0),
-        mask=valid,
-        other=0,
-    )
+    if USE_DEVICE_SLOTS:
+        slots = tl.load(device_slots + batch * slot_stride + cols, valid, -1)
+        valid &= slots >= 0
+    else:
+        req = tl.load(req_indices + batch)
+        slots = tl.load(
+            req_to_token + req * req_stride + tl.where(valid, positions, 0),
+            mask=valid,
+            other=0,
+        )
     # 64-bit element offsets: slot * heads * dim exceeds int32 once the pool holds
     # more than 2^31 / (heads * dim) tokens (~4.2M for 2 x 256), which an FP8 pool
     # on one GPU does reach.
@@ -804,6 +818,7 @@ def qwen_sparse_kv_extraction_compact_triton(
     zero_fill_cols: int = 0,
     k_scales=None,
     v_scales=None,
+    device_slots=None,
 ):
     """Gather the selected K/V rows into ``out_k``/``out_v``.
 
@@ -838,6 +853,7 @@ def qwen_sparse_kv_extraction_compact_triton(
         req_to_token,
         req_indices,
         indices,
+        device_slots if device_slots is not None else indices,
         seq_lens,
         cu_k,
         out_k,
@@ -847,11 +863,13 @@ def qwen_sparse_kv_extraction_compact_triton(
         dim,
         req_to_token.stride(0),
         indices.stride(0),
+        device_slots.stride(0) if device_slots is not None else 0,
         num_cols,
         BLOCK_TOPK=block_topk,
         BLOCK_D=triton.next_power_of_2(dim),
         ZERO_FILL=zero_fill,
         FP4=fp4,
+        USE_DEVICE_SLOTS=device_slots is not None,
         num_warps=8,
     )
 
@@ -865,6 +883,7 @@ def _gather_fp4_kv_paged(
     req_to_token,
     req_indices,
     indices,
+    device_slots,
     seq_lens,
     out_k,
     out_v,
@@ -882,10 +901,12 @@ def _gather_fp4_kv_paged(
     stride: tl.constexpr,
     req_stride: tl.constexpr,
     idx_stride: tl.constexpr,
+    slot_stride: tl.constexpr,
     group: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
     BLOCK_COUNT: tl.constexpr,
     BLOCK_GROUP: tl.constexpr,
+    USE_DEVICE_SLOTS: tl.constexpr,
 ):
     batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     length = tl.load(seq_lens + batch)
@@ -915,14 +936,19 @@ def _gather_fp4_kv_paged(
             mask=q_mask,
         )
     cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
-    req = tl.load(req_indices + batch)
     positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
     valid = (positions >= 0) & (positions < length)
-    slots = tl.load(
-        req_to_token + req * req_stride + tl.where(valid, positions, 0),
-        mask=valid,
-        other=0,
-    ).to(tl.int64)
+    if USE_DEVICE_SLOTS:
+        slots = tl.load(device_slots + batch * slot_stride + cols, valid, -1)
+        valid &= slots >= 0
+    else:
+        req = tl.load(req_indices + batch)
+        slots = tl.load(
+            req_to_token + req * req_stride + tl.where(valid, positions, 0),
+            mask=valid,
+            other=0,
+        )
+    slots = slots.to(tl.int64)
     src = (slots * heads + head)[:, None]
     rows = batch.to(tl.int64) * stride + cols
     token = rows % page
@@ -975,6 +1001,8 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
     topk,
     stride,
     page,
+    *,
+    device_slots=None,
 ):
     _, heads, half_dim = k.shape
     dim = half_dim * 2
@@ -996,6 +1024,7 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
         req_to_token,
         req_indices,
         indices,
+        device_slots if device_slots is not None else indices,
         seq_lens,
         out_k,
         out_v,
@@ -1013,10 +1042,12 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
         stride,
         req_to_token.stride(0),
         indices.stride(0),
+        device_slots.stride(0) if device_slots is not None else 0,
         group,
         BLOCK_TOPK=block_topk,
         BLOCK_COUNT=min(triton.next_power_of_2(topk), 1024),
         BLOCK_GROUP=max(triton.next_power_of_2(group), 2),
+        USE_DEVICE_SLOTS=device_slots is not None,
         num_warps=4,
     )
 

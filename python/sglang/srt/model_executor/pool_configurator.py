@@ -738,14 +738,19 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         qsa_profile = parse_qsa_profile(hf_config)
         if qsa_profile is None:
             return 0
-        # Under KV sharding the compressed keys stay replicated over the
-        # N-times widened logical slot space (see QSATokenToKVPool).
-        return kv_shard_size * QSATokenToKVPool.qsa_bytes_per_token(
+        # Compressed keys stay resident across the full logical slot space.
+        logical_slots_per_device_slot = kv_shard_size
+        model = get_model()
+        if get_memory().enable_hisparse and model.kv_cache_dtype == "fp4_e4m3_block16":
+            from sglang.srt.mem_cache.sparsity import parse_hisparse_config
+
+            logical_slots_per_device_slot = parse_hisparse_config().host_to_device_ratio
+        return logical_slots_per_device_slot * QSATokenToKVPool.qsa_bytes_per_token(
             kv_heads=qsa_profile.kv_heads,
             head_dim=qsa_profile.head_dim,
             compress_ratio=qsa_profile.compress_ratio,
             num_layers=num_layers,
-            compressed_dtype=resolve_qsa_indexer_dtype(get_model().qsa_indexer_dtype),
+            compressed_dtype=resolve_qsa_indexer_dtype(model.qsa_indexer_dtype),
         )
 
     def _compute_dsa_indexer_cell_size(

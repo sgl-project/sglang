@@ -4,6 +4,7 @@ import logging
 import threading
 from typing import Sequence
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
@@ -1484,6 +1485,126 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
                 src_indices=device_indices,
                 dst_indices=host_indices,
                 item_size=self.token_stride_size,
+            )
+
+
+class HiSparseFP4TokenToKVPoolHost(HiSparseMHATokenToKVPoolHost):
+    """Layer-first FP4 codes and block scales sharing one host slot allocator."""
+
+    def __init__(self, buffer_info: MHABufferInfo, **kwargs):
+        scales = buffer_info.scales
+        if scales is None or scales.layout != KVScaleLayout.TOKEN:
+            raise ValueError("HiSparse FP4 requires token-major K/V block scales.")
+        buffer_info.validate()
+        self.device_scales = scales
+        k_codes = buffer_info.buffers.k[0]
+        v_codes = buffer_info.buffers.v[0]
+        self.scale_width = scales.k[0].shape[-1]
+        if buffer_info.head_num * self.scale_width % 8:
+            raise ValueError("HiSparse FP4 scale rows must be a multiple of 8 bytes.")
+        self.scale_bytes_per_token = (
+            2 * len(scales.k) * buffer_info.head_num * self.scale_width
+        )
+        # The ordinary MHA host allocation only needs the two packed code planes.
+        super().__init__(
+            buffer_info=msgspec.structs.replace(
+                buffer_info,
+                head_dim=k_codes.shape[-1],
+                v_head_dim=v_codes.shape[-1],
+                scales=None,
+            ),
+            **kwargs,
+        )
+
+    def get_size_per_token(self):
+        return super().get_size_per_token() + self.scale_bytes_per_token
+
+    def get_mapping_lengths(self) -> list[int]:
+        return [
+            self.size * super().get_size_per_token(),
+            self.size * self.scale_bytes_per_token,
+        ]
+
+    def init_kv_buffer(self):
+        kv_buffer = super().init_kv_buffer()
+        self.kv_scale_buffer = ALLOC_MEMORY_FUNCS[self._transfer_device.type](
+            (2, self.layer_num, self.size, self.head_num, self.scale_width),
+            dtype=torch.uint8,
+            device=self.device,
+            pin_memory=self.pin_memory,
+            allocator=self.allocator,
+        )
+        return kv_buffer
+
+    def destroy(self):
+        if self.kv_scale_buffer is not None and self.pin_memory:
+            _cuda_host_unregister(self.kv_scale_buffer)
+        self.kv_scale_buffer = None
+        super().destroy()
+
+    def fp4_transfer_buffers(self, layer_id: int):
+        layer = layer_id - self.start_layer
+        host = (
+            self.k_buffer[layer],
+            self.v_buffer[layer],
+            self.kv_scale_buffer[0, layer],
+            self.kv_scale_buffer[1, layer],
+        )
+        device = (
+            self.device_k_buffers[layer],
+            self.device_v_buffers[layer],
+            self.device_scales.k[layer],
+            self.device_scales.v[layer],
+        )
+        return host, device
+
+    def _transfer_layer(
+        self, layer_id, host_indices, device_indices, *, to_device: bool
+    ):
+        host, device = self.fp4_transfer_buffers(layer_id)
+        src, dst = (host, device) if to_device else (device, host)
+        src_indices, dst_indices = (
+            (host_indices, device_indices)
+            if to_device
+            else (device_indices, host_indices)
+        )
+        for k_plane in (0, 2):
+            transfer_kv_per_layer(
+                src_k=src[k_plane],
+                src_v=src[k_plane + 1],
+                dst_k=dst[k_plane],
+                dst_v=dst[k_plane + 1],
+                src_indices=src_indices,
+                dst_indices=dst_indices,
+                item_size=src[k_plane].stride(0) * src[k_plane].element_size(),
+            )
+
+    def load_to_device_per_layer(
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        layer_id,
+        io_backend,
+        *,
+        is_draft: bool = False,
+    ):
+        if io_backend != "kernel" or is_draft:
+            raise ValueError("HiSparse FP4 host transfers require the kernel backend.")
+        self._transfer_layer(layer_id, host_indices, device_indices, to_device=True)
+
+    def backup_from_device_all_layer(
+        self, device_pool, host_indices, device_indices, io_backend
+    ):
+        if io_backend != "kernel":
+            raise ValueError("HiSparse FP4 host transfers require the kernel backend.")
+        # The allocated FP4 planes determine how many local layers to back up.
+        for local_layer in range(self.layer_num):
+            self._transfer_layer(
+                self.start_layer + local_layer,
+                host_indices,
+                device_indices,
+                to_device=False,
             )
 
 

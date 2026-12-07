@@ -6,7 +6,7 @@ metatags:
 
 HiSparse reduces per-request GPU memory consumption during the decode phase by maintaining only a small "hot" KV buffer on GPU while keeping complete KV data in CPU pinned memory. Combined with PD disaggregation, it enables significantly higher decode concurrency.
 
-> **Prerequisites**: HiSparse works with models that use **DeepSeek Sparse Attention (DSA)** architectures (e.g., DeepSeek-V3.2, GLM-5.1, and the DSA layers of Kimi-K3.1), **DeepSeek V4**, and **MiniMax M3**. These models natively select a subset of tokens for attention, making it possible to keep only the top-k KV on GPU while storing the full KV in host memory — without accuracy loss. Additionally, HiSparse currently requires **PD disaggregation mode** and is enabled on the **decode instance** only.
+> **Prerequisites**: In PD disaggregation mode, HiSparse works with models that use **DeepSeek Sparse Attention (DSA)** architectures (e.g., DeepSeek-V3.2, GLM-5.1, and the DSA layers of Kimi-K3.1), **DeepSeek V4**, and **MiniMax M3**. These models natively select a subset of tokens for attention, making it possible to keep only the top-k KV on GPU while storing the full KV in host memory — without accuracy loss. Enable HiSparse on the **decode instance** for these configurations. Qwen4 sparse attention also supports standalone decode with FP4 KV on CUDA Blackwell.
 
 ## Why HiSparse?
 
@@ -65,7 +65,7 @@ For DeepSeek V4, the direct-to-host path writes only C4 KV into the decode host 
     <tr>
       <td><code>--enable-hisparse</code></td>
       <td>flag; default: disabled</td>
-      <td>Enable HiSparse on the decode instance</td>
+      <td>Enable HiSparse on the PD decode instance or the standalone Qwen4 FP4 server</td>
     </tr>
     <tr>
       <td><code>--hisparse-config</code></td>
@@ -126,7 +126,7 @@ The prefetch is enabled automatically for eligible models (no pipeline paralleli
 
 ## Deployment
 
-HiSparse currently requires **PD disaggregation mode** and is enabled only on the **decode instance**.
+For PD disaggregation, enable HiSparse on the decode instance. To use a single Qwen4 FP4 server, follow [Standalone Qwen4 with FP4 KV](#standalone-qwen4-with-fp4-kv).
 
 ### Prefill Instance
 
@@ -164,6 +164,26 @@ python3 -m sglang.launch_server \
 ```
 
 > **Note**: For DSA models, `--kv-cache-dtype` defaults to `auto`, which resolves to `fp8_e4m3` on SM100+ (Blackwell) and on MI355X (gfx950) with AITER enabled and the `triton` or `tilelang` DSA backends, and `bfloat16` elsewhere. Pass `--kv-cache-dtype bfloat16` to keep a BF16 KV cache. The DSA decode backend is automatically selected based on KV dtype (`bfloat16` → `flashmla_sparse`, `fp8_e4m3` → `flashmla_kv`), except for GLM DSA models on SM120/SM121 with `fp8_e4m3`, which use `flashinfer_sparse_mla`. DSA backend flags apply only to DSA models; DeepSeek V4 uses its own `dsv4` attention backend.
+
+### Standalone Qwen4 with FP4 KV
+
+Use regular decoding on a CUDA Blackwell GPU with the `fp4_e4m3_block16` KV cache. The compressed index keys stay on the GPU. When a selected token is missing from the device buffer, HiSparse brings its packed K and V and their two block-scale rows into the same device slot.
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model-path Qwen/Qwen4-35B-A3B-FP8 \
+    --trust-remote-code \
+    --tp-size 1 \
+    --kv-cache-dtype fp4_e4m3_block16 \
+    --disable-radix-cache \
+    --disable-prefill-cuda-graph \
+    --context-length 6144 --max-total-tokens 6144 \
+    --chunked-prefill-size 1024 --max-running-requests 2 \
+    --enable-hisparse \
+    --hisparse-config '{"top_k": 2048, "device_buffer_size": 2112, "host_to_device_ratio": 2}'
+```
+
+For this checkpoint, the indexer selects up to 2,048 tokens from completed blocks. A partial block adds up to three causal tail tokens. The smallest 64-token-page-aligned device buffer that holds both is 2,112 tokens. The LRU tracks up to 32,768 device slots.
 
 ### MiniMax M3
 

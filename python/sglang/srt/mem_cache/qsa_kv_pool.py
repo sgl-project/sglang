@@ -117,6 +117,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         quant_method=None,
         post_capture_active: bool = False,
         qsa_indexer_dtype: torch.dtype = torch.bfloat16,
+        host_to_device_ratio: int = 1,
     ):
         if page_size <= 1 or page_size % qsa_compress_ratio != 0:
             raise ValueError(
@@ -185,7 +186,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
             if isinstance(self.full_kv_pool, PageInterleaveKVPoolMixin)
             else 1
         )
-        state_size = (size + page_size) * shard_size
+        state_size = (size * host_to_device_ratio + page_size) * shard_size
         # Compressed slots mirror the full-KV slot space 1:ratio; the "page"
         # seen by the scoring kernels is one full-KV page's worth of groups.
         self.qsa_compressed_page_size = page_size // self.qsa_compress_ratio

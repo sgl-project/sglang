@@ -489,6 +489,245 @@ def test_load_cache_to_device_buffer_miss_uses_updated_lru_slot() -> None:
     assert torch.equal(state["device_buffer"][9].cpu(), state["host_cache"][6])
 
 
+@_requires_shared_sources
+def test_qsa_long_tail_clears_reused_swap_output_and_miss_plan() -> None:
+    from sglang.srt.layers.attention.qsa.kernel import torch_expand_qsa_block_indices
+
+    hot = 2112
+    width = 2051
+    row_bytes = 32
+    blocks = torch.arange(512, dtype=torch.int32, device=DEVICE).view(1, -1)
+    resident = torch.arange(hot + 1, dtype=torch.int32, device=DEVICE).view(1, -1)
+    resident[0, hot] = -1
+    device_locs = torch.arange(hot + 1, dtype=torch.int32, device=DEVICE).view(1, -1)
+    lru_slots = torch.arange(hot, dtype=torch.int16, device=DEVICE).view(1, -1)
+    host_locs = torch.arange(4163, dtype=torch.int64, device=DEVICE).view(1, -1)
+    host = torch.empty((4163, row_bytes), dtype=torch.uint8, pin_memory=True)
+    device = torch.empty((hot + 1, row_bytes), dtype=torch.uint8, device=DEVICE)
+    output = torch.full_like(host_locs[:, :width], -8, dtype=torch.int32)
+    miss_src = torch.empty_like(output, dtype=torch.int64)
+    miss_dst = torch.empty_like(output)
+    miss_count = torch.empty(1, dtype=torch.int32, device=DEVICE)
+    req = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+    num_real_reqs = torch.ones_like(miss_count)
+    expected_misses = ([4156, 4157], [], [], [4160], [4161])
+
+    for seq_len, expected in zip(range(4159, 4164), expected_misses):
+        lengths = torch.tensor([seq_len], dtype=torch.int32, device=DEVICE)
+        selection = torch_expand_qsa_block_indices(
+            blocks, lengths - 1, lengths, 4, 2048
+        )
+        miss_src.fill_(-1)
+        miss_dst.fill_(-1)
+        load_cache_to_device_buffer_mla(
+            top_k_tokens=selection,
+            device_buffer_tokens=resident,
+            host_cache_locs=host_locs,
+            device_buffer_locs=device_locs,
+            host_cache=host,
+            device_buffer=device,
+            top_k_device_locs=output,
+            req_pool_indices=req,
+            seq_lens=lengths,
+            lru_slots=lru_slots,
+            item_size_bytes=row_bytes,
+            num_top_k=width,
+            hot_buffer_size=hot,
+            block_size=960,
+            num_real_reqs=num_real_reqs,
+            miss_src=miss_src,
+            miss_dst=miss_dst,
+            miss_count=miss_count,
+            skip_io=True,
+        )
+        valid_count = 2048 + seq_len % 4
+        assert torch.all(output[0, :valid_count] >= 0)
+        assert torch.all(output[0, valid_count:] == -1)
+        assert miss_count.item() == len(expected)
+        assert sorted(miss_src[0, : len(expected)].tolist()) == expected
+        assert torch.all(miss_src[0, len(expected) :] == -1)
+        assert torch.all(miss_dst[0, len(expected) :] == -1)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Qwen4 FP4 HiSparse uses CUDA.")
+@pytest.mark.parametrize(
+    ("layer_num", "start_layer"),
+    [(1, 0), (3, 0), (3, 7)],
+    ids=["single", "multiple", "offset"],
+)
+def test_qsa_fp4_host_roundtrips_every_allocated_layer(
+    layer_num: int, start_layer: int
+) -> None:
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        FP4E4M3Block16KVCacheMethod,
+    )
+    from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseMHAMainPool
+    from sglang.srt.mem_cache.pool_host.mha import HiSparseFP4TokenToKVPoolHost
+
+    device_pool = HiSparseMHAMainPool(
+        size=128,
+        page_size=64,
+        dtype=torch.float4_e2m1fn_x2,
+        head_num=2,
+        head_dim=256,
+        layer_num=layer_num,
+        device=DEVICE,
+        enable_memory_saver=False,
+        start_layer=start_layer,
+        quant_method=FP4E4M3Block16KVCacheMethod(),
+    )
+    host_pool = HiSparseFP4TokenToKVPoolHost(
+        buffer_info=device_pool.get_device_pool_infos()[0].buffer_info,
+        device_capacity_tokens=device_pool.size,
+        host_to_device_ratio=2,
+        start_layer=device_pool.start_layer,
+        end_layer=device_pool.end_layer,
+        page_size=device_pool.page_size,
+    )
+    source = torch.tensor([63, 64], dtype=torch.int64, device=DEVICE)
+    host_rows = torch.tensor([65, 62], dtype=torch.int64, device=DEVICE)
+    destination = torch.tensor([125, 4], dtype=torch.int64, device=DEVICE)
+    host_rows_cpu = host_rows.cpu()
+    layers = range(start_layer, start_layer + layer_num)
+    plane_names = ("K codes", "V codes", "K scales", "V scales")
+    expected = {}
+    try:
+        for local_layer, layer_id in enumerate(layers):
+            host_planes, device_planes = host_pool.fp4_transfer_buffers(layer_id)
+            for plane_index, (host_plane, device_plane) in enumerate(
+                zip(host_planes, device_planes, strict=True)
+            ):
+                sentinel = 0x20 + 16 * local_layer + 2 * plane_index
+                rows = device_plane.new_tensor([sentinel, sentinel + 1]).view(-1, 1, 1)
+                device_plane.fill_(0xD0)
+                device_plane[source] = rows.expand_as(device_plane[source])
+                host_plane.fill_(0xEE)
+                expected[layer_id, plane_index] = device_plane[source].cpu()
+
+        host_pool.backup_from_device_all_layer(
+            device_pool, host_rows, source, io_backend="kernel"
+        )
+        torch.cuda.synchronize()
+        for layer_id in reversed(layers):
+            host_planes, _ = host_pool.fp4_transfer_buffers(layer_id)
+            for plane_index, (name, host_plane) in enumerate(
+                zip(plane_names, host_planes, strict=True)
+            ):
+                assert torch.equal(
+                    host_plane[host_rows_cpu], expected[layer_id, plane_index]
+                ), f"D2H layer {layer_id} {name}"
+
+        for layer_id in layers:
+            host_pool.load_to_device_per_layer(
+                device_pool, host_rows, destination, layer_id, io_backend="kernel"
+            )
+        torch.cuda.synchronize()
+        for layer_id in reversed(layers):
+            _, device_planes = host_pool.fp4_transfer_buffers(layer_id)
+            for plane_index, (name, device_plane) in enumerate(
+                zip(plane_names, device_planes, strict=True)
+            ):
+                assert torch.equal(
+                    device_plane[destination].cpu(), expected[layer_id, plane_index]
+                ), f"H2D layer {layer_id} {name}"
+    finally:
+        host_pool.destroy()
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Qwen4 FP4 HiSparse uses CUDA.")
+def test_qsa_fp4_swap_refreshes_both_scales_on_slot_reuse() -> None:
+    from sglang.srt.layers.attention.qsa.kernel import torch_expand_qsa_block_indices
+    from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+    from sglang.srt.mem_cache.device_pool_info import KVScaleBuffers, KVScaleLayout
+    from sglang.srt.mem_cache.pool_host.mha import HiSparseFP4TokenToKVPoolHost
+
+    hot, width, host_rows = 2112, 2051, 4160
+    # Build one layer of real host/device planes. Only the two changed host
+    # rows matter: the same E2M1 codes have different E4M3 scales for both K and V.
+    host = HiSparseFP4TokenToKVPoolHost.__new__(HiSparseFP4TokenToKVPoolHost)
+    host.start_layer = 0
+    host.kv_buffer = torch.empty(
+        (2, 1, host_rows, 2, 128), dtype=torch.uint8, device="cpu", pin_memory=True
+    )
+    host.kv_scale_buffer = torch.empty(
+        (2, 1, host_rows, 2, 16), dtype=torch.uint8, device="cpu", pin_memory=True
+    )
+    host.kv_buffer[0].fill_(0x77)
+    host.kv_buffer[1].fill_(0xFF)
+    host.kv_scale_buffer[0].fill_(0x38)  # K scale 1
+    host.kv_scale_buffer[1].fill_(0x48)  # V scale 4
+    host.kv_scale_buffer[0, 0, 64].fill_(0x40)  # K scale 2
+    host.kv_scale_buffer[1, 0, 64].fill_(0x50)  # V scale 8
+    k = torch.zeros((hot + 2, 2, 128), dtype=torch.uint8, device=DEVICE)
+    v = torch.zeros_like(k)
+    ks = torch.full((hot + 2, 2, 16), 0x28, dtype=torch.uint8, device=DEVICE)
+    vs = torch.full_like(ks, 0x30)
+    host.device_k_buffers, host.device_v_buffers = (k,), (v,)
+    host.device_scales = KVScaleBuffers(k=(ks,), v=(vs,), layout=KVScaleLayout.TOKEN)
+
+    coordinator = HiSparseCoordinator.__new__(HiSparseCoordinator)
+    coordinator.mem_pool_host = host
+    coordinator._pool_layer_index = {3: 0}
+    coordinator.top_k, coordinator.device_buffer_size = width, hot
+    coordinator.item_size_bytes, coordinator.swap_in_block_size = k[0].nbytes, 960
+    coordinator.skip_io = False
+    resident = torch.arange(hot + 1, dtype=torch.int32, device=DEVICE).view(1, -1)
+    resident[0, -1] = -1  # reserved newest-token slot
+    coordinator.req_device_buffer_tokens = [resident]
+    coordinator.req_device_buffer_token_locs = [
+        torch.arange(1, hot + 2, dtype=torch.int32, device=DEVICE).view(1, -1)
+    ]
+    coordinator.lru_slots = [
+        torch.arange(hot, dtype=torch.int16, device=DEVICE).view(1, -1)
+    ]
+    coordinator.req_to_host_pool = torch.arange(
+        host_rows, dtype=torch.int64, device=DEVICE
+    ).view(1, -1)
+    for logical, host_row in ((4156, 63), (2048, 64)):
+        coordinator.req_to_host_pool[0, logical] = host_row
+        coordinator.req_to_host_pool[0, host_row] = logical
+    out = torch.full((1, width), -8, dtype=torch.int32, device=DEVICE)
+    coordinator.top_k_device_locs_buffer = out
+    coordinator._qsa_miss_src = torch.empty_like(out, dtype=torch.int64)
+    coordinator._qsa_miss_dst = torch.empty_like(out)
+    coordinator._qsa_miss_count = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+    coordinator.num_real_reqs = torch.ones_like(coordinator._qsa_miss_count)
+    req = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+
+    # First use blocks 0..511 plus the causal tail (one history miss). Shifting
+    # to blocks 16..527 makes the remaining older slots hits and evicts the
+    # just-loaded row. Both calls reuse the output, LRU and miss-plan buffers.
+    previous_dst = None
+    for first_block, length, history, source, k_scale, v_scale in (
+        (0, 4158, 4156, 63, 0x38, 0x48),
+        (16, 4160, 2048, 64, 0x40, 0x50),
+    ):
+        blocks = torch.arange(
+            first_block, first_block + 512, dtype=torch.int32, device=DEVICE
+        ).view(1, -1)
+        lengths = torch.tensor([length], dtype=torch.int32, device=DEVICE)
+        selection = torch_expand_qsa_block_indices(
+            blocks, lengths - 1, lengths, 4, 2048
+        )
+        slots = coordinator.swap_in_qsa_tokens(req, lengths, selection, layer_id=3)
+        dst = slots[0, selection[0] == history].item()
+        assert coordinator._qsa_miss_count.item() == 1
+        assert coordinator._qsa_miss_src[0, 0].item() == source
+        assert coordinator._qsa_miss_dst[0, 0].item() == dst
+        assert dst > 0
+        if previous_dst is not None:
+            assert dst == previous_dst
+        previous_dst = dst
+        assert slots.data_ptr() == out.data_ptr()
+        valid_count = 2048 + length % 4
+        assert torch.all(slots[0, :valid_count] > 0)
+        assert torch.all(slots[0, valid_count:] == -1)
+        assert torch.all(k[dst] == 0x77), f"K codes from host row {source}"
+        assert torch.all(v[dst] == 0xFF), f"V codes from host row {source}"
+        assert torch.all(ks[dst] == k_scale), f"K scale from host row {source}"
+        assert torch.all(vs[dst] == v_scale), f"V scale from host row {source}"
+
+
 @pytest.mark.skipif(
     not is_hip(),
     reason="CUDA transfer_item_warp assumes 16B-aligned items with no sub-8B remainder.",
