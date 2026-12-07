@@ -46,6 +46,17 @@ static_assert(FINE_PER_CRS <= 64u, "the fine group must fit in one wave");
 // summary.  Both halves are zeroed by whoever owns the reset.
 constexpr uint32_t GH_STRIDE = HIST_BINS + CBINS;
 constexpr uint32_t GH_CRS_OFF = HIST_BINS;
+// Each row holds NCOPY copies of (fine bins + summary), GH_STRIDE apart, written
+// by disjoint sets of blocks.  A call uses copies [0, ncopy): the threshold sums
+// them and the reset zeroes them, so the unused ones stay zero.  The fused
+// path's module keeps one copy (the layout logits_hist_m writes); the
+// target-verify module (verify_topk.cuh) builds with one copy per histogram
+// block, so its blocks store with no global atomics.
+#ifndef DSA_TOPK_NCOPY
+#define DSA_TOPK_NCOPY 1
+#endif
+constexpr uint32_t NCOPY = (uint32_t)DSA_TOPK_NCOPY;
+constexpr uint32_t GH_ROW = NCOPY * GH_STRIDE;
 #ifndef DSA_TOPK_BS
 #define DSA_TOPK_BS 256
 #endif
@@ -251,8 +262,8 @@ __device__ __forceinline__ uint32_t wave_suffix_sum(uint32_t v) {
 // suffix sum must equal row_len; on mismatch return HIER_BAD.
 constexpr uint32_t HIER_BAD = 0xFFFFFFFFu;
 
-__device__ __forceinline__ uint32_t
-find_thr_hier_impl(const uint32_t* __restrict__ gh, uint32_t want, uint32_t crs, uint32_t total_must_be) {
+__device__ __forceinline__ uint32_t find_thr_hier_impl(
+    const uint32_t* __restrict__ gh, uint32_t want, uint32_t crs, uint32_t total_must_be, uint32_t ncopy) {
   const uint32_t lane = threadIdx.x & (WAVE - 1u);
 
   const uint32_t s = wave_suffix_sum(crs);
@@ -272,7 +283,18 @@ find_thr_hier_impl(const uint32_t* __restrict__ gh, uint32_t want, uint32_t crs,
 
   // level 2 -- the FINE_PER_CRS fine bins under coarse bin j.  Lanes past the
   // group contribute 0, so they can never satisfy the predicate (want2 >= 1).
-  const uint32_t f = (lane < FINE_PER_CRS) ? gh[j * FINE_PER_CRS + lane] : 0u;
+  uint32_t f = 0u;
+  if (lane < FINE_PER_CRS) {
+    uint32_t fc[NCOPY];
+#pragma unroll
+    for (uint32_t c = 0; c < NCOPY; ++c) {
+      fc[c] = c < ncopy ? gh[c * GH_STRIDE + j * FINE_PER_CRS + lane] : 0u;
+    }
+#pragma unroll
+    for (uint32_t c = 0; c < NCOPY; ++c) {
+      f += fc[c];
+    }
+  }
   const uint32_t sf = wave_suffix_sum(f);
   uint32_t sfn = __shfl_down(sf, 1, WAVE);
   if (lane == WAVE - 1u) {
@@ -515,6 +537,89 @@ __device__ __forceinline__ void refine_row(
   }
 }
 
+// Exact refinement straight from the logits row, for a launch whose candidate
+// buffer is narrower than a row (OVF k_scatter, the target-verify top-k above
+// the fused path's rows): when the threshold bin held more than `cap`
+// elements, the elected block re-reads the row and runs refine_core's radix
+// rounds over the elements of that bin.  Same comparison, same emit order
+// rule (ties of the last round are interchangeable), so the result is the
+// exact top-k as with an unbounded buffer.  Never taken when the bin fits.
+__device__ __noinline__ void refine_scan(
+    const float* __restrict__ in,
+    uint32_t row_len,
+    uint32_t thr16,
+    uint32_t above,
+    const int32_t* __restrict__ pt,
+    uint32_t page_bits,
+    uint32_t page_mask,
+    int32_t* __restrict__ o,
+    uint32_t* __restrict__ s_hist,
+    uint32_t* __restrict__ s_grp,
+    uint32_t* s_thr,
+    uint32_t* s_above,
+    uint32_t* s_emit) {
+  const uint32_t tx = threadIdx.x;
+  uint32_t remain = above < TOPK ? TOPK - above : 0u;
+  if (tx == 0) {
+    *s_emit = above;
+  }
+  __syncthreads();
+  uint32_t prefix = 0;
+  for (int r = 0; r < 4 && remain != 0; ++r) {
+    const uint32_t sh = 24u - (uint32_t)r * 8u;
+    for (uint32_t i = tx; i < RADIX; i += BS) {
+      s_hist[i] = 0u;
+    }
+    if (tx == 0) {
+      *s_thr = 0;
+      *s_above = 0;
+    }
+    __syncthreads();
+    for (uint32_t i = tx; i < row_len; i += BS) {
+      const float v = in[i];
+      if ((order_key16(v) >> LOW_BITS) != thr16) {
+        continue;
+      }
+      const uint32_t key = order_key32(v);
+      if (r == 0 || ((key >> (sh + 8u)) << (sh + 8u)) == prefix) {
+        atomicAdd(&s_hist[(key >> sh) & 0xFFu], 1u);
+      }
+    }
+    __syncthreads();
+    find_thr<RADIX>(s_hist, s_grp, remain, s_thr, s_above);
+    const uint32_t thr = *s_thr;
+    const uint32_t abv = *s_above;
+    __syncthreads();
+    if (abv != 0 || r == 3) {
+      for (uint32_t i = tx; i < row_len; i += BS) {
+        const float v = in[i];
+        if ((order_key16(v) >> LOW_BITS) != thr16) {
+          continue;
+        }
+        const uint32_t key = order_key32(v);
+        if (r != 0 && ((key >> (sh + 8u)) << (sh + 8u)) != prefix) {
+          continue;
+        }
+        const uint32_t bin = (key >> sh) & 0xFFu;
+        if (bin > thr || (bin == thr && r == 3)) {
+          const uint32_t p = atomicAdd(s_emit, 1u);
+          if (p < TOPK) {
+            o[p] = slot_of(pt, i, page_bits, page_mask);
+          }
+        }
+      }
+      __syncthreads();
+    }
+    prefix |= (thr << sh);
+    remain -= abv;
+  }
+  __syncthreads();
+  const uint32_t filled = *s_emit < TOPK ? *s_emit : TOPK;
+  for (uint32_t i = filled + tx; i < TOPK; i += BS) {
+    o[i] = -1;
+  }
+}
+
 // K2: threshold + scatter (page gather folded into the emit)
 
 // Stage this block's span of the row's page table into LDS (PTMODE 2 only).
@@ -528,7 +633,10 @@ __device__ __forceinline__ void stage_pt_window(
   }
 }
 
-template <int PTMODE, bool PRANK = false, int PBLK = 0>
+// OVF (target-verify launches only; the fused path's instantiations leave it
+// false and compile as before): a threshold bin wider than `cap` is refined
+// from the logits row by refine_scan instead of from the truncated buffer.
+template <int PTMODE, bool PRANK = false, int PBLK = 0, bool OVF = false>
 __global__ __launch_bounds__(BS) void k_scatter(
     const float* __restrict__ logits,
     const int32_t* __restrict__ row_ends,
@@ -543,7 +651,11 @@ __global__ __launch_bounds__(BS) void k_scatter(
     uint32_t page_bits,
     uint32_t page_mask,
     uint32_t cap,
-    uint32_t G) {
+    uint32_t G,
+    uint32_t ncopy_arg) {
+  // Histogram copies in use.  A one-copy module (the fused path) folds it to the
+  // constant 1, so its code is the single-copy code; others read the argument.
+  const uint32_t ncopy = NCOPY == 1u ? 1u : ncopy_arg;
   // Three working sets with disjoint lifetimes share one 16 KB block: the flat
   // histogram, then the staging buffers, then the refinement's keys and slots.
   // s_radix stays separate -- it is live at the same time as the keys.
@@ -586,7 +698,19 @@ __global__ __launch_bounds__(BS) void k_scatter(
   const int32_t rl_s = row_ends[row];
   // Issued before row_ends comes back: the address depends only on blockIdx.
   // Later would serialise row_ends -> coarse bins -> fine group.
-  const uint32_t pre_crs = ((const uint32_t*)ghist)[(size_t)row * GH_STRIDE + GH_CRS_OFF + (threadIdx.x & (WAVE - 1u))];
+  uint32_t pre_crs = 0u;
+  {
+    const uint32_t* gc = (const uint32_t*)ghist + (size_t)row * GH_ROW + GH_CRS_OFF + (threadIdx.x & (WAVE - 1u));
+    uint32_t cc[NCOPY];
+#pragma unroll
+    for (uint32_t c = 0; c < NCOPY; ++c) {
+      cc[c] = c < ncopy ? gc[c * GH_STRIDE] : 0u;
+    }
+#pragma unroll
+    for (uint32_t c = 0; c < NCOPY; ++c) {
+      pre_crs += cc[c];
+    }
+  }
   // row_ends is device data, so no host check can bound it.  Unclamped, an
   // oversized row reads past its page table, and under PTMODE 2 past s_pt --
   // which stays inside LDS and so returns garbage rather than faulting.
@@ -621,16 +745,21 @@ __global__ __launch_bounds__(BS) void k_scatter(
     stage_pt_window(s_pt, page_table + (int64_t)row * pt_stride, sl, pt_base, page_bits);
   }
 
-  const uint32_t* __restrict__ gh = (const uint32_t*)ghist + (size_t)row * GH_STRIDE;
+  const uint32_t* __restrict__ gh = (const uint32_t*)ghist + (size_t)row * GH_ROW;
   // Issued before the barrier so its two dependent loads overlap the
   // page-table window staging above.  Needs neither LDS nor a barrier.
-  const uint32_t thr_h = find_thr_hier_impl(gh, TOPK, pre_crs, row_len);
+  const uint32_t thr_h = find_thr_hier_impl(gh, TOPK, pre_crs, row_len, ncopy);
   // The flat histogram is the fallback only.  Block-uniform.
   const bool need_flat = (thr_h == HIER_BAD);
 
   if (need_flat) {
     for (uint32_t i = tx; i < HIST_BINS; i += BS) {
-      s_hist[i] = gh[i];
+      uint32_t sum = 0u;
+#pragma unroll
+      for (uint32_t c = 0; c < NCOPY; ++c) {
+        sum += c < ncopy ? gh[c * GH_STRIDE + i] : 0u;
+      }
+      s_hist[i] = sum;
     }
   }
   if (tx == 0) {
@@ -788,9 +917,9 @@ __global__ __launch_bounds__(BS) void k_scatter(
   static_assert(GH_STRIDE % 4u == 0u, "vectorised reset needs 4 | stride");
   // Under PRANK the reset is spread over the row's blocks instead; the
   // barrier above guarantees every block has finished reading it.
-  uint4* __restrict__ ghw4 = (uint4*)(ghist + (size_t)row * GH_STRIDE);
+  uint4* __restrict__ ghw4 = (uint4*)(ghist + (size_t)row * GH_ROW);
   const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-  for (uint32_t i = PRANK ? pidx * BS + tx : tx; i < GH_STRIDE / 4u; i += PRANK ? PB_N * BS : BS) {
+  for (uint32_t i = PRANK ? pidx * BS + tx : tx; i < ncopy * (GH_STRIDE / 4u); i += PRANK ? PB_N * BS : BS) {
     ghw4[i] = z4;
   }
 
@@ -806,6 +935,12 @@ __global__ __launch_bounds__(BS) void k_scatter(
     rc[RC_WIN] = 0;
     rc[RC_CAND] = 0;
     rc[RC_ARR] = 0;
+  }
+  if constexpr (OVF && !PRANK) {
+    if (nraw > cap) {
+      refine_scan(in, row_len, thr, above, pt, page_bits, page_mask, o, s_radix, s_grp, &s_thr, &s_above, &s_emit);
+      return;
+    }
   }
   refine_row<PRANK>(
       row,
@@ -918,9 +1053,9 @@ struct TopKTransformKernel {
     // it wrong on the host silently walks off the end of ghist and corrupts
     // the buffers next to it, which is exactly what happened once already.
     RuntimeCheck(
-        ghist.numel() == R * static_cast<int64_t>(impl::GH_STRIDE),
+        ghist.numel() == R * static_cast<int64_t>(impl::GH_ROW),
         "ghist must be [rows, ",
-        impl::GH_STRIDE,
+        impl::GH_ROW,
         "], got ",
         ghist.numel());
     // TOPK is compiled in and every row write is `out + row * TOPK`, so a
@@ -985,7 +1120,7 @@ struct TopKTransformKernel {
       static_cast<int32_t*>(page_table.data_ptr()), static_cast<int32_t*>(out.data_ptr()),                   \
       static_cast<uint32_t*>(ghist.data_ptr()), static_cast<int32_t*>(cursor.data_ptr()),                    \
       static_cast<int32_t*>(cand_idx.data_ptr()), static_cast<fp32_t*>(cand_val.data_ptr()), L, PTS, PB, PM, \
-      static_cast<uint32_t>(cap), G
+      static_cast<uint32_t>(cap), G, 1u
 
     // The persistent-rank tail finishes the exact rank behind a row barrier, so
     // its blocks must be co-resident.  When they would not be, the ordinary
@@ -1010,11 +1145,11 @@ struct TopKTransformKernel {
 };
 
 struct TopKHistStride {
-  /// Row stride of the ghist workspace = fine bins + the coarse summary.
+  /// Row stride of the ghist workspace = NCOPY x (fine bins + the coarse summary).
   /// The workspace MUST be sized on this, not on the fine bin count: getting it
   /// wrong walks off the end of ghist into whatever is allocated next.
   static auto run() -> int64_t {
-    return static_cast<int64_t>(dsa_gfx950::topk::GH_STRIDE);
+    return static_cast<int64_t>(dsa_gfx950::topk::GH_ROW);
   }
 };
 

@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.dsa import (
     aiter_paged_mqa_logits_verify,
 )
 from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.utils import is_gfx95_supported, print_info_once
@@ -124,6 +125,84 @@ def verify_shares_index_k(
     )
 
 
+_VSTREAM_MAX_REQ = 64  # verify_stream_logits.cuh kMaxReq
+
+
+@functools.lru_cache(maxsize=None)
+def _device_cus(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def _index_k_fp8(kv_cache: torch.Tensor) -> torch.Tensor:
+    """The served index-K pool buffer is uint8 (DSATokenToKVPool's
+    index_k_with_scale_buffer_dtype; Indexer._get_topk_paged only reshapes it to
+    [pages, 64, 1, 132]): the same bytes viewed as e4m3fn, no copy."""
+    return (
+        kv_cache.view(torch.float8_e4m3fn)
+        if kv_cache.dtype == torch.uint8
+        else kv_cache
+    )
+
+
+def _verify_stream_ok(
+    q_fp8, kv_cache_fp8, weights, q_offset, B, next_n, kv_block_size
+) -> bool:
+    """The gfx950 page-streamed verify scorer takes this call (shapes are fixed at
+    capture, so the choice is too).  The index-K pool may come as the server's
+    uint8 buffer or as an e4m3fn view of it."""
+    if not (
+        _is_gfx95
+        and kv_block_size == 64
+        and 2 <= next_n <= 6
+        and 1 <= B <= _VSTREAM_MAX_REQ
+        and q_offset == B * next_n
+        and q_fp8.dtype == torch.float8_e4m3fn
+        and q_fp8.dim() == 3
+        and tuple(q_fp8.shape[1:]) == (32, 128)
+        and weights.dtype == torch.float32
+        and kv_cache_fp8.dtype in (torch.float8_e4m3fn, torch.uint8)
+        and kv_cache_fp8[0].numel() == 64 * 132
+    ):
+        return False
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
+
+    return loader.verify_stream_module_or_none() is not None
+
+
+def _verify_stream_logits(
+    q_fp8, kv_cache_fp8, weights, lens, block_tables, max_seq_len, q_offset, next_n
+) -> torch.Tensor:
+    """Page-streamed target-verify logits (verify_stream_logits.cuh; technique:
+    TokenSpeed #4245, 48e7944c, MIT): one launch on a CU-sized grid, the batch's
+    pages split into equal runs, each page read once for all of its request's
+    draft rows. Same fp32 [q_offset, max_seq_len] logits, each row valid up to
+    its own length."""
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
+
+    print_info_once(
+        "DSA indexer: target-verify logits on the gfx950 page-streamed scorer "
+        f"({next_n} draft rows per request share each index-K page; "
+        f"index-K pool {kv_cache_fp8.dtype} read as float8_e4m3fn)"
+    )
+    logits = torch.empty(
+        (q_offset, max_seq_len), device=q_fp8.device, dtype=torch.float32
+    )
+    w = weights[:q_offset]
+    if not w.is_contiguous():
+        w = w.contiguous()
+    loader.verify_stream_module().verify_stream_logits(
+        q_fp8[:q_offset].contiguous(),
+        _index_k_fp8(kv_cache_fp8).view(kv_cache_fp8.shape[0], 64 * 132),
+        w,
+        lens.reshape(-1),
+        block_tables,
+        logits,
+        next_n,
+        loader.VSTREAM_BLOCKS_PER_CU * _device_cus(q_fp8.device.index),
+    )
+    return logits
+
+
 def verify_paged_mqa_logits(
     forward_batch,
     layer_id: int,
@@ -140,6 +219,19 @@ def verify_paged_mqa_logits(
 ) -> torch.Tensor:
     """Target-verify logits with each request's draft rows side by side over its
     index-K, where verify_shares_index_k holds."""
+    if _verify_stream_ok(
+        q_fp8, kv_cache_fp8, weights, q_offset, B, next_n, kv_block_size
+    ):
+        return _verify_stream_logits(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            lens,
+            block_tables,
+            max_seq_len,
+            q_offset,
+            next_n,
+        )
     print_info_once(
         "DSA indexer: target-verify logits run each request's "
         f"{next_n} draft rows side by side over its index-K"
@@ -167,6 +259,148 @@ def verify_paged_mqa_logits(
         B=B,
         next_n=next_n,
         kv_block_size=kv_block_size,
+    )
+
+
+# Top-2048 of the page-streamed verify logits (verify_topk.cuh): rows above the
+# fused path's cap, up to _VTOPK_MAX_ROWS; a larger batch takes top-k v2.  200 is
+# the largest verify graph at --cuda-graph-max-bs-decode 40 with 5 draft tokens.
+_VTOPK_MAX_ROWS = 200
+_VTOPK_WS: dict = {}
+
+
+def _vtopk_workspace(device: torch.device):
+    """ghist / cursor (zero in, zero out: k_scatter re-zeroes what it used) and the
+    candidate buffers, one set per device, allocated once outside any capture
+    (init_indexer_hip, before the memory pools are sized).  Used only from the
+    forward stream, which also runs every micro-batch of two-batch overlap."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    ws = _VTOPK_WS.get(index)
+    if ws is not None:
+        return ws
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
+
+    mod = loader.verify_topk_module_or_none()
+    if mod is None:
+        return None
+    gh_row = mod.hist_stride()
+    dev = torch.device("cuda", index)
+    rows, cap = _VTOPK_MAX_ROWS, loader.VTOPK_CAP
+    ws = {
+        "mod": mod,
+        "ghist": torch.zeros((rows, gh_row), dtype=torch.int32, device=dev),
+        "cursor": torch.zeros((rows, 32), dtype=torch.int32, device=dev),
+        "cand_idx": torch.empty((rows, cap), dtype=torch.int32, device=dev),
+        "cand_val": torch.empty((rows, cap), dtype=torch.float32, device=dev),
+    }
+    _VTOPK_WS[index] = ws
+    return ws
+
+
+def verify_paged_topk(
+    forward_batch,
+    layer_id: int,
+    q_fp8: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_seq_len: int,
+    q_offset: int,
+    B: int,
+    next_n: int,
+    kv_block_size: int,
+    *,
+    topk: int,
+    topk_plan: torch.Tensor,
+    row_lens: torch.Tensor,
+) -> torch.Tensor:
+    """Target-verify top-k above the fused path: int32 [q_offset, topk] physical
+    page_size=1 slots (page * 64 + offset) of each row's exact top-k by logit, -1
+    padded -- what verify_paged_mqa_logits + topk_transform_paged_v2(logits,
+    row_lens, block_tables, out, 64, topk_plan) return.  On the page-streamed
+    scorer's shapes the selection runs split over VTOPK_G workgroups per row
+    (verify_topk.cuh) instead of top-k v2's one per row; elsewhere it is that
+    pair of calls."""
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
+
+    logits = verify_paged_mqa_logits(
+        forward_batch, layer_id, q_fp8, kv_cache_fp8, weights, lens,
+        block_tables, max_seq_len, q_offset, B, next_n, kv_block_size,
+    )  # fmt: skip
+    rl = row_lens.reshape(-1)
+    ws = None
+    if (
+        topk == 2048
+        and kv_block_size == 64
+        and 1 <= q_offset <= _VTOPK_MAX_ROWS
+        and rl.dtype == torch.int32
+        and rl.is_contiguous()
+        and rl.shape[0] >= q_offset
+        and block_tables.dtype == torch.int32
+        and block_tables.dim() == 2
+        and block_tables.stride(1) == 1
+        and block_tables.shape[0] >= q_offset
+        and logits.stride(1) == 1
+        and logits.stride(0) % 4 == 0
+        and _verify_stream_ok(
+            q_fp8, kv_cache_fp8, weights, q_offset, B, next_n, kv_block_size
+        )
+    ):
+        ws = _vtopk_workspace(logits.device)
+    out = torch.empty((q_offset, topk), dtype=torch.int32, device=logits.device)
+    if ws is None:
+        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2
+
+        topk_transform_paged_v2(logits, rl, block_tables, out, kv_block_size, topk_plan)
+        return out
+    print_info_once(
+        "DSA indexer: target-verify top-2048 split over "
+        f"{loader.VTOPK_G} workgroups per row (row histogram + k_scatter)"
+    )
+    ws["mod"].verify_topk(
+        logits,
+        rl,
+        block_tables,
+        out,
+        ws["ghist"][:q_offset],
+        ws["cursor"][:q_offset],
+        ws["cand_idx"][:q_offset],
+        ws["cand_val"][:q_offset],
+        loader.VTOPK_G,
+        kv_block_size,
+        loader.VTOPK_NCOPY,
+    )
+    return out
+
+
+def verify_topk_route(indexer, metadata, q_offset: int) -> bool:
+    """Whether metadata.topk_transform would run top-k v2 on these verify logits with
+    the indexer's own page table and expanded lengths (so verify_paged_topk returns
+    what that pair returns)."""
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    am = metadata.attn_metadata
+    plan = am.topk_v2_plan
+    lengths = metadata.get_seqlens_expanded()
+    return (
+        indexer.verify_path
+        and envs.SGLANG_DSA_FUSE_TOPK.get()
+        and not metadata.force_unfused_topk
+        and metadata.topk_backend.should_use_topk_v2()
+        and metadata.topk_transform_method == TopkTransformMethod.PAGED
+        and indexer.num_init_tokens == 0
+        and indexer.num_local_tokens == 0
+        and plan is not None
+        and plan.shape[0] == q_offset + 1
+        and lengths is not None
+        and lengths.shape[0] == q_offset
+        and am.real_page_table is not None
+        and am.real_page_table.shape[0] == q_offset
+        and metadata.get_page_table_64() is am.real_page_table
+        and am.page_size == 64
     )
 
 
@@ -226,6 +460,24 @@ def hist_topk_workspace(indexer, config):
     return workspace
 
 
+def verify_path_possible(indexer) -> bool:
+    """The static half of _verify_stream_ok and the split top-k's gate: gfx950, 32
+    index heads x 128, top-2048, speculative decoding with 2..6 draft tokens.  Other
+    indexers neither build the two modules nor hold their workspace."""
+    from sglang.srt.runtime_context import get_spec
+
+    spec = get_spec()
+    return (
+        _is_gfx95
+        and torch.cuda.is_available()
+        and indexer.n_heads == 32
+        and indexer.head_dim == 128
+        and indexer.index_topk == 2048
+        and spec.speculative_algorithm is not None
+        and 2 <= (spec.speculative_num_draft_tokens or 0) <= 6
+    )
+
+
 def init_indexer_hip(indexer, config) -> None:
     """Indexer.__init__'s AITER parts, after the gfx950 fused indexer's gate (which
     hist_topk_workspace reads)."""
@@ -240,6 +492,14 @@ def init_indexer_hip(indexer, config) -> None:
     if _is_gfx95:
         indexer.rocm_nope_prologue = make_rocm_nope_prologue(indexer)
     indexer._hist_topk = hist_topk_workspace(indexer, config)
+    # the page-streamed verify scorer and the split-row top-k: built (JIT) and
+    # given their workspace now, not in a graph warm-up, and only where they can run
+    indexer.verify_path = verify_path_possible(indexer)
+    if indexer.verify_path:
+        from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
+
+        loader.verify_stream_module_or_none()
+        _vtopk_workspace(torch.device("cuda", torch.cuda.current_device()))
     # pick the prefill logits kernel now, not inside a graph capture
     _prefill_mqa_logits_fn()
 
