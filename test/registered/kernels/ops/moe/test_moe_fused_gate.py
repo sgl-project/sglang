@@ -600,5 +600,36 @@ def test_moe_fused_gate_accepts_non_fp32_bias(
     )
 
 
+@pytest.mark.parametrize("M,valid", [(513, 513), (4097, 4000)])
+@pytest.mark.parametrize("first_local,num_local", [(0, 64), (192, 64)])
+def test_moe_fused_gate_local_expert_ids(
+    M: int, valid: int, first_local: int, num_local: int
+) -> None:
+    """local_experts: the same weights; ids id - first in this rank's range, else
+    num_local, padding rows included (weight 0)."""
+    scores, bias = _make_inputs(M, 256, seed=11)
+    num_valid = torch.tensor(valid, dtype=torch.int32, device=DEVICE)
+    kwargs = dict(
+        topk=8,
+        scoring_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=2.5,
+        apply_routed_scaling_factor_on_output=True,
+        num_token_non_padded=num_valid,
+    )
+    w, ids = moe_fused_gate(scores, bias, **kwargs)
+    local_w, local_ids = moe_fused_gate(
+        scores, bias, local_experts=(first_local, num_local), **kwargs
+    )
+    torch.cuda.synchronize()
+    local = ids - first_local
+    expected = torch.where((local >= 0) & (local < num_local), local, num_local)
+    assert local_ids.dtype == torch.int32
+    assert torch.equal(local_ids, expected)
+    assert torch.equal(local_w, w)
+    assert bool((local_ids[valid:] == num_local).all())
+    assert bool((local_w[valid:] == 0).all())
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
