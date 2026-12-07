@@ -93,6 +93,37 @@ class TestPleTableIsMxfp8(CustomTestCase):
 
 
 class TestMxfp8Embedding(CustomTestCase):
+    def test_hicache_engram_rejected(self):
+        config = types.SimpleNamespace(
+            ngram_size=2,
+            heads_per_ngram=1,
+            vocab_size=16,
+            ngram_vocab_size_base=16,
+            make_ngram_vocab_size_divisible_by=1,
+            eos_token_id=0,
+            ple_offload_embedding=False,
+        )
+        with (
+            mock.patch(
+                "sglang.srt.models.qwen4_exp.get_memory",
+                return_value=types.SimpleNamespace(enable_hi_engram=True),
+            ),
+            mock.patch(
+                "sglang.srt.models.qwen4_exp._use_attn_tp_ngram", return_value=False
+            ),
+            mock.patch(
+                "sglang.srt.models.qwen4_exp.is_dp_attention_enabled",
+                return_value=False,
+            ),
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "HiCache Engram"):
+                Qwen4ExpNGramEmbedding(
+                    config,
+                    embedding_dim=DIM,
+                    quant_config=_ct_config(PREFIX),
+                    prefix=PREFIX.removesuffix(".ngram_embedding"),
+                )
+
     def test_scale_buffer_defaults_to_unit_scale(self):
         emb = _tp_embedding(8)
         self.assertEqual(emb.weight.dtype, torch.float8_e4m3fn)
@@ -147,6 +178,7 @@ class _LoaderHarness(nn.Module):
             split_ngram_parts=num_sync_shards,
         )
         self.language_model_only = False
+        self.num_fused_shared_experts = 0
         self.start_layer = 0
         self.end_layer = 1000
         self.pp_group = types.SimpleNamespace(is_last_rank=True)

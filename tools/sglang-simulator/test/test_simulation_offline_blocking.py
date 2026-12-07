@@ -81,3 +81,142 @@ def test_request_rate_offline_matches_blocking(tmp_path):
             error,
             tolerance,
         )
+
+
+@pytest.mark.parametrize("mode", ["OFFLINE", "BLOCKING"])
+@pytest.mark.parametrize("ignore", [False, True])
+def test_ignore_cpu_overhead_requires_offline(monkeypatch, mode, ignore):
+    from sglang_simulator.simulation.manager import ConfigManager
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", mode)
+    monkeypatch.setattr(
+        ConfigManager,
+        "_get_raw_config",
+        classmethod(lambda cls: {"scheduler": {"ignore_cpu_overhead": ignore}}),
+    )
+    monkeypatch.setattr(ConfigManager, "_ignore_cpu_overhead", None)
+    if ignore and mode == "BLOCKING":
+        with pytest.raises(ValueError, match="OFFLINE"):
+            ConfigManager.ignore_cpu_overhead()
+        # Initialization fails before loading any predictor or model assets.
+        with pytest.raises(ValueError, match="OFFLINE"):
+            ConfigManager.get_inference_time_predictor(None, None, None)
+    else:
+        assert ConfigManager.ignore_cpu_overhead() is ignore
+
+
+@pytest.mark.parametrize("ignore_cpu_overhead", [False, True])
+@pytest.mark.parametrize("host_work", [0.020, 0.200])
+@pytest.mark.parametrize(
+    "previous_token_time,last_real_time",
+    [(0.1, 100.0), (0.99, 100.0), (0.0, 0.0)],
+)
+def test_offline_idle_host_work_is_counted_once(
+    monkeypatch, previous_token_time, last_real_time, host_work, ignore_cpu_overhead
+):
+    """Idle host work only delays the next token when it overruns its arrival."""
+    from types import SimpleNamespace
+
+    from sglang_simulator.simulation.manager import StateManager
+    from sglang_simulator.simulation.sglang import scheduler as scheduler_hooks
+    from sglang_simulator.simulation.sglang.req_stats_manager import RequestStatsManager
+    from sglang_simulator.simulation.types import SimulationMode
+
+    class Clock:
+        now = 100.0
+
+        def time(self):
+            return self.now
+
+        def perf_counter(self):
+            return self.now
+
+    class Scheduler:
+        server_args = SimpleNamespace(disaggregation_mode="null")
+        disagg_decode_prealloc_queue = None
+        disagg_decode_transfer_queue = None
+
+        def __init__(self):
+            pass
+
+        def _prefetch_kvcache(self):
+            pass
+
+        def get_new_batch_prefill(self):
+            return None
+
+        def get_new_prebuilt_batch(self):
+            return None
+
+        def run_batch(self, batch):
+            pass
+
+        def process_batch_result(self, batch, result):
+            clock.now += 0.003
+
+        def event_loop_normal(self):
+            pass
+
+        def init_request_dispatcher(self):
+            pass
+
+    clock = Clock()
+    stats_manager = RequestStatsManager()
+    monkeypatch.setattr(scheduler_hooks, "time", clock)
+    monkeypatch.setattr(scheduler_hooks, "request_stats_manager", stats_manager)
+    monkeypatch.setattr(
+        scheduler_hooks.ConfigManager,
+        "ignore_cpu_overhead",
+        lambda: ignore_cpu_overhead,
+    )
+    hook = scheduler_hooks.C_SchedulerHook
+    monkeypatch.setattr(hook, "SIM_MODE", SimulationMode.OFFLINE)
+    monkeypatch.setattr(hook, "ITERATION_STATS", [])
+    monkeypatch.setattr(
+        hook,
+        "REQ_DISPATCHER",
+        SimpleNamespace(has_next=lambda: True, next_req_from_future_ts=lambda: 1.0),
+    )
+    monkeypatch.setattr(
+        hook, "SIMULATION_BATCH", SimpleNamespace(request_info=lambda: [[8, 0]])
+    )
+    hook.hook(Scheduler)
+    scheduler = object.__new__(Scheduler)
+    scheduler.running_batch = SimpleNamespace(reqs=[])
+    scheduler.waiting_queue = []
+    batch_type = type(
+        "ScheduleBatch", (), {"__module__": "sglang.srt.managers.schedule_batch"}
+    )
+    batch = batch_type()
+    batch.reqs = [SimpleNamespace(rid="next", output_ids=[1])]
+    stats = stats_manager.get_req_stats("next")
+    stats.created_time = stats.last_event_time = 1.0
+
+    StateManager.reset()
+    try:
+        StateManager.set_global_clock(previous_token_time)
+        StateManager.set_last_real_time_ts(last_real_time)
+        clock.now += host_work
+        scheduler.get_new_batch_prefill()
+        clock.now += 0.002
+        StateManager.set_current_inference_dur(0.010)
+        scheduler.process_batch_result(batch, None)
+        if ignore_cpu_overhead:
+            expected_latency = 0.010001
+        else:
+            arrival_clock = max(
+                previous_token_time + (host_work if last_real_time else 0.0), 1.000001
+            )
+            expected_latency = arrival_clock + 0.015 - 1.0
+        assert stats.gen_token_latencies == pytest.approx([expected_latency])
+        assert StateManager.get_last_real_time_ts() == clock.now
+
+        before = StateManager.get_global_clock()
+        clock.now += 0.004
+        scheduler.process_batch_result(None, None)
+        assert StateManager.get_global_clock() - before == pytest.approx(
+            0.0 if ignore_cpu_overhead else 0.007
+        )
+        assert StateManager.get_last_real_time_ts() == clock.now
+    finally:
+        StateManager.reset()
