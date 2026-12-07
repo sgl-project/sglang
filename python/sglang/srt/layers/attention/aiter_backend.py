@@ -5851,7 +5851,9 @@ class AiterAttnBackend(AttentionBackend):
         sinks=None,
     ):
         prepared_q_descale = None
-        if q.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        # The MLA path quantizes its own (absorbed) decode Q and handles it in its
+        # branch below; only the non-MLA path takes FP8 Q from the fused RoPE writer.
+        if not self.use_mla and q.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
             assert (
                 q.dtype == self.kv_cache_dtype
                 and self._rope_fp8_q_applies(layer, forward_batch)

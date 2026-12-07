@@ -108,9 +108,25 @@ def test_unsupported_batches_keep_original_q(case, target, field, value):
     setattr(case[target], field, value)
     assert dtype_for(case) is None
     backend, layer, batch, _, _ = case
+    if field == "use_mla":
+        return  # MLA brings its own FP8 decode Q: test_mla_fp8_q_is_not_rejected
     q = torch.empty(2, 256, dtype=aiter_backend.fp8_dtype)
     with pytest.raises(AssertionError, match="requested"):
         backend.forward_decode(q, None, None, layer, batch, save_kv_cache=False)
+
+
+def test_mla_fp8_q_is_not_rejected(case):
+    # DeepSeek-V2-style MLA (e.g. Kimi-K2.5) passes its own FP8 absorbed Q to
+    # forward_decode; the fused-RoPE FP8-Q authorization must not reject it.
+    backend, layer, batch, _, _ = case
+    backend.use_mla = True
+    q = torch.empty(2, 256, dtype=aiter_backend.fp8_dtype)
+    try:
+        backend.forward_decode(q, None, None, layer, batch, save_kv_cache=False)
+    except AssertionError as e:
+        assert "requested" not in str(e), e
+    except Exception:
+        pass  # the MLA kernels themselves are not mocked here
 
 
 def test_unsupported_device_arena_and_layout(case, monkeypatch):
