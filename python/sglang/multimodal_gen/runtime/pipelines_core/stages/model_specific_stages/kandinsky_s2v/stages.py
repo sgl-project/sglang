@@ -54,6 +54,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.k
     roll_memory,
     select_resolution,
     split_audio_embeds,
+    trim_speech_to_frames,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -647,7 +648,12 @@ class KandinskyS2VDecodingStage(PipelineStage):
         )
         return OutputBatch(
             output=[frames],
-            audio=state.speech,
+            audio=trim_speech_to_frames(
+                speech=state.speech,
+                num_frames=frames.shape[0],
+                fps=batch.fps,
+                sample_rate=state.speech_sample_rate,
+            ),
             audio_sample_rate=state.speech_sample_rate,
             metrics=batch.metrics,
         )
