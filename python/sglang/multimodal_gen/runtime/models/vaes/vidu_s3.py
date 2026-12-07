@@ -292,7 +292,9 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         return self.encode(pixels, image=True, use_cache=False, batch_tiles=batch_tiles)
 
     def decode_chunk(self, z, *, fast=False):
-        decoder = self.fast_decoder if fast else self.decoder
+        return self.decode_with_decoder(z, self.fast_decoder if fast else self.decoder)
+
+    def decode_with_decoder(self, z, decoder):
         rank, size = dist.get_rank(self.group), dist.get_world_size(self.group)
         axis = -2 if z.size(-2) >= z.size(-1) else -1
         total = z.size(axis)

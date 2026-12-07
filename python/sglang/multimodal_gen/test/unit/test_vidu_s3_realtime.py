@@ -2,6 +2,7 @@
 """Vidu S3 Avatar realtime contracts: adapter events, audio chunks, admission."""
 
 import asyncio
+import pickle
 from types import SimpleNamespace
 
 import numpy as np
@@ -164,3 +165,33 @@ def test_realtime_restores_request_quality_before_running_chunk(component, monke
     for quality, expected in (("lossless", True), ("exact", False), ("high", True)):
         batch = SimpleNamespace(session=object(), quality=quality)
         assert stage.forward(batch, None) is expected
+
+
+def test_worker_rollout_is_rank_local_and_independent_of_offline_forward():
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.realtime import (
+        ViduS3WorkerState,
+        bind_vidu_worker_state,
+        realtime_model_view,
+    )
+    from sglang.multimodal_gen.runtime.realtime.session import RealtimeSession
+
+    model = torch.nn.Linear(2, 2)
+    model.history = ()
+    worker = RealtimeSession()
+    with bind_vidu_worker_state(worker):
+        view = realtime_model_view(model)
+        assert view.weight is model.weight
+        view.history = ("first chunk",)
+
+    # The offline request uses the same weights and resets its own history.
+    model.history = ("offline",)
+    model.history = ()
+    broadcast = pickle.loads(pickle.dumps(worker))
+    with bind_vidu_worker_state(broadcast):
+        assert realtime_model_view(model).history == ()
+    with bind_vidu_worker_state(worker):
+        assert realtime_model_view(model) is view
+        assert view.history == ("first chunk",)
+    owned = worker.get_state(ViduS3WorkerState)
+    worker.dispose()
+    assert not owned.views

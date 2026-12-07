@@ -21,7 +21,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     toggle_quality_fusions,
 )
 
-from .realtime import ViduS3RealtimeState
+from .realtime import ViduS3RealtimeState, realtime_model_view
 
 
 class ViduS3BackboneStage(PipelineStage):
@@ -54,8 +54,9 @@ class ViduS3BackboneStage(PipelineStage):
         with self.use_declared_component(
             component_name="transformer", module=self.model
         ):
+            model = realtime_model_view(self.model)
             if first:
-                self.model.reset()
+                model.reset()
                 prefill = replace(
                     base,
                     mode="prefill",
@@ -66,7 +67,7 @@ class ViduS3BackboneStage(PipelineStage):
                     prompt_mask=batch.prompt_attention_mask[0],
                 )
                 with set_forward_context(0, None, batch, quality=batch.quality):
-                    outputs.append(self.model.infer(prefill))
+                    outputs.append(model.infer(prefill))
             supply = changed and not first
             decode = replace(
                 base,
@@ -79,9 +80,7 @@ class ViduS3BackboneStage(PipelineStage):
                 batch.block_idx + 1, None, batch, quality=batch.quality
             ):
                 outputs.append(
-                    self.model.infer(
-                        decode, on_step=lambda: self.check_cancelled(batch)
-                    )
+                    model.infer(decode, on_step=lambda: self.check_cancelled(batch))
                 )
         extra["windows"] = [torch.cat(outputs, dim=2)]
         return batch
@@ -192,9 +191,15 @@ class ViduS3RefineDecodeStage(PipelineStage):
                 manager.ensure_ready(
                     self._declared_component_use(component_name="vae"), module=self.vae
                 )
+            model = realtime_model_view(self.model)
+            decoder = realtime_model_view(
+                self.vae.fast_decoder
+                if quality_allows(batch.quality, "lossless")
+                else self.vae.decoder
+            )
             if batch.block_idx == 0:
-                self.model.reset()
-                self.vae.reset_decode_state()
+                model.reset()
+                decoder.reset_causal_decode_state()
                 state.reference_latent = extra.pop("reference_latents")[0].cpu()
                 state.latent_start = 0
             req = ViduS3AvatarRefinerRequest(
@@ -207,10 +212,8 @@ class ViduS3RefineDecodeStage(PipelineStage):
             with set_forward_context(
                 batch.block_idx, None, batch, quality=batch.quality
             ):
-                z = self.model.infer(req)
-            frames = self.vae.decode_chunk(
-                z, fast=quality_allows(batch.quality, "lossless")
-            )
+                z = model.infer(req)
+            frames = self.vae.decode_with_decoder(z, decoder)
             state.latent_start += window.size(2)
         batch.num_frames = frames.size(2)
         return OutputBatch(

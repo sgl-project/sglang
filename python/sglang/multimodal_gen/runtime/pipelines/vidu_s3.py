@@ -34,6 +34,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.v
     ViduS3BackboneStage,
     ViduS3RefineDecodeStage,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.realtime import (
+    bind_vidu_worker_state,
+)
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     prepare_diffusers_component_path_for_loading,
 )
@@ -61,6 +64,14 @@ class ViduS3Pipeline(ComposedPipelineBase):
         "audio_encoder": ViduS3AudioLoader,
         "audio_vae": ViduS3AudioLoader,
     }
+
+    def forward(self, batch, server_args):
+        if batch.session is None:
+            return super().forward(batch, server_args)
+        # Bind the worker's original session before a conditioning stage
+        # broadcasts the rank-zero request to the other ranks.
+        with bind_vidu_worker_state(batch.session):
+            return super().forward(batch, server_args)
 
     def _load_config(self):
         variant = self.server_args.model_variant
