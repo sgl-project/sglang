@@ -166,6 +166,16 @@ class RMSNorm(CustomOp):
                 return out.view(shape)
             return self.forward_native(x)
 
+        # The small-head kernel can consume a view of a packed QKV projection.
+        # Flattening the token and head axes here would first copy all those rows.
+        if (
+            residual is None
+            and self.variance_size_override is None
+            and x.dtype != torch.float32
+            and shape[-1] <= 128
+        ):
+            return triton_one_pass_rms_norm(x, self.weight.data, self.variance_epsilon)
+
         x = x.reshape(-1, shape[-1])
         if residual is not None:
             residual_shape = residual.shape
@@ -185,12 +195,7 @@ class RMSNorm(CustomOp):
             fused_add_rmsnorm(x, residual, self.weight.data, self.variance_epsilon)
             return x.view(shape), residual.view(residual_shape)
         else:
-            if x.shape[-1] <= 128:
-                out = triton_one_pass_rms_norm(
-                    x, self.weight.data, self.variance_epsilon
-                )
-            else:
-                out = rmsnorm(x, self.weight.data, self.variance_epsilon)
+            out = rmsnorm(x, self.weight.data, self.variance_epsilon)
         out = out.view(shape)
 
         return out
