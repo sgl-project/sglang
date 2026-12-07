@@ -1,15 +1,4 @@
-"""Unit tests for MLX Metal profiling patch (hardware_backend/mlx/profiler.py).
-
-Covers:
-  - apply_metal_profiler_patches() replaces torch.profiler.profile
-  - MLX path: MetalTorchProfiler.start/stop produces a .gputrace file
-  - MPS path: MetalTorchProfiler wraps torch.mps.profiler.metal_capture
-  - RuntimeError from start_capture is caught and returned as success=False
-  - SchedulerProfilerManager._start_profile returns success=False gracefully
-    when Metal capture fails (no MTL_CAPTURE_ENABLED)
-
-Skips on non-Apple-Silicon platforms and when ``mlx`` is missing.
-"""
+"""Metal profiling tests for MLX and the scheduler's MPS platform hook."""
 
 from __future__ import annotations
 
@@ -29,61 +18,6 @@ register_mlx_ci(est_time=5, suite="extra-unit-test-mlx")
 _IS_APPLE_SILICON = platform.system() == "Darwin" and platform.machine() == "arm64"
 _HAS_MLX = importlib.util.find_spec("mlx") is not None
 _SKIP_REASON = "requires Apple Silicon and mlx"
-
-
-@unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
-class TestApplyMetalProfilerPatches(unittest.TestCase):
-    """apply_metal_profiler_patches() replaces torch.profiler.profile."""
-
-    def setUp(self):
-        import torch
-
-        self._original_profile = getattr(
-            torch.profiler.profile, "_sglang_original_profile", None
-        )
-
-    def tearDown(self):
-        import torch
-
-        if self._original_profile is not None:
-            torch.profiler.profile = self._original_profile
-
-    def test_patch_replaces_profile(self):
-        import torch
-
-        from sglang.srt.hardware_backend.mlx.profiler import (
-            MetalTorchProfiler,
-            apply_metal_profiler_patches,
-        )
-
-        apply_metal_profiler_patches()
-        self.assertTrue(getattr(torch.profiler.profile, "_sglang_metal_patched", False))
-        p = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA])
-        self.assertIsInstance(p, MetalTorchProfiler)
-
-    def test_patch_is_idempotent(self):
-        import torch
-
-        from sglang.srt.hardware_backend.mlx.profiler import (
-            apply_metal_profiler_patches,
-        )
-
-        apply_metal_profiler_patches()
-        first = torch.profiler.profile
-        apply_metal_profiler_patches()
-        self.assertIs(torch.profiler.profile, first)
-
-    def test_no_cuda_activity_uses_original(self):
-        import torch
-
-        from sglang.srt.hardware_backend.mlx.profiler import (
-            MetalTorchProfiler,
-            apply_metal_profiler_patches,
-        )
-
-        apply_metal_profiler_patches()
-        p = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU])
-        self.assertNotIsInstance(p, MetalTorchProfiler)
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
@@ -142,96 +76,82 @@ class TestMetalCaptureProfilerMLX(unittest.TestCase):
                 mock_stop.assert_called_once()
 
 
-@unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
+@unittest.skipUnless(_IS_APPLE_SILICON, "requires Apple Silicon")
 class TestSchedulerProfilerManagerMPS(unittest.TestCase):
-    """SchedulerProfilerManager._start_profile handles Metal capture failures.
-
-    apply_metal_profiler_patches() dispatches on use_mlx(), which reads
-    SGLANG_USE_MLX and is cached for the process (tensor_bridge.use_mlx).
-    This class exists to exercise the MPS strategy, so it pins use_mlx at
-    its point of use in profiler.py rather than the ambient environment;
-    an env-only pin would not reliably override an already-cached value.
-    """
-
     def setUp(self):
-        patcher = patch(
-            "sglang.srt.hardware_backend.mlx.profiler.use_mlx", return_value=False
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _make_manager(self, output_dir):
+        from sglang.srt import platforms
         from sglang.srt.managers.scheduler_components.profiler_manager import (
             SchedulerProfilerManager,
         )
+        from sglang.srt.platforms.mps import MpsSRTPlatform
 
-        with get_parallel().override(
-            tp_group=SimpleNamespace(cpu_group=None), attn_dp_enabled=False
-        ):
-            mgr = SchedulerProfilerManager(get_forward_ct=lambda: 0)
-        mgr._init_profile(output_dir, None, None, None, None, None, False, "test")
-        return mgr
+        self.enterContext(
+            patch(
+                "sglang.srt.hardware_backend.mlx.profiler.use_mlx", return_value=False
+            )
+        )
+        self.enterContext(
+            patch.object(platforms, "_current_platform", MpsSRTPlatform())
+        )
+        self.enterContext(
+            patch(
+                "sglang.srt.observability.profile_utils.get_device",
+                return_value=SimpleNamespace(gpu_id=0, base_gpu_id=0),
+            )
+        )
+        self.enterContext(
+            get_parallel().override(
+                tp_group=SimpleNamespace(cpu_group=None),
+                attn_dp_enabled=False,
+                tp_rank=0,
+                num_dp_ranks=1,
+                pp_size=1,
+                moe_ep_size=1,
+            )
+        )
+        self.manager = SchedulerProfilerManager(get_forward_ct=lambda: 0)
+        self.output_dir = self.enterContext(tempfile.TemporaryDirectory())
 
-    # MetalCaptureProfiler has two strategies: start_mlx drives
-    # mx.metal.start_capture, start_mps drives torch.mps.profiler.metal_capture.
-    # This manager takes the MPS one, so that is the symbol to stand in for --
-    # patching mx.metal here leaves the real Metal capture running, which fails
-    # with "Capture layer is not inserted" unless MTL_CAPTURE_ENABLED=1 is set
-    # in the environment.
     def test_start_profile_failure_does_not_crash(self):
         import torch
 
-        from sglang.srt.hardware_backend.mlx.profiler import (
-            apply_metal_profiler_patches,
-        )
+        from sglang.srt.managers.io_struct import ProfileReq
 
-        apply_metal_profiler_patches()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            mgr = self._make_manager(tmp)
-            with patch.object(
-                torch.mps.profiler,
-                "metal_capture",
-                side_effect=RuntimeError("Capture layer is not inserted"),
-            ):
-                result = mgr._start_profile()
+        with patch.object(
+            torch.mps.profiler,
+            "metal_capture",
+            side_effect=RuntimeError("Capture layer is not inserted"),
+        ):
+            result = self.manager._profile(
+                ProfileReq(output_dir=self.output_dir, activities=["GPU"])
+            )
 
         self.assertFalse(result.success)
         self.assertIn("Capture layer is not inserted", result.message)
-        self.assertFalse(mgr.profile_in_progress)
-        self.assertIsNone(mgr.torch_profiler)
+        self.assertIsNone(self.manager._profile_manager.profiler)
 
     def test_start_profile_success_with_mock_capture(self):
         from unittest.mock import MagicMock
-        from unittest.mock import patch as mock_patch
 
         import torch
 
-        from sglang.srt.hardware_backend.mlx.profiler import (
-            apply_metal_profiler_patches,
-        )
+        from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 
-        apply_metal_profiler_patches()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            mgr = self._make_manager(tmp)
-            capture_ctx = MagicMock()
-            with (
-                mock_patch.object(
-                    torch.mps.profiler, "metal_capture", return_value=capture_ctx
-                ),
-                mock_patch("torch.distributed.barrier"),
-                get_parallel().override(
-                    tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1
-                ),
-            ):
-                result = mgr._start_profile()
-                self.assertTrue(result.success, result.message)
-                self.assertTrue(mgr.profile_in_progress)
-                capture_ctx.__enter__.assert_called_once()
-                mgr._stop_profile()
-                self.assertFalse(mgr.profile_in_progress)
-                capture_ctx.__exit__.assert_called_once()
+        capture_ctx = MagicMock()
+        with (
+            patch.object(torch.mps.profiler, "metal_capture", return_value=capture_ctx),
+            patch("torch.distributed.barrier"),
+        ):
+            result = self.manager._profile(
+                ProfileReq(output_dir=self.output_dir, activities=["GPU"])
+            )
+            self.assertTrue(result.success, result.message)
+            capture_ctx.__enter__.assert_called_once()
+            result = self.manager._profile(
+                ProfileReq(req_type=ProfileReqType.STOP_PROFILE)
+            )
+            self.assertTrue(result.success, result.message)
+            capture_ctx.__exit__.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -123,7 +123,20 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
                 ),
             )
         else:
-            options["on_trace_ready"] = NPUTraceHandler.get_on_trace_ready(output_dir)
+            options.update(
+                on_trace_ready=NPUTraceHandler.get_on_trace_ready(output_dir),
+                experimental_config=profiler._ExperimentalConfig(
+                    export_type=profiler.ExportType.Text,
+                    profiler_level=profiler.ProfilerLevel.Level1,
+                    msprof_tx=False,
+                    aic_metrics=profiler.AiCMetrics.PipeUtilization,
+                    l2_cache=False,
+                    op_attr=False,
+                    data_simplification=False,
+                    record_op_args=False,
+                    gc_detect_threshold=None,
+                ),
+            )
         return profiler.profile(activities=activities, **options)
 
     def stop_torch_profiler(self, profiler, *, graph_capture: bool, export: bool):

@@ -14,9 +14,14 @@ logger = logging.getLogger(__name__)
 class ProfileMerger:
     """Merge profile traces from all parallelism types: TP, DP, PP, EP."""
 
-    def __init__(self, output_dir: str, profile_id: str):
+    def __init__(
+        self, output_dir: str, profile_id: str, *, profile_prefix: str | None = None
+    ):
         self.output_dir = output_dir
         self.profile_id = profile_id
+        self.trace_prefix = (
+            f"{profile_prefix}-{profile_id}" if profile_prefix else profile_id
+        )
         self.merged_trace_path = os.path.join(
             output_dir, f"merged-{profile_id}.trace.json.gz"
         )
@@ -83,7 +88,7 @@ class ProfileMerger:
 
     def _discover_trace_files(self) -> List[str]:
         """Discover trace files matching profile_id (supports TP/DP/PP/EP formats)."""
-        patterns = [f"{self.profile_id}*.trace.json.gz"]
+        patterns = [f"{glob.escape(self.trace_prefix)}*.trace.json.gz"]
 
         trace_files = []
         for pattern in patterns:

@@ -158,67 +158,6 @@ def create_metal_torch_profiler(cpu_profiler_factory=None) -> MetalTorchProfiler
     )
 
 
-def apply_metal_profiler_patches() -> None:
-    if getattr(torch.profiler.profile, "_sglang_metal_patched", False):
-        return
-
-    original_profile = torch.profiler.profile
-
-    def profile(*args, **kwargs):
-        activities = _get_activities(args, kwargs)
-        if not _has_cuda_activity(activities):
-            return original_profile(*args, **kwargs)
-
-        torch_activities = [
-            activity for activity in activities if not _is_cuda_activity(activity)
-        ]
-        if not torch_activities:
-            return create_metal_torch_profiler()
-        patched_args, patched_kwargs = _replace_activities(
-            args, kwargs, torch_activities
-        )
-        return create_metal_torch_profiler(
-            lambda: original_profile(*patched_args, **patched_kwargs)
-        )
-
-    profile._sglang_metal_patched = True
-    profile._sglang_original_profile = original_profile
-    torch.profiler.profile = profile
-
-
-def _get_activities(args, kwargs):
-    if "activities" in kwargs:
-        return kwargs["activities"]
-    if args:
-        return args[0]
-    return None
-
-
-def _replace_activities(args, kwargs, activities):
-    kwargs = dict(kwargs)
-    if "activities" in kwargs:
-        kwargs["activities"] = activities
-        return args, kwargs
-
-    if args:
-        args = list(args)
-        args[0] = activities
-        return tuple(args), kwargs
-
-    kwargs["activities"] = activities
-    return args, kwargs
-
-
-def _has_cuda_activity(activities) -> bool:
-    if activities is None:
-        return False
-    return any(_is_cuda_activity(activity) for activity in activities)
-
-
-def _is_cuda_activity(activity) -> bool:
-    return activity == torch.profiler.ProfilerActivity.CUDA
-
-
 def _new_temp_gputrace_path() -> Path:
     output_dir = Path(os.getenv("SGLANG_TORCH_PROFILER_DIR", "/tmp")).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)

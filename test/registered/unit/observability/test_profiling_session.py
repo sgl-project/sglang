@@ -1,21 +1,30 @@
 """Serving and graph profiling share the out-of-tree platform contract."""
 
+import gzip
+import json
 import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.srt import platforms
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend.capture_profile import (
     CaptureProfileOptions,
     GraphCaptureProfileConfig,
     create_capture_profile,
 )
-from sglang.srt.observability.profile_utils import create_serving_profile
+from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
+from sglang.srt.observability.profile_utils import (
+    ProfileManager,
+    create_serving_profile,
+)
 from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
@@ -43,8 +52,6 @@ class CustomProfilerPlatform(ActivityOnlyPlatform):
     def create_torch_profiler(
         self, *, activities, output_dir, graph_capture, **options
     ):
-        from types import SimpleNamespace
-
         def flush():
             if (callback := options.get("on_trace_ready")) is not None:
                 callback(None)
@@ -115,6 +122,24 @@ class TestProfilingSession(CustomTestCase):
             profile.return_value.export_chrome_trace.assert_called_once_with(
                 str(Path(output) / "test-TP-0-decode.trace.json.gz")
             )
+
+    def test_rpd_replaces_default_torch_profiler(self):
+        from sglang.srt.platforms.rocm import RocmSRTPlatform, _RpdProfiler
+
+        with (
+            tempfile.TemporaryDirectory() as output,
+            patch.object(platforms, "_current_platform", RocmSRTPlatform()),
+            patch.object(torch.profiler, "profile") as torch_profile,
+            patch.object(_RpdProfiler, "start") as rpd_start,
+            patch.object(_RpdProfiler, "stop") as rpd_stop,
+            get_parallel().override(
+                tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1
+            ),
+            serving_session(output, ["CPU", "GPU", "RPD"]),
+        ):
+            rpd_start.assert_called_once()
+            torch_profile.assert_not_called()
+        rpd_stop.assert_called_once_with(export=True)
 
     def test_activity_only_plugin_has_one_graph_profiler(self):
         with (
@@ -208,6 +233,106 @@ class TestProfilingSession(CustomTestCase):
             with serving_session(output, None):
                 torch.ones(4).square()
             self.assertTrue((Path(output) / "test-TP-0-decode.trace.json.gz").is_file())
+
+
+class TestServingProfileManager(CustomTestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.platform = CustomProfilerPlatform()
+        self.enterContext(patch.object(platforms, "_current_platform", self.platform))
+        self.enterContext(patch("torch.distributed.barrier"))
+        self.enterContext(
+            patch(
+                "sglang.srt.observability.profile_utils.get_device",
+                return_value=SimpleNamespace(gpu_id=0, base_gpu_id=0),
+            )
+        )
+        self.enterContext(
+            get_parallel().override(tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1)
+        )
+        self.forward_ct = 10
+        self.manager = ProfileManager(
+            cpu_group=None, get_forward_ct=lambda: self.forward_ct
+        )
+
+    def start_profile(self, **options):
+        return self.manager.handle_request(
+            ProfileReq(output_dir=str(self.directory), profile_id="test", **options)
+        )
+
+    def stop_profile(self):
+        return self.manager.handle_request(
+            ProfileReq(req_type=ProfileReqType.STOP_PROFILE)
+        )
+
+    def step(self, mode=ForwardMode.DECODE, batch_size=1):
+        self.forward_ct += 1
+        self.manager.step(mode, lambda: batch_size)
+
+    def test_immediate_start_manual_stop_and_merge_with_prefix(self):
+        # Exercise the real Chrome trace export and merge on CPU.
+        with patch.object(platforms, "_current_platform", CpuSRTPlatform()):
+            result = self.start_profile(
+                activities=["CPU"],
+                profile_prefix="run",
+                merge_profiles=True,
+                with_stack=False,
+                detailed_annotations=True,
+            )
+            self.assertTrue(result.success, result.message)
+            self.assertTrue(detailed_annotations_enabled())
+            self.assertFalse(self.start_profile().success)
+            torch.ones(2).relu()
+            result = self.stop_profile()
+
+        self.assertIn("Merged trace", result.message)
+        with gzip.open(self.directory / "merged-test.trace.json.gz", "rt") as trace:
+            self.assertTrue(json.load(trace)["traceEvents"])
+        self.assertFalse(detailed_annotations_enabled())
+        self.assertFalse(self.stop_profile().success)
+
+    def test_delayed_start_and_exact_step_limit(self):
+        self.assertTrue(self.start_profile(start_step=12, num_steps=2).success)
+        self.step()
+        self.assertEqual(self.platform.events, [])
+        self.step()
+        self.step()
+        self.assertEqual(self.platform.events, ["start"])
+        self.step()
+        self.step()
+        self.assertEqual(self.platform.events, ["start", "stop"])
+
+        self.assertTrue(self.start_profile(num_steps=1).success)
+        self.step()
+        self.assertEqual(self.platform.events[-1], "start")
+        self.step()
+        self.assertEqual(self.platform.events[-1], "stop")
+
+    def test_stage_transition_budget_and_decode_admission(self):
+        with envs.SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS.override(2):
+            self.assertTrue(
+                self.start_profile(profile_by_stage=True, num_steps=2).success
+            )
+            self.step(ForwardMode.EXTEND)
+            self.step(ForwardMode.PREBUILT)
+            self.step(ForwardMode.DECODE)
+            self.assertEqual(self.platform.events, ["start", "stop"])
+            self.step(ForwardMode.DECODE, batch_size=2)
+            self.step(ForwardMode.DECODE)
+            self.assertEqual(self.platform.events, ["start", "stop", "start"])
+            self.step(ForwardMode.DECODE)
+        self.assertEqual(self.platform.events, ["start", "stop", "start", "stop"])
+        self.assertEqual(
+            sorted(path.name for path in self.directory.iterdir()),
+            ["test-TP-0-decode.trace.json.gz", "test-TP-0-prefill.trace.json.gz"],
+        )
+
+    def test_manual_stop_clears_remaining_stages(self):
+        self.assertTrue(self.start_profile(profile_by_stage=True).success)
+        self.step(ForwardMode.EXTEND)
+        self.assertTrue(self.stop_profile().success)
+        self.step(ForwardMode.DECODE)
+        self.assertEqual(self.platform.events, ["start", "stop"])
 
 
 if __name__ == "__main__":

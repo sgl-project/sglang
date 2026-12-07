@@ -159,6 +159,8 @@ class SRTPlatform(DeviceMixin):
 
         The profiler owns its artifacts and implements stop(export=...) so
         rollback can release vendor resources without exporting a trace.
+        Set `replaces_torch_profiler = True` on the returned profiler when it
+        must run in place of the Torch collector.
         """
         return None
 

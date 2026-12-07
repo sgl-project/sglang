@@ -38,6 +38,8 @@ class RocmSRTPlatform(RocmDeviceMixin, SRTPlatform):
 
 
 class _RpdProfiler:
+    replaces_torch_profiler = True
+
     def __init__(self, context):
         self.context = context
 
