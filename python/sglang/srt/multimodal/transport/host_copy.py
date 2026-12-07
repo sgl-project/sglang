@@ -4,12 +4,15 @@ import ctypes
 import functools
 import math
 import os
+import re
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import torch
+
+from sglang.srt.utils.device import is_pin_memory_available
 
 # Above glibc's 32 MiB mmap threshold every pageable copy target is fresh memory,
 # which the driver faults in on one thread; above it, stage through pinned memory.
@@ -18,7 +21,7 @@ _STAGING_BYTES = 32 << 20
 # 80-thread torch intra-op pool, at a thirtieth of its CPU time.
 _MAX_COPY_THREADS = 8
 _PROC_CGROUP = "/proc/self/cgroup"
-_CGROUP_ROOT = "/sys/fs/cgroup"
+_PROC_MOUNTINFO = "/proc/self/mountinfo"
 
 
 class _PinnedStaging(threading.local):
@@ -33,37 +36,71 @@ def copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
     """Same values as ``tensor.cpu()``; staged copies come back contiguous."""
     if tensor.device.type != "cuda" or tensor.nbytes <= _STAGING_BYTES:
         return tensor.cpu()
+    staging = _pinned_staging()
+    if staging is None:
+        return tensor.cpu()
     src = tensor.contiguous().view(-1).view(torch.uint8)
     out = torch.empty(tensor.shape, dtype=tensor.dtype)
-    if _staging.buffer is None:
-        _staging.buffer = torch.empty(
-            _STAGING_BYTES, dtype=torch.uint8, pin_memory=True
-        )
+    out_bytes = out.view(-1).view(torch.uint8)
     for start in range(0, src.numel(), _STAGING_BYTES):
         end = min(start + _STAGING_BYTES, src.numel())
-        _staging.buffer[: end - start].copy_(src[start:end])
-        _copy_from_staging(
-            dst=out.data_ptr() + start,
-            src=_staging.buffer.data_ptr(),
-            nbytes=end - start,
-        )
+        staging[: end - start].copy_(src[start:end])
+        _copy_from_staging(dst=out_bytes[start:end], src=staging[: end - start])
     return out
 
 
-def _copy_from_staging(*, dst: int, src: int, nbytes: int) -> None:
+def _pinned_staging() -> Optional[torch.Tensor]:
+    """This thread's staging buffer, or None when pinned memory is unavailable."""
+    if _staging.buffer is None and is_pin_memory_available():
+        try:
+            _staging.buffer = torch.empty(
+                _STAGING_BYTES, dtype=torch.uint8, pin_memory=True
+            )
+        except RuntimeError:
+            return None
+    return _staging.buffer
+
+
+def _copy_from_staging(*, dst: torch.Tensor, src: torch.Tensor) -> None:
     # torch's copy_ would spread this over every intra-op thread, which spin
     # when the process has fewer cores than that pool. memmove releases the GIL.
     pool, threads = _copy_pool()
-    step = -(-nbytes // threads)
-    futures = [
-        pool.submit(
-            ctypes.memmove, dst + offset, src + offset, min(step, nbytes - offset)
-        )
-        for offset in range(step, nbytes, step)
+    step = -(-dst.numel() // threads)
+    copies = [
+        _RangeCopy(dst=dst[start : start + step], src=src[start : start + step])
+        for start in range(0, dst.numel(), step)
     ]
-    ctypes.memmove(dst, src, min(step, nbytes))
-    for future in futures:
-        future.result()
+    try:
+        for copy in copies[1:]:
+            pool.submit(copy.run)
+    except RuntimeError:
+        # submit queues a job before starting its thread, so it can fail with the
+        # job still queued; finish() below runs or waits out every copy either way.
+        pass
+    for copy in copies:
+        copy.finish()
+
+
+class _RangeCopy:
+    """One memmove between byte views, run once by whichever thread claims it first."""
+
+    def __init__(self, *, dst: torch.Tensor, src: torch.Tensor):
+        # The views keep both buffers alive for as long as a worker may copy.
+        self._dst, self._src = dst, src
+        self._claim = threading.Lock()
+        self._done = threading.Event()
+
+    def run(self) -> None:
+        if not self._claim.acquire(blocking=False):
+            return
+        ctypes.memmove(self._dst.data_ptr(), self._src.data_ptr(), self._dst.numel())
+        self._dst = self._src = None
+        self._done.set()
+
+    def finish(self) -> None:
+        """Copy here unless a worker already claimed it; complete on return."""
+        self.run()
+        self._done.wait()
 
 
 @functools.cache
@@ -97,24 +134,64 @@ def _cgroup_cpu_quota() -> Optional[int]:
     try:
         with open(_PROC_CGROUP) as f:
             entries = [line.split(":", 2) for line in f.read().splitlines()]
-    except OSError:
+        with open(_PROC_MOUNTINFO) as f:
+            mounts = [_parse_mountinfo_line(line) for line in f.read().splitlines()]
+    except (OSError, ValueError, IndexError):
         return None
     quotas = []
     for _, controllers, path in entries:
         if controllers == "":
-            mount, read = _CGROUP_ROOT, _read_cgroup_v2_quota
+            fstype, controller, read = "cgroup2", None, _read_cgroup_v2_quota
         elif "cpu" in controllers.split(","):
-            mount, read = os.path.join(_CGROUP_ROOT, controllers), _read_cgroup_v1_quota
+            fstype, controller, read = "cgroup", "cpu", _read_cgroup_v1_quota
         else:
             continue
-        # Without a cgroup namespace the path is the host's; the walk up still
-        # reaches the container's own cgroup, mounted at the root.
-        parts = [part for part in path.split("/") if part]
-        for depth in range(len(parts), -1, -1):
-            quota = read(os.path.join(mount, *parts[:depth]))
-            if quota is not None:
-                quotas.append(quota)
+        for mount_point, parts in _cgroup_directories(
+            mounts, path=path, fstype=fstype, controller=controller
+        ):
+            # Every ancestor visible through this mount may also limit the process.
+            for depth in range(len(parts), -1, -1):
+                quota = read(os.path.join(mount_point, *parts[:depth]))
+                if quota is not None:
+                    quotas.append(quota)
     return min(quotas, default=None)
+
+
+def _parse_mountinfo_line(line: str) -> tuple[str, str, str, set[str]]:
+    """(root, mount point, fstype, super options) of one /proc/self/mountinfo line."""
+    fields, _, tail = line.partition(" - ")
+    fields, tail = fields.split(), tail.split()
+    return (
+        _unescape_mount_path(fields[3]),
+        _unescape_mount_path(fields[4]),
+        tail[0],
+        set(tail[2].split(",")),
+    )
+
+
+def _unescape_mount_path(value: str) -> str:
+    # mountinfo writes space, tab, newline and backslash as octal escapes.
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
+
+
+def _cgroup_directories(
+    mounts: list[tuple[str, str, str, set[str]]],
+    *,
+    path: str,
+    fstype: str,
+    controller: Optional[str],
+) -> list[tuple[str, list[str]]]:
+    """Each mount point that shows `path`, with `path`'s parts below its mounted root."""
+    directories = []
+    for root, mount_point, mount_fstype, options in mounts:
+        if mount_fstype != fstype or (controller and controller not in options):
+            continue
+        relative = os.path.relpath(path, root)
+        if relative == ".." or relative.startswith("../"):
+            continue
+        parts = [part for part in relative.split("/") if part not in ("", ".")]
+        directories.append((mount_point, parts))
+    return directories
 
 
 def _read_cgroup_v2_quota(directory: str) -> Optional[int]:
