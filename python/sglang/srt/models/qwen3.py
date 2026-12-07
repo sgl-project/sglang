@@ -5,6 +5,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import torch
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.qk_norm_rope import qk_norm_rope
 from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 from sglang.srt.environ import envs
@@ -20,11 +21,15 @@ from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
+from sglang.srt.layers.qk_norm import apply_qk_norm_rope, can_use_jit_qk_norm_rope
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_activation import (
     aiter_prefers_bf16_input,
     aiter_takes_fp8_group_input,
     fp8_group_quant_fusion_allowed,
+)
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    maybe_enable_silu_fp4_quant_fusion,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
@@ -47,11 +52,6 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.qwen2 import Qwen2MLP as Qwen3MLP
 from sglang.srt.models.qwen2 import Qwen2Model
-from sglang.srt.models.utils import (
-    apply_qk_norm_rope,
-    can_use_jit_qk_norm_rope,
-    maybe_enable_silu_fp4_quant_fusion,
-)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attention_backends,
@@ -61,12 +61,12 @@ from sglang.srt.runtime_context import (
     get_stream,
 )
 from sglang.srt.utils import (
-    get_bool_env_var,
     is_cuda,
     is_gfx95_supported,
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 Qwen3Config = None
 
@@ -75,7 +75,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_gfx95 = is_gfx95_supported()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 _has_fused_qk_norm_mrope = False
 _has_fused_qk_norm_rope = False
@@ -329,7 +329,7 @@ class Qwen3Attention(nn.Module):
             and quant_config is None
             and attn_tp_size == 1
             and self.head_dim == 128
-            and torch.cuda.get_device_capability()[0] == 9
+            and current_arch().is_sm(9)
             and attention_backends()[0] in ("fa3", "flashinfer")
             and get_spec().speculative_algorithm is None
             and self.rotary_emb.is_neox_style
