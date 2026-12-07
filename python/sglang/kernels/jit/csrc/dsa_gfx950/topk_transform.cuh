@@ -1299,8 +1299,7 @@ __global__ __launch_bounds__(BS) void k_refine(
     const uint32_t nraw = s_nraw;
     if (tx == 0) {
       agent_release_fence();
-      const uint32_t d =
-          __hip_atomic_fetch_add((uint32_t*)&rc[RC_DEP], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      const uint32_t d = __hip_atomic_fetch_add((uint32_t*)&rc[RC_DEP], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       if (d + 1u == G) {
         __hip_atomic_store(&rc[RC_WIN], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store(&rc[RC_CAND], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -1381,8 +1380,7 @@ __global__ __launch_bounds__(BS) void k_refine(
   agent_release_fence();
   __syncthreads();
   if (tx == 0) {
-    const uint32_t old =
-        __hip_atomic_fetch_add((uint32_t*)&rc[RC_ARR], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const uint32_t old = __hip_atomic_fetch_add((uint32_t*)&rc[RC_ARR], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     s_last = (old + 1u == G) ? 1u : 0u;
   }
   __syncthreads();
@@ -1458,7 +1456,8 @@ struct ScatterLaunch {
     namespace impl = dsa_gfx950::topk;
 
     RuntimeCheck(logits.dim() == 2 && logits.stride(1) == 1, "logits must be [rows, width] with unit-stride rows");
-    RuntimeCheck(page_table.dim() == 2 && page_table.stride(1) == 1, "page_table must be [>=rows, width] with unit-stride rows");
+    RuntimeCheck(
+        page_table.dim() == 2 && page_table.stride(1) == 1, "page_table must be [>=rows, width] with unit-stride rows");
     RuntimeCheck(cand_idx.dim() == 2, "cand_idx must be [>=rows, cap]");
     const int64_t R = logits.size(0);
     RuntimeCheck(R >= 0 && R <= 65535, "rows must be in [0, 65535], got ", R);

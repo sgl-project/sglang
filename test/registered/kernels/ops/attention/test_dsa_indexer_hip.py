@@ -726,10 +726,14 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
         for heads in (16, 32, 48, 64):
             tokens = 6
             key = torch.randn((tokens, 128), dtype=torch.bfloat16, device="cuda")
-            query = torch.randn((tokens, heads, 128), dtype=torch.bfloat16, device="cuda")
+            query = torch.randn(
+                (tokens, heads, 128), dtype=torch.bfloat16, device="cuda"
+            )
             gate = torch.randn((tokens, heads), dtype=torch.bfloat16, device="cuda")
             # Widened loc=3 owned by rank 3 of world 4 maps to local row 0.
-            widened_loc = torch.tensor([-1, 3, 4, 7, 11, 2], dtype=torch.int64, device="cuda")
+            widened_loc = torch.tensor(
+                [-1, 3, 4, 7, 11, 2], dtype=torch.int64, device="cuda"
+            )
             k_pay = torch.full((4, 4096), 0xAB, dtype=torch.uint8, device="cuda")
             k_scl = torch.full((4, 256), 0xCD, dtype=torch.uint8, device="cuda")
             q_out, w_out = fp4_index_hip.indexer_fp4_front_prenorm(

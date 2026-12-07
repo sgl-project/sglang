@@ -136,7 +136,10 @@ def _pack_q_fp4_head_gate_block(
             pad_h = g * HB + tl.arange(0, HB)
             for pad_tile in tl.static_range(HEADS // 16, 4):
                 tl.store(
-                    QS + t * 256 + chunks[None, :] * 64 + (pad_h * 4 + pad_tile)[:, None],
+                    QS
+                    + t * 256
+                    + chunks[None, :] * 64
+                    + (pad_h * 4 + pad_tile)[:, None],
                     tl.zeros((HB, 4), dtype=tl.uint8),
                 )
     # the FP8 path's BF16 rounding point of the gate, without a query scale

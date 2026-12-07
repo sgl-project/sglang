@@ -689,7 +689,12 @@ def test_reduce_v_absorb_multitoken_gemv_and_validation():
             if w_transposed
             else (torch.randn(H, K, N, device="cuda") * 0.05).bfloat16()
         )
-        for T, kv_splits, active_splits in ((1, 16, 16), (1, 8, 5), (16, 8, 8), (32, 8, 5)):
+        for T, kv_splits, active_splits in (
+            (1, 16, 16),
+            (1, 8, 5),
+            (16, 8, 8),
+            (32, 8, 5),
+        ):
             lse = torch.randn((T, kv_splits, 16), dtype=torch.float32, device="cuda")
             acc = (torch.randn((T, kv_splits, 16, K), device="cuda") * 0.2).bfloat16()
             gate = torch.randn((T, H * N), dtype=torch.bfloat16, device="cuda")
@@ -701,13 +706,23 @@ def test_reduce_v_absorb_multitoken_gemv_and_validation():
             l_max = l_act.max(dim=1, keepdim=True).values
             w_s = torch.exp2(l_act - l_max)
             w_s = w_s / w_s.sum(dim=1, keepdim=True).clamp(min=1e-30)
-            latent = (acc[:, :active_splits, :H, :].float() * w_s.unsqueeze(-1)).sum(dim=1).bfloat16()
-            y = torch.einsum("thk,hkn->thn", latent.float(), w_vc.float()).bfloat16()
+            latent = (
+                (acc[:, :active_splits, :H, :].float() * w_s.unsqueeze(-1))
+                .sum(dim=1)
+                .bfloat16()
+            )
+            y = torch.einsum("bhk,hkn->bhn", latent.float(), w_vc.float()).bfloat16()
             s = torch.sigmoid(gate.float()).bfloat16().view(T, H, N)
             expected = (y.float() * s.float()).bfloat16()
-            spread = torch.einsum("thk,hkn->thn", latent.float().abs(), w_vc.float().abs())
+            spread = torch.einsum(
+                "bhk,hkn->bhn", latent.float().abs(), w_vc.float().abs()
+            )
             eps = 2.0**-7
-            bound = eps * s.float() * (spread + y.float().abs()) + eps * expected.float().abs() + 1e-4
+            bound = (
+                eps * s.float() * (spread + y.float().abs())
+                + eps * expected.float().abs()
+                + 1e-4
+            )
             assert ((out.float() - expected.float()).abs() <= bound).all()
 
     # Validation guards: N=0, non-contiguous lse, active_splits > kv_splits
@@ -715,7 +730,9 @@ def test_reduce_v_absorb_multitoken_gemv_and_validation():
     lse = torch.zeros((4, 8, 16), dtype=torch.float32, device="cuda")
     w_zero = torch.zeros((H, K, 0), dtype=torch.bfloat16, device="cuda")
     out_zero = torch.zeros((4, H, 0), dtype=torch.bfloat16, device="cuda")
-    assert not reduce_covered(acc, H, w_zero, out_zero, lse_partial=lse, active_splits=8)
+    assert not reduce_covered(
+        acc, H, w_zero, out_zero, lse_partial=lse, active_splits=8
+    )
     w_ok = torch.zeros((H, K, N), dtype=torch.bfloat16, device="cuda")
     out_ok = torch.zeros((4, H, N), dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError):

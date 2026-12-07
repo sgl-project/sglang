@@ -102,7 +102,9 @@ def fp4_paged_mqa_topk(
         return out
     seqs = block_tables.shape[0]
     if seqs <= 0:
-        raise ValueError(f"{rows} rows over {seqs} requests: need positive request count")
+        raise ValueError(
+            f"{rows} rows over {seqs} requests: need positive request count"
+        )
     rows_per_seq = rows // seqs
     if rows_per_seq * seqs != rows or rows_per_seq > MAX_ROWS_PER_SEQ:
         raise ValueError(

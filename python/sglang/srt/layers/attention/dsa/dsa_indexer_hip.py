@@ -605,9 +605,7 @@ class Fp4TopkLanes(msgspec.Struct):
                 workspace = self.reserved.pop(0)
                 ready_event = getattr(workspace, "ready_event", None)
                 if ready_event is not None and not capturing:
-                    torch.cuda.current_stream(self.device).wait_event(
-                        ready_event
-                    )
+                    torch.cuda.current_stream(self.device).wait_event(ready_event)
             elif capturing:
                 return None
             elif self.extra_allocated >= _FP4_TOPK_MAX_EXTRA_STREAMS:

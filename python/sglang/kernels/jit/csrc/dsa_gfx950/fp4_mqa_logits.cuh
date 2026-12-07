@@ -56,7 +56,7 @@ constexpr int CBITS = 6;
 constexpr int CBINS = 1 << CBITS;
 constexpr int HIST_BITS = DSA_TOPK_HIST_BITS;
 constexpr int MAX_ROWS = 8;  // max rows a block scores: a verify request's
-constexpr int E2M1 = 4;  // the scaled MFMA's operand format code
+constexpr int E2M1 = 4;      // the scaled MFMA's operand format code
 
 // One 16-head x 16-key tile over K = 128.  Only the low four dwords of an e2m1
 // operand are read; OA / OB pick each lane's byte of its scale dword.

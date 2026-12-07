@@ -554,7 +554,9 @@ def set_mla_kv_buffer_fp8_ds_mla_triton(
             f"loc must be 1-D int32/int64, got shape {tuple(loc.shape)} dtype {loc.dtype}"
         )
     if loc.device != kv_buffer.device:
-        raise ValueError(f"loc device {loc.device} != kv_buffer device {kv_buffer.device}")
+        raise ValueError(
+            f"loc device {loc.device} != kv_buffer device {kv_buffer.device}"
+        )
     if dcp_world_size < 1 or not (0 <= dcp_rank < dcp_world_size):
         raise ValueError(
             f"invalid DCP rank/world: rank={dcp_rank}, world={dcp_world_size}"

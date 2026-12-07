@@ -474,7 +474,9 @@ def test_fp8_ds_mla_negative_strided_loc_and_coverage_guards():
     assert not set_mla_kv_buffer_fp8_ds_mla_covered(zero_kv, zero_nope, k_rope)
 
     # Negative locs are skipped safely and strided loc[::2] reads the strided entries.
-    backing = torch.tensor([-5, 99, 2, 99, 0, 99, 7, 99], dtype=torch.int64, device="cuda")
+    backing = torch.tensor(
+        [-5, 99, 2, 99, 0, 99, 7, 99], dtype=torch.int64, device="cuda"
+    )
     loc = backing[::2]
     set_mla_kv_buffer_fp8_ds_mla_triton(
         kv,
