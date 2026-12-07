@@ -7,6 +7,7 @@ covered by the operator-library tests.
 
 from __future__ import annotations
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -182,20 +183,20 @@ class TestNpuDcpPackedForward(CustomTestCase):
 
     def test_blocking_hccl_wait_disables_prefetch(self):
         npu = SimpleNamespace(Stream=MagicMock())
-        for flag, enabled in (
-            ("TORCH_HCCL_BLOCKING_WAIT", True),
-            ("HCCL_BLOCKING_WAIT", True),
-            (None, False),
+        for environment, expected in (
+            ({}, True),
+            ({"TORCH_HCCL_BLOCKING_WAIT": "1"}, False),
+            ({"TORCH_HCCL_BLOCKING_WAIT": "YES"}, False),
+            ({"HCCL_BLOCKING_WAIT": "t"}, False),
+            ({"TORCH_HCCL_BLOCKING_WAIT": "0", "HCCL_BLOCKING_WAIT": "1"}, True),
         ):
             with (
-                self.subTest(flag=flag),
+                self.subTest(environment=environment),
+                patch.dict(os.environ, environment, clear=True),
                 patch.object(torch, "npu", npu, create=True),
-                patch.object(
-                    mla_npu, "get_bool_env_var", side_effect=lambda name: name == flag
-                ),
                 patch.object(mla_npu, "is_tbo_enabled", return_value=False),
             ):
-                self.assertEqual(mla_npu._DcpGatherPrefetcher().prefetch, not enabled)
+                self.assertEqual(mla_npu._DcpGatherPrefetcher().prefetch, expected)
 
 
 class _Mode:

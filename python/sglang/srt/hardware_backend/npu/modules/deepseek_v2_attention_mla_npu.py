@@ -1,3 +1,4 @@
+import os
 from dataclasses import fields
 from typing import TYPE_CHECKING, Optional, Tuple
 
@@ -46,7 +47,6 @@ from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
-from sglang.srt.utils import get_bool_env_var
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -692,11 +692,12 @@ class _DcpGatherPrefetcher:
         # HCCL's default wait enqueues a dependency on the current NPU stream.
         # With blocking wait enabled, prefetch would stall the host before it
         # can enqueue the layer's compute. Gather on demand in that mode.
-        self.prefetch = not (
-            get_bool_env_var("TORCH_HCCL_BLOCKING_WAIT")
-            or get_bool_env_var("HCCL_BLOCKING_WAIT")
-            or is_tbo_enabled()
-        )
+        # Match ProcessGroupHCCL's getCvarBool aliases and variable precedence.
+        blocking_wait = os.getenv("TORCH_HCCL_BLOCKING_WAIT")
+        if blocking_wait is None:
+            blocking_wait = os.getenv("HCCL_BLOCKING_WAIT", "0")
+        blocking_wait_enabled = blocking_wait.lower() in ("1", "true", "t", "yes", "y")
+        self.prefetch = not (blocking_wait_enabled or is_tbo_enabled())
 
     def _gather_prefix(self, m, metadata, plan, layer_id):
         slot = layer_id % 2
