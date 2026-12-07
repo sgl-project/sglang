@@ -19,9 +19,12 @@ from typing import Iterable, Optional, Set, Tuple, Union
 import torch
 from safetensors.torch import load_file
 from torch import nn
-from transformers.utils import cached_file
 
-from sglang.srt.configs.model_config import load_pointer_adapter, load_pointer_head
+from sglang.srt.configs.model_config import (
+    cached_checkpoint_file,
+    load_pointer_adapter,
+    load_pointer_head,
+)
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pointer_head import PointerPooler
@@ -225,7 +228,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         if meta is None:
             return {}
         tensors = load_file(
-            cached_file(
+            cached_checkpoint_file(
                 model.model_path, "adapter_model.safetensors", revision=model.revision
             )
         )

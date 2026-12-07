@@ -21,7 +21,6 @@ import torch
 import torch.nn as nn
 import triton
 from safetensors.torch import load_file
-from transformers.utils import cached_file
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
 from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
@@ -33,6 +32,7 @@ from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 
 # Configs
 from sglang.srt.configs.model_config import (
+    cached_checkpoint_file,
     load_decision_config,
     load_joint_head_config,
 )
@@ -2575,7 +2575,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         """Load joint_head.safetensors, which the checkpoint index leaves out."""
         model = get_model()
         state_dict = load_file(
-            cached_file(
+            cached_checkpoint_file(
                 model.model_path, "joint_head.safetensors", revision=model.revision
             )
         )
@@ -2591,7 +2591,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 "decision_config.json readout to serve in its place"
             )
         readout = load_file(
-            cached_file(
+            cached_checkpoint_file(
                 model.model_path, "readout.safetensors", revision=model.revision
             )
         )["weight"]

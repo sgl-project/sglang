@@ -61,7 +61,12 @@ from sglang.srt.hf_transformers.config import POINTER_ADAPTER_BASES
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, retry
-from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
+from sglang.srt.utils.runai_utils import (
+    ObjectStorageModel,
+    is_runai_obj_uri,
+    is_weight_file,
+    pull_object_storage_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -387,10 +392,36 @@ def is_dspark_draft(config) -> bool:
 NONCAUSAL_FULL_ATTENTION = "noncausal_full_attention"
 
 
+def cached_checkpoint_file(
+    model_path: str, filename: str, revision: Optional[str] = None, **kwargs
+) -> Optional[str]:
+    """`cached_file` for a checkpoint that may live in object storage.
+
+    A local directory or a Hub repo id goes to `cached_file` unchanged. An
+    `s3://`, `gs://` or `az://` path, which `cached_file` rejects as an invalid
+    repo id, reads the file from the local directory that
+    `ObjectStorageModel.download_and_get_path` fills with the checkpoint's
+    metadata before launch. A weight file that download leaves out, such as
+    `head.pt` or a `.safetensors` side file, is pulled on first use. A missing
+    file returns None when `_raise_exceptions_for_missing_entries=False`, as
+    `cached_file` does, and raises `OSError` otherwise.
+    """
+    if not is_runai_obj_uri(model_path):
+        return cached_file(model_path, filename, revision=revision, **kwargs)
+    path = os.path.join(ObjectStorageModel.get_path(model_path), filename)
+    if not os.path.isfile(path) and is_weight_file(filename):
+        path = pull_object_storage_file(model_path, filename) or path
+    if os.path.isfile(path):
+        return path
+    if kwargs.get("_raise_exceptions_for_missing_entries", True):
+        raise OSError(f"{model_path} does not appear to have a file named {filename}.")
+    return None
+
+
 @lru_cache
 def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[dict]:
     """decision_config.json of a checkpoint whose LM head is a decision readout."""
-    path = cached_file(
+    path = cached_checkpoint_file(
         model_path,
         "decision_config.json",
         revision=revision,
@@ -423,7 +454,7 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
 def load_joint_head_config(model_path: str, revision: Optional[str]) -> Optional[dict]:
     """joint_head_config.json of a Clef checkpoint, whose joint schema head
     answers /v1/systemone decisions from the backbone's hidden states."""
-    path = cached_file(
+    path = cached_checkpoint_file(
         model_path,
         "joint_head_config.json",
         revision=revision,
@@ -452,7 +483,7 @@ _POINTER_HEAD_DEFAULTS = {
 def load_pointer_head(model_path: str, revision: Optional[str]) -> Optional[dict]:
     """head.pt of a Kev checkpoint, whose pointer head answers /v1/systemone
     decisions from the backbone's hidden states."""
-    path = cached_file(
+    path = cached_checkpoint_file(
         model_path,
         "head.pt",
         revision=revision,
@@ -480,7 +511,7 @@ def load_pointer_adapter(model_path: str, revision: Optional[str]) -> Optional[d
     meta = load_pointer_head(model_path, revision)
     if meta is None:
         return None
-    path = cached_file(
+    path = cached_checkpoint_file(
         model_path,
         "adapter_config.json",
         revision=revision,
