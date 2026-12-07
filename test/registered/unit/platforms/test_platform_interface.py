@@ -1004,6 +1004,59 @@ class TestMLUGraphBackendValidation(CustomTestCase):
                     handle_mlu_backends(args)
 
 
+class TestValidateGenerateRequest(CustomTestCase):
+    """Tests for SRTPlatform.validate_generate_request."""
+
+    class RejectLogprobPlatform(SRTPlatform):
+        _enum = PlatformEnum.OOT
+
+        def validate_generate_request(self, req):
+            if req.return_logprob:
+                return "return_logprob is not supported on this platform"
+            return None
+
+    def test_default_platform_admits_request(self):
+        from types import SimpleNamespace
+
+        platform = SRTPlatform()
+        req = SimpleNamespace(
+            return_logprob=True, logprob_start_len=0, origin_input_ids=[1, 2, 3]
+        )
+        self.assertIsNone(platform.validate_generate_request(req))
+
+    def test_subclass_can_reject_unsupported_request(self):
+        from types import SimpleNamespace
+
+        platform = self.RejectLogprobPlatform()
+        self.assertEqual(
+            platform.validate_generate_request(SimpleNamespace(return_logprob=True)),
+            "return_logprob is not supported on this platform",
+        )
+        self.assertIsNone(
+            platform.validate_generate_request(SimpleNamespace(return_logprob=False))
+        )
+
+    def test_mps_platform_rejects_mlx_prompt_logprobs(self):
+        from types import SimpleNamespace
+
+        platform = MpsSRTPlatform()
+        fake_dev = SimpleNamespace(mlx_enable_sampling=True)
+        with patch("sglang.srt.runtime_context.get_device", return_value=fake_dev):
+            err = platform.validate_generate_request(
+                SimpleNamespace(
+                    return_logprob=True, logprob_start_len=0, origin_input_ids=[1, 2, 3]
+                )
+            )
+            ok = platform.validate_generate_request(
+                SimpleNamespace(
+                    return_logprob=True, logprob_start_len=3, origin_input_ids=[1, 2, 3]
+                )
+            )
+        self.assertIsNotNone(err)
+        self.assertIn("logprob_start_len", err)
+        self.assertIsNone(ok)
+
+
 if __name__ == "__main__":
     import unittest
 

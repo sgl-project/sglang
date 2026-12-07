@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.io_struct import ProfileReq
+    from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.model_executor.runner_backend.base_breakable_graph_backend import (
         BaseBreakableGraphBackend,
     )
@@ -122,6 +123,21 @@ class SRTPlatform(DeviceMixin):
         Mutate ``req`` in place and leave explicitly set fields unchanged.
         """
         pass
+
+    # ------------------------------------------------------------------
+    # Request admission
+    # ------------------------------------------------------------------
+
+    def validate_generate_request(self, req: Req) -> Optional[str]:
+        """Return why this platform cannot serve ``req``, or ``None`` to admit it.
+
+        Called on every rank by ``Scheduler.handle_generate_request`` after
+        request fields are resolved and before the request is queued. Returning
+        a non-empty string aborts the request with HTTP 400. Implementations
+        must not mutate ``req`` and must return the same decision on every rank.
+        Embedding requests are not routed through this hook.
+        """
+        return None
 
     # ------------------------------------------------------------------
     # Subsystem factory methods
