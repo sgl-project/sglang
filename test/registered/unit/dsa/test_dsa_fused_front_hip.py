@@ -576,6 +576,7 @@ class TestCoreSave(CustomTestCase):
             current_attention_backend="dsa",
             rotary_emb=None,
             dcp_size=1,
+            save_kv_cache=True,
             _skip_rope_for_dsa_tilelang_fused=lambda: False,
             _fuse_rope_for_trtllm_mla=lambda fb: False,
             is_dcp_mla_decode_phase=lambda fb: False,
@@ -592,6 +593,8 @@ class TestCoreSave(CustomTestCase):
     def test_skips_its_save_only_after_the_front_stored(self):
         self.assertFalse(self._core(stored=True))
         self.assertTrue(self._core(stored=False))
+        # a layer that reuses another layer's KV never saves
+        self.assertFalse(self._core(stored=False, save_kv_cache=False))
 
     def test_refuses_the_mark_where_the_core_saves_itself(self):
         with self.assertRaises(AssertionError):
