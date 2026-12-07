@@ -644,6 +644,12 @@ class HiSparseSpecSwapManager:
 
 
 class HiSparseCoordinator:
+    # Disabled default so unit-test stubs using HiSparseCoordinator.__new__
+    # without __init__ still read prefill_warmup safely.
+    prefill_warmup: HiSparsePrefillWarmup = HiSparsePrefillWarmup(
+        warmup_tokens=0, device_buffer_size=0, layer_num=0
+    )
+
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
