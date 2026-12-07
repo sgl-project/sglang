@@ -143,6 +143,9 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         cache = torch.cat((cos, sin), dim=-1)
         return cache
 
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        return False
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -297,6 +300,9 @@ class FourierRotaryEmbedding(nn.Module):
         cos = torch.cat((cos, cos), dim=-1)
         cache = torch.cat((cos, sin), dim=-1)
         return cache
+
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        return False
 
     def forward(
         self,
