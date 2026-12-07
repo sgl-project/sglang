@@ -292,7 +292,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 continue
 
             # <function=NAME>
-            if rest.startswith(self.func_open):
+            if self._in_call and rest.startswith(self.func_open):
                 gt = rest.find(">")
                 if gt == -1:
                     break
@@ -313,7 +313,11 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 continue
 
             # <parameter=NAME>VALUE
-            if rest.startswith(self.param_open):
+            if (
+                self._in_call
+                and self._active_func is not None
+                and rest.startswith(self.param_open)
+            ):
                 gt = rest.find(">")
                 if gt == -1:
                     break
@@ -361,23 +365,29 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 continue
 
             # </function>
-            if rest.startswith(self.func_close):
+            if (
+                self._in_call
+                and self._active_func is not None
+                and rest.startswith(self.func_close)
+            ):
                 if not self._args_open:
                     calls.append(
                         ToolCallItem(tool_index=self.current_tool_id, parameters="{")
                     )
-                    self._args_open = True
                 calls.append(
                     ToolCallItem(tool_index=self.current_tool_id, parameters="}")
                 )
                 self._cursor += len(self.func_close)
                 self._active_func = None
+                self._args_open = False
                 continue
 
             # </tool_call>
-            if rest.startswith(self.call_close):
+            if self._in_call and rest.startswith(self.call_close):
                 self._cursor += len(self.call_close)
                 self._in_call = False
+                self._active_func = None
+                self._args_open = False
                 continue
 
             # Anything else: plain text, whitespace between tags, or a partial tag.
@@ -387,7 +397,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
                     content.append(rest)
                 self._cursor += len(rest)
             elif lt == 0:
-                if any(tag.startswith(rest) for tag in known_tags):
+                tags = known_tags if self._in_call else (self.call_open,)
+                if any(tag.startswith(rest) for tag in tags):
                     break  # possibly a split tag, wait for more input
                 if not self._in_call:
                     content.append("<")
@@ -402,6 +413,14 @@ class GraniteToolCallDetector(BaseFormatDetector):
             self._cursor = 0
 
         return StreamingParseResult(calls=calls, normal_text="".join(content))
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        if not self._in_call and self._buffer:
+            normal_text = self._buffer
+            self._buffer = ""
+            self._cursor = 0
+            return StreamingParseResult(normal_text=normal_text)
+        return StreamingParseResult()
 
     # ------------------------------------------------------------------
     # Structural tag (xgrammar ships the same XML format under this name)
