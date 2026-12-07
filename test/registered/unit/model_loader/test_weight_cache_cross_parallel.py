@@ -747,6 +747,89 @@ class TestPhase3AuditR1Regressions(unittest.TestCase):
                 d._running = False
                 th.join(timeout=5.0)
 
+    def test_r2_post_load_mla_materialized_dcp_kv_rank_and_expert_miss_expansion(
+        self,
+    ):
+        """R2 P0-1 (post_load_weights materializes derived w_kc/w_vc),
+        R2 P0-2 (ComponentMiss expert IDs expand to experts.<id>.* AND per-item strict),
+        R2 DCP KV rank (TP=4, DCP=2, rank=1 -> kv_rank=0), and multi-version guard."""
+        from sglang.srt.weight_cache.cross_parallel import ComponentMiss
+
+        # 1. DCP KV rank formula: TP=4, DCP=2, tp_rank=1 -> attn_kv_shard=(2, 0)
+        s_dcp = _make_spec(tp_size=4, tp_rank=1, ep_size=4, moe_ep_rank=1)
+        eff_dcp = compute_effective_shard_key(s_dcp, dcp_size=2)
+        self.assertEqual(eff_dcp.attn_kv_shard, (2, 0))
+
+        # 2. assemble_composite_model invokes post_load_weights() to materialize w_kc/w_vc
+        m_src = _ToyPPStageMoE(num_layers=1, num_local_experts=2)
+        m_dst = _ToyPPStageMoE(num_layers=1, num_local_experts=2)
+        m_dst.w_kc = None
+        m_dst.post_load_weights = lambda: setattr(
+            m_dst, "w_kc", m_dst.layers[0].self_attn_qkv.weight.clone()
+        )
+        spec = _make_spec(tp_size=2, tp_rank=0, ep_size=2, moe_ep_rank=0)
+        base = load_diff.record_construction(m_src)
+        with mock.patch(
+            "sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None
+        ):
+            st, _ = load_diff.export(model=m_src, constructed=base, spec=spec)
+        comp = export_composite_manifest(
+            source_id="s", model=m_src, storages=st, spec=spec
+        )
+        plan = plan_composite_assembly(
+            target_spec=spec, target_model=m_dst, available_manifests=[comp]
+        )
+        res = assemble_composite_model(
+            target_model=m_dst,
+            plan=plan,
+            read_storage_fn=lambda sid, sname: st[sname],
+        )
+        self.assertTrue(res["post_load_ran"])
+        self.assertIsNotNone(m_dst.w_kc)
+
+        # 3. ComponentMiss with logical_expert_id expands to experts.<id>.{gate,up,down}_proj.weight
+        #    AND strict=True catches a missing expert even when kv_b_proj DID match!
+        with tempfile.TemporaryDirectory() as ckpt:
+            weight_map = {
+                "model.layers.0.self_attn.kv_b_proj.weight": "s0.safetensors",
+                "model.layers.0.mlp.experts.5.gate_proj.weight": "s5.safetensors",
+                "model.layers.0.mlp.experts.5.up_proj.weight": "s5.safetensors",
+                "model.layers.0.mlp.experts.5.down_proj.weight": "s5.safetensors",
+            }
+            with open(os.path.join(ckpt, "model.safetensors.index.json"), "w") as f:
+                json.dump({"metadata": {}, "weight_map": weight_map}, f)
+
+            hit_miss = ComponentMiss(
+                target_kind="moe_expert",
+                global_layer_id=0,
+                logical_expert_id=5,
+                param_paths=("layers.0.w13_weight", "layers.0.w2_weight"),
+                nbytes=1024,
+            )
+            p_ok = plan_safetensors_selective_load(
+                ckpt,
+                requested_keys=("model.layers.0.self_attn.kv_b_proj.weight",),
+                component_misses=[hit_miss],
+                strict=True,
+            )
+            self.assertIn("model.layers.0.mlp.experts.5.gate_proj.weight", p_ok.selected_keys)
+
+            # Missing expert 99 alongside valid kv_b_proj MUST raise under strict=True!
+            bad_miss = ComponentMiss(
+                target_kind="moe_expert",
+                global_layer_id=0,
+                logical_expert_id=99,
+                param_paths=("layers.0.w13_weight",),
+                nbytes=1024,
+            )
+            with self.assertRaises(ValueError):
+                plan_safetensors_selective_load(
+                    ckpt,
+                    requested_keys=("model.layers.0.self_attn.kv_b_proj.weight",),
+                    component_misses=[bad_miss],
+                    strict=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -152,9 +152,10 @@ def compute_effective_shard_key(
     else:
         lm_head_shard = (tp, tp_r)
 
-    # Under DCP > 1, K/V heads may replicate within the DCP subgroup
+    # Under DCP > 1, K/V heads replicate across each contiguous block of dcp ranks
+    # (linear.py:103: kv_rank = attn_tp_rank // dcp, e.g. TP=4, DCP=2, rank=1 -> 0).
     kv_tp = max(1, attn_tp // dcp) if dcp > 1 and attn_tp % dcp == 0 else attn_tp
-    attn_kv_shard = (kv_tp, attn_tp_r % kv_tp)
+    attn_kv_shard = (kv_tp, attn_tp_r // dcp if dcp > 1 and attn_tp % dcp == 0 else attn_tp_r)
     attn_q_shard = (attn_tp, attn_tp_r)
 
     if spec.moe_dense_tp_size is not None:
@@ -763,9 +764,12 @@ def plan_composite_assembly(
 
     # Collect ALL candidate records per component key (not just the first!) so
     # coverage check can pick the source that covers 100% of required paths.
+    # Also refuse mixing components from distinct snapshot_versions when
+    # target_snapshot_version is omitted.
     source_candidates: Dict[
         Tuple[str, Optional[int], Optional[int], str], List[Tuple[str, ComponentRecord]]
     ] = {}
+    matched_versions: Set[str] = set()
     for man in available_manifests:
         if (
             man.checkpoint_id != target_spec.checkpoint_id
@@ -783,8 +787,14 @@ def plan_composite_assembly(
             and man.snapshot_version != target_snapshot_version
         ):
             continue
+        matched_versions.add(man.snapshot_version)
         for comp in man.components:
             source_candidates.setdefault(comp.key, []).append((man.source_id, comp))
+    if target_snapshot_version is None and len(matched_versions) > 1:
+        raise ValueError(
+            f"available_manifests contains multiple snapshot versions {sorted(matched_versions)}; "
+            "specify target_snapshot_version explicitly to prevent mixing weight versions"
+        )
 
     routed_by_ptr = _discover_routed_views_by_storage(target_model, target_layer_id_offset)
 
@@ -992,9 +1002,18 @@ def assemble_composite_model(
     plan: CompositeAssemblyPlan,
     read_storage_fn: Callable[[str, str], torch.Tensor],
     tier3_load_fn: Optional[Callable[[Tuple[str, ...]], None]] = None,
+    tier3_misses_fn: Optional[Callable[[Tuple[ComponentMiss, ...]], None]] = None,
+    post_load_fn: Optional[Callable[[nn.Module], None]] = None,
+    run_post_load: bool = True,
     layer_id_offset: int = 0,
 ) -> Dict[str, Any]:
-    """Assemble ``target_model`` in place from Tier 1 ``plan.hits`` + Tier 3 ``plan.misses``."""
+    """Assemble ``target_model`` in place from Tier 1 ``plan.hits`` + Tier 3 ``plan.misses``.
+
+    After copying Tier 1 hits and filling Tier 3 misses, runs ``post_load_fn``
+    (or ``target_model.post_load_weights()`` when ``run_post_load=True``) so
+    derived non-parameter attributes such as DeepSeek MLA ``w_kc``/``w_vc`` are
+    materialized before inference.
+    """
     params_by_global: Dict[str, torch.Tensor] = {}
     routed_views_by_global: Dict[str, torch.Tensor] = {}
     routed_by_ptr = _discover_routed_views_by_storage(target_model, layer_id_offset)
@@ -1034,12 +1053,23 @@ def assemble_composite_model(
             copied_hits += 1
 
     if plan.misses:
-        if tier3_load_fn is None:
+        if tier3_misses_fn is not None:
+            tier3_misses_fn(plan.misses)
+        elif tier3_load_fn is not None:
+            tier3_load_fn(plan.missed_param_paths)
+        else:
             raise RuntimeError(
                 f"CompositeAssemblyPlan has {len(plan.misses)} missed components "
-                f"({plan.miss_bytes} bytes) but no tier3_load_fn was supplied"
+                f"({plan.miss_bytes} bytes) but no tier3_load_fn/tier3_misses_fn was supplied"
             )
-        tier3_load_fn(plan.missed_param_paths)
+
+    post_load_ran = False
+    if post_load_fn is not None:
+        post_load_fn(target_model)
+        post_load_ran = True
+    elif run_post_load and callable(getattr(target_model, "post_load_weights", None)):
+        target_model.post_load_weights()
+        post_load_ran = True
 
     return {
         "hit_components": copied_hits,
@@ -1047,6 +1077,7 @@ def assemble_composite_model(
         "hit_bytes": plan.hit_bytes,
         "miss_bytes": plan.miss_bytes,
         "reuse_ratio": plan.reuse_ratio,
+        "post_load_ran": post_load_ran,
     }
 
 
@@ -1135,27 +1166,81 @@ def _key_matches_requested(
     return False
 
 
+def expand_component_misses_to_ckpt_keys(
+    misses: Sequence[ComponentMiss],
+    *,
+    packed_modules_mapping: Optional[Mapping[str, Sequence[str]]] = None,
+    expert_key_templates: Sequence[str] = (
+        "model.layers.{layer}.mlp.experts.{expert}.gate_proj.weight",
+        "model.layers.{layer}.mlp.experts.{expert}.up_proj.weight",
+        "model.layers.{layer}.mlp.experts.{expert}.down_proj.weight",
+    ),
+) -> Tuple[Tuple[str, ...], List[Tuple[str, Tuple[str, ...]]]]:
+    """Expand ``ComponentMiss`` records (preserving ``logical_expert_id``!) into
+    checkpoint keys AND per-miss required key-groups so Tier 3 verifies every
+    individual miss actually resolved in ``model.safetensors.index.json``."""
+    packing = (
+        DEFAULT_PACKED_MODULES_MAPPING
+        if packed_modules_mapping is None
+        else packed_modules_mapping
+    )
+    all_keys: List[str] = []
+    groups: List[Tuple[str, Tuple[str, ...]]] = []
+    for miss in misses:
+        if miss.target_kind == "moe_expert" and miss.global_layer_id is not None and miss.logical_expert_id is not None:
+            ekeys = tuple(
+                tmpl.format(layer=miss.global_layer_id, expert=miss.logical_expert_id)
+                for tmpl in expert_key_templates
+            )
+            all_keys.extend(ekeys)
+            groups.append(
+                (f"moe_expert[L{miss.global_layer_id}:E{miss.logical_expert_id}]", ekeys)
+            )
+        else:
+            for p in miss.param_paths:
+                expanded = tuple(_expand_packed_key(p, packing))
+                all_keys.extend(expanded)
+                groups.append((p, expanded))
+    return tuple(sorted(set(all_keys))), groups
+
+
 def plan_safetensors_selective_load(
     checkpoint_dir: str,
     *,
     requested_keys: Sequence[str] = (),
     requested_prefixes: Sequence[str] = (),
+    component_misses: Optional[Sequence[ComponentMiss]] = None,
     tied_key_map: Optional[Mapping[str, str]] = None,
     packed_modules_mapping: Optional[Mapping[str, Sequence[str]]] = None,
     strict: bool = True,
 ) -> SelectiveSafetensorsPlan:
     """Read ``model.safetensors.index.json`` (or inspect single-file header)
-    BEFORE opening/prefetching any shard weights, expanding fused runtime names
-    (``qkv_proj`` -> ``q/k/v_proj``), tied sources (even under prefix queries),
-    and ModelOpt/FP8 scale sidecars (including ``.weight_scale_2``)."""
+    BEFORE opening/prefetching any shard weights, expanding fused runtime names,
+    ``ComponentMiss`` logical expert IDs, tied sources, and scale sidecars.
+
+    When ``strict=True``, verifies EVERY individual requested key/prefix/miss
+    matched at least one checkpoint key (preventing silent partial drops when
+    another key in the same request did match).
+    """
     packing = (
         DEFAULT_PACKED_MODULES_MAPPING
         if packed_modules_mapping is None
         else packed_modules_mapping
     )
     req_exact: Set[str] = set()
+    required_groups: List[Tuple[str, Tuple[str, ...]]] = []
+
+    if component_misses:
+        miss_keys, miss_groups = expand_component_misses_to_ckpt_keys(
+            component_misses, packed_modules_mapping=packing
+        )
+        req_exact.update(miss_keys)
+        required_groups.extend(miss_groups)
+
     for k in requested_keys:
-        req_exact.update(_expand_packed_key(k, packing))
+        exp = tuple(_expand_packed_key(k, packing))
+        req_exact.update(exp)
+        required_groups.append((k, exp))
     req_prefs_list: List[str] = []
     for p in requested_prefixes:
         req_prefs_list.extend(_expand_packed_key(p, packing))
@@ -1168,15 +1253,29 @@ def plan_safetensors_selective_load(
                 _segment_prefix_matches(dst_k, p) for p in req_prefs
             ):
                 req_exact.add(src_k)
+        # Update required_groups so a tied destination key is satisfied by its tied source
+        updated_groups: List[Tuple[str, Tuple[str, ...]]] = []
+        for label, cands in required_groups:
+            extra = [tied_key_map[c] for c in cands if c in tied_key_map]
+            updated_groups.append((label, tuple(cands) + tuple(extra)))
+        required_groups = updated_groups
 
     index_path = os.path.join(checkpoint_dir, "model.safetensors.index.json")
     if os.path.isfile(index_path):
         with open(index_path, "rb") as fb:
             raw_index = fb.read()
-        weight_files_digest = hashlib.sha256(raw_index).hexdigest()
         weight_map: Dict[str, str] = json.loads(raw_index.decode("utf-8")).get(
             "weight_map", {}
         )
+        # Include shard file stat (size + mtime_ns) in digest so overwriting a
+        # shard with the same index JSON invalidates HostSafetensorsSliceCache!
+        h = hashlib.sha256(raw_index)
+        for sname in sorted(set(weight_map.values())):
+            spath = os.path.join(checkpoint_dir, sname)
+            if os.path.isfile(spath):
+                st_s = os.stat(spath)
+                h.update(f"|{sname}:{st_s.st_size}:{st_s.st_mtime_ns}".encode())
+        weight_files_digest = h.hexdigest()
     else:
         single = os.path.join(checkpoint_dir, "model.safetensors")
         if not os.path.isfile(single):
@@ -1200,11 +1299,29 @@ def plan_safetensors_selective_load(
             selected.append(ckpt_key)
             shard_buckets.setdefault(shard_name, []).append(ckpt_key)
 
-    if strict and (requested_keys or requested_prefixes) and not selected:
-        raise ValueError(
-            f"Tier 3 selective safetensors plan matched 0 keys in {checkpoint_dir!r} "
-            f"(requested_keys={list(requested_keys)[:5]}, requested_prefixes={list(requested_prefixes)[:5]})"
-        )
+    selected_set = set(selected)
+    if strict:
+        unresolved: List[str] = []
+        for label, cands in required_groups:
+            if not any(c in selected_set for c in cands):
+                unresolved.append(label)
+        for pref in requested_prefixes:
+            pref_cands = _expand_packed_key(pref, packing)
+            tied_srcs = [
+                src_k
+                for dst_k, src_k in (tied_key_map or {}).items()
+                if any(_segment_prefix_matches(dst_k, pc) for pc in pref_cands)
+            ]
+            if not any(
+                any(_segment_prefix_matches(sk, pc) for pc in pref_cands)
+                for sk in selected_set
+            ) and not any(ts in selected_set for ts in tied_srcs):
+                unresolved.append(pref)
+        if unresolved:
+            raise ValueError(
+                f"Tier 3 selective safetensors plan has unresolved target items in "
+                f"{checkpoint_dir!r}: {unresolved[:5]}"
+            )
 
     return SelectiveSafetensorsPlan(
         checkpoint_dir=checkpoint_dir,
