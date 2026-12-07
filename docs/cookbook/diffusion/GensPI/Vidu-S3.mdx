@@ -164,6 +164,8 @@ The B300 kernel in this comparison loads aligned tiles with TMA and computes exa
 
 The Pro backbone also uses packed W4A8 expert and dense projections. Each K128 partial dot is converted back to INT32 before accumulating across tiles. In a separate comparison on the same workloads, this reduced warm Editing Pro latency from 9.92 s to 5.49 s and Avatar Pro latency from 7.86 s to 5.05 s. All 32 responses matched their first native outputs.
 
+Mini also supports Ulysses sequence parallelism across two NVLink-connected GPUs. On two B300s, the contributor measured warm Editing Mini at 4.396 s with `exact` and 3.197 s with `lossless`. On two H200s, the corresponding times were 5.616 s and 4.520 s. These measurements used the contributor's branch before combining it with the H200 reference-preprocessing changes. [Two-GPU tests and benchmark conditions](https://github.com/mickqian/sglang/pull/20)
+
 On H200, select FlashAttention 3 with `--attention-backend fa`. [The H200 contributor](https://github.com/mickqian/sglang/pull/18) measured the next table on the reference-preprocessing path with resident weights, the native quantized checkpoint and seed 42. Editing used a 1280×720 source, and Avatar used a portrait with a 5.0-second driving clip. Pro also runs on one or two GPUs, where each GPU holds several of the four exported weight slices; one H200 peaked at about 100 GB for Avatar Pro.
 
 | Variant | Hardware | Output (W×H at 24 fps) | Warm median |
@@ -239,7 +241,7 @@ sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
   </Tab>
 </Tabs>
 
-For Pro, select `--model-variant editing-pro` or `--model-variant avatar-pro` and add `--num-gpus 4`. Pro also accepts `--num-gpus 1` or `--num-gpus 2` when the GPUs hold its weights (Editing Pro: 77 GB backbone and 8 GB refiner; Avatar Pro: 83 GB backbone and 16 GB refiner). On four RTX 5090 GPUs, add `--dit-cpu-offload true`.
+For Pro, select `--model-variant editing-pro` or `--model-variant avatar-pro`. Pro loads the four exported weight slices on one, two, or four GPUs. The original four-GPU recipe uses `--num-gpus 4`. Pro also accepts `--num-gpus 1` or `--num-gpus 2` when the GPUs hold its weights (Editing Pro: 77 GB backbone and 8 GB refiner; Avatar Pro: 83 GB backbone and 16 GB refiner). On four RTX 5090 GPUs, add `--dit-cpu-offload true`.
 
 The Mini backbone uses INT8 weights with grouped scales. Pro uses a W4A8 mixture of experts whose weights are partitioned across four ranks. Both variants load the same refiner for a given task.
 

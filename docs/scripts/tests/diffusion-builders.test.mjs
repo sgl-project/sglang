@@ -620,13 +620,19 @@ test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating
 
 test("Vidu S3 verification follows the measured GPU and variant", () => {
   const config = get("GensPI/Vidu-S3.mdx");
-  for (const hw of ["b300", "b200", "rtx5090"]) {
+  const measured = {
+    h200: { mini: [1, 2, 4], pro: [1, 2, 4] },
+    b300: { mini: [1, 2, 4], pro: [4] },
+    b200: { mini: [1], pro: [] },
+    rtx5090: { mini: [], pro: [] },
+  };
+  for (const [hw, variants] of Object.entries(measured)) {
     for (const weights of ["editing-mini", "avatar-mini", "editing-pro", "avatar-pro"]) {
-      for (const gpus of [1, 4]) {
+      const variant = weights.split("-")[1];
+      for (const gpus of [1, 2, 4]) {
         const cell = resolve(config, { hw, weights, gpus_per_node: gpus });
-        const valid = gpus === 4 || weights.endsWith("-mini");
-        const measured = hw === "b300" || (hw === "b200" && gpus === 1);
-        const expected = !valid ? "error" : measured ? "verified" : "unverified";
+        const valid = hw !== "rtx5090" || gpus === 4 || (variant === "mini" && gpus === 1);
+        const expected = !valid ? "error" : variants[variant].includes(gpus) ? "verified" : "unverified";
         assert.deepEqual(cell.builder.verification, { serve: expected, request: expected });
         assert.ok(cell.flags.includes("--revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd"));
         assert.equal(cell.flags.includes("--dit-cpu-offload true"), hw === "rtx5090");

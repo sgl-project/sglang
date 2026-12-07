@@ -36,7 +36,7 @@ export const config = {
         nodes: { min: 1, max: 1 },
         gpus_per_node: {
           min: 1, max: 4,
-          allowedValues: (s) => s.weights?.endsWith("-pro") ? (s.hw === "h200" ? [1, 2, 4] : [4]) : [1, 4],
+          allowedValues: (s) => s.hw === "rtx5090" ? (s.weights?.endsWith("-pro") ? [4] : [1, 4]) : [1, 2, 4],
         },
       },
       verifiedRecipes: [
@@ -70,7 +70,11 @@ export const config = {
         ...(s.hw === "rtx5090" ? ["--dit-cpu-offload true"] : []),
         "--attention-backend " + (s.hw === "h200" ? "fa" : "torch_sdpa"), "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
       ];
-      const verified = errors.length === 0 && (s.hw === "b300" || (s.hw === "b200" && gpus === 1) || s.hw === "h200");
+      const mini = s.weights.endsWith("-mini");
+      const verified = errors.length === 0 && (
+        s.hw === "h200" || (s.hw === "b300" && (mini || gpus === 4)) ||
+        (s.hw === "b200" && mini && gpus === 1)
+      );
       const status = errors.length ? "error" : verified ? "verified" : "unverified";
       return { match: { hw: s.hw }, nnodes: 1, verified, flags,
         builder: { topology: t, topologySummary: gpus + (gpus === 1 ? " GPU" : " GPUs") + " on one host",
