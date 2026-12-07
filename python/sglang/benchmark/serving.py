@@ -41,7 +41,7 @@ import requests
 from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
-from sglang.benchmark.datasets import DatasetRow, get_dataset
+from sglang.benchmark.datasets import DATASET_RESULT_ARG_KEYS, DatasetRow, get_dataset
 from sglang.benchmark.datasets.mooncake import get_mooncake_request_over_time
 from sglang.benchmark.goodput import (
     GOODPUT_SLO_METRICS,
@@ -1383,6 +1383,17 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
     return f
 
 
+def _dataset_specific_args(args: argparse.Namespace) -> Dict[str, Any]:
+    """Return dataset-shaping args relevant to ``args.dataset_name``.
+
+    For programmatic/manual namespaces, missing dataset-relevant fields are
+    tolerated and surfaced as ``None`` instead of raising ``AttributeError``.
+    """
+    dataset_name = getattr(args, "dataset_name", None)
+    result_keys = DATASET_RESULT_ARG_KEYS.get(dataset_name, ())
+    return {key: getattr(args, key, None) for key in result_keys}
+
+
 async def benchmark(
     backend: str,
     api_url: str,
@@ -1872,10 +1883,7 @@ async def benchmark(
             "dataset_name": args.dataset_name,
             "request_rate": "trace" if use_trace_timestamps else request_rate,
             "max_concurrency": max_concurrency,
-            "sharegpt_output_len": args.sharegpt_output_len,
-            "random_input_len": args.random_input_len,
-            "random_output_len": args.random_output_len,
-            "random_range_ratio": args.random_range_ratio,
+            **_dataset_specific_args(args),
             # Information
             "server_info": server_info,
             # Results
@@ -2620,8 +2628,8 @@ def cli_main():
         type=str,
         nargs="+",
         default=["CPU", "GPU"],
-        choices=["CPU", "GPU", "CUDA_PROFILER", "XPU", "MEM"],
-        help="Profiler activities to capture: CPU, GPU, XPU, CUDA_PROFILER, MEM "
+        choices=["CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU", "MEM"],
+        help="Profiler activities to capture: CPU, GPU, XPU, MLU, CUDA_PROFILER, MEM "
         "(MEM dumps a torch.cuda.memory snapshot, viewable at https://pytorch.org/memory_viz).",
     )
     parser.add_argument(

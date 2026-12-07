@@ -25,7 +25,10 @@ from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmSpec,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+# The input ids each drained request carries.
+INPUT_LEN = 7
 
 
 class TestWrapEncoded(CustomTestCase):
@@ -274,7 +277,8 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
     """``RustServer.drain`` must not leak a segment on any rejection path: a
     header that never decodes (the buffers are never looked at) and a request
     whose wrapping fails part-way both end with every segment unlinked and the
-    client told."""
+    client told. Admitted or rejected, each request counts as received for
+    the load snapshot, as the listener counted it as pushed."""
 
     # Reuse the shm fixture only; the inherited cases already ran above.
     test_wraps_and_slices_native_buffers = None
@@ -324,14 +328,19 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
     def _request_buffers(self, meta=None):
         features = np.arange(30, dtype=np.float32)
         return {
+            "input_ids": np.arange(INPUT_LEN, dtype=np.int64),
             "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
             "mm.meta": self.meta() if meta is None else meta,
             **self.transport(features),
         }
 
+    def assert_received_one(self, server):
+        self.assertEqual((server.received.reqs, server.received.tokens), (1, INPUT_LEN))
+
     def test_malformed_header_discards_segments(self):
         server, errors = self._server(b"\xc1", self._request_buffers())
         self.assertEqual(server.drain(8), [])
+        self.assert_received_one(server)
         self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
         self.assertFalse(any(b.released for b in self._buffers))
 
@@ -347,6 +356,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         )
         self.assertEqual(server.drain(8), [], "rejected, not handed to the scheduler")
         self.assertEqual([rid for rid, _ in errors], ["r1"])
+        self.assert_received_one(server)
         self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
         self.assertFalse(any(b.released for b in self._buffers))
 
@@ -358,6 +368,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         drained = server.drain(8)
         self.assertEqual(errors, [], msg=str(errors))
         (obj,) = drained
+        self.assert_received_one(server)
         self.assertTrue(all(b.released for b in self._buffers))
         # Still there until a receiver materializes: nothing unlinked early.
         self.assertTrue(all(segment_exists(b.name) for b in self._buffers))
@@ -393,8 +404,6 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         """An item the Python processor leaves unhashed must get the identity
         the Python frontend gives it (bind the processor namespace, then hash),
         so caches keyed by identity agree across the two servers."""
-        from types import MethodType
-
         import torch
 
         from sglang.srt.multimodal.processors.base_processor import (
@@ -405,17 +414,16 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         def unhashed_item():
             return MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(2, 3))
 
-        async def process_mm_data_async(**kwargs):
-            return MultimodalProcessorOutput(mm_items=[unhashed_item()])
+        class StubProcessor(BaseMultimodalProcessor):
+            prefer_tokenized_input = True
 
-        processor = SimpleNamespace(
-            processor_fingerprint="sha256:" + "ab" * 32,
-            prefer_tokenized_input=True,
-            process_mm_data_async=process_mm_data_async,
-        )
-        for name in ("_bind_cache_namespaces", "finalize_cache_identities"):
-            method = getattr(BaseMultimodalProcessor, name)
-            setattr(processor, name, MethodType(method, processor))
+            def __init__(self):
+                self.processor_fingerprint = "sha256:" + "ab" * 32
+
+            async def process_mm_data_async(self, **kwargs):
+                return MultimodalProcessorOutput(mm_items=[unhashed_item()])
+
+        processor = StubProcessor()
         with (
             patch(
                 "sglang.srt.managers.multimodal_processor.get_mm_processor",
@@ -437,9 +445,9 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         expected = unhashed_item()
         expected.bind_processor_fingerprint(processor.processor_fingerprint)
         expected.set_pad_value()
-        (item,) = PythonMmFallback.unwrap(
-            {"mm.feature.0": ring_words(payload)}
-        ).mm_items
+        output = PythonMmFallback.unwrap({"mm.feature.0": ring_words(payload)})
+        self.assertFalse(output.causal_media_prefix)
+        (item,) = output.mm_items
         self.assertEqual(item.identity, expected.identity)
 
     def test_python_fallback_payload_rebuilds_tensors_in_the_ring_buffer(self):
