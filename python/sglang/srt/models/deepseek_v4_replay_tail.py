@@ -21,7 +21,6 @@ import torch
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.layers.attention.deepseek_v4_backend import replay_tail_scope
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     note_rank_barrier_in_prefill_graph,
@@ -72,6 +71,23 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
+
+_in_replay_tail = False
+
+
+def in_replay_tail_graph() -> bool:
+    """True while the tail layers capture or replay a decoder tail graph."""
+    return _in_replay_tail
+
+
+@contextmanager
+def _replay_tail_scope():
+    global _in_replay_tail
+    _in_replay_tail = True
+    try:
+        yield
+    finally:
+        _in_replay_tail = False
 
 
 def scattered_dp_counts(
@@ -560,7 +576,7 @@ class DecoderReplayTail:
             saved_batch = outer.forward_batch
             outer.forward_batch = tail_batch
             try:
-                with replay_tail_scope():
+                with _replay_tail_scope():
                     yield
             finally:
                 outer.forward_batch = saved_batch
@@ -579,7 +595,7 @@ class DecoderReplayTail:
                 mha_companion_layers=layers.mha_companion_layers,
             ),
             enable_breakable_cuda_graph(),
-            replay_tail_scope(),
+            _replay_tail_scope(),
         ):
             yield
 

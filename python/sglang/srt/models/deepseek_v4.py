@@ -66,10 +66,7 @@ from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
 from sglang.srt.hf_transformers import get_rope_config
-from sglang.srt.layers.attention.deepseek_v4_backend import (
-    DSV4Metadata,
-    in_replay_tail_graph,
-)
+from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
 from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
@@ -213,6 +210,7 @@ from sglang.srt.models.deepseek_v4_platform_stage import (
 from sglang.srt.models.deepseek_v4_replay_tail import (
     DecoderReplayTail,
     bcg_tail_kv_store,
+    in_replay_tail_graph,
 )
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.models.utils import WeightsMapper
