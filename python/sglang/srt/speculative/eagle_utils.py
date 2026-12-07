@@ -200,7 +200,10 @@ def should_split_prefill_draft_extend(
         # compression ratio so the 1-token tail does not start mid-group.
         and (
             qsa_compress_ratio <= 1
-            or ((batch.seq_lens_cpu - 1) % qsa_compress_ratio == 0).all().item()
+            or all(
+                (p + e - 1) % qsa_compress_ratio == 0
+                for p, e in zip(batch.extend_prefix_lens, batch.extend_lens)
+            )
         )
     )
 

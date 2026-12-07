@@ -2275,7 +2275,12 @@ class Qwen4ExpAttentionDecoderLayer(
                     self.indexer.store_keys_only(
                         hidden_states, positions, forward_batch, indexer_metadata
                     )
-                sparse_backend.forward_kv_only(k, v, self.attn, forward_batch)
+                sparse_backend.forward_kv_only(
+                    k.view(-1, self.attn.tp_k_head_num, self.attn.head_dim),
+                    v.view(-1, self.attn.tp_v_head_num, self.attn.v_head_dim),
+                    self.attn,
+                    forward_batch,
+                )
         finally:
             get_attn_tp_context().clear_attn_inputs()
 
