@@ -186,8 +186,7 @@ class AscendRunnerCore(MoeRunnerCore):
         ):
             self._fused_int8_swiglu_limit = swiglu_limit or 0.0
 
-        # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
-        # Leave the A5 MX and existing unclipped activation paths unchanged.
+        # A3 W4A8/W8A8 checkpoints can specify a SwiGLU clipping limit.
         swiglu_limit = (
             config.swiglu_limit
             if not is_npu_arch35()
@@ -250,7 +249,7 @@ class AscendRunnerCore(MoeRunnerCore):
                 swiglu_limit is not None
                 and envs.SGLANG_NPU_MOE_SWIGLU_INT8_FUSED.get()
                 and is_npu_arch22()
-                and process_model_config().hf_config.model_type != "deepseek_v4"
+                and process_model_config().hf_config.model_type == "deepseek_v41"
             ):
                 self.activation = NPUGroupedSwigluInt8Quant(swiglu_limit)
             else:
@@ -259,7 +258,7 @@ class AscendRunnerCore(MoeRunnerCore):
                     alpha=config.gemm1_alpha,
                     limit=config.gemm1_clamp_limit,
                     swiglu_limit=swiglu_limit,
-                    # DSV4 only: clamps as min(silu(g), limit), not clip-before-SiLU.
+                    # DeepSeek V4.1 clips before SiLU. GLM and V4 clip after SiLU.
                     fused_limit=swiglu_limit is not None
                     and process_model_config().hf_config.model_type != "deepseek_v41",
                 )
