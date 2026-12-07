@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 from transformers import SiglipVisionConfig
 
-from sglang.srt.layers.activation import QuickGELU
+from sglang.srt.layers.activation import QuickGELU, get_act_fn
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
@@ -230,7 +230,7 @@ class SiglipVisionTransformer(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         qkv_backend: Optional[str] = None,
-        act_layer: Callable[[], nn.Module] = QuickGELU,
+        act_layer: Optional[Callable[[], nn.Module]] = None,
         flatten_batch: bool = True,
         use_data_parallel: bool = False,
     ) -> None:
@@ -238,6 +238,10 @@ class SiglipVisionTransformer(nn.Module):
 
         self.config = config
         embed_dim = config.hidden_size
+        if act_layer is None:
+            # SigLIP checkpoints name their MLP activation (gelu_pytorch_tanh),
+            # which QuickGELU only approximates.
+            act_layer = partial(get_act_fn, config.hidden_act)
 
         self.embeddings = SiglipVisionEmbeddings(
             config, use_data_parallel=use_data_parallel
@@ -283,7 +287,7 @@ class SiglipVisionModel(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         qkv_backend: Optional[str] = None,
-        act_layer: Callable[[], nn.Module] = QuickGELU,
+        act_layer: Optional[Callable[[], nn.Module]] = None,
         flatten_batch: bool = True,
         use_data_parallel: bool = False,
     ):
