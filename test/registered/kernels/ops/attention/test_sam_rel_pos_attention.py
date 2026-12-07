@@ -1,15 +1,17 @@
 """sam_rel_pos_attention must be as accurate as SDPA with the materialized bias."""
 
 import sys
+from unittest import mock
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.sam_rel_pos_attention import (
     can_use_sam_rel_pos_attention,
     sam_rel_pos_attention,
 )
+from sglang.kernels.selector import select_kernel
+from sglang.kernels.spec import PlatformInfo
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.sam import sam_rel_pos_attention_reference
 
@@ -34,7 +36,7 @@ def _inputs(
 @pytest.mark.parametrize(
     "batch,height,width",
     # 1024 global view, 640 and 768 crops, a 2048 view, and partial tiles.
-    [(1, 64, 64), (2, 40, 40), (6, 48, 48), (1, 128, 128), (3, 10, 13)],
+    [(1, 64, 64), (2, 40, 40), (6, 48, 48), (1, 128, 128), (3, 10, 13), (1, 5, 7)],
 )
 def test_as_accurate_as_sdpa(batch: int, height: int, width: int):
     torch.manual_seed(20261206)
@@ -52,38 +54,61 @@ def test_as_accurate_as_sdpa(batch: int, height: int, width: int):
     "make",
     [
         lambda: _inputs(dtype=torch.float16),
-        lambda: _inputs(dtype=torch.float32),
         lambda: _inputs(device="cpu"),
         lambda: _inputs(head_dim=32),
         lambda: (*_inputs()[:4], _inputs()[4][..., :-1]),
+        lambda: _inputs(batch=2**16 // HEADS + 1, height=1, width=1),
     ],
-    ids=["fp16", "fp32", "cpu", "head_dim_32", "rel_w_too_narrow"],
+    ids=["fp16", "cpu", "head_dim_32", "rel_w_too_narrow", "grid_too_large"],
 )
-def test_unsupported_inputs_take_the_sdpa_path(make):
+def test_unsupported_inputs_are_rejected(make):
     assert not can_use_sam_rel_pos_attention(*make())
 
 
+@pytest.mark.parametrize(
+    "platform,available",
+    [
+        (PlatformInfo("cuda", 8, 0), True),
+        (PlatformInfo("cuda", 7, 5), False),
+        (PlatformInfo("hip", 9, 4), False),
+        (PlatformInfo("cpu"), False),
+    ],
+    ids=["sm80", "sm75", "rocm", "cpu"],
+)
+def test_platform_gate(platform: PlatformInfo, available: bool):
+    spec = select_kernel("attention.sam_rel_pos_attention")
+    assert spec.is_available(platform) == available
+
+
 @pytest.mark.parametrize("batch,image_size", [(1, 1024), (2, 640)])
-def test_sam_encoder_matches_the_sdpa_path(batch: int, image_size: int):
-    from sglang.srt.models.deepseek_ocr import build_sam_vit_b, clear_sam_rel_pos_cache
+def test_sam_encoder_as_accurate_as_the_sdpa_path(batch: int, image_size: int):
+    from sglang.srt.models import deepseek_ocr
 
     torch.manual_seed(20261206)
-    sam = build_sam_vit_b().to("cuda", torch.bfloat16)
+    sam = deepseek_ocr.build_sam_vit_b().cuda()
     for block in sam.blocks:
         block.attn.rel_pos_h.data.normal_()
         block.attn.rel_pos_w.data.normal_()
-    clear_sam_rel_pos_cache()
-    fused = [i for i, block in enumerate(sam.blocks) if block.attn.use_fused_rel_pos]
-    assert fused == [2, 5, 8, 11]
+    deepseek_ocr.clear_sam_rel_pos_cache()
+    fused_blocks = [i for i, b in enumerate(sam.blocks) if b.attn.use_fused_rel_pos]
+    assert fused_blocks == [2, 5, 8, 11]
 
-    image = torch.randn(batch, 3, image_size, image_size, device="cuda").bfloat16()
+    image = torch.randn(batch, 3, image_size, image_size, device="cuda")
     with torch.inference_mode():
-        actual = sam(image)
-        for i in fused:
-            sam.blocks[i].attn.use_fused_rel_pos = False
-        expected = sam(image)
-    similarity = F.cosine_similarity(actual.flatten(), expected.flatten(), dim=0)
-    assert similarity.item() > 0.999
+        expected = sam(image)  # fp32 takes the SDPA path
+    sam.bfloat16()
+    spy = mock.patch.object(
+        deepseek_ocr, "sam_rel_pos_attention", wraps=sam_rel_pos_attention
+    )
+    with torch.inference_mode(), spy as calls:
+        fused = sam(image.bfloat16())
+        for block in sam.blocks:
+            block.attn.use_fused_rel_pos = False
+        sdpa = sam(image.bfloat16())
+    assert calls.call_count == len(fused_blocks)
+    error = ((fused - expected).norm() / expected.norm()).item()
+    sdpa_error = ((sdpa - expected).norm() / expected.norm()).item()
+    assert error <= 2 * sdpa_error, (error, sdpa_error)
 
 
 if __name__ == "__main__":

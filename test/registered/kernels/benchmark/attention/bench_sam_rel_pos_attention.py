@@ -42,8 +42,8 @@ def benchmark(batch: int, size: int, impl: str):
     return marker.do_bench(
         fn,
         input_args=args,
-        # q, k and v stay strided views of one qkv buffer, as in the model.
-        graph_clone_args=None,
+        # Clones keep the strides, so q, k and v stay strided like the model's.
+        graph_clone_args=(0, 1, 2, 3, 4),
         disable_log_bandwidth=True,
         flops=4 * batch * NUM_HEADS * tokens * tokens * HEAD_DIM,
     )

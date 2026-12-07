@@ -3,8 +3,9 @@
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/models/deepencoder.py#L32-L193
 # Changes: log2(e) is a tl.constexpr, the bias is scaled in fp32, the batch and
-# head offsets are int64, and the token count, head count and key width are
-# runtime arguments.
+# head offsets are int64, the token count, head count and key width are runtime
+# arguments, tl.exp2 replaces tl.math.exp2, and the launcher squeezes rel_h and
+# rel_w itself and returns a token-major output.
 """Fused SAM global attention with the decomposed relative-position bias."""
 
 import torch
@@ -143,6 +144,7 @@ def can_use_sam_rel_pos_attention(
         return False
     batch, heads, tokens, head_dim = q.shape
     key_height, key_width = rel_h.shape[3], rel_w.shape[4]
+    token_strides = [heads * head_dim] + [t.stride(2) for t in tensors]
     return (
         head_dim == _HEAD_DIM
         and k.shape == q.shape
@@ -150,7 +152,9 @@ def can_use_sam_rel_pos_attention(
         and rel_h.shape == (batch, heads, tokens, key_height, 1)
         and rel_w.shape == (batch, heads, tokens, 1, key_width)
         and key_height * key_width == tokens
+        # Grid dimension 1 and the int32 offsets within one (batch, head).
         and batch * heads < 2**16
+        and tokens * max(token_strides) < 2**31
     )
 
 
@@ -165,7 +169,9 @@ def sam_rel_pos_attention(
     """SDPA over ``[B, H, T, 64]`` inputs with the bias ``rel_h + rel_w``.
 
     ``rel_h`` is ``[B, H, T, KH, 1]`` and ``rel_w`` ``[B, H, T, 1, KW]`` with
-    ``KH * KW == T``. The ``[B, H, T, T]`` bias is never materialized.
+    ``KH * KW == T``. The ``[B, H, T, T]`` bias is never materialized. ``scale``
+    multiplies ``q @ k^T`` only; the bias is added unscaled. Serves bf16 on CUDA
+    SM80+ with head dim 64; callers gate with ``can_use_sam_rel_pos_attention``.
     """
     batch, heads, tokens, head_dim = q.shape
     rel_h = rel_h.squeeze(-1)
