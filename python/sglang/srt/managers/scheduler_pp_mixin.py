@@ -1220,6 +1220,15 @@ class SchedulerPPMixin:
     def _pp_recv_proxy_tensors(self: Scheduler) -> Optional[PPProxyTensors]:
         pp_proxy_tensors = None
         if not self.pp_group.is_first_rank:
+            # A recv posted while this stage's forward runs spins on an SM until the
+            # previous stage sends, and stalls kernels that need every SM.
+            if (
+                envs.SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD.get()
+                and self.pp_comm_stream is not None
+                and self.launch_event is not None
+            ):
+                with self.pp_comm_stream_ctx:
+                    self.device_module.current_stream().wait_event(self.launch_event)
             tensor_dict, self.pp_proxy_recv_event = self._pp_recv_typed_dict(
                 expected_kind="proxy",
                 all_gather_group=(self.attn_tp_group),
