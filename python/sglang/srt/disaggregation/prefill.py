@@ -1180,9 +1180,7 @@ class SchedulerDisaggregationPrefillMixin:
                 req.finished_len = finished_len
         return done
 
-    def _forward_done_event(
-        self: Scheduler, result: GenerationBatchResult
-    ) -> object:
+    def _forward_done_event(self: Scheduler, result: GenerationBatchResult) -> object:
         """The event the result processing waits on, or one marking the forward."""
         if result.copy_done is not None:
             return result.copy_done
