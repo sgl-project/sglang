@@ -31,7 +31,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=21, stage="base-b", runner_config="1-gpu-large")
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-large-amd")
 register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
 

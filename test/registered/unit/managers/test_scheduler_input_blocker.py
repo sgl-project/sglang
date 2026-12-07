@@ -39,7 +39,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.request_receiver import (  # noq
     UocrRequestReceiver,
 )
 
-register_cpu_ci(est_time=45, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _block():

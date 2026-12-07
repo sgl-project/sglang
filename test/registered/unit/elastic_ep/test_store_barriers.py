@@ -3,7 +3,7 @@ epoch reuse and round keying are about how counters behave under concurrent add.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 import threading
 import time

@@ -26,7 +26,7 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_cuda_ci(est_time=600, stage="extra-b", runner_config="2-gpu-gb300")
+register_cuda_ci(est_time=242, stage="extra-b", runner_config="2-gpu-gb300")
 
 MODEL = os.environ.get(
     "INKLING2_MINI_TEST_MODEL_PATH", "thinkingmachines/Inkling-2-Mini"

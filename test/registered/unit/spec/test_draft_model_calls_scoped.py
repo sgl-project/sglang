@@ -20,7 +20,7 @@ from sglang.srt.runtime_context import get_context, install_model_execution_conf
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # sglang.srt.speculative is a namespace package; locate it through a module in it.
 _SPECULATIVE = pathlib.Path(_spec_info.__file__).parent

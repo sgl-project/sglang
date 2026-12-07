@@ -10,7 +10,7 @@ from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 from sglang.srt.entrypoints.openai.serving_rerank import OpenAIServingRerank
 

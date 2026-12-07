@@ -16,7 +16,7 @@ from sglang.srt.eplb import expert_location_updater
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=75, suite="base-a-test-cpu")
+register_cpu_ci(est_time=37, suite="base-a-test-cpu")
 
 _WEIGHT_DTYPES = (
     torch.float8_e8m0fnu,

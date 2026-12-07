@@ -30,7 +30,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=120, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=150, stage="extra-b", runner_config="4-gpu-b200")
 
 EPS = 1e-6
 # CTAs per row's cluster, as the callers launch them (the ops take it explicitly)

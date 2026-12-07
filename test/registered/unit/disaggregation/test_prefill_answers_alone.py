@@ -39,7 +39,7 @@ from sglang.srt.runtime_context import get_parallel  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 from sglang.test.scheduler_test_utils import FakeReq, leaving_retirer  # noqa: E402
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 PREFILL = DisaggregationMode.PREFILL
 

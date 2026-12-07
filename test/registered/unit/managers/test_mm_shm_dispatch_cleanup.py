@@ -57,7 +57,7 @@ def _shm_transport():
 maybe_stub_sgl_kernel()
 
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=32, suite="base-a-test-cpu")
 
 
 def _request(feature, rid="request"):

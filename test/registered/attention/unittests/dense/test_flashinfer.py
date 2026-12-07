@@ -32,8 +32,8 @@ from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=39, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=33, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=34, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=31, stage="base-b", runner_config="1-gpu-large")
 
 
 @unittest.skipIf(

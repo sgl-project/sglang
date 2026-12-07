@@ -61,7 +61,7 @@ with patch.dict(
         )
 
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestMusaFlashAttentionMetadata(unittest.TestCase):
