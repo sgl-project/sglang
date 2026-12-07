@@ -170,9 +170,10 @@ class TestLMHeadOnlyRadixSharing(CustomTestCase):
         self.assertNotEqual(req_head_a.extra_key, req_other_tenant.extra_key)
 
     def test_scheduler_wires_lm_head_sharing_and_kv_events(self):
+        from sglang.srt.mem_cache.events import KvEventLoraNames
+
         sp = SamplingParams(max_new_tokens=8)
         ids = array("q", [10, 20, 30])
-        recorded = []
         lora_mgr = SimpleNamespace(
             configs={
                 "head-ptbr": _make_config(["lm_head"]),
@@ -182,28 +183,45 @@ class TestLMHeadOnlyRadixSharing(CustomTestCase):
         lora_mgr.is_lm_head_only_lora = (
             lambda lid: LoRAManager.is_lm_head_only_lora(lora_mgr, lid)
         )
+        # Preload both adapters into the real KvEventLoraNames table so we catch
+        # any fallback to _adapter_names[lora_id] on shared-cache requests.
+        kv_names = KvEventLoraNames()
+        kv_names.register(lora_id="head-ptbr", lora_name="ptbr-adapter")
+        kv_names.register(lora_id="full-code", lora_name="code-adapter")
         fake_sched = SimpleNamespace(
             tp_worker=SimpleNamespace(model_runner=SimpleNamespace(lora_manager=lora_mgr)),
             kv_events_publisher=SimpleNamespace(
                 enable_kv_cache_events=True, storage_publishes_kv_events=False
             ),
             tree_cache=SimpleNamespace(supports_prefix_sharing=lambda: True),
-            kv_event_lora_names=SimpleNamespace(
-                register=lambda req, name: recorded.append((req.rid, req.extra_key, name))
-            ),
+            kv_event_lora_names=kv_names,
         )
         fake_sched._lora_shares_kv_cache = (
             lambda lid: Scheduler._lora_shares_kv_cache(fake_sched, lid)
         )
 
         req_base = Scheduler._create_generation_req(
-            fake_sched, SimpleNamespace(), "r0", "hi", ids, sp
+            fake_sched, SimpleNamespace(), "r0", "hi", ids, sp, extra_key="tenant-a"
         )
         req_head = Scheduler._create_generation_req(
-            fake_sched, SimpleNamespace(), "r1", "hi", ids, sp, lora_id="head-ptbr"
+            fake_sched,
+            SimpleNamespace(),
+            "r1",
+            "hi",
+            ids,
+            sp,
+            lora_id="head-ptbr",
+            extra_key="tenant-a",
         )
         req_full = Scheduler._create_generation_req(
-            fake_sched, SimpleNamespace(), "r2", "hi", ids, sp, lora_id="full-code"
+            fake_sched,
+            SimpleNamespace(),
+            "r2",
+            "hi",
+            ids,
+            sp,
+            lora_id="full-code",
+            extra_key="tenant-a",
         )
 
         self.assertEqual(req_base.extra_key, req_head.extra_key)
@@ -211,15 +229,24 @@ class TestLMHeadOnlyRadixSharing(CustomTestCase):
         self.assertTrue(req_head.lora_shares_kv_cache)
         self.assertFalse(req_full.lora_shares_kv_cache)
 
+        # Shared-cache head-only LoRA must NOT pollute the base extra_key namespace
+        # even when _adapter_names has a preloaded name for its lora_id.
         Scheduler._record_kv_event_lora_name(fake_sched, req_head, "ptbr-adapter")
+        kv_names.register(req_head, None)
+        self.assertIsNone(kv_names.get(req_base.extra_key))
+        self.assertIsNone(kv_names.resolve(req_base.extra_key))
+
+        # Full LoRA still registers its distinct namespace normally.
         Scheduler._record_kv_event_lora_name(fake_sched, req_full, "code-adapter")
-        self.assertEqual(
-            recorded,
-            [
-                ("r1", req_base.extra_key, None),
-                ("r2", req_full.extra_key, "code-adapter"),
-            ],
+        self.assertEqual(kv_names.get(req_full.extra_key), "code-adapter")
+
+        # Minimal fixtures without lora_shares_kv_cache (e.g. test_storage_inventory)
+        # must remain compatible without raising AttributeError.
+        minimal_req = SimpleNamespace(
+            kv_hints=None, lora_id="full-code", extra_key="tenant-min|full-code"
         )
+        Scheduler._record_kv_event_lora_name(fake_sched, minimal_req, "code-adapter")
+        self.assertEqual(kv_names.get("tenant-min|full-code"), "code-adapter")
 
 
 if __name__ == "__main__":

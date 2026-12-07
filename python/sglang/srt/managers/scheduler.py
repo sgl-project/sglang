@@ -3667,6 +3667,10 @@ class Scheduler(
         # The default event format namespaces only named LoRA keys, so a rank
         # that binds hinted storage keys to event IDs needs the name as well,
         # as does every shard describing pages for backend-owned events.
+        # Adapters sharing base KV/Mamba state must stay in the base event
+        # namespace rather than relabeling shared base prefixes.
+        if getattr(req, "lora_shares_kv_cache", False):
+            return
         if (
             self.kv_events_publisher.enable_kv_cache_events
             or self.kv_events_publisher.storage_publishes_kv_events
@@ -3675,8 +3679,7 @@ class Scheduler(
                 and self.tree_cache.forwards_kv_hint_actions(req.kv_hints)
             )
         ) and self.tree_cache.supports_prefix_sharing():
-            event_lora_name = None if req.lora_shares_kv_cache else lora_name
-            self.kv_event_lora_names.register(req, event_lora_name)
+            self.kv_event_lora_names.register(req, lora_name)
 
     def _maybe_namespace_elastic_radix_cache(self, req: Req) -> None:
         if (
