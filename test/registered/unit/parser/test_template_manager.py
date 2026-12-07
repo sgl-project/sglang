@@ -180,6 +180,47 @@ def test_generation_prompt_guarded_default(suffix, expected):
         )
 
 
+@pytest.mark.parametrize(
+    "generation_else", ["", "{% else %}{% set enable_thinking = true %}"]
+)
+def test_missing_guard_wraps_generation_default(generation_else):
+    template = (
+        "{% if enable_thinking is not defined %}"
+        "{% if add_generation_prompt %}{% set enable_thinking = false %}"
+        + generation_else
+        + "{% endif %}{% endif %}{{ enable_thinking }}"
+    )
+    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
+        toggle_param="enable_thinking", default_enabled=False
+    )
+    rendered = jinja2.Template(template)
+    assert rendered.render(add_generation_prompt=True) == "False"
+    for override in (False, True):
+        assert rendered.render(
+            add_generation_prompt=True, enable_thinking=override
+        ) == str(override)
+
+
+@pytest.mark.parametrize(
+    "initializer", ["default(true)", "d(true, false)", "default(false, true)"]
+)
+@pytest.mark.parametrize("guard_first", [False, True])
+def test_guard_and_filter_default_precedence(initializer, guard_first):
+    guard = "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}"
+    filtered = "{% set enable_thinking = enable_thinking | " + initializer + " %}"
+    template = (
+        guard + filtered if guard_first else filtered + guard
+    ) + "{{ enable_thinking }}"
+    expected = not guard_first and initializer != "default(false, true)"
+    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
+        toggle_param="enable_thinking", default_enabled=expected
+    )
+    rendered = jinja2.Template(template)
+    assert rendered.render() == str(expected)
+    for override in (False, True):
+        assert rendered.render(enable_thinking=override) == str(override)
+
+
 def test_json_tool_example_does_not_imply_reasoning():
     """An instruct template's tool instructions do not open a reasoning channel."""
     template = (
@@ -281,7 +322,7 @@ def test_guarded_default_rejects_ambiguous_elif(template):
             "&lt;div&gt;",
         ),
         (
-            "<tool_call>\n{{ tool_call.function | tojson }}\n</tool_call>",
+            "<tool_call>{{ tool_call.function | tojson }}</tool_call>",
             "",
             "qwen3",
             "qwen",
@@ -340,11 +381,50 @@ def test_default_off_tool_format_parses_complete_call(
     call = jinja2.Template(call_template).render(
         tool_call={"function": {"name": "lookup", "arguments": {"text": "&lt;div&gt;"}}}
     )
-    normal, calls = FunctionCallParser(tools, selected).parse_non_stream(call)
+    parser = FunctionCallParser(tools, selected)
+    assert parser.has_tool_call(call)
+    normal, calls = parser.parse_non_stream(call)
     assert not normal
     assert len(calls) == 1
     assert calls[0].name == "lookup"
     assert json.loads(calls[0].parameters) == {"text": expected_text}
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+def test_compact_json_tool_call_streaming(chunk_size):
+    template = "<tool_call>{{ tool_call.function | tojson }}</tool_call>"
+    tokenizer = _DummyTokenizer([])
+    selected = detect_tool_call_parser(template, tokenizer, None, False)
+    assert selected == "qwen"
+    tools = [
+        Tool(
+            type="function",
+            function={
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                },
+            },
+        )
+    ]
+    call = jinja2.Template(template).render(
+        tool_call={"function": {"name": "lookup", "arguments": {"text": "&lt;div&gt;"}}}
+    )
+    parser = FunctionCallParser(tools, selected)
+    text, calls = [], []
+    for offset in range(0, len(call), chunk_size):
+        normal, updates = parser.parse_stream_chunk(call[offset : offset + chunk_size])
+        text.append(normal)
+        calls.extend(updates)
+    normal, updates = parser.parse_stream_end()
+    text.append(normal)
+    calls.extend(updates)
+    assert "".join(text) == ""
+    assert [call.name for call in calls if call.name] == ["lookup"]
+    assert json.loads("".join(call.parameters for call in calls)) == {
+        "text": "&lt;div&gt;"
+    }
 
 
 @pytest.mark.parametrize(

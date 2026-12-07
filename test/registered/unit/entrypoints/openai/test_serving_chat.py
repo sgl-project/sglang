@@ -4401,7 +4401,12 @@ class ServingChatTestCase(CustomTestCase):
             (False, True),
             (None, False, True),
             (False, True),
-            (("ling3", False), ("qwen3", True)),
+            (
+                ("ling3", ""),
+                ("qwen3", "generation"),
+                ("qwen3", "nested"),
+                ("poolside_v1", "filter"),
+            ),
         ):
             with self.subTest(
                 default=default,
@@ -4409,20 +4414,31 @@ class ServingChatTestCase(CustomTestCase):
                 stream_reasoning=stream_reasoning,
                 parser_case=parser_case,
             ):
-                parser_name, generation_prompt = parser_case
+                parser_name, template_case = parser_case
                 self._setup_fallback(parser_name)
+                assignment = "{%- set enable_thinking = " + str(default).lower() + " %}"
+                if template_case == "nested":
+                    assignment = (
+                        "{% if add_generation_prompt %}"
+                        + assignment
+                        + "{% else %}{% set enable_thinking = true %}{% endif %}"
+                    )
                 template = (
                     "{%- if enable_thinking is not defined %}"
-                    "{%- set enable_thinking = " + str(default).lower() + " %}"
-                    "{%- endif %}"
-                    "{{ '<think>' if enable_thinking else '<think></think>' }}"
+                    + assignment
+                    + "{%- endif %}"
                 )
-                if generation_prompt:
+                if template_case == "generation":
                     template = (
                         "{% if add_generation_prompt %}"
                         + template
                         + "{% else %}{% set enable_thinking = true %}{% endif %}"
                     )
+                elif template_case == "filter":
+                    template += (
+                        "{% set enable_thinking = enable_thinking | default(true) %}"
+                    )
+                template += "{{ '<think>' if enable_thinking else '<think></think>' }}"
                 force, config = detect_reasoning_pattern(template)
                 self.template_manager.force_reasoning = force
                 self.template_manager.reasoning_config = config

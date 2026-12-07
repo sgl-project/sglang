@@ -119,30 +119,47 @@ def _has_toggle_default_assignment(
     guarded_default = _get_guarded_toggle_default(tree, param)
     if guarded_default is not None:
         return guarded_default is default
-    for node in tree.find_all(jinja2.nodes.Filter):
-        if node.name not in ("default", "d") or node.dyn_args or node.dyn_kwargs:
-            continue
-        if not isinstance(node.node, jinja2.nodes.Name) or node.node.name != param:
-            continue
-        args = list(node.args)
-        kwargs = {kw.key: kw.value for kw in node.kwargs}
-        if not args or not isinstance(args[0], jinja2.nodes.Const):
-            continue
-        default_value = args[0].value
-        if not isinstance(default_value, bool):
-            continue
-        boolean_arg = args[1] if len(args) > 1 else kwargs.get("boolean")
-        if boolean_arg is not None and not isinstance(boolean_arg, jinja2.nodes.Const):
-            continue
-        boolean_mode = bool(boolean_arg.value) if boolean_arg is not None else False
-        if boolean_mode and default_value:
-            # default(true, true): any falsy value is replaced by True, so an
-            # explicit enable_thinking=false still renders thinking on -- the
-            # assignment is not a working toggle.
-            continue
-        if default_value is default:
-            return True
-    return False
+    return any(
+        _get_toggle_default_filter(node, param) is default
+        for node in tree.find_all(jinja2.nodes.Filter)
+    )
+
+
+def _get_toggle_default_filter(node: jinja2.nodes.Node, param: str) -> Optional[bool]:
+    if not (
+        isinstance(node, jinja2.nodes.Filter)
+        and node.name in ("default", "d")
+        and not node.dyn_args
+        and not node.dyn_kwargs
+        and isinstance(node.node, jinja2.nodes.Name)
+        and node.node.name == param
+    ):
+        return None
+    args = list(node.args)
+    kwargs = {kw.key: kw.value for kw in node.kwargs}
+    if not args or not isinstance(args[0], jinja2.nodes.Const):
+        return None
+    default_value = args[0].value
+    if not isinstance(default_value, bool):
+        return None
+    boolean_arg = args[1] if len(args) > 1 else kwargs.get("boolean")
+    if boolean_arg is not None and not isinstance(boolean_arg, jinja2.nodes.Const):
+        return None
+    boolean_mode = bool(boolean_arg.value) if boolean_arg is not None else False
+    # default(true, true) replaces an explicit False, so it is not a toggle.
+    return None if boolean_mode and default_value else default_value
+
+
+def _generation_statements(statements):
+    for node in statements:
+        if (
+            isinstance(node, jinja2.nodes.If)
+            and isinstance(node.test, jinja2.nodes.Name)
+            and node.test.name == "add_generation_prompt"
+        ):
+            yield from _generation_statements(node.body)
+        else:
+            yield node
 
 
 def _get_guarded_toggle_default(
@@ -150,7 +167,9 @@ def _get_guarded_toggle_default(
 ) -> Optional[bool]:
     assignments = []
     guards = []
-    pending = [(node, True) for node in tree.body]
+    pending = [
+        (node, True) for node in reversed(list(_generation_statements(tree.body)))
+    ]
     while pending:
         node, unconditional = pending.pop()
         if isinstance(
@@ -168,16 +187,8 @@ def _get_guarded_toggle_default(
         ):
             # These bodies cannot rebind the outer toggle.
             continue
-        if isinstance(node, jinja2.nodes.If):
-            if (
-                isinstance(node.test, jinja2.nodes.Name)
-                and node.test.name == "add_generation_prompt"
-            ):
-                # Both defaults and competing writes follow the generation path.
-                pending.extend((child, unconditional) for child in node.body)
-                continue
-            if unconditional:
-                guards.append(node)
+        if unconditional and isinstance(node, jinja2.nodes.If):
+            guards.append(node)
         if isinstance(node, (jinja2.nodes.Assign, jinja2.nodes.AssignBlock)):
             names = (
                 [node.target]
@@ -189,7 +200,10 @@ def _get_guarded_toggle_default(
             if isinstance(node, jinja2.nodes.AssignBlock):
                 # The captured value binds here; the capture body has its own scope.
                 continue
-        pending.extend((child, False) for child in node.iter_child_nodes())
+        pending.extend(
+            (child, False)
+            for child in reversed(list(_generation_statements(node.iter_child_nodes())))
+        )
     # Unrelated conditional branches cannot establish a default for every request.
     for node in guards:
         test = node.test
@@ -209,6 +223,7 @@ def _get_guarded_toggle_default(
         if missing_branch is node.else_ and node.elif_:
             # An intervening condition may intercept an undefined value.
             continue
+        missing_branch = list(_generation_statements(missing_branch))
         defaults = [
             assignment
             for assignment in assignments
@@ -224,17 +239,28 @@ def _get_guarded_toggle_default(
             and isinstance(assignment.node.value, bool)
         ):
             continue
-        # Reject conditional or competing writes, but allow an else branch to
-        # preserve the caller's value with `set param = param`.
+        # Later default filters preserve a value already bound by this guard.
+        # Source order matters: a preceding initializer would win instead.
+        assignment_index = next(
+            i for i, other in enumerate(assignments) if other is assignment
+        )
         if all(
             other is assignment
             or (
                 isinstance(other, jinja2.nodes.Assign)
                 and isinstance(other.target, jinja2.nodes.Name)
-                and isinstance(other.node, jinja2.nodes.Name)
-                and other.node.name == param
+                and (
+                    (
+                        isinstance(other.node, jinja2.nodes.Name)
+                        and other.node.name == param
+                    )
+                    or (
+                        i > assignment_index
+                        and _get_toggle_default_filter(other.node, param) is not None
+                    )
+                )
             )
-            for other in assignments
+            for i, other in enumerate(assignments)
         ):
             return assignment.node.value
     return None
