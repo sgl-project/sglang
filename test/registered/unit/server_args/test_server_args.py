@@ -2615,6 +2615,15 @@ class TestContextParallelServerArgs(CustomTestCase):
                 else:
                     handle_context_parallelism(server_args)
 
+    def test_non_positive_attn_cp_size_is_rejected(self):
+        for size in (0, -1):
+            with self.subTest(attn_cp_size=size):
+                server_args = self._new_cp_args(attn_cp_size=size)
+                with self.assertRaisesRegex(
+                    ValueError, "--attn-cp-size must be positive"
+                ):
+                    handle_context_parallelism(server_args)
+
     def test_generic_v1_cp_options_are_not_public_cli(self):
         removed_options = (
             ("--enable-prefill-context-parallel", []),
