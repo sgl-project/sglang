@@ -83,14 +83,24 @@ def _is_block_scale_fp8(proj: torch.nn.Module) -> bool:
     """Return True if proj uses block-scale fp8 quantization.
 
     Per-channel fp8 has weight_scale shape [N, 1] (one scale per output row).
-    Block-scale fp8 has weight_scale shape [N, K/block_size] (multiple columns).
+    Block-scale fp8 has weight_scale shape [N, K/block_size] (multiple columns);
+    Fp8LinearMethod stores it as an fp32 weight_scale_inv instead, and only its
+    [128, 128] blocks match the fused kernels' 128-wide activation groups.
     The fused gfx95 kernels (fused_rms_fp8_group_quant, fused_flatten_fp8_group_quant)
     are only compatible with block-scale layouts — per-channel layers must fall
     through to the plain bf16 path instead.
     """
     if not hasattr(proj, "weight") or proj.weight.dtype != torch.float8_e4m3fn:
         return False
-    weight_scale = getattr(proj, "weight_scale", None)
+    weight_scale = getattr(proj, "weight_scale_inv", None)
+    if weight_scale is not None:
+        block_size = getattr(
+            getattr(proj, "quant_method", None), "weight_block_size", None
+        )
+        if weight_scale.dtype != torch.float32 or list(block_size or ()) != [128, 128]:
+            return False
+    if weight_scale is None:
+        weight_scale = getattr(proj, "weight_scale", None)
     if weight_scale is None or weight_scale.dim() != 2:
         return False
     return weight_scale.shape[-1] > 1
@@ -207,16 +217,6 @@ def fuse_qkv_a_proj_tensors(
     return torch.cat([q_a, kv_a], dim=1 if packed_outputs_last else 0)
 
 
-def quant_blocks_shared_experts_fusion(
-    quant_config: Optional[QuantizationConfig],
-) -> bool:
-    """Whether the quantization keeps shared experts at a higher precision than
-    the routed experts, which would require shared expert fusion to be disabled.
-    """
-    can_fuse_fn = getattr(quant_config, "can_fuse_shared_expert", None)
-    return can_fuse_fn is not None and not can_fuse_fn()
-
-
 def _get_llama_4_scaling(
     original_max_position_embeddings: int, scaling_beta: float, positions: torch.Tensor
 ) -> torch.Tensor:
@@ -224,18 +224,3 @@ def _get_llama_4_scaling(
         1 + torch.floor(positions / original_max_position_embeddings)
     )
     return scaling[..., None, None]
-
-
-def tiny_router_gemm_max_tokens(
-    *, num_experts: int, hidden_size: int, weight_dtype: torch.dtype
-) -> int:
-    """Rows up to which the tiny GEMM beats cuBLAS for the router, -1 when the
-    shape or the device rules it out."""
-    if not _is_cuda or _device_sm < 90 or weight_dtype != torch.bfloat16:
-        return -1
-
-    from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
-
-    if not can_use_tiny_gemm(num_experts, hidden_size):
-        return -1
-    return 16

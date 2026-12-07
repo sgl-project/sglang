@@ -311,8 +311,8 @@ _NAMED_MOE_LAYER = re.compile(
 #
 # The restriction is deliberate, and it carries more weight now that the opt-in
 # is --enforce-shared-experts-fusion: the DeepSeek-V4 recipes pass that flag as a
-# matter of course. can_fuse_shared_expert() is also reached from
-# quant_blocks_shared_experts_fusion() in models/deepseek_common/utils.py, so
+# matter of course. can_fuse_shared_expert() is also reached from the
+# DeepSeek-family shared-expert fusion gates, so
 # without this list a DeepSeek-family Quark MXFP4 checkpoint that excludes its
 # shared-expert body would silently start quantizing it. That combination is
 # unmeasured, and DeepSeek's layer 0 is a dense MLP, so the layer-0 probe below

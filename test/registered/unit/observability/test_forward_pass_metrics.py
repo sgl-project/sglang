@@ -1,7 +1,7 @@
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import math
 import queue
@@ -14,6 +14,7 @@ from itertools import count
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+import msgspec
 import prometheus_client
 import torch
 
@@ -36,9 +37,12 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.forward_pass_metrics import (
     ForwardPassMetrics,
     FpmTiming,
+    QueuedRequestMetrics,
+    ScheduledRequestMetrics,
     TimingSegment,
     _FpmPublisherThread,
     decode,
+    encode,
     wrap_forward_with_fpm,
 )
 from sglang.srt.observability.metrics_collector import (
@@ -271,22 +275,23 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                     next_token_ids=torch.arange(24),
                     accept_lens=torch.tensor([1, 8, 3]),
                     speculative_output_stride=8,
+                    accept_lens_cpu=[1, 8, 3],
                 )
-
-                def settle_grammar(result, batch):
-                    # Mutating request state must not affect the earlier snapshot.
-                    for req in batch.reqs:
-                        req.seqlen += 20
 
                 processor = types.SimpleNamespace(
                     metrics_reporter=reporter,
                     model_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
-                    advance_grammar_fsm=settle_grammar,
                 )
-                tokens = SchedulerBatchResultProcessor._resolve_spec_v2_tokens(
-                    processor, result, batch, [True, False, False]
+                SchedulerBatchResultProcessor._settle_spec_v2_verify(
+                    processor,
+                    result,
+                    batch,
+                    [True, False, False],
+                    [[0], list(range(8, 16)), [16, 17, 18]],
                 )
-                self.assertEqual([len(ids) for ids in tokens], [1, 8, 3])
+                # Mutating request state must not affect the earlier snapshot.
+                for req in batch.reqs:
+                    req.seqlen += 20
                 self.assertEqual([req.kv.kv_committed_len for req in reqs], [1, 0, 0])
                 metrics = reporter._build_scheduled_request_metrics(batch, result)
                 self.assertEqual(metrics.num_decode_requests, 3)
@@ -419,6 +424,7 @@ class TestForwardPassMetrics(unittest.TestCase):
             prefix_lens=[],
             prefill_stats=None,
             seq_lens_cpu=[],
+            dp_step_id=None,
         )
         defaults.update(overrides)
         return types.SimpleNamespace(**defaults)
@@ -478,6 +484,45 @@ class TestForwardPassMetrics(unittest.TestCase):
         self.assertAlmostEqual(metric.wall_time, 0.023)
         self.assertEqual(metric.queued_requests.num_prefill_requests, 2)
         self.assertEqual(metric.queued_requests.sum_prefill_tokens, 384)
+
+    def test_iteration_id_is_the_step_id_of_the_processed_batch(self):
+        # The overlap loop processes step k from a copy, after step k+1's
+        # gather has renumbered the live running batch.
+        running = ScheduleBatch(reqs=[], forward_mode=ForwardMode.IDLE)
+        running.dp_step_id = 7
+        queued = running.copy()
+        running.dp_step_id = 8
+        self._emit_ready(queued)
+        self._emit_ready(self._make_batch())
+        self.assertEqual(
+            [m.iteration_id for m in self.scheduler._fpm_publisher.metrics], [7, None]
+        )
+
+    def test_iteration_id_does_not_break_consumers_of_the_previous_schema(self):
+        class PreviousSchema(msgspec.Struct, frozen=True):
+            version: int = 1
+            worker_id: str = ""
+            dp_rank: int = 0
+            counter_id: int = 0
+            wall_time: float = 0.0
+            scheduled_requests: ScheduledRequestMetrics = ScheduledRequestMetrics()
+            queued_requests: QueuedRequestMetrics = QueuedRequestMetrics()
+
+        current = ForwardPassMetrics(
+            worker_id="worker-7",
+            dp_rank=1,
+            counter_id=4,
+            wall_time=0.5,
+            scheduled_requests=ScheduledRequestMetrics(num_decode_requests=3),
+            queued_requests=QueuedRequestMetrics(num_prefill_requests=2),
+            iteration_id=9,
+        )
+        previous = msgspec.msgpack.decode(encode(current), type=PreviousSchema)
+        # Consumers match on the wire version; an added optional field keeps it.
+        self.assertEqual(previous.version, 1)
+        for field in PreviousSchema.__struct_fields__:
+            self.assertEqual(getattr(previous, field), getattr(current, field))
+        self.assertIsNone(decode(msgspec.msgpack.encode(previous)).iteration_id)
 
     def test_decode_batch_viewed_as_extend_is_reported_as_decode(self):
         """When DP attention runs a decode step as 1-token extends,
@@ -627,6 +672,7 @@ class TestForwardPassMetrics(unittest.TestCase):
                 # No unified pool: nothing keeps freed pages on the forward.
                 receiver._on_step_forward_recorded = lambda forward_done: False
                 receiver._pp_spec_relay = speculative
+                receiver.enable_unified_cache_external_linker = False
                 receiver.forward_stream_ctx = nullcontext()
                 receiver.forward_stream = Mock()
                 receiver.schedule_stream = object()
@@ -726,7 +772,9 @@ class TestFpmPublisherIdleState(unittest.TestCase):
         publisher._dp_rank = 1
         publisher._pub = Mock()
         publisher._zmq = types.SimpleNamespace(Again=RuntimeError, NOBLOCK=1)
-        dummy = ForwardPassMetrics(worker_id="worker", dp_rank=1, wall_time=0.025)
+        dummy = ForwardPassMetrics(
+            worker_id="worker", dp_rank=1, wall_time=0.025, iteration_id=5
+        )
         actions = iter(["busy", dummy, "busy", "idle", "busy", "stop"])
 
         def next_item(**kwargs):
@@ -751,6 +799,8 @@ class TestFpmPublisherIdleState(unittest.TestCase):
         self.assertEqual(len(messages), 2)
         self.assertEqual([m.wall_time for m in messages], [0.025, 0.0])
         self.assertEqual([m.counter_id for m in messages], [0, 1])
+        # A heartbeat belongs to no step.
+        self.assertEqual([m.iteration_id for m in messages], [5, None])
         self.assertTrue(
             all(m.scheduled_requests.num_decode_requests == 0 for m in messages)
         )

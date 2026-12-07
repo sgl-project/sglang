@@ -27,6 +27,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
@@ -83,17 +84,26 @@ from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
 from sglang.srt.models.deepseek_common.utils import (
-    _is_cuda,
-    _is_xpu,
-    _use_aiter,
     fuse_qkv_a_proj_tensors,
-    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
-from sglang.srt.utils import BumpAllocator, LazyValue, is_npu
+from sglang.srt.utils import (
+    BumpAllocator,
+    LazyValue,
+    is_cuda,
+    is_gfx95_supported,
+    is_hip,
+    is_npu,
+    is_xpu,
+)
 
+_is_cuda = is_cuda()
+_is_gfx95_supported = is_gfx95_supported()
+_is_hip = is_hip()
 _is_npu = is_npu()
+_is_xpu = is_xpu()
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 
 
 class Glm4MoeLiteMLP(nn.Module):
@@ -477,8 +487,6 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
         )
 
     def _detect_gfx95_quant_format(self) -> str:
-        from sglang.srt.models.deepseek_common.utils import _is_gfx95_supported
-
         if not _is_gfx95_supported:
             return ""
         weight = getattr(
@@ -726,7 +734,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None. Asked by
         the loader before any layer is built."""
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "

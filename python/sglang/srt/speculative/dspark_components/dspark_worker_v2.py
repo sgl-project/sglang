@@ -8,6 +8,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.lora.layers import unwrap_lora_layer
@@ -374,12 +375,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                 raise RuntimeError(
                     "DSpark requires the target model to expose `lm_head` with `weight`."
                 )
-            self.draft_model.attach_shared_modules(
-                embed_tokens=unwrap_lora_layer(
-                    self._resolve_target_embed_tokens(target_model)
-                ),
-                lm_head=lm_head,
-            )
+            with draft_model_scope():
+                self.draft_model.attach_shared_modules(
+                    embed_tokens=unwrap_lora_layer(
+                        self._resolve_target_embed_tokens(target_model)
+                    ),
+                    lm_head=lm_head,
+                )
         self._target_hidden_projection_enabled = False
 
         self._acceptance_estimator = self._build_acceptance_estimator()
@@ -609,7 +611,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         if self._is_pd_prefill and not self._draft_is_moe:
-            self.draft_model.prune_to_ctx_kv_injection()
+            with draft_model_scope():
+                self.draft_model.prune_to_ctx_kv_injection()
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
@@ -823,7 +826,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
         *,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> GenerationBatchResult:
@@ -846,22 +848,20 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
                 if plan.heterogeneous:
                     return self._forward_dp_spec_prefill_coordination(
-                        batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+                        batch, plan, on_publish, pp_proxy_tensors
                     )
             self._verify_planner.note_non_decode_step()
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
-        return self._forward_decode(batch, on_publish, grammar_barrier)
+        return self._forward_decode(batch, on_publish)
 
     def _forward_dp_spec_prefill_coordination(
-        self, batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+        self, batch, plan, on_publish, pp_proxy_tensors
     ):
         """Pair local prefill with peer verification after the shared draft pass."""
         if not batch.forward_mode.is_extend():
-            return self._forward_decode(
-                batch, on_publish, grammar_barrier, coordination_plan=plan
-            )
+            return self._forward_decode(batch, on_publish, coordination_plan=plan)
 
         rank = get_parallel().attn_dp_rank
         target_local_only = len(batch.global_num_tokens) == 1
@@ -1039,7 +1039,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish,
-        grammar_barrier=None,
         coordination_plan=None,
     ) -> GenerationBatchResult:
         if batch.spec_info is None:
@@ -1264,7 +1263,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
-            logits_output, host_tree=host_tree, barrier=grammar_barrier
+            logits_output,
+            host_tree=host_tree,
+            barrier=self.target_worker.sampling_barrier,
         )
         # Without a stage, adjust returns the batch's info, which would replace
         # a simulated greedy accept's stand-in.
