@@ -2189,22 +2189,15 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
             params_dict: dict,
             loaded_weight: torch.Tensor,
             shard_id: str,
-            num_experts: int,
         ):
             if name not in params_dict:
                 return False
-            param = params_dict[name]
-            weight_loader = param.weight_loader
-            # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-            for expert_id in range(num_experts):
-                curr_expert_weight = loaded_weight[expert_id]
-                weight_loader(
-                    param,
-                    curr_expert_weight,
-                    name,
-                    shard_id,
-                    expert_id,
-                )
+            FusedMoE.load_stacked_expert_weights(
+                param=params_dict[name],
+                loaded_weight=loaded_weight,
+                weight_name=name,
+                shard_id=shard_id,
+            )
             return True
 
         loaded_params: Set[str] = set()
@@ -2293,14 +2286,12 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         elif "experts.down_proj" in name:
                             # experts.down_proj contains all routed experts, excluding shared experts
@@ -2309,7 +2300,6 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                         elif self.enable_shared_expert_fusion:
                             # shared experts should be loaded to experts.w13_weight and experts.w2_weight
@@ -2758,22 +2748,15 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
             params_dict: dict,
             loaded_weight: torch.Tensor,
             shard_id: str,
-            num_experts: int,
         ):
             if name not in params_dict:
                 return False
-            param = params_dict[name]
-            weight_loader = param.weight_loader
-            # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-            for expert_id in range(num_experts):
-                curr_expert_weight = loaded_weight[expert_id]
-                weight_loader(
-                    param,
-                    curr_expert_weight,
-                    name,
-                    shard_id,
-                    expert_id,
-                )
+            FusedMoE.load_stacked_expert_weights(
+                param=params_dict[name],
+                loaded_weight=loaded_weight,
+                weight_name=name,
+                shard_id=shard_id,
+            )
             return True
 
         loaded_params: Set[str] = set()
@@ -2879,14 +2862,12 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         elif "experts.down_proj" in name:
                             # experts.down_proj contains all 512 routed experts, excluding shared experts
@@ -2895,7 +2876,6 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                         elif self.enable_shared_expert_fusion:
                             # shared experts should be loaded to experts.w13_weight and experts.w2_weight

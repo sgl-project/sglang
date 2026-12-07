@@ -542,8 +542,6 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
             ("experts.w2_weight", "experts.down_proj", 0, "w2"),
         ]
 
-        num_experts = self.config.num_experts
-
         # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
         params_dict = dict(self.named_parameters())
 
@@ -612,14 +610,12 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         else:
                             load_fused_expert_weights(
@@ -627,7 +623,6 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                     else:
                         # Skip loading extra parameters for GPTQ/modelopt models.

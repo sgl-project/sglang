@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.quantization.nvfp4_online import (
     ModelOptNvFp4OnlineFusedMoEMethod,
 )
@@ -126,6 +127,32 @@ def test_streamed_fp8_pair_owns_pending_tensor(
     torch.testing.assert_close(
         converted[0], torch.full((2, 16), 2.0, dtype=torch.bfloat16)
     )
+
+
+def test_stacked_checkpoint_tensor_is_converted_one_expert_per_call(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A checkpoint that stacks every expert in one tensor (e.g. Qwen3.5) must reach
+    this loader one 2D expert per call; _quantize_weight_nvfp4 rejects a stack."""
+    loader, converted = _loader(monkeypatch)
+    num_experts = 3
+    param = torch.nn.Parameter(torch.empty(num_experts, 4, 16), requires_grad=False)
+    param.weight_loader = loader
+    gate = torch.arange(num_experts * 2 * 16.0).view(num_experts, 2, 16)
+    gate = gate.to(torch.bfloat16)
+    up = -gate
+    for shard_id, stack in (("w1", gate), ("w3", up)):
+        FusedMoE.load_stacked_expert_weights(
+            param=param,
+            loaded_weight=stack,
+            weight_name="expert.weight",
+            shard_id=shard_id,
+        )
+    assert [weight.ndim for weight in converted] == [2] * num_experts
+    for expert_id in range(num_experts):
+        torch.testing.assert_close(
+            converted[expert_id], torch.cat([gate[expert_id], up[expert_id]])
+        )
 
 
 if __name__ == "__main__":
