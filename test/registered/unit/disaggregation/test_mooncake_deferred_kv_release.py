@@ -7,9 +7,9 @@ Only the transfer worker can send that ACK after its write has drained.
 import threading
 import unittest
 from collections import defaultdict
-from dataclasses import replace
 from unittest.mock import MagicMock
 
+import msgspec
 import numpy as np
 from test_deferred_decode_kv_release import (
     ABORT_GENERATION,
@@ -58,9 +58,9 @@ def _manager(
     return manager
 
 
-def _chunk() -> TransferKVChunk:
+def _chunk(room=ROOM) -> TransferKVChunk:
     return TransferKVChunk(
-        room=ROOM,
+        room=room,
         prefill_kv_indices=np.array([1], dtype=np.int32),
         index_slice=slice(0, 1),
         is_last_chunk=False,
@@ -237,11 +237,13 @@ class TestMooncakeAbortNotification(
         strategy = self._prepare_staging_worker(manager)
         req = next(iter(manager.transfer_infos[ROOM].values()))
         next_room = ROOM + 1
-        manager.transfer_infos[next_room] = {"peer": replace(req, room=next_room)}
+        manager.transfer_infos[next_room] = {
+            "peer": msgspec.structs.replace(req, room=next_room)
+        }
         manager.request_status[next_room] = KVPoll.Transferring
         strategy.check_ready.side_effect = [(True, 0, 0, 0, 257), (True, 0, 0, 0, 128)]
         queue = MagicMock()
-        queue.get.side_effect = [_chunk(), replace(_chunk(), room=next_room), None]
+        queue.get.side_effect = [_chunk(), _chunk(next_room), None]
         manager.transfer_worker(queue, executor=None, staging_buffer=object())
         self.assertEqual(manager.check_status(ROOM), KVPoll.Failed)
         self.assertNotEqual(manager.check_status(next_room), KVPoll.Failed)
