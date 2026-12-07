@@ -86,7 +86,9 @@ class _FastProcessorCudaPools:
                     # leave memory cached here while the retry and the
                     # scheduler run.
                     self._failed_devices.add(device)
-                if not self._num_in_use:
+                if not self._num_in_use and (
+                    self._failed_devices or self._release_timer is None
+                ):
                     self._release_due_pools()
                     if self._release_timer is None and self._idle_pools:
                         self._start_release_timer()

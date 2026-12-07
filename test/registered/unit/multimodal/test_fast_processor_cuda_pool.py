@@ -126,6 +126,19 @@ class TestFastProcessorCudaPool(CustomTestCase):
         self._call()
         self.assertEqual(len(self.created), 2)
 
+    def test_armed_timer_handles_release_after_successful_calls(self):
+        self._call()
+        pools = mixin._fast_processor_cuda_pools
+        with patch.object(
+            pools, "_release_due_pools", wraps=pools._release_due_pools
+        ) as sweep:
+            self._call()
+            sweep.assert_not_called()
+            self.now += 2
+            self._fire_timer()
+            sweep.assert_called_once_with()
+        self.assertEqual(self._live_pools(), [])
+
     def test_concurrent_calls_get_own_pools_and_block_the_release(self):
         entered, leave = threading.Event(), threading.Event()
 
