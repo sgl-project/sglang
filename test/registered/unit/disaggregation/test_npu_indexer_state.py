@@ -113,25 +113,10 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                     self.assertIsNone(mgr.dsa_index_k_dcp_entries(info))
 
     def _register(self, mgr, info, is_npu):
-        mgr._stopped, mgr._worker_threads, mgr.server_socket = False, [], None
-
-        def recv():
-            mgr._stopped = True
-            return [b"None", b"", b"", b"decode"]
-
-        with (
-            patch.object(mgr, "_make_worker_recv", return_value=recv),
-            patch(
-                "sglang.srt.disaggregation.mooncake.conn.KVArgsRegisterInfo.from_zmq",
-                return_value=info,
-            ),
-            patch(
-                "sglang.srt.disaggregation.mooncake.conn.is_npu", return_value=is_npu
-            ),
-            patch("sglang.srt.disaggregation.mooncake.conn.threading.Thread") as thread,
+        with patch(
+            "sglang.srt.disaggregation.mooncake.conn.is_npu", return_value=is_npu
         ):
-            mgr.start_prefill_thread()
-            thread.call_args.kwargs["target"]()
+            mgr._on_register(info)
 
     def test_registration_selects_npu_widths_without_changing_gpu(self):
         for is_npu, layer_ids in ((True, True), (True, False), (False, True)):
@@ -150,6 +135,7 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                 mgr._init_dcp_pack_buffers_once = Mock()
                 mgr._publish_peer_registration = Mock()
                 info = SimpleNamespace(
+                    mooncake_session_id="decode",
                     dst_dcp_size=2,
                     dst_dcp_rank=0,
                     dst_kv_layer_ids=[0, 1, 2, 3] * 2 + [7, 7] if layer_ids else [],
