@@ -9,7 +9,8 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -77,6 +78,11 @@ def _make_qwen2_mlp(dtype=torch.bfloat16):
     finally:
         torch.set_default_dtype(original_dtype)
     return _initialize_mlp_weights(mlp, dtype)
+
+
+def _forward_mode(mode):
+    """Publish a batch in ``mode``, as ModelRunner does for each forward."""
+    return get_forward().scoped(forward_batch=SimpleNamespace(forward_mode=mode))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -216,7 +222,11 @@ class TestDualGemm(CustomTestCase):
         x = torch.randn(
             (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
         )
-        with torch.inference_mode(), get_parallel().override(tp_group=object()):
+        with (
+            torch.inference_mode(),
+            get_parallel().override(tp_group=object()),
+            _forward_mode(ForwardMode.EXTEND),
+        ):
             self.assertFalse(
                 mlp.dual_gemm._quack_prefill_applies(x[:63], mlp.gate_up_proj)
             )
@@ -234,6 +244,52 @@ class TestDualGemm(CustomTestCase):
                 actual = mlp(x)
 
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2.5e-1)
+
+    def test_quack_swiglu_prefill_skips_non_extend_modes(self):
+        """A batch above the token gate takes QuACK only in an extend forward."""
+        from sglang.srt.environ import envs
+
+        execution = SimpleNamespace(
+            deterministic=SimpleNamespace(
+                enable_deterministic_inference=False, rl_on_policy_target=None
+            )
+        )
+        with (
+            envs.SGLANG_USE_QUACK_SWIGLU_GEMM.override(True),
+            envs.SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS.override(64),
+            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=execution),
+        ):
+            mlp, generator = _make_llama_mlp()
+        x = torch.randn(
+            (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        with torch.inference_mode(), get_parallel().override(tp_group=object()):
+            # No published batch, as in decode CUDA-graph capture.
+            self.assertFalse(mlp.dual_gemm._quack_prefill_applies(x, mlp.gate_up_proj))
+            for mode in (
+                ForwardMode.DECODE,
+                ForwardMode.TARGET_VERIFY,
+                ForwardMode.IDLE,
+            ):
+                with self.subTest(mode=mode.name), _forward_mode(mode):
+                    self.assertFalse(
+                        mlp.dual_gemm._quack_prefill_applies(x, mlp.gate_up_proj)
+                    )
+                    self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+            with _forward_mode(ForwardMode.DECODE):
+                gate_up, _ = mlp.gate_up_proj(x)
+                expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
+                with patch(
+                    "sglang.kernels.ops.gemm.dual_gemm_swiglu_quack_prefill",
+                    side_effect=AssertionError("QuACK prefill GEMM used in decode"),
+                ):
+                    actual = mlp(x)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+                with self.subTest(mode=mode.name), _forward_mode(mode):
+                    self.assertTrue(
+                        mlp.dual_gemm._quack_prefill_applies(x, mlp.gate_up_proj)
+                    )
 
     def test_fp8_handoff_skips_down_quantization(self):
         from sglang.srt.layers.quantization.fp8 import Fp8Config
@@ -385,6 +441,7 @@ class TestQuackSwigluSm90(CustomTestCase):
                 torch.inference_mode(),
                 get_parallel().override(tp_group=object()),
                 patch("sglang.srt.models.qwen2.get_exec", return_value=execution),
+                _forward_mode(ForwardMode.EXTEND),
             ):
                 self.assertFalse(mlp.dual_gemm.can_run(x[:63], mlp.gate_up_proj))
                 self.assertTrue(mlp.dual_gemm.can_run(x[:64], mlp.gate_up_proj))
