@@ -304,15 +304,19 @@ def _fix_v5_tokenizer_components(tokenizer, model_name_or_path, revision=None):
     if raw_pre and loaded_pre and raw_pre != loaded_pre:
         logger.info(
             "Fixing v5 tokenizer component mismatch for %s: "
-            "pre_tokenizer %s -> %s, decoder %s -> %s",
+            "pre_tokenizer %s -> %s, decoder %s -> %s, normalizer %s -> %s",
             model_name_or_path,
             loaded_pre,
             raw_pre,
             type(backend.decoder).__name__ if backend.decoder else None,
             type(raw.decoder).__name__ if raw.decoder else None,
+            type(backend.normalizer).__name__ if backend.normalizer else None,
+            type(raw.normalizer).__name__ if raw.normalizer else None,
         )
         backend.pre_tokenizer = raw.pre_tokenizer
         backend.decoder = raw.decoder
+        # The class rebuild also drops normalizer steps (XLM-R collapses runs of spaces).
+        backend.normalizer = raw.normalizer
 
 
 def _fix_v5_add_bos_eos_token(tokenizer, model_name_or_path, revision=None):
@@ -563,6 +567,10 @@ def get_tokenizer(
 
     tokenizer_name = _resolve_tokenizer_name(tokenizer_name, kwargs)
 
+    # Callers spell the revision either way; the HF loaders only read `revision`.
+    revision = kwargs.get("revision") or tokenizer_revision
+    kwargs["revision"] = revision
+
     common_kwargs = dict(
         trust_remote_code=trust_remote_code,
         tokenizer_revision=tokenizer_revision,
@@ -571,7 +579,7 @@ def get_tokenizer(
     )
 
     try:
-        if is_bare_tekken_checkpoint(tokenizer_name, tokenizer_revision):
+        if is_bare_tekken_checkpoint(tokenizer_name, revision):
             from transformers.tokenization_mistral_common import (
                 MistralCommonTokenizer,
             )
@@ -585,7 +593,7 @@ def get_tokenizer(
             )
 
             tokenizer = MistralCommonTokenizer.from_pretrained(
-                tokenizer_name, revision=tokenizer_revision
+                tokenizer_name, revision=revision
             )
         else:
             tokenizer = _auto_tokenizer_from_pretrained(
@@ -603,7 +611,7 @@ def get_tokenizer(
                     tokenizer_name, *args, **common_kwargs
                 )
 
-        return _apply_post_load_fixes(tokenizer, tokenizer_name, tokenizer_revision)
+        return _apply_post_load_fixes(tokenizer, tokenizer_name, revision)
     except Exception as e:
         if tokenizer_backend == "fastokens":
             tokenizer = _load_fastokens_over_repaired_backend(

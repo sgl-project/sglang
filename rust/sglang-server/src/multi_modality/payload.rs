@@ -33,7 +33,8 @@ pub fn resolve_media_work(
     input_ids: TokenIds,
     mm: MmData,
 ) -> Result<ResolvedMediaWork, MediaError> {
-    resolve_media_work_with_budget(input_ids, mm, sglang_mm::driver::MAX_REQUEST_BYTES)
+    let max_request_bytes = sglang_mm::driver::max_request_bytes().map_err(MediaError::Server)?;
+    resolve_media_work_with_budget(input_ids, mm, max_request_bytes)
 }
 
 fn resolve_media_work_with_budget(
@@ -47,6 +48,8 @@ fn resolve_media_work_with_budget(
         audio_data,
         prefetched,
         mm_hashes: _,
+        admission: _,
+        cancellation: _,
     } = mm;
     let mut prefetched = prefetched.into_iter();
     let budget = ByteBudget::new(max_request_bytes);
@@ -235,7 +238,10 @@ mod tests {
             image_data: vec![src("/image"), src("BQY=")],
             video_data: vec![MmItem::Ref {
                 url: "https://example.test/video".into(),
-                hints: MediaHints { fps: Some(2.0) },
+                hints: MediaHints {
+                    fps: Some(2.0),
+                    ..Default::default()
+                },
             }],
             audio_data: vec![src("Bwg=")],
             prefetched: vec![image, video],

@@ -27,6 +27,29 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PP_PREFILL_CUDA_GRAPH_MAX_TOKENS = 8192
 
 
+def finalize_prefill_token_budget(server_args: Any) -> None:
+    """Raise ``max_prefill_tokens`` to the resolved chunk size when it is smaller.
+
+    Compares with the raw input rather than an earlier resolution, so a caller
+    that later changes the chunk size can run it again to refit the budget.
+    """
+    cfg = resolving_view(server_args)
+    requested = server_args.max_prefill_tokens
+    chunk = cfg.chunked_prefill_size
+    target = requested if chunk is None or chunk <= 0 else max(chunk, requested)
+    if target == cfg.max_prefill_tokens:
+        return
+    declare_resolution(
+        server_args, "finalize_prefill_token_budget", max_prefill_tokens=target
+    )
+    if target > requested:
+        logger.info(
+            "Raising max_prefill_tokens from %d to the chunked prefill size %d.",
+            requested,
+            target,
+        )
+
+
 def handle_offload_compatibility(server_args: Any) -> None:
     """Flag-only check; re-run after the model overrides fill in the PLE default."""
     cfg = resolving_view(server_args)
@@ -102,7 +125,11 @@ def handle_gpu_memory_settings(server_args: Any):
                 decode_cuda_graph_config.max_bs = 8
         elif gpu_mem < 35 * 1024:
             # A10, 4090, 5090
-            # (chunked_prefill_size 4k, max_bs 48 if tp < 4 else 160)
+            # (chunked_prefill_size 4k, max_bs 128 if tp < 4 else 160)
+            # Same ceiling as the 35 to 60 GiB tier below (#46132). Measured on
+            # RTX 4090 with Qwen2.5 1.5B (LoRA) and Qwen2.5 7B (base and LoRA):
+            # raising 48 -> 128 adds ~0.14 GB of graph memory with KV capacity
+            # unchanged and removes eager decode fallback above bs=48 (#33483).
             # 32GB Blackwell (RTX 5090) can hold decode cuda graphs well past
             # bs=24; the previous cap forced eager decode at bs>=32 and
             # collapsed high-concurrency throughput vs vLLM.
@@ -114,12 +141,14 @@ def handle_gpu_memory_settings(server_args: Any):
                 )
             if decode_cuda_graph_config.max_bs is None:
                 if cfg.tp_size < 4:
-                    decode_cuda_graph_config.max_bs = 48
+                    decode_cuda_graph_config.max_bs = 128
                 else:
                     decode_cuda_graph_config.max_bs = 160
         elif gpu_mem < 60 * 1024:
             # A100 (40GB), L40,
-            # (chunked_prefill_size 4k, max_bs 32 if tp < 4 else 160)
+            # (chunked_prefill_size 4k, max_bs 128 if tp < 4 else 160)
+            # Measured on L40S with Qwen3 0.6B to 8B. Decode above the cap runs
+            # eager, and graphs up to bs=128 cost the 8B 1% of its KV pool.
             if cfg.chunked_prefill_size is None:
                 declare_resolution(
                     server_args,
@@ -128,7 +157,7 @@ def handle_gpu_memory_settings(server_args: Any):
                 )
             if decode_cuda_graph_config.max_bs is None:
                 if cfg.tp_size < 4:
-                    decode_cuda_graph_config.max_bs = 32
+                    decode_cuda_graph_config.max_bs = 128
                 else:
                     decode_cuda_graph_config.max_bs = 160
         elif gpu_mem < 90 * 1024:
@@ -181,13 +210,11 @@ def handle_gpu_memory_settings(server_args: Any):
         if decode_cuda_graph_config.max_bs is None:
             decode_cuda_graph_config.max_bs = 160
 
-    if (
-        decode_max_bs_is_default
-        and cfg.max_running_requests is not None
-        and decode_cuda_graph_config.max_bs is not None
-        and decode_cuda_graph_config.max_bs > cfg.max_running_requests
-    ):
-        decode_cuda_graph_config.max_bs = cfg.max_running_requests
+    # Cover every batch one DP rank can run, so the default never runs eager.
+    if decode_max_bs_is_default and cfg.max_running_requests is not None:
+        decode_cuda_graph_config.max_bs = max(
+            1, cfg.max_running_requests // cfg.attn_dp_size
+        )
 
     from sglang.srt.arg_groups.model_overrides.qwen3_vl import (
         expand_multimodal_decode_graph_to_running_limit,
