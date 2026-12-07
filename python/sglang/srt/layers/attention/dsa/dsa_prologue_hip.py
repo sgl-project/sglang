@@ -88,7 +88,7 @@ def merge_front_weights(attn) -> Optional[DsaFront]:
     Declines when LoRA is enabled: adapters wrap these modules after this runs, and the
     merged GEMM would bypass their deltas (as the fused prologue declines a LoRA-wrapped
     weights_proj)."""
-    from sglang.srt.models.utils import bind_or_assign
+    from sglang.srt.layers.utils.common import bind_or_assign
     from sglang.srt.runtime_context import get_lora
 
     if not part_enabled("gemm") or get_lora().enable_lora or get_lora().lora_paths:
