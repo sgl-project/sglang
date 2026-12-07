@@ -113,6 +113,7 @@ def _server(*drained, tp_size=1, release_error=None):
     tokenizer = SimpleNamespace(
         auto_create_handle_loop=lambda: None,
         checkpoint_lock=asyncio.Lock(),
+        checkpoint_active=False,
         is_pause=False,
         checkpoint_communicator=checkpoint_communicator,
         pause_generation=pause_generation,
@@ -186,6 +187,33 @@ class TestCheckpointManager(unittest.TestCase):
         out = _prepare(tokenizer)
         self.assertEqual(out.state, CheckpointState.PREPARED)
         self.assertEqual(calls, ["pause", "release", "release"])
+
+    def test_continue_queries_the_scheduler_only_after_a_prepare(self):
+        """The scripted runtime answers /continue_generation without stepping
+        the scheduler, so a state query before any prepare would never return."""
+        tokenizer, ranks, calls = _server(True)
+        queries = []
+        call_checkpoint = tokenizer._call_checkpoint
+
+        async def counted(req_type):
+            queries.append(req_type)
+            return await call_checkpoint(req_type)
+
+        tokenizer._call_checkpoint = counted
+
+        def continue_queries():
+            before = len(queries)
+            asyncio.run(
+                TokenizerControlMixin._refuse_continue_during_checkpoint(tokenizer)
+            )
+            return len(queries) - before
+
+        self.assertEqual(continue_queries(), 0)
+        _prepare(tokenizer)
+        with self.assertRaises(ValueError):
+            continue_queries()
+        _restore(tokenizer)
+        self.assertEqual(continue_queries(), 0)
 
     def test_undrainable_retract_is_refused_on_every_dp_rank(self):
         """A retract-paused scheduler stops advancing grammar, KV transfer and

@@ -1019,6 +1019,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._pause_continue_future: Optional[asyncio.Future] = None
         # Serializes checkpoint prepare and restore within this process.
         self.checkpoint_lock = asyncio.Lock()
+        # Whether the last checkpoint reply had a rank outside RUNNING, so
+        # continue_generation only asks the scheduler after a prepare.
+        self.checkpoint_active = False
 
         # Shrink admission gate, scoped to the slots that are leaving.
         self._elastic_shrink_pause_event = asyncio.Event()

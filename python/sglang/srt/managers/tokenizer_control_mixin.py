@@ -999,11 +999,16 @@ class TokenizerControlMixin:
             CheckpointReqInput(req_type=req_type)
         )
         # DP ranks move independently.
-        return CheckpointReqOutput.merge(results)
+        out = CheckpointReqOutput.merge(results)
+        self.checkpoint_active = out.state != CheckpointState.RUNNING
+        return out
 
     async def _refuse_continue_during_checkpoint(self: TokenizerManager) -> None:
         # Continuing while the KV cache is released would schedule requests
-        # without one.
+        # without one. A prepare issued through another tokenizer worker is
+        # not seen here.
+        if not self.checkpoint_active:
+            return
         out = await self._call_checkpoint(CheckpointReqType.STATE)
         if out.state != CheckpointState.RUNNING:
             raise ValueError("Cannot continue generation during a process checkpoint")
