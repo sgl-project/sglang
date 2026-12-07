@@ -202,7 +202,9 @@ The table gives median warm HTTP times for the Mini checkpoints with the CPU tex
 | RTX PRO 6000 Blackwell Server Edition | Editing Mini · 832×1248 · 48 frames | 5.68 s | 6.87 s |
 | RTX PRO 6000 Blackwell Server Edition | Avatar Mini · 768×1376 · 49 frames with audio | 5.41 s | 5.65 s |
 
-Keep quality, GPU topology, attention backend and encoder placement fixed when reproducing an output. The default `exact` recipe reproduced the first native MP4s on these examples. Switching to `lossless` changed the decoded pixels for both examples. Moving the text encoder to the GPU can also change the output at a fixed seed.
+On one RTX PRO 6000, select **Editing Pro** to enable DiT CPU offload. With Triton 3.8, the packed W4A8 kernels reduced warm round-trip time for 48 frames from 39.96 to 13.55 s at a repeated seed (four requests across two servers per build), and from 40.13 to 14.71 s when changing the seed (two requests per build). All 16 timed MP4s matched their same-seed pre-optimization controls.
+
+Keep quality, GPU topology, attention backend and encoder placement fixed when reproducing an output. The default `exact` recipe reproduced the first native MP4s on these examples. Switching to `lossless` changed the decoded pixels for both examples. Keep both the text and Avatar audio encoders in their default placement to reproduce the first native output. Moving the audio encoders to the GPU changed all 49 video frames on one two-second Avatar example while preserving the decoded audio.
 
 On a 32 GB RTX 5090 with memory pressure, `PYTORCH_ALLOC_CONF=expandable_segments:True` reduced peak device use for a six-second Avatar Mini job from 31,144 to 28,508 MiB. For a 30-second Avatar Mini job it increased latency from 136.0 to 162.8 s. Keep the default allocator when latency matters more.
 

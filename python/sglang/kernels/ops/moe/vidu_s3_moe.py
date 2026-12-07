@@ -12,8 +12,9 @@ from triton.language.extra.cuda import libdevice
 
 from sglang.kernels.ops.gemm.vidu_s3_w4a8 import (
     INT32_DOT_K_LIMIT,
+    _load_w4a8_tile,
     add_w4a8_tile,
-    expand_w4a8,
+    use_w4a8_storage_order,
 )
 
 
@@ -206,6 +207,7 @@ def grouped_matmul(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     EXACT_BF16_DOT: tl.constexpr = False,
+    STORAGE_ORDER: tl.constexpr = False,
 ):
     tile = tl.program_id(1 if BLOCK_M == 64 else 0)
     if tile < tl.load(TILE_OFFSETS + EXPERTS):
@@ -234,23 +236,16 @@ def grouped_matmul(
                 rows[:, None] < last_row,
                 other=0,
             )
-            byte = (k // 128) * 64 + k % 64
-            packed = tl.load(
-                WEIGHT
-                + (expert * N + columns[None, :]) * (PADDED_K // 2)
-                + byte[:, None],
-                columns[None, :] < N,
-                other=0,
-            ).to(tl.int32)
-            nibble = (packed >> (((k % 128) // 64) * 4)[:, None]) & 15
-            scale = tl.load(
-                GROUP_SCALE
-                + (expert * N + columns[None, :]) * (PADDED_K // 16)
-                + (k // 16)[:, None],
-                columns[None, :] < N,
-                other=0,
-            ).to(tl.int32)
-            b = expand_w4a8(nibble, scale, PADDED_K == BLOCK_K)
+            b = _load_w4a8_tile(
+                WEIGHT + expert * N * (PADDED_K // 2),
+                GROUP_SCALE + expert * N * (PADDED_K // 16),
+                columns,
+                k,
+                N,
+                PADDED_K,
+                PADDED_K == BLOCK_K,
+                STORAGE_ORDER,
+            )
             accumulator = add_w4a8_tile(a, b, accumulator, EXACT_BF16_DOT)
         row_scale = tl.load(ROW_SCALE + rows, rows < last_row, other=0)
         channel_scale = tl.load(
@@ -538,6 +533,7 @@ def grouped_w4a8_linear(
                 block_n,
                 128,
                 EXACT_BF16_DOT=exact_bf16_dot,
+                STORAGE_ORDER=use_w4a8_storage_order(cap),
                 num_warps=4,
                 num_stages=stages,
                 enable_fp_fusion=False,

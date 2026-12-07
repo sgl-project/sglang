@@ -639,10 +639,11 @@ test("Vidu S3 verification follows the measured GPU and variant", () => {
         const cell = resolve(config, { hw, weights, gpus_per_node: gpus });
         const valid = (hw !== "rtxpro6000" || gpus === 1) &&
           (hw !== "rtx5090" || gpus === 4 || (variant === "mini" && gpus === 1));
-        const expected = !valid ? "error" : variants[variant].includes(gpus) ? "verified" : "unverified";
+        const measuredHere = variants[variant].includes(gpus) || (hw === "rtxpro6000" && weights === "editing-pro" && gpus === 1);
+        const expected = !valid ? "error" : measuredHere ? "verified" : "unverified";
         assert.deepEqual(cell.builder.verification, { serve: expected, request: expected });
         assert.ok(cell.flags.includes("--revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd"));
-        assert.equal(cell.flags.includes("--dit-cpu-offload true"), hw === "rtx5090");
+        assert.equal(cell.flags.includes("--dit-cpu-offload true"), hw === "rtx5090" || (hw === "rtxpro6000" && variant === "pro"));
       }
     }
   }

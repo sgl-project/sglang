@@ -101,6 +101,48 @@ def add_w4a8_tile(a, b, accumulator, EXACT_BF16_DOT: tl.constexpr):
         return tl.dot(a, b, accumulator, out_dtype=tl.int32)
 
 
+def use_w4a8_storage_order(capability: tuple[int, int]) -> bool:
+    return (
+        torch.version.cuda is not None
+        and capability == (12, 0)
+        and triton.__version__.startswith("3.8.")
+    )
+
+
+@triton.jit
+def _load_w4a8_tile(
+    WEIGHT,
+    GROUP_SCALE,
+    columns,
+    k,
+    N: tl.constexpr,
+    PADDED_K: tl.constexpr,
+    SINGLE_K_TILE: tl.constexpr,
+    STORAGE_ORDER: tl.constexpr,
+):
+    # On SM120, Triton 3.8 lowers [K, N] unpacking to scalar shared-memory
+    # traffic before the MMA. Triton 3.6 already optimizes that layout.
+    if STORAGE_ORDER:
+        n, k = columns[:, None], k[None, :]
+    else:
+        n, k = columns[None, :], k[:, None]
+
+    # Each byte holds the low and high nibble planes of a K128 block.
+    byte_offset = (k // 128) * 64 + k % 64
+    packed = tl.load(
+        WEIGHT + n.to(tl.int64) * (PADDED_K // 2) + byte_offset, n < N, other=0
+    ).to(tl.int32)
+    nibble = (packed >> (((k % 128) // 64) * 4)) & 15
+    scale = tl.load(
+        GROUP_SCALE + n.to(tl.int64) * (PADDED_K // 16) + k // 16, n < N, other=0
+    ).to(tl.int32)
+    b = expand_w4a8(nibble, scale, SINGLE_K_TILE)
+    if STORAGE_ORDER:
+        return b.T
+    else:
+        return b
+
+
 @triton.jit
 def packed_matmul(
     QUANTIZED,
@@ -116,6 +158,7 @@ def packed_matmul(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     EXACT_BF16_DOT: tl.constexpr = False,
+    STORAGE_ORDER: tl.constexpr = False,
 ):
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -129,24 +172,16 @@ def packed_matmul(
             rows[:, None] < M,
             other=0,
         )
-        # One byte contains columns j and j+64 of a K128 block.
-        byte_offset = (k // 128) * 64 + k % 64
-        packed = tl.load(
-            WEIGHT
-            + columns[None, :].to(tl.int64) * (PADDED_K // 2)
-            + byte_offset[:, None],
-            columns[None, :] < N,
-            other=0,
-        ).to(tl.int32)
-        nibble = (packed >> (((k % 128) // 64) * 4)[:, None]) & 15
-        scale = tl.load(
-            GROUP_SCALE
-            + columns[None, :].to(tl.int64) * (PADDED_K // 16)
-            + (k // 16)[:, None],
-            columns[None, :] < N,
-            other=0,
-        ).to(tl.int32)
-        b = expand_w4a8(nibble, scale, PADDED_K == BLOCK_K)
+        b = _load_w4a8_tile(
+            WEIGHT,
+            GROUP_SCALE,
+            columns,
+            k,
+            N,
+            PADDED_K,
+            PADDED_K == BLOCK_K,
+            STORAGE_ORDER,
+        )
         accumulator = add_w4a8_tile(a, b, accumulator, EXACT_BF16_DOT)
 
     row_scale = tl.load(ROW_SCALE + rows, rows < M, other=0)
@@ -359,6 +394,7 @@ def packed_matmul_into(
         block_n,
         128,
         EXACT_BF16_DOT=exact_bf16_dot,
+        STORAGE_ORDER=use_w4a8_storage_order(cap),
         num_warps=4,
         num_stages=stages,
         enable_fp_fusion=False,

@@ -95,13 +95,14 @@ export const config = {
         '--model-path "${MODEL_PATH:-GensPI/Vidu-S3}"', "--revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd",
         "--model-variant " + s.weights,
         ...(gpus > 1 ? ["--num-gpus " + gpus] : []),
-        ...(s.hw === "rtx5090" ? ["--dit-cpu-offload true"] : []),
+        ...((s.hw === "rtx5090" || (s.hw === "rtxpro6000" && s.weights.endsWith("-pro"))) ? ["--dit-cpu-offload true"] : []),
         "--attention-backend " + (s.hw === "h200" ? "fa" : "torch_sdpa"), "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
       ];
       const mini = s.weights.endsWith("-mini");
       const verified = errors.length === 0 && (
         s.hw === "h200" || (s.hw === "b300" && (mini || gpus === 1 || gpus === 4)) ||
-        (["b200", "rtxpro6000", "rtx5090"].includes(s.hw) && mini && gpus === 1)
+        (["b200", "rtx5090"].includes(s.hw) && mini && gpus === 1) ||
+        (s.hw === "rtxpro6000" && gpus === 1 && (mini || s.weights === "editing-pro"))
       );
       const status = errors.length ? "error" : verified ? "verified" : "unverified";
       return { match: { hw: s.hw }, nnodes: 1, verified, flags,
