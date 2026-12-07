@@ -45,6 +45,29 @@ class TestKernelProfile(unittest.TestCase):
         self.assertEqual(b["kernel_busy_union_ns"], 9000)
         self.assertIsNone(a["dropped_records"])
 
+    def test_disjoint_and_overlapping_capture_windows_exclude_gaps(self):
+        payload = {
+            "traceEvents": [
+                {"name": "PyTorch Profiler (0)", "ph": "X", "ts": 1, "dur": 2},
+                {"name": "PyTorch Profiler (1)", "ph": "X", "ts": 6, "dur": 3},
+                {"name": "PyTorch Profiler (2)", "ph": "X", "ts": 7, "dur": 3},
+                kernel(0, 2),
+                kernel("2.5", "4.5"),
+                kernel(4, 1),
+                kernel(3, 3),
+                kernel("6.5", "1.5", stream=2),
+            ]
+        }
+        result = summarize_profile(payload)
+        self.assertEqual(result["window_start_ns"], 1000)
+        self.assertEqual(result["window_end_ns"], 10000)
+        dev = result["devices"][0]
+        self.assertEqual(dev["kernel_records"], 5)
+        self.assertEqual(dev["kernels_started_in_window"], 2)
+        self.assertEqual(dev["kernel_busy_union_ns"], 3500)
+        self.assertEqual(dev["kernel_time_sum_in_window_ns"], 4000)
+        self.assertEqual(dev["uncovered_ns"], 2500)
+
     def test_precision_and_bad_records(self):
         result = summarize_profile(
             {

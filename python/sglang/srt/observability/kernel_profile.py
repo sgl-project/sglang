@@ -13,6 +13,7 @@ import gzip
 import json
 import logging
 import zlib
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from decimal import Decimal
 
@@ -23,18 +24,20 @@ def _ns(us) -> int:
     return round(Decimal(str(us)) * 1000)
 
 
+def merge_intervals(intervals) -> list[tuple[int, int]]:
+    """Merge overlapping or adjacent intervals into sorted disjoint ranges."""
+    merged = []
+    for start, stop in sorted(intervals):
+        if not merged or start > merged[-1][1]:
+            merged.append((start, stop))
+        elif stop > merged[-1][1]:
+            merged[-1] = (merged[-1][0], stop)
+    return merged
+
+
 def interval_union_ns(intervals) -> int:
     """Length of a union, including overlap across streams on one device."""
-    end = None
-    total = 0
-    for start, stop in sorted(intervals):
-        if end is None or start > end:
-            total += stop - start
-            end = stop
-        elif stop > end:
-            total += stop - end
-            end = stop
-    return total
+    return sum(stop - start for start, stop in merge_intervals(intervals))
 
 
 # Bound work on the synchronous profiler-stop path by decompressed size.
@@ -114,38 +117,48 @@ def summarize_profile(payload: dict) -> dict:
             except (KeyError, TypeError, ValueError, ArithmeticError):
                 pass
     if windows:
-        start = min(a for a, _ in windows)
-        stop = max(b for _, b in windows)
+        capture_windows = merge_intervals(windows)
+        start = capture_windows[0][0]
+        stop = capture_windows[-1][1]
         source = "profiler_capture"
     elif records:
         start = min(a for _, _, _, a, _ in records)
         stop = max(b for _, _, _, _, b in records)
+        capture_windows = [(start, stop)]
         source = "observed_kernel_envelope"
     else:
         start = stop = 0
+        capture_windows = []
         source = "unavailable"
+
+    window_starts = [a for a, _ in capture_windows]
+    window_stops = [b for _, b in capture_windows]
+    capture_ns = sum(b - a for a, b in capture_windows)
 
     by_device = defaultdict(list)
     for _, event, device, a, b in records:
         by_device[device].append((a, b))
     devices = []
     for device, intervals in sorted(by_device.items()):
-        clipped = [
-            (max(a, start), min(b, stop))
-            for a, b in intervals
-            if a < stop and b > start
-        ]
+        clipped = []
+        started_in_window = 0
+        for a, b in intervals:
+            idx = bisect_right(window_starts, a) - 1
+            if idx >= 0 and a < window_stops[idx]:
+                started_in_window += 1
+            lo = bisect_right(window_stops, a)
+            hi = bisect_left(window_starts, b)
+            for i in range(lo, hi):
+                clipped.append((max(a, window_starts[i]), min(b, window_stops[i])))
         busy = interval_union_ns(clipped)
         devices.append(
             {
                 "device": device,
                 "kernel_records": len(intervals),
-                "kernels_started_in_window": sum(
-                    start <= a < stop for a, _ in intervals
-                ),
+                "kernels_started_in_window": started_in_window,
                 "kernel_busy_union_ns": busy,
                 "kernel_time_sum_in_window_ns": sum(b - a for a, b in clipped),
-                "uncovered_ns": stop - start - busy,
+                "uncovered_ns": capture_ns - busy,
                 "dropped_records": None,
             }
         )
