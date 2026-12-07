@@ -9,6 +9,7 @@ from typing import Tuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -43,13 +44,13 @@ def _hash_topk_triton_kernel(
         other=0.0,
     ).to(tl.float32)
 
-    softplus = tl.maximum(logit, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(logit)))
+    softplus = tl.maximum(logit, 0.0) + libdevice.log1p(tl.exp(-tl.abs(logit)))
     weight = tl.sqrt(softplus)
     weight = tl.where(routed_mask, weight, 0.0)
     routed_sum = tl.sum(weight, axis=0)
 
     shared_weight = 1.0 / routed_scaling_factor
-    final_weight = tl.where(is_shared, shared_weight, weight / routed_sum)
+    final_weight = tl.where(is_shared, shared_weight, weight / (routed_sum + 1e-20))
     shared_id = num_routed_experts + (k_off - topk_routed)
     final_id = tl.where(is_shared, shared_id, expert_id).to(tl.int32)
 

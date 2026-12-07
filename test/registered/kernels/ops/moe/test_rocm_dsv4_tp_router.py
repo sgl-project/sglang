@@ -227,6 +227,8 @@ class TestRocmDsv4TpRouter(CustomTestCase):
             input_ids = torch.randint(
                 0, vocab, (m,), device=self.dev, generator=g, dtype=torch.int64
             )
+            # log(1 + exp(x)) rounds to 0 at -20 in fp32.
+            logits[0, tid2eid[input_ids[0]].long()] = -20.0
             ref_w, ref_ids = hash_topk(
                 router_logits=logits,
                 input_ids=input_ids,
