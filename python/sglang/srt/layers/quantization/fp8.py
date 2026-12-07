@@ -13,6 +13,10 @@ import torch.nn.functional as F
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.ops.gemm.fused_a_gemm import (
+    fp8_small_m_eligible,
+    fp8_small_m_linear,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
@@ -57,8 +61,6 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.fp8_utils import (
     _deepgemm_block_fp8_supported,
-    _use_aiter_bpreshuffle_gfx95,
-    _use_aiter_gfx942,
     aiter_mxfp8_gfx1250_block_fp8_linear,
     apply_fp8_linear,
     block_fp8_scale_to_e8m0_128,
@@ -73,6 +75,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     dispatch_block_fp8_mxfp8_linear,
     dispatch_w8a8_block_fp8_linear,
     dispatch_w8a8_mxfp8_linear,
+    get_fp8_gemm_runner_backend,
     gfx1250_mxfp8_prepare_weight,
     input_to_float8,
     mxfp8_group_quantize,
@@ -87,7 +90,11 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
-from sglang.srt.layers.quantization.marlin_utils_fp8 import prepare_fp8_layer_for_marlin
+from sglang.srt.layers.quantization.marlin_utils_fp8 import (
+    check_lora_marlin_fp8_moe_layer,
+    prepare_fp8_layer_for_marlin,
+    repack_moe_fp8_layer_for_marlin,
+)
 from sglang.srt.layers.quantization.mxfp8_block_convert import (
     mxfp8_block_convert_required,
 )
@@ -122,6 +129,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_flashinfer_available,
     is_gfx95_supported,
+    is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
     is_musa,
@@ -133,6 +141,7 @@ from sglang.srt.utils import (
     print_warning_once,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
 if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearBase
@@ -150,6 +159,7 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_fp8_fnuz = is_fp8_fnuz()
+_is_gfx942_supported = is_gfx942_supported()
 _is_gfx95_supported = is_gfx95_supported()
 
 if _is_hip:
@@ -164,7 +174,9 @@ _mxfp8_to_block_fp8_required = mxfp8_block_convert_required() or get_bool_env_va
     "SGLANG_FORCE_MXFP8_BLOCK_CONVERT"
 )
 _use_hip_int4 = get_bool_env_var("SGLANG_INT4_WEIGHT") and _is_hip
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
+_use_aiter_gfx942 = _use_aiter and _is_gfx942_supported
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
@@ -333,6 +345,11 @@ class Fp8Config(QuantizationConfig):
         # TODO: torch.xpu.get_device_capability
         if self.use_mxfp8 and is_xpu():
             return 20
+        if self.use_mxfp8 and _is_cuda and get_moe_runner_backend().is_lora_marlin():
+            # SM90 support covers the MXFP8 MoE experts, which lora_marlin
+            # serves as W8A16. Dense MXFP8 layers with (1, 32) block scales
+            # are outside it: they still need an SM100 MXFP8 GEMM.
+            return 90
 
         return 100 if self.use_mxfp8 else 80
 
@@ -428,6 +445,18 @@ class Fp8Config(QuantizationConfig):
 
                 return NPUBlockFp8MoEMethod(self)
 
+            if (
+                _is_xpu
+                and not self.is_checkpoint_fp8_serialized
+                and not self.use_mxfp8
+                and not self.is_fp4_experts
+            ):
+                from sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe import (
+                    XPUOnlineFp8MoEMethod,
+                )
+
+                return XPUOnlineFp8MoEMethod(self)
+
             fp8_method = Fp8MoEMethod(self)
 
             if self.is_fp4_experts and self.dequant_fp4_to_fp8:
@@ -450,7 +479,11 @@ class Fp8Config(QuantizationConfig):
 
                 return NPUW4A8MXFP4FusedMoEMethod(prefix=prefix)
 
-            if self.is_fp4_experts and get_moe_runner_backend().is_marlin():
+            backend = get_moe_runner_backend()
+            # With lora_marlin, the LoRA MoE runner owns the expert forward.
+            if self.is_fp4_experts and (
+                backend.is_marlin() or backend.is_lora_marlin()
+            ):
                 from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
                     Mxfp4MarlinMoEMethod,
                 )
@@ -782,6 +815,8 @@ class Fp8LinearMethod(LinearMethodBase):
         )
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
+        # Per layer, not on self: a DCP q_b_proj replica shares this method.
+        layer.small_m_w8a16 = False
         if self.use_npu_block_fp8:
             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
             return
@@ -947,6 +982,45 @@ class Fp8LinearMethod(LinearMethodBase):
                     "these derived weights. Restart with "
                     "SGLANG_OPT_HOPPER_BLOCK_FP8_BF16=0 to allow online updates."
                 )
+        if (
+            _is_gfx942_supported
+            and weight.is_cuda
+            and weight.dtype == torch.float8_e4m3fnuz
+            and self.weight_block_size == [32, 32]
+            and getattr(self.quant_config, "scale_fmt", None) == "ue8m0"
+            and getattr(layer, "orig_dtype", None) == torch.bfloat16
+            and not self.use_marlin
+            and not getattr(layer, "keep_plain_weight_layout", False)
+        ):
+            from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
+
+            # Set from the config alone, so all ranks holding such layers reject
+            # together; a reload cannot re-normalize FNUZ weights.
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported for group32 FP8 "
+                "weights on gfx942: reloads cannot re-normalize FNUZ weights, "
+                "and captured CUDA graphs retain any BF16 expansions."
+            )
+            # FNUZ normalization halves the E4M3 values and doubles the scales, so the
+            # exact range above shifts by one; reject non-power-of-two scales.
+            exact_bf16_scales = (
+                (weight_scale >= 2.0**-116)
+                & (weight_scale <= 2.0**120)
+                & (torch.frexp(weight_scale)[0] == 0.5)
+            ).all()
+            # Built under batch-invariant mode too: that mode routes F.linear through
+            # its own mm/addmm, so a later-loaded draft model stays on this path.
+            if (
+                not get_fp8_gemm_runner_backend().is_triton()
+                and exact_bf16_scales.item()
+            ):
+                # Group32 FP8 GEMMs on gfx942 are K-loop bound; serve BF16 inputs from
+                # a BF16 expansion, keeping the FP8 weights for pre-quantized inputs.
+                layer.register_buffer(
+                    "_block_fp8_bf16_weight",
+                    block_quant_dequant(weight, weight_scale, [32, 32], torch.bfloat16),
+                    persistent=False,
+                )
         if self.block_fp8_as_mxfp8:
             self._prepare_block_fp8_as_mxfp8(layer)
 
@@ -1013,6 +1087,10 @@ class Fp8LinearMethod(LinearMethodBase):
             if scale_reordered is not layer.weight_scale_inv.data:
                 with torch.no_grad():
                     layer.weight_scale_inv.set_(scale_reordered)
+
+        layer.small_m_w8a16 = fp8_small_m_eligible(
+            layer=layer, weight_block_size=self.weight_block_size
+        )
 
     def _maybe_prepare_dense_mxscale(self, layer: Module) -> None:
         """SGLANG_DSV4_DENSE_MXSCALE: give a (16, 16)-preshuffled 128x128 block-fp8
@@ -1533,6 +1611,11 @@ class Fp8LinearMethod(LinearMethodBase):
                     True,  # is_vnni
                 )
 
+            if layer.small_m_w8a16 and bias is None and not isinstance(x, tuple):
+                small_m_out = fp8_small_m_linear(layer, x)
+                if small_m_out is not None:
+                    return small_m_out
+
             cached_weight = getattr(layer, "_block_fp8_bf16_weight", None)
             extra_kwargs = (
                 {"weight_bf16": cached_weight} if cached_weight is not None else {}
@@ -1762,7 +1845,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # they never call create_moe_runner, so moe_runner_config is unset.
         self._owns_moe_runner = False
         self._moe_runner_backend = None
-        if get_moe_runner_backend().is_cutlass():
+        # The configured MoE runner of the layer this method is built for.
+        self._configured_runner_backend = get_moe_runner_backend()
+        # lora_marlin: the LoRA MoE runner serves the experts W8A16 from Marlin tiles.
+        self.use_marlin = (
+            self._configured_runner_backend.is_lora_marlin()
+            and self.block_quant
+            and not self.is_fp4_expert
+        )
+        if self._configured_runner_backend.is_cutlass():
             assert cutlass_fp8_supported(), (
                 "cutlass_fp8 MoE requires CUDA 12.0+ with SM90 or CUDA 12.4+ with SM89"
             )
@@ -2104,7 +2195,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # If loading fp8 checkpoint, pass the weight loaders.
         # If loading an fp16 checkpoint, do not (we will quantize in
         #   process_weights_after_loading()
-        if quant_config.is_checkpoint_fp8_serialized:
+        # Online MXFP8 keeps them too: a weight update may deliver the experts
+        # already quantized, with their scales.
+        if quant_config.is_checkpoint_fp8_serialized or use_mxfp8:
             for weight_scale, scale_block_size in (
                 (w13_weight_scale, weight_block_size),
                 (w2_weight_scale, w2_weight_block_size),
@@ -2124,7 +2217,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     }
                 set_weight_attrs(weight_scale, scale_attrs)
 
-            if _is_hip and _use_hip_int4:
+            if quant_config.is_checkpoint_fp8_serialized and _is_hip and _use_hip_int4:
                 extra_weight_attrs.update(
                     {"quant_method": FusedMoeWeightScaleSupported.CHANNEL.value}
                 )
@@ -2165,11 +2258,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         with_bias: bool = False,
         **extra_weight_attrs,
     ):
+        if self.use_marlin:
+            check_lora_marlin_fp8_moe_layer(params_dtype, with_bias=with_bias)
+
         self.weight_block_size, self.w2_weight_block_size = self._tp_weight_block_sizes(
             layer=layer,
             hidden_size=hidden_size,
             intermediate_size_per_partition=intermediate_size_per_partition,
         )
+        if self.is_fp4_expert and get_moe_runner_backend().is_lora():
+            extra_weight_attrs["fp4_scale_dtype"] = torch.float8_e8m0fnu
         global _rocm_triton_expert_layout
         triton_layout = _block_fp8_experts_on_triton(
             block_quant=self.block_quant,
@@ -2317,7 +2415,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.intermediate_pad = padded_inter - inter_per_part
                 layer.hidden_pad = 0
                 if padded_inter != inter_per_part:
-                    pad_amount = padded_inter - inter_per_part
                     fp4_block_k = 32
 
                     # Pad w13_weight: (E, 2*inter, K_packed) → (E, 2*padded, K_packed)
@@ -2539,8 +2636,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             prepare_mxfp8_moe_weights_for_flashinfer_megamoe(layer)
             return
         elif self.use_mxfp8:
+            # A weight update may have loaded the experts already quantized.
+            is_quantized = layer.w13_weight.dtype in (
+                torch.float8_e4m3fn,
+                torch.float8_e4m3fnuz,
+            )
             self._process_mxfp8_moe_weights(
-                layer, quantize=not self.quant_config.is_checkpoint_fp8_serialized
+                layer,
+                quantize=not self.quant_config.is_checkpoint_fp8_serialized
+                and not is_quantized,
             )
             return
 
@@ -2911,6 +3015,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             elif (
                 get_moe_runner_backend().is_flashinfer_trtllm()
                 or get_moe_runner_backend().is_flashinfer_trtllm_routed()
+                # The LoRA MoE runner packs the canonical scales itself.
+                or get_moe_runner_backend().is_lora()
             ):
                 # Match FlashInfer TRT-LLM MoE test contracts:
                 # 1) quantize in canonical (non-swizzled) scale layout, and
@@ -2939,6 +3045,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             elif (
                 get_moe_runner_backend().is_flashinfer_trtllm()
                 or get_moe_runner_backend().is_flashinfer_trtllm_routed()
+                or get_moe_runner_backend().is_lora()
             ):
                 w13_q = layer.w13_weight.data
                 w2_q = layer.w2_weight.data
@@ -3014,7 +3121,65 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             layer.w13_weight.is_shuffled = True
             layer.w2_weight.is_shuffled = True
 
+    def process_weights_after_loading_online_quant(self, layer: Module) -> None:
+        # If ROCm, fp8_dtype will be float8_e4m3fnuz (MI300x HW)
+        w13_weight = torch.empty_like(layer.w13_weight.data, dtype=fp8_dtype)
+        w2_weight = torch.empty_like(layer.w2_weight.data, dtype=fp8_dtype)
+
+        # Re-initialize w13_scale because we directly quantize
+        # merged w13 weights and generate a single scaling factor.
+        layer.w13_weight_scale = torch.nn.Parameter(
+            torch.ones(
+                layer.num_local_experts,
+                dtype=torch.float32,
+                device=w13_weight.device,
+            ),
+            requires_grad=False,
+        )
+        for expert in range(layer.num_local_experts):
+            w13_weight[expert, :, :], layer.w13_weight_scale[expert] = scaled_fp8_quant(
+                layer.w13_weight.data[expert, :, :]
+            )
+            w2_weight[expert, :, :], layer.w2_weight_scale[expert] = scaled_fp8_quant(
+                layer.w2_weight.data[expert, :, :]
+            )
+        layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
+
+        if _is_hip:
+            self.process_weights_hip_scale_padding(layer)
+
+    def _process_weights_for_marlin(self, layer: Module) -> None:
+        if self.use_mxfp8 and not self.quant_config.is_checkpoint_fp8_serialized:
+            # Online MXFP8 uses the serialized checkpoint layout before repacking.
+            for name in ("w13", "w2"):
+                weight = getattr(layer, f"{name}_weight").data
+                experts, rows, k = weight.shape
+                qweight, scale = mxfp8_group_quantize(
+                    weight.reshape(-1, k).contiguous()
+                )
+                setattr(
+                    layer,
+                    f"{name}_weight",
+                    Parameter(qweight.view(experts, rows, k), requires_grad=False),
+                )
+                setattr(
+                    layer,
+                    f"{name}_weight_scale_inv",
+                    Parameter(scale.view(experts, rows, k // 32), requires_grad=False),
+                )
+        repack_moe_fp8_layer_for_marlin(
+            layer,
+            "mxfp8" if self.use_mxfp8 else "block",
+            scales="weight_scale_inv",
+            block_n=None if self.use_mxfp8 else self.weight_block_size[0],
+        )
+
     def process_weights_after_loading(self, layer: Module) -> None:
+        if self.use_marlin:
+            self._process_weights_for_marlin(layer)
+            return
+
         if _is_hip and _use_hip_int4:
             self.process_weights_hip_int4(layer)
 
@@ -3024,32 +3189,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         # If checkpoint is fp16 or bfloat16, quantize in place.
         elif not self.quant_config.is_checkpoint_fp8_serialized:
-            # If ROCm, fp8_dtype will be float8_e4m3fnuz (MI300x HW)
-            w13_weight = torch.empty_like(layer.w13_weight.data, dtype=fp8_dtype)
-            w2_weight = torch.empty_like(layer.w2_weight.data, dtype=fp8_dtype)
-
-            # Re-initialize w13_scale because we directly quantize
-            # merged w13 weights and generate a single scaling factor.
-            layer.w13_weight_scale = torch.nn.Parameter(
-                torch.ones(
-                    layer.num_local_experts,
-                    dtype=torch.float32,
-                    device=w13_weight.device,
-                ),
-                requires_grad=False,
-            )
-            for expert in range(layer.num_local_experts):
-                w13_weight[expert, :, :], layer.w13_weight_scale[expert] = (
-                    scaled_fp8_quant(layer.w13_weight.data[expert, :, :])
-                )
-                w2_weight[expert, :, :], layer.w2_weight_scale[expert] = (
-                    scaled_fp8_quant(layer.w2_weight.data[expert, :, :])
-                )
-            layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
-            layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
-
-            if _is_hip:
-                self.process_weights_hip_scale_padding(layer)
+            self.process_weights_after_loading_online_quant(layer)
 
         # If checkpoint is fp8, we need to handle that the
         # MoE kernels require single activation scale and single weight
@@ -3494,6 +3634,46 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w2_block_shape=self.w2_weight_block_size,
         )
 
+    def get_deep_gemm_quant_info(self, layer: torch.nn.Module) -> DeepGemmMoeQuantInfo:
+        w13_weight = layer.w13_weight
+        w2_weight = layer.w2_weight
+
+        if self.block_quant:
+            block_shape = self.quant_config.weight_block_size
+            w13_scale = layer.w13_weight_scale_inv
+            w2_scale = layer.w2_weight_scale_inv
+        else:
+            # Convert per-tensor quant to per-block quant by repeating scales for forward_deepgemm
+            scale_block_size = 128
+            block_shape = [scale_block_size, scale_block_size]
+            w13_scale_n = (w13_weight.shape[1] - 1) // scale_block_size + 1
+            w13_scale_k = (w13_weight.shape[2] - 1) // scale_block_size + 1
+            w13_scale = (
+                layer.w13_weight_scale.unsqueeze(1)
+                .repeat_interleave(w13_scale_n, dim=1)
+                .unsqueeze(2)
+                .repeat_interleave(w13_scale_k, dim=2)
+            )
+            w2_scale_n = (w2_weight.shape[1] - 1) // scale_block_size + 1
+            w2_scale_k = (w2_weight.shape[2] - 1) // scale_block_size + 1
+            w2_scale = (
+                layer.w2_weight_scale.unsqueeze(1)
+                .repeat_interleave(w2_scale_n, dim=1)
+                .unsqueeze(2)
+                .repeat_interleave(w2_scale_k, dim=2)
+            )
+        return DeepGemmMoeQuantInfo(
+            w13_weight=w13_weight,
+            w2_weight=w2_weight,
+            use_fp8=True,
+            w13_scale=w13_scale,
+            w2_scale=w2_scale,
+            block_shape=block_shape,
+            w2_block_shape=self.w2_weight_block_size,
+            is_fp4_experts=self.is_fp4_expert,
+            use_mxfp8=self.use_mxfp8,
+        )
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -3557,7 +3737,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         if (
             _is_xpu
-            and not get_moe_runner_backend().is_triton()
+            and not self._configured_runner_backend.is_triton()
             and (
                 self.is_fp4_expert
                 or can_use_xpu_fp8_moe(
@@ -3616,7 +3796,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             return StandardCombineInput(hidden_states=output)
 
-        if get_moe_runner_backend().is_cutlass():
+        if self._configured_runner_backend.is_cutlass():
             from sglang.srt.layers.moe.cutlass_moe import cutlass_fused_experts_fp8
 
             with use_symmetric_memory(
@@ -3680,44 +3860,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 ),
             )
         elif self.runner.runner_backend.is_deep_gemm():
-            w13_weight = layer.w13_weight
-            w2_weight = layer.w2_weight
-
-            if self.block_quant:
-                block_shape = self.quant_config.weight_block_size
-                w13_scale = layer.w13_weight_scale_inv
-                w2_scale = layer.w2_weight_scale_inv
-            else:
-                # Convert per-tensor quant to per-block quant by repeating scales for forward_deepgemm
-                scale_block_size = 128
-                block_shape = [scale_block_size, scale_block_size]
-                w13_scale_n = (w13_weight.shape[1] - 1) // scale_block_size + 1
-                w13_scale_k = (w13_weight.shape[2] - 1) // scale_block_size + 1
-                w13_scale = (
-                    layer.w13_weight_scale.unsqueeze(1)
-                    .repeat_interleave(w13_scale_n, dim=1)
-                    .unsqueeze(2)
-                    .repeat_interleave(w13_scale_k, dim=2)
-                )
-                w2_scale_n = (w2_weight.shape[1] - 1) // scale_block_size + 1
-                w2_scale_k = (w2_weight.shape[2] - 1) // scale_block_size + 1
-                w2_scale = (
-                    layer.w2_weight_scale.unsqueeze(1)
-                    .repeat_interleave(w2_scale_n, dim=1)
-                    .unsqueeze(2)
-                    .repeat_interleave(w2_scale_k, dim=2)
-                )
-            quant_info = DeepGemmMoeQuantInfo(
-                w13_weight=w13_weight,
-                w2_weight=w2_weight,
-                use_fp8=True,
-                w13_scale=w13_scale,
-                w2_scale=w2_scale,
-                block_shape=block_shape,
-                w2_block_shape=self.w2_weight_block_size,
-                is_fp4_experts=self.is_fp4_expert,
-                use_mxfp8=self.use_mxfp8,
-            )
+            quant_info = self.get_deep_gemm_quant_info(layer)
         elif (
             self.runner.runner_backend.is_flashinfer_trtllm()
             or self.runner.runner_backend.is_flashinfer_trtllm_routed()

@@ -157,7 +157,7 @@ class Schedule(msgspec.Struct):
     ] = None
     enable_priority_scheduling: A[
         bool,
-        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",
+        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof and lpm.",
     ] = False
     disable_priority_preemption: A[
         bool,
@@ -193,7 +193,7 @@ class Schedule(msgspec.Struct):
     ] = "length"
     schedule_conservativeness: A[
         float,
-        "How conservative the schedule policy is. A larger value means more conservative scheduling. Use a larger value if you see requests being retracted frequently.",
+        "How conservative the schedule policy is. A larger value means more conservative scheduling. Use a larger value if you see requests being retracted frequently. With --enable-dp-attention the value is multiplied by 0.3 at startup.",
     ] = 1.0
     page_size: A[
         Optional[int], Arg(help="The number of tokens in a page.", resolvable=True)

@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.fused_op import get_fused_op_backend
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
@@ -18,6 +17,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.layers.activation import SiluAndMul
@@ -77,7 +77,7 @@ class DenseSiluAndMulQuant:
         self.enabled = False
         self.down_proj = down_proj
         self.quant_method = down_proj.quant_method
-        self.aiter = is_hip() and envs.SGLANG_USE_AITER.get()
+        self.aiter = use_aiter()
         # Resolved on the first decode: the bpreshuffle happens at weight load.
         self.aiter_enabled = None
         # ROCm: whether down_proj's weights turned out per-tensor, without a
@@ -128,7 +128,7 @@ class DenseSiluAndMulQuant:
 
         method = self.quant_method
         return (
-            envs.SGLANG_USE_AITER.get()
+            use_aiter()
             and is_gfx95_supported()
             and get_parallel().tp_size == 1
             and type(down_proj) is RowParallelLinear

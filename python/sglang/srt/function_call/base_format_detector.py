@@ -24,6 +24,7 @@ from sglang.srt.function_call.utils import (
     _find_common_prefix,
     _is_complete_json,
     _partial_json_loads,
+    localize_root_refs,
 )
 
 logger = logging.getLogger(__name__)
@@ -472,7 +473,16 @@ class BaseFormatDetector(ABC):
         if not structural_tag_name or get_model_structural_tag is None:
             return None
 
-        converted_tools = [tool.model_dump() for tool in tools or []]
+        converted_tools = []
+        for tool in tools or []:
+            dumped = tool.model_dump()
+            function = dumped.get("function")
+            if isinstance(function, dict) and isinstance(
+                function.get("parameters"), dict
+            ):
+                parameters = function["parameters"]
+                function["parameters"] = localize_root_refs(parameters, parameters)
+            converted_tools.append(dumped)
         converted_tool_choice = (
             tool_choice.model_dump()
             if isinstance(tool_choice, ToolChoice)

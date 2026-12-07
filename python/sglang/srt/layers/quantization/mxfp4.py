@@ -64,6 +64,7 @@ from sglang.srt.utils import (
     round_up,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
 
 # Serialized MXFP4 scales use raw UE8M0 bytes. Keep fresh parameters valid for
@@ -205,7 +206,7 @@ _is_cpu = is_cpu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_sail = is_sail()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _aiter_k3_opt = _use_aiter and get_bool_env_var("SGLANG_AITER_K3_OPT")
 _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -757,7 +758,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 and not get_platform().is_sm120
             ):
                 raise RuntimeError("MXFP4 Marlin requires SM90+.")
-            if not check_moe_marlin_supports_layer(layer, 32, allow_tile_padding=True):
+            # On CUDA, create_weights always registers a w13 bias (zeros when
+            # the checkpoint has none), and the Marlin path passes it on.
+            if not check_moe_marlin_supports_layer(
+                layer, 32, allow_tile_padding=True, has_w13_bias=True
+            ):
                 raise RuntimeError(
                     "Current MXFP4 MoE layer is not supported by Marlin."
                 )

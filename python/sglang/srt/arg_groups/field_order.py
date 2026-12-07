@@ -608,5 +608,6 @@ POSITIONAL_FIELD_ORDER = (
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
     "prefill_chunk_share_min_tokens",
+    "disaggregation_decode_radix_cache_prompt_only",
 )
 # fmt: on

@@ -29,6 +29,9 @@ from sglang.srt.multimodal.cache import (
     PreprocessFingerprintProvider,
     build_processor_fingerprint,
 )
+from sglang.srt.multimodal.cache.prefix_identity import (
+    supports_causal_media_architectures,
+)
 from sglang.srt.multimodal.media_budget import clear_inherited_media_budget
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
@@ -47,6 +50,7 @@ from sglang.srt.multimodal.serving_preprocessing import (
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
     resolve_hf_image_token_counts,
+    retry_on_cpu_after_gpu_oom,
 )
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
@@ -227,10 +231,12 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
 
 
 class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+    causal_media_prefix_models = ()
+    causal_media_prefix_modalities = (Modality.IMAGE,)
     models = []
     # Redo preprocessing on CPU when the GPU runs out of memory (the tokenizer
-    # process shares its GPU with the scheduler).
-    retry_on_cpu_after_gpu_oom = False
+    # process shares its GPU with the scheduler); the other outcome is a 500.
+    retry_on_cpu_after_gpu_oom = True
     prefer_tokenized_input = False
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
@@ -387,6 +393,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 f"{type(self._processor).__qualname__}"
             ),
             "gpu_image_decode": self.gpu_image_decode,
+            "apply_exif_orientation": self.apply_exif_orientation,
             "image_processor_backend": self.image_processor_backend,
             "feature_transport": self._feature_transport.mm_feature_transport,
             "image_config": self.image_config,
@@ -730,21 +737,16 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             if bos and input_text.startswith(bos):
                 kwargs.setdefault("add_special_tokens", False)
 
-        try:
-            return self._call_processor(processor, input_text, processor_device, kwargs)
-        except torch.cuda.OutOfMemoryError:
-            if not self.retry_on_cpu_after_gpu_oom or kwargs.get("device") in (
-                None,
-                "cpu",
-            ):
-                raise
-            logger.warning(
-                "Multimodal preprocessing ran out of GPU memory on %s; retrying on CPU",
-                kwargs["device"],
-            )
-            torch.cuda.empty_cache()
-            kwargs["device"] = "cpu"
-            return self._call_processor(processor, input_text, "cpu", kwargs)
+        return retry_on_cpu_after_gpu_oom(
+            lambda: self._call_processor(
+                processor, input_text, processor_device, kwargs
+            ),
+            lambda: self._call_processor(
+                processor, input_text, "cpu", {**kwargs, "device": "cpu"}
+            ),
+            device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            what=f"Multimodal preprocessing of {len(images) if images else 0} image(s)",
+        )
 
     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
         with self._temporary_fast_processor_cuda_pool(processor_device):
@@ -1574,8 +1576,21 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             changed |= item.bind_processor_fingerprint(self.processor_fingerprint)
         return changed
 
+    @property
+    def supports_causal_media_prefix(self) -> bool:
+        if not self.causal_media_prefix_models:
+            return False
+        return supports_causal_media_architectures(
+            getattr(self.hf_config, "architectures", None),
+            processor_models=self.causal_media_prefix_models,
+        )
+
     def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
         """Common frontend boundary, including model-specific processor paths."""
+        output.causal_media_prefix = self.supports_causal_media_prefix and all(
+            item.modality in self.causal_media_prefix_modalities
+            for item in output.mm_items
+        )
         if (
             self._bind_cache_namespaces(output.mm_items)
             and output.padded_input_ids is not None
