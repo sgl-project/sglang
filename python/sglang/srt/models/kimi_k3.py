@@ -105,7 +105,7 @@ from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.layers.utils.common import add_prefix, bind_or_assign, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -137,13 +137,12 @@ from sglang.srt.models.kimi_k3_vl import (
     KimiK3VisionTower,
 )
 from sglang.srt.models.transformers import maybe_prefix
-from sglang.srt.models.utils import WeightsMapper, bind_or_assign
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
-    fill_transparent_bg,
-    normalization_tensors,
-    to_chw_uint8,
+    composite_transparent_bg,
+    k3_source_hwc,
 )
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.modality import Modality
@@ -160,6 +159,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sail
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
 
@@ -995,7 +995,7 @@ class KimiK3MoE(nn.Module):
         bf16 in _forward_fused, which is bit-identical to the bf16 front."""
         return (
             # gfx950 AITER: a bf16 front would also round the fp32 correction bias
-            (not _is_hip or (_is_gfx95 and get_bool_env_var("SGLANG_USE_AITER")))
+            (not _is_hip or (_is_gfx95 and use_aiter()))
             and self._eligible_for_fused_front
             and self._front_w.dtype == torch.bfloat16
         )
@@ -4444,6 +4444,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     }
     encoder_media_processor_config = EncoderMediaProcessorConfig(
         image_decode_mode="nvjpeg_fancy",
+        apply_exif_orientation=False,
         preserve_media_metadata=True,
     )
 
@@ -4644,23 +4645,14 @@ class KimiK3ForConditionalGeneration(nn.Module):
                     item.reconstruct(device_index)
                 selected_items.append(item)
 
-            locally_preprocessed = [
-                item.model_specific_data.get(LOCAL_PREPROCESSED_KEY, False)
-                for item in selected_items
-            ]
-            if any(locally_preprocessed):
-                if not all(locally_preprocessed):
-                    raise ValueError(
-                        "Kimi-K3 cannot mix local preprocessed and deferred images"
-                    )
-                return materialize_multimodal_features(
-                    [item.feature for item in selected_items],
-                    device=device,
-                    dtype=target_dtype,
-                )
-
+            # A partial cache hit re-balances vision DP, so this rank can get raw
+            # images next to ones it already preprocessed; those are ready as is.
             deferred = [
-                item.model_specific_data.get(DEFERRED_PREPROCESSING_KEY)
+                (
+                    None
+                    if item.model_specific_data.get(LOCAL_PREPROCESSED_KEY, False)
+                    else item.model_specific_data.get(DEFERRED_PREPROCESSING_KEY)
+                )
                 for item in selected_items
             ]
             if any(config is not None for config in deferred):
@@ -4688,20 +4680,16 @@ class KimiK3ForConditionalGeneration(nn.Module):
                             _gpu_preprocess_images,
                         )
 
-                        image_scale, image_bias = normalization_tensors(
-                            first_config.image_mean,
-                            first_config.image_std,
-                            device,
-                        )
                         pixel_values, produced_grids = _gpu_preprocess_images(
                             [item.feature for item in group_items],
                             [config.resize_config for config in group_configs],
-                            image_scale,
-                            image_bias,
-                            self.vision_tower.patch_size,
-                            to_chw=lambda image: to_chw_uint8(image, device=device),
-                            post_resize=lambda x: fill_transparent_bg(
-                                x, first_config.transparent_bg_config
+                            image_mean=first_config.image_mean,
+                            image_std=first_config.image_std,
+                            patch_size=self.vision_tower.patch_size,
+                            device=device,
+                            to_hwc=k3_source_hwc,
+                            composite=lambda rgba: composite_transparent_bg(
+                                rgba, first_config.transparent_bg_config
                             ),
                         )
                         expected_grids = grid_thws_host[global_indices]

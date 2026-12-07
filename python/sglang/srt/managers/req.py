@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import logging
 import re
 import weakref
@@ -31,6 +32,11 @@ import torch
 
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.base import BaseKVSender
+from sglang.srt.disaggregation.kv_events import (
+    _encode_bidir_extra_key,
+    _escape_causal_extra_key,
+    _unescape_causal_extra_key,
+)
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
@@ -361,6 +367,8 @@ class Req(ReqDllmMixin):
         session_id: Optional[str] = None,
         cache_salt: Optional[str] = None,
         filler_seed: Optional[int] = None,
+        *,
+        bidir_prefix_len: int = -1,
     ):
         # Input and output info
         self.rid = rid
@@ -394,6 +402,7 @@ class Req(ReqDllmMixin):
         self.positional_embed_overrides = positional_embed_overrides
         self.multi_item_delimiter_indices = multi_item_delimiter_indices
         self.token_indices_to_pool = token_indices_to_pool
+        self.bidir_prefix_len = bidir_prefix_len
         self.decision_layout = decision_layout
 
         # For req-level memory management
@@ -455,6 +464,17 @@ class Req(ReqDllmMixin):
             extra_key = (
                 extra_key or ""
             ) + lora_id  # lora_id is concatenated to the extra key
+
+        if bidir_prefix_len >= 0:
+            # State KV depends on the whole state block, so states never share radix nodes.
+            state_hash = hashlib.sha256(
+                array("q", origin_input_ids[:bidir_prefix_len]).tobytes()
+            ).hexdigest()
+            extra_key = _encode_bidir_extra_key(
+                state_hash=state_hash, caller_key=extra_key
+            )
+        else:
+            extra_key = _escape_causal_extra_key(extra_key)
 
         self.extra_key = extra_key
         self._user_cache_salt = cache_salt or None
@@ -815,6 +835,8 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs is None
             and self.input_embeds is None
             and self.positional_embed_overrides is None
+            # The replayed payload has no block boundaries, so its KV would be causal.
+            and self.bidir_prefix_len < 0
         )
 
     @property
@@ -1203,6 +1225,9 @@ class Req(ReqDllmMixin):
             max_prefix_len = min(max_prefix_len, self.dllm_block_offset)
         if self.return_logprob and self.logprob_start_len >= 0:
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
+        if self.bidir_prefix_len >= 0:
+            # Question tokens attend to each other; only the state block is reusable.
+            max_prefix_len = min(max_prefix_len, self.bidir_prefix_len)
         if self.is_dllm():
             # Appended masks and a partial prompt/output block are not reusable
             # KV: bidirectional attention depends on the rest of that block.
@@ -1618,7 +1643,7 @@ class Req(ReqDllmMixin):
             "bootstrap_port": self.bootstrap_port,
             "bootstrap_room": self.bootstrap_room,
             "priority": self.priority,
-            "extra_key": self.extra_key,
+            "extra_key": _unescape_causal_extra_key(self.extra_key),
             "cache_salt": self.cache_salt,
             "routing_key": self.routing_key,
             "routed_dp_rank": self.disagg_prefill_dp_rank,
@@ -1669,6 +1694,13 @@ class Req(ReqDllmMixin):
         self.origin_input_ids = array(
             "q", [0]
         )  # set it to one token to skip the long prefill
+        # The boundary indexed the dropped prompt, so the one-token stub runs
+        # causally under the caller key.
+        if self.bidir_prefix_len >= 0:
+            self.extra_key = _escape_causal_extra_key(
+                self.extra_key.split("|", 2)[2] or None
+            )
+        self.bidir_prefix_len = -1
         self.return_logprob = False
         self.logprob_start_len = -1
         self.routed_experts_start_len = 0
