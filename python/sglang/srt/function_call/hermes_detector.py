@@ -167,7 +167,12 @@ class HermesDetector(BaseFormatDetector):
 
         bot_pos = current_text.find(self.bot_token)
         if bot_pos > 0:
-            normal_text = current_text[:bot_pos].replace(self.eot_token, "")
+            # The tail of a split </tool_call> sits in front of this call.
+            # Clean it with the parked prefix, then release any remainder:
+            # the next character is "<", so a leftover prefix cannot be a closer.
+            normal_text = self._clean_normal_text(current_text[:bot_pos])
+            normal_text += self._normal_text_buffer
+            self._normal_text_buffer = ""
             self._buffer = current_text[bot_pos:]
             return StreamingParseResult(normal_text=normal_text)
 

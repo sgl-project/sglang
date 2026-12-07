@@ -3,6 +3,7 @@
 import json
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.hermes_detector import HermesDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -323,6 +324,102 @@ class TestHermesDetector(CustomTestCase):
         full_params = "".join(c.parameters for c in all_calls if c.parameters)
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Tokyo")
+
+    def test_streaming_split_closer_before_next_call(self):
+        """A closer split before the next call is not content.
+
+        ``</tool_call>`` may break as ``</tool`` then ``_call><tool_call>...``.
+        The parked prefix and the tail must be stripped together.
+        """
+        chunks = [
+            "Sure. ",
+            '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}',
+            "</tool",
+            '_call><tool_call>{"name": "search", "arguments": {"query": "news"}}',
+            "</tool_call>",
+        ]
+        normal, calls = self._parse_stream_chunks(chunks)
+        self.assertEqual(normal, "Sure. ")
+        self.assertEqual(
+            calls,
+            [
+                ("get_weather", {"city": "Paris"}),
+                ("search", {"query": "news"}),
+            ],
+        )
+
+    def test_streaming_closer_split_at_other_positions(self):
+        """Other breaks of ``</tool_call>`` are stripped the same way."""
+        weather = '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}'
+        search_tail = '<tool_call>{"name": "search", "arguments": {"query": "news"}}'
+        expected = [
+            ("get_weather", {"city": "Paris"}),
+            ("search", {"query": "news"}),
+        ]
+        splits = {
+            "lt": ("<", "/tool_call>" + search_tail),
+            "tool-c": ("</tool_c", "all>" + search_tail),
+            "after-note": ("Note </tool", "_call>" + search_tail),
+        }
+        for name, (left, right) in splits.items():
+            with self.subTest(split=name):
+                normal, calls = self._parse_stream_chunks(
+                    ["Sure. ", weather, left, right, "</tool_call>"]
+                )
+                prefix = "Sure. Note " if name == "after-note" else "Sure. "
+                self.assertEqual(normal, prefix)
+                self.assertEqual(calls, expected)
+
+    def test_streaming_partial_marker_then_plain_text(self):
+        """A parked prefix that the next chunk does not close is still text."""
+        normal, calls = self._parse_stream_chunks(["See ", "</to", "ol is fun"])
+        self.assertEqual(normal, "See </tool is fun")
+        self.assertEqual(calls, [])
+
+    def test_streaming_partial_marker_then_text_and_call(self):
+        """Text that merely starts like a closer stays in front of the call."""
+        chunks = [
+            "</to",
+            'ol is fun <tool_call>{"name": "search", "arguments": {"query": "news"}}',
+            "</tool_call>",
+        ]
+        normal, calls = self._parse_stream_chunks(chunks)
+        self.assertEqual(normal, "</tool is fun ")
+        self.assertEqual(calls, [("search", {"query": "news"})])
+
+    def test_streaming_unfinished_closer_prefix_before_call_is_content(self):
+        """``</`` directly before ``<tool_call>`` cannot finish the closer."""
+        chunks = [
+            'hello </<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}',
+        ]
+        normal, calls = self._parse_stream_chunks(chunks)
+        self.assertEqual(normal, "hello </")
+        self.assertEqual(calls, [("get_weather", {"city": "Paris"})])
+
+    def _parse_stream_chunks(self, chunks):
+        parser = FunctionCallParser(tools=self.tools, tool_call_parser="hermes")
+        normal = ""
+        streamed = []
+        for chunk in chunks:
+            text, calls = parser.parse_stream_chunk(chunk)
+            normal += text
+            streamed.extend(calls)
+        assembled = {}
+        order = []
+        for call in streamed:
+            slot = assembled.get(call.tool_index)
+            if slot is None:
+                slot = {"name": None, "parameters": ""}
+                assembled[call.tool_index] = slot
+                order.append(call.tool_index)
+            if call.name:
+                slot["name"] = call.name
+            if call.parameters:
+                slot["parameters"] += call.parameters
+        return normal, [
+            (assembled[i]["name"], json.loads(assembled[i]["parameters"]))
+            for i in order
+        ]
 
 
 if __name__ == "__main__":
