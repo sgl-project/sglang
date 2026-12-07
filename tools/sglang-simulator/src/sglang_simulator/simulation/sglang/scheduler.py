@@ -346,7 +346,10 @@ class C_SchedulerHook(BaseHook):
                     else:
                         # Chunked request
                         pass
-            elif waits_without_batch(scheduler, running_batch):
+            elif (
+                C_SchedulerHook.SIM_MODE == SimulationMode.OFFLINE
+                and waits_without_batch(scheduler, running_batch)
+            ):
                 # Prefetching, or a decode instance waiting on a KV cache transfer:
                 # those requests sit in the transfer queue, not in waiting_queue.
                 advance = idle_advance()
@@ -365,7 +368,9 @@ class C_SchedulerHook(BaseHook):
                     # Host work can consume the idle gap; do not charge it again after the jump.
                     last_real_time = StateManager.get_last_real_time_ts()
                     if last_real_time and not ConfigManager.ignore_cpu_overhead():
-                        StateManager.step_global_clock(max(now - last_real_time, 0.0))
+                        StateManager.step_global_clock(
+                            StateManager.elapsed_without_prediction(now)
+                        )
                     StateManager.set_global_clock(
                         max(StateManager.get_global_clock(), next_created_time + 1e-6)
                     )
@@ -517,8 +522,14 @@ class C_SchedulerHook(BaseHook):
                 blocked_wall = timing.blocked_wall if timing else 0.0
                 cpu_overhead = 0.0
                 if not ConfigManager.ignore_cpu_overhead():
-                    cpu_overhead = max(elapsed - blocked_wall, 0.0)
-                    StateManager.step_global_clock(elapsed)
+                    host_elapsed = StateManager.elapsed_without_prediction(now)
+                    cpu_overhead = max(host_elapsed - blocked_wall, 0.0)
+                    # BLOCKING arrivals and completions share the wall clock.
+                    StateManager.step_global_clock(
+                        elapsed
+                        if C_SchedulerHook.SIM_MODE == SimulationMode.BLOCKING
+                        else host_elapsed
+                    )
                 if timing is None:
                     StateManager.step_global_clock(current_inference_dur)
                 StateManager.set_last_real_time_ts(now)
@@ -567,9 +578,12 @@ class C_SchedulerHook(BaseHook):
             else:
                 now = time.time()
                 if not ConfigManager.ignore_cpu_overhead():
-                    StateManager.step_global_clock(
+                    elapsed = (
                         max(now - StateManager.get_last_real_time_ts(), 0.0)
+                        if C_SchedulerHook.SIM_MODE == SimulationMode.BLOCKING
+                        else StateManager.elapsed_without_prediction(now)
                     )
+                    StateManager.step_global_clock(elapsed)
                 StateManager.set_last_real_time_ts(now)
 
             return ret

@@ -151,7 +151,7 @@ def assert_decode_metrics(metrics):
     assert metrics["input_throughput"] > 0
 
 
-@pytest.mark.parametrize("config_name", SIM_CONFIGS)
+@pytest.mark.parametrize("config_name", [*SIM_CONFIGS, "ml_blocking"])
 def test_benchmark(config_name, tmp_path):
     # Exercise deployment TP and the native scheduler default in the replay E2E.
     engine_args = (
@@ -159,8 +159,10 @@ def test_benchmark(config_name, tmp_path):
         if config_name == "replay"
         else ("--disable-overlap-schedule",)
     )
+    config_path = SIM_CONFIGS["ml" if config_name == "ml_blocking" else config_name]
+    mode = "blocking" if config_name == "ml_blocking" else "offline"
     runner = SGLangServingRunner(
-        SIM_CONFIGS[config_name], tmp_path, engine_args=engine_args
+        config_path, tmp_path, mode=mode, engine_args=engine_args
     )
     try:
         metrics = runner.benchmark(tmp_path / "benchmark.json")
@@ -168,6 +170,8 @@ def test_benchmark(config_name, tmp_path):
         runner.shutdown()
 
     assert_decode_metrics(metrics)
+    if config_name == "ml_blocking":
+        assert metrics["predictor_time_cost"] > 0
     if config_name == "replay":
         assert (
             metrics["iterations"]

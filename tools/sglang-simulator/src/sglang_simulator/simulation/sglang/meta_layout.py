@@ -48,14 +48,28 @@ def build_meta_model(config, device):
     # The native weight loader publishes the runtime PLE placement into the
     # model config before construction. Both host backends have the same
     # resident footprint; a pinned meta table avoids creating a backing file.
+    host_table_context = nullcontext()
     if getattr(config.hf_text_config, "ple_offload_embedding", None) is not None:
         config.hf_text_config.ple_offload_embedding = (
             get_exec().offload.ple_offload_embedding
         )
         config.hf_text_config.ple_offload_backend = "pinned"
+        if config.hf_text_config.ple_offload_embedding:
+            from sglang.srt.models import qwen4_exp
+
+            # Native pinned tables can allocate through cudaHostAlloc instead
+            # of torch. Route construction through the meta factory so the
+            # offloaded storage remains excluded from accelerator accounting.
+            def host_table(shape, dtype, **kwargs):
+                return torch.empty(tuple(shape), dtype=dtype, device="cpu")
+
+            host_table_context = patch.object(
+                qwen4_exp, "allocate_ple_host_table", host_table
+            )
 
     load = LoadConfig(load_format="dummy")
     rope_context = nullcontext()
+    device_context = nullcontext()
     if device == "cpu":
         from sglang.srt.configs.update_config import adjust_tp_num_heads_if_necessary
         from sglang.srt.layers.rotary_embedding import factory
@@ -73,12 +87,22 @@ def build_meta_model(config, device):
             return factory.get_rope(*args[:-1])  # final argument selects the CPU kernel
 
         rope_context = patch.object(factory, "get_rope_cpu", build_rotary)
+        # CUDA-enabled PyTorch defaults stream construction to CUDA even
+        # inside torch.device("meta"). Explicit device queries stay intact.
+        native_device_module = torch.get_device_module
+
+        def get_device_module(device=None):
+            return torch.cpu if device is None else native_device_module(device)
+
+        device_context = patch.object(torch, "get_device_module", get_device_module)
     quant = _get_quantization_config(config, load)
     with (
         set_default_torch_dtype(config.dtype),
         torch.device("meta"),
         MetaFactories(),
         rope_context,
+        host_table_context,
+        device_context,
     ):
         return _initialize_model(config, load, quant)
 

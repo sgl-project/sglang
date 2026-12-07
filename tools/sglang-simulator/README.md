@@ -505,6 +505,11 @@ token and `prefill` for every other batch; `prefill_scale_factor` and
 Set `scheduler.ignore_cpu_overhead` to `true` to keep the simulator's own host
 time off the simulated clock. It requires the default `OFFLINE` simulation mode;
 `BLOCKING` times forwards on the wall clock and rejects it.
+Both modes exclude feature construction and predictor execution from host
+overhead. OFFLINE also excludes that cost from its logical clock. BLOCKING
+starts the device deadline at forward submission and sleeps only for the
+remaining time. A prediction that overruns that deadline can still delay
+client-visible completion.
 
 ## Workload formats
 

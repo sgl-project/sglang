@@ -59,7 +59,7 @@ def _offline_time(ignore_cpu_overhead):
     if ignore_cpu_overhead:
         return StateManager.get_global_clock()
     last = StateManager.get_last_real_time_ts()
-    elapsed = max(time.time() - last, 0.0) if last else 0.0
+    elapsed = StateManager.elapsed_without_prediction(time.time()) if last else 0.0
     return StateManager.get_global_clock() + elapsed
 
 
@@ -71,6 +71,10 @@ class ForwardClock:
         self.ready_at = 0.0
 
     def launch(self, batch):
+        # A blocking prediction consumes part of this device deadline in real time.
+        if self.mode == SimulationMode.BLOCKING:
+            launch_time = time.monotonic()
+        start = time.perf_counter()
         if batch.forward_mode.is_extend():
             lengths, prefixes = batch.extend_seq_lens_cpu, batch.extend_prefix_lens_cpu
             if lengths is None or prefixes is None:
@@ -90,13 +94,13 @@ class ForwardClock:
         else:
             reqs = []
         features = ScheduleBatch(reqs)
-        start = time.perf_counter()
         duration = float(self.predictor.predict_infer_time(features)) if reqs else 0.0
         if not math.isfinite(duration) or duration < 0:
             raise ValueError(f"Predictor returned invalid latency for {features}")
         cost = time.perf_counter() - start
+        StateManager.record_prediction_time(cost)
         if self.mode == SimulationMode.BLOCKING:
-            now = time.monotonic()
+            now = launch_time
         else:
             now = _offline_time(self.ignore_cpu_overhead)
         # Transfers for this batch can run while an earlier forward is in flight.
