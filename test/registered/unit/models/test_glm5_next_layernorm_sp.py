@@ -10,7 +10,7 @@ from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # Rank 1 of a 2-rank TP group over 3 token rows: it holds row 2 plus one pad row.
 FULL = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
