@@ -455,9 +455,11 @@ def check_server_args(server_args: Any):
         assert cfg.schedule_policy in [
             "fcfs",
             "lof",
+            "lpm",
             "shortest-prefill-first",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'shortest-prefill-first'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'shortest-prefill-first'. "
+            f"'{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(

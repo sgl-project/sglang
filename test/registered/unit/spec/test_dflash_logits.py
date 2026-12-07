@@ -25,7 +25,7 @@ from sglang.srt.speculative.dflash_utils import (
 from sglang.srt.speculative.domino_utils import corrector_unary_scores
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=42, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
 def _sampling_params_table(num_rows, device):
@@ -85,6 +85,7 @@ def test_selector_prediction_rows_follow_shift_label(path, shift_label, position
             _selector_sampling_enabled=False,
             _selector_sample=None,
             _acceptance_estimator=None,
+            _fused_select=None,
         )
         tokens = worker_mod.DFlashWorkerV2._propose_selector_block(
             worker,
@@ -584,6 +585,7 @@ def test_disabled_selector_sampling_forces_greedy_draft():
         selector=selector,
         block_size=2,
         _selector_sampling_enabled=False,
+        _fused_select=None,
         _selector_sample=None,
         _acceptance_estimator=None,
     )

@@ -316,9 +316,7 @@ def model_build_quant_config(
 ) -> Optional[QuantizationConfig]:
     """The quant config a model is constructed with when ``load_config`` loads
     it, as the loader that format selects decides it."""
-    # Loader selection may adjust the model config, and some loaders rewrite
-    # the load config they are given; use copies so the caller's own loader
-    # selection still sees what it asked for.
+    # Copy both: loaders may annotate the config or rewrite the load config.
     model_config = copy.copy(model_config)
     load_config = copy.copy(load_config)
     return get_model_loader(load_config, model_config).model_quant_config(model_config)
@@ -4416,13 +4414,13 @@ def get_model_loader(
             "Same model path for both training and inference."
         )
 
-        # Set quantization to FP8 for native SGLang support
+        # ModelConfig already resolved this load format's quantization.
         if model_config and not model_config.quantization:
-            logger.info(
-                "QuantizedRL: Setting quantization to fp8 (native SGLang support). "
-                "Model will be loaded with FP8 infrastructure"
+            raise ValueError(
+                "load_format=flash_rl builds the model with FP8, but its model "
+                "config resolved no quantization method; build the ModelConfig "
+                "with load_format='flash_rl'."
             )
-            model_config.quantization = "fp8"
 
         return QuantizedRLModelLoader(load_config)
 
