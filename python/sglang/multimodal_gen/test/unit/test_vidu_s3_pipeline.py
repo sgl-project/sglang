@@ -430,6 +430,7 @@ def test_cancel_between_editing_steps():
         dtype=torch.float32,
         editing_step=editing_step,
         reuse_editing_source_kv=True,
+        cache_denoising_prefixes=True,
     )
     with pytest.raises(RequestCancelledError):
         ViduS3DenseBackbone.editing_denoise(
@@ -442,7 +443,10 @@ def test_cancel_between_editing_steps():
 def test_editing_source_cache_is_scoped_to_one_window(reuse):
     cached_inputs = []
 
-    def editing_step(video, source, step, pos, history, *, source_cache, **kwargs):
+    def editing_step(
+        video, source, step, pos, history, *, source_cache, prefix_cache, **kwargs
+    ):
+        assert (prefix_cache is not None) == reuse
         if source_cache is None:
             cached_inputs.append(None)
         elif source_cache:
@@ -457,6 +461,7 @@ def test_editing_source_cache_is_scoped_to_one_window(reuse):
         dtype=torch.float32,
         editing_step=editing_step,
         reuse_editing_source_kv=reuse,
+        cache_denoising_prefixes=reuse,
     )
     for source in ("frame A", "frame B"):
         ViduS3DenseBackbone.editing_denoise(

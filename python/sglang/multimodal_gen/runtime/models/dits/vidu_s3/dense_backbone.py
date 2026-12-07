@@ -74,6 +74,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
         reuse_editing_source_kv: bool = False,
+        cache_denoising_prefixes: bool = True,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -104,6 +105,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         if timesteps is None:
             timesteps = (0.0, 0.75, 0.953125, 1.0) if avatar else (0.0, 0.75, 1.0)
         self.timesteps = tuple(float(t) for t in timesteps)
+        self.cache_denoising_prefixes = cache_denoising_prefixes
         self.reuse_editing_source_kv = (
             reuse_editing_source_kv
             and not avatar
@@ -407,7 +409,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             video = split_sequence(video, self.cp_group)
             in_sink = self.sink_clean and chunk < self.sink_chunks
             # History and static condition KV stay invariant across Euler steps of one chunk.
-            step_kv_cache: list = []
+            step_kv_cache = [] if self.cache_denoising_prefixes else None
             for step in range(len(self.timesteps) - 1, 0, -1):
                 if on_step is not None and step < len(self.timesteps) - 1:
                     on_step()
@@ -712,7 +714,9 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         # Keep their per-layer keys and values (and invariant history/ref/caption
         # KV prefixes) for this single denoising window.
         source_cache: list[KV] | None = [] if self.reuse_editing_source_kv else None
-        prefix_cache: list[KV] | None = [] if len(self.timesteps) > 2 else None
+        prefix_cache: list[KV] | None = (
+            [] if self.cache_denoising_prefixes and len(self.timesteps) > 2 else None
+        )
         for step in range(len(self.timesteps) - 1, 0, -1):
             if on_step is not None and step < len(self.timesteps) - 1:
                 on_step()

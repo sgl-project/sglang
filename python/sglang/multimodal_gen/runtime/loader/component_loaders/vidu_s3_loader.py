@@ -81,11 +81,14 @@ class ViduS3TransformerLoader(ComponentLoader):
                 sink_clean=server_args.pipeline_config.sink_clean,
             )
         if variant == "mini":
+            # Offloaded backbones rebuild each block's prefix instead of retaining
+            # a second copy of the history for every block in a denoising window.
+            resident = server_args.residency_mode(component_name) == RESIDENT
             return ViduS3DenseBackbone(
                 **kwargs,
                 cp_group=group,
-                reuse_editing_source_kv=server_args.residency_mode(component_name)
-                == RESIDENT,
+                reuse_editing_source_kv=resident,
+                cache_denoising_prefixes=resident,
             )
         return ViduS3MoEBackbone(**kwargs, tp_group=group)
 
