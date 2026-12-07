@@ -6,7 +6,7 @@ import dataclasses
 import logging
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from typing import (
     Dict,
@@ -40,6 +40,7 @@ from sglang.srt.disaggregation.base.conn import (
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
+    BootstrapRoom,
     DeferredBootstrap,
 )
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
@@ -132,6 +133,30 @@ def _pp_held_key(bootstrap_room: int) -> str:
     return f"held:{bootstrap_room}"
 
 
+_HTTP_STATUS_PREFIX = "HTTP_STATUS:"
+
+
+def _format_bootstrap_failure_reason(
+    failure_reason: str, status_code: Optional[int]
+) -> str:
+    if status_code is None:
+        return failure_reason
+    return f"{_HTTP_STATUS_PREFIX}{int(status_code)}:{failure_reason}"
+
+
+def _parse_bootstrap_failure_status(failure_reason: str) -> Optional[int]:
+    if not failure_reason.startswith(_HTTP_STATUS_PREFIX):
+        return None
+    rest = failure_reason[len(_HTTP_STATUS_PREFIX) :]
+    code_str, sep, _ = rest.partition(":")
+    if not sep:
+        return None
+    try:
+        return int(code_str)
+    except ValueError:
+        return None
+
+
 class KVTransferError(Exception):
     def __init__(
         self,
@@ -143,6 +168,7 @@ class KVTransferError(Exception):
         self.bootstrap_room = bootstrap_room
         self.failure_reason = failure_reason
         self.is_from_another_rank = is_from_another_rank
+        self.status_code = _parse_bootstrap_failure_status(failure_reason)
 
     def __str__(self):
         return f"KVTransferError(bootstrap_room={self.bootstrap_room}): {self.failure_reason}"
@@ -246,6 +272,11 @@ class CommonKVManager(BaseKVManager):
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
+    _bootstrap_notify_init_lock = threading.Lock()
+    BOOTSTRAP_NOTIFY_MAX_WORKERS = 8
+    BOOTSTRAP_NOTIFY_MAX_PEERS = 1024
+    BOOTSTRAP_NOTIFY_BACKLOG = 128
+    BOOTSTRAP_NOTIFY_DRAIN_SLICE = 4
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -475,6 +506,10 @@ class CommonKVManager(BaseKVManager):
             # reuse.
             self._deferred_abort_ack_tracker: Dict[int, DeferredAbortAckState] = {}
             self._deferred_abort_generation = 0
+            # Deferred bootstrap wakeup: room -> current receiver generation,
+            # so a late wakeup from an expired room cannot affect a reused room.
+            self._bootstrap_wakeup_generations: Dict[int, int] = {}
+            self._bootstrap_wakeup_generation = 0
             # Heartbeat interval should be at least 2 seconds
             self.heartbeat_interval = max(
                 envs.SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL.get(), 2.0
@@ -940,30 +975,36 @@ class CommonKVManager(BaseKVManager):
     def update_status(self, bootstrap_room: int, status: KVPoll):
         # Bootstrap thread and scheduler thread can both open the same room.
         with self._status_lock:
-            current = self.request_status.get(bootstrap_room)
-            if current is None:
-                # Only an opening status may create a room; anything else would
-                # resurrect a cleared one. A new room drops stale deferred-ACK state.
-                if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
-                    self._deferred_ack_targets.pop(bootstrap_room, None)
-                    self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
-                    self._pop_staging_outstanding(bootstrap_room)
-                    self._forget_sends(bootstrap_room)
-                    if isinstance(self.request_status, PPConsensusStore):
-                        self.request_status.pop(_pp_abort_key(bootstrap_room), None)
-                        self.request_status.pop(_pp_held_key(bootstrap_room), None)
-                    self.request_status[bootstrap_room] = status
-                return
-            if status != KVPoll.Failed:
-                if current != KVPoll.Failed:
-                    # Failed is terminal and sorts lowest, so max() must not see it.
-                    self.request_status[bootstrap_room] = max(current, status)
-                return
-            self.request_status[bootstrap_room] = KVPoll.Failed
-            if self.deferred_bootstrap is None:
-                return
-            notification = self.deferred_bootstrap.fail(bootstrap_room)
-        self._notify_bootstrap(bootstrap_room, notification)
+            notification = self._update_status_locked(bootstrap_room, status)
+        if notification is not None:
+            self._notify_bootstrap(bootstrap_room, notification)
+
+    def _update_status_locked(
+        self, bootstrap_room: int, status: KVPoll
+    ) -> BootstrapNotification:
+        current = self.request_status.get(bootstrap_room)
+        if current is None:
+            # Only an opening status may create a room; anything else would
+            # resurrect a cleared one. A new room drops stale deferred-ACK state.
+            if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
+                self._deferred_ack_targets.pop(bootstrap_room, None)
+                self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
+                self._pop_staging_outstanding(bootstrap_room)
+                self._forget_sends(bootstrap_room)
+                if isinstance(self.request_status, PPConsensusStore):
+                    self.request_status.pop(_pp_abort_key(bootstrap_room), None)
+                    self.request_status.pop(_pp_held_key(bootstrap_room), None)
+                self.request_status[bootstrap_room] = status
+            return None
+        if status != KVPoll.Failed:
+            if current != KVPoll.Failed:
+                # Failed is terminal and sorts lowest, so max() must not see it.
+                self.request_status[bootstrap_room] = max(current, status)
+            return None
+        self.request_status[bootstrap_room] = KVPoll.Failed
+        if self.deferred_bootstrap is None:
+            return None
+        return self.deferred_bootstrap.fail(bootstrap_room)
 
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """The room's send record, created by its first send (scheduler
@@ -998,17 +1039,320 @@ class CommonKVManager(BaseKVManager):
         if self._send_records is not None:
             self._send_records.pop(bootstrap_room, None)
 
-    def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
+    def _notify_bootstrap(
+        self,
+        room: int,
+        notification: BootstrapNotification,
+        status_code: Optional[int] = None,
+        *,
+        record_retry: bool = False,
+        expected_state: Optional[object] = None,
+    ) -> bool:
         if notification is None:
-            return
-        endpoints, failed = notification
+            return False
+        endpoint_generations, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
-        self.send_kv_status_message(
-            targets=endpoints,
-            bootstrap_room=room,
-            status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
-            failure_reason="Prefill bootstrap failed" if failed else None,
+        failure_reason = (
+            _format_bootstrap_failure_reason("Prefill bootstrap failed", status_code)
+            if failed
+            else None
+        )
+        retry_pending = False
+        for endpoint, ep_generation in endpoint_generations.items():
+            send_failed = self.send_kv_status_message(
+                targets=[endpoint],
+                bootstrap_room=room,
+                status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
+                failure_reason=failure_reason,
+                include_reason=failed and status_code is not None,
+                generation=ep_generation,
+            )
+            if failed and self.deferred_bootstrap is not None:
+                if not send_failed:
+                    self.deferred_bootstrap.mark_failed_notified(
+                        room,
+                        endpoint,
+                        generation=ep_generation,
+                        expected_state=expected_state,
+                    )
+                elif (
+                    record_retry
+                    and self.deferred_bootstrap.record_failed_notify_failure(
+                        room,
+                        endpoint,
+                        generation=ep_generation,
+                        expected_state=expected_state,
+                    )
+                ):
+                    retry_pending = True
+        return retry_pending
+
+    def _get_bootstrap_notify_lock(self) -> threading.Lock:
+        lock = self.__dict__.get("_bootstrap_notify_lock")
+        if lock is None:
+            with CommonKVManager._bootstrap_notify_init_lock:
+                lock = self.__dict__.get("_bootstrap_notify_lock")
+                if lock is None:
+                    lock = threading.Lock()
+                    self._bootstrap_notify_lock = lock
+        return lock
+
+    def _enqueue_bootstrap_notification(
+        self,
+        room: int,
+        notification: BootstrapNotification,
+        status_code: Optional[int] = None,
+        room_state: Optional[BootstrapRoom] = None,
+    ) -> None:
+        if notification is None:
+            return
+        endpoint_generations, failed = notification
+        if room_state is None and failed and self.deferred_bootstrap is not None:
+            room_state = self.deferred_bootstrap.room_state_for(room)
+        lock = self._get_bootstrap_notify_lock()
+        to_submit = []
+        with lock:
+            if self.__dict__.get("_bootstrap_notify_closed", False):
+                return
+            queues = self.__dict__.get("_bootstrap_notify_queues")
+            if queues is None:
+                queues = self._bootstrap_notify_queues = {}
+            overflow_peers = self.__dict__.get("_bootstrap_notify_overflow_peers")
+            if overflow_peers is None:
+                overflow_peers = self._bootstrap_notify_overflow_peers = set()
+            executor = self.__dict__.get("_bootstrap_notify_executor")
+            if executor is None:
+                executor = self._bootstrap_notify_executor = (
+                    concurrent.futures.ThreadPoolExecutor(
+                        max_workers=self.BOOTSTRAP_NOTIFY_MAX_WORKERS,
+                        thread_name_prefix="BootstrapNotifyWorker",
+                    )
+                )
+            futures = self.__dict__.get("_bootstrap_notify_futures")
+            if futures is None:
+                futures = self._bootstrap_notify_futures = set()
+            for endpoint, generation in endpoint_generations.items():
+                dq = queues.get(endpoint)
+                if dq is None:
+                    if len(queues) >= self.BOOTSTRAP_NOTIFY_MAX_PEERS:
+                        self._bootstrap_notify_peer_overflow = True
+                        logger.warning(
+                            "Bootstrap notification active peer limit reached"
+                        )
+                        continue
+                    dq = deque()
+                    queues[endpoint] = dq
+                    to_submit.append(endpoint)
+                if len(dq) >= self.BOOTSTRAP_NOTIFY_BACKLOG:
+                    overflow_peers.add(endpoint)
+                    logger.warning(
+                        "Bootstrap notification backlog full for %s", endpoint
+                    )
+                    continue
+                dq.append((room, failed, status_code, room_state, generation))
+            for endpoint in to_submit:
+                fut = executor.submit(self._drain_bootstrap_peer, endpoint)
+                futures.add(fut)
+                fut.add_done_callback(futures.discard)
+
+    def _drain_bootstrap_peer(self, endpoint: Tuple[str, int]) -> None:
+        lock = self._get_bootstrap_notify_lock()
+        retry_needed = False
+        for _ in range(self.BOOTSTRAP_NOTIFY_DRAIN_SLICE):
+            with lock:
+                if self.__dict__.get("_bootstrap_notify_closed", False):
+                    self._bootstrap_notify_queues.pop(endpoint, None)
+                    overflow_peers = self.__dict__.get(
+                        "_bootstrap_notify_overflow_peers"
+                    )
+                    if overflow_peers is not None:
+                        overflow_peers.discard(endpoint)
+                    return
+                dq = self._bootstrap_notify_queues.get(endpoint)
+                if not dq:
+                    break
+                room, failed, status_code, room_state, generation = dq.popleft()
+            if (
+                failed
+                and room_state is not None
+                and self.deferred_bootstrap is not None
+                and not self.deferred_bootstrap.is_current_failed_room(
+                    room, room_state, endpoint
+                )
+            ):
+                continue
+            try:
+                if self._notify_bootstrap(
+                    room,
+                    ({endpoint: generation}, failed),
+                    status_code=status_code,
+                    record_retry=True,
+                    expected_state=room_state,
+                ):
+                    retry_needed = True
+            except Exception as e:
+                logger.warning("Failed to send async bootstrap notification: %s", e)
+                if (
+                    failed
+                    and self.deferred_bootstrap is not None
+                    and self.deferred_bootstrap.record_failed_notify_failure(
+                        room, endpoint, generation=generation, expected_state=room_state
+                    )
+                ):
+                    retry_needed = True
+
+        refill_endpoint = False
+        with lock:
+            if self.__dict__.get("_bootstrap_notify_closed", False):
+                self._bootstrap_notify_queues.pop(endpoint, None)
+                overflow_peers = self.__dict__.get("_bootstrap_notify_overflow_peers")
+                if overflow_peers is not None:
+                    overflow_peers.discard(endpoint)
+                return
+            dq = self._bootstrap_notify_queues.get(endpoint)
+            overflow_peers = self.__dict__.get("_bootstrap_notify_overflow_peers")
+            if retry_needed and overflow_peers is not None:
+                overflow_peers.add(endpoint)
+            if (
+                dq is not None
+                and overflow_peers is not None
+                and endpoint in overflow_peers
+            ):
+                overflow_peers.discard(endpoint)
+                refill_endpoint = True
+                # A queued wakeup covers only its room instance and generation.
+                queued_wakeups = {
+                    (room, id(state), generation)
+                    for room, failed, _, state, generation in dq
+                    if failed
+                }
+
+        if refill_endpoint and self.deferred_bootstrap is not None:
+            items, has_more = self.deferred_bootstrap.pending_failures_for(
+                endpoint, 1, exclude_wakeups=queued_wakeups
+            )
+            with lock:
+                if not self.__dict__.get("_bootstrap_notify_closed", False):
+                    dq = self._bootstrap_notify_queues.get(endpoint)
+                    if dq is not None and items:
+                        room, sc, room_state, ep_generation = items[0]
+                        if not any(
+                            queued_failed
+                            and queued_room == room
+                            and queued_state is room_state
+                            and queued_generation == ep_generation
+                            for (
+                                queued_room,
+                                queued_failed,
+                                _,
+                                queued_state,
+                                queued_generation,
+                            ) in dq
+                        ):
+                            # Give a skipped failure the next slot, even if new
+                            # arrivals refilled the queue during the scan.
+                            if len(dq) == self.BOOTSTRAP_NOTIFY_BACKLOG:
+                                dq.pop()
+                                has_more = True
+                            dq.appendleft((room, True, sc, room_state, ep_generation))
+                    if has_more and overflow_peers is not None:
+                        overflow_peers.add(endpoint)
+
+        rescan_active: Optional[set] = None
+        rescan_avail = 0
+        with lock:
+            if self.__dict__.get("_bootstrap_notify_closed", False):
+                self._bootstrap_notify_queues.pop(endpoint, None)
+                if overflow_peers is not None:
+                    overflow_peers.discard(endpoint)
+                return
+            dq = self._bootstrap_notify_queues.get(endpoint)
+            if dq or (overflow_peers is not None and endpoint in overflow_peers):
+                executor = self.__dict__.get("_bootstrap_notify_executor")
+                futures = self.__dict__.get("_bootstrap_notify_futures")
+                if executor is not None and futures is not None:
+                    fut = executor.submit(self._drain_bootstrap_peer, endpoint)
+                    futures.add(fut)
+                    fut.add_done_callback(futures.discard)
+                return
+            self._bootstrap_notify_queues.pop(endpoint, None)
+            if (
+                self.__dict__.get("_bootstrap_notify_peer_overflow", False)
+                and self.deferred_bootstrap is not None
+            ):
+                rescan_avail = self.BOOTSTRAP_NOTIFY_MAX_PEERS - len(
+                    self._bootstrap_notify_queues
+                )
+                if rescan_avail > 0:
+                    rescan_active = set(self._bootstrap_notify_queues)
+                    self._bootstrap_notify_peer_overflow = False
+
+        if rescan_active is not None and self.deferred_bootstrap is not None:
+            extra = self.deferred_bootstrap.pending_failure_endpoints(
+                rescan_active, rescan_avail
+            )
+            with lock:
+                if self.__dict__.get("_bootstrap_notify_closed", False):
+                    return
+                if len(extra) == rescan_avail:
+                    self._bootstrap_notify_peer_overflow = True
+                executor = self.__dict__.get("_bootstrap_notify_executor")
+                futures = self.__dict__.get("_bootstrap_notify_futures")
+                if executor is None or futures is None:
+                    return
+                for ep in extra:
+                    if ep in self._bootstrap_notify_queues:
+                        if overflow_peers is not None:
+                            overflow_peers.add(ep)
+                        continue
+                    if (
+                        len(self._bootstrap_notify_queues)
+                        >= self.BOOTSTRAP_NOTIFY_MAX_PEERS
+                    ):
+                        self._bootstrap_notify_peer_overflow = True
+                        break
+                    self._bootstrap_notify_queues[ep] = deque()
+                    if overflow_peers is not None:
+                        overflow_peers.add(ep)
+                    fut = executor.submit(self._drain_bootstrap_peer, ep)
+                    futures.add(fut)
+                    fut.add_done_callback(futures.discard)
+
+    def close_bootstrap_notify_worker(self, timeout: float = 2.0) -> None:
+        """Discard queued notifications and stop dispatchers after any active send."""
+        lock = self._get_bootstrap_notify_lock()
+        with lock:
+            if self.__dict__.get("_bootstrap_notify_closed", False):
+                return
+            self._bootstrap_notify_closed = True
+            self._bootstrap_notify_peer_overflow = False
+            overflow_peers = self.__dict__.get("_bootstrap_notify_overflow_peers")
+            if overflow_peers is not None:
+                overflow_peers.clear()
+            queues = self.__dict__.get("_bootstrap_notify_queues")
+            if queues is not None:
+                for dq in queues.values():
+                    dq.clear()
+                queues.clear()
+            executor = self.__dict__.get("_bootstrap_notify_executor")
+            futures = list(self.__dict__.get("_bootstrap_notify_futures", ()))
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+            if futures and timeout > 0:
+                concurrent.futures.wait(futures, timeout=timeout)
+
+    def fail_before_sender(self, room: int, status_code: Optional[int] = None) -> None:
+        """Wake decode even if encoder failure precedes its subscription."""
+        assert self.deferred_bootstrap is not None
+        notification, room_state = self.deferred_bootstrap.fail_with_context(
+            room, unowned_only=True, status_code=status_code
+        )
+        self._enqueue_bootstrap_notification(
+            room,
+            notification,
+            status_code=status_code,
+            room_state=room_state,
         )
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
@@ -1020,23 +1364,43 @@ class CommonKVManager(BaseKVManager):
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
             fan_in = int(msg[4]) if msg[0] == BOOTSTRAP_TAG and len(msg) > 4 else 1
+            generation = (
+                int(msg[5])
+                if msg[0] == BOOTSTRAP_TAG and len(msg) > 5 and msg[5]
+                else None
+            )
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == BOOTSTRAP_TAG:
-            self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
+            (
+                notification,
+                recorded_failure,
+                status_code,
+                room_state,
+            ) = self.deferred_bootstrap.register_with_context(
+                room, endpoint, fan_in=fan_in, generation=generation
             )
+            if notification is not None and notification[1] and recorded_failure:
+                self._enqueue_bootstrap_notification(
+                    room,
+                    notification,
+                    status_code=status_code,
+                    room_state=room_state,
+                )
+            else:
+                self._notify_bootstrap(room, notification)
             return True
-        self._fail_bootstrap_room(room)
-        return False
+        return not self._fail_bootstrap_room(room, endpoint)
 
-    def _fail_bootstrap_room(self, room: int) -> None:
+    def _fail_bootstrap_room(self, room: int, endpoint: Tuple[str, int]) -> bool:
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
-        self.deferred_bootstrap.cancel(room)
+        if not self.deferred_bootstrap.cancel(room, endpoint):
+            return False
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
+        return True
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
@@ -1080,14 +1444,22 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str],
+        include_reason: bool = False,
+        generation: Optional[int] = None,
     ) -> List[bytes]:
         parts = [
             str(bootstrap_room).encode("ascii"),
             str(int(status)).encode("ascii"),
             str(self._prefill_unique_rank()).encode("ascii"),
         ]
-        if self.kv_status_msg_carries_reason:
+        if (
+            self.kv_status_msg_carries_reason
+            or include_reason
+            or generation is not None
+        ):
             parts.append((failure_reason or "").encode("utf-8"))
+        if generation is not None:
+            parts.append(str(generation).encode("ascii"))
         if self.kv_status_msg_tag is not None:
             parts.insert(0, self.kv_status_msg_tag)
         return parts
@@ -1107,6 +1479,9 @@ class CommonKVManager(BaseKVManager):
             bootstrap_room = int(msg[0].decode("ascii"))
             status = int(msg[1].decode("ascii"))
             prefill_rank = int(msg[2].decode("ascii"))
+            generation = (
+                int(msg[4].decode("ascii")) if len(msg) > 4 and msg[4] else None
+            )
         except (UnicodeDecodeError, ValueError):
             logger.warning("Dropping unparsable prefill status message")
             return None
@@ -1115,7 +1490,9 @@ class CommonKVManager(BaseKVManager):
             if len(msg) > 3 and msg[3]
             else None
         )
-        return KvStatus(bootstrap_room, status, prefill_rank, failure_reason)
+        return KvStatus(
+            bootstrap_room, status, prefill_rank, failure_reason, generation
+        )
 
     def apply_kv_status(self, status: KvStatus) -> None:
         self.apply_prefill_status(
@@ -1123,6 +1500,7 @@ class CommonKVManager(BaseKVManager):
             status=status.status,
             prefill_rank=status.prefill_rank,
             failure_reason=status.failure_reason,
+            generation=status.generation,
         )
 
     def send_kv_status_message(
@@ -1132,24 +1510,31 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str] = None,
-    ) -> None:
-        """Push bootstrap readiness or transfer status to decode endpoints."""
+        include_reason: bool = False,
+        generation: Optional[int] = None,
+    ) -> bool:
+        """Push status to decode endpoints; return whether any send failed."""
         if not targets:
-            return
+            return False
         parts = self._encode_kv_status_message(
             bootstrap_room=bootstrap_room,
             status=status,
             failure_reason=failure_reason,
+            include_reason=include_reason,
+            generation=generation,
         )
+        failed = False
         for endpoint, dst_port in targets:
             na = NetworkAddress(endpoint, dst_port)
             try:
                 self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
             except Exception as e:
+                failed = True
                 logger.warning(
                     f"Failed to sync status {status} of room {bootstrap_room} to "
                     f"{na.to_host_port_str()}: {e}"
                 )
+        return failed
 
     def send_chunk_ready(
         self,
@@ -1267,6 +1652,17 @@ class CommonKVManager(BaseKVManager):
             failure_reason=failure_reason,
         )
 
+    def register_bootstrap_wakeup_room(self, bootstrap_room: int) -> int:
+        """Assign a receiver generation for a room's deferred bootstrap wakeups."""
+        with self._status_lock:
+            gen = self.__dict__.get("_bootstrap_wakeup_generation", 0) + 1
+            self._bootstrap_wakeup_generation = gen
+            gens = self.__dict__.get("_bootstrap_wakeup_generations")
+            if gens is None:
+                gens = self._bootstrap_wakeup_generations = {}
+            gens[bootstrap_room] = gen
+            return gen
+
     def apply_prefill_status(
         self,
         *,
@@ -1274,14 +1670,61 @@ class CommonKVManager(BaseKVManager):
         status: int,
         prefill_rank: int,
         failure_reason: Optional[str] = None,
+        generation: Optional[int] = None,
     ) -> None:
         """Decode-side handling of one prefill rank's bootstrap/transfer status."""
+        if generation is not None and (
+            (status == KVPoll.WaitingForInput and self.defer_decode_allocation)
+            or status == KVPoll.Failed
+        ):
+            with self._status_lock:
+                if bootstrap_room not in self.request_status:
+                    logger.debug(
+                        "Dropping late status for cleared room %s", bootstrap_room
+                    )
+                    return
+                gens = self.__dict__.get("_bootstrap_wakeup_generations")
+                current_gen = gens.get(bootstrap_room) if gens is not None else None
+                if current_gen != generation:
+                    logger.debug(
+                        "Dropping stale bootstrap status for room %s (gen %s != %s)",
+                        bootstrap_room,
+                        generation,
+                        current_gen,
+                    )
+                    return
+                if status == KVPoll.WaitingForInput:
+                    self._update_status_locked(bootstrap_room, KVPoll.WaitingForInput)
+                    return
+                reason = failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON
+                with self.failure_lock:
+                    if is_abort_failure_reason(reason):
+                        reason = self.failure_records.setdefault(bootstrap_room, reason)
+                    else:
+                        self.failure_records[bootstrap_room] = reason
+                if isinstance(self.request_status, PPConsensusStore):
+                    self.request_status[_pp_abort_key(bootstrap_room)] = int(
+                        is_abort_failure_reason(reason)
+                    )
+                self._update_status_locked(bootstrap_room, KVPoll.Failed)
+                return
         if bootstrap_room not in self.request_status:
             # The room concluded and was cleared. Recording a failure now would
             # leave an entry that a later request reusing this bootstrap_room
             # would pick up as its own root cause.
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
+        if generation is not None:
+            gens = self.__dict__.get("_bootstrap_wakeup_generations")
+            current_gen = gens.get(bootstrap_room) if gens is not None else None
+            if current_gen != generation:
+                logger.debug(
+                    "Dropping stale bootstrap status for room %s (gen %s != %s)",
+                    bootstrap_room,
+                    generation,
+                    current_gen,
+                )
+                return
         if status == KVPoll.WaitingForInput and self.defer_decode_allocation:
             # Any prefill rank's readiness admits the room: each PP stage sends
             # its readiness before its own Success on the same socket.
@@ -3097,6 +3540,9 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
+        self._bootstrap_wakeup_generation = self.kv_mgr.register_bootstrap_wakeup_room(
+            self.bootstrap_room
+        )
         try:
             for info in self.bootstrap_infos:
                 sock, lock = self._connect_to_bootstrap_server(info)
@@ -3108,6 +3554,7 @@ class CommonKVReceiver(BaseKVReceiver):
                                 host=self.kv_mgr.local_ip,
                                 port=self.kv_mgr.rank_port,
                                 required_dst_info_num=self.required_dst_info_num,
+                                generation=self._bootstrap_wakeup_generation,
                             )
                         )
                     )
@@ -3465,6 +3912,11 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         with self.kv_mgr._status_lock:
             self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            gens = self.kv_mgr.__dict__.get("_bootstrap_wakeup_generations")
+            if gens is not None and gens.get(self.bootstrap_room) == getattr(
+                self, "_bootstrap_wakeup_generation", None
+            ):
+                gens.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(

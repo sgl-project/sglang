@@ -1,10 +1,16 @@
+import http.client
+import json
 import os
+import socket
 import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import openai
+import requests
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.mmmu_vlm_kit import MMMUMixin
 from sglang.test.server_fixtures.disaggregation_fixture import (
@@ -14,6 +20,7 @@ from sglang.test.test_utils import (
     DEFAULT_SMALL_VLM_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 from sglang.test.vlm_utils import (
     IMAGE_MAN_IRONING_URL,
@@ -31,6 +38,7 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
     """Regression test for Kimi-VL two-dimensional image grids in E/PD mode."""
 
     model = KIMI_VL_MODEL
+    pd_args = []
     model_args = [
         "--context-length=8192",
         "--dtype=bfloat16",
@@ -90,6 +98,7 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
             "zmq_to_scheduler",
             "--disaggregation-mode",
             "prefill",
+            *cls.pd_args,
             "--disaggregation-bootstrap-port",
             cls.bootstrap_port,
             "--tp",
@@ -114,6 +123,7 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
             "--trust-remote-code",
             "--disaggregation-mode",
             "decode",
+            *cls.pd_args,
             "--disaggregation-bootstrap-port",
             cls.bootstrap_port,
             "--tp",
@@ -139,12 +149,14 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
         finally:
             if cls.process_encode:
                 try:
-                    kill_process_tree(cls.process_encode.pid)
+                    terminate_and_kill_process_tree(cls.process_encode)
                 except Exception as e:
                     print(f"Error killing encode process: {e}")
 
     def test_multi_image_chat_completion(self):
-        client = openai.Client(api_key="sk-123456", base_url=f"{self.lb_url}/v1")
+        client = openai.Client(
+            api_key="sk-123456", base_url=f"{self.lb_url}/v1", timeout=90, max_retries=0
+        )
         response = client.chat.completions.create(
             model="default",
             messages=[
@@ -203,6 +215,383 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
                 process.poll(),
                 f"{name} process exited with code {process.returncode}",
             )
+
+
+class _ControllableEncoderProxy:
+    """HTTP proxy in front of Encoder so tests can deterministically hold or fail /encode."""
+
+    def __init__(self, target_url: str):
+        self.target_url = target_url.rstrip("/")
+        self.hold_gate = threading.Event()
+        self.hold_gate.set()
+        self.entered = threading.Event()
+        self.inject_error_status = None
+        self.inject_path_prefix = "/scheduler_receive_url"
+        self.injected_hits = 0
+        self._session = requests.Session()
+        self._session.trust_env = False
+        proxy = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self._forward()
+
+            def do_POST(self):
+                if self.path.startswith(
+                    ("/scheduler_receive_url", "/encode", "/generate")
+                ):
+                    proxy.entered.set()
+                    proxy.hold_gate.wait(timeout=30)
+                    if proxy.inject_error_status is not None and self.path.startswith(
+                        proxy.inject_path_prefix
+                    ):
+                        proxy.injected_hits += 1
+                        body = b'{"error": "injected encoder failure"}'
+                        self.send_response(proxy.inject_error_status)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                self._forward()
+
+            def _forward(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if length > 0 else None
+                headers = {
+                    k: v
+                    for k, v in self.headers.items()
+                    if k.lower() not in ("host", "content-length", "connection")
+                }
+                resp = proxy._session.request(
+                    self.command,
+                    f"{proxy.target_url}{self.path}",
+                    headers=headers,
+                    data=body,
+                    timeout=90,
+                )
+                self.send_response(resp.status_code)
+                for k, v in resp.headers.items():
+                    if k.lower() not in (
+                        "transfer-encoding",
+                        "content-encoding",
+                        "connection",
+                        "content-length",
+                    ):
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(resp.content)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(resp.content)
+
+            def log_message(self, format, *args):
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        host, port = self._server.server_address
+        return f"http://{host}:{port}"
+
+    def reset(self):
+        self.inject_error_status = None
+        self.inject_path_prefix = "/scheduler_receive_url"
+        self.injected_hits = 0
+        self.entered.clear()
+        self.hold_gate.set()
+
+    def close(self):
+        self.hold_gate.set()
+        self._server.shutdown()
+        self._server.server_close()
+        self._session.close()
+
+
+class _ControllableEncoderMixin:
+    encoder_proxy: _ControllableEncoderProxy = None
+
+    @classmethod
+    def start_encode(cls):
+        super().start_encode()
+        cls.encoder_proxy = _ControllableEncoderProxy(cls.encode_url)
+
+    @classmethod
+    def start_prefill(cls):
+        # Wait until start_encode creates encoder_proxy.
+        deadline = time.monotonic() + 30
+        while cls.encoder_proxy is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert cls.encoder_proxy is not None
+        orig_encode_url = cls.encode_url
+        cls.encode_url = cls.encoder_proxy.url
+        try:
+            super().start_prefill()
+        finally:
+            cls.encode_url = orig_encode_url
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            if cls.encoder_proxy is not None:
+                cls.encoder_proxy.close()
+                cls.encoder_proxy = None
+
+    def _get_load(self, url: str) -> dict:
+        resp = requests.get(url + "/v1/loads?include=core,disagg,queues", timeout=5)
+        resp.raise_for_status()
+        (load,) = resp.json()["loads"]
+        return load
+
+    def _wait_idle_decode(self, timeout: float = 15.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            d_load = self._get_load(self.decode_url)
+            if (
+                d_load["disaggregation"]["decode_prealloc_queue_reqs"] == 0
+                and d_load["queues"]["prealloc_ready"] == 0
+                and d_load["num_used_tokens"] == 0
+            ):
+                return
+            time.sleep(0.1)
+        self.fail(f"Decode queues/KV did not drain: {self._get_load(self.decode_url)}")
+
+    def _wait_idle_both_sides(self, timeout: float = 15.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            d_load = self._get_load(self.decode_url)
+            p_load = self._get_load(self.prefill_url)
+            if (
+                d_load["disaggregation"]["decode_prealloc_queue_reqs"] == 0
+                and d_load["queues"]["prealloc_ready"] == 0
+                and d_load["num_used_tokens"] == 0
+                and p_load["disaggregation"]["prefill_bootstrap_queue_reqs"] == 0
+                and p_load["disaggregation"]["prefill_inflight_queue_reqs"] == 0
+                and p_load["num_used_tokens"] == 0
+            ):
+                return
+            time.sleep(0.1)
+        self.fail(
+            f"Queues/KV did not drain: decode={self._get_load(self.decode_url)}, prefill={self._get_load(self.prefill_url)}"
+        )
+
+    def _chat_payload(self, stream: bool = False) -> dict:
+        return {
+            "model": "default",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": IMAGE_MAN_IRONING_URL},
+                            "modalities": "multi-images",
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": IMAGE_SGL_LOGO_URL},
+                            "modalities": "multi-images",
+                        },
+                        {"type": "text", "text": "Describe each image separately."},
+                    ],
+                }
+            ],
+            "temperature": 0,
+            "max_tokens": 64,
+            "stream": stream,
+        }
+
+
+class TestEPDPrefillCompleteKimiVL(
+    _ControllableEncoderMixin, TestEPDDisaggregationKimiVL
+):
+    """Run multi-image EPD with deferred decode KV reservation and controllable encoder."""
+
+    pd_args = [
+        "--disaggregation-decode-allocation-policy",
+        "prefill_complete",
+        "--enable-metrics",
+    ]
+
+    def setUp(self):
+        super().setUp()
+        self.encoder_proxy.reset()
+
+    def test_multi_image_chat_completion(self):
+        # Hold encoder so Prefill actively waits on embedding while Decode is queued.
+        self.encoder_proxy.hold_gate.clear()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                future = executor.submit(super().test_multi_image_chat_completion)
+                self.assertTrue(
+                    self.encoder_proxy.entered.wait(timeout=30),
+                    "Prefill never sent /encode to Encoder",
+                )
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if future.done():
+                        future.result()
+                        self.fail("Request finished while encoder was held")
+                    d_load = self._get_load(self.decode_url)
+                    if d_load["disaggregation"]["decode_prealloc_queue_reqs"] > 0:
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("Decode never queued request while waiting on encoder")
+
+                # Continuously sample while encoder is held: Decode KV must stay 0.
+                for _ in range(5):
+                    d_load = self._get_load(self.decode_url)
+                    p_load = self._get_load(self.prefill_url)
+                    self.assertGreater(
+                        d_load["disaggregation"]["decode_prealloc_queue_reqs"],
+                        0,
+                        d_load,
+                    )
+                    self.assertEqual(d_load["queues"]["prealloc_ready"], 0, d_load)
+                    self.assertEqual(d_load["num_used_tokens"], 0, d_load)
+                    self.assertEqual(p_load["num_used_tokens"], 0, p_load)
+                    time.sleep(0.1)
+            finally:
+                self.encoder_proxy.hold_gate.set()
+            future.result(timeout=90)
+
+    def test_encoder_timeout_cleans_both_sides(self):
+        # Verify encoder failures fail promptly (without hanging Decode),
+        # drain queues/KV on both sides, and leave the cluster healthy.
+        for path_prefix, injected in (
+            ("/scheduler_receive_url", 504),
+            ("/encode", 400),
+        ):
+            self.encoder_proxy.reset()
+            self.encoder_proxy.inject_path_prefix = path_prefix
+            self.encoder_proxy.inject_error_status = injected
+            resp = requests.post(
+                f"{self.lb_url}/v1/chat/completions",
+                json=self._chat_payload(),
+                headers={"Authorization": "Bearer sk-123456"},
+                timeout=30,
+            )
+            self.assertGreaterEqual(self.encoder_proxy.injected_hits, 1)
+            if injected == 400:
+                self.assertEqual(resp.status_code, 400, resp.text)
+            else:
+                self.assertGreaterEqual(resp.status_code, 400, resp.text)
+            self._wait_idle_both_sides()
+        self.encoder_proxy.reset()
+        ok = requests.post(
+            f"{self.lb_url}/v1/chat/completions",
+            json=self._chat_payload(),
+            headers={"Authorization": "Bearer sk-123456"},
+            timeout=90,
+        )
+        self.assertEqual(ok.status_code, 200, ok.text)
+
+    def test_mid_wait_cancellation_cleans_decode_immediately_and_prefill_drains(self):
+        self.encoder_proxy.hold_gate.clear()
+        lb_host_port = self.lb_url.removeprefix("http://")
+        conn = http.client.HTTPConnection(lb_host_port, timeout=90)
+        payload = json.dumps(self._chat_payload(stream=True)).encode("utf-8")
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer sk-123456",
+            },
+        )
+        try:
+            self.assertTrue(
+                self.encoder_proxy.entered.wait(timeout=30),
+                "Prefill never entered encoder wait before cancel",
+            )
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                d_load = self._get_load(self.decode_url)
+                if d_load["disaggregation"]["decode_prealloc_queue_reqs"] > 0:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("Decode never queued request while waiting on encoder")
+
+            # Deliberately sever the client TCP socket while both sides are waiting.
+            # Router keeps Prefill running on disconnect, while Decode aborts its
+            # queued preallocation immediately even with the encoder gate still closed.
+            if conn.sock is not None:
+                try:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            conn.close()
+            self._wait_idle_decode()
+            self.encoder_proxy.hold_gate.set()
+            self._wait_idle_both_sides()
+        finally:
+            self.encoder_proxy.hold_gate.set()
+            conn.close()
+
+        ok = requests.post(
+            f"{self.lb_url}/v1/chat/completions",
+            json=self._chat_payload(),
+            headers={"Authorization": "Bearer sk-123456"},
+            timeout=90,
+        )
+        self.assertEqual(ok.status_code, 200, ok.text)
+
+
+class TestEPDEarlyControllableKimiVL(
+    _ControllableEncoderMixin, TestEPDDisaggregationKimiVL
+):
+    """Control case: under `early` policy, Decode reserves KV while Encoder is held."""
+
+    pd_args = [
+        "--disaggregation-decode-allocation-policy",
+        "early",
+        "--enable-metrics",
+    ]
+
+    def setUp(self):
+        super().setUp()
+        self.encoder_proxy.reset()
+
+    def test_early_reserves_decode_kv_while_waiting_for_encoder(self):
+        self.encoder_proxy.hold_gate.clear()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                future = executor.submit(
+                    requests.post,
+                    f"{self.lb_url}/v1/chat/completions",
+                    json=self._chat_payload(),
+                    headers={"Authorization": "Bearer sk-123456"},
+                    timeout=90,
+                )
+                self.assertTrue(
+                    self.encoder_proxy.entered.wait(timeout=30),
+                    "Prefill never sent /encode to Encoder",
+                )
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    d_load = self._get_load(self.decode_url)
+                    if d_load["num_used_tokens"] > 0:
+                        self.assertGreater(d_load["num_used_tokens"], 0, d_load)
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail(
+                        f"Expected early policy to reserve decode KV while waiting on encoder: {self._get_load(self.decode_url)}"
+                    )
+            finally:
+                self.encoder_proxy.hold_gate.set()
+            resp = future.result(timeout=90)
+            self.assertEqual(resp.status_code, 200, resp.text)
 
 
 class TestEPDDisaggregationMultiEncoders(MMMUMixin, PDDisaggregationServerBase):
@@ -356,7 +745,7 @@ class TestEPDDisaggregationMultiEncoders(MMMUMixin, PDDisaggregationServerBase):
         ]:
             if process:
                 try:
-                    kill_process_tree(process.pid)
+                    terminate_and_kill_process_tree(process)
                 except Exception as e:
                     print(f"Error killing process: {e}")
 
