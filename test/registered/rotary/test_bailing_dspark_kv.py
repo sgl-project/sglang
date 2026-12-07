@@ -23,8 +23,9 @@ register_cuda_ci(est_time=8, stage="base-b", runner_config="1-gpu-small")
 
 
 @pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize("pd_prefill", [False, True])
 @torch.no_grad()
-def test_native_draft_kv_commit(multimodal):
+def test_native_draft_kv_commit(multimodal, pd_prefill):
     if multimodal and not torch.cuda.is_available():
         pytest.skip("production multimodal rotary requires CUDA")
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -136,6 +137,12 @@ def test_native_draft_kv_commit(multimodal):
             rtol=0.02 if dtype == torch.bfloat16 else 1e-5,
             atol=0.003 if dtype == torch.bfloat16 else 1e-6,
         )
+        if pd_prefill:
+            model.prune_to_ctx_kv_injection()
+            assert model.markov_head is model.confidence_head is None
+            assert all(
+                layer.mlp is layer.attention.o_proj is None for layer in model.layers
+            )
         for prefix in (False, True):
             pool.kv_buffer[0].fill_(7)
             model.write_target_hidden_kv(
@@ -143,6 +150,7 @@ def test_native_draft_kv_commit(multimodal):
                 pool=pool,
                 positions=positions,
                 cache_loc=slots.flatten(),
+                swa_loc=slots.flatten().flip(0),
                 cache_loc_2d=slots if prefix else None,
                 commit_lens=lengths if prefix else None,
             )

@@ -319,6 +319,34 @@ class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
             encoder_lens=None,
         )
 
+    def test_prefill_defers_the_gathered_table_until_absorbed_mla(self):
+        backend = self._backend()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            spec_info=None,
+            encoder_lens=None,
+            seq_lens=torch.tensor([3, 2]),
+            seq_lens_cpu=torch.tensor([3, 2]),
+            extend_seq_lens=torch.tensor([2, 1]),
+            extend_seq_lens_cpu=[2, 1],
+            attn_dcp_metadata=SimpleNamespace(
+                dcp_kv_indptr=torch.tensor([0, 3, 5]),
+                dcp_kv_indices=torch.tensor([4, 1, 7, 2, 6], dtype=torch.int32),
+            ),
+        )
+        with get_parallel().override(
+            dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=0
+        ):
+            backend._init_mla_dcp_metadata(batch)
+        metadata = backend.forward_metadata
+        self.assertIsNone(metadata.page_table)
+        self.assertEqual(metadata.cu_seqlens_q.tolist(), [0, 2, 3])
+        self.assertEqual(metadata.cu_seqlens_k.tolist(), [0, 3, 5])
+        table = backend._get_mla_dcp_prefill_page_table(batch)
+        self.assertEqual(table.tolist(), [[4, 1, 7], [2, 6, 0]])
+        self.assertIs(backend._get_mla_dcp_prefill_page_table(batch), table)
+
     def test_graph_decode_metadata_views_the_max_bs_buffers(self):
         """Each captured batch size must not allocate its own DCP page table."""
         backend = self._backend()

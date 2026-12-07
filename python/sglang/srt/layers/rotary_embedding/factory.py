@@ -214,6 +214,7 @@ def get_rope(
                     dtype,
                     mrope_section=rope_scaling["mrope_section"],
                     video_rope=True,
+                    **_bailing_yarn_kwargs(rope_scaling, max_position),
                 )
             elif "mrope_section" in rope_scaling:
                 rotary_emb = MRotaryEmbedding(

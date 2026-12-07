@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
+from sglang.srt.configs.bailing_moe_v2 import BailingMM2Config
 from sglang.srt.configs.model_config import ModelConfig, compute_mla_mscale_scaling
 from sglang.srt.layers.rotary_embedding import (
     bailing_mrope,
@@ -83,22 +84,22 @@ def test_bailing_fp8_trtllm_applies_rotary_before_quantization(mode):
             8, 8, 32, THETA, False, 1.0, DTYPE, device="cpu"
         )
         assert attention._fuse_rope_for_trtllm_mla(batch)
-        for rope in (
-            BailingMRotaryEmbedding(
-                8, 8, 32, THETA, False, DTYPE, mrope_section=[2, 1, 1], video_rope=True
-            ),
-            YaRNScalingBailingMRotaryEmbedding(
+        for rope_type in ("default", "deepseek_yarn"):
+            rope = get_rope(
                 8,
                 8,
                 32,
                 THETA,
                 False,
-                2.0,
+                dict(
+                    rope_type=rope_type,
+                    factor=2.0,
+                    original_max_position_embeddings=32,
+                    mrope_section=[2, 1, 1],
+                    video_rope=True,
+                ),
                 DTYPE,
-                mrope_section=[2, 1, 1],
-                video_rope=True,
-            ),
-        ):
+            )
             attention.rotary_emb = rope
             assert rope.position_start < 0
             assert not attention._fuse_rope_for_trtllm_mla(batch)
@@ -178,10 +179,10 @@ def _run_dsv3_mla(params, skip_rope=False):
     return seen["parent_scaling"], seen.get("rope_type")
 
 
-def _pair(orig, factor, **kw):
+def _pair(orig, factor, dtype=DTYPE, **kw):
     yarn = {**dict(beta_fast=32, beta_slow=1, mscale=1, mscale_all_dim=0), **kw}
     text = DeepseekScalingRotaryEmbedding(
-        64, 64, orig, THETA, False, factor, DTYPE, **yarn
+        64, 64, orig, THETA, False, factor, dtype, **yarn
     )
     video = YaRNScalingBailingMRotaryEmbedding(
         64,
@@ -190,7 +191,7 @@ def _pair(orig, factor, **kw):
         THETA,
         False,
         factor,
-        DTYPE,
+        dtype,
         mrope_section=SECTION,
         video_rope=True,
         **yarn,
@@ -264,9 +265,52 @@ def test_factory_selects_yarn_and_plain_variants():
         is DeepseekScalingRotaryEmbedding
     )
     native = dict(plain, rope_type="default", **YARN)
-    native_rope = get_rope(64, 64, 4096, THETA, False, native, DTYPE)
+    native_rope = get_rope(
+        64, 64, 4096, THETA, False, isolate_bailing_video_rope(native), DTYPE
+    )
     assert type(native_rope) is BailingMRotaryEmbedding
     assert native_rope.scaling_factor == 1.0
+
+
+def test_legacy_mm2_preserves_explicit_yarn():
+    config = BailingMM2Config(
+        llm_config={
+            "rope_scaling": dict(
+                rope_type="yarn",
+                factor=4.0,
+                original_max_position_embeddings=256,
+                beta_fast=16,
+                beta_slow=2,
+                attn_factor=1.25,
+            )
+        },
+        mrope_section=SECTION,
+    )
+    params = config.llm_config.rope_parameters
+    assert params["rope_type"] == "default" and params["video_rope"]
+    rope = get_rope(64, 64, 1024, THETA, False, params, DTYPE)
+    expected = BailingMRotaryEmbedding(
+        64,
+        64,
+        1024,
+        THETA,
+        False,
+        DTYPE,
+        mrope_section=SECTION,
+        video_rope=True,
+        scaling_factor=4,
+        original_max_position_embeddings=256,
+        beta_fast=16,
+        beta_slow=2,
+        attn_factor=1.25,
+    )
+    assert rope.scaling_factor == 4 and rope.original_max_position_embeddings == 256
+    torch.testing.assert_close(
+        rope._compute_inv_freq(THETA), expected._compute_inv_freq(THETA)
+    )
+    torch.testing.assert_close(
+        _rows(rope, [-100, 0, 300]), _rows(expected, [-100, 0, 300])
+    )
 
 
 def test_yarn_cache_matches_1d_mirrors_negative_and_grows():
@@ -313,15 +357,10 @@ def test_yarn_config_reaches_target_and_nextn_isolated(tmp_path, storage):
         "torch_dtype": "bfloat16",
         "mrope_section": SECTION,
         "text_config": {
-            "hidden_size": 2560,
-            "num_hidden_layers": 42,
+            "num_hidden_layers": 4,
             "num_nextn_predict_layers": 1,
-            "num_attention_heads": 32,
             "max_position_embeddings": 262080,
             "rope_theta": THETA,
-            "short_conv_kernel_size": 4,
-            "expert_swiglu_limit_list": [4] * 42,
-            "share_expert_swiglu_limit_list": [4] * 42,
         },
         "quantization_config": {
             "quant_method": "fp8",
@@ -369,22 +408,7 @@ def test_yarn_config_reaches_target_and_nextn_isolated(tmp_path, storage):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 def test_cuda_text_forward_matches_1d_mla_rope_bitwise():
-    yarn = dict(beta_fast=32, beta_slow=1, mscale=1, mscale_all_dim=0)
-    text = DeepseekScalingRotaryEmbedding(
-        64, 64, 262144, THETA, False, 4, torch.bfloat16, **yarn
-    )
-    video = YaRNScalingBailingMRotaryEmbedding(
-        64,
-        64,
-        262144,
-        THETA,
-        False,
-        4,
-        torch.bfloat16,
-        mrope_section=SECTION,
-        video_rope=True,
-        **yarn,
-    )
+    text, video = _pair(orig=262144, factor=4, dtype=torch.bfloat16)
     gen = torch.Generator(device="cuda").manual_seed(3)
     positions = torch.randint(0, 1048576, (256,), device="cuda", generator=gen)
     positions[:4] = torch.tensor([0, 262144, 1040000, 1048575], device="cuda")

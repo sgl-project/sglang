@@ -117,7 +117,7 @@ def _mask_empty_dcp_decode_rows(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # A rank holding no KV for a request must be neutral in the DCP LSE merge.
     empty = cache_seqlens == 0
-    o = torch.where(empty[:, None, None], torch.zeros_like(o), o)
+    o = torch.where(empty[:, None, None], 0.0, o)
     lse = torch.where(empty[:, None], -torch.inf, softmax_lse.T.contiguous())
     return o, lse
 
@@ -1328,6 +1328,20 @@ class FlashAttentionBackend(AttentionBackend):
                 if bs and host_lengths is not None
                 else (self.max_kv_len if bs else 0)
             )
+
+        else:
+            raise NotImplementedError(
+                f"FA3 MLA DCP does not support {forward_batch.forward_mode}."
+            )
+        self.forward_metadata = metadata
+        self.forward_metadata_spec_decode_expand = None
+
+    def _get_mla_dcp_prefill_page_table(self, forward_batch: ForwardBatch):
+        metadata = self.forward_metadata
+        if metadata.page_table is None:
+            dcp = forward_batch.attn_dcp_metadata
+            bs = forward_batch.batch_size
+            device = forward_batch.seq_lens.device
             width = metadata.max_seq_len_k
             positions = torch.arange(width, dtype=torch.int32, device=device)[None, :]
             lens = dcp.dcp_kv_indptr[1 : bs + 1] - dcp.dcp_kv_indptr[:bs]
@@ -1340,12 +1354,7 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.page_table.copy_(
                     torch.where(positions < lens[:, None], dcp.dcp_kv_indices[safe], 0)
                 )
-        else:
-            raise NotImplementedError(
-                f"FA3 MLA DCP does not support {forward_batch.forward_mode}."
-            )
-        self.forward_metadata = metadata
-        self.forward_metadata_spec_decode_expand = None
+        return metadata.page_table
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
@@ -2598,6 +2607,8 @@ class FlashAttentionBackend(AttentionBackend):
                 assert self.fa_impl_ver in (3, 4), "Only FA3/FA4 support here"
                 # Do absorbed multi-latent attention
                 dcp = forward_batch.attn_dcp_metadata if self._use_mla_dcp() else None
+                if dcp is not None:
+                    page_table = self._get_mla_dcp_prefill_page_table(forward_batch)
                 kv_cache = (
                     dcp.dcp_kv_buffer
                     if dcp is not None

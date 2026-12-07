@@ -105,12 +105,19 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
         self.lm_head: Optional[nn.Module] = None
         self._use_fp32_lm_head = envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
 
+    def prune_to_ctx_kv_injection(self) -> None:
+        self.markov_head = None
+        self.confidence_head = None
+        for layer in self.layers:
+            layer.mlp = None
+            layer.attention.o_proj = None
+        torch.cuda.empty_cache()
+
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
         self.embed_tokens = embed_tokens
         self.lm_head = lm_head
-        # These target-owned modules also participate in the draft's lifecycle.
         for module in (embed_tokens, lm_head):
             module._derived_weight_cache_error = self._derived_weight_cache_error
 
@@ -165,16 +172,14 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
                 latent, _ = attn.kv_a_proj_with_mqa(context)
             k_nope = attn.kv_a_layernorm(latent[..., : attn.kv_lora_rank]).unsqueeze(1)
             k_rope = latent[..., attn.kv_lora_rank :].unsqueeze(1)
-            # Q and K use identical rotary math. Rotate just the key as Q;
-            # the empty K view has no heads to load, rotate, or store.
+            # Identical Q/K math lets us rotate one key head without dummy queries.
             k_rope, _ = attn.rotary_emb(positions, k_rope, k_rope[:, :0])
             if cache_loc_2d is None:
                 pool.set_mla_kv_buffer(
                     attn.attn_mqa, KVWriteLoc(cache_loc, physical=True), k_nope, k_rope
                 )
             else:
-                # The pool's fixed-row kernel gates rejected rows without a
-                # device-to-host sync or a dynamic gather under graph capture.
+                # Fixed rows keep rejected-token masking graph-safe.
                 pool.set_mla_kv_buffer_prefix_valid(
                     attn.attn_mqa, cache_loc_2d, commit_lens, k_nope, k_rope
                 )
@@ -247,9 +252,7 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
         params = dict(self.named_parameters())
         loaded, unexpected = set(), []
         required_projections, seen_projections = set(), set()
-        # One runtime parameter contains multiple logical projections and,
-        # under EP, only this rank's experts. The checkpoint iterator is global:
-        # require every original projection before accepting the fused alias.
+        # Validate all checkpoint projections, including experts owned by other ranks.
         for name in params:
             if name.endswith((".experts.w13_weight", ".experts.w2_weight")):
                 prefix = name.rsplit(".experts.", 1)[0]
