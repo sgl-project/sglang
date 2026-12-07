@@ -101,6 +101,7 @@ class ViduS3RealtimeAdapter(BaseRealtimeModelAdapter):
     # The worker runs a session's chunks in order; queuing the next one hides
     # the previous chunk's frame transport from the GPU.
     max_inflight_chunks = 2
+    async_raw_frames = True
 
     def create_state(self) -> ViduS3RealtimeState:
         return ViduS3RealtimeState()

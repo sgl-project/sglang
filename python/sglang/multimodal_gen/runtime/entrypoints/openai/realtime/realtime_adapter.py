@@ -140,6 +140,10 @@ class BaseRealtimeModelAdapter:
     # so the GPU does not wait on host-side transport. The model's stages must
     # tolerate requests that arrive back to back for the same session.
     max_inflight_chunks: int = 1
+    # With --async-output-save, convert and send each chunk's raw frames on
+    # the finalize thread while the next chunk runs. Adapters opt in once
+    # their output path has been checked off the request thread.
+    async_raw_frames: bool = False
 
     def __init__(self):
         self.output_adapter = RawRGBRealtimeOutputAdapter()
@@ -243,6 +247,7 @@ class BaseRealtimeModelAdapter:
     ) -> None:
         batch.realtime_session_id = session.id
         batch.return_raw_frames = True
+        batch.extra["async_raw_frames"] = self.async_raw_frames
         batch.block_idx = chunk.index
         batch.realtime_event_id = event_id
         if session.request is None:
