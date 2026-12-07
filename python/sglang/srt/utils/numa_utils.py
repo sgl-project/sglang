@@ -455,7 +455,8 @@ _MPOL_DEFAULT = 0
 _MPOL_PREFERRED = 1
 _MPOL_BIND = 2
 # Flags get_mempolicy may OR into the returned mode.
-_MPOL_MODE_FLAGS = (1 << 15) | (1 << 14) | (1 << 13)
+_MPOL_F_RELATIVE_NODES = 1 << 14
+_MPOL_MODE_FLAGS = (1 << 15) | _MPOL_F_RELATIVE_NODES | (1 << 13)
 # get_mempolicy flag: return the nodes the thread may allocate on.
 _MPOL_F_MEMS_ALLOWED = 1 << 2
 # Node mask width for the mempolicy syscalls: at least the kernel's node count.
@@ -497,8 +498,18 @@ def gpu_numa_node_for_host_memory(
     return nodes[0] if len(nodes) == 1 else None
 
 
-def _covers_allowed_nodes(libnuma, bind_mask) -> bool:
-    """Whether ``bind_mask`` holds every node this thread may allocate on."""
+def _bind_is_replaceable(libnuma, mode: int, bind_mask, node: int) -> bool:
+    """Whether preferring ``node`` instead of this MPOL_BIND changes nothing but
+    where in the allowed nodes the pages land.
+
+    True only when the bind holds every node the thread may allocate on (so it
+    constrains nothing), ``node`` is one of them, and there is more than one
+    (with a single allowed node the bind already places the pages there). A
+    relative bind's mask counts positions in cpuset.mems, not nodes, so it is
+    never compared and always kept.
+    """
+    if mode & _MPOL_F_RELATIVE_NODES:
+        return False
     allowed = (ctypes.c_ulong * len(bind_mask))()
     if (
         libnuma.get_mempolicy(
@@ -511,7 +522,15 @@ def _covers_allowed_nodes(libnuma, bind_mask) -> bool:
         != 0
     ):
         return False
-    return all(a & ~b == 0 for a, b in zip(allowed, bind_mask))
+    bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    allowed_nodes = [
+        n for n in range(len(allowed) * bits) if allowed[n // bits] >> (n % bits) & 1
+    ]
+    return (
+        all(a & ~b == 0 for a, b in zip(allowed, bind_mask))
+        and node in allowed_nodes
+        and len(allowed_nodes) > 1
+    )
 
 
 @contextmanager
@@ -527,7 +546,8 @@ def allocate_on_node(node: int):
     The scope never makes placement stricter or looser than the process's own
     binding: a thread already under MPOL_BIND (``numactl --membind``) keeps it
     unchanged, unless the bind covers every node the thread may use, which
-    constrains nothing and would place the buffer on the CPUs' node. Yields the
+    constrains nothing and would place the buffer on the CPUs' node (see
+    _bind_is_replaceable for when such a bind is still kept). Yields the
     mode in effect, "preferred" or "existing bind", or None when no policy
     could be set (no libnuma, seccomp without SYS_NICE, node outside
     cpuset.mems).
@@ -552,7 +572,7 @@ def allocate_on_node(node: int):
         if (
             have_saved
             and saved_mode.value & ~_MPOL_MODE_FLAGS == _MPOL_BIND
-            and not _covers_allowed_nodes(libnuma, saved_mask)
+            and not _bind_is_replaceable(libnuma, saved_mode.value, saved_mask, node)
         ):
             applied = "existing bind"
         elif have_saved:
