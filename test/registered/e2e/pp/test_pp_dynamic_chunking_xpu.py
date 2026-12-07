@@ -47,13 +47,13 @@ class TestXPUPPDynamicChunking(PPLongContextXPUServerBase):
 class TestXPUPPDynamicChunkingProbeFallback(PPLongContextXPUServerBase):
     """A probe that runs out of memory disables dynamic chunking, not the server.
 
-    On a 24 GB card a 0.85 static fraction leaves PP0 too little headroom for the
-    15K-token probe; the server must still come up and serve. A full 12K chunk does
-    not fit at this fraction either, so the request stays below one chunk.
+    On a 24 GB card a 0.85 static fraction leaves PP0 about 2.4 GB, far short of the
+    30K-token probe of a 24K initial chunk; the server must still come up and serve.
+    The fixed 24K chunk may not fit either, so the request stays below one chunk.
     """
 
     mem_fraction_static = "0.85"
-    other_args = ["--chunked-prefill-size", "12288", "--enable-dynamic-chunking"]
+    other_args = ["--chunked-prefill-size", "24576", "--enable-dynamic-chunking"]
 
     def test_server_keeps_serving_after_the_probe_fails(self):
         if "Failed to profile prefill latency" not in self.server_log():
