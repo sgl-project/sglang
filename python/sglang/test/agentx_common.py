@@ -30,6 +30,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import huggingface_hub.constants
 import yaml
 
 from sglang.srt.utils import kill_process_tree
@@ -127,7 +128,8 @@ def _bind_point(e2e: Path, config_key: str, commit: str, point: str) -> tuple:
         "FRAMEWORK": master["framework"],
         "PRECISION": master["precision"],
         "TP": str(tp),
-        "EP_SIZE": str(entry["ep"]),
+        # A row without ep, or with ep: null, runs EP 1 as InferenceX's matrix does.
+        "EP_SIZE": str(entry.get("ep") or 1),
         "PP_SIZE": "1",
         "DCP_SIZE": str(dcp),
         "PCP_SIZE": "1",
@@ -193,7 +195,7 @@ def _engine_cli_args(config: dict) -> list:
 
 
 # Mirrors toSglRouter in docs/src/snippets/_agentx.jsx: the dropped set and the
-# policy, request-timeout-secs and retry-max-retries branches must match. Unlike
+# policy, request-timeout-secs and retry branches must match. Unlike
 # the page, an arg in neither set raises here.
 # Args whose behavior is sgl-router's default, or that it has no counterpart for.
 _ROUTER_ARGS_DROPPED = {
@@ -201,7 +203,6 @@ _ROUTER_ARGS_DROPPED = {
     "request-id-headers",
     "connect-timeout-secs",
     "disable-health-check",
-    "disable-retries",
     "balance-abs-threshold",
     "retry-backoff-multiplier",
 }
@@ -220,12 +221,21 @@ def _router_policy(frontend_args: dict) -> str | None:
 
 def _router_cli_args(config: dict) -> list:
     args = []
+    # disable-retries wins over retry-max-retries, as it does in the gateway.
+    retries_off = any(
+        key.replace("_", "-") == "disable-retries" and value is True
+        for key, value in config.items()
+    )
     for key, value in config.items():
         key = key.replace("_", "-")
         if key == "policy":
             args += ["--policy", _router_policy(config)]
         elif key == "retry-max-retries":
-            args += ["--retry-max-attempts", str(int(value) + 1)]
+            if not retries_off:
+                args += ["--retry-max-attempts", str(int(value) + 1)]
+        elif key == "disable-retries":
+            if value is True:
+                args += ["--retry-max-attempts", "1"]
         elif key in _ROUTER_ARGS_PASSED:
             if value is True:
                 args.append(f"--{key}")
@@ -266,7 +276,9 @@ def _server_launch(recipe: dict) -> tuple:
             "--load-publish-endpoint",
             "auto",
         ]
-    env = os.environ.copy()
+    # Models stay in the CI's hub cache when a recipe moves HF_HOME, as they stay
+    # in srt-slurm's shared HF_HUB_CACHE.
+    env = {"HF_HUB_CACHE": huggingface_hub.constants.HF_HUB_CACHE, **os.environ}
     for scope in (recipe.get("environment") or {}, role.get("env") or {}):
         env.update((key, str(value)) for key, value in scope.items())
     return model, served_model_name, other_args, env

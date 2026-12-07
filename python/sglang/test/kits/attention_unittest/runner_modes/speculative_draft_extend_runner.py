@@ -8,7 +8,6 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -433,6 +432,10 @@ class _EagleDraftExtendWorkerHarness:
         settings: EagleDraftRunnerSettings,
     ):
         self.model_runner = fixture.runner
+        # The draft graph runners run the model runner's capture tail hooks.
+        fixture.runner.capture_tail_hooks = getattr(
+            fixture.runner, "capture_tail_hooks", []
+        )
         self.target_worker = SimpleNamespace(model_runner=fixture.runner)
         self.draft_extend_attn_backend = draft_extend_attn_backend
         self.topk = settings.topk
@@ -461,6 +464,10 @@ class _EagleDraftExtendV2WorkerHarness:
         settings: EagleDraftRunnerSettings,
     ):
         self.draft_runner = fixture.runner
+        # The draft graph runners run the model runner's capture tail hooks.
+        fixture.runner.capture_tail_hooks = getattr(
+            fixture.runner, "capture_tail_hooks", []
+        )
         self.target_worker = SimpleNamespace(model_runner=fixture.runner)
         self.draft_extend_attn_backend = draft_extend_attn_backend
         self.topk = settings.topk
@@ -674,7 +681,6 @@ class _EagleDraftExtendForward(nn.Module):
         device: str,
     ):
         super().__init__()
-        self.shared_experts_config = SharedExpertsConfig()
         self.module = module
         self.token_embed = nn.Embedding(
             vocab_size, hidden_size, dtype=dtype, device=device

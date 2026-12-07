@@ -665,6 +665,8 @@ class LTX2TwoStageResidencyController:
 
 class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
     pipeline_name = "LTX2TwoStagePipeline"
+    # stage 2 mounts its own distilled LoRA
+    supports_request_lora = False
     STAGE_2_DISTILLED_SIGMA_VALUES = list(_SHARED_STAGE_2_DISTILLED_SIGMA_VALUES)
     STAGE_1_DISTILLED_LORA_STRENGTH = 0.0
     STAGE_2_DISTILLED_LORA_STRENGTH = 1.0
@@ -736,7 +738,7 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
         self._active_lora_signature = None
         self._use_premerged_stage2_transformer = False
         # set when original mode merges stage-1 distilled LoRA into the DiT base
-        # once at init (see _merge_stage1_distilled_into_base).
+        # once at init (see _maybe_merge_stage1_distilled_into_base).
         self._stage1_distilled_in_base = False
         self._stage1_distilled_base_strength: float | None = None
 
