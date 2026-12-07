@@ -7,6 +7,7 @@ so this runs on any CUDA GPU from SM80, and compared bit for bit with the torch
 reference. On GPUs with FP8 the forced path must also match the native one.
 """
 
+import contextlib
 import unittest
 from unittest.mock import patch
 
@@ -42,8 +43,20 @@ def _decode_kernel(src, dst, N: tl.constexpr):
     tl.store(dst + offs, e4m3_from_byte(tl.load(src + offs)))
 
 
+@contextlib.contextmanager
 def _forced(module, on: bool):
-    return patch.object(module, "fp8_loads_from_bytes", return_value=on)
+    """Force the decode path. The gather picks its kernel once and caches it, so
+    the cache is cleared around each forced case: each one checks its own entry
+    point, and the real choice comes back afterwards."""
+    cached = getattr(module, "_gather_kernel", None)
+    if cached is not None:
+        cached.cache_clear()
+    try:
+        with patch.object(module, "fp8_loads_from_bytes", return_value=on):
+            yield
+    finally:
+        if cached is not None:
+            cached.cache_clear()
 
 
 @unittest.skipUnless(_HAS_CUDA, "needs a CUDA GPU, SM80 or newer")
@@ -177,6 +190,14 @@ class TestEngramGatherFromBytes(CustomTestCase):
         ways = (True, False) if _HAS_FP8 else (True,)
         for on in ways:
             with self.subTest(from_bytes=on), _forced(engram_gather_module, on):
+                self.assertIs(
+                    engram_gather_module._gather_kernel(),
+                    (
+                        engram_gather_module._engram_gather_bytes_kernel
+                        if on
+                        else engram_gather_module._engram_gather_kernel
+                    ),
+                )
                 out = torch.empty(rows, dim, dtype=torch.bfloat16, device="cuda")
                 engram_gather_module.engram_gather(
                     weight_ptr=weight.data_ptr(),
