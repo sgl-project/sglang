@@ -498,5 +498,43 @@ def test_hybrid_attention_core_restores_bcg_live_bounds(monkeypatch) -> None:
     assert dense_mock.call_args.kwargs["cu_seqlens"].tolist() == list(aligned_bounds)
 
 
+def test_rocm_varlen_falls_back_when_aiter_lacks_the_symbol(monkeypatch) -> None:
+    """An AITER build whose Triton mha module has no flash_attn_varlen_func must
+    switch the process to SDPA instead of raising AttributeError."""
+    import importlib
+    import types
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends import (
+        hybrid_window_attn_h3 as backend,
+    )
+
+    real_import = importlib.import_module
+
+    def import_without_symbol(name, *args, **kwargs):
+        if name == "aiter.ops.triton.attention.mha":
+            return types.SimpleNamespace()
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(backend, "_ROCM_SOFTMAX", "aiter")
+    monkeypatch.setattr(backend.importlib, "import_module", import_without_symbol)
+    backend._aiter_triton_varlen_func.cache_clear()
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(10, HEADS, 64) for _ in range(3))
+    cu = torch.tensor([0, 4, 10], dtype=torch.int32)
+    try:
+        out = backend._rocm_varlen(
+            q, k, v, cu_q=cu, cu_k=cu, max_q=6, max_k=6, scale=64**-0.5
+        )
+    finally:
+        backend._aiter_triton_varlen_func.cache_clear()
+
+    assert backend._ROCM_SOFTMAX == "sdpa"
+    for start, end in ((0, 4), (4, 10)):
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            *(t[start:end].transpose(0, 1) for t in (q, k, v)), scale=64**-0.5
+        ).transpose(0, 1)
+        torch.testing.assert_close(out[start:end], expected)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

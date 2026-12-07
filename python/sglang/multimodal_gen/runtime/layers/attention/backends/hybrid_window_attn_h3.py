@@ -341,7 +341,9 @@ def _rocm_varlen(
             softmax_scale=scale,
             causal=causal,
         )
-    except (ImportError, TypeError) as exc:
+    # AttributeError: an AITER build can ship the Triton mha module without
+    # flash_attn_varlen_func.
+    except (ImportError, AttributeError, TypeError) as exc:
         logger.warning(
             "AITER Triton varlen is unavailable for VDN-H3 window softmax (%s). "
             "Using SDPA for the dense legs.",
