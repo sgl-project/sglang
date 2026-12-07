@@ -487,16 +487,22 @@ class TestIndexerFrontMlaRows(CustomTestCase):
     """The KV rows the FP4 indexer front may store in place of the DSA backend."""
 
     def test_offered_only_where_the_backend_stores_them_unchanged(self):
-        """With RoPE still due on k_pe, or rows sharded across DCP ranks, the front
-        would store other bytes at other rows than the backend does."""
+        """Rows with RoPE still due or from prefill must stay with the backend."""
         latent = torch.randn(4, 576).bfloat16()
         k_nope = torch.randn(4, 512).bfloat16()
 
         def offered(mode=ForwardMode.TARGET_VERIFY, **overrides):
-            attn = _attn(**{"rotary_emb": None, "kv_lora_rank": 512, **overrides})
+            attn = _attn(
+                attn_mqa=SimpleNamespace(is_cross_attention=False),
+                is_dcp_mla_decode_phase=lambda batch: False,
+                **{"rotary_emb": None, "kv_lora_rank": 512, **overrides},
+            )
+            batch = _batch(
+                mode, out_cache_loc=torch.arange(4), out_cache_loc_is_physical=False
+            )
             with mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", True):
                 return forward_mla_rocm._indexer_front_mla_rows(
-                    attn, _batch(mode), k_nope, latent
+                    attn, batch, k_nope, latent, pack_q8_for_asm=False
                 )
 
         rows = offered()
@@ -504,7 +510,6 @@ class TestIndexerFrontMlaRows(CustomTestCase):
         self.assertTrue(torch.equal(rows.k_rope, latent[:, 512:]))
         self.assertFalse(rows.stored)
         self.assertIsNone(offered(rotary_emb=object()))
-        self.assertIsNone(offered(dcp_size=2))
         self.assertIsNone(offered(mode=ForwardMode.EXTEND))
 
     def test_core_stores_the_rows_unless_the_front_did(self):

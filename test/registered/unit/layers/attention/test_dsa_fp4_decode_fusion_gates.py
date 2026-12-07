@@ -19,6 +19,122 @@ def _lanes(workspace, scored=False):
 
 
 class TestFuseFp4IndexFrontGate(CustomTestCase):
+    def test_dcp_mla_store_uses_pool_ownership_and_layout(self):
+        """Replicated KV is not divided again, even when the index is sharded."""
+        from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
+        from sglang.srt.layers.attention.dsa.dsa_indexer_hip import (
+            _fp8_ds_mla_layer_buffer,
+        )
+        from sglang.srt.mem_cache.memory_pool import (
+            DSATokenToKVPool,
+            HybridLinearKVPool,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        inner = object.__new__(DSATokenToKVPool)
+        inner.kv_scale_ue8m0 = inner.dsa_kv_cache_store_fp8 = True
+        pool = object.__new__(HybridLinearKVPool)
+        pool.full_kv_pool = inner
+        route = SimpleNamespace(owner=True, view=inner)
+        pool.__dict__["layer_router"] = SimpleNamespace(layer=lambda layer_id: route)
+        buffer = torch.zeros(8, 1, 656, dtype=torch.uint8)
+        pool.get_key_buffer = lambda layer_id: buffer
+        rows = Fp8DsMlaRows(
+            k_nope=torch.empty(2, 512).bfloat16(), k_rope=torch.empty(2, 64).bfloat16()
+        )
+        with get_parallel().override(attn_dcp_size=8, attn_dcp_rank=3):
+
+            def plan():
+                return _fp8_ds_mla_layer_buffer(pool, 0, rows)
+
+            self.assertEqual(plan()[1:], (True, 8, 3))
+            inner.dcp_replicated = True
+            self.assertEqual(plan()[1:], (True, 1, 0))
+            inner.write_loc_is_dcp_resolved = True
+            self.assertIsNone(plan())
+            inner.write_loc_is_dcp_resolved = False
+            route.owner = False
+            self.assertIsNone(plan())
+            route.owner = True
+            buffer = torch.zeros(2, 5, 1, 656, dtype=torch.uint8)[:, :4]
+            self.assertIsNone(plan())
+
+    def test_dcp_attention_stores_exactly_once(self):
+        """ASM and the FP4 front may replace the backend write, never each other."""
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_common.attention_forward_methods import (
+            forward_mla_rocm as rocm,
+        )
+
+        class ReachedDcpAttention(Exception):
+            pass
+
+        class DcpLayer:
+            is_cross_attention = False
+
+            def __call__(self, *args, save_kv_cache, **kwargs):
+                raise ReachedDcpAttention(save_kv_cache)
+
+        layer = DcpLayer()
+        attn = SimpleNamespace(
+            attn_mqa_for_dcp_decode=layer,
+            kv_lora_rank=512,
+            rotary_emb=None,
+            current_attention_backend="dsa",
+            is_dcp_mla_decode_phase=lambda batch: True,
+            _skip_rope_for_dsa_tilelang_fused=lambda: False,
+            _fuse_rope_for_trtllm_mla=lambda batch: False,
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            out_cache_loc=torch.arange(2),
+            encoder_out_cache_loc=torch.arange(2) + 8,
+            out_cache_loc_is_physical=False,
+        )
+        latent = torch.zeros(2, 576).bfloat16()
+
+        def offer(asm):
+            return rocm._indexer_front_mla_rows(
+                attn, batch, latent[:, :512], latent, pack_q8_for_asm=asm
+            )
+
+        with patch.object(rocm, "_use_aiter_gfx95", True):
+            layer.is_cross_attention = True
+            self.assertIsNone(offer(False))
+            layer.is_cross_attention = False
+            translated = rocm.KVWriteLoc.for_batch(
+                batch, full_loc=batch.out_cache_loc + 8
+            )
+            with patch.object(rocm.KVWriteLoc, "for_layer", return_value=translated):
+                self.assertIsNone(offer(False))
+            for asm, stored, expect_backend_store in (
+                (True, False, False),
+                (False, True, False),
+                (False, False, True),
+            ):
+                rows = offer(asm)
+                if asm:
+                    self.assertIsNone(rows)
+                else:
+                    self.assertFalse(rows.stored)
+                    rows.stored = stored
+                with self.assertRaises(ReachedDcpAttention) as caught:
+                    rocm.DeepseekMLARocmForwardMixin.forward_absorb_rocm_core(
+                        attn,
+                        None,
+                        None,
+                        None,
+                        None,
+                        batch,
+                        None,
+                        None,
+                        None,
+                        None,
+                        asm_q8=asm,
+                        mla_rows=rows,
+                    )
+                self.assertEqual(caught.exception.args, (expect_backend_store,))
+
     def test_excludes_layer_split_pool_direct_and_wrapped(self):
         """fuse_fp4_index_front rejects LayerSplitDSATokenToKVPool directly or inside
         HybridLinearKVPool, plain LayerNorm (requires Fp32LayerNormHip), and head

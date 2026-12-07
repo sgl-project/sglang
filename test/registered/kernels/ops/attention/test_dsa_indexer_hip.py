@@ -458,9 +458,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             )
 
     def test_fp4_front_stores_mla_rows_as_the_pool_write(self):
-        """MLA rows handed to the FP4 front land as the pool's fp8_ds_mla write stores
-        them, the reserved slot 0 untouched, and the index-K pages and packed queries
-        stay what the front writes without them."""
+        """Index and MLA stores independently honor ownership; only MLA skips loc 0."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
         from sglang.kernels.ops.kvcache.mla_buffer import (
             Fp8DsMlaRows,
@@ -472,36 +470,47 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
         kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6).to(
             device
         )
-        for tokens, scale_ue8m0 in ((8, True), (32, False), (1, True)):
-            key = torch.randn(tokens, 128, dtype=torch.bfloat16, device=device)
+        for tokens, index_world, mla_world, rank, scale_ue8m0 in (
+            (8, 1, 1, 0, True),
+            (16, 1, 1, 0, False),
+            (24, 1, 1, 0, True),
+            (32, 1, 1, 0, False),
+            (1, 1, 1, 0, True),
+            (96, 8, 8, 0, False),
+            (288, 8, 8, 7, True),
+            (96, 8, 1, 3, True),
+            (96, 1, 8, 3, False),
+        ):
+            key, gate = torch.randn(
+                tokens, 160, dtype=torch.bfloat16, device=device
+            ).split((128, 32), dim=-1)
             query = torch.randn(tokens, 32, 128, dtype=torch.bfloat16, device=device)
-            gate = torch.randn(tokens, 32, dtype=torch.bfloat16, device=device)
             latent = (torch.randn(tokens, 576, device=device) * 4).bfloat16()
             latent[-1, :128] = 0
             rows = Fp8DsMlaRows(
                 k_nope=latent[:, :512].contiguous(), k_rope=latent[:, 512:]
             )
-            loc = torch.arange(tokens, dtype=torch.int64, device=device) * 3 + 5
-            loc[0] = 0
-            p_ref = torch.full((2, 4096), 0x5A, dtype=torch.uint8, device=device)
-            s_ref = torch.full((2, 256), 0x3C, dtype=torch.uint8, device=device)
+            loc = torch.randperm(tokens, device=device)
+            loc[loc == 1] = -1
+            pages = (tokens + 63) // 64
+            p_ref = torch.full((pages, 4096), 0x5A, dtype=torch.uint8, device=device)
+            s_ref = torch.full((pages, 256), 0x3C, dtype=torch.uint8, device=device)
             kv_ref = torch.randint(
-                0, 256, (128, 1, 656), dtype=torch.uint8, device=device
+                0, 256, (tokens, 1, 656), dtype=torch.uint8, device=device
             )
             p_got, s_got, kv_got = p_ref.clone(), s_ref.clone(), kv_ref.clone()
-            args = dict(
-                key=key,
-                norm_weight=kn.weight,
-                norm_bias=kn.bias,
-                norm_eps=kn.variance_epsilon,
-                loc=loc,
-                query=query,
-                gate=gate,
-                softmax_scale=128**-0.5,
+            indexer = SimpleNamespace(
+                k_norm=kn, n_heads=32, head_dim=128, softmax_scale=128**-0.5
             )
 
-            q_ref, w_ref = fp4_index_hip.indexer_fp4_front_prenorm(
-                k_payload=p_ref, k_scale=s_ref, **args
+            index_rank = rank % index_world
+            mla_rank = rank % mla_world
+            local_loc = torch.where(
+                (loc >= 0) & (loc % index_world == index_rank), loc // index_world, -1
+            )
+            fp4_index_hip.store_fp4_index_k(kn(key), p_ref, s_ref, local_loc)
+            q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(
+                query, gate, indexer.softmax_scale
             )
             set_mla_kv_buffer_fp8_ds_mla_triton(
                 kv_ref,
@@ -509,24 +518,70 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
                 rows.k_nope,
                 rows.k_rope,
                 scale_ue8m0=scale_ue8m0,
-                dcp_world_size=1,
-                dcp_rank=0,
+                dcp_world_size=mla_world,
+                dcp_rank=mla_rank,
             )
-            q_got, w_got = fp4_index_hip.indexer_fp4_front_prenorm(
-                k_payload=p_got,
-                k_scale=s_got,
-                mla_rows=rows,
-                mla_kv_buffer=kv_got,
-                mla_scale_ue8m0=scale_ue8m0,
-                **args,
-            )
+            pool = object.__new__(DSATokenToKVPool)
+            pool.dsa_kv_cache_store_fp8 = True
+            pool.kv_scale_ue8m0 = scale_ue8m0
+            pool.dcp_replicated = index_world > mla_world
+            pool.get_key_buffer = lambda layer_id: kv_got
+            pool.get_index_k_fp4_buffers = lambda layer_id: (p_got, s_got)
+            backend = SimpleNamespace(token_to_kv_pool=pool)
+            with (
+                forward_context(ForwardContext(attn_backend=backend)),
+                get_parallel().override(
+                    attn_dcp_size=max(index_world, mla_world), attn_dcp_rank=rank
+                ),
+                patch.object(
+                    dsa_indexer, "dsa_shards_index_k", return_value=index_world > 1
+                ),
+            ):
+                q_got, w_got = dsa_indexer_hip.fp4_index_front_prenorm(
+                    indexer,
+                    SimpleNamespace(out_cache_loc=loc),
+                    0,
+                    key,
+                    query,
+                    gate,
+                    rows,
+                )
 
             self.assertTrue(rows.stored)
             self.assertTrue(torch.equal(kv_ref, kv_got), msg=f"MLA rows, T={tokens}")
             self.assertTrue(torch.equal(p_ref, p_got) and torch.equal(s_ref, s_got))
             self.assertTrue(torch.equal(q_ref.payload, q_got.payload))
             self.assertTrue(torch.equal(q_ref.scale, q_got.scale))
-            self.assertTrue(torch.equal(w_ref, w_got))
+            self.assertTrue(
+                torch.equal(w_ref.view(torch.uint8), w_got.view(torch.uint8))
+            )
+
+    def test_native_fp4_codes_match_software_rne(self):
+        """Hardware conversion must preserve RNE ties, unsigned zero codes and NaNs."""
+        from sglang.kernels.ops.quantization.fp4_indexer_quant import (
+            quantize_fp4_indexer_tensor,
+        )
+
+        ties = torch.tensor(
+            [0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5, 6],
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        query = torch.cat([ties, -ties]).repeat(8)[:128].repeat(1, 16, 1)
+        query[0, 0, :32] = torch.nan
+        packed, scales = quantize_fp4_indexer_tensor(query, rne=True)
+        result, _ = indexer_q_fp4_head_gate(query, query[..., 0].contiguous(), 1.0)
+        self.assertTrue(
+            torch.equal(
+                result.payload, packed.view(torch.uint8).view_as(result.payload)
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                result.scale[:, 0, :, :, 0].transpose(1, 2),
+                scales.view(torch.uint8).view(1, 16, 4),
+            )
+        )
 
     def test_mla_v_absorb_fused_gate_matches_bit_exact(self):
         """Fused mla_v_absorb + output gate preserves double BF16 rounding across

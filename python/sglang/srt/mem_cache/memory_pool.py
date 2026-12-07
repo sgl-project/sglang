@@ -5269,8 +5269,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and type(self)._write_mla_kv_buffer is MLATokenToKVPool._write_mla_kv_buffer
             and type(self)._scatter_mla_rows is MLATokenToKVPool._scatter_mla_rows
             and not self.requires_physical_write_loc
-            and self._write_loc_dcp_span == get_parallel().attn_dcp_size
         )
+
+    def fp8_ds_mla_write_dcp(self) -> tuple[int, int]:
+        if self.write_loc_is_dcp_resolved or self.dcp_replicated:
+            return 1, 0
+        parallel = get_parallel()
+        return parallel.attn_dcp_size, parallel.attn_dcp_rank
 
     def owned_write_rows(self, loc: torch.Tensor) -> torch.Tensor:
         """``loc`` as this rank's rows, -1 at the reserved slot 0 or another rank's."""
@@ -5359,25 +5364,25 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 dcp_world_size=self._write_loc_dcp_span,
                 dcp_rank=get_parallel().attn_dcp_rank,
             )
-        elif (
-            self.dsa_kv_cache_store_fp8
-            and _is_hip
-            and cache_k_rope is not None
-            and set_mla_kv_buffer_fp8_ds_mla_covered(
-                dst_buffer, cache_k_nope, cache_k_rope
-            )
-        ):
-            resolved = self.write_loc_is_dcp_resolved or self.dcp_replicated
-            set_mla_kv_buffer_fp8_ds_mla_triton(
-                dst_buffer,
-                loc,
-                cache_k_nope,
-                cache_k_rope,
-                scale_ue8m0=self.kv_scale_ue8m0,
-                dcp_world_size=1 if resolved else get_parallel().attn_dcp_size,
-                dcp_rank=0 if resolved else get_parallel().attn_dcp_rank,
-            )
         elif self.dsa_kv_cache_store_fp8:
+            if (
+                _is_hip
+                and cache_k_rope is not None
+                and set_mla_kv_buffer_fp8_ds_mla_covered(
+                    dst_buffer, cache_k_nope, cache_k_rope
+                )
+            ):
+                world, rank = self.fp8_ds_mla_write_dcp()
+                set_mla_kv_buffer_fp8_ds_mla_triton(
+                    dst_buffer,
+                    loc,
+                    cache_k_nope,
+                    cache_k_rope,
+                    scale_ue8m0=self.kv_scale_ue8m0,
+                    dcp_world_size=world,
+                    dcp_rank=rank,
+                )
+                return
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes

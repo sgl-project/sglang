@@ -453,28 +453,30 @@ def fuse_fp4_index_front(
 
 def _fp8_ds_mla_layer_buffer(
     pool, layer_id: int, rows: Fp8DsMlaRows
-) -> Optional[Tuple[torch.Tensor, bool]]:
-    """The layer's KV rows and their UE8M0 scale flag where the pool's own MLA write
-    would quantize ``rows`` into an unsharded fp8_ds_mla layout at out_cache_loc;
-    None elsewhere."""
+) -> Optional[Tuple[torch.Tensor, bool, int, int]]:
+    """The row buffer, scale format and ownership of the pool's own MLA write."""
     from sglang.kernels.ops.kvcache.mla_buffer import (
         set_mla_kv_buffer_fp8_ds_mla_covered,
     )
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
-    from sglang.srt.runtime_context import get_parallel
 
-    inner_pool = pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
+    inner_pool = pool
+    if isinstance(pool, HybridLinearKVPool):
+        route = pool.layer_router.layer(layer_id)
+        if not route.owner or route.view is not pool.full_kv_pool:
+            return None
+        inner_pool = pool.full_kv_pool
     if not (
         isinstance(inner_pool, DSATokenToKVPool)
         and inner_pool.dsa_kv_cache_store_fp8
         and inner_pool.supports_external_mla_kv_write
-        and get_parallel().attn_dcp_size == 1
+        and not inner_pool.write_loc_is_dcp_resolved
     ):
         return None
     kv_buffer = pool.get_key_buffer(layer_id)
     if not set_mla_kv_buffer_fp8_ds_mla_covered(kv_buffer, rows.k_nope, rows.k_rope):
         return None
-    return kv_buffer, inner_pool.kv_scale_ue8m0
+    return kv_buffer, inner_pool.kv_scale_ue8m0, *inner_pool.fp8_ds_mla_write_dcp()
 
 
 def fp4_index_front_prenorm(
@@ -496,9 +498,6 @@ def fp4_index_front_prenorm(
     pool = get_token_to_kv_pool()
     out_loc = forward_batch.out_cache_loc
     dcp_size, dcp_rank = _index_k_dcp()
-    mla_kv = None
-    if mla_rows is not None and dcp_size == 1:
-        mla_kv = _fp8_ds_mla_layer_buffer(pool, layer_id, mla_rows)
     kn = indexer.k_norm
     k_payload, k_scale = pool.get_index_k_fp4_buffers(layer_id)
     q_3d = query.view(-1, indexer.n_heads, indexer.head_dim)
@@ -513,6 +512,12 @@ def fp4_index_front_prenorm(
         gate=gate,
     ):
         return None
+    mla_store = (
+        _fp8_ds_mla_layer_buffer(pool, layer_id, mla_rows)
+        if mla_rows is not None
+        else None
+    )
+    mla_buffer, ue8m0, mla_world, mla_rank = mla_store or (None, False, 1, 0)
     return fp4_index_hip.indexer_fp4_front_prenorm(
         key=key,
         norm_weight=kn.weight,
@@ -526,9 +531,11 @@ def fp4_index_front_prenorm(
         softmax_scale=indexer.softmax_scale,
         k_dcp_world_size=dcp_size,
         k_dcp_rank=dcp_rank,
-        mla_rows=mla_rows if mla_kv is not None else None,
-        mla_kv_buffer=mla_kv[0] if mla_kv is not None else None,
-        mla_scale_ue8m0=mla_kv is not None and mla_kv[1],
+        mla_rows=mla_rows if mla_buffer is not None else None,
+        mla_kv_buffer=mla_buffer,
+        mla_scale_ue8m0=ue8m0,
+        mla_dcp_world_size=mla_world,
+        mla_dcp_rank=mla_rank,
     )
 
 

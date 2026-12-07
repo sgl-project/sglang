@@ -588,6 +588,7 @@ def set_mla_kv_buffer_fp8_ds_mla_triton(
         SCALE_UE8M0=scale_ue8m0,
         DCP_RANK=dcp_rank,
         DCP_WORLD_SIZE=dcp_world_size,
+        num_warps=1 if dcp_world_size > 1 else 4,
     )
 
 
