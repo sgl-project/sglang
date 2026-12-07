@@ -25,6 +25,7 @@ from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
+from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -601,6 +602,7 @@ class TpModelWorker(BaseTpWorker):
                 self.dllm_algorithm.block_size if self.dllm_algorithm is not None else 0
             ),
             num_reserved_tokens=compute_num_reserved_tokens(),
+            single_token_read=is_nemotron_decision(self.model_config.hf_config),
         )
         assert max_req_input_len >= 1, (
             f"No prompt fits: max_req_input_len={max_req_input_len} from "

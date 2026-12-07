@@ -92,7 +92,9 @@ def make_worker(dcp_size):
     runner.forward_stream = None
     return NS(
         model_runner=runner,
-        model_config=NS(context_len=CONTEXT),
+        model_config=NS(
+            context_len=CONTEXT, hf_config=NS(architectures=["LlamaForCausalLM"])
+        ),
         random_seed=0,
         device="cpu",
         dllm_algorithm=None,
@@ -127,6 +129,21 @@ class TestDcpLogicalCapacity(CustomTestCase):
         self.assertEqual(info[0], 64)
         self.assertEqual(info[4], 64 * 3)
         self.assertEqual(info[5], 64 * 3 - 6)
+
+    def test_decision_worker_reserves_one_output_token(self):
+        """The legacy margin cut five slots from Decision's input budget."""
+        worker = self.make_worker(1)
+        worker.model_config.hf_config.architectures = ["NemotronForDecision"]
+        worker.model_config.context_len = 131_073
+
+        for kv_capacity, expected in (
+            (262_144, (131_073, 131_072)),
+            (65_536, (65_536, 65_535)),
+        ):
+            with self.subTest(kv_capacity=kv_capacity):
+                worker.model_runner.max_total_num_tokens = kv_capacity
+                info = TpModelWorker.get_worker_info(worker)
+                self.assertEqual(info[4:6], expected)
 
     def test_logical_capacity(self):
         for dcp_size in (1, 2, 8):

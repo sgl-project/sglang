@@ -349,14 +349,16 @@ def get_request_length_limits(
     *,
     dllm_block_size: int,
     num_reserved_tokens: int,
+    single_token_read: bool = False,
 ) -> tuple[int, int]:
     """(max_req_len, max_req_input_len): prompt + output cap, and the longest prompt (inclusive).
 
-    The prompt leaves room for 1 first output token, 5 (no recorded purpose),
-    a dLLM block, and the reserved tokens.
+    The prompt leaves room for the first output token, a dLLM block, and
+    reserved tokens. General generation keeps its existing five-token margin.
     """
     max_req_len = min(context_len, kv_capacity)
-    max_req_input_len = max_req_len - 1 - 5 - dllm_block_size - num_reserved_tokens
+    margin = 0 if single_token_read else 5
+    max_req_input_len = max_req_len - 1 - margin - dllm_block_size - num_reserved_tokens
     return max_req_len, max_req_input_len
 
 
