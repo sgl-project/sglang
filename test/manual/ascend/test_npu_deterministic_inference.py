@@ -1,15 +1,16 @@
-"""Phase 2 NPU tests: deterministic inference for RL rollouts (BS1 vs BSN bitwise).
+"""Check bitwise batch invariance for NPU RL rollouts.
 
-RL rollouts feed generated tokens and logprobs back into the trainer; a rollout
-engine that returns different logprobs for the same prompt depending on how many
-other requests shared the batch silently poisons the training signal. With
-``--enable-deterministic-inference`` the NPU backend swaps in batch-invariant
-kernels, so the same request must
-produce bitwise-identical token ids and logprobs at batch size 1, at batch size
-N, and after reordering the batch.
+Install both dependencies using the sgl-kernel-npu guide:
+https://github.com/sgl-project/sgl-kernel-npu/blob/main/docs/api/en/operators/batch_invariant/installation.md
 
-The suite probes the batch-invariant matmul exposed by sgl-kernel-npu, which
-requires the batch-invariant Torch extension and its CANN vendor operator.
+1. Run the matching CANN vendor `.run` installer with `--quiet`.
+2. Unzip the Torch extension and run `bash build_and_install.sh` from its
+   `batch_invariant_ops` directory in the test's Python environment.
+3. Source the CANN environment and prepend the vendor's `op_api/lib` directory
+   to `LD_LIBRARY_PATH`.
+
+With Qwen3-0.6B in the Ascend model cache, run:
+    ASCEND_RT_VISIBLE_DEVICES=0 python test/manual/ascend/test_npu_deterministic_inference.py -v
 """
 
 import os
@@ -23,11 +24,7 @@ from sglang.test.ascend.test_npu_rl_utils import (
     npu_server,
     post,
 )
-from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
-
-register_npu_ci(est_time=600, suite="extra-b-test-1-npu-a3")
-register_npu_ci(est_time=600, suite="nightly-test-1-npu-a3", nightly=True)
 
 MAX_NEW_TOKENS = 8
 PROMPTS = (
@@ -60,8 +57,7 @@ def _require_batch_invariant_ops():
     import torch
     from sgl_kernel_npu.operators.batch_invariant import matmul_batch_invariant
 
-    # The public wrapper loads the Torch extension lazily. Execute the op to
-    # check that its CANN vendor implementation can be resolved too.
+    # The wrapper resolves the CANN vendor operator on the first call.
     matrix = torch.zeros((16, 16), device="npu", dtype=torch.float16)
     try:
         matmul_batch_invariant(matrix, matrix)
@@ -82,12 +78,6 @@ def _require_batch_invariant_ops():
 
 
 def _signature_of(body):
-    """(token ids, logprobs) of one /generate response entry.
-
-    Logprobs are compared without rounding: batch invariance is a bitwise
-    property, so a rounded comparison would hide the drift this suite exists to
-    catch.
-    """
     meta = body.get("meta_info", {})
     logprobs = tuple(item[0] for item in (meta.get("output_token_logprobs") or ()))
     if not logprobs:
@@ -112,7 +102,6 @@ def _request_signatures(base_url, prompts):
 
 
 def _collect_trials(base_url):
-    """BS=1 reference, a BS=N batch, and a reordered BS=N batch."""
     flush_cache(base_url)
     bs1 = [_request_signatures(base_url, [prompt])[0] for prompt in PROMPTS]
 
@@ -163,8 +152,6 @@ class _DeterministicServerCase:
 
 @unittest.skipUnless(HAVE_MODEL, f"model not found: {QWEN3_0_6B_WEIGHTS_PATH}")
 class TestNpuDeterministicInference(_DeterministicServerCase, CustomTestCase):
-    """Same prompt, same tokens and logprobs at BS1, BSN and reversed order."""
-
     def test_01_bs1_matches_bsn_bitwise(self):
         _assert_bitwise_determinism(self, self.trials, "deterministic inference")
 
@@ -173,13 +160,6 @@ class TestNpuDeterministicInference(_DeterministicServerCase, CustomTestCase):
 class TestNpuDeterministicInferenceOnPolicyTarget(
     _DeterministicServerCase, CustomTestCase
 ):
-    """--rl-on-policy-target fsdp keeps inference deterministic.
-
-    The on-policy target selects the numerical contract the rollout must match
-    (an FSDP trainer); enabling it must not weaken batch invariance, and the
-    server must actually accept and register the flag.
-    """
-
     extra_server_args = ("--rl-on-policy-target", "fsdp")
 
     def test_01_bs1_matches_bsn_bitwise(self):

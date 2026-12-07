@@ -11,7 +11,12 @@ from sglang.srt.state_capturer.routed_experts import (
     extract_routed_experts_from_meta_info,
 )
 from sglang.test.ascend import test_npu_rl_weights as weights
-from sglang.test.ascend.test_npu_rl_utils import npu_rl_env, npu_server, post
+from sglang.test.ascend.test_npu_rl_utils import (
+    flush_cache,
+    npu_rl_env,
+    npu_server,
+    post,
+)
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -66,13 +71,7 @@ def _model_config(model_path):
 
 
 def _moe_layer_start(config, num_layers):
-    """Index of the first MoE layer of the reduced model.
-
-    GLM-5.2 marks its first layers dense via ``mlp_layer_types`` (matching
-    ``first_k_dense_replace``). Dense layers never route, so their columns in
-    the returned tensor are never written by the capturer; expert-id checks
-    start at the first non-dense layer.
-    """
+    """Dense layers have no routed expert IDs."""
     types = config.get("mlp_layer_types")
     if not types:
         return int(config.get("first_k_dense_replace", 0))
@@ -93,7 +92,6 @@ def generate(base_url, text, **extra):
 
 
 def responses(body):
-    """Per-request responses of a /generate reply, single or batched."""
     return body if isinstance(body, list) else [body]
 
 
@@ -176,7 +174,6 @@ class TestNpuReturnRoutedExperts(RoutedExpertsTestMixin, CustomTestCase):
     moe_a2a_backend = "none"
 
     def test_01_shape_and_rows(self):
-        """Rows = seqlen-1; shape [rows, num_layers, topk]; ids valid and unique."""
         for prompt in PROMPTS:
             body = generate(self.base_url, prompt)
             experts = self._experts(body)
@@ -224,24 +221,34 @@ class TestNpuReturnRoutedExperts(RoutedExpertsTestMixin, CustomTestCase):
         )
 
     def test_03_batch_alignment_and_disabled_requests(self):
-        """Every request of a batch gets its own rows; disabled requests get none.
-
-        Also the negative path: a request that does not ask for routed experts
-        must not receive the field, even when it races one that does.
-        """
+        """Batch readback matches each request's own prefill expert IDs."""
         batch = list(PROMPTS) + [LONG_PROMPT * 3]
+        flush_cache(self.base_url)
+        solo = [generate(self.base_url, prompt) for prompt in batch]
+        # Force the mixed batch to compute its own prefill rows.
+        flush_cache(self.base_url)
         bodies = responses(generate(self.base_url, batch))
         self.assertEqual(len(bodies), len(batch), "batch reply lost a request")
-        for prompt, body in zip(batch, bodies):
+        for prompt, reference, body in zip(batch, solo, bodies):
             experts = self._experts(body)
             self._check_shape_and_ids(experts)
             self.assertEqual(
                 experts.shape[0],
                 seqlen(body) - 1,
-                f"rows of one request leaked across the batch for {prompt!r}",
+                f"unexpected row count for {prompt!r}",
+            )
+            prompt_tokens = body["meta_info"]["prompt_tokens"]
+            self.assertEqual(prompt_tokens, reference["meta_info"]["prompt_tokens"])
+            # Compare unordered expert sets for prefill tokens.
+            np.testing.assert_array_equal(
+                np.sort(experts[:prompt_tokens, self.moe_start :, :], axis=-1),
+                np.sort(
+                    self._experts(reference)[:prompt_tokens, self.moe_start :, :],
+                    axis=-1,
+                ),
+                err_msg=f"batched prefill routes differ from solo routes for {prompt!r}",
             )
 
-        # The same prompt twice in one greedy batch must route identically.
         twins = responses(generate(self.base_url, [PROMPTS[0], PROMPTS[0]]))
         self.assertTrue(
             np.array_equal(self._experts(twins[0]), self._experts(twins[1])),
