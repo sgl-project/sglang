@@ -34,6 +34,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     DeltaMessage,
     Function,
     FunctionResponse,
+    TokenizeRequest,
     Tool,
     ToolCall,
     UsageInfo,
@@ -245,6 +246,25 @@ class TestChatCompletionRequest(CustomTestCase):
         self.assertEqual(request.reasoning_effort, "none")
         self.assertFalse(request.chat_template_kwargs.get("thinking"))
         self.assertFalse(request.chat_template_kwargs.get("enable_thinking"))
+
+    def test_reasoning_effort_off_is_the_none_tier(self):
+        """Qwen4 documents reasoning_effort="off"; it is accepted wherever an
+        effort is, and disables thinking like "none"."""
+        messages = [{"role": "user", "content": "Hello"}]
+        for body in (
+            {"reasoning_effort": "off"},
+            {"reasoning": {"effort": "off"}},
+            {"thinking": {"effort": "off"}},
+        ):
+            with self.subTest(**body):
+                request = ChatCompletionRequest(
+                    model="test-model", messages=messages, **body
+                )
+                self.assertEqual(request.reasoning_effort, "none")
+                self.assertIs(request.chat_template_kwargs["thinking"], False)
+                self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
+        tokenize = TokenizeRequest(messages=messages, reasoning_effort="off")
+        self.assertEqual(tokenize.reasoning_effort, "none")
 
     def test_chat_completion_reasoning_effort_none_overrides_enabled(self):
         messages = [{"role": "user", "content": "Hello"}]

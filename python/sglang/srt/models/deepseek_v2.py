@@ -1077,6 +1077,11 @@ class DeepseekV2MoE(nn.Module):
             )
         ]
 
+    def mega_moe_buffer(self):
+        from sglang.srt.layers.moe.mega_moe import _mega_moe_buffer
+
+        return _mega_moe_buffer(self)
+
     def _can_dual_stream_graph(self, hidden_states: torch.Tensor) -> bool:
         return (
             _enable_pcg_dsv2_dual_stream
@@ -2192,6 +2197,9 @@ class DeepseekV2AttentionMLA(
     DeepseekMLAFusedRopeRocmForwardMixin,
     DeepseekMLACpuForwardMixin,
 ):
+    # ModelRunner gathers full-head Q weights for --dcp-replicate-q-proj.
+    supports_dcp_replicated_q_proj = True
+
     def __init__(
         self,
         config: PretrainedConfig,
