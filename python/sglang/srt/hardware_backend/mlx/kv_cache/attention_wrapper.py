@@ -75,13 +75,15 @@ class BatchedDecodeContext:
             self.attention_pool_index_by_layer = {
                 idx: idx for idx in range(len(self.attention_layer_caches))
             }
-        if self.aot.rope is not None and not self.full_kv_pool_index_by_layer:
-            # The fused scatter addresses pool buffers by full-attention index;
-            # defaulting to the cache index would write the wrong buffer
+        if (
+            self.aot.rope is not None or self.aot.paged_decode is not None
+        ) and not self.full_kv_pool_index_by_layer:
+            # The fused pool kernels address pool buffers by full-attention index;
+            # defaulting to the cache index would write/read the wrong buffer
             # whenever sliding-window layers are interleaved.
             raise ValueError(
                 "BatchedDecodeContext requires full_kv_pool_index_by_layer "
-                "when the fused AOT RoPE + pool-scatter kernel is active"
+                "when an AOT pool kernel is active"
             )
 
     def decode_padding(
@@ -137,6 +139,7 @@ class BatchedDecodeContext:
         attention_layer_indices: list[int] | None = None,
         attention_pool_index_by_layer: dict[int, int] | None = None,
         full_kv_pool_index_by_layer: dict[int, int] | None = None,
+        req_owned_lens: dict[str, int] | None = None,
     ) -> BatchedDecodeContext:
         batch_size = len(req_ids)
         if attention_layer_indices is None:
@@ -163,6 +166,7 @@ class BatchedDecodeContext:
                 req_pool_idx=req_pool_idx,
                 req_to_token_pool=req_to_token_pool,
                 layer_caches=attention_layer_caches,
+                req_owned_lens=req_owned_lens,
             ),
         )
 
@@ -228,6 +232,12 @@ class MLXAttentionWrapper(nn.Module):
         object.__setattr__(
             self, "_sink_kwargs", {} if sinks is None else {"sinks": sinks}
         )
+        sinks_f32 = None
+        if sinks is not None and sinks.ndim == 1 and sinks.shape[0] == n_heads:
+            sinks_f32 = mx.contiguous(
+                sinks.astype(mx.float32) if sinks.dtype != mx.float32 else sinks
+            )
+        object.__setattr__(self, "_sinks_f32", sinks_f32)
 
     def __call__(self, x: mx.array, mask: Any = None, cache: Any = None) -> mx.array:
         ctx = get_context()
@@ -282,6 +292,7 @@ class MLXAttentionWrapper(nn.Module):
         cache_idx = ctx.attention_pool_index_by_layer[layer_idx]
         window = self._window_size
 
+        rope_scattered_pool = False
         if ctx.aot.rope is not None and window is None:
             # AOT path: real .metallib RoPE + fused scatter into this layer's
             # pool buffer.
@@ -293,6 +304,7 @@ class MLXAttentionWrapper(nn.Module):
                 ctx.full_kv_pool_index_by_layer[layer_idx],
                 ctx.aot.rope,
             )
+            rope_scattered_pool = ctx.aot.rope.new_token_slots is not None
         else:
             # Fallback: MLX's built-in mx.fast.rope. Used when the AOT kernel
             # isn't built, the model uses an unsupported RoPE variant, or the
@@ -301,6 +313,71 @@ class MLXAttentionWrapper(nn.Module):
             keys = inner.rope(keys, offset=offsets)
 
         layer_caches = ctx.attention_layer_caches[cache_idx]
+        paged_ctx = ctx.aot.paged_decode
+        if (
+            paged_ctx is not None
+            and window is None
+            and head_dim == paged_ctx.kernel.head_dim
+            and n_heads == paged_ctx.kernel.num_qo_heads
+            and n_kv_heads == paged_ctx.kernel.num_kv_heads
+            and keys.dtype in (mx.float16, mx.bfloat16, mx.float32)
+            and (self._sinks is None or self._sinks_f32 is not None)
+            and all(isinstance(c, ContiguousAttentionKVCache) for c in layer_caches)
+        ):
+            full_pool_idx = ctx.full_kv_pool_index_by_layer[layer_idx]
+            q_flat = queries[:, :, 0, :]
+            k_pool = paged_ctx.kv_pool.k_buffer[full_pool_idx]
+            v_pool = paged_ctx.kv_pool.v_buffer[full_pool_idx]
+            if rope_scattered_pool:
+                attn_flat = paged_ctx.kernel.paged_decode_attn(
+                    q_flat,
+                    k_pool,
+                    v_pool,
+                    paged_ctx.page_table,
+                    ctx.valid_lens,
+                    head_dim=head_dim,
+                    num_qo_heads=n_heads,
+                    num_kv_heads=n_kv_heads,
+                    scale=self._scale,
+                    sinks=self._sinks_f32,
+                )
+            else:
+                attn_flat, k_pool_new, v_pool_new = (
+                    paged_ctx.kernel.paged_decode_attn_write_kv(
+                        q_flat,
+                        keys[:, :, 0, :],
+                        values[:, :, 0, :],
+                        k_pool,
+                        v_pool,
+                        paged_ctx.page_table,
+                        ctx.valid_lens,
+                        paged_ctx.new_token_slots,
+                        head_dim=head_dim,
+                        num_qo_heads=n_heads,
+                        num_kv_heads=n_kv_heads,
+                        scale=self._scale,
+                        sinks=self._sinks_f32,
+                    )
+                )
+                paged_ctx.kv_pool.k_buffer[full_pool_idx] = k_pool_new
+                paged_ctx.kv_pool.v_buffer[full_pool_idx] = v_pool_new
+
+            slot_list = paged_ctx.new_token_slots_list
+            for i in range(B):
+                layer_caches[i].record_pooled_token(
+                    paged_ctx.kv_pool,
+                    full_pool_idx,
+                    slot_list[i],
+                    n_kv_heads,
+                    head_dim,
+                    keys.dtype,
+                )
+
+            output = attn_flat.reshape(B, 1, -1)
+            if gate is not None:
+                output = output * mx.sigmoid(gate)
+            return inner.o_proj(output)
+
         # A sliding-window layer reads only the trailing ``window`` keys, so its
         # padded width differs from the unwindowed one.  Both are memoised on
         # the context and shared by every layer of their kind.

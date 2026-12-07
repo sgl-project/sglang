@@ -77,9 +77,12 @@ def _get_version():
 
 metal_shader_sources = [
     "csrc/metal/rope_pool_fused.metal",
+    "csrc/metal/paged_decode_attn.metal",
 ]
 cxx_sources = [
+    "csrc/metal/bindings.cpp",
     "csrc/metal/rope_pool_fused.cpp",
+    "csrc/metal/paged_decode_attn.cpp",
 ]
 
 setup(

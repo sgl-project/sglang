@@ -121,6 +121,7 @@ class MlxTpModelWorker(TpModelWorker):
         # rid -> req.retraction_count when its MLX state was created.
         self._req_retraction_count: dict[str, int] = {}
         self._mlx_pool_initialized = False
+        self._inflight_chained_tokens: Optional[mx.array] = None
 
     def get_pad_input_ids_func(self):
         """Override since the stub ModelRunner has no real model."""
@@ -171,6 +172,12 @@ class MlxTpModelWorker(TpModelWorker):
     def prepare_for_kv_cache_release(self, req) -> None:
         """Write the request's MLX state to the pool at the scheduler's radix
         insert point, while the request still owns its req_to_token row."""
+        inflight = getattr(self, "_inflight_chained_tokens", None)
+        if inflight is not None:
+            # Ensure any lookahead chained decode kernel finishes writing its
+            # pool slot before radix insertion or lookahead slot recycling.
+            mx.eval(inflight)
+            self._inflight_chained_tokens = None
         if self._mlx_runner.has_request(req.rid):
             self._mlx_runner.store_auxiliary_state_for_request(req.rid)
             # Prefer the just-snapshotted live auxiliary state for the final
@@ -587,6 +594,7 @@ class MlxTpModelWorker(TpModelWorker):
         and extend lists are always empty for a chained decode.
         """
         pending = self._mlx_runner.decode_batch_start_chained(prev_pending)
+        self._inflight_chained_tokens = pending.lazy_tokens
         mx.async_eval(pending.lazy_tokens)
         return MlxLaunch(
             lazy_tokens=pending.lazy_tokens,
@@ -619,6 +627,8 @@ class MlxTpModelWorker(TpModelWorker):
         if launch.mode == "decode":
             assert decode is not None
             next_tokens_list = self._mlx_runner.decode_batch_finalize(decode)
+            if getattr(self, "_inflight_chained_tokens", None) is decode.lazy_tokens:
+                self._inflight_chained_tokens = None
             self._collect_step_logprobs(
                 step_logprob_rows, decode.lazy_logprobs, decode.req_ids
             )

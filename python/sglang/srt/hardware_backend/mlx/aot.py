@@ -7,19 +7,22 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 import mlx.core as mx
+import numpy as np
 
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
+SUPPORTED_PAGED_DECODE_HEAD_DIMS = frozenset({64, 128, 256})
 
-def _load_metal_rope_pool_fused():
+
+def _load_metal_module(feature_flag: str):
     try:
         from sgl_kernel import metal
     except ImportError as exc:
         raise ImportError(
             "sgl_kernel.metal is not importable. Install sgl-kernel in the "
-            "active environment before enabling SGLANG_MLX_USE_CUSTOM_ROPE."
+            f"active environment before enabling {feature_flag}."
         ) from exc
 
     import_error = getattr(metal, "_IMPORT_ERROR", None)
@@ -28,10 +31,19 @@ def _load_metal_rope_pool_fused():
         raise ImportError(
             "sgl_kernel.metal is importable, but the native Metal extension "
             f"or metallib is not available.{reason} Install the Metal kernels "
-            "with `uv run python/sglang/kernels/aot/setup_metal.py install` "
+            "with `python python/sglang/kernels/aot/setup_metal.py install` "
             "from the SGLang repo root in the active environment."
         ) from import_error
-    return metal.rope_pool_fused
+    return metal
+
+
+def _load_metal_rope_pool_fused():
+    return _load_metal_module("SGLANG_MLX_USE_CUSTOM_ROPE").rope_pool_fused
+
+
+def _load_metal_paged_decode_attn():
+    metal = _load_metal_module("SGLANG_MLX_USE_PAGED_DECODE_ATTN")
+    return metal.paged_decode_attn, metal.paged_decode_attn_write_kv
 
 
 @dataclass
@@ -44,6 +56,26 @@ class MlxAOTRoPEKernel:
     def enabled(self) -> bool:
         return (
             self.base > 0.0 and bool(self.config) and self.rope_pool_fused is not None
+        )
+
+
+@dataclass
+class MlxAOTPagedDecodeKernel:
+    head_dim: int = 0
+    num_qo_heads: int = 0
+    num_kv_heads: int = 0
+    paged_decode_attn: Optional[Any] = None
+    paged_decode_attn_write_kv: Optional[Any] = None
+
+    @property
+    def enabled(self) -> bool:
+        return (
+            self.head_dim in SUPPORTED_PAGED_DECODE_HEAD_DIMS
+            and self.num_qo_heads > 0
+            and self.num_kv_heads > 0
+            and self.num_qo_heads % self.num_kv_heads == 0
+            and self.paged_decode_attn is not None
+            and self.paged_decode_attn_write_kv is not None
         )
 
 
@@ -65,6 +97,9 @@ class MlxAOTKernelSpec:
 @dataclass
 class MlxAOTKernelSet:
     rope: MlxAOTRoPEKernel = field(default_factory=MlxAOTRoPEKernel)
+    paged_decode_attn: MlxAOTPagedDecodeKernel = field(
+        default_factory=MlxAOTPagedDecodeKernel
+    )
     selected_kernel_names: tuple[str, ...] = ()
 
 
@@ -177,6 +212,55 @@ def _build_rope_kernel(inputs: MlxAOTKernelBuildInputs) -> MlxAOTRoPEKernel:
     )
 
 
+def _build_paged_decode_attn_kernel(
+    inputs: MlxAOTKernelBuildInputs,
+) -> MlxAOTPagedDecodeKernel:
+    from sglang.srt.hardware_backend.mlx.kv_cache.attention_contract import (
+        get_num_heads,
+    )
+
+    head_dim = int(inputs.head_dim)
+    num_kv_heads = int(inputs.n_kv_heads)
+    if head_dim not in SUPPORTED_PAGED_DECODE_HEAD_DIMS or num_kv_heads <= 0:
+        return MlxAOTPagedDecodeKernel()
+
+    sample_attn = getattr(inputs.sample_attn, "_inner", inputs.sample_attn)
+    num_qo_heads = get_num_heads(sample_attn)
+    if (
+        num_qo_heads is None
+        or int(num_qo_heads) <= 0
+        or int(num_qo_heads) % num_kv_heads != 0
+    ):
+        return MlxAOTPagedDecodeKernel()
+    num_qo_heads = int(num_qo_heads)
+
+    try:
+        paged_decode_attn_fn, paged_decode_attn_write_kv_fn = (
+            _load_metal_paged_decode_attn()
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.info(
+            "AOT Metal paged decode attention not available (%s) - "
+            "falling back to mx.fast.scaled_dot_product_attention.",
+            exc,
+        )
+        return MlxAOTPagedDecodeKernel()
+
+    logger.info(
+        "AOT Metal paged decode attention ENABLED: head_dim=%d, n_heads=%d, n_kv=%d",
+        head_dim,
+        num_qo_heads,
+        num_kv_heads,
+    )
+    return MlxAOTPagedDecodeKernel(
+        head_dim=head_dim,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        paged_decode_attn=paged_decode_attn_fn,
+        paged_decode_attn_write_kv=paged_decode_attn_write_kv_fn,
+    )
+
+
 MLX_AOT_KERNEL_REGISTRY = MlxAOTKernelRegistry(
     specs=(
         MlxAOTKernelSpec(
@@ -184,6 +268,12 @@ MLX_AOT_KERNEL_REGISTRY = MlxAOTKernelRegistry(
             kernel_attr="rope",
             is_enabled=lambda: envs.SGLANG_MLX_USE_CUSTOM_ROPE.get(),
             build=_build_rope_kernel,
+        ),
+        MlxAOTKernelSpec(
+            name="metal_paged_decode_attn",
+            kernel_attr="paged_decode_attn",
+            is_enabled=lambda: envs.SGLANG_MLX_USE_PAGED_DECODE_ATTN.get(),
+            build=_build_paged_decode_attn_kernel,
         ),
     )
 )
@@ -197,8 +287,18 @@ class MlxAOTRoPEContext:
 
 
 @dataclass
+class MlxAOTPagedDecodeContext:
+    kernel: MlxAOTPagedDecodeKernel
+    kv_pool: Any
+    page_table: mx.array
+    new_token_slots: mx.array
+    new_token_slots_list: list[int]
+
+
+@dataclass
 class MlxAOTKernelContext:
     rope: Optional[MlxAOTRoPEContext] = None
+    paged_decode: Optional[MlxAOTPagedDecodeContext] = None
 
     @classmethod
     def from_decode(
@@ -210,40 +310,81 @@ class MlxAOTKernelContext:
         req_pool_idx: dict[str, int],
         req_to_token_pool: Any | None,
         # Only .offset is read (absolute on every cache kind) and the slot
-        # lookup is layer-agnostic; the wrapper gates the fused pool scatter
-        # to full-attention layers.
+        # lookup is layer-agnostic; the wrapper gates pool access to
+        # full-attention layers.
         layer_caches: list[list[Any]],
+        req_owned_lens: dict[str, int] | None = None,
     ) -> MlxAOTKernelContext:
         """Build optional AOT context for one batched decode step."""
-        if not aot_kernels.rope.enabled or kv_pool is None:
+        rope_enabled = aot_kernels.rope.enabled
+        paged_enabled = aot_kernels.paged_decode_attn.enabled
+        if (not rope_enabled and not paged_enabled) or kv_pool is None:
             return cls()
 
-        new_token_slots = None
-        if req_to_token_pool is not None:
+        new_token_slots: Optional[mx.array] = None
+        paged_ctx: Optional[MlxAOTPagedDecodeContext] = None
+
+        if req_to_token_pool is not None and req_ids:
             try:
-                slot_ids = []
+                r2t_tensor = req_to_token_pool.req_to_token
+                row_width = int(r2t_tensor.shape[1])
+                r2t_np = r2t_tensor.numpy()
+                slot_ids: list[int] = []
+                row_indices: list[int] = []
+                valid_lens: list[int] = []
+
                 for req_idx, req_id in enumerate(req_ids):
                     pool_idx = req_pool_idx.get(req_id)
                     if pool_idx is None:
                         raise KeyError(req_id)
-                    slot = int(
-                        req_to_token_pool.req_to_token[
-                            pool_idx, layer_caches[0][req_idx].offset
-                        ].item()
-                    )
+                    valid_len = int(layer_caches[0][req_idx].offset) + 1
+                    if valid_len > row_width:
+                        raise IndexError(
+                            f"req {req_id} valid_len={valid_len} exceeds row_width={row_width}"
+                        )
+                    if req_owned_lens is not None:
+                        owned = int(req_owned_lens.get(req_id, 0))
+                        if owned < valid_len:
+                            raise PermissionError(
+                                f"req {req_id} owns {owned} pool slots, needs {valid_len}"
+                            )
+                    slot = int(r2t_np[pool_idx, valid_len - 1])
+                    if slot <= 0:
+                        raise ValueError(
+                            f"req {req_id} has invalid slot={slot} at pos={valid_len - 1}"
+                        )
                     slot_ids.append(slot)
+                    row_indices.append(pool_idx)
+                    valid_lens.append(valid_len)
+
                 new_token_slots = mx.array(slot_ids, dtype=mx.int32)
+                if paged_enabled:
+                    max_valid_len = max(valid_lens)
+                    table_np = np.zeros((len(req_ids), max_valid_len), dtype=np.int32)
+                    for i, (pool_idx, valid_len) in enumerate(
+                        zip(row_indices, valid_lens)
+                    ):
+                        table_np[i, :valid_len] = r2t_np[pool_idx, :valid_len]
+                    paged_ctx = MlxAOTPagedDecodeContext(
+                        kernel=aot_kernels.paged_decode_attn,
+                        kv_pool=kv_pool,
+                        page_table=mx.array(table_np, dtype=mx.int32),
+                        new_token_slots=new_token_slots,
+                        new_token_slots_list=slot_ids,
+                    )
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "AOT RoPE: failed to resolve new-token slots (%s); "
-                    "falling back to RoPE-only for this decode step",
+                logger.debug(
+                    "AOT pool slot resolution skipped (%s); using fallback decode path",
                     exc,
                 )
 
-        return cls(
-            rope=MlxAOTRoPEContext(
+        rope_ctx = (
+            MlxAOTRoPEContext(
                 kernel=aot_kernels.rope,
                 kv_pool=kv_pool,
                 new_token_slots=new_token_slots,
             )
+            if rope_enabled
+            else None
         )
+        return cls(rope=rope_ctx, paged_decode=paged_ctx)

@@ -185,10 +185,11 @@ class SchedulerMlxOverlapMixin:
 
         def _launch_chained(prev: MlxPendingJob) -> MlxPendingJob:
             assert prev.launch.decode is not None
-            # Composition is identical to prev: every scheduler-side field
-            # carries over, and only a fresh batch copy of the same
-            # underlying ScheduleBatch is needed so process_batch_result
-            # updates the same req objects with the new token.
+            # Allocate the chained step's pool slot and advance seq_lens on the
+            # live schedule_batch so paged decode owns a dedicated slot on every
+            # chained step while preserving batch_copy's launch_ts contract.
+            if hasattr(prev.schedule_batch, "prepare_for_decode"):
+                prev.schedule_batch.prepare_for_decode()
             batch_copy = prev.batch_copy.copy()
             self._prepare_mlx_launch(batch_copy)
             # Keep the live scheduler batch's iteration aligned: when the
@@ -230,6 +231,9 @@ class SchedulerMlxOverlapMixin:
                 and pending_curr.launch.decode is not None
                 and pending_curr.chain_safe
                 and not self.waiting_queue
+                and getattr(
+                    pending_curr.schedule_batch, "check_decode_mem", lambda: True
+                )()
                 # A request taken out since the launch must not run on its
                 # released row.
                 and all(req in self.running_reqs for req in pending_curr.reqs)

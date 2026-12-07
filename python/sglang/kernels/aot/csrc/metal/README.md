@@ -7,6 +7,7 @@ Custom Apple Metal kernels for the MLX backend on Apple Silicon. Shader sources 
 | Kernel | Description | Tested on |
 | --- | --- | --- |
 | `rope_pool_fused` | Fused NeoX RoPE for Q/K plus K/V scatter into the MLX KV pool. | Apple Silicon / MLX |
+| `paged_decode_attn` | 1-pass and 2-pass Split-KV paged GQA decode attention over `MlxAttentionKVPool` (`head_dim` 64/128/256, fp16/bf16/fp32, optional `sinks`), plus `paged_decode_attn_write_kv` with fused K/V pool scatter. | Apple M5 Pro (48 GB) / macOS 27.2.1 / MLX 0.32.4 |
 
 ## Adding a new Metal kernel
 

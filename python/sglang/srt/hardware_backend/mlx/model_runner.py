@@ -100,6 +100,8 @@ class MlxPendingPrefill:
     req_pool_idx: int
     synced_offset: int
     lazy_logprobs: MlxLazyLogprobs | None = None
+    req_kv: Any | None = None
+    owned_len: int = 0
 
 
 @dataclass
@@ -118,6 +120,7 @@ class MlxPendingExtend:
     new_token_ids: list[int]
     new_synced_offset: int
     lazy_logprobs: MlxLazyLogprobs | None = None
+    new_owned_len: int | None = None
 
 
 @dataclass
@@ -267,6 +270,8 @@ class MlxModelRunner:
         self._req_to_token_pool: ReqToTokenPool | None = None
         self._req_pool_idx: dict[str, int] = {}
         self._req_synced_offset: dict[str, int] = {}
+        self._req_kv_info: dict[str, Any] = {}
+        self._req_owned_len: dict[str, int] = {}
 
         self._pool_size = self._compute_pool_size(pool_size)
         self._aot_kernels = self._build_aot_kernels()
@@ -715,11 +720,33 @@ class MlxModelRunner:
             self._cache_layout.attention_attr(layer_idx),
         )
         n_kv_heads, head_dim, _ = self._get_attn_config()
-        return MLX_AOT_KERNEL_REGISTRY.build_kernel_set(
+        kernel_set = MLX_AOT_KERNEL_REGISTRY.build_kernel_set(
             sample_attn=sample_attn,
             n_kv_heads=int(n_kv_heads),
             head_dim=int(head_dim),
         )
+        if kernel_set.paged_decode_attn.enabled:
+            from sglang.srt.hardware_backend.mlx.aot import MlxAOTPagedDecodeKernel
+            from sglang.srt.hardware_backend.mlx.kv_cache.attention_contract import (
+                get_num_heads,
+            )
+
+            expected_qo_heads = kernel_set.paged_decode_attn.num_qo_heads
+            for full_layer_idx in self._cache_layout.full_attention_layer_indices:
+                attn = self._attention_module_for_layer(full_layer_idx)
+                if get_num_heads(attn) != expected_qo_heads:
+                    logger.info(
+                        "Heterogeneous num_qo_heads across full-attention layers; "
+                        "disabling AOT Metal paged decode attention."
+                    )
+                    kernel_set.paged_decode_attn = MlxAOTPagedDecodeKernel()
+                    kernel_set.selected_kernel_names = tuple(
+                        name
+                        for name in kernel_set.selected_kernel_names
+                        if name != "metal_paged_decode_attn"
+                    )
+                    break
+        return kernel_set
 
     def init_cache_pools(self, req_to_token_pool: ReqToTokenPool | None) -> None:
         """Create the full-attention KV pool (+1 for padding slot 0)."""
@@ -822,6 +849,9 @@ class MlxModelRunner:
         if not slot_ids or self._attention_kv_pool is None:
             return
         full_layer_indices = self._cache_layout.full_attention_layer_indices
+        for layer_idx in full_layer_indices:
+            if hasattr(cache[layer_idx], "_materialize_pooled_tokens"):
+                cache[layer_idx]._materialize_pooled_tokens()
         end = cache_start + len(slot_ids)
         slot_ids_mx = mx.array(slot_ids, dtype=mx.int32)
         # TODO: Standardize ContiguousAttentionKVCache size to avoid transpose
@@ -875,6 +905,10 @@ class MlxModelRunner:
         if not self.disable_radix_cache:
             self._sync_decode_kv_to_pool(req_id, end=owned_len)
         self._req_pool_idx.pop(req_id, None)
+        if hasattr(self, "_req_kv_info"):
+            self._req_kv_info.pop(req_id, None)
+        if hasattr(self, "_req_owned_len"):
+            self._req_owned_len.pop(req_id, None)
 
     def decode_batch(self, req_ids: list[str]) -> list[int]:
         """Decode one token per request.
@@ -997,6 +1031,8 @@ class MlxModelRunner:
                     req_pool_idx=req_pool_idx,
                     synced_offset=prefix_len + len(new_slot_ids),
                     lazy_logprobs=lazy_logprobs,
+                    req_kv=getattr(req, "kv", None),
+                    owned_len=prefix_len + len(new_slot_ids),
                 )
         else:
             cache = self._acquire_cache()
@@ -1052,6 +1088,8 @@ class MlxModelRunner:
             req_pool_idx=req_pool_idx,
             synced_offset=prefix_len + len(new_slot_ids),
             lazy_logprobs=lazy_logprobs,
+            req_kv=getattr(req, "kv", None),
+            owned_len=prefix_len + len(new_slot_ids),
         )
 
     def prefill_finalize(self, pending: MlxPendingPrefill) -> int:
@@ -1068,6 +1106,10 @@ class MlxModelRunner:
         self._req_caches[pending.req_id] = pending.cache
         self._req_pool_idx[pending.req_id] = pending.req_pool_idx
         self._req_synced_offset[pending.req_id] = pending.synced_offset
+        if hasattr(self, "_req_kv_info") and pending.req_kv is not None:
+            self._req_kv_info[pending.req_id] = pending.req_kv
+        if hasattr(self, "_req_owned_len"):
+            self._req_owned_len[pending.req_id] = pending.owned_len
         self._store_auxiliary_state(pending.req_pool_idx, pending.cache)
         return next_token
 
@@ -1101,8 +1143,15 @@ class MlxModelRunner:
             synced = self._req_synced_offset[req_id]
             self._sync_new_kv_to_pool(cache, synced, new_slot_ids)
             new_synced_offset = synced + len(new_slot_ids)
+            base_owned = (
+                self._req_owned_len.get(req_id, synced)
+                if hasattr(self, "_req_owned_len")
+                else synced
+            )
+            new_owned_len: int | None = base_owned + len(new_slot_ids)
         else:
             new_synced_offset = self._req_synced_offset.get(req_id, 0)
+            new_owned_len = None
 
         return MlxPendingExtend(
             lazy_token=lazy_token,
@@ -1111,6 +1160,7 @@ class MlxModelRunner:
             new_token_ids=list(new_token_ids),
             new_synced_offset=new_synced_offset,
             lazy_logprobs=lazy_logprobs,
+            new_owned_len=new_owned_len,
         )
 
     def extend_finalize(self, pending: MlxPendingExtend) -> int:
@@ -1124,6 +1174,8 @@ class MlxModelRunner:
         prev_tokens.append(next_token)
 
         self._req_synced_offset[pending.req_id] = pending.new_synced_offset
+        if hasattr(self, "_req_owned_len") and pending.new_owned_len is not None:
+            self._req_owned_len[pending.req_id] = pending.new_owned_len
         self._store_auxiliary_state(
             self._req_pool_idx[pending.req_id],
             self._req_caches[pending.req_id],
@@ -1367,6 +1419,7 @@ class MlxModelRunner:
         finally:
             clear_context()
 
+        self._mark_paged_decode_synced(ctx, caches, req_ids)
         hidden_states = self._model_norm(hidden_states)
         logits = self._extract_logits(self._model_lm_head(hidden_states))
         return logits[:, -1, :]
@@ -1532,9 +1585,37 @@ class MlxModelRunner:
             ]
             model_output = self.model(batched_input, cache=shim_cache)
             logits = self._extract_logits(model_output)
+            self._mark_paged_decode_synced(ctx, caches, req_ids)
             return logits[:, -1, :]
         finally:
             clear_context()
+
+    def _resolve_req_owned_lens(self, req_ids: list[str]) -> dict[str, int]:
+        kv_info_map = getattr(self, "_req_kv_info", {})
+        owned_map = getattr(self, "_req_owned_len", {})
+        resolved: dict[str, int] = {}
+        for rid in req_ids:
+            kv_info = kv_info_map.get(rid)
+            if kv_info is not None and hasattr(kv_info, "kv_allocated_len"):
+                resolved[rid] = int(kv_info.kv_allocated_len)
+            else:
+                resolved[rid] = int(owned_map.get(rid, 0))
+        return resolved
+
+    def _mark_paged_decode_synced(
+        self,
+        ctx: BatchedDecodeContext,
+        caches: list[list[Any]],
+        req_ids: list[str],
+    ) -> None:
+        """Record pooled offsets after paged decode so release skips double-sync."""
+        if ctx.aot.paged_decode is None or getattr(self, "disable_radix_cache", True):
+            return
+        synced_map = getattr(self, "_req_synced_offset", None)
+        if synced_map is None:
+            return
+        for i, rid in enumerate(req_ids):
+            synced_map[rid] = self._first_attention_cache(caches[i]).offset
 
     def _build_batched_decode_context(
         self,
@@ -1554,6 +1635,7 @@ class MlxModelRunner:
                 self._cache_layout.attention_pool_index_by_layer
             ),
             full_kv_pool_index_by_layer=self._cache_layout.full_kv_pool_index_by_layer,
+            req_owned_lens=self._resolve_req_owned_lens(req_ids),
         )
 
     def decode_batch_start(
@@ -1693,6 +1775,10 @@ class MlxModelRunner:
             self._release_cache(cache)
         self._req_pool_idx.pop(req_id, None)
         self._req_synced_offset.pop(req_id, None)
+        if hasattr(self, "_req_kv_info"):
+            self._req_kv_info.pop(req_id, None)
+        if hasattr(self, "_req_owned_len"):
+            self._req_owned_len.pop(req_id, None)
 
     def clear(self):
         """Clear all request states."""
@@ -1703,5 +1789,9 @@ class MlxModelRunner:
         self._req_caches.clear()
         self._req_pool_idx.clear()
         self._req_synced_offset.clear()
+        if hasattr(self, "_req_kv_info"):
+            self._req_kv_info.clear()
+        if hasattr(self, "_req_owned_len"):
+            self._req_owned_len.clear()
         if self._attention_kv_pool is not None:
             self._attention_kv_pool.clear()
