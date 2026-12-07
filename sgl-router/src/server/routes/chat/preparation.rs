@@ -111,7 +111,7 @@ impl Preprocessor {
         lower_chat(body, &headers, settings, chat_model, render, tokenizer)
             .map(|(body, mut responder)| {
                 if messages_stream && chat_model.chat_encoding_spec.as_deref() == Some("kimi_k3") {
-                    responder.include_prompt_usage_at_start();
+                    responder.use_kimi_messages_stream();
                 }
                 (body, Responder::Chat(Box::new(responder)))
             })

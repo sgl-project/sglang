@@ -7,7 +7,10 @@ from typing import Any, Literal, Optional
 
 from fastapi import HTTPException
 
-from sglang.srt.entrypoints.openai.chat_encoding_adapters import reported_prompt_tokens
+from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
+    OpenAIChatWire,
+    reported_prompt_tokens,
+)
 from sglang.srt.entrypoints.openai.kimi_token_provenance import (
     KimiTokenProvenance,
     token_byte_decoder,
@@ -40,13 +43,33 @@ def _wants_internal_content(request: ChatCompletionRequest) -> bool:
     )
 
 
+class _KimiK3StreamWire(OpenAIChatWire):
+    serialization_context = STREAM_DELTA_CONTEXT
+    omit_null_delta = True
+
+    def check_abort(
+        self, finish_reason: dict[str, Any], *, stream_started: bool
+    ) -> None:
+        code = finish_reason["status_code"]
+        if not stream_started and code < 500:
+            raise HTTPException(
+                status_code=code.value,
+                detail=finish_reason.get("message", "Generation aborted."),
+            )
+
+
+_KIMI_MESSAGES_WIRE = _KimiK3StreamWire()
+
+
 class KimiK3ChatWire:
     def __init__(self, *, tokenizer: Any):
         self._tokenizer = tokenizer
 
     def new_response(
         self, request: ChatCompletionRequest, *, created: int
-    ) -> KimiK3WireResponse:
+    ) -> _KimiK3StreamWire:
+        if request.stream and request._is_anthropic_messages:
+            return _KIMI_MESSAGES_WIRE
         return KimiK3WireResponse(
             created=created,
             tokenizer=self._tokenizer if _wants_internal_content(request) else None,
@@ -70,9 +93,7 @@ class KimiK3ChatWire:
         return {"error": error.model_dump()}
 
 
-class KimiK3WireResponse:
-    serialization_context = STREAM_DELTA_CONTEXT
-    omit_null_delta = True
+class KimiK3WireResponse(_KimiK3StreamWire):
     # Top-level usage only in the final choices=[] summary.
     continuous_usage = False
     # A first tool-call chunk carrying arguments is an anti-pattern clients
@@ -139,16 +160,6 @@ class KimiK3WireResponse:
 
     def headers(self) -> dict[str, str]:
         return self._headers or {}
-
-    def check_abort(
-        self, finish_reason: dict[str, Any], *, stream_started: bool
-    ) -> None:
-        code = finish_reason["status_code"]
-        if not stream_started and code < 500:
-            raise HTTPException(
-                status_code=code.value,
-                detail=finish_reason.get("message", "Generation aborted."),
-            )
 
     def observe(self, index: int, content: dict[str, Any]) -> None:
         if self._headers is None:

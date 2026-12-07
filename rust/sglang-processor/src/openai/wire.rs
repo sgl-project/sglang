@@ -289,15 +289,29 @@ pub(super) fn finish_fields(reason: Option<&FinishReason>) -> (Option<String>, V
     (reason.kind_name().map(|kind| kind.into_owned()), matched)
 }
 
-pub(super) fn abort_event(reason: Option<&FinishReason>) -> Option<String> {
+fn abort_status(reason: Option<&FinishReason>) -> Option<(u16, &str)> {
     let finish_reason::Kind::Abort(abort) = reason?.kind.as_ref()? else {
         return None;
     };
-    let code = u64::from(abort.status_code?);
-    Some(stream_error_event(
+    Some((
+        u16::try_from(abort.status_code?).ok()?,
         abort.message.as_deref().unwrap_or("Generation aborted."),
-        http_status_name(code)?,
-        code as u16,
+    ))
+}
+
+pub(super) fn client_abort_reply(reason: Option<&FinishReason>) -> Option<Reply> {
+    let (code, message) = abort_status(reason)?;
+    (400..500)
+        .contains(&code)
+        .then(|| error_reply(message, &code.to_string(), code))
+}
+
+pub(super) fn abort_event(reason: Option<&FinishReason>) -> Option<String> {
+    let (code, message) = abort_status(reason)?;
+    Some(stream_error_event(
+        message,
+        http_status_name(code.into())?,
+        code,
     ))
 }
 

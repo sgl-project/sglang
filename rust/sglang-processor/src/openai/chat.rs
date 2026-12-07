@@ -19,8 +19,8 @@ use super::request::{
     lora_path, one, usage_flags, yes,
 };
 use super::wire::{
-    Reply, StreamState, abort_event, finish_fields, logprob_slice, logprobs_length, now,
-    unary_reply,
+    Reply, StreamState, abort_event, client_abort_reply, finish_fields, logprob_slice,
+    logprobs_length, now, unary_reply,
 };
 use super::{OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
@@ -616,7 +616,7 @@ pub fn lower_chat(
         },
         include_usage,
         continuous_usage_stats,
-        prompt_usage_at_start: false,
+        kimi_messages_stream: false,
         settings: settings.clone(),
         tokenizer,
         created: now(),
@@ -1070,7 +1070,7 @@ pub struct ChatResponder {
     parsing: OutputParsing,
     include_usage: bool,
     continuous_usage_stats: bool,
-    prompt_usage_at_start: bool,
+    kimi_messages_stream: bool,
     settings: OpenAiSettings,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
     /// The stream's `created`, which every chunk repeats.
@@ -1084,8 +1084,8 @@ pub struct ChatResponder {
 }
 
 impl ChatResponder {
-    pub fn include_prompt_usage_at_start(&mut self) {
-        self.prompt_usage_at_start = true;
+    pub fn use_kimi_messages_stream(&mut self) {
+        self.kimi_messages_stream = true;
         self.continuous_usage_stats = false;
         self.settings.enable_cache_report = true;
     }
@@ -1178,6 +1178,17 @@ impl ChatResponder {
         }
         let mut events = match data {
             Ok(content) => {
+                if self.kimi_messages_stream
+                    && !self.stream.started
+                    && let Some(reply) = client_abort_reply(
+                        content
+                            .meta_info
+                            .as_ref()
+                            .and_then(|m| m.finish_reason.as_ref()),
+                    )
+                {
+                    return Err(reply);
+                }
                 self.stream.started = true;
                 self.stream_frame(&content)
             }
@@ -1234,7 +1245,7 @@ impl ChatResponder {
                 index,
                 json!({"reasoning_content": null, "role": "assistant", "content": ""}),
                 None,
-                self.prompt_usage_at_start.then(|| {
+                self.kimi_messages_stream.then(|| {
                     super::wire::usage(
                         meta.prompt_tokens.into(),
                         0,
@@ -1482,10 +1493,16 @@ impl ChatResponder {
     fn chunk_json(
         &self,
         index: u64,
-        delta: Value,
+        mut delta: Value,
         logprobs: Option<Value>,
         usage: Option<Value>,
     ) -> Value {
+        if self.kimi_messages_stream
+            && let Some(fields) = delta.as_object_mut()
+            && fields.get("reasoning_content").is_some_and(Value::is_null)
+        {
+            fields.remove("reasoning_content");
+        }
         let mut chunk = json!({
             "id": self.stream.last_id,
             "object": "chat.completion.chunk",

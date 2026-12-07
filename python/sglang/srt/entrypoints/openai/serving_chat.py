@@ -2440,11 +2440,7 @@ class OpenAIServingChat(OpenAIServingBase):
             and raw_request.headers.get("x-sgl-messages-stream") == "1"
         ):
             request._is_anthropic_messages = True
-        wire_response = (
-            chat_encoding_adapters.OPENAI_CHAT_WIRE
-            if request._is_anthropic_messages and self.chat_encoding_spec == "kimi_k3"
-            else self.chat_wire.new_response(request, created=int(time.time()))
-        )
+        wire_response = self.chat_wire.new_response(request, created=int(time.time()))
         generator = self._generate_chat_stream(
             adapted_request, request, raw_request, wire=wire_response
         )
