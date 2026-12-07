@@ -628,6 +628,25 @@ class TestUntargetedLayers(CustomTestCase):
         with self.assertNoLogs(compressed_tensors.logger, level="WARNING"):
             config.warn_untargeted_layers()
 
+    def test_shared_expert_fuses_only_with_the_routed_scheme(self):
+        """With `ignore` empty, an experts-only target leaves the shared expert
+        BF16, and fusing it loads BF16 weights into quantized expert buffers.
+        The probe must not log or count the layers it resolves."""
+        shared_target = r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$"
+        for groups, can_fuse in (
+            ((NVFP4_GROUP,), False),
+            # Targeted under one of the two shared-expert names it may have.
+            (({**NVFP4_GROUP, "targets": [NVFP4_TARGET, shared_target]},), True),
+            ((NVFP4_GROUP, {**FP8_GROUP, "targets": [shared_target]}), False),
+        ):
+            with self.subTest(targets=[g["targets"] for g in groups]):
+                config = CompressedTensorsConfig.from_config(
+                    _mixed_precision_config(*groups)
+                )
+                with self.assertNoLogs(compressed_tensors.logger, level="WARNING"):
+                    self.assertEqual(config.can_fuse_shared_expert(), can_fuse)
+                    config.warn_untargeted_layers()
+
     def test_fused_layer_matches_when_every_shard_matches(self):
         matched = find_matched_target(
             layer_name=IN_PROJ_QKVZ,
