@@ -72,9 +72,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_block_scale_fp8,
     _is_gfx95_supported,
     _is_gfx1250_supported,
-    _use_aiter,
-    _use_aiter_bpreshuffle_gfx95,
-    _use_aiter_gfx95,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.state_capturer.indexer_topk import (
@@ -87,7 +84,15 @@ from sglang.srt.utils import (
     get_device_core_count,
     print_warning_once,
 )
+from sglang.srt.utils.aiter import (
+    use_aiter,
+    use_aiter_bpreshuffle_gfx95,
+    use_aiter_gfx95,
+)
 
+_use_aiter = use_aiter()
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
+_use_aiter_gfx95 = use_aiter_gfx95()
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 # One per owned attention kernel (asm or Triton), whose costs differ.
@@ -568,6 +573,7 @@ def _indexer_front_mla_rows(
     mode = forward_batch.forward_mode
     if not (
         _use_aiter_gfx95
+        and attn.save_kv_cache
         and attn.rotary_emb is None
         and attn.current_attention_backend == "dsa"
         and not pack_q8_for_asm
@@ -777,6 +783,8 @@ class DeepseekMLARocmForwardMixin:
     does dispatch ``run_mla_indexer``.
     """
 
+    save_kv_cache: bool = True
+
     def _pack_q8_for_asm(
         self: DeepseekV2AttentionMLA, q_replicate_active: bool, query: torch.Tensor
     ) -> bool:
@@ -797,6 +805,7 @@ class DeepseekMLARocmForwardMixin:
             eligible = (
                 _use_aiter_gfx95
                 and self.dcp_size > 1
+                and self.save_kv_cache
                 and self.rotary_emb is not None
                 and _dcp_fused_kv_write_matches_pool()
                 and self._dcp_q_gather_dtype() == torch.float8_e4m3fn
@@ -1226,7 +1235,7 @@ class DeepseekMLARocmForwardMixin:
         asm_q8: bool = False,
         mla_rows: Optional[Fp8DsMlaRows] = None,
     ):
-        save_kv_cache = mla_rows is None or not mla_rows.stored
+        save_kv_cache = self.save_kv_cache and (mla_rows is None or not mla_rows.stored)
         value_projection = None
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
@@ -1319,6 +1328,7 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
+                        # Prepare wrote the KV with the asm query.
                         save_kv_cache=save_kv_cache and not asm_q8,
                         asm_q8=asm_q8,
                         **extra_args,
