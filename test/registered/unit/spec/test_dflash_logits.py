@@ -85,6 +85,7 @@ def test_selector_prediction_rows_follow_shift_label(path, shift_label, position
             _selector_sampling_enabled=False,
             _selector_sample=None,
             _acceptance_estimator=None,
+            _fused_select=None,
         )
         tokens = worker_mod.DFlashWorkerV2._propose_selector_block(
             worker,
@@ -584,6 +585,7 @@ def test_disabled_selector_sampling_forces_greedy_draft():
         selector=selector,
         block_size=2,
         _selector_sampling_enabled=False,
+        _fused_select=None,
         _selector_sample=None,
         _acceptance_estimator=None,
     )
