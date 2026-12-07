@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 _FLASHINFER_WEIGHT_UPDATE_ERROR = (
     "Online weight updates are not supported with FlashInfer W4AFP8 MoE: "
     "its expert weights are reordered and interleaved after loading. "
-    "Restart with --moe-runner-backend cutlass to use online weight updates."
+    "Restart the server with the new checkpoint instead."
 )
 
 

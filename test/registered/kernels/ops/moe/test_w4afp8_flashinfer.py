@@ -167,12 +167,17 @@ def invoke(method, layer, dispatch, config, quant_info=None):
 
 
 @pytest.mark.parametrize("tp_size,tp_rank", [(8, 3), (1, 0)])
-def test_real_gate_up_loader(tp_size, tp_rank):
+@pytest.mark.parametrize(
+    "backend", [MoeRunnerBackend.CUTLASS, MoeRunnerBackend.FLASHINFER_CUTLASS]
+)
+def test_real_gate_up_loader(tp_size, tp_rank, backend):
+    # FlashInfer loads up_proj first; the native kernel keeps gate first.
+    method, _, _ = new_adapter(backend, 1, 0, 256, 256, 1)
     config = MoeRunnerConfig(is_gated=True)
     for dtype in (torch.int8, torch.float32):
         layer = SimpleNamespace(
             moe_runner_config=config,
-            quant_method=SimpleNamespace(load_up_proj_weight_first=True),
+            quant_method=method,
             moe_tp_size=tp_size,
             moe_tp_rank=tp_rank,
             use_padded_loading=False,
@@ -189,8 +194,9 @@ def test_real_gate_up_loader(tp_size, tp_rank):
         up = gate + 64
         for shard, values in (("w1", gate), ("w3", up)):
             FusedMoE._load_w13(layer, out, 0, shard, values)
-        torch.testing.assert_close(out[:4], up[tp_rank * 4 : (tp_rank + 1) * 4])
-        torch.testing.assert_close(out[4:], gate[tp_rank * 4 : (tp_rank + 1) * 4])
+        first, second = (up, gate) if method.use_flashinfer else (gate, up)
+        torch.testing.assert_close(out[:4], first[tp_rank * 4 : (tp_rank + 1) * 4])
+        torch.testing.assert_close(out[4:], second[tp_rank * 4 : (tp_rank + 1) * 4])
 
 
 def test_payload_and_fail_fast():
