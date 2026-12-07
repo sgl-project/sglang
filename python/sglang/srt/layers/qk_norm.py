@@ -39,19 +39,8 @@ _is_cpu = is_cpu()
 
 
 def _reshape_for_qk_norm(x: torch.Tensor, head_dim: int) -> torch.Tensor:
-    """Reshape a (..., H*D) tensor into (..., H, D) ahead of QK RMSNorm.
-
-    On CUDA with the inductor piecewise-cuda-graph compiler, return a
-    stride-preserving view so inductor can fuse this reshape with the
-    subsequent RMSNorm (and any upstream/downstream FP8 quant) into a
-    single triton kernel -- the original motivation of #21734.
-
-    Everywhere else (ROCm, or CUDA with the eager PCG fallback), use the
-    flat 2D reshape that forces a copy when the input is a non-contiguous
-    QKV-split stride-trick view. ROCm's RMSNorm kernels assume contiguous
-    inputs and fault on strided tensors (root cause of the #21734 revert
-    in #23159).
-    """
+    """Inductor fuses a strided view with the RMSNorm; elsewhere reshape copies,
+    since ROCm RMSNorm kernels fault on strided input."""
 
     if (
         _is_cuda
@@ -94,22 +83,7 @@ def apply_qk_norm(
     alt_stream: Optional[torch.cuda.Stream] = None,
     allow_inplace: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Apply QK normalization for query and key tensors.
-    If eligible, we will use JIT fused inplace QK normalization for better performance.
-
-    Args:
-        q: Query tensor of shape [batch_size, ...]
-        k: Key tensor of shape [batch_size, ...]
-        q_norm: RMSNorm layer for query normalization
-        k_norm: RMSNorm layer for key normalization
-        head_dim: Dimension of each attention head
-        alt_stream: Optional alternative CUDA stream for overlapping computation
-        allow_inplace: Whether to allow inplace normalization. (True for better performance)
-
-    Returns:
-        Tuple of normalized query and key tensors
-    """
+    """QK RMSNorm; uses the fused in-place kernel when eligible."""
 
     batch_size = q.size(0)
     if batch_size == 0:
@@ -172,9 +146,8 @@ def can_use_jit_qk_norm_rope(
     head_dim: int,
     dtype: torch.dtype,
 ) -> bool:
-    """Whether ``apply_qk_norm_rope`` may fuse QK-norm and RoPE into the JIT
-    qknorm_rope kernel (ROCm only). Call it at init: it builds the kernel, which
-    must not happen for the first time inside CUDA graph capture."""
+    """Whether ``apply_qk_norm_rope`` may use the fused JIT kernel (ROCm only).
+    Call at init: it builds the kernel, which must not happen in graph capture."""
     from sglang.srt.layers.layernorm import RMSNorm
     from sglang.srt.layers.rotary_embedding import RotaryEmbedding
 
@@ -230,8 +203,7 @@ def apply_qk_norm_rope(
     alt_stream: Optional[torch.cuda.Stream] = None,
     use_jit: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """QK-norm followed by RoPE. With ``use_jit`` (from ``can_use_jit_qk_norm_rope``)
-    both run in place as one kernel; otherwise ``apply_qk_norm`` then ``rotary_emb``."""
+    """``use_jit`` comes from ``can_use_jit_qk_norm_rope``."""
     num_tokens = q.size(0)
     if (
         use_jit
@@ -273,12 +245,6 @@ def apply_qk_norm_rope(
     return rotary_emb(positions, q, k)
 
 
-# ---------------------------------------------------------------------------
-# Fused QK GemmaRMSNorm Triton kernel
-# grid = q_rows (the larger dimension in GQA).  Every block computes Q norm
-# for its row; the first k_rows blocks also compute K norm.  No torch.cat,
-# no tl.where for weight selection, no output slice.
-# ---------------------------------------------------------------------------
 @triton.jit
 def _fused_qk_gemma_rmsnorm_kernel(
     Q_ptr,
@@ -300,17 +266,14 @@ def _fused_qk_gemma_rmsnorm_kernel(
     mask = cols < HEAD_DIM
     out_dtype = tl.float16 if FP16 else tl.bfloat16
 
-    # Q norm (every block) — use q_stride to handle non-contiguous input
     q_off = pid * q_stride + cols
     q = tl.load(Q_ptr + q_off, mask=mask, other=0.0).to(tl.float32)
     w_q = tl.load(QW_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     q_var = tl.sum(q * q, axis=0) / HEAD_DIM
     q_normed = (q * tl.rsqrt(q_var + EPS) * (w_q + 1.0)).to(out_dtype)
-    # output is always contiguous
     q_out_off = pid * HEAD_DIM + cols
     tl.store(Q_out_ptr + q_out_off, q_normed, mask=mask)
 
-    # K norm (first k_rows blocks only) — use k_stride for input
     if pid < k_rows:
         k_off = pid * k_stride + cols
         k = tl.load(K_ptr + k_off, mask=mask, other=0.0).to(tl.float32)
@@ -329,13 +292,7 @@ def fused_qk_gemma_rmsnorm(
     eps: float,
     head_dim: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Fused QK GemmaRMSNorm — single Triton kernel for both q_norm and k_norm.
-
-    grid = q_rows; every block processes its Q row, and the first k_rows
-    blocks also process K.  No torch.cat, no slice, no tl.where.
-    Passes input strides to the kernel so non-contiguous tensors (e.g. from
-    qkv.split()) are read correctly without an extra .contiguous() copy.
-    """
+    """Gemma RMSNorm of q and k in one launch; strided inputs are read in place."""
     q_flat = q.reshape(-1, head_dim)
     k_flat = k.reshape(-1, head_dim)
 
@@ -369,14 +326,6 @@ def fused_qk_gemma_rmsnorm(
     return q_out, k_out
 
 
-# ---------------------------------------------------------------------------
-# Fused QK GemmaRMSNorm + gate extraction kernel
-# For models with attn_output_gate (e.g. Qwen3.5) where q and gate are
-# interleaved per head: [q_h0, gate_h0, q_h1, gate_h1, ...].
-# Reads q from the interleaved buffer, normalizes it, and copies gate to a
-# contiguous output — all in a single kernel launch.  Eliminates two
-# elementwise copy kernels that would otherwise be needed to deinterleave.
-# ---------------------------------------------------------------------------
 @triton.jit
 def _fused_qk_gemma_rmsnorm_gate_kernel(
     QG_ptr,
@@ -408,7 +357,6 @@ def _fused_qk_gemma_rmsnorm_gate_kernel(
 
     base = token_idx * qg_token_stride + head_idx * qg_head_stride
 
-    # Q norm
     q = tl.load(QG_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
     w_q = tl.load(QW_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     q_var = tl.sum(q * q, axis=0) / HEAD_DIM
@@ -416,11 +364,9 @@ def _fused_qk_gemma_rmsnorm_gate_kernel(
     out_off = pid * HEAD_DIM + cols
     tl.store(Q_out_ptr + out_off, q_normed, mask=mask)
 
-    # Gate copy
     gate = tl.load(QG_ptr + base + HEAD_DIM + cols, mask=mask, other=0.0)
     tl.store(Gate_out_ptr + out_off, gate, mask=mask)
 
-    # K norm (first k_rows blocks only)
     if pid < k_rows:
         token_idx_k = pid // num_kv_heads
         head_idx_k = pid % num_kv_heads
@@ -442,16 +388,8 @@ def fused_qk_gemma_rmsnorm_with_gate(
     head_dim: int,
     num_heads: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fused QK GemmaRMSNorm + gate extraction from interleaved q_gate buffer.
-
-    q_gate: (seq, q_size*2) where q and gate are interleaved per head,
-            i.e. [q_h0, gate_h0, q_h1, gate_h1, ...] with q_size = num_heads * head_dim.
-            Can be a non-contiguous view from qkv.split().
-    k: (seq, kv_size) — same as fused_qk_gemma_rmsnorm.
-
-    Returns (q_out, k_out, gate_out) all contiguous with shape
-    (seq*num_heads, head_dim), (seq*num_kv_heads, head_dim), (seq*num_heads, head_dim).
-    """
+    """``q_gate`` is (seq, 2*q_size), interleaved per head as [q_h0, gate_h0, q_h1, ...].
+    Returns contiguous (q_out, k_out, gate_out), each (seq*heads, head_dim)."""
     seq_len = q_gate.shape[0]
     qg_3d = q_gate.view(seq_len, num_heads, 2 * head_dim)
     num_kv_heads = k.shape[-1] // head_dim
@@ -493,5 +431,4 @@ def fused_qk_gemma_rmsnorm_with_gate(
     return q_out, k_out, gate_out
 
 
-# Register the inplace op
 fused_inplace_qknorm = register_custom_op(fused_inplace_qknorm, mutates_args=["q", "k"])

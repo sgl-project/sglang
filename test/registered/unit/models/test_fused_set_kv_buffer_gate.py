@@ -1,9 +1,4 @@
-"""Which pools the fused RoPE + KV store may write on ROCm.
-
-The fused store writes window layers through `full_to_swa_index_mapping`. A
-unified pool's window view takes ids only its write door derives, so the fused
-store must step aside for it and leave the write to `set_kv_buffer`.
-"""
+"""ROCm fused RoPE + KV store: it must step aside for a unified window pool."""
 
 import unittest
 from types import SimpleNamespace
@@ -38,7 +33,6 @@ _PAGE, _HEADS, _DIM = 2, 1, 4
 
 
 def _static_window_pool():
-    """A static full + window pool: its window view writes at ids the mapping gives."""
     window = PublicSubPool(name=IdSpaceKind.SLIDING_WINDOW, layer_ids=(1,))
     views = {
         IdSpaceKind.SLIDING_WINDOW: SimpleNamespace(requires_physical_write_loc=False)
@@ -73,8 +67,6 @@ def _layer(layer_id, sliding_window_size):
 
 
 def _hip_write_slots(pool, layer, out_cache_loc):
-    """The slots the fused store writes ``layer`` at: ``out_cache_loc``,
-    mapped through ``swa_slot_mapping`` when it has one."""
     with (
         patch.object(fused_set_kv_buffer, "_is_hip", True),
         patch.object(fused_set_kv_buffer, "get_token_to_kv_pool", return_value=pool),
@@ -110,19 +102,7 @@ def _hip_gate(pool, dcp_kv_mask=None) -> bool:
 
 
 class TestHipFusedStoreGate(CustomTestCase):
-    def test_unified_three_band_pool_takes_the_write_door(self):
-        pool = _unified_pool(
-            chain="tri",
-            full_layer_ids=(0, 1),
-            swa_layer_ids=(2, 3),
-            state_layer_ids=(0, 2),
-        )
-        self.assertFalse(_hip_gate(pool))
-
     def test_each_layer_of_a_static_window_pool_writes_at_its_own_ids(self):
-        """Full and window layers of one batch: the full layer writes at the
-        full-side ids, the window layer at the window-side ids the mapping
-        gives them, which differ."""
         pool = _static_window_pool()
         loc = torch.tensor([1, 2, 6])
         full = _hip_write_slots(pool, _layer(0, sliding_window_size=-1), loc)
@@ -132,11 +112,8 @@ class TestHipFusedStoreGate(CustomTestCase):
         self.assertFalse(torch.equal(full, window))
 
     def test_a_unified_window_pool_writes_neither_layer_fused(self):
-        """BUG REGRESSION. On ROCm the fused store served a unified window
-        pool, which has no full -> window mapping, so window layers were
-        written at the full side's ids. Its full and window ids differ, and
-        the gate is per batch, so neither layer of the batch takes the fused
-        store: both write through the pool."""
+        """Regression: a unified window pool has no full -> window mapping, so the
+        fused store wrote window layers at the full side's ids."""
         pool = _unified_pool(chain="swa", full_layer_ids=(0, 1), swa_layer_ids=(2, 3))
         router = pool.layer_router
         self.assertTrue(

@@ -33,15 +33,7 @@ _is_hip = is_hip()
 
 
 def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
-    """Enable fused set_kv_buffer on CUDA with bfloat16 KV cache and HIP with bf16/fp16/fp8 KV cache.
-
-    SHUFFLE 5D pools on HIP also work — the underlying triton kernel
-    (`fused_qk_rope_reshape_and_cache`) natively supports the 5D
-    SHUFFLE layout (key_cache.ndim==5, value_cache.ndim==5). We just need
-    the per-layer arg builder to pass the raw 5D buffers without the
-    `.view(-> 4D NHD)` reshape, and let the rotary forward pass
-    `flash_layout=False`. See `create_fused_set_kv_buffer_arg` below.
-    """
+    """CUDA needs a bfloat16 KV cache; HIP takes bf16/fp16/fp8, including SHUFFLE 5D pools."""
     # The fused RoPE writer cannot localize DCP slots or filter token owners.
     if get_parallel().dcp_enabled:
         return False
@@ -60,10 +52,8 @@ def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
 
 
 def _window_writes_translated(pool) -> bool:
-    """Whether the pool's window layers write at ids of their own that only the
-    pool's write door derives (a unified pool's window view). The fused store
-    maps window slots through `full_to_swa_index_mapping`, which such a pool
-    does not have, so it would write window layers at the owner's ids."""
+    """A unified pool's window layers write at ids only the pool derives; the fused
+    store maps window slots through `full_to_swa_index_mapping`, which it lacks."""
     router = pool.layer_router
     window = router.sub_pool(IdSpaceKind.SLIDING_WINDOW)
     return window is not None and router.view(window.name).requires_physical_write_loc
@@ -80,7 +70,6 @@ def create_fused_set_kv_buffer_arg(
     k_buffer, v_buffer = kv.key(), kv.value()
 
     if not _is_hip:
-        # CUDA path.
         assert layer.k_scale is None and layer.v_scale is None, "scale not supported"
         return FusedSetKVBufferArg(
             value=value,
@@ -89,12 +78,8 @@ def create_fused_set_kv_buffer_arg(
             cache_loc=forward_batch.out_cache_loc,
         )
     else:
-        # ROCm path.
         page_size = token_to_kv_pool.page_size
-        # A non-hybrid pool has no full->SWA remap: SWA and full layers
-        # share one slot space indexed directly by out_cache_loc (as --disable-hybrid-swa-memory
-        # gives). Leaving swa_slot_mapping=None makes the fused store write at
-        # out_cache_loc, matching the CUDA path (which never fuses the hybrid pool).
+        # A non-hybrid pool has no full->SWA remap; None writes at out_cache_loc.
         full_to_swa = (
             token_to_kv_pool.full_to_swa_index_mapping
             if token_to_kv_pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW)
@@ -106,10 +91,7 @@ def create_fused_set_kv_buffer_arg(
             if layer.sliding_window_size > 0 and full_to_swa is not None
             else None
         )
-        # SHUFFLE 5D pools (k_buffer.ndim == 5) consumed natively by
-        # fused_qk_rope_reshape_and_cache via flash_layout=False. For the
-        # legacy NHD 3D pool we reshape to the (num_blocks, page_size, H, D)
-        # paged view the kernel expects under flash_layout=True.
+        # SHUFFLE 5D pools go in raw (flash_layout=False); NHD pools need the paged view.
         if k_buffer.ndim == 5:
             key_cache = k_buffer
             value_cache = v_buffer

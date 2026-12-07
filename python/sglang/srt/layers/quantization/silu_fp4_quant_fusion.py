@@ -23,13 +23,7 @@ from sglang.srt.utils import print_info_once
 
 
 def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
-    """Fuse SiLU+mul with the down_proj NVFP4 input quantization.
-
-    Replaces the separate act_and_mul and per-token FP4 quantize kernels with
-    one FlashInfer kernel and feeds down_proj a prequantized (fp4, scale)
-    tuple. For ModelOpt and compressed-tensors W4A4 NVFP4 projections.
-    Kill switch: SGLANG_DISABLE_SILU_FP4_QUANT_FUSION=1.
-    """
+    """Fuse SiLU+mul with down_proj's NVFP4 input quant. Kill switch: SGLANG_DISABLE_SILU_FP4_QUANT_FUSION=1."""
     if envs.SGLANG_DISABLE_SILU_FP4_QUANT_FUSION.get():
         return
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (
@@ -70,16 +64,13 @@ def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
 def can_run_silu_fp4_quant_fusion(
     mlp: torch.nn.Module, gate_up: torch.Tensor | tuple
 ) -> bool:
-    """Whether this forward can hand down_proj the fused (fp4, scale) tuple."""
     return (
         mlp._enable_silu_fp4_quant_fusion
         and not isinstance(gate_up, tuple)
         and gate_up.dim() == 2
         and not get_forward().sp_active  # the SP g-bar matmul needs a tensor
         and not hasattr(mlp.down_proj, "base_layer")  # LoRA reads the activation
-        # down_proj outputs its params_dtype for the tuple, and gate_up's dtype
-        # for an activation; fuse only where the two agree. After the LoRA check:
-        # the LoRA wrapper has no params_dtype.
+        # Must follow the LoRA check: the wrapper has no params_dtype.
         and gate_up.dtype == mlp.down_proj.params_dtype
     )
 
@@ -87,18 +78,15 @@ def can_run_silu_fp4_quant_fusion(
 def silu_and_mul_fp4_quant(
     mlp: torch.nn.Module, gate_up: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """SiLU(gate) * up of a dense MLP, quantized to NVFP4 for its down_proj."""
     from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize
 
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (
         CompressedTensorsW4A4Fp4,
     )
 
-    # The global scale is final only after weight loading, so derive it lazily;
-    # the fused kernel requires a 1-D global scale.
+    # Final only after weight loading, hence lazy; the kernel needs it 1-D.
     if mlp._down_input_scale_inv_1d is None:
         down = mlp.down_proj
-        # The scale each format's own input quant multiplies by.
         if isinstance(down.scheme, CompressedTensorsW4A4Fp4):
             scale = down.input_global_scale
         else:
@@ -114,10 +102,7 @@ def silu_and_mul_fp4_quant(
         masked_m,
         mlp._down_input_scale_inv_1d,
     )
-    # [M, K/2, 1] -> [M, K/2]; scale: expert-grouped 6-D swizzle
-    # (32, 4, m_blocks, 4, K/64, 1) -> the dense swizzled layout
-    # fp4_gemm expects (verified bit-exact vs fp4_quantize up to FP4
-    # rounding ties for M in 64..8192).
+    # Expert-grouped 6-D scale swizzle -> the dense swizzled layout fp4_gemm expects.
     y_fp4 = y_fp4.squeeze(-1).view(torch.uint8)
     m_padded = y_sf.shape[2] * y_sf.shape[0] * y_sf.shape[3]  # m_blocks*32*4
     y_sf = y_sf.view(torch.uint8).permute(2, 4, 0, 1, 3, 5).reshape(m_padded, -1)

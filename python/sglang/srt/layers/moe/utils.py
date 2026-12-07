@@ -1291,9 +1291,7 @@ def route_dropped_experts_to_local(
 def quant_blocks_shared_experts_fusion(
     quant_config: Optional[QuantizationConfig],
 ) -> bool:
-    """Whether the quantization keeps shared experts at a higher precision than
-    the routed experts, which would require shared expert fusion to be disabled.
-    """
+    """Whether shared experts stay at higher precision than routed ones, so fusion is off."""
     can_fuse_fn = getattr(quant_config, "can_fuse_shared_expert", None)
     return can_fuse_fn is not None and not can_fuse_fn()
 
@@ -1301,8 +1299,7 @@ def quant_blocks_shared_experts_fusion(
 def tiny_router_gemm_max_tokens(
     *, num_experts: int, hidden_size: int, weight_dtype: torch.dtype
 ) -> int:
-    """Rows up to which the tiny GEMM beats cuBLAS for the router, -1 when the
-    shape or the device rules it out."""
+    """Max rows where the tiny GEMM beats cuBLAS; -1 if unusable."""
     if not _is_cuda or _device_sm < 90 or weight_dtype != torch.bfloat16:
         return -1
 
