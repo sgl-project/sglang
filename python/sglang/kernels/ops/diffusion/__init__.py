@@ -1091,6 +1091,8 @@ _EXPORTS: dict[str, str] = {
     "vidu_dense_rms_affine": "norm.vidu_s3_fused_triton",
     "vidu_dense_residual_and_norm": "norm.vidu_s3_fused_triton",
     "vidu_qkv_qk_rmsnorm_rope": "rope.vidu_s3_qkv_rope_triton",
+    "VIDU_S3_REFINER_SAGE_ATTENTION": "sites.vidu_s3_refiner_sage_attention_site",
+    "try_vidu_s3_refiner_sage_attention": "sites.vidu_s3_refiner_sage_attention_site",
     "QualityGatedFusion": "sites.quality_gate",
     # JIT C++/CUDA extensions (not kernels, not in the registry)
     "interpolate": "ext.hunyuan3d_rasterizer",

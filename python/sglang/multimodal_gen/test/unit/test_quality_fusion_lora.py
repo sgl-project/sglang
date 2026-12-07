@@ -27,6 +27,7 @@ from sglang.kernels.ops.diffusion import (
     SANA_VIDEO2_SOFTMAX_ATTENTION,
     SANA_VIDEO_LINEAR_ATTENTION,
     VIDU_S3_FUSED_OPS,
+    VIDU_S3_REFINER_SAGE_ATTENTION,
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
     can_use_linear_gelu,
 )
@@ -76,6 +77,7 @@ _ADAPTER_SAFE_FUSIONS = {
     SANA_VIDEO_LINEAR_ATTENTION: "runs on the projections' outputs",
     SANA_VIDEO2_SOFTMAX_ATTENTION: "runs on the projections' outputs",
     VIDU_S3_FUSED_OPS: "norm, modulation, SwiGLU+quantize, and QK-RoPE on projections' outputs; no linear weights",
+    VIDU_S3_REFINER_SAGE_ATTENTION: "runs on the projections' outputs",
 }
 
 

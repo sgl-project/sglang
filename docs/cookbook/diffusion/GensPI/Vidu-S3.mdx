@@ -206,4 +206,8 @@ Keep quality, GPU topology, attention backend and encoder placement fixed when r
 
 On a 32 GB RTX 5090 with memory pressure, `PYTORCH_ALLOC_CONF=expandable_segments:True` reduced peak device use for a six-second Avatar Mini job from 31,144 to 28,508 MiB. For a 30-second Avatar Mini job it increased latency from 136.0 to 162.8 s. Keep the default allocator when latency matters more.
 
+### Optional SageAttention2 refiner on RTX PRO 6000
+
+With SageAttention 2.2.0 built for SM120, adding `"quality": "high"` to a video request enables INT8 Q/K and FP8 P/V attention in the refiner. The backbone keeps its configured attention backend. The default `exact` and explicit `lossless` tiers keep their existing attention paths. Without the optional FP8 CUDA extension, the refiner uses its configured attention backend.
+
 See the [CLI reference](/docs/sglang-diffusion/api/cli) for additional server and generation options.

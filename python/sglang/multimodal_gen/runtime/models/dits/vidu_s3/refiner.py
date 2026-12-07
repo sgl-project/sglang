@@ -11,6 +11,8 @@ from torch.nn import functional as F
 from sglang.kernels.ops.attention.vidu_s3_rope import apply_rotary
 from sglang.kernels.ops.diffusion import (
     VIDU_S3_FUSED_OPS,
+    VIDU_S3_REFINER_SAGE_ATTENTION,
+    try_vidu_s3_refiner_sage_attention,
     vidu_qkv_qk_rmsnorm_rope,
     vidu_refiner_residual_and_norm,
 )
@@ -149,6 +151,20 @@ class RefinerAttention(nn.Module):
                 RMSNorm(self.head_dim),
             )
         VIDU_S3_FUSED_OPS.mark(self)
+        VIDU_S3_REFINER_SAGE_ATTENTION.mark(self)
+
+    def _self_attention(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        if VIDU_S3_REFINER_SAGE_ATTENTION.is_enabled(self):
+            out = try_vidu_s3_refiner_sage_attention(
+                self,
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                self.attn.softmax_scale,
+            )
+            if out is not None:
+                return out.transpose(1, 2)
+        return self.attn(q, k, v)
 
     def project_qkv(
         self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]
@@ -222,7 +238,7 @@ class RefinerAttention(nn.Module):
                     out_k=k_all[t_v:],
                     out_v=v_all[t_v:],
                 )
-            out = self.attn(q_all[None], k_all[None], v_all[None])
+            out = self._self_attention(q_all[None], k_all[None], v_all[None])
             if self.cp_group is None:
                 if audio is None:
                     return self.x_proj(out.flatten(2)), None
@@ -268,7 +284,7 @@ class RefinerAttention(nn.Module):
                 torch.cat((k, ak), dim=2),
                 torch.cat((v, av), dim=2),
             )
-        out = self.attn(
+        out = self._self_attention(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
         ).permute(1, 2, 0, 3)
         if audio is None:
