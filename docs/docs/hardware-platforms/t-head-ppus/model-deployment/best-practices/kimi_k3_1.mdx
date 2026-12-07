@@ -1,0 +1,989 @@
+---
+title: "Kimi-K3.1"
+metatags:
+  description: "Best Practice for Kimi-K3.1 on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for Kimi-K3.1 on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [Kimi-K3.1 Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/kimi_k3_1).
+
+All commands and performance data on this page are extracted from the T-Head official best practices and are measured with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). ZhenWu M890 only. MXFP4 W4A4/W4A8/W4A16 layouts; MegaMoE paths require SM89+.
+</Note>
+
+### Recommended Server Configuration
+
+See the hardware and parallelism combinations in each section below — they differ per model.
+
+### Model weights
+
+| Weights | Link |
+| --- | --- |
+| Kimi-K3.1-Pro (MXFP4 W4A4/W4A8/W4A16) | [Link](https://www.modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) |
+| Kimi-K3.1-Dflash2-Preview (RadixArk draft weights) | [Link](https://modelscope.cn/models/RadixArk/Kimi-K3.1-Dflash2-Preview) |
+
+## Optimal Configuration
+
+
+本文提供了在真武 M890 及 810E 运行 Kimi-K3.1 的最佳配置与运行方法。
+
+## 1. 真武 M890 最佳实践
+
+### 1.1 模型权重
+
+| 权重 | 说明 | 下载地址 |
+| --- | --- | --- |
+| Kimi-K3.1-Pro | 官方权重（MXFP4-W4A4 / MXFP4-W4A8／MXFP4-W4A16 配置使用） | [modelscope](https://www.modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) |
+| Kimi-K3.1-Dflash2-Preview | RadixArk 权重 | [modelscope](https://modelscope.cn/models/RadixArk/Kimi-K3.1-Dflash2-Preview) |
+
+### 1.2 SGLang v0.5.23 运行步骤
+
+#### 1.2.1 环境准备
+
+| 配置类型 | 详情 |
+| --- | --- |
+| 硬件配置 | 真武 M890 |
+| 推理框架 | SGLang-for-SAIL 0.5.23 |
+| 镜像 | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+
+#### 1.2.2 非 P/D 分离 Prefill Case
+
+##### 1.2.2.1 CP8-EP8-PP2 运行步骤
+
+###### 1.2.2.1.1 server 命令
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_PP_LAYER_PARTITION=47,46
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# token 总数、max batch size、显存利用率，都可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --ep-size 8 --moe-a2a-backend megamoe \
+  --pp-size 2 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1
+```
+
+###### 1.2.2.1.2 client 命令
+
+```shell
+#!/bin/bash
+# 长文本 prefill 压测（短序列）：input 4k / 16k, output 1, concurrency 1；32k 档未测试
+set -euo pipefail
+
+PORT=30000
+CONCURRENCY=1
+OUTPUT_LEN=1
+NUM_PROMPTS=10          # 并发为1时每轮跑10条，可按需调整
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Concurrency: ${CONCURRENCY}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+for INPUT_LEN in 4000 16000 64000 100000; do
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 1.2.2.1.3 性能结果
+
+平台实测（SGLang 0.5.23，MXFP4-W4A8，2 节点 16 卡，吞吐为单卡值）：
+
+| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 EP8 PP2 | 2-8 | 4000 / 1 | 1 | 647.37 | — | 385.33 | — |
+| CP8 EP8 PP2 | 2-8 | 16000 / 1 | 1 | 1634.58 | — | 610.97 | — |
+| CP8 EP8 PP2 | 2-8 | 64000 / 1 | 1 | 5075.24 | — | 787.84 | — |
+| CP8 EP8 PP2 | 2-8 | 100000 / 1 | 1 | 7819.85 | — | 799.04 | — |
+
+#### 1.2.3 非 P/D 分离 Decode Case
+
+##### 1.2.3.1 TP32-DP4-EP32 运行步骤
+
+###### 1.2.3.1.1 server 命令
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1,2,3
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 --moe-a2a-backend megamoe \
+  --nnodes 4 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --enable-shared-experts-attn-tp \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1
+```
+
+###### 1.2.3.1.2 client 命令
+
+```shell
+#!/bin/bash
+# decode 压测（对应性能表 2 行）：16/1000 conc64、4000/1500 conc64
+set -euo pipefail
+
+PORT=30000
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+# 每行 = 性能表一行：input output concurrency
+for CASE in "16 1000 64" "4000 1500 64"; do
+    set -- ${CASE}
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    CONCURRENCY=$3
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 1.2.3.1.3 性能结果
+
+平台实测（SGLang 0.5.23，MXFP4，4 节点 32 卡，吞吐为单卡值）：
+
+| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP32 TP32 DP4 | 4-8 | 16 / 1000 | 64 | 1113.02 | 67.88 | 29.48 | 29.01 |
+| EP32 TP32 DP4 | 4-8 | 4000 / 1500 | 64 | 8730.61 | 76.91 | 88.69 | 24.19 |
+
+##### 1.2.3.2 TP32-DP4-EP32 + DFLASH 运行步骤
+
+###### 1.2.3.2.1 server 命令
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1,2,3
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+DFLASH_PATH=<path-to-DFLASH>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 --moe-a2a-backend megamoe \
+  --nnodes 4 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --enable-shared-experts-attn-tp \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --speculative-algorithm DFLASH --speculative-draft-model-path ${DFLASH_PATH} --speculative-draft-attention-backend flashmla --speculative-num-draft-tokens 6 --enable-linear-replayssm-spec
+```
+
+###### 1.2.3.2.2 client 命令
+
+```shell
+#!/bin/bash
+# decode 压测（对应性能表 2 行）：16/1000 conc64、4000/1500 conc64
+set -euo pipefail
+
+PORT=30000
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+# 每行 = 性能表一行：input output concurrency
+for CASE in "16 1000 64" "4000 1500 64"; do
+    set -- ${CASE}
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    CONCURRENCY=$3
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 1.2.3.2.3 性能结果
+
+平台实测（SGLang 0.5.23，MXFP4，DFLASH，4 节点 32 卡，吞吐为单卡值）：
+
+| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP32 TP32 DP4 | 4-8 | 16 / 1000 | 64 | 937.60 | 36.95 | 49.78 | 48.99 |
+| EP32 TP32 DP4 | 4-8 | 4000 / 1500 | 64 | 3897.33 | 40.16 | 167.77 | 45.75 |
+
+#### 1.2.4 PD分离 E2E Case
+
+##### 1.2.4.1 1P1D 运行步骤
+
+###### 1.2.4.1.1 server 命令
+
+**Prefill 节点（CP8-EP8-PP2）**
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_PP_LAYER_PARTITION=47,46
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# token 总数、max batch size、显存利用率，都可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --ep-size 8 --moe-a2a-backend megamoe \
+  --pp-size 2 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --disaggregation-mode prefill --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+```
+
+**Decode 节点（TP32-DP4-EP32）**
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1,2,3
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 --moe-a2a-backend megamoe \
+  --nnodes 4 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --enable-shared-experts-attn-tp \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --disaggregation-mode decode --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+```
+
+**Router**
+
+```shell
+# router 运行在 Prefill Node0 节点
+PREFILL_NODE=<prefill node0 ip>
+PREFILL_PORT=<prefill node0 port> #P节点设置的服务端口，如30000
+DECODE_NODE=<decode node0 ip>
+DECODE_PORT=<decode node0 port> #D节点设置的服务端口，如30000
+PORT=7000 # router 服务端口
+
+# 启动router服务需要指明Prefill Node和Decode Node的服务接口
+python -m sglang_router.launch_router --pd-disaggregation \
+  --host 0.0.0.0 --mini-lb \
+  --port ${PORT} --prefill "http://$PREFILL_NODE:$PREFILL_PORT" \
+  --decode "http://$DECODE_NODE:$DECODE_PORT"
+```
+
+###### 1.2.4.1.2 client 命令
+
+```shell
+#!/bin/bash
+# PD E2E 压测（对应性能表 3 行）：4000/1500、8000/1000、64000/1500，concurrency 48
+set -euo pipefail
+
+PORT=7000 # 指向 router 的服务端口（P/D 部署下 client 打 router，不是 Prefill/Decode 的服务端口）
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+for CASE in "4000 1500 48" "8000 1000 48" "64000 1500 48"; do
+    set -- ${CASE}
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    CONCURRENCY=$3
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 1.2.4.1.3 性能结果
+
+平台实测（SGLang 0.5.23，MXFP4-W4A8，6 节点 48 卡，吞吐为单卡值，两列均按 48 卡折算）：
+
+| Prefill 并行 | Decode 并行 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 EP8 PP2 | EP32 TP32 DP4 | 6-8 | 4000 / 1500 | 48 | 34844.80 | 66.49 | 40.04 | 10.92 |
+| CP8 EP8 PP2 | EP32 TP32 DP4 | 6-8 | 8000 / 1000 | 48 | 6249.73 | 64.81 | 123.38 | 13.71 |
+| CP8 EP8 PP2 | EP32 TP32 DP4 | 6-8 | 64000 / 1500 | 48 | 159726.93 | 56.78 | 255.34 | 5.85 |
+
+## 2. 真武 810E 最佳实践
+
+<Note>
+第 2.2.4 节的 PD 分离传输配置仅适用于 Mellanox RDMA 网卡，使用 EIC 网卡时请自行调整配置。
+
+### 2.1 模型权重
+
+| 权重 | 说明 | 下载地址 |
+| --- | --- | --- |
+| Kimi-K3.1-Pro | 官方权重（MXFP4-W4A16 配置使用） | [modelscope](https://www.modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) |
+| Kimi-K3.1-Dflash2-Preview | RadixArk 权重 | [modelscope](https://modelscope.cn/models/RadixArk/Kimi-K3.1-Dflash2-Preview) |
+
+### 2.2 SGLang v0.5.23 运行步骤
+
+#### 2.2.1 环境准备
+
+| 配置类型 | 详情 |
+| --- | --- |
+| 硬件配置 | 真武 810E |
+| 推理框架 | SGLang-for-SAIL 0.5.23 |
+| 镜像 | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+
+#### 2.2.2 非 P/D 分离 Prefill Case
+
+##### 2.2.2.1 CP8-PP4 运行步骤
+
+###### 2.2.2.1.1 server 命令
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_PP_LAYER_PARTITION=24,23,23,23
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# token 总数、max batch size、显存利用率，都可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 \
+  --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --pp-size 4 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm
+```
+
+###### 2.2.2.1.2 client 命令
+
+```shell
+#!/bin/bash
+# 长文本 prefill 压测（短序列）：input 4k / 16k, output 1, concurrency 1；32k 档未测试
+set -euo pipefail
+
+PORT=30000
+CONCURRENCY=1
+OUTPUT_LEN=1
+NUM_PROMPTS=10          # 并发为1时每轮跑10条，可按需调整
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Concurrency: ${CONCURRENCY}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+for INPUT_LEN in 4000 16000 64000 100000; do
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 2.2.2.1.3 性能结果
+
+平台实测（MXFP4-W4A16，2 节点 32 卡，吞吐为单卡值）：
+
+| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 PP4 | 2-16 | 4000 / 1 | 1 | 1997.3 | — | 62.506 | 0.015 |
+| CP8 PP4 | 2-16 | 16000 / 1 | 1 | 4314.27 | — | 115.835 | 0.007 |
+| CP8 PP4 | 2-16 | 64000 / 1 | 1 | 9649.6 | — | 207.21 | 0.003 |
+| CP8 PP4 | 2-16 | 100000 / 1 | 1 | 13734.46 | — | 227.494 | 0.002 |
+
+#### 2.2.3 非 P/D 分离 Decode Case
+
+##### 2.2.3.1 TP32-EP32 运行步骤
+
+###### 2.2.3.1.1 server 命令
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --ep-size 32 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.9 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm
+```
+
+###### 2.2.3.1.2 client 命令
+
+```shell
+#!/bin/bash
+# decode 压测（对应性能表 2 行）：16/1000 conc1、4096/1500 conc1
+set -euo pipefail
+
+PORT=30000
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+# 每行 = 性能表一行：input output concurrency
+for CASE in "16 1000 32"; do
+    set -- ${CASE}
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    CONCURRENCY=$3
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 2.2.3.1.3 性能结果
+
+平台实测（MXFP4-W4A16，2 节点 32 卡，吞吐为单卡值）：
+
+| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP32 TP32 | 2-16 | 16 / 1000 | 32 | 697.4 | 111.27 | 9.082 | 8.939 |
+
+##### 2.2.3.2 TP32-EP32 + DFLASH 运行步骤
+
+###### 2.2.3.2.1 server 命令
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+DFLASH_PATH=<path-to-DFLASH>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --ep-size 32 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm \
+  --speculative-algorithm DFLASH --speculative-draft-model-path ${DFLASH_PATH} --speculative-draft-attention-backend flashmla --speculative-num-draft-tokens 6 --enable-linear-replayssm-spec
+```
+
+###### 2.2.3.2.2 client 命令
+
+```shell
+#!/bin/bash
+# decode 压测（对应性能表 2 行）：16/1000 conc1、4096/1500 conc1
+set -euo pipefail
+
+PORT=30000
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+# 每行 = 性能表一行：input output concurrency
+for CASE in "4000 1500 8"; do
+    set -- ${CASE}
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    CONCURRENCY=$3
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 2.2.3.2.3 性能结果
+
+平台实测（MXFP4-W4A16，2 节点 32 卡，吞吐为单卡值）：
+
+| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP32 TP32 | 2-16 | 4000 / 1500 | 8 | 4030.35 | 26.59 | 30.502 | 8.318 |
+
+#### 2.2.4 PD分离 E2E Case
+
+##### 2.2.4.1 1P1D 运行步骤
+
+###### 2.2.4.1.1 server 命令
+
+**Prefill 节点（CP8-PP4）**
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_PP_LAYER_PARTITION=24,23,23,23
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# token 总数、max batch size、显存利用率，都可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 \
+  --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --pp-size 4 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm \
+  --disaggregation-mode prefill --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+```
+
+**Decode 节点（TP32-EP32）**
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 32 --mem-fraction-static 0.9 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm \
+  --disaggregation-mode decode --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+```
+
+**Router**
+
+```shell
+# router 运行在 Prefill Node0 节点
+PREFILL_NODE=<prefill node0 ip>
+PREFILL_PORT=<prefill node0 port> #P节点设置的服务端口，如30000
+DECODE_NODE=<decode node0 ip>
+DECODE_PORT=<decode node0 port> #D节点设置的服务端口，如30000
+PORT=7000 # router 服务端口
+
+# 启动router服务需要指明Prefill Node和Decode Node的服务接口
+python -m sglang_router.launch_router --pd-disaggregation \
+  --host 0.0.0.0 --mini-lb \
+  --port ${PORT} --prefill "http://$PREFILL_NODE:$PREFILL_PORT" \
+  --decode "http://$DECODE_NODE:$DECODE_PORT"
+```
+
+###### 2.2.4.1.2 client 命令
+
+```shell
+#!/bin/bash
+# decode 压测：input 16, output 1000, concurrency 32/64/128
+set -euo pipefail
+
+PORT=7000 # 指向 router 的服务端口（P/D 部署下 client 打 router，不是 Prefill/Decode 的服务端口）
+INPUT_LEN=4000
+OUTPUT_LEN=1500
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+for CONCURRENCY in 32 64 128; do
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 2.2.4.1.3 性能结果
+
+平台实测（SGLang 0.5.23，MXFP4-W4A16，4 节点 64 卡，吞吐为单卡值）：
+
+| Prefill 并行 | Decode 并行 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 PP4 | EP32 TP32 | 4-16 | 4000 / 1500 | 32 | 7922.96 | 116.99 | 14.85 | 8.10 |
+</Note>
