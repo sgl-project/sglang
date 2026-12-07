@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Tuple, Type
 from transformers import PreTrainedTokenizerBase
 
 from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionMessageContentTextPart,
     ChatCompletionRequest,
     ResponsesRequest,
 )
@@ -526,6 +527,50 @@ class IQuestQ1ReasoningDetector(BaseReasoningFormatDetector):
             thinks_internally=True,
             reasoning_default="enable_thinking",
         )
+
+
+class Step5Detector(BaseReasoningFormatDetector):
+    """Step5 always reasons first; ``<tool_call>`` also ends the reasoning."""
+
+    def __init__(
+        self,
+        stream_reasoning: bool = True,
+        force_reasoning: bool = True,
+        continue_final_message: bool = False,
+        previous_content: str | list | None = "",
+        force_nonempty_content: bool = False,
+    ):
+        if isinstance(previous_content, list):
+            previous_content = " ".join(
+                part.text
+                for part in previous_content
+                if isinstance(part, ChatCompletionMessageContentTextPart)
+            )
+        super().__init__(
+            "<think>",
+            "</think>",
+            force_reasoning=True,
+            stream_reasoning=stream_reasoning,
+            tool_start_token="<tool_call>",
+            continue_final_message=continue_final_message,
+            previous_content=previous_content or "",
+            force_nonempty_content=force_nonempty_content,
+        )
+        if self._find_tool_start(self.previous_content) != -1:
+            self._in_reasoning = False
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        # The template opens the think block; text after it ends cannot reopen it,
+        # and only a leading <think> is the model's own opening tag.
+        if not self._in_reasoning:
+            return StreamingParseResult(normal_text=new_text)
+        pending = self._buffer + new_text
+        if not (
+            pending.startswith(self.think_start_token)
+            or self.think_start_token.startswith(pending)
+        ):
+            self.stripped_think_start = True
+        return super()._parse_streaming_increment_impl(new_text)
 
 
 class Qwen3Detector(BaseReasoningFormatDetector):
@@ -2471,6 +2516,7 @@ class ReasoningParser:
         "nanbeige": Qwen3Detector,
         "step3": DeepSeekR1Detector,
         "step3p5": DeepSeekR1Detector,
+        "step5": Step5Detector,
         "mistral": MistralDetector,
         "nemotron_3": Nemotron3Detector,
         "granite_thinking_parser": GraniteThinkingDetector,

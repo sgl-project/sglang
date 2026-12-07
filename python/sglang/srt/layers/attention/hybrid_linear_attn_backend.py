@@ -105,9 +105,6 @@ class MambaAttnBackendBase(AttentionBackend):
         self.state_pool = router.part_view(STATE_PART)
         self.state_layer_indices = router.part_indices(STATE_PART)
         self.enable_unified_memory = get_memory().enable_unified_memory
-        # model_config must not be touched here: backend selection reads the
-        # linear_attn_backends stamp first, and that guard test constructs
-        # backends on runners without a real model_config.
         self._model_runner = model_runner
         self._mamba_chunk_size: Optional[int] = None
         pool = self.req_to_token_pool

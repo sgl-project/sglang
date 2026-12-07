@@ -274,6 +274,9 @@ class TestEngramHostTablePread(CustomTestCase):
         # A written (copy-on-write) page no longer matches the file.
         weight, scale = self._loaded()
         weight.view(torch.uint8)[600, 0] ^= 0xFF
+        # Taken before the load: the chunked copy drops the source's pages after
+        # copying them, and a dropped written page reads from the file again.
+        want = _bytes(weight).clone()
         emb = _embedding(7, 0, ROWS, EngramReplication.PER_NODE)
         reads = []
         with patch.object(
@@ -281,7 +284,7 @@ class TestEngramHostTablePread(CustomTestCase):
         ):
             emb._load_rows(emb.weight, weight)
         self.assertEqual(reads, [])
-        self.assertTrue(torch.equal(_bytes(emb.weight.data), _bytes(weight)))
+        self.assertTrue(torch.equal(_bytes(emb.weight.data), want))
         # The check covers the tensor's own pages: the scale, on other pages of
         # the same mapping, still reads from the file.
         self.assertIsNotNone(self._backing(scale))

@@ -10,6 +10,7 @@ from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_use_fused_layernorm_modulate,
     can_use_qknorm_complex_rope_cuda,
+    can_use_xpu_layernorm_modulate,
     fused_complex_rope,
     fused_layernorm_modulate,
     fused_packed_silu_mul_bitexact,
@@ -17,8 +18,8 @@ from sglang.kernels.ops.diffusion import (
     qknorm_complex_rope_cuda,
     qknorm_complex_rope_pack_,
     residual_gate_add,
-    residual_gate_add_sum2,
     tensors_equal,
+    xpu_layernorm_modulate,
 )
 from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
     qknorm_complex_rope_kv,
@@ -38,7 +39,7 @@ from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
-    staged_partials,
+    row_parallel_deferred,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_parallel_rank,
@@ -74,6 +75,9 @@ _is_cuda = current_platform.is_cuda()
 logger = init_logger(__name__)
 _ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 complex RoPE")
 _SILU_MUL_FUSION = BitExactFusionGate("Qwen-Image 2.1 SiLU-mul")
+_XPU_MODULATION_FUSION = BitExactFusionGate(
+    "Qwen-Image 2.1 XPU LayerNorm modulation", per_signature=True
+)
 _QK_ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 Q/K RMSNorm + complex RoPE")
 _KV_ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 K RMSNorm + RoPE + KV packing")
 _QK_ROPE_CUDA_FUSION = BitExactFusionGate(
@@ -255,16 +259,8 @@ def projected_residual_gate_add(layer, hidden, residual, gate):
     """``residual_gate_add(residual, layer(hidden), gate)``. On a two-rank TP
     group the row-parallel ``layer``'s all-reduce is folded into the gate
     kernel, which reads both ranks' partial sums."""
-    if type(layer) is RowParallelLinear and residual.dtype is torch.bfloat16:
-        partials = staged_partials(layer, hidden, residual)
-        if partials is not None:
-            out = residual_gate_add_sum2(residual, *partials, gate)
-            if out is not None:
-                return out
-            # the kernel declined these operands: reduce the staged partials
-            update = (partials[0] + partials[1]).view_as(residual)
-            return residual_gate_add(residual, update, gate)
-    return residual_gate_add(residual, layer(hidden)[0], gate)
+    update = row_parallel_deferred(layer, hidden, residual)
+    return residual_gate_add(residual, update, gate)
 
 
 def apply_modulation(x, norm, scale):
@@ -272,6 +268,19 @@ def apply_modulation(x, norm, scale):
         return _MODULATION_FUSION.run(
             lambda: fused_layernorm_modulate(x, scale.squeeze(1), None, norm.eps),
             lambda: norm(x) * (1 + scale),
+            logger=logger,
+        )
+    elif x.is_xpu and can_use_xpu_layernorm_modulate(x.dtype, x.shape[-1]):
+        sig = (x.device, x.dtype, x.shape, x.stride(), scale.stride(), norm.eps)
+        if torch.compiler.is_compiling() or (
+            not _XPU_MODULATION_FUSION.is_verified(sig)
+            and torch.xpu.is_current_stream_capturing()
+        ):
+            return norm(x) * (1 + scale)
+        return _XPU_MODULATION_FUSION.run(
+            lambda: xpu_layernorm_modulate(x, scale.squeeze(1), None, norm.eps),
+            lambda: norm(x) * (1 + scale),
+            sig=sig,
             logger=logger,
         )
     return norm(x) * (1 + scale)
