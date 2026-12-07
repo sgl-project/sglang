@@ -103,7 +103,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             **kwargs,
         )
         self.has_rope = has_rope
-        # The alt-stream Q/latent, DCP V pre-projection and BMM fusion are SM100-only.
+        # Validated on SM100 only: alt-stream Q/latent, DCP V pre-proj, BMM fusion.
         self._sm100_fast_paths = get_platform().is_sm100
         self.dcp_v_preproject = self.fuse_bmm_without_q_lora = self._sm100_fast_paths
         self.kv_source_layer_id = kv_source_layer_ids(config)[layer_id]
