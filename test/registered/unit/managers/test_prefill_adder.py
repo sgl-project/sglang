@@ -54,7 +54,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
@@ -163,6 +163,7 @@ class TestPrefillAdder(CustomTestCase):
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = priority
         req.prefix_len = 0
+        req.bidir_prefix_len = -1
         # A spec=Req mock gets a per-instance class; derive extend_len like Req.
         type(req).extend_len = Req.extend_len
         req.extend_end = None

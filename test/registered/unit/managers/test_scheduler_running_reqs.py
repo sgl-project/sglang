@@ -43,7 +43,7 @@ from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import empty_request_lists, leaving_retirer
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _req(rid):

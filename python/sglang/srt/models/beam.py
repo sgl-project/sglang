@@ -67,11 +67,13 @@ from sglang.srt.layers.moe import (
     should_skip_mlp_all_reduce,
     should_skip_post_experts_all_reduce,
     should_use_dp_reduce_scatterv,
+    should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import RoutingMethodType
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.compressed_tensors.utils import should_ignore_layer
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
@@ -87,8 +89,13 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import apply_qk_norm
-from sglang.srt.runtime_context import get_exec, get_forward, get_lora, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
+    get_lora,
+    get_parallel,
+    get_platform,
+)
 from sglang.srt.utils import is_cuda, print_warning_once
 
 _is_cuda = is_cuda()
@@ -183,6 +190,10 @@ def _request_beam_workspace(hidden_size: int):
     if not _is_cuda or hidden_size != 5120 or not torch.cuda.is_available():
         return None
     if get_parallel().tp_size not in (2, 4, 8):
+        return None
+    # Only Hopper and SM100-class GPUs run the fused boundaries
+    # (`_all_reduce_limits`); elsewhere the workspace would sit unused.
+    if torch.cuda.get_device_capability()[0] not in (9, 10):
         return None
     from sglang.srt.distributed.device_communicators.symm_workspace import (
         WorkspaceRequest,
@@ -736,11 +747,12 @@ class BeamDecoderLayer(nn.Module):
         )
         # The MLP is sharded over the full TP group, so attention-DP ranks
         # gather their tokens around it; norms and residuals stay DP-local.
-        # The MegaMOE all-to-all instead takes each DP rank's own tokens; every
-        # EP rank enters it on every forward, including ranks with no tokens.
         self.gather_mlp_tokens = get_parallel().attn_dp_size > 1 and not (
             config.mlp_layer_types[layer_id] != "dense"
-            and get_moe_a2a_backend().is_flashinfer_megamoe()
+            and (
+                get_moe_a2a_backend().is_flashinfer_megamoe()
+                or should_use_flashinfer_cutlass_moe_fp4_allgather()
+            )
         )
 
     def _forward_mlp(
@@ -1264,10 +1276,15 @@ def get_beam_quantization(quant_config: Optional[QuantizationConfig]) -> Optiona
 
 
 def get_beam_supported_moe_runners(quant_scheme: Optional[str]) -> Tuple[str, ...]:
+    if quant_scheme == "nvfp4":
+        # trtllm-gen MoE runs only on SM100; SM120 uses FlashInfer's CUTLASS MoE.
+        runner = (
+            "flashinfer_cutlass" if get_platform().is_sm120 else "flashinfer_trtllm"
+        )
+        return (runner, "lora_marlin", "lora_cutedsl")
     return {
         "bf16": ("auto", "triton", "lora_cutedsl", "lora_triton"),
         "fp8": ("auto", "triton", "lora_marlin", "lora_cutedsl", "lora_triton"),
-        "nvfp4": ("flashinfer_trtllm", "lora_marlin", "lora_cutedsl"),
     }.get(quant_scheme, ())
 
 
