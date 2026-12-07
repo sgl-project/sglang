@@ -1063,7 +1063,6 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
   const int num_threads = at::get_num_threads();
   const int64_t cache_blocks_nb = get_cache_blocks<int8_t>(BLOCK_N * K);
   const int64_t btmp_per_thread = cache_blocks_nb * BLOCK_N * K;
-  const int64_t ctmp_per_thread = BLOCK_M * BLOCK_N;
 
   cpu::Workspace ws;
   const size_t off_btmp = ws.reserve<int8_t>(num_threads * btmp_per_thread);

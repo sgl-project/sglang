@@ -243,7 +243,6 @@ void fused_experts_int8_kernel_impl(
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     uint8_t* __restrict__ A_tmp,
-    float* __restrict__ C_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
     const scalar_t* __restrict__ input,
@@ -335,7 +334,6 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
     int8_t* __restrict__ B_tmp,
-    int32_t* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const uint8_t* __restrict__ packed_w1,
     const uint8_t* __restrict__ packed_w2,
@@ -365,7 +363,6 @@ template <typename scalar_t>
 void shared_expert_int8_kernel_impl(
     scalar_t* __restrict__ output,
     scalar_t* __restrict__ ic,
-    float* __restrict__ C_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
     const scalar_t* __restrict__ input,

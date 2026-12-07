@@ -249,7 +249,6 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
     int8_t* __restrict__ B_tmp,
-    int32_t* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const uint8_t* __restrict__ packed_w1,
     const uint8_t* __restrict__ packed_w2,
@@ -303,7 +302,7 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
       int tid = get_thread_num();
       uint8_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
       int8_t* __restrict__ B_thread = B_tmp + tid * B_tmp_size_per_thread;
-      int32_t* __restrict__ C_thread = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
+      alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
       alignas(64) float As[BLOCK_M];
       alignas(64) float C0[BLOCK_M * BLOCK_N];
       alignas(64) float C1[BLOCK_M * BLOCK_N];
@@ -358,39 +357,9 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
             int8_t* Btmp1 = Btmp0 + BLOCK_N * K;
 
             tinygemm_kernel_mxfp4_w4a8<float, has_bias>(
-                A,
-                B0,
-                C0,
-                Btmp0,
-                C_thread,
-                As,
-                Bs0,
-                Bshift0,
-                B0_bias,
-                m_size,
-                n_size,
-                K,
-                K,
-                BLOCK_N,
-                use_brgemm,
-                do_unpack);
+                A, B0, C0, Btmp0, C32, As, Bs0, Bshift0, B0_bias, m_size, n_size, K, K, BLOCK_N, use_brgemm, do_unpack);
             tinygemm_kernel_mxfp4_w4a8<float, has_bias>(
-                A,
-                B1,
-                C1,
-                Btmp1,
-                C_thread,
-                As,
-                Bs1,
-                Bshift1,
-                B1_bias,
-                m_size,
-                n_size,
-                K,
-                K,
-                BLOCK_N,
-                use_brgemm,
-                do_unpack);
+                A, B1, C1, Btmp1, C32, As, Bs1, Bshift1, B1_bias, m_size, n_size, K, K, BLOCK_N, use_brgemm, do_unpack);
 
             apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
           }
@@ -425,7 +394,7 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
     parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       int tid = get_thread_num();
       int8_t* __restrict__ B_thread = B_tmp + tid * B_tmp_size_per_thread;
-      int32_t* __restrict__ C_thread = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
+      alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
       alignas(64) float C[BLOCK_M * BLOCK_N];
       bool is_brgemm_used = false;
       int32_t cached_expert[2 * MAX_CACHE_BLOCK_SIZE];
@@ -468,7 +437,7 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
                 B,
                 C,
                 B_thread + nb_offset * BLOCK_N * IC,
-                C_thread,
+                C32,
                 As,
                 Bs,
                 Bshift,
@@ -513,7 +482,6 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
       uint8_t* __restrict__ Aq_tmp,                            \
       float* __restrict__ As_tmp,                              \
       int8_t* __restrict__ B_tmp,                              \
-      int32_t* __restrict__ C_tmp,                             \
       const TYPE* __restrict__ input,                          \
       const uint8_t* __restrict__ packed_w1,                   \
       const uint8_t* __restrict__ packed_w2,                   \

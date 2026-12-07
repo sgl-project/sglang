@@ -93,18 +93,21 @@ void fused_experts_int4_w4a8_kernel_impl(
       fill_stub(C0, 0.f, m_size * BLOCK_N);
       fill_stub(C1, 0.f, m_size * BLOCK_N);
       for (int kci = 0; kci < Kc; ++kci) {
-        int32_t* compensation_ptr =
-            (int32_t*)(void*)(B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
-                              _block_k * BLOCK_N / 2) /*Bcomp*/;
+        const uint8_t* A_k = A + kci * _block_k;
+        const int64_t g_off = (kci / block_per_group) * BLOCK_N;
+        const uint8_t* B0_k = B + (nb * Kc + kci) * block_stride;
+        const uint8_t* B1_k = B + (nb1 * Kc + kci) * block_stride;
+        int32_t* comp0 = reinterpret_cast<int32_t*>(const_cast<uint8_t*>(B0_k + _block_k * BLOCK_N / 2));
+        int32_t* comp1 = reinterpret_cast<int32_t*>(const_cast<uint8_t*>(B1_k + _block_k * BLOCK_N / 2));
         tinygemm_kernel<scalar_t>(
             nullptr,
             C0,
-            A + kci * _block_k,
+            A_k,
             As,
-            B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) /*B*/,
-            Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
-            Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*qzeros_b*/,
-            compensation_ptr,
+            B0_k,
+            Bs + nb * BLOCK_N * num_groups + g_off,
+            Bz + nb * BLOCK_N * num_groups + g_off,
+            comp0,
             dqB_tmp1 + kci * _block_k * BLOCK_N,
             m_size,
             _block_k,
@@ -114,21 +117,15 @@ void fused_experts_int4_w4a8_kernel_impl(
             false,
             use_brgemm,
             do_dequant);
-      }
-
-      for (int kci = 0; kci < Kc; ++kci) {
-        int32_t* compensation_ptr =
-            (int32_t*)(void*)(B + (nb1 * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
-                              _block_k * BLOCK_N / 2) /*Bcomp*/;
         tinygemm_kernel<scalar_t>(
             nullptr,
             C1,
-            A + kci * _block_k,
+            A_k,
             As,
-            B + (nb1 * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) /*B*/,
-            Bs + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
-            Bz + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*qzeros_b*/,
-            compensation_ptr,
+            B1_k,
+            Bs + nb1 * BLOCK_N * num_groups + g_off,
+            Bz + nb1 * BLOCK_N * num_groups + g_off,
+            comp1,
             dqB_tmp2 + kci * _block_k * BLOCK_N,
             m_size,
             _block_k,

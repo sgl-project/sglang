@@ -306,7 +306,6 @@ void fused_experts_kernel_impl(
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     scalar_t* __restrict__ A_tmp,
-    float* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const scalar_t* __restrict__ packed_w1,
     const scalar_t* __restrict__ packed_w2,
@@ -348,8 +347,8 @@ void fused_experts_kernel_impl(
     // get local pointers
     int tid = get_thread_num();
     scalar_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
-    float* __restrict__ C0 = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
-    float* __restrict__ C1 = C0 + BLOCK_M * BLOCK_N;
+    alignas(64) float C0[BLOCK_M * BLOCK_N];
+    alignas(64) float C1[BLOCK_M * BLOCK_N];
 
     loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       // nb_upper from top half and nb_lower from bottom half
@@ -360,8 +359,8 @@ void fused_experts_kernel_impl(
       int32_t expert_id = expert_ids[mb];
       const scalar_t* __restrict__ B0 = packed_w1 + expert_id * stride_e + nb_upper * BLOCK_N * stride_n;
       const scalar_t* __restrict__ B1 = packed_w1 + expert_id * stride_e + nb_lower * BLOCK_N * stride_n;
-      const float* __restrict__ B0_bias = w1_bias + expert_id * 2 * N + nb_upper * BLOCK_N;
-      const float* __restrict__ B1_bias = w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N;
+      const float* __restrict__ B0_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_upper * BLOCK_N : nullptr;
+      const float* __restrict__ B1_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N : nullptr;
 
       int64_t m_size = offsets[mb + 1] - offsets[mb];
 
@@ -374,6 +373,7 @@ void fused_experts_kernel_impl(
         }
       }
 
+      const bool use_fused_tinygemm = !use_brgemm && act_func == CPUActMethod::silu_and_mul && !with_bias;
       if (use_brgemm) {
         // 1.b gemm: C0 = A @ B0
         at::native::cpublas::brgemm(
@@ -401,53 +401,48 @@ void fused_experts_kernel_impl(
             /* B     */ B1,
             /* C     */ C1);
 
+      } else if (!use_fused_tinygemm) {
+        tinygemm_kernel(
+            /* A     */ A,
+            /* B     */ B0,
+            /* C     */ C0,
+            /* M     */ m_size,
+            /* N     */ n_size,
+            /* K     */ K,
+            /* lda   */ K,
+            /* ldb   */ n_size,
+            /* ldc   */ BLOCK_N);
+        tinygemm_kernel(
+            /* A     */ A,
+            /* B     */ B1,
+            /* C     */ C1,
+            /* M     */ m_size,
+            /* N     */ n_size,
+            /* K     */ K,
+            /* lda   */ K,
+            /* ldb   */ n_size,
+            /* ldc   */ BLOCK_N);
       } else {
-        const int64_t offset = offsets[mb];
-        // the fused path below hardcodes SiLU in its store step
-        if (act_func != CPUActMethod::silu_and_mul) {
-          tinygemm_kernel(
-              /* A     */ A,
-              /* B     */ B0,
-              /* C     */ C0,
-              /* M     */ m_size,
-              /* N     */ n_size,
-              /* K     */ K,
-              /* lda   */ K,
-              /* ldb   */ n_size,
-              /* ldc   */ BLOCK_N);
-          tinygemm_kernel(
-              /* A     */ A,
-              /* B     */ B1,
-              /* C     */ C1,
-              /* M     */ m_size,
-              /* N     */ n_size,
-              /* K     */ K,
-              /* lda   */ K,
-              /* ldb   */ n_size,
-              /* ldc   */ BLOCK_N);
-        } else {
-          // fused 1.bcd: silu_and_mul(A @ B0, A @ B1)
-          tinygemm_kernel(
-              /* A     */ A,
-              /* B0    */ B0,
-              /* B1    */ B1,
-              /* C     */ ic1 + offset * N + nb * BLOCK_N,
-              /* M     */ m_size,
-              /* N     */ n_size,
-              /* K     */ K,
-              /* lda   */ K,
-              /* ldb   */ n_size,
-              /* ldc   */ N);
-        }
+        // fused 1.bcd: silu_and_mul(A @ B0, A @ B1)
+        tinygemm_kernel(
+            /* A     */ A,
+            /* B0    */ B0,
+            /* B1    */ B1,
+            /* C     */ ic1 + offsets[mb] * N + nb * BLOCK_N,
+            /* M     */ m_size,
+            /* N     */ n_size,
+            /* K     */ K,
+            /* lda   */ K,
+            /* ldb   */ n_size,
+            /* ldc   */ N);
       }
-      if (with_bias) {
-        for (int64_t m = 0; m < m_size; ++m) {
-          add_bias_stub(C0 + m * BLOCK_N, B0_bias, n_size);
-          add_bias_stub(C1 + m * BLOCK_N, B1_bias, n_size);
+      if (!use_fused_tinygemm) {
+        if (with_bias) {
+          for (int64_t m = 0; m < m_size; ++m) {
+            add_bias_stub(C0 + m * BLOCK_N, B0_bias, n_size);
+            add_bias_stub(C1 + m * BLOCK_N, B1_bias, n_size);
+          }
         }
-      }
-      // 1.d activation and mul (BF16 tinygemm already fuses silu_and_mul when !use_brgemm)
-      if (use_brgemm || act_func != CPUActMethod::silu_and_mul) {
         apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
       }
     });
@@ -468,10 +463,7 @@ void fused_experts_kernel_impl(
 
   // parallel on [MB2, NB2]
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    // get local pointers
-    int tid = get_thread_num();
-    // we won't be using C1 for gemm2
-    float* __restrict__ C = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
+    alignas(64) float C[BLOCK_M * BLOCK_N];
 
     loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = offsets[mb + 1] - offsets[mb];
@@ -545,7 +537,6 @@ template <typename scalar_t>
 void shared_expert_kernel_impl(
     scalar_t* __restrict__ output,
     scalar_t* __restrict__ ic1,
-    float* __restrict__ C_tmp,
     scalar_t* __restrict__ input,
     const scalar_t* __restrict__ packed_w1,
     const scalar_t* __restrict__ packed_w2,
@@ -571,10 +562,8 @@ void shared_expert_kernel_impl(
 
   // here we only parallel on half of 2N to fuse silu_and_mul with gemm
   parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    // get local pointers
-    int tid = get_thread_num();
-    float* __restrict__ C0 = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
-    float* __restrict__ C1 = C0 + BLOCK_M * BLOCK_N;
+    alignas(64) float C0[BLOCK_M * BLOCK_N];
+    alignas(64) float C1[BLOCK_M * BLOCK_N];
 
     loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       // nb_upper from top half and nb_lower from bottom half
@@ -651,10 +640,7 @@ void shared_expert_kernel_impl(
 
   // parallel on [MB2, NB2]
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    // get local pointers
-    int tid = get_thread_num();
-    // we won't be using C1 for gemm2
-    float* __restrict__ C = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
+    alignas(64) float C[BLOCK_M * BLOCK_N];
 
     loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = std::min(M - mb * BLOCK_M, BLOCK_M);
@@ -727,7 +713,6 @@ int64_t btmp_size_per_thread(CPUQuantMethod quant, int64_t N, int64_t K) {
 struct MoeScratch {
   void* B_tmp = nullptr;
   void* A_tmp = nullptr;
-  void* C_tmp = nullptr;
   int32_t* align = nullptr;
   void* ic1 = nullptr;
   void* ic2 = nullptr;
@@ -745,16 +730,11 @@ MoeScratch alloc_moe_scratch(
     int num_threads,
     int64_t align_elems) {
   constexpr int64_t BLOCK_M = block_size_m();
-  constexpr int64_t BLOCK_N = block_size_n();
-  static_assert(sizeof(int32_t) == sizeof(float));
 
   // M-invariant per-thread scratch first so thread slice addresses stay fixed across dynamic M.
   const int64_t b_bytes = num_threads * btmp_size_per_thread(quant, N, K);
-  const bool need_ctmp =
-      quant == CPUQuantMethod::BF16 || quant == CPUQuantMethod::INT8_W8A8 || quant == CPUQuantMethod::MXFP4_W4A8_INT8;
   const size_t off_B = b_bytes > 0 ? ws.reserve_bytes(static_cast<size_t>(b_bytes)) : 0;
   const size_t off_A = ws.reserve_bytes(static_cast<size_t>(num_threads * BLOCK_M * K * get_act_elem_size(quant)));
-  const size_t off_C = need_ctmp ? ws.reserve<float>(num_threads * 2 * BLOCK_M * BLOCK_N) : 0;
 
   // M-dependent scratch second.
   const bool need_act_quant = quant == CPUQuantMethod::INT8_W8A8 || quant == CPUQuantMethod::MXFP4_W4A8_INT8 ||
@@ -771,7 +751,6 @@ MoeScratch alloc_moe_scratch(
   return {
       b_bytes > 0 ? ws.ptr<void>(off_B) : nullptr,
       ws.ptr<void>(off_A),
-      need_ctmp ? ws.ptr<void>(off_C) : nullptr,
       ws.ptr<int32_t>(off_align),
       ws.ptr<void>(off_ic1),
       ws.ptr<void>(off_ic2),
@@ -980,7 +959,6 @@ at::Tensor fused_experts_cpu(
           intermediate_cache1,
           intermediate_cache2,
           static_cast<uint8_t*>(buf.A_tmp),
-          static_cast<float*>(buf.C_tmp),
           buf.Aq_tmp,
           buf.As_tmp,
           hidden_states.data_ptr<scalar_t>(),
@@ -1091,7 +1069,6 @@ at::Tensor fused_experts_cpu(
           buf.Aq_tmp,
           buf.As_tmp,
           static_cast<int8_t*>(buf.B_tmp),
-          static_cast<int32_t*>(buf.C_tmp),
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<uint8_t>(),
           packed_w2.data_ptr<uint8_t>(),
@@ -1156,7 +1133,6 @@ at::Tensor fused_experts_cpu(
           intermediate_cache1,
           intermediate_cache2,
           static_cast<scalar_t*>(buf.A_tmp),
-          static_cast<float*>(buf.C_tmp),
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<scalar_t>(),
           packed_w2.data_ptr<scalar_t>(),
@@ -1203,9 +1179,6 @@ at::Tensor shared_expert_cpu(
   auto packed_w1 = is_vnni ? w1 : convert_weight_packed(w1);
   auto packed_w2 = is_vnni ? w2 : convert_weight_packed(w2);
 
-  constexpr int64_t BLOCK_M = block_size_m();
-  constexpr int64_t BLOCK_N = block_size_n();
-
   double routed_scaling_factor_value = 0;
   if (routed_scaling_factor.has_value()) {
     TORCH_CHECK(fused_experts_out.has_value(), "shared_expert_cpu: expect fused_experts_out.");
@@ -1250,7 +1223,6 @@ at::Tensor shared_expert_cpu(
   cpu::Workspace ws;
   const size_t off_B =
       use_fp8_w8a16 ? ws.reserve<uint16_t>(num_threads * moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K)) : 0;
-  const size_t off_C = !use_fp8_w8a16 ? ws.reserve<float>(num_threads * 2 * BLOCK_M * BLOCK_N) : 0;
   const size_t off_ic = ws.reserve<uint16_t>(M * N);
   const size_t off_Aq = use_int8_w8a8 ? ws.reserve<uint8_t>(std::max(M * K, M * N)) : 0;
   const size_t off_As = use_int8_w8a8 ? ws.reserve<float>(M) : 0;
@@ -1269,7 +1241,6 @@ at::Tensor shared_expert_cpu(
       shared_expert_int8_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
           ic,
-          ws.ptr<float>(off_C),
           ws.ptr<uint8_t>(off_Aq),
           ws.ptr<float>(off_As),
           hidden_states.data_ptr<scalar_t>(),
@@ -1304,7 +1275,6 @@ at::Tensor shared_expert_cpu(
       shared_expert_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
           ic,
-          ws.ptr<float>(off_C),
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<scalar_t>(),
           packed_w2.data_ptr<scalar_t>(),
