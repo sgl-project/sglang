@@ -151,13 +151,12 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
     kill_itself_when_parent_died()
     use_thread_lock_for_tqdm()
     hold_nvml()
-    cache_package_distributions()
 
     # Every rank re-executes the same script, so one rank reporting is enough.
     if spec.rank == 0:
         _warn_if_runtime_imported_early()
 
-    with defer_full_gc_for_imports():
+    with cache_package_distributions(), defer_full_gc_for_imports():
         # Platform initialization is the first extensible runtime action. In
         # particular it precedes plugin callbacks and hook target resolution, both
         # of which may import arbitrary runtime modules.

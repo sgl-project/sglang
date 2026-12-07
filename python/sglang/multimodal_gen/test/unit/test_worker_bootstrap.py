@@ -153,13 +153,18 @@ class TestPackageDistributionsCache(unittest.TestCase):
         )
 
         with patch.object(
-            importlib.metadata, "packages_distributions", return_value={}
+            importlib.metadata, "packages_distributions", return_value={"pkg": ["dist"]}
         ) as build:
-            cache_package_distributions()
-            importlib.metadata.packages_distributions()
-            importlib.metadata.packages_distributions()
-
-        build.assert_called_once()
+            with cache_package_distributions():
+                lookup = importlib.metadata.packages_distributions
+                lookup()["pkg"].clear()
+                self.assertEqual(
+                    importlib.metadata.packages_distributions(), {"pkg": ["dist"]}
+                )
+                build.assert_called_once()
+            self.assertIs(importlib.metadata.packages_distributions, build)
+            build.return_value = {"new": ["plugin"]}
+            self.assertEqual(lookup(), {"new": ["plugin"]})
 
 
 class TestBootstrapImportBoundary(unittest.TestCase):

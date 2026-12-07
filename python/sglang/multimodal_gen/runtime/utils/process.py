@@ -89,15 +89,24 @@ def hold_nvml() -> None:
         pass  # not an NVIDIA host
 
 
-def cache_package_distributions() -> None:
-    """Build importlib's import-name to distribution mapping once per process.
+@contextlib.contextmanager
+def cache_package_distributions() -> Iterator[None]:
+    """Share the expensive distribution scan during worker imports only."""
+    original = importlib.metadata.packages_distributions
+    cached = functools.cache(original)
 
-    transformers and diffusers each build it while they import, and the standard
-    library checks that every file of every installed distribution exists.
-    """
-    importlib.metadata.packages_distributions = functools.cache(
-        importlib.metadata.packages_distributions
-    )
+    def snapshot():
+        if cached is None:
+            # An importer may retain a direct reference to the temporary wrapper.
+            return original()
+        return {name: providers.copy() for name, providers in cached().items()}
+
+    importlib.metadata.packages_distributions = snapshot
+    try:
+        yield
+    finally:
+        importlib.metadata.packages_distributions = original
+        cached = None
 
 
 _full_gc_lock = threading.Lock()
