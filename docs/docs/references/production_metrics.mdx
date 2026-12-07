@@ -171,6 +171,23 @@ histogram_quantile(
 
 Mean TPOT is `rate(..._sum[5m]) / rate(..._count[5m])`. Per-request decode tokens/s is its reciprocal, so p5 TPS is `1 / p95 TPOT`; the reciprocal of mean TPOT is not mean TPS.
 
+## Generation throughput
+
+`sglang:gen_throughput` exports the `gen throughput (token/s)` value from the `Decode batch` log line: the tokens generated over the last `--decode-log-interval` decode steps (40 by default), divided by the wall time since the previous decode log. It shows how fast recent decode steps ran, but it is not throughput over time:
+
+- Each value covers a fixed number of decode steps, not a fixed amount of time. An interval that also runs prefill takes longer but still produces one value, so an average of the log lines, or of the gauge sampled at a fixed scrape interval, is weighted toward the faster decode-only intervals. Under prefill-heavy load, that average can be several times the actual output rate.
+- While the scheduler runs prefill without decoding, the gauge keeps the last decode value. It reads 0 only after 30 seconds without a decode log.
+- The gauge reads 0 as soon as no requests are running, so a scrape taken after a benchmark finishes reads 0.
+- The first value after a pause includes the pause, so it reads low.
+
+For throughput over a time window, use the token counters instead. Decode tokens per second:
+
+```promql
+rate(sglang:realtime_tokens_total{mode="decode"}[1m])
+```
+
+`sglang:realtime_tokens_total{mode="decode"}` is incremented on every decode step, so its `rate()` is the decode throughput averaged over the window. `sglang:generation_tokens_total` is incremented only when a request finishes, by that request's output tokens, so its `rate()` needs a window much longer than your request latency.
+
 ## Rust frontend metrics
 
 The Rust frontend (`sglang-server`) exports the frontend metrics above under the same names, plus these families of its own. They carry the same labels as the request metrics (`model_name`, `engine_type`, ...), plus the one listed.
