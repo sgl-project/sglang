@@ -167,8 +167,6 @@ def attn_tp_allreduce_add_rmsnorm(
     *,
     use_ar_fusion: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """norm(all_reduce(x) + residual) over the attention TP group, for a block whose
-    row-parallel linear skips its own reduce; one fused kernel when use_ar_fusion."""
     if use_ar_fusion:
         return norm.forward_with_allreduce_fusion(x, residual, use_attn_tp_group=True)
     return norm(get_parallel().attn_tp_group.all_reduce(x), residual)
