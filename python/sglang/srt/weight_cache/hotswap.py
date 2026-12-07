@@ -155,6 +155,31 @@ def _ops_contain_tensor_or_module_ref(ops: Sequence[list]) -> bool:
     return False
 
 
+def _changed_op_paths(
+    old_ops: Sequence[list], new_ops: Sequence[list]
+) -> Tuple[Set[tuple], List[list]]:
+    """Return ``(changed_paths, changed_ops)`` containing ONLY ops whose
+    encoded sequence for a path differs between ``old_ops`` and ``new_ops``.
+    Unchanged structural ops (e.g. Mamba/hybrid module refs) are never touched."""
+    old_by_path: Dict[tuple, List[list]] = {}
+    for op in old_ops:
+        old_by_path.setdefault(decode_path(op[1]), []).append(op)
+    new_by_path: Dict[tuple, List[list]] = {}
+    for op in new_ops:
+        new_by_path.setdefault(decode_path(op[1]), []).append(op)
+
+    changed_paths: Set[tuple] = set()
+    changed_ops: List[list] = []
+    for path in old_by_path.keys() | new_by_path.keys():
+        o_list = old_by_path.get(path, [])
+        n_list = new_by_path.get(path, [])
+        if msgspec.msgpack.encode(o_list) != msgspec.msgpack.encode(n_list):
+            changed_paths.add(path)
+            changed_ops.extend(o_list)
+            changed_ops.extend(n_list)
+    return changed_paths, changed_ops
+
+
 def diff_manifest_hotswap(
     old_manifest: SnapshotManifest,
     new_manifest: SnapshotManifest,
@@ -177,10 +202,9 @@ def diff_manifest_hotswap(
     old_m = decode_manifest(old_manifest.load_diff)
     new_m = decode_manifest(new_manifest.load_diff)
 
-    old_ops_bytes = msgspec.msgpack.encode(old_m.ops)
-    new_ops_bytes = msgspec.msgpack.encode(new_m.ops)
-    ops_changed = old_ops_bytes != new_ops_bytes
-    if ops_changed and _ops_contain_tensor_or_module_ref(new_m.ops):
+    changed_paths, changed_ops = _changed_op_paths(old_m.ops, new_m.ops)
+    ops_changed = bool(changed_paths)
+    if ops_changed and _ops_contain_tensor_or_module_ref(changed_ops):
         raise HotswapIncompatibleError(
             "hot-swap refused: plain ops changed with structural tensor/module references"
         )
@@ -345,24 +369,34 @@ def apply_manifest_plain_ops(
     ``baseline_values`` captured on the skeleton before initial install.
     """
     new_m: Manifest = decode_manifest(new_manifest.load_diff)
-    if _ops_contain_tensor_or_module_ref(new_m.ops):
-        raise HotswapIncompatibleError(
-            "apply_manifest_plain_ops refuses structural tensor/module ops"
-        )
+    old_ops: List[list] = []
+    if old_manifest is not None and old_manifest.load_diff:
+        old_ops = decode_manifest(old_manifest.load_diff).ops
+        changed_paths, changed_ops = _changed_op_paths(old_ops, new_m.ops)
+        if not changed_paths:
+            return
+        if _ops_contain_tensor_or_module_ref(changed_ops):
+            raise HotswapIncompatibleError(
+                "apply_manifest_plain_ops refuses structural tensor/module ops"
+            )
+    else:
+        changed_paths = {decode_path(op[1]) for op in new_m.ops}
+        if _ops_contain_tensor_or_module_ref(new_m.ops):
+            raise HotswapIncompatibleError(
+                "apply_manifest_plain_ops refuses structural tensor/module ops"
+            )
+
     modules: Dict[str, nn.Module] = {}
     for name, mod in model.named_modules(remove_duplicate=False):
         modules.setdefault(name, mod)
 
-    # First revert every path modified by old_manifest.ops back to its
-    # construction baseline so that (a) attributes reverted to construction
-    # defaults are restored, and (b) ["keep"] references inside new_manifest.ops
-    # resolve to true construction-time values rather than stale v0 values.
-    if old_manifest is not None and old_manifest.load_diff:
-        old_m: Manifest = decode_manifest(old_manifest.load_diff)
+    # First revert ONLY changed paths modified by old_manifest.ops back to their
+    # construction baseline so unchanged structural ops are never disturbed.
+    if old_ops:
         reverted: Set[tuple] = set()
-        for op in reversed(old_m.ops):
+        for op in reversed(old_ops):
             path = decode_path(op[1])
-            if path in reverted:
+            if path not in changed_paths or path in reverted:
                 continue
             reverted.add(path)
             if baseline_values is None or path not in baseline_values:
@@ -375,11 +409,12 @@ def apply_manifest_plain_ops(
                 restored = copy.deepcopy(restored)
             _set_path_value(modules, path, restored)
 
-    if not new_m.ops:
+    ops_to_apply = [op for op in new_m.ops if decode_path(op[1]) in changed_paths]
+    if not ops_to_apply:
         return
     # Capture baseline for any path newly introduced in v_{t+1} before overwriting
     if baseline_values is not None:
-        for op in new_m.ops:
+        for op in ops_to_apply:
             path = decode_path(op[1])
             if path not in baseline_values:
                 try:
@@ -387,7 +422,7 @@ def apply_manifest_plain_ops(
                 except (KeyError, IndexError, AttributeError, TypeError):
                     baseline_values[path] = _MISSING_BASELINE
     ctx = DecodeContext(modules=modules, tensors=[], device=device, built=[])
-    for op in new_m.ops:
+    for op in ops_to_apply:
         _apply_single_op(modules, op, ctx)
 
 
