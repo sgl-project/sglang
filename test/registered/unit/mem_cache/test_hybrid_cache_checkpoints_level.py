@@ -176,6 +176,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
         shared = [1, 2, 3, 4, 5, 6]  # 6 % 4 == 2 -> branching depth 4
         t0 = shared + [101, 102, 103, 104, 105, 106]
         t1 = shared + [201, 202, 203, 204, 205, 206]
+        t1_ext = t1 + [207, 208, 209, 210]
         t2 = shared + [301, 302, 303, 304, 305, 306]
 
         req0 = _running_req(cache, allocator, pool, up_to=12, tokens=t0, rid="r0")
@@ -194,6 +195,15 @@ class TestRequestEndCheckpoints(CustomTestCase):
         req1.finished_reason = FINISH_LENGTH(length=0)
         cache.checkpoint(req1, up_to=12)
         cache.unlock(req1.lock)
+
+        # Follow up on t1 after req1 unlocks so eviction runs with the depth-4
+        # branching checkpoint unlocked.
+        req1_followup = _running_req(
+            cache, allocator, pool, up_to=16, tokens=t1_ext, rid="r1_followup"
+        )
+        req1_followup.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(req1_followup, up_to=16)
+        cache.unlock(req1_followup.lock)
 
         self.assertEqual(_cached_len(cache, t2), 4)
         cache.sanity_check()
