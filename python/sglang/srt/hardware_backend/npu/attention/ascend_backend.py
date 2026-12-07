@@ -43,7 +43,6 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
     build_dcp_extend_gather_plan,
     dcp_packed_kv_lens,
-    dcp_packed_read_plan,
 )
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
@@ -65,7 +64,11 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
-from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
+from sglang.srt.layers.dcp.layout import (
+    DcpPackedReadPlan,
+    get_dcp_chain_spec_lens,
+    get_dcp_lens,
+)
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -954,6 +957,10 @@ class AscendAttnBackend(AttentionBackend):
                     interleave_size=self.page_size,
                     device=self.device,
                 )
+                if isinstance(dcp_metadata.extend_gather_plan, DcpPackedReadPlan):
+                    dcp_packed_kv_lens(
+                        forward_batch, dcp_metadata.extend_gather_plan, self.device
+                    )
 
         if (
             self.use_mla
@@ -1585,11 +1592,8 @@ class AscendAttnBackend(AttentionBackend):
         # stays full-width, so a packed read still owns the KV length and causal
         # mode. In particular, plan.rows includes any rank-padding rows that the
         # position-ordered dcp_kv_indptr does not.
-        packed_plan = dcp_packed_read_plan(
-            forward_batch,
-            topk_indices.shape[-1] if topk_indices is not None else None,
-        )
-        if packed_plan is not None:
+        gather_plan = dcp_metadata.extend_gather_plan
+        if isinstance(gather_plan, DcpPackedReadPlan):
             # C1: the buffer is the all-gather's own rank-major output, so a
             # row's index no longer says anything about its position -- and
             # both conventions below are about position. The top-k was remapped
@@ -1598,7 +1602,7 @@ class AscendAttnBackend(AttentionBackend):
             # key K - Q + i, which is meaningless once the keys are permuted.
             # Causality is not lost, it moves upstream to the indexer.
             seq_lengths_kv = dcp_packed_kv_lens(
-                forward_batch, packed_plan, q_nope.device
+                forward_batch, gather_plan, q_nope.device
             )
             sparse_mode = 0
         elif dsa_token_shard_plan is not None:

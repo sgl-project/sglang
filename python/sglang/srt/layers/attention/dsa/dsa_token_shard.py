@@ -130,7 +130,7 @@ def _build_dsa_token_shard_plan(forward_batch) -> Optional[DsaTokenShardPlan]:
         parallel.attn_tp_rank,
     )
     if gathered_dcp_metadata is not None:
-        num_requests = sum(1 for n in extend_lens if n > 0)
+        num_requests = sum(p + n > 0 for p, n in zip(prefix_lens, extend_lens))
         if num_requests > 1 and not gathered_dcp_metadata.extend_crop_free:
             # The gathered KV's lengths are cumulative, so shortening one
             # request's to its last sharded token moves the next request's

@@ -127,16 +127,13 @@ def get_torch_distributed_pg_options(group_name=None):
     if not _is_npu:
         return None
 
-    # HCCL options for the default group and MoE groups, plus (under DCP) the
-    # attention-TP and DCP groups. The DCP group gets a tuned buffer but keeps
-    # default priority: its context gather is the background work the other
-    # groups must stay ahead of.
-    is_dcp = group_name == "dcp"
-    is_attn_tp = group_name == "attention_tp"
+    # Give attention-TP and MoE priority when the DCP gather runs concurrently.
+    # The DCP group keeps its default stream priority and buffer size.
+    # Full-width attention TP reuses the main TP process group.
+    is_attn_tp = group_name in ("tp", "attention_tp")
     if (
         group_name is not None
         and "moe" not in group_name
-        and not is_dcp
         and not (is_attn_tp and _DCP_PG_PRIORITY)
     ):
         return None
@@ -161,7 +158,7 @@ def get_torch_distributed_pg_options(group_name=None):
     # soft: a torch_npu build whose Options lack the field logs once and runs
     # unboosted.
     is_moe = group_name is not None and "moe" in group_name
-    if _DCP_PG_PRIORITY and not is_dcp and (is_attn_tp or is_moe):
+    if _DCP_PG_PRIORITY and (is_attn_tp or is_moe):
         try:
             options.is_high_priority_stream = True
         except (AttributeError, TypeError) as err:

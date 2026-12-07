@@ -140,12 +140,12 @@ class TestTokenShardUnderDcp(CustomTestCase):
     gathered KV's lengths are cumulative, so several requests shard only
     crop-free, when every prefix reaches index_topk."""
 
-    def _plan(self, dcp_enabled, metadata=None, num_requests=1):
+    def _plan(self, dcp_enabled, metadata=None, extend_lens=(16384,), prefix_lens=None):
         batch = types.SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
-            extend_seq_lens_cpu=[16384] * num_requests,
-            extend_prefix_lens_cpu=[0] * num_requests,
-            input_ids=torch.zeros(16384 * num_requests, dtype=torch.int64),
+            extend_seq_lens_cpu=list(extend_lens),
+            extend_prefix_lens_cpu=prefix_lens or [0] * len(extend_lens),
+            input_ids=torch.zeros(sum(extend_lens), dtype=torch.int64),
             attn_cp_metadata=None,
             attn_dcp_metadata=metadata,
         )
@@ -180,11 +180,22 @@ class TestTokenShardUnderDcp(CustomTestCase):
             extend_gather_plan=object(), extend_crop_free=True
         )
         self.assertIsNotNone(
-            self._plan(dcp_enabled=True, metadata=crop_free, num_requests=2)
+            self._plan(dcp_enabled=True, metadata=crop_free, extend_lens=(16384, 16384))
         )
         cropped = NPUDecodeContextParallelMetadata(extend_gather_plan=object())
         self.assertIsNone(
-            self._plan(dcp_enabled=True, metadata=cropped, num_requests=2)
+            self._plan(dcp_enabled=True, metadata=cropped, extend_lens=(16384, 16384))
+        )
+
+    def test_refused_when_a_prefix_only_request_occupies_kv_rows(self):
+        metadata = NPUDecodeContextParallelMetadata(extend_gather_plan=object())
+        self.assertIsNone(
+            self._plan(
+                dcp_enabled=True,
+                metadata=metadata,
+                extend_lens=(0, 16384),
+                prefix_lens=[128, 0],
+            )
         )
 
 
