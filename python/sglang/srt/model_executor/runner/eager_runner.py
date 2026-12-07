@@ -71,6 +71,7 @@ if TYPE_CHECKING:
 def _bf16_autotune_batch_size(
     *, model: torch.nn.Module, batch_size: int, attn_tp_size: int
 ) -> int:
+    """Size the BF16 autotune batch to fit each dispatcher's per-rank token limit."""
     from sglang.srt.layers.layer_boundary.layout import batches_are_unpadded
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
