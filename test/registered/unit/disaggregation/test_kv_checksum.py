@@ -361,9 +361,12 @@ class _Launched(Exception):
 
 def _fake_on(mode: FakeTensorMode, tensor: torch.Tensor, device: str) -> FakeTensor:
     """A fake of ``tensor``'s shape and type that reports ``device``, so device checks run on the CPU."""
-    return FakeTensor(
-        mode, torch.empty_like(tensor, device="meta"), torch.device(device)
-    )
+    # Making a fake on a CUDA device also touches that real device on some torch
+    # versions, and this host need not have it: the check reads only attributes.
+    with patch("torch._subclasses.fake_tensor.init_gpu_context"):
+        return FakeTensor(
+            mode, torch.empty_like(tensor, device="meta"), torch.device(device)
+        )
 
 
 class TestAdler32ItemsChecksumInputs(unittest.TestCase):

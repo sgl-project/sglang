@@ -13,6 +13,10 @@ import torch.nn.functional as F
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.ops.gemm.fused_a_gemm import (
+    fp8_small_m_eligible,
+    fp8_small_m_linear,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
@@ -57,8 +61,6 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.fp8_utils import (
     _deepgemm_block_fp8_supported,
-    _use_aiter_bpreshuffle_gfx95,
-    _use_aiter_gfx942,
     aiter_mxfp8_gfx1250_block_fp8_linear,
     apply_fp8_linear,
     block_fp8_scale_to_e8m0_128,
@@ -139,6 +141,7 @@ from sglang.srt.utils import (
     print_warning_once,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
 if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearBase
@@ -171,7 +174,9 @@ _mxfp8_to_block_fp8_required = mxfp8_block_convert_required() or get_bool_env_va
     "SGLANG_FORCE_MXFP8_BLOCK_CONVERT"
 )
 _use_hip_int4 = get_bool_env_var("SGLANG_INT4_WEIGHT") and _is_hip
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
+_use_aiter_gfx942 = _use_aiter and _is_gfx942_supported
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
@@ -810,6 +815,8 @@ class Fp8LinearMethod(LinearMethodBase):
         )
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
+        # Per layer, not on self: a DCP q_b_proj replica shares this method.
+        layer.small_m_w8a16 = False
         if self.use_npu_block_fp8:
             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
             return
@@ -1080,6 +1087,10 @@ class Fp8LinearMethod(LinearMethodBase):
             if scale_reordered is not layer.weight_scale_inv.data:
                 with torch.no_grad():
                     layer.weight_scale_inv.set_(scale_reordered)
+
+        layer.small_m_w8a16 = fp8_small_m_eligible(
+            layer=layer, weight_block_size=self.weight_block_size
+        )
 
     def _maybe_prepare_dense_mxscale(self, layer: Module) -> None:
         """SGLANG_DSV4_DENSE_MXSCALE: give a (16, 16)-preshuffled 128x128 block-fp8
@@ -1599,6 +1610,11 @@ class Fp8LinearMethod(LinearMethodBase):
                     x.dtype,
                     True,  # is_vnni
                 )
+
+            if layer.small_m_w8a16 and bias is None and not isinstance(x, tuple):
+                small_m_out = fp8_small_m_linear(layer, x)
+                if small_m_out is not None:
+                    return small_m_out
 
             cached_weight = getattr(layer, "_block_fp8_bf16_weight", None)
             extra_kwargs = (
