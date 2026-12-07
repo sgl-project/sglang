@@ -420,6 +420,35 @@ class TestStreamOrderedReadyWait(CustomTestCase):
         self.assertEqual(read.call_count, reads)
         stream_wait.assert_called_once_with(0, 0x1010, 1, "CUDA IPC")
 
+    def test_polling_error_fails_requests_instead_of_the_rank(self):
+        """A host read that fails (e.g. no pinned memory) must fail the requests
+        it was checking, so this rank still joins the cross-rank vote."""
+        from sglang.srt.multimodal.transport import cuda_ipc
+
+        groups = [[self._ipc_proxy(1)], [], [self._ipc_proxy(2)]]
+        with (
+            patch.object(
+                cuda_ipc.CudaIpcTensorTransportProxy,
+                "open_base_address",
+                return_value=0x1000,
+            ),
+            patch.object(
+                cuda_ipc,
+                "confirm_published_together",
+                side_effect=RuntimeError("pinned memory exhausted"),
+            ),
+        ):
+            errors = cuda_ipc.confirm_proxy_groups_published(groups, device_id=0)
+
+        self.assertEqual(
+            errors,
+            [
+                "RuntimeError: pinned memory exhausted",
+                None,
+                "RuntimeError: pinned memory exhausted",
+            ],
+        )
+
     def test_release_acknowledges_unpublished_slices_without_waiting(self):
         """Releasing slices a request abandons must not wait for publication:
         each ack is written at once, so cleanup never adds another timeout, and

@@ -9,6 +9,7 @@ from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.mm_utils import has_shm_features
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
+    has_cuda_ipc_inputs,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.async_shm import AsyncShmMaterializer
 
@@ -62,6 +63,15 @@ class UocrRequestReceiver(SchedulerRequestReceiver):
 
         try:
             recv_reqs = self._recv_and_broadcast(local_reqs)
+            # The materializer finalizes only SHM values; confirm the rest's
+            # CUDA IPC inputs (positional embed overrides) here.
+            self._finalize_shm_features(
+                [
+                    value
+                    for value in recv_reqs
+                    if not has_shm_features([value]) and has_cuda_ipc_inputs([value])
+                ]
+            )
             materializer.submit(
                 recv_reqs,
                 finalize=self._finalize_shm_features,

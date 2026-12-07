@@ -296,11 +296,14 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
         )
 
     def cuda_ipc_proxies(self) -> List[CudaIpcTensorTransportProxy]:
-        """Every proxy the model reads, deferred ones first read in prefill included."""
+        """Every ready-word proxy the model reads, deferred ones included."""
         values = [self.feature, self.precomputed_embeddings]
         values.extend(self.model_specific_data.values())
         return [
-            value for value in values if isinstance(value, CudaIpcTensorTransportProxy)
+            value
+            for value in values
+            if isinstance(value, CudaIpcTensorTransportProxy)
+            and value.uses_ipc_ready_word
         ]
 
     def reconstruct(self, target_device: int, ipc_consumer_count: int = 1):

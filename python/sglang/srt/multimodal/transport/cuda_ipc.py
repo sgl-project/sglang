@@ -191,6 +191,9 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
     or device-wide synchronization.
     """
 
+    # Subclasses with their own copy protocol (CUDA VMM) have no pool ready word.
+    uses_ipc_ready_word = True
+
     def __init__(
         self,
         data: torch.Tensor,
@@ -453,11 +456,18 @@ def confirm_proxy_groups_published(
             continue
         consumers.extend(opened)
         owners.extend([index] * len(opened))
-    published = confirm_published_together(consumers, device_id)
+    failure = (
+        "CUDA IPC feature was not published within "
+        f"{envs.SGLANG_MM_FEATURE_READY_TIMEOUT_SEC.get():.1f}s"
+    )
+    try:
+        published = confirm_published_together(consumers, device_id)
+    except Exception as error:
+        # Fail the requests, not the rank, so every rank still reaches the vote.
+        logger.exception("Polling CUDA IPC ready words failed")
+        published = [False] * len(consumers)
+        failure = f"{type(error).__name__}: {error}"
     for index, ok in zip(owners, published, strict=True):
         if not ok and errors[index] is None:
-            errors[index] = (
-                "CUDA IPC feature was not published within "
-                f"{envs.SGLANG_MM_FEATURE_READY_TIMEOUT_SEC.get():.1f}s"
-            )
+            errors[index] = failure
     return errors

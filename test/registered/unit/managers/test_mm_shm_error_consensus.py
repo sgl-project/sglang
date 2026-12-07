@@ -676,10 +676,17 @@ class TestCudaIpcPublicationConsensus(CustomTestCase):
 
     def test_unpublished_positional_embed_override_fails_only_its_request(self):
         """Overrides ride CUDA IPC whatever the MM transport, on text models too;
-        an unpublished one must fail its request, not the scheduler later."""
+        an unpublished one must fail its request, not the scheduler later, even
+        when releasing it fails again the way its open did."""
         from sglang.srt.managers.embed_types import PositionalEmbeds
 
         proxy = self._proxy()
+
+        def release_fails(count=1):
+            proxy.released += 1
+            raise RuntimeError("pool handle cannot be opened")
+
+        proxy.release_without_reconstruction = release_fails
         req = _request(None, rid="override")
         req.mm_inputs = None
         req.positional_embed_overrides = PositionalEmbeds(embeds=proxy, positions=[0])
@@ -704,6 +711,27 @@ class TestCudaIpcPublicationConsensus(CustomTestCase):
         self.assertEqual(proxy.released, 1)
         with self.assertRaises(_MultimodalInputProcessingError):
             Scheduler._get_multimodal_inputs(object.__new__(Scheduler), req.mm_inputs)
+
+    def test_cuda_vmm_proxies_skip_the_ready_word_check(self):
+        """VMM proxies subclass the IPC proxy but have no pool ready word;
+        a healthy VMM image must not be sent to the IPC publication check."""
+        from sglang.srt.multimodal.transport.cuda_vmm import (
+            CudaVmmTensorTransportProxy,
+        )
+
+        req = _request(object.__new__(CudaVmmTensorTransportProxy), rid="vmm")
+        mm_inputs = req.mm_inputs
+        with (
+            patch(
+                f"{self._MODULE}.get_parallel",
+                return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
+            ),
+            patch(f"{self._MODULE}.confirm_proxy_groups_published") as confirm,
+        ):
+            _receiver()._finalize_shm_features([req])
+
+        confirm.assert_not_called()
+        self.assertIs(req.mm_inputs, mm_inputs)
 
 
 class TestPipelineRelayDropsRawFeatures(unittest.TestCase):

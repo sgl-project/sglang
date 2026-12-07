@@ -105,6 +105,13 @@ _FEATURE_ERRORS = {
 }
 
 
+def _may_carry_cuda_ipc(req) -> bool:
+    return (
+        isinstance(req.mm_inputs, MultimodalProcessorOutput)
+        or req.positional_embed_overrides is not None
+    )
+
+
 def _cuda_ipc_proxies(req) -> List[CudaIpcTensorTransportProxy]:
     proxies = []
     if isinstance(req.mm_inputs, MultimodalProcessorOutput):
@@ -118,6 +125,23 @@ def _cuda_ipc_proxies(req) -> List[CudaIpcTensorTransportProxy]:
     return proxies
 
 
+def has_cuda_ipc_inputs(recv_reqs: List) -> bool:
+    """Whether any request carries a CUDA IPC slice that must be confirmed."""
+    for req in recv_reqs:
+        if isinstance(
+            req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+        ):
+            if has_cuda_ipc_inputs(req.batch):
+                return True
+        elif (
+            isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput))
+            and _may_carry_cuda_ipc(req)
+            and _cuda_ipc_proxies(req)
+        ):
+            return True
+    return False
+
+
 def _reject_unprepared_request(req, error: MMInputsProcessError) -> None:
     """Release the request's features; every PP stage aborts it from mm_inputs."""
     discard_shm_features(req)
@@ -128,7 +152,13 @@ def _reject_unprepared_request(req, error: MMInputsProcessError) -> None:
     if overrides is not None and isinstance(
         overrides.embeds, CudaIpcTensorTransportProxy
     ):
-        overrides.embeds.release_without_reconstruction()
+        try:
+            overrides.embeds.release_without_reconstruction()
+        except Exception:
+            # Best effort: the open that failed the request may fail again here.
+            logger.exception(
+                "Failed to release positional embed overrides for rid=%s", req.rid
+            )
         req.positional_embed_overrides = None
     req.mm_inputs = error
 
@@ -377,7 +407,11 @@ class SchedulerRequestReceiver:
         shm = is_multimodal and has_shm_features(tokenized_reqs)
         validate = is_multimodal and self.mm_input_validator is not None
         # Positional embed overrides ride CUDA IPC whatever the MM transport.
-        ipc_proxy_groups = [_cuda_ipc_proxies(req) for req in tokenized_reqs]
+        ipc_proxy_groups = (
+            [_cuda_ipc_proxies(req) for req in tokenized_reqs]
+            if any(_may_carry_cuda_ipc(req) for req in tokenized_reqs)
+            else []
+        )
         ipc = any(ipc_proxy_groups)
         if not (shm or validate or ipc):
             return
