@@ -205,7 +205,7 @@ def _hf_attr(config, name):
     return getattr(config, name, None)
 
 
-def is_pixtral_mistral_large_4(config) -> bool:
+def _is_pixtral_mistral_large_4(config) -> bool:
     """A Pixtral host whose language model is Mistral Large 4."""
     if _hf_arch(config) != "PixtralForConditionalGeneration":
         return False
@@ -220,7 +220,7 @@ def is_mistral_large_4(config) -> bool:
     return (
         _hf_arch(config) == "MistralLarge4ForCausalLM"
         or _hf_attr(config, "model_type") == "mistral_large_4"
-        or is_pixtral_mistral_large_4(config)
+        or _is_pixtral_mistral_large_4(config)
     )
 
 
@@ -1320,7 +1320,7 @@ class ModelConfig:
         )
         self.is_multimodal_breakable_cuda_graph_supported = enable_multimodal and (
             is_multimodal_breakable_cuda_graph_supported(self.hf_config.architectures)
-            or is_pixtral_mistral_large_4(self.hf_config)
+            or _is_pixtral_mistral_large_4(self.hf_config)
         )
 
     def _config_draft_model(self):
