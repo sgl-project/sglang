@@ -68,7 +68,6 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
 )
-from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.state_capturer.routed_experts import (
     PP_ROUTED_EXPERTS_KEY,
@@ -655,19 +654,6 @@ class TpModelWorker(BaseTpWorker):
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
 
-    def _delays_sample(self, forward_batch: ForwardBatch) -> bool:
-        """Whether sampling waits until the last batch's result is processed."""
-        if not get_schedule().launches_before_result or self.enable_spec:
-            return False
-        sampling_info = forward_batch.sampling_info
-        if forward_batch.is_prefill_only:
-            # The prefill-only branch below writes placeholder tokens; grammar
-            # rows need sampled ones.
-            return sampling_info.facts.grammar
-        return envs.SGLANG_ENABLE_DELAY_SAMPLE.get() or has_first_row_only_processor(
-            sampling_info
-        )
-
     def _samples_behind_barrier(
         self, batch: Optional[ScheduleBatch], forward_batch: ForwardBatch
     ) -> bool:
@@ -813,18 +799,6 @@ class TpModelWorker(BaseTpWorker):
                     len(batch.reqs), dtype=torch.int64
                 )
                 self._maybe_finalize_elastic_cuda_graph_scale()
-                return batch_result
-
-            if self._delays_sample(forward_batch):
-
-                def sample_batch_func():
-                    batch_result.next_token_ids = self.model_runner.sample(
-                        logits_output, forward_batch
-                    )
-                    self._maybe_finalize_elastic_cuda_graph_scale()
-                    return batch_result
-
-                batch_result.delay_sample_func = sample_batch_func
                 return batch_result
 
             if not forward_batch.is_prefill_only:

@@ -41,7 +41,7 @@ from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.utils.device import is_cuda, is_xpu
 from sglang.test.test_utils import CustomTestCase, empty_gpu_cache
 
-register_cuda_ci(est_time=213, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=357, stage="extra-a", runner_config="1-gpu-large")
 
 IMAGE_MAN_IRONING_URL = "https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/images/man_ironing_on_back_of_suv.png"
 IMAGE_SGL_LOGO_URL = "https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/images/sgl_logo.png"
@@ -257,6 +257,65 @@ class TestQwenVLUnderstandsImage(VLMInputTestBase, CustomTestCase):
     model_path = "Qwen/Qwen2.5-VL-3B-Instruct"
     chat_template = "qwen2-vl"
 
+    def test_appended_images_reuse_only_unchanged_prefix(self):
+        def user_turn(prompt):
+            return {
+                "role": "user",
+                "content": [{"type": "image"}, {"type": "text", "text": prompt}],
+            }
+
+        first_turn = user_turn(
+            "Name the main color in the latest image. Answer with one word."
+        )
+        first_prompt = self.processor.apply_chat_template(
+            [first_turn], tokenize=False, add_generation_prompt=True
+        )
+        appended_prompt = self.processor.apply_chat_template(
+            [
+                first_turn,
+                {"role": "assistant", "content": "Red."},
+                user_turn("What color is the second image? Answer with one word."),
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        red = Image.new("RGB", (448, 448), "red")
+        params = dict(temperature=0.0, max_new_tokens=8)
+        before_media = self.processor.tokenizer.encode(first_prompt).index(
+            self.processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        )
+        for color in ("blue", "green"):
+            with self.subTest(appended_color=color):
+                images = [red, Image.new("RGB", (448, 448), color)]
+                self.engine.flush_cache()
+                cold = self.engine.generate(
+                    prompt=appended_prompt, image_data=images, sampling_params=params
+                )
+                self.engine.flush_cache()
+                first = self.engine.generate(
+                    prompt=first_prompt, image_data=[red], sampling_params=params
+                )
+                warm = self.engine.generate(
+                    prompt=appended_prompt, image_data=images, sampling_params=params
+                )
+                hot = self.engine.generate(
+                    prompt=appended_prompt, image_data=images, sampling_params=params
+                )
+                self.assertIn("red", first["text"].lower())
+                self.assertIn(color, cold["text"].lower())
+                self.assertEqual(warm["text"], cold["text"])
+                self.assertEqual(hot["text"], cold["text"])
+                self.assertEqual(
+                    warm["meta_info"]["prompt_tokens"],
+                    cold["meta_info"]["prompt_tokens"],
+                )
+                # an appended image must not invalidate the first image's KV
+                self.assertGreater(warm["meta_info"]["cached_tokens"], before_media)
+                self.assertLess(
+                    warm["meta_info"]["cached_tokens"],
+                    cold["meta_info"]["prompt_tokens"],
+                )
+
     def test_caller_hashes_do_not_reuse_different_image_kv(self):
         prompt = self.processor.apply_chat_template(
             [
@@ -307,8 +366,14 @@ class TestQwenVLUnderstandsImage(VLMInputTestBase, CustomTestCase):
                 self.assertIn("blue", cold_blue["text"].lower())
                 self.assertEqual(warm_blue["text"], cold_blue["text"])
                 self.assertEqual(warm_red["text"], red_output["text"])
-                self.assertEqual(warm_blue["meta_info"]["cached_tokens"], 0)
-                self.assertGreater(warm_red["meta_info"]["cached_tokens"], 0)
+                # different pictures can share the instruction, but no image KV
+                before_media = self.processor.tokenizer.encode(prompt).index(
+                    self.processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+                )
+                self.assertLessEqual(
+                    warm_blue["meta_info"]["cached_tokens"], before_media
+                )
+                self.assertGreater(warm_red["meta_info"]["cached_tokens"], before_media)
 
     @classmethod
     def _init_visual(cls):

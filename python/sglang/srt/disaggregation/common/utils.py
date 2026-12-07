@@ -162,25 +162,35 @@ def group_concurrent_contiguous(
     return src_groups, dst_groups
 
 
-def contiguous_units(
+def contiguous_runs(
     src_indices: npt.NDArray[np.integer], dst_indices: npt.NDArray[np.integer]
-) -> npt.NDArray[np.uint64]:
-    """Rows of (src start, dst start, length), without one Python list per run."""
+) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """The runs of group_concurrent_contiguous as (src starts, dst starts,
+    lengths) arrays, without one Python list per run."""
     src = np.asarray(src_indices, dtype=np.int64)
     dst = np.asarray(dst_indices, dtype=np.int64)
     if src.size == 0 or dst.size == 0:
-        return np.empty((0, 3), dtype=np.uint64)
+        return (np.empty((0,), dtype=np.int64),) * 3
     if src.size != dst.size:
         raise ValueError(
-            "contiguous_units requires equal-length src/dst index arrays, "
+            "contiguous_runs requires equal-length src/dst index arrays, "
             f"got {src.size} and {dst.size}"
         )
     brk = np.flatnonzero((np.diff(src) != 1) | (np.diff(dst) != 1)) + 1
     starts = np.concatenate(([0], brk))
-    units = np.empty((starts.size, 3), dtype=np.uint64)
-    units[:, 0] = src[starts]
-    units[:, 1] = dst[starts]
-    units[:, 2] = np.diff(np.concatenate((starts, [src.size])))
+    lengths = np.diff(np.concatenate((starts, [src.size])))
+    return src[starts], dst[starts], lengths
+
+
+def contiguous_units(
+    src_indices: npt.NDArray[np.integer], dst_indices: npt.NDArray[np.integer]
+) -> npt.NDArray[np.uint64]:
+    """Rows of (src start, dst start, length), without one Python list per run."""
+    src_starts, dst_starts, lengths = contiguous_runs(src_indices, dst_indices)
+    units = np.empty((lengths.size, 3), dtype=np.uint64)
+    units[:, 0] = src_starts
+    units[:, 1] = dst_starts
+    units[:, 2] = lengths
     return units
 
 
