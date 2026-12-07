@@ -52,6 +52,7 @@ PYTHON_ONLY_REQUEST_FIELDS = frozenset(
         "background",
         "bidir_prefix_len",
         "conversation_id",
+        "decision_layout",
         "encoder_urls",
         "external_trace_header",
         "http_worker_ipc",
