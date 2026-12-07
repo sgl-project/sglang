@@ -59,7 +59,6 @@ from sglang.srt.disaggregation.common.utils import (
     contiguous_runs,
     contiguous_units,
     dcp_pack_windows,
-    group_concurrent_contiguous,
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -69,7 +68,6 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     BufferKind,
     MooncakeBufferKey,
     copy_ranges,
-    group_units,
 )
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
