@@ -99,6 +99,7 @@ from sglang.srt.utils import (
     is_xpu,
     next_power_of_2,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.async_probe import (
     maybe_detect_oob,
 )
@@ -133,7 +134,7 @@ _is_fp8_fnuz = is_fp8_fnuz()
 # (HIP + --enable-aiter / SGLANG_USE_AITER=1). On any other platform / backend
 # the SHUFFLE 5D pool layout has no consumer kernels, so the env var is
 # silently ignored and the legacy NHD layout is used.
-_use_aiter = bool(envs.SGLANG_USE_AITER.get()) and _is_hip
+_use_aiter = use_aiter()
 
 if _is_xpu:
     from sgl_kernel import store_cache_xpu

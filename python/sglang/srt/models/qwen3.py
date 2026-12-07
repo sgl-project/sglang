@@ -61,12 +61,12 @@ from sglang.srt.runtime_context import (
     get_stream,
 )
 from sglang.srt.utils import (
-    get_bool_env_var,
     is_cuda,
     is_gfx95_supported,
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 Qwen3Config = None
 
@@ -75,7 +75,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_gfx95 = is_gfx95_supported()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 _has_fused_qk_norm_mrope = False
 _has_fused_qk_norm_rope = False

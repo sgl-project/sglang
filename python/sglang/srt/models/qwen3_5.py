@@ -158,6 +158,7 @@ from sglang.srt.utils import (
     is_xpu,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
@@ -172,7 +173,7 @@ _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES = _QWEN3_5_ROCM_PACKED_MODEL_TYPES + (
     "qwen4_exp_text",
 )
 _is_xpu = is_xpu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 if _use_aiter:
     from aiter.tuned_gemm import tgemm
 

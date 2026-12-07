@@ -142,16 +142,15 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     get_device_sm,
     is_cuda,
-    is_gfx95_supported,
-    is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter_gfx95
 from sglang.srt.utils.common import BumpAllocator, LazyValue
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 _is_cuda = is_cuda()
 _device_sm = get_device_sm()
-_use_aiter_gfx95 = envs.SGLANG_USE_AITER.get() and is_hip() and is_gfx95_supported()
+_use_aiter_gfx95 = use_aiter_gfx95()
 
 if _use_aiter_gfx95:
     from sglang.srt.layers.rocm_linear_utils import (

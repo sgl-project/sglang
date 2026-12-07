@@ -133,6 +133,7 @@ from sglang.srt.utils import (
     is_npu,
     log_info_on_rank0,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -191,7 +192,7 @@ if _is_npu:
 
 _aiter = None
 _has_aiter_fused_qknorm = False
-if _is_hip and envs.SGLANG_USE_AITER.get():
+if use_aiter():
     try:
         import aiter as _aiter
 

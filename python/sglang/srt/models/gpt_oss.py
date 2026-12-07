@@ -95,6 +95,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cpu = is_cpu()
@@ -180,7 +181,7 @@ def _resolve_moe_input_pad_multiple(
         return 0
     if not envs.SGLANG_AITER_FUSE_RMSNORM_PAD.get():
         return 0
-    if not (_is_hip and envs.SGLANG_USE_AITER.get()):
+    if not use_aiter():
         return 0
     # Only the MXFP4 path needs the 256-multiple pad on hidden_size; other
     # quant methods (or unquantized bf16) consume the unpadded layernorm
