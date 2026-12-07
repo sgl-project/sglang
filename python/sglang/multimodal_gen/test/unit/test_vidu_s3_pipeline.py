@@ -302,7 +302,7 @@ def test_refiner_receives_previous_unmarked_frame(monkeypatch, stream):
     monkeypatch.setattr(encode_while_decoding, "EncodeWhileDecoding", Writer)
     decoded = []
 
-    class Refiner:
+    class Refiner(torch.nn.Module):
         def reset(self):
             pass
 
@@ -351,6 +351,47 @@ def test_refiner_receives_previous_unmarked_frame(monkeypatch, stream):
     assert output.output.shape == (1, 3, 3, 128, 128)
     assert output.output[0, 0, 0, 0, 0] == 0.25
     assert output.output[0, 0, 2, 0, 0] == 1
+
+
+def test_refiner_sage_attention_follows_request_quality():
+    from torch.nn import functional as F
+
+    from sglang.kernels.ops.diffusion import VIDU_S3_REFINER_SAGE_ATTENTION
+    from sglang.kernels.ops.diffusion.sites.vidu_s3_refiner_sage_attention_site import (
+        _site_reject_reason,
+        try_vidu_s3_refiner_sage_attention,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+        toggle_quality_fusions,
+    )
+
+    site = torch.nn.Module()
+    VIDU_S3_REFINER_SAGE_ATTENTION.mark(site)
+    root = torch.nn.Sequential(site)
+    supported = _site_reject_reason(site) is None
+    for quality in ("exact", "lossless", "high", "lossless"):
+        toggle_quality_fusions([root], quality)
+        enabled = VIDU_S3_REFINER_SAGE_ATTENTION.is_enabled(site)
+        assert enabled == (supported and quality == "high")
+    if not supported:
+        return
+
+    torch.manual_seed(0)
+    q, k, v = (
+        torch.randn(1, 2, 640, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    scale = 128**-0.5
+    reference = F.scaled_dot_product_attention(q, k, v, scale=scale)
+    toggle_quality_fusions([root], "high")
+    out = try_vidu_s3_refiner_sage_attention(site, q, k, v, scale)
+    assert out is not None and out.shape == reference.shape
+    error = (out.float() - reference.float()).norm() / reference.float().norm()
+    assert 0 < error < 0.1
+    short = k[:, :, :320], v[:, :, :320]
+    assert try_vidu_s3_refiner_sage_attention(site, q, *short, scale) is None
+    toggle_quality_fusions([root], "lossless")
+    assert try_vidu_s3_refiner_sage_attention(site, q, k, v, scale) is None
 
 
 def test_cancel_between_editing_steps():

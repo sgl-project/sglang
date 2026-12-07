@@ -1062,6 +1062,8 @@ _EXPORTS: dict[str, str] = {
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
+    "VIDU_S3_REFINER_SAGE_ATTENTION": "sites.vidu_s3_refiner_sage_attention_site",
+    "try_vidu_s3_refiner_sage_attention": "sites.vidu_s3_refiner_sage_attention_site",
     "QualityGatedFusion": "sites.quality_gate",
     # JIT C++/CUDA extensions (not kernels, not in the registry)
     "interpolate": "ext.hunyuan3d_rasterizer",

@@ -16,6 +16,9 @@ from sglang.multimodal_gen.runtime.models.dits.vidu_s3.requests import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+    toggle_quality_fusions,
+)
 
 
 class ViduS3BackboneStage(PipelineStage):
@@ -99,6 +102,7 @@ class ViduS3RefineDecodeStage(PipelineStage):
     def __init__(self, model, vae, avatar):
         super().__init__()
         self.model, self.vae, self.avatar = model, vae, avatar
+        self._mounted_quality = None
 
     def component_uses(self, server_args, stage_name=None):
         stage = self._component_stage_name(stage_name)
@@ -164,6 +168,9 @@ class ViduS3RefineDecodeStage(PipelineStage):
                 )
             self.model.reset()
             self.vae.decoder.reset_causal_decode_state()
+            if batch.quality != self._mounted_quality:
+                toggle_quality_fusions([self.model], batch.quality)
+                self._mounted_quality = batch.quality
             try:
                 for i, lr in enumerate(windows):
                     self.check_cancelled(batch)

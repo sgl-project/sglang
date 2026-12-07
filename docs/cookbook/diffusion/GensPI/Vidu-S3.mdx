@@ -172,6 +172,17 @@ With a separate empty Triton cache on each of four Editing server starts, the fi
 
 </Accordion>
 
+### Faster refiner attention on RTX PRO 6000
+
+A request that sets `"quality": "high"` runs the refiner's self-attention with SageAttention2: INT8 Q/K, FP8 P/V and FP32 accumulation. The backbone keeps BF16 attention, because its output becomes the history of later chunks. Default (`lossless`) and `exact` requests are unchanged. The path is checked only on SM120 and needs the `sageattention` package. On other GPUs, or without the package, a `high` request runs the default kernels. SageAttention 2.2.0 built from source works; with PyTorch 2.14, change `-std=c++17` to `-std=c++20` in its `setup.py`.
+
+| Variant | Hardware | W×H, frames | Warm HTTP, default → high (s) | PSNR of high vs default |
+| --- | --- | --- | ---: | ---: |
+| Editing Mini | 1 × RTX PRO 6000 | 832×1248, 48 | 5.566 → 5.206 | 40.0, 40.4 dB |
+| Avatar Mini | 1 × RTX PRO 6000 | 768×1376, 49 | 5.258 → 4.728 | 43.3 dB |
+
+PSNR is the mean over frames of full-length outputs: two Editing prompts (1376×768, 122 frames each) and a 13.5 s Avatar clip (325 frames). With cuDNN attention, which changes only BF16 rounding, the same Editing prompts score 39.0 and 40.1 dB. Each warm median covers two requests after one warm-up on the same server. Default requests returned the same MP4 SHA-256 before and after the `high` requests.
+
 ## 2. Model capabilities
 
 Avatar animates a portrait from a driving soundtrack and a caption. It accepts timestamped captions for changes during the clip. The generated MP4 includes the input audio with one frame of leading silence for alignment with the initial portrait.

@@ -9,6 +9,10 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.attention.vidu_s3_rope import apply_rotary
+from sglang.kernels.ops.diffusion import (
+    VIDU_S3_REFINER_SAGE_ATTENTION,
+    try_vidu_s3_refiner_sage_attention,
+)
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.runtime.distributed.vidu_s3 import (
     heads_to_sequence,
@@ -143,6 +147,7 @@ class RefinerAttention(nn.Module):
                 RMSNorm(self.head_dim),
                 RMSNorm(self.head_dim),
             )
+        VIDU_S3_REFINER_SAGE_ATTENTION.mark(self)
 
     def project_qkv(
         self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]
@@ -194,9 +199,12 @@ class RefinerAttention(nn.Module):
                 torch.cat((k, ak), dim=2),
                 torch.cat((v, av), dim=2),
             )
-        out = self.attn(
-            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-        ).permute(1, 2, 0, 3)
+        out = try_vidu_s3_refiner_sage_attention(self, q, k, v, self.attn.softmax_scale)
+        if out is None:
+            out = self.attn(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        else:
+            out = out.transpose(1, 2)
+        out = out.permute(1, 2, 0, 3)
         if audio is None:
             return self.project_output(out, self.x_proj, video_counts), None
         x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))
