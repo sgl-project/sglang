@@ -1,9 +1,13 @@
+import gc
+import os
 import sys
+import weakref
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from sglang.multimodal_gen.runtime.loader import readonly_safetensors
 from sglang.multimodal_gen.runtime.loader.readonly_safetensors import (
     iter_safetensors_readonly,
     load_safetensors_readonly,
@@ -78,3 +82,63 @@ def test_mmap_reader_maps_read_only_where_host_copies_are_redundant(
             < int(line.split()[0].split("-")[1], 16)
         )
         assert perms.startswith("r--"), perms
+
+
+def test_readonly_load_sees_overwritten_file_at_same_path(tmp_path):
+    path, _ = _write(tmp_path)
+    first = load_safetensors_readonly(str(path))
+    assert "a.weight" in first
+
+    replacement = {
+        "new.weight": torch.arange(12, dtype=torch.float32).reshape(3, 4),
+    }
+    save_file(replacement, str(path))
+    second = load_safetensors_readonly(str(path))
+
+    assert set(second) == {"new.weight"}
+    assert torch.equal(second["new.weight"], replacement["new.weight"])
+
+
+def test_readonly_load_drops_superseded_mappings_while_keeping_live_views(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(readonly_safetensors, "_MAPPINGS", {})
+    path = tmp_path / "model.safetensors"
+    real = os.path.realpath(path)
+
+    def _atomic_write(tensor: torch.Tensor, name: str) -> None:
+        staging = tmp_path / f"{name}.tmp"
+        save_file({"w": tensor}, str(staging))
+        os.replace(staging, path)
+
+    expected_v1 = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    expected_v2 = torch.arange(20, dtype=torch.float32).reshape(4, 5)
+    expected_v3 = torch.arange(30, dtype=torch.float32).reshape(5, 6)
+
+    _atomic_write(expected_v1, "v1")
+    v1 = load_safetensors_readonly(str(path))
+    retained = v1["w"]
+    del v1
+    assert len(readonly_safetensors._MAPPINGS) == 1
+    v1_ref = weakref.ref(readonly_safetensors._MAPPINGS[real][1])
+
+    _atomic_write(expected_v2, "v2")
+    v2 = load_safetensors_readonly(str(path))
+    assert len(readonly_safetensors._MAPPINGS) == 1
+    v2_ref = weakref.ref(readonly_safetensors._MAPPINGS[real][1])
+    assert v2_ref() is not v1_ref()
+    del v2
+
+    _atomic_write(expected_v3, "v3")
+    v3 = load_safetensors_readonly(str(path))
+    gc.collect()
+
+    assert len(readonly_safetensors._MAPPINGS) == 1
+    assert v2_ref() is None
+    assert v1_ref() is not None
+    assert torch.equal(retained, expected_v1)
+    assert torch.equal(v3["w"], expected_v3)
+
+    del retained
+    gc.collect()
+    assert v1_ref() is None

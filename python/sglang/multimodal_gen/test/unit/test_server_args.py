@@ -553,6 +553,10 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
                 return_value=True,
             ),
             patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.device_shares_host_memory",
+                return_value=False,
+            ),
+            patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_device_total_memory",
                 return_value=80 * 1024**3,
             ),
@@ -3870,6 +3874,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 return_value=True,
             ),
             patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.device_shares_host_memory",
+                return_value=False,
+            ),
+            patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_device_total_memory",
                 return_value=80 * 1024**3,
             ),
@@ -4786,3 +4794,187 @@ def test_resident_layer_help_describes_the_actual_scope():
     assert "still benefits" not in per_component_help
     assert "once per request" in per_component_help
     assert "has no effect" in per_component_help
+
+
+_CGROUP_MEMORY_PATHS = (
+    "/sys/fs/cgroup/memory.swap.max",
+    "/sys/fs/cgroup/memory.max",
+)
+
+
+def _patch_cgroup_open(
+    records: list[str] | None = None,
+    error: OSError | None = None,
+):
+    import builtins
+
+    real_open = builtins.open
+
+    def _hooked_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)):
+            path = os.fspath(file)
+            if path in _CGROUP_MEMORY_PATHS:
+                if records is not None:
+                    records.append(path)
+                if error is not None:
+                    raise error
+        return real_open(file, *args, **kwargs)
+
+    return patch("builtins.open", side_effect=_hooked_open)
+
+
+def test_mps_shared_pool_auto_tune_disables_pin_without_linux_cuda_side_effects(
+    monkeypatch, capsys
+):
+    import psutil
+
+    from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_mod
+
+    monkeypatch.setattr(auto_tune_mod.sys, "platform", "darwin")
+    cgroup_reads: list[str] = []
+
+    with patch.dict(os.environ, {}, clear=False):
+        for key in (
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "MIMALLOC_PURGE_DELAY",
+            "MIMALLOC_ALLOW_LARGE_OS_PAGES",
+        ):
+            os.environ.pop(key, None)
+
+        with (
+            patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
+            patch.object(current_platform, "is_cpu", return_value=False),
+            patch.object(current_platform, "is_mps", return_value=True),
+            patch.object(current_platform, "is_cuda", return_value=False),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=True
+            ),
+            patch.object(
+                current_platform, "get_device_total_memory", return_value=36 * 1024**3
+            ),
+            patch.object(
+                current_platform, "get_available_gpu_memory", return_value=30.0
+            ),
+            patch.object(psutil, "swap_memory", wraps=psutil.swap_memory) as swap_spy,
+            _patch_cgroup_open(records=cgroup_reads),
+        ):
+            args = ServerArgs.from_dict({"model_path": "/fake"})
+            explicit_pin = ServerArgs.from_dict(
+                {
+                    "model_path": "/fake",
+                    "pin_cpu_memory": True,
+                    "dit_cpu_offload": True,
+                }
+            )
+
+        assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+        assert "MIMALLOC_PURGE_DELAY" not in os.environ
+        assert "MIMALLOC_ALLOW_LARGE_OS_PAGES" not in os.environ
+        swap_spy.assert_not_called()
+        assert cgroup_reads == []
+
+    output = capsys.readouterr().out
+    assert args.pin_cpu_memory is False
+    assert explicit_pin.pin_cpu_memory is True
+    assert "pinned host weight copies are disabled" in output
+    assert "no cgroup memory limit" not in output
+    assert "vm.swappiness=0" not in output
+    assert "whole-component CPU offload is enabled" not in output
+
+
+def test_linux_cuda_shared_pool_auto_tune_keeps_alloc_conf_and_warnings(
+    monkeypatch, capsys
+):
+    from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_mod
+
+    monkeypatch.setattr(auto_tune_mod.sys, "platform", "linux")
+
+    with patch.dict(os.environ, {}, clear=False):
+        for key in (
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "MIMALLOC_PURGE_DELAY",
+            "MIMALLOC_ALLOW_LARGE_OS_PAGES",
+        ):
+            os.environ.pop(key, None)
+
+        with (
+            patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
+            patch.object(current_platform, "is_cpu", return_value=False),
+            patch.object(current_platform, "is_mps", return_value=False),
+            patch.object(current_platform, "is_cuda", return_value=True),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=True
+            ),
+            patch.object(
+                current_platform, "get_device_total_memory", return_value=120 * 1024**3
+            ),
+            patch.object(
+                current_platform, "get_available_gpu_memory", return_value=100.0
+            ),
+            patch(
+                "psutil.swap_memory", return_value=SimpleNamespace(total=8 * 1024**3)
+            ),
+            _patch_cgroup_open(error=OSError("no cgroup")),
+        ):
+            args = ServerArgs.from_dict(
+                {"model_path": "/fake", "dit_cpu_offload": True}
+            )
+
+        assert os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"
+        assert os.environ.get("MIMALLOC_PURGE_DELAY") == "0"
+        assert os.environ.get("MIMALLOC_ALLOW_LARGE_OS_PAGES") == "0"
+
+    output = capsys.readouterr().out
+    assert args.pin_cpu_memory is False
+    assert "no cgroup memory limit" in output
+    assert "vm.swappiness=0" in output
+    assert "whole-component CPU offload is enabled" in output
+
+
+def test_linux_non_cuda_shared_pool_auto_tune_skips_cuda_alloc_conf(
+    monkeypatch, capsys
+):
+    from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_mod
+
+    monkeypatch.setattr(auto_tune_mod.sys, "platform", "linux")
+
+    with patch.dict(os.environ, {}, clear=False):
+        for key in (
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "MIMALLOC_PURGE_DELAY",
+            "MIMALLOC_ALLOW_LARGE_OS_PAGES",
+        ):
+            os.environ.pop(key, None)
+
+        with (
+            patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
+            patch.object(current_platform, "is_cpu", return_value=False),
+            patch.object(current_platform, "is_mps", return_value=False),
+            patch.object(current_platform, "is_cuda", return_value=False),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=True
+            ),
+            patch.object(
+                current_platform, "get_device_total_memory", return_value=120 * 1024**3
+            ),
+            patch.object(
+                current_platform, "get_available_gpu_memory", return_value=100.0
+            ),
+            patch(
+                "psutil.swap_memory", return_value=SimpleNamespace(total=8 * 1024**3)
+            ),
+            _patch_cgroup_open(error=OSError("no cgroup")),
+        ):
+            args = ServerArgs.from_dict(
+                {"model_path": "/fake", "dit_cpu_offload": True}
+            )
+
+        assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+        assert os.environ.get("MIMALLOC_PURGE_DELAY") == "0"
+        assert os.environ.get("MIMALLOC_ALLOW_LARGE_OS_PAGES") == "0"
+
+    output = capsys.readouterr().out
+    assert args.pin_cpu_memory is False
+    assert "no cgroup memory limit" in output
+    assert "vm.swappiness=0" in output
+    assert "whole-component CPU offload is enabled" in output
