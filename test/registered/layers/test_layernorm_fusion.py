@@ -45,6 +45,37 @@ class TestRMSNormInputShape(CustomTestCase):
                 torch.testing.assert_close(actual[1], expected[1], atol=1e-2, rtol=1e-2)
 
 
+class TestFloat32Norms(CustomTestCase):
+    """--dtype float32 crashed at startup: the CUDA rmsnorm kernels dispatch only
+    fp16/bf16, and the JIT qknorm build static_asserts on fp32."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available() or torch.version.hip is not None:
+            raise unittest.SkipTest("CUDA is not available")
+
+    def test_rmsnorm_float32_matches_native(self):
+        torch.manual_seed(0)
+        layer = RMSNorm(1024).to(device="cuda", dtype=torch.float32)
+        layer.weight.data.normal_(mean=1.0, std=0.1)
+        x = torch.randn(7, 1024, device="cuda", dtype=torch.float32)
+        residual = torch.randn_like(x)
+
+        with torch.inference_mode():
+            torch.testing.assert_close(layer(x.clone()), layer.forward_native(x))
+            actual = layer(x.clone(), residual.clone())
+            expected = layer.forward_native(x.clone(), residual.clone())
+        torch.testing.assert_close(actual[0], expected[0])
+        torch.testing.assert_close(actual[1], expected[1])
+
+    def test_qknorm_rejects_float32_without_building(self):
+        from sglang.kernels.ops.layernorm import norm
+
+        with mock.patch.object(norm, "_jit_qknorm_module") as build:
+            self.assertFalse(norm.can_use_fused_inplace_qknorm(128, torch.float32))
+        build.assert_not_called()
+
+
 class TestGemma3RMSNormInputShape(CustomTestCase):
     @classmethod
     def setUpClass(cls):
