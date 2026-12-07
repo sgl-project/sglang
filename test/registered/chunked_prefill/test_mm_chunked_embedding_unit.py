@@ -647,8 +647,8 @@ def test_same_image_twice_in_a_request_reads_its_own_rows():
 
 @pytest.mark.parametrize("path", PATHS)
 def test_kept_rows_are_not_served_to_another_request(monkeypatch, path):
-    # B has A's item at A's positions but is further along, e.g. after a longer
-    # prefix hit: it must neither read A's rows nor drop them when it finishes.
+    # B has A's item at A's positions but is further along (a longer prefix hit);
+    # it must neither read A's rows nor drop them when it finishes.
     mm_schedule.init_mm_embedding_cache(0)
     continuing, other = _path_item(monkeypatch, path), _path_item(monkeypatch, path)
     passes = []

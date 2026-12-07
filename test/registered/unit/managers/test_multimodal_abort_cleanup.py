@@ -353,8 +353,8 @@ def kept_rows():
 
 
 def _admission_scheduler():
-    """A scheduler between two chunks of a prefill, whose admission records how
-    many kept entries it found."""
+    """A scheduler between two chunks of a prefill,
+    whose admission records how many kept entries it found."""
     scheduler = Scheduler.__new__(Scheduler)
     empty_request_lists(scheduler)
     move([MagicMock(owner_list=None)], scheduler.chunked_reqs)
@@ -385,8 +385,8 @@ def test_last_chunk_still_reads_its_kept_rows(kept_rows):
     scheduler = _admission_scheduler()
 
     def last_chunk(prefill_delayer_single_pass, running_batch):
-        # add_chunked_req returns None for a request's last chunk, whose
-        # forward in this step still reads the kept rows.
+        # add_chunked_req returns None for a request's last chunk,
+        # whose forward in this step still reads the kept rows.
         move([scheduler.chunked_req], scheduler.prefill_launched_reqs)
         return None, running_batch
 
@@ -449,14 +449,14 @@ def test_pause_drops_kept_rows_only_with_the_chunked_request(
     assert len(kept_rows) == kept
 
 
-def test_weights_only_memory_release_drops_kept_rows(kept_rows):
+def test_release_that_keeps_the_kv_cache_drops_kept_rows(kept_rows):
     with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
         manager = SchedulerWeightUpdaterManager(
             tp_worker=None,
             draft_worker=None,
             memory_saver_adapter=Mock(),
-            # This path never reaches flush_cache; a stub that keeps the rows
-            # shows the release comes from the manager itself.
+            # This path never reaches flush_cache;
+            # a stub that keeps the rows shows the manager itself releases them.
             flush_cache=Mock(return_value=True),
             is_fully_idle=lambda **kwargs: True,
         )

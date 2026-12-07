@@ -522,7 +522,7 @@ class SchedulerWeightUpdaterManager:
                 "running or queued. Finish them, or pause generation in retract "
                 "mode, then retry.",
             )
-        # A weights-only release does not reach flush_cache.
+        # A release that keeps the KV cache does not reach flush_cache.
         mm_schedule.release_prefill_rows()
 
         tags = recv_req.tags

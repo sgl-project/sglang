@@ -4998,8 +4998,8 @@ class Scheduler(
         return res
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
-        # Every prefill loop passes here after dropping chunked requests, and before
-        # add_chunked_req ends a last chunk whose forward still reads its kept rows.
+        # Every prefill loop passes here after dropping chunked requests,
+        # before add_chunked_req ends a last chunk whose forward reads its kept rows.
         if self.chunked_req is None:
             mm_schedule.release_prefill_rows()
         prefill_delayer_single_pass = None

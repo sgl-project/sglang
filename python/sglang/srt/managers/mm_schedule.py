@@ -337,8 +337,8 @@ class _PrefillRows(msgspec.Struct, frozen=True):
     is_copy: bool = False  # a copy made here, not the encoder's or the cache's tensor
 
 
-# Keys start with the owning rid: a request with the same content at another
-# prefill position would otherwise consume or advance rows the owner still reads.
+# Keys start with the owning rid; otherwise a request with the same content,
+# at another prefill position, would consume or advance rows the owner still reads.
 _prefill_rows: Dict[tuple, _PrefillRows] = {}
 
 
@@ -776,8 +776,7 @@ def _assemble_per_image_chunk(
 ) -> List[torch.Tensor]:
     """
     Return ordered item slices for one request from pre-computed embeddings.
-    All overlapping items must already have their embeddings in hash_to_embedding
-    or their kept rows in req_info.kept_rows.
+    All overlapping items must already be in hash_to_embedding or req_info.kept_rows.
     """
     return [
         _item_prefill_chunk(
