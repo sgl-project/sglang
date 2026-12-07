@@ -290,6 +290,20 @@ python3 -m sglang.launch_server \
   --hicache-storage-prefetch-policy timeout
 ```
 
+#### Lending engine HBM to the pool
+
+An engine can also lend the HBM it does not need for its own KV pool to Mooncake, so the prefix cache is pooled across engines. Set the same variable on every engine, prefill or decode:
+
+```bash Command
+export MOONCAKE_HBM_SEGMENT_SIZE=auto   # or bytes, "<n>gb", "<n>mb"
+```
+
+- An engine with a Mooncake storage backend (HiCache or the direct linker) mounts the lent HBM on its backend client; the backend config needs no extra key. An optional `hbm_segment_size` in that config overrides the variable for that engine.
+- An engine without one, such as a PD decode worker, mounts it through a client of its own, which reads the pool from `MOONCAKE_MASTER`, `MOONCAKE_PROTOCOL` and `MOONCAKE_DEVICE`.
+- `auto` lends the free memory beyond `total * (1 - mem_fraction_static)` after startup. Bound the engine's own KV pool with `--max-total-tokens`, sized for its running requests at peak concurrency.
+
+See [Lending engine HBM to the pool](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/mooncake_store/README.md#lending-engine-hbm-to-the-pool) for transports, requirements and sizing.
+
 
 ## Custom Storage Backend Integration
 

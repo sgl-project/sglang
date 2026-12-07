@@ -370,6 +370,7 @@ class WeightCacheDaemon:
             revision=self.revision,
             dtype=self.dtype,
             quantization=self.quantization,
+            load_format=self.load_format,
         )
 
         # Build cache config fingerprint before loading the model.
