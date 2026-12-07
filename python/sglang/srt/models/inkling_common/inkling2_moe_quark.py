@@ -116,7 +116,16 @@ class Inkling2QuarkExperts(nn.Module):
             raise ValueError(
                 "Quark MXFP4/UINT4 experts of Inkling-2 run on ROCm gfx950 only"
             )
-        for name, (shape, dtype) in self._specs.items():
+        specs = self._specs
+        if self.expert_format == "uint4_awq":
+            from sglang.srt.models.inkling_common.inkling2_moe_quark_uint4 import (
+                finalize_experts,
+            )
+
+            if self.w13_weight.dtype == torch.int32:  # checkpoint layout: repack once
+                finalize_experts(self)
+            specs = {}  # repacked for the Triton kernel, no longer the checkpoint layout
+        for name, (shape, dtype) in specs.items():
             param = getattr(self, name)
             if param.dtype != dtype or tuple(param.shape) != shape:
                 raise ValueError(
