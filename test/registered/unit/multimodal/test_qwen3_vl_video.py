@@ -67,7 +67,9 @@ _CASES = [
 
 @pytest.fixture(autouse=True)
 def _decode_without_pinned_memory():
-    with patch("sglang.srt.utils.video_decoder._is_cpu_engine", return_value=True):
+    with patch(
+        "sglang.srt.utils.video_decoder._pin_decoded_frames", return_value=False
+    ):
         yield
 
 

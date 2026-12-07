@@ -9,7 +9,7 @@ import torchvision
 from torchvision.transforms import InterpolationMode
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_pin_memory_available
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,7 @@ QWEN_VIDEO_PREPROCESS_CONFIG_KEYS = frozenset(
     {
         "fps",
         "nframes",
+        "resize",
         "min_frames",
         "max_frames",
         "min_pixels",
@@ -130,6 +131,9 @@ def smart_nframes(
     )
     if "nframes" in ele:
         nframes = round_by_factor(ele["nframes"], FRAME_FACTOR)
+        if nframes > total_frames >= FRAME_FACTOR:
+            # The HF video processor pads the last temporal patch.
+            return total_frames
     else:
         fps = ele.get("fps", FPS)
         min_frames = ceil_by_factor(ele.get("min_frames", FPS_MIN_FRAMES), FRAME_FACTOR)
@@ -208,12 +212,13 @@ def preprocess_video_sync(
             max_pixels=max_pixels,
         )
     smart_resize_time = time.perf_counter()
-    video = torchvision.transforms.functional.resize(
-        video,
-        [resized_height, resized_width],
-        interpolation=InterpolationMode.BILINEAR,
-    )
-    if not is_cpu() and video.device.type == "cpu":
+    if video_config.get("resize", True):
+        video = torchvision.transforms.functional.resize(
+            video,
+            [resized_height, resized_width],
+            interpolation=InterpolationMode.BILINEAR,
+        )
+    if is_pin_memory_available() and video.device.type == "cpu":
         video = video.pin_memory()
     video_metadata = {
         "fps": video_fps,
