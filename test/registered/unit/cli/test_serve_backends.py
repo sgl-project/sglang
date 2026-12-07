@@ -31,7 +31,7 @@ from sglang.srt.server_args import compute_world_size, prepare_server_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
 def _make_entry_point(name, factory, distribution=None):
@@ -388,12 +388,7 @@ def _launch_argv(argv):
 
 # Recipes with CLI options only available on a model-support branch. A model
 # may have both parseable and branch-only recipes; parsing does not prove it runs.
-BRANCH_ONLY_CLI_MODES = {
-    # --reasoning-parser qwen4 and --tool-call-parser qwen4 land with #55182.
-    "Qwen/Qwen4-35B-A3B": None,  # every recipe
-    "Qwen/Qwen4-35B-A3B-FP8": None,  # every recipe
-    "RadixArk/Qwen4-35B-A3B-NVFP4": None,  # every recipe
-}
+BRANCH_ONLY_CLI_MODES = {}
 
 
 def _requires_branch_cli(model, entry):
@@ -565,6 +560,30 @@ class TestCliGuide(CustomTestCase):
                 execvpe.assert_not_called()
                 self.assertIn(message, stderr)
                 self.assertIn("launching it with the default flags", stderr)
+
+    def test_a100_80gb_detection_excludes_40gb_mig_and_a1000(self):
+        for device, expected in (
+            ("NVIDIA A100-SXM4-80GB", ("a100",)),
+            ("NVIDIA A100 80GB PCIe", ("a100",)),
+            ("NVIDIA A100-SXM4-40GB", ()),
+            ("NVIDIA A100 80GB PCIe MIG 1g.10gb", ()),
+            ("NVIDIA RTX A1000 80GB", ()),
+        ):
+            with self.subTest(device=device):
+                self.assertEqual(interactive._hardware_ids(device), expected)
+        model = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"
+        for device, hw in (
+            ("NVIDIA A100-SXM4-80GB", "a100"),
+            ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "rtxpro6000"),
+        ):
+            with self.subTest(hw=hw):
+                recipe = _recipe(model, hw, "balanced")
+                execvpe, _, _, exit = self._guide(model, device=device, gpus=1)
+                self.assertIsNone(exit)
+                self.assertEqual(
+                    execvpe.call_args.args[1],
+                    _launch_argv(command_argv(recipe["command"])),
+                )
 
     def test_dry_run_prints_without_launching(self):
         recipe = _recipe(QWEN, "h200", "low-latency")

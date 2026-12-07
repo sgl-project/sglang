@@ -29,12 +29,12 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
     <tr>
       <td><code>SGLANG_NPU_USE_FLASH_MLA</code></td>
-      <td>Enables FlashMLA for target-model MLA attention during DSPARK verification, such as Kimi-K3. Applies to eager execution and graph replay. Does not enable FlashMLA on draft workers or ordinary non-speculative decode.</td>
+      <td>Enables FlashMLA for target-model MLA attention during DSpark verification, such as Kimi-K3. Applies to eager execution and graph replay. Does not enable FlashMLA on draft workers or ordinary non-speculative decode.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
       <td><code>ASCEND_USE_PAGED_MTP</code></td>
-      <td>Enables <code>paged_mtp_attention_decode</code> for draft-model MHA attention in DSPARK, such as the Kimi-K3 DSpark draft model. Applies to eager execution and graph replay. Does not change target-model attention or ordinary non-speculative decode.</td>
+      <td>Enables <code>paged_mtp_attention_decode</code> for draft-model MHA attention in DSpark, such as the Kimi-K3 DSpark draft model. Applies to eager execution and graph replay. Does not change target-model attention or ordinary non-speculative decode.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
@@ -45,6 +45,11 @@ This document provides a list of commonly used environment variables and aims to
     <tr>
       <td><code>SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
       <td>Disable casting model weight tensor to a specific NPU <br/> ACL format.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT</code></td>
+      <td>Set to <code>1</code> before server startup to enable fused MoE GMM1, SwiGLU and INT8 quantization for eligible W4A8 and W8A8 models on Ascend A2/A3. The default uses separate operations.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
@@ -87,7 +92,7 @@ This document provides a list of commonly used environment variables and aims to
 
 ### Kimi-K3 speculative attention
 
-Use these switches to optimize DSPARK target verification and draft attention on Ascend NPUs.
+Use these switches to optimize DSpark target verification and draft attention on Ascend NPUs.
 Install a version of `sgl-kernel-npu` that exports `flash_mla`, `flash_mla_metadata`, and
 `paged_mtp_attention_decode` from `sgl_kernel_npu.operators.attention` for your NPU.
 Set the variables in the server environment on every rank before launching with

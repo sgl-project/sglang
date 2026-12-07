@@ -18,6 +18,7 @@ This file implements HTTP APIs for the inference engine via fastapi.
 """
 
 import asyncio
+import copy
 import dataclasses
 import errno
 import inspect
@@ -32,6 +33,7 @@ import threading
 import time
 import traceback
 import uuid
+import weakref
 from contextlib import asynccontextmanager
 from functools import partial
 from http import HTTPStatus
@@ -72,10 +74,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import ValidationError
+from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
+from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.entrypoints.anthropic.protocol import (
@@ -141,7 +144,11 @@ from sglang.srt.entrypoints.server_utils import (
     set_uvicorn_logging_configs,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
-from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
+from sglang.srt.entrypoints.systemone.protocol import (
+    NemotronDecisionRequest,
+    NemotronDecisionsRequest,
+    SystemOneRequest,
+)
 from sglang.srt.entrypoints.systemone.serving import SystemOneServing
 from sglang.srt.entrypoints.uvicorn_worker_spawn import (
     skip_main_reimport_in_spawned_workers,
@@ -189,6 +196,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
 )
+from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -215,6 +223,7 @@ from sglang.srt.observability.trace import (
 )
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
+from sglang.srt.plugins import load_plugins
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
@@ -269,8 +278,9 @@ async def init_multi_tokenizer() -> ServerArgs:
     Initialization function for multi-process tokenizer mode.
     It read args information from shm and inits tokenizer manager for current process.
     """
-    # Workers do not re-run the launcher module, which applies these filters.
+    # Fresh HTTP workers do not re-run the launcher module.
     suppress_noisy_warnings()
+    load_plugins()
 
     # Read configuration from shared memory
     main_pid = get_main_process_id()
@@ -400,7 +410,12 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Initialize System One compatible decision handler
     fast_api_app.state.systemone_serving = SystemOneServing(
-        fast_api_app.state.openai_serving_chat
+        fast_api_app.state.openai_serving_chat,
+        question_encoder=fast_api_app.state.openai_serving_decisions.question_encoder,
+    )
+    configure_decision_openapi_schemas(
+        fast_api_app,
+        fast_api_app.state.systemone_serving.question_encoder is not None,
     )
 
     # Launch tool server
@@ -2120,10 +2135,18 @@ async def v1_score_request(request: ScoringRequest, raw_request: Request):
 
 
 @app.post("/v1/decisions", dependencies=[Depends(validate_json_request)])
-async def v1_decisions_request(request: DecisionRequest, raw_request: Request):
+async def v1_decisions_request(
+    request: SkipValidation[DecisionRequest], raw_request: Request
+):
     """Answer typed choice, score, and yes or no questions about an input by scoring single-token answer labels through the scoring API, without generation."""
-    return await raw_request.app.state.openai_serving_decisions.handle_request(
-        request, raw_request
+    serving = raw_request.app.state.openai_serving_decisions
+    request_type = (
+        DecisionRequest
+        if serving.question_encoder is None
+        else NemotronDecisionsRequest
+    )
+    return await serving.handle_request(
+        _validate_decision_body(request, request_type), raw_request
     )
 
 
@@ -2241,12 +2264,72 @@ async def anthropic_v1_count_tokens(
     )
 
 
+_BASE_DECISION_OPENAPI: weakref.WeakKeyDictionary[FastAPI, Any] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def configure_decision_openapi_schemas(fast_api_app: FastAPI, native: bool) -> None:
+    base_openapi = _BASE_DECISION_OPENAPI.setdefault(fast_api_app, fast_api_app.openapi)
+    fast_api_app.openapi_schema = None
+    if not native:
+        fast_api_app.openapi = base_openapi
+        return
+
+    def _nemotron_decision_openapi():
+        if fast_api_app.openapi_schema is not None:
+            return fast_api_app.openapi_schema
+        schema = copy.deepcopy(base_openapi())
+        components = schema.setdefault("components", {}).setdefault("schemas", {})
+        paths = schema.get("paths", {})
+        for route_path, model_cls in (
+            ("/v1/systemone", NemotronDecisionRequest),
+            ("/v1/decisions", NemotronDecisionsRequest),
+        ):
+            post = paths.get(route_path, {}).get("post")
+            if not post or "requestBody" not in post:
+                continue
+            model_schema = model_cls.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+            components.update(model_schema.pop("$defs", {}))
+            components[model_cls.__name__] = model_schema
+            post["requestBody"]["content"]["application/json"]["schema"] = {
+                "$ref": f"#/components/schemas/{model_cls.__name__}"
+            }
+        fast_api_app.openapi_schema = schema
+        return schema
+
+    fast_api_app.openapi = _nemotron_decision_openapi
+
+
+def _validate_decision_body(body, request_type):
+    # Choose the checkpoint schema before validation, without an OpenAPI union.
+    try:
+        return request_type.model_validate(body)
+    except ValidationError as error:
+        raise RequestValidationError(
+            errors=[
+                {**item, "loc": ("body", *item["loc"])}
+                for item in error.errors(include_url=False)
+            ]
+        ) from error
+
+
 ## System One compatible decision API
 @app.post("/v1/systemone", dependencies=[Depends(validate_json_request)])
-async def systemone_decisions(request: SystemOneRequest, raw_request: Request):
+async def systemone_decisions(
+    request: SkipValidation[SystemOneRequest], raw_request: Request
+):
     """System One compatible decisions, answered by candidate scoring without generation."""
-    return await raw_request.app.state.systemone_serving.handle_request(
-        request, raw_request
+    serving = raw_request.app.state.systemone_serving
+    request_type = (
+        SystemOneRequest
+        if serving.question_encoder is None
+        else NemotronDecisionRequest
+    )
+    return await serving.handle_request(
+        _validate_decision_body(request, request_type), raw_request
     )
 
 
@@ -2525,6 +2608,8 @@ def _execute_server_warmup(server_args: ServerArgs):
     is_vlm = _is_vlm_warmup_model(model_info)
     request_name = "/generate" if model_info["is_generation"] else "/encode"
     max_new_tokens = 8 if model_info["is_generation"] else 1
+    if is_nemotron_decision(_global_state.tokenizer_manager.model_config.hf_config):
+        max_new_tokens = 1
     # A P/D decode server never runs the vision encoder.
     vlm_warmup = None
     if (
@@ -3304,6 +3389,7 @@ def _setup_and_run_http_server(
         if get_serving().tokenizer_worker_num > 1:
             if multi_tokenizer_args_shm is not None:
                 multi_tokenizer_args_shm.unlink()
+            unlink_pushed_counts(port_args.instance_id)
             if _global_state is not None:
                 _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
 

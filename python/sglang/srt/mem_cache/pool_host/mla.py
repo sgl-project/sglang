@@ -125,6 +125,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         write_back_staging: torch.Tensor | None = None,
         page_unified_layout: PageUnifiedLayout | None = None,
         host_token_capacity: int | None = None,
+        io_backend: str = "kernel",
     ):
         self._is_dummy = isinstance(buffer_info, MLAHostAllocation)
         if _is_xpu and not self._is_dummy:
@@ -133,6 +134,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
         self.dtype = buffer_info.dtype
         self.layout = layout
+        self.io_backend = io_backend
         self.page_unified_layout = page_unified_layout
         self.storage_page_align = get_storage_page_align(layout, allocator_type)
         self.kv_lora_rank = buffer_info.kv_lora_rank
@@ -301,9 +303,14 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         # helpers in hicache.cuh are guarded by USE_ROCM and the staged
         # write-back kernel has a ROCm path, so enable them on HIP too. This
         # keeps the ROCm write-back path consistent with CUDA.
-        self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
-            page_size=self.page_size,
-            element_size=self.kv_cache_dim * self.dtype.itemsize,
+        # Direct IO never calls the JIT kernels, so do not build them.
+        self.can_use_jit = (
+            self.io_backend == "kernel"
+            and (_is_cuda or _is_hip)
+            and can_use_hicache_jit_kernel(
+                page_size=self.page_size,
+                element_size=self.kv_cache_dim * self.dtype.itemsize,
+            )
         )
 
         if self.layout == "page_unified":

@@ -20,7 +20,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 def _unpinned(cls):
@@ -85,6 +85,7 @@ class TestHostLayouts(CustomTestCase):
                                 return_value=SimpleNamespace(
                                     hicache_ratio=1.0,
                                     hicache_size=0,
+                                    hicache_io_backend="kernel",
                                     hicache_mem_layout=layout,
                                 ),
                             ),
