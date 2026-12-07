@@ -9,7 +9,11 @@ from sglang.srt.disaggregation.nixl.packed import (
     PackedKVSender,
     packed_page_indices,
 )
-from sglang.srt.disaggregation.nixl.transport import NixlHandle, NixlTransport
+from sglang.srt.disaggregation.nixl.transport import (
+    NixlBufferExport,
+    NixlHandle,
+    NixlTransport,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -135,11 +139,11 @@ def _packer(buffer_bytes, transfer_results, failed_handles=()):
     agent = _PackAgent(transfer_results)
     transport = NixlTransport(agent=agent)
     transport.register(_BUFFER_KEY, 0x1000, buffer_bytes, 0)
-    remote = transport.import_registration(
-        agent_name="decode-0",
-        metadata=b"decode-0",
-        bases=dict(zip(_DST_KEYS, (10, 11))),
-        devices=dict.fromkeys(_DST_KEYS, 1),
+    remote = transport.import_buffers(
+        desc=NixlBufferExport(
+            agent_name="decode-0", metadata=b"decode-0", bases=(10, 11), devices=(1, 1)
+        ),
+        keys=_DST_KEYS,
     )
     packer = object.__new__(PackedKVSender)
     packer.transport = transport

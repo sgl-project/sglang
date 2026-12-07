@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import enum
-from typing import Iterable, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Sequence, Tuple
 
 import msgspec
 import numpy as np
@@ -69,6 +69,27 @@ class BufferKeys(msgspec.Struct, frozen=True):
             ),
         )
 
+    def flat(self) -> List[NixlBufferKey]:
+        """Every key, in registration message order."""
+        keys = list(self.kv) + list(self.aux)
+        for state_keys in self.state:
+            keys += state_keys
+        return keys
+
+    def unflatten(
+        self, values: Sequence[int]
+    ) -> Tuple[List[int], List[int], List[List[int]]]:
+        """Split values given in flat() order back into the KV, aux and state
+        layout."""
+        values = list(values)
+        kv, values = values[: len(self.kv)], values[len(self.kv) :]
+        aux, values = values[: len(self.aux)], values[len(self.aux) :]
+        state = []
+        for state_keys in self.state:
+            state.append(values[: len(state_keys)])
+            values = values[len(state_keys) :]
+        return kv, aux, state
+
     def pair(
         self,
         kv_data_ptrs: Sequence[int],
@@ -81,6 +102,19 @@ class BufferKeys(msgspec.Struct, frozen=True):
         for keys, values in zip(self.state, state_data_ptrs):
             pairs += zip(keys, values)
         return pairs
+
+
+def buffer_devices(
+    *, keys: BufferKeys, kv_mem_kinds: Sequence[str], gpu_id: int
+) -> Dict[BufferKey, int]:
+    """Registration device of each buffer: -1 for host memory, else the GPU."""
+    return dict(
+        keys.pair(
+            [-1 if kind == "DRAM" else gpu_id for kind in kv_mem_kinds],
+            [-1] * len(keys.aux),
+            [[gpu_id] * len(state) for state in keys.state],
+        )
+    )
 
 
 def copy_ranges(blocks: Iterable[Tuple[int, int, int]]) -> npt.NDArray[np.uint64]:
