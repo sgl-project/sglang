@@ -26,6 +26,21 @@ from sglang.test.test_utils import (
 # each is tp=2.
 register_xpu_ci(est_time=2400, suite="nightly-kernel-main-test-4-gpu-xpu", nightly=True)
 
+
+def _visible_xpus() -> int:
+    """Gate the parity class on devices rather than on being in CI.
+
+    A blanket is_in_ci() skip made the 4-GPU registration above pointless: the
+    class it exists for never ran there. Counting devices lets it run wherever
+    four are visible and still skip safely where they are not.
+    """
+    if not is_xpu():
+        return 0
+    import torch
+
+    return torch.xpu.device_count()
+
+
 MODEL_PATH = "deepseek-ai/DeepSeek-V2-Lite"
 
 TP_SIZE = 2
@@ -242,7 +257,10 @@ class TestDeepseekV2LiteMlaDcpXPU(GSM8KMixin, CustomTestCase):
 
 
 @unittest.skipUnless(is_xpu(), "intel_xpu MLA DCP is XPU-only")
-@unittest.skipIf(is_in_ci(), "Needs two concurrent servers (4 XPUs); run locally.")
+@unittest.skipUnless(
+    _visible_xpus() >= 4,
+    "Holds a dcp=1 and a dcp=2 server at once, each tp=2, so it needs 4 XPUs.",
+)
 class TestDeepseekV2LiteMlaDcpParityXPU(CustomTestCase):
     # Greedy at concurrency 1 on both sides, so the cross-rank merge is the only
     # difference left.
