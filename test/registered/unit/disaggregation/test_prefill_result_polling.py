@@ -18,10 +18,7 @@ from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import CommonKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
-from sglang.srt.disaggregation.prefill import (
-    _PP_PD_EARLY_SEND_STATE_TYPES,
-    SchedulerDisaggregationPrefillMixin,
-)
+from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
@@ -47,6 +44,10 @@ from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
     move,
+)
+from sglang.srt.managers.scheduler_pp_mixin import (
+    _PP_PD_EARLY_SEND_STATE_TYPES,
+    SchedulerPPMixin,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.radix_cache import RadixCache
@@ -1059,7 +1060,7 @@ class _ForwardEvent:
         self.ready = True
 
 
-class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin):
+class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
     def __init__(self, is_last_rank):
         self.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
         self.model_config = SimpleNamespace(num_hidden_layers=8)
