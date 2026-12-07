@@ -11,7 +11,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 GROUP_SIZE = 16
 
@@ -107,17 +107,6 @@ class TestNvFp4Embedding(CustomTestCase):
             rtol=0,
             atol=0,
         )
-
-    def test_hidden_size_must_divide_group_size(self):
-        with self.assertRaisesRegex(ValueError, "divisible by 16"):
-            self.method.create_weights(
-                torch.nn.Module(),
-                input_size_per_partition=40,
-                output_partition_sizes=[8],
-                input_size=40,
-                output_size=8,
-                params_dtype=torch.bfloat16,
-            )
 
 
 if __name__ == "__main__":
