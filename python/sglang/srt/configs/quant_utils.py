@@ -51,18 +51,24 @@ def get_quantization_config(hf_config) -> str | None:
 
 
 def has_modelopt_mixed_nvfp4_experts(
-    hf_quant_config: dict, quantization: str | None
+    *, hf_config, hf_quant_config: dict, quantization: str | None
 ) -> bool:
-    """A modelopt_mixed checkpoint whose routed experts are all NVFP4."""
-    # Checked before the import so other quantizations never load modelopt_quant.
+    """A Mistral Large 4 modelopt_mixed checkpoint on SM100 whose routed experts are all NVFP4."""
+    # Checked before the imports so other quantizations never load modelopt_quant.
     if quantization != "modelopt_mixed":
         return False
+    from sglang.srt.configs.model_config import is_mistral_large_4
     from sglang.srt.layers.quantization.modelopt_quant import (
         ModelOptMixedPrecisionConfig,
     )
+    from sglang.srt.runtime_context import get_platform
 
-    return ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts(
-        hf_quant_config, quantization
+    return (
+        is_mistral_large_4(hf_config)
+        and get_platform().is_sm100
+        and ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts(
+            hf_quant_config, quantization
+        )
     )
 
 
