@@ -20,11 +20,12 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
@@ -148,16 +149,36 @@ class TestRequestEndCheckpoints(CustomTestCase):
 
     def test_level2_publishes_complete_prompt(self):
         """A multi-turn conversation's next turn resumes from the previous prompt's
-        end, so a running request publishes that state on every worker."""
-        cache, allocator, pool = _build(2)
-        partial = _running_req(cache, allocator, pool, up_to=8)
-        cache.checkpoint(partial, up_to=8)
-        self.assertEqual(_cached_len(cache, PROMPT), 0)
+        end, so a running request whose tracking reached the prompt end publishes
+        that state, on an aggregated worker as on a PD prefill worker."""
+        for mode in ("null", "prefill"):
+            with (
+                self.subTest(mode=mode),
+                get_disagg().override(disaggregation_mode=mode),
+            ):
+                cache, allocator, pool = _build(2)
+                partial = _running_req(cache, allocator, pool, up_to=8)
+                cache.checkpoint(partial, up_to=8)
+                self.assertEqual(_cached_len(cache, PROMPT), 0)
 
-        req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
-        cache.checkpoint(req, up_to=len(PROMPT))
-        self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
-        cache.unlock(req.lock)
+                req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+                cache.checkpoint(req, up_to=len(PROMPT))
+                self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+                cache.unlock(req.lock)
+                cache.sanity_check()
+
+    def test_level2_pd_decode_prebuilt_publishes_no_prompt_end(self):
+        """A PD decode worker receives the prompt's live state but no tracked
+        snapshot of it, so the prebuilt request's checkpoint publishes nothing.
+        The prefill worker publishes the prompt end."""
+        cache, allocator, pool = _build(2)
+        with get_disagg().override(disaggregation_mode="decode"):
+            req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+            req.kv.mamba_last_track_seqlen = None
+            checkpoint_kv_cache(req, cache)
+        self.assertEqual(_cached_len(cache, PROMPT), 0)
+        self.assertIsNone(req.lock)
+        self.assertEqual(req.prefix_len, len(PROMPT))
         cache.sanity_check()
 
     def test_level2_prompt_end_without_a_free_state_slot_publishes_at_finish(self):

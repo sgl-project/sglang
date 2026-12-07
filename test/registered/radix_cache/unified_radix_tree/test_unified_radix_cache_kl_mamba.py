@@ -129,6 +129,13 @@ class TestUnifiedMambaHiCache(UnifiedRadixTreeTestMixin, CustomTestCase):
                 "500",
                 "--max-running-requests",
                 "4",
+                # With 4 running requests, a branch's siblings can arrive after it
+                # finishes. Its prompt-end checkpoint moves its lock off the seeded
+                # prefix state, so at the default cap of one state per path its
+                # finish prunes that state. Keep three states, as the class above
+                # does, so turn 0 measures prefix-cache hits.
+                "--mamba-max-states-per-path",
+                "3",
                 "--weight-loader-prefetch-checkpoints",
             ],
             env={
