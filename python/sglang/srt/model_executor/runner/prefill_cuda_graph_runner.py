@@ -196,6 +196,42 @@ _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR = 2
 _CHUNKED_PREFIX_VARIANTS = (1, 2, 4, 8, 16)
 
 
+# TEMP DIAG: kill after the PP+BCG prefill investigation.
+_CANRUN_DIAG_SEEN: dict = {}
+
+
+# TEMP DIAG: kill after the PP+BCG prefill investigation.
+def _canrun_diag(forward_batch, has_mha_companion, is_dsa) -> None:
+    pp = get_parallel().pp_group.rank_in_group
+    prefix = (
+        sum(forward_batch.extend_prefix_lens_cpu)
+        if forward_batch.extend_prefix_lens_cpu
+        else 0
+    )
+    seq_sum = (
+        sum(forward_batch.seq_lens_cpu)
+        if forward_batch.seq_lens_cpu is not None
+        else -1
+    )
+    key = (
+        forward_batch.forward_mode,
+        len(forward_batch.input_ids),
+        prefix,
+        seq_sum,
+        has_mha_companion,
+        is_dsa,
+    )
+    if _CANRUN_DIAG_SEEN.get(key, 0) >= 3:
+        return
+    _CANRUN_DIAG_SEEN[key] = _CANRUN_DIAG_SEEN.get(key, 0) + 1
+    print(
+        f"[canrun-diag] pp_rank={pp} num_tokens={len(forward_batch.input_ids)} "
+        f"prefix_sum={prefix} seq_sum={seq_sum} "
+        f"mha_companion={has_mha_companion} is_dsa={is_dsa}",
+        flush=True,
+    )
+
+
 def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int]:
     """Align capture and replay buckets to the same TP/CP token-shard widths.
 
@@ -1442,6 +1478,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 attn_backend.skips_prefill_metadata_on_idle_dp_rank
                 and getattr(forward_batch, "global_num_token_non_padded_cpu", None) == 0
             ):
+                # TEMP DIAG: kill after the PP+BCG prefill investigation.
+                # Live batch marker gating the replay-time meta-ptr diag.
+                forward_batch.npu_bcg_replay = True
                 attn_backend.init_forward_metadata(forward_batch)
                 build_snapshot = True
         else:
@@ -1456,6 +1495,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if body is not None and metadata is not None:
                 body.refill_prefill_graph(metadata, forward_batch)
 
+        # TEMP DIAG: kill after the PP+BCG prefill investigation.
+        # Static batch marker gating the replay-time diagnostics.
+        static_forward_batch.npu_bcg_replay = True
         return attn_backend.resolve_prefill_shared_read_ends(
             forward_batch, build_snapshot=build_snapshot
         )
@@ -1570,6 +1612,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        # TEMP DIAG: kill after the PP+BCG prefill investigation.
+        _canrun_diag(
+            forward_batch, self.has_mha_companion_layers, self._attn_backend_is_dsa
+        )
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -1596,6 +1642,23 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if self.max_context_size is not None or self.max_seq_len is not None
             else None
         )
+        # PP transfer drops extend_prefix_lens_cpu, but the MHA-companion
+        # guard in can_replay_locally needs it to route the prefix path.
+        # Derive the total prefix from the seq/extend totals; after PP
+        # transfer these fields are python lists, so sum() them (no .sum()).
+        if not forward_batch.extend_prefix_lens_cpu:
+            if (
+                self.has_mha_companion_layers
+                and not is_cuda()
+                and not self._attn_backend_is_dsa
+                and not forward_batch.forward_mode.is_target_verify()
+            ):
+                prefix_total = (
+                    sum(forward_batch.seq_lens_cpu)
+                    - sum(forward_batch.extend_seq_lens_cpu)
+                )
+                if prefix_total > 0:
+                    forward_batch.extend_prefix_lens_cpu = [prefix_total]
         if not self.can_replay_locally(
             batch_size=forward_batch.batch_size,
             num_tokens=len(forward_batch.input_ids),
@@ -2143,6 +2206,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             padded_num_tokens=static_num_tokens,
             pp_proxy_tensors=kwargs.get("pp_proxy_tensors"),
         )
+        # TEMP DIAG: kill after the PP+BCG prefill investigation.
+        self._pp_proxy_diag(kwargs.get("pp_proxy_tensors"), static_num_tokens)
 
         if self._use_draft_input_embeds:
             # Keep one address-stable embedding input for the captured draft
@@ -2394,6 +2459,25 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
 
         return static_forward_batch, shared_read_ends
+
+    # TEMP DIAG: kill after the PP+BCG prefill investigation.
+    def _pp_proxy_diag(
+        self, pp_proxy_tensors: Optional[PPProxyTensors], static_num_tokens: int
+    ) -> None:
+        if pp_proxy_tensors is None or getattr(self, "_pp_proxy_diag_done", False):
+            return
+        self._pp_proxy_diag_done = True
+        pp = get_parallel().pp_group.rank_in_group
+        rows = {
+            name: int(value.shape[0])
+            for name, value in pp_proxy_tensors.tensors.items()
+            if torch.is_tensor(value)
+        }
+        print(
+            f"[pp-proxy-diag] pp_rank={pp} static_num_tokens={static_num_tokens} "
+            f"rows={rows}",
+            flush=True,
+        )
 
     def _zero_stale_cp_pp_proxy_rows(
         self, pp_proxy_tensors: Optional[PPProxyTensors], static_num_tokens: int

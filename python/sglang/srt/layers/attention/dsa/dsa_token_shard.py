@@ -55,6 +55,38 @@ def dsa_token_shard_enabled() -> bool:
 _MISSING = object()
 
 
+# TEMP DIAG: kill after the PP+BCG prefill investigation.
+_PLAN_DIAG_SEEN: dict = {}
+
+
+# TEMP DIAG: kill after the PP+BCG prefill investigation.
+def _plan_diag(forward_batch: "ForwardBatch", plan) -> None:
+    """Report the token-shard plan this rank built, deduped by
+    (mode, input rows, plan state) with at most 3 lines per signature."""
+    parallel = get_parallel()
+    if plan is None:
+        state = None
+    else:
+        state = (
+            plan.num_tokens,
+            plan.num_tokens_pad,
+            plan.rows,
+            plan.local_start,
+            plan.local_end,
+        )
+    key = (forward_batch.forward_mode, forward_batch.input_ids.shape[0], state)
+    if _PLAN_DIAG_SEEN.get(key, 0) >= 3:
+        return
+    _PLAN_DIAG_SEEN[key] = _PLAN_DIAG_SEEN.get(key, 0) + 1
+    print(
+        f"[plan-diag] pp_rank={parallel.pp_group.rank_in_group} "
+        f"attn_tp_rank={parallel.attn_tp_rank} "
+        f"input_rows={forward_batch.input_ids.shape[0]} "
+        f"mode={forward_batch.forward_mode} plan={state}",
+        flush=True,
+    )
+
+
 def get_dsa_token_shard_plan(
     forward_batch: "ForwardBatch",
 ) -> Optional[DsaTokenShardPlan]:
@@ -67,6 +99,8 @@ def get_dsa_token_shard_plan(
     if cached is not _MISSING:
         return cached
     plan = _build_dsa_token_shard_plan(forward_batch)
+    # TEMP DIAG: kill after the PP+BCG prefill investigation.
+    _plan_diag(forward_batch, plan)
     forward_batch.npu_dsa_token_shard_plan = plan
     return plan
 

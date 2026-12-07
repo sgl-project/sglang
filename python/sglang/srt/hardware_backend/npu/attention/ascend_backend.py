@@ -342,6 +342,10 @@ def _cp_allgather_and_save_kv_npu(
     )
 
 
+# TEMP DIAG: kill after the PP+BCG prefill investigation.
+_META_PTR_DIAG_STATE = {"budget": 24, "snap": {}, "match_reported": set()}
+
+
 class AscendAttnBackend(AttentionBackend):
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
@@ -980,6 +984,56 @@ class AscendAttnBackend(AttentionBackend):
                 self.forward_metadata, forward_batch.seq_lens
             )
         self.graph_mode = False
+        # TEMP DIAG: kill after the PP+BCG prefill investigation.
+        if getattr(forward_batch, "npu_bcg_replay", False):
+            self._bcg_meta_diag_compare(forward_batch)
+        else:
+            self._bcg_meta_diag_snapshot(forward_batch)
+
+    # TEMP DIAG: kill after the PP+BCG prefill investigation.
+    def _bcg_meta_diag_snapshot(self, forward_batch: ForwardBatch) -> None:
+        """Snapshot every tensor field of forward_metadata as (data_ptr,
+        shape), keyed by the padded input row count, so the replay pass can
+        detect address churn against the captured graph."""
+        snap = {}
+        for name, value in vars(self.forward_metadata).items():
+            if torch.is_tensor(value):
+                snap[name] = (value.data_ptr(), tuple(value.shape))
+        key = int(forward_batch.input_ids.shape[0])
+        _META_PTR_DIAG_STATE["snap"][key] = snap
+
+    # TEMP DIAG: kill after the PP+BCG prefill investigation.
+    def _bcg_meta_diag_compare(self, forward_batch: ForwardBatch) -> None:
+        """Compare replay-time forward_metadata tensors against the
+        capture-time snapshot; report every field that changed address."""
+        key = int(forward_batch.input_ids.shape[0])
+        snap = _META_PTR_DIAG_STATE["snap"].get(key)
+        if snap is None:
+            return
+        pp = get_parallel().pp_group.rank_in_group
+        mismatched = False
+        for name, value in vars(self.forward_metadata).items():
+            if not torch.is_tensor(value):
+                continue
+            current = (value.data_ptr(), tuple(value.shape))
+            captured = snap.get(name)
+            if captured is None or captured == current:
+                continue
+            mismatched = True
+            if _META_PTR_DIAG_STATE["budget"] <= 0:
+                continue
+            _META_PTR_DIAG_STATE["budget"] -= 1
+            print(
+                f"[meta-ptr-diag] pp_rank={pp} key={key} MISMATCH {name}: "
+                f"capture={captured} replay={current}",
+                flush=True,
+            )
+        if not mismatched and key not in _META_PTR_DIAG_STATE["match_reported"]:
+            _META_PTR_DIAG_STATE["match_reported"].add(key)
+            print(
+                f"[meta-ptr-diag] pp_rank={pp} key={key} all ptrs match",
+                flush=True,
+            )
 
     def _create_forward_metadata(self) -> ForwardMetadata:
         """Create the metadata object for one forward pass."""

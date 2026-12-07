@@ -62,6 +62,33 @@ __all__ = [
 ]
 
 
+# TEMP DIAG: kill after the PP+BCG prefill investigation.
+_SEG_DIAG_BUDGET = 150
+_BREAK_DIAG_BUDGET = 60
+
+
+# TEMP DIAG: kill after the PP+BCG prefill investigation.
+def _bcg_break_diag_name(fn) -> str:
+    """Best-effort identity of a break fn: unwrap the partial to its inner
+    callable, pull the decorated operator's qualname out of the closure, and
+    append the layer_id of the module instance passed positionally."""
+    target = getattr(fn, "func", fn)
+    name = getattr(target, "__qualname__", None) or type(target).__name__
+    for cell in getattr(target, "__closure__", None) or ():
+        try:
+            value = cell.cell_contents
+        except ValueError:
+            continue
+        if callable(value) and getattr(value, "__qualname__", None):
+            name = value.__qualname__
+            break
+    for arg in getattr(fn, "args", ()) or ():
+        if hasattr(arg, "layer_id"):
+            name = f"{name}(layer_id={arg.layer_id})"
+            break
+    return name
+
+
 def _check_cuda_bindings():
     if rt is None:
         raise ImportError(
@@ -378,6 +405,8 @@ class BreakableCUDAGraph:
         self._hicache_wait_nodes = []
 
     def replay(self) -> None:
+        # TEMP DIAG: kill after the PP+BCG prefill investigation.
+        global _SEG_DIAG_BUDGET, _BREAK_DIAG_BUDGET
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
         try:
@@ -386,8 +415,20 @@ class BreakableCUDAGraph:
                     self._segments, self._hicache_wait_nodes
                 )
             for i, seg in enumerate(self._segments):
+                # TEMP DIAG: kill after the PP+BCG prefill investigation.
+                if _SEG_DIAG_BUDGET > 0:
+                    _SEG_DIAG_BUDGET -= 1
+                    print(f"[seg-diag] seg {i}/{len(self._segments)}", flush=True)
                 seg.replay()
                 if i < len(self._break_fns):
+                    # TEMP DIAG: kill after the PP+BCG prefill investigation.
+                    if _BREAK_DIAG_BUDGET > 0:
+                        _BREAK_DIAG_BUDGET -= 1
+                        print(
+                            f"[break-diag] after seg {i}: "
+                            f"{_bcg_break_diag_name(self._break_fns[i])}",
+                            flush=True,
+                        )
                     self._break_fns[i]()
         finally:
             _current_stream_var.reset(token)
@@ -478,6 +519,23 @@ class BreakableCUDAGraphCapture:
         self._begin_new_segment()
 
     def register_eager_call(self, callback: Callable[[], Any]) -> None:
+        # TEMP DIAG: kill after the PP+BCG prefill investigation.
+        try:
+            from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+                get_tc_piecewise_forward_context,
+            )
+
+            forward_batch = get_tc_piecewise_forward_context().forward_batch
+            if (
+                forward_batch is not None
+                and int(forward_batch.input_ids.shape[0]) == 32
+            ):
+                print(
+                    f"[break-reg-diag] {_bcg_break_diag_name(callback)}",
+                    flush=True,
+                )
+        except Exception:
+            pass
         self.cuda_graph._break_fns.append(callback)
 
     def retain_for_replay(self, value: Any) -> Any:
