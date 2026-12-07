@@ -523,6 +523,73 @@ def test_vae_encode_rank_pixels_with_halo_and_padding(
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs need a GPU")
+def test_tile_encode_graphs_keep_eager_bits():
+    from sglang.multimodal_gen.runtime.models.vaes.vidu_s3 import TileEncodeGraphs
+
+    torch.manual_seed(0)
+    conv = torch.nn.Conv3d(3, 8, 3, padding=1, device="cuda")
+
+    def encode_tile(tile):
+        return conv(tile.contiguous()).relu()[..., ::4, ::4]
+
+    graphs = TileEncodeGraphs()
+    with torch.no_grad():
+        for _ in range(3):
+            pixels = torch.randn(1, 3, 1, 64, 80, device="cuda")
+            tiles = [
+                pixels[..., y : y + 32, x : x + 32]
+                for y in (0, 32)
+                for x in (0, 32, 64)
+            ]
+            assert graphs.usable(list(conv.parameters()))
+            actual = graphs.encode(tiles, encode_tile)
+            for tile, latent in zip(tiles, actual):
+                assert torch.equal(latent, encode_tile(tile))
+        # One graph set per tile shape: 32x32 and the 32x16 right edge.
+        assert len(graphs.graphs) == 2
+        # Graphs read the weights by address; moved weights drop them.
+        conv.weight.data = conv.weight.data.clone()
+        assert graphs.usable(list(conv.parameters())) and not graphs.graphs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_graphed_tile_encode_caches_the_blended_frame():
+    from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
+    from sglang.multimodal_gen.runtime.models.vaes.vidu_s3 import (
+        TileEncodeGraphs,
+        ViduS3VideoCodec,
+    )
+
+    class Codec(torch.nn.Module):
+        _encode_tiles = ViduS3VideoCodec._encode_tiles
+        _blend_tiles = staticmethod(ViduS3VideoCodec._blend_tiles)
+
+        def __init__(self):
+            super().__init__()
+            self.encoder = torch.nn.Conv3d(3, 4, 3, padding=1, device="cuda")
+            self.register_buffer("encoder_mean", torch.zeros(1, device="cuda"))
+            self.register_buffer("encoder_inv_std", torch.ones(1, device="cuda"))
+            self.layerwise_offload_managers = []
+            self.tile_graphs = TileEncodeGraphs()
+
+        def _encode_tile_uncached(self, tile):
+            return self.encoder(tile.contiguous())[..., ::16, ::16]
+
+    torch.manual_seed(0)
+    codec = Codec().eval()
+    frames = [torch.randn(1, 3, 1, 448, 448, device="cuda") for _ in range(2)]
+    with torch.inference_mode():
+        expected = [codec._encode_tiles(frame) for frame in frames]
+        cache = ConditioningCache(64 << 20)
+        with cache.scope():
+            actual = [codec._encode_tiles(frame) for frame in frames * 2]
+    for latent, reference in zip(actual, expected * 2):
+        assert torch.equal(latent, reference)
+    # One entry per frame, hit on the repeat.
+    assert (cache.misses, cache.hits) == (2, 2)
+
+
 def test_concurrent_avatar_audio_encoders_keep_serial_bits():
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.audio import (
         _build_avatar_audio,

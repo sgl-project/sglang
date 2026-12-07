@@ -21,6 +21,8 @@ logger = init_logger(__name__)
 _SWIGLU = BitExactFusionGate("Vidu S3 FP32 SwiGLU", per_signature=True)
 _SWIGLU_INT8 = BitExactFusionGate("Vidu S3 fused SwiGLU+INT8", per_signature=True)
 
+_INT8_SWIGLU = BitExactFusionGate("Vidu S3 INT8 FC1 + SwiGLU", per_signature=True)
+
 
 def _swiglu(packed: Tensor, dtype: torch.dtype) -> Tensor:
     def eager() -> Tensor:
@@ -249,6 +251,8 @@ class GatedMLP(nn.Module):
                 ffn_hidden_size, hidden_size, bias=False, dtype=dtype
             )
 
+        # Set by interleave_fc1: FC1 rows alternate 64 gate and 64 up rows.
+        self.fc1_interleaved = False
         if tp_group is not None:
             # FC1 stores the complete gate followed by the complete up projection.
             self.linear_fc1.checkpoint_slices = {"weight": (0, 2, full_width, start)}
@@ -267,7 +271,26 @@ class GatedMLP(nn.Module):
                     start // alignment,
                 )
 
+    def interleave_fc1(self) -> None:
+        """Let int8_swiglu_quantize fuse FC1, SwiGLU and FC2's quantization.
+
+        Only for INT8 weights without tensor parallelism, after loading.
+        """
+        from sglang.kernels.ops.gemm.vidu_s3_int8 import interleave_gate_up
+
+        fc1 = self.linear_fc1
+        width = fc1.weight.shape[0] // 2
+        if self.fc1_interleaved or width % 64 or self.tp_group is not None:
+            return
+        by_group = fc1.weight_scale.T.is_contiguous()
+        fc1.weight = interleave_gate_up(fc1.weight).contiguous()
+        scale = interleave_gate_up(fc1.weight_scale).contiguous()
+        fc1.weight_scale = scale.T.contiguous().T if by_group else scale
+        self.fc1_interleaved = True
+
     def forward(self, x: Tensor) -> Tensor:
+        if self.fc1_interleaved:
+            return self._int8_swiglu_forward(x)
         fc1_out = self.linear_fc1(x)
         if (
             isinstance(self.linear_fc2, Int8Linear)
@@ -306,6 +329,34 @@ class GatedMLP(nn.Module):
         if isinstance(self.linear_fc2, Int8Linear):
             hidden = hidden.float()
         return self.tp_group.all_reduce(self.linear_fc2(hidden)).to(x.dtype)
+
+    def _int8_swiglu_forward(self, x: Tensor) -> Tensor:
+        from sglang.kernels.ops.gemm.vidu_s3_int8 import (
+            int8_linear_quantized,
+            int8_swiglu_quantize,
+        )
+
+        fc1, fc2 = self.linear_fc1, self.linear_fc2
+
+        def fused() -> Tensor:
+            quantized, scales = int8_swiglu_quantize(x, fc1.weight, fc1.weight_scale)
+            out = int8_linear_quantized(
+                quantized, scales, fc2.weight, fc2.weight_scale, x.dtype
+            )
+            return out.view(*x.shape[:-1], out.shape[-1])
+
+        def reference() -> Tensor:
+            packed = fc1(x)
+            blocks = packed.unflatten(-1, (-1, 2, 64))
+            gate = blocks[..., 0, :].flatten(-2)
+            up = blocks[..., 1, :].flatten(-2)
+            return fc2((F.silu(gate.float()) * up.float()).to(x.dtype))
+
+        if not (x.is_cuda and x.dtype == torch.bfloat16 and x.numel()):
+            return reference()
+        return _INT8_SWIGLU.run(
+            fused, reference, sig=(x.device, fc1.weight.shape[0]), logger=logger
+        )
 
 
 class CaptionEmbedding(nn.Module):

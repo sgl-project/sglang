@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import copy
 import json
 from types import SimpleNamespace
 
@@ -6,6 +7,26 @@ import pytest
 import torch
 
 from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import ViduS3Checkpoint
+
+
+def test_dense_bf16_override_restores_interleaved_fc1_rows():
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import GatedMLP
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.quantized import (
+        dequantize_int8_linears,
+    )
+
+    gen = torch.Generator().manual_seed(42)
+    mlp = GatedMLP(128, 192, quantized=True, dtype=torch.bfloat16)
+    for linear in (mlp.linear_fc1, mlp.linear_fc2):
+        linear.weight.random_(-8, 8, generator=gen)
+        linear.weight_scale.uniform_(0.01, 0.25, generator=gen)
+    expected = copy.deepcopy(mlp)
+    mlp.interleave_fc1()
+    assert dequantize_int8_linears(mlp, torch.bfloat16) == 2
+    assert dequantize_int8_linears(expected, torch.bfloat16) == 2
+    assert torch.equal(mlp.linear_fc1.weight, expected.linear_fc1.weight)
+    x = torch.randn(3, 128, generator=gen, dtype=torch.bfloat16)
+    assert torch.equal(mlp(x), expected(x))
 
 
 def test_vae_combines_teacher_encoder_with_ema_decoder(tmp_path):

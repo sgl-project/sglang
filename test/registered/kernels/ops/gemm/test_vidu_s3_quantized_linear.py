@@ -2,12 +2,18 @@
 import unittest
 
 import torch
+import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.vidu_s3_int8 import (
     exact_bf16_supported,
     int8_linear,
+    int8_linear_quantized,
     int8_matmul,
     int8_swiglu_linear,
+    int8_swiglu_quantize,
+    interleave_gate_up,
+    quantize_rows,
+    scales_by_group_supported,
 )
 from sglang.kernels.ops.gemm.vidu_s3_w4a8 import (
     packed_matmul_into,
@@ -263,11 +269,77 @@ class TestViduS3QuantizedLinear(CustomTestCase):
                             hidden.float() if out_dtype == torch.float32 else hidden
                         )
                         expected = int8_linear(ref_in, w_cur, scales)
-                        actual = int8_swiglu_linear(
-                            fc1_out, w_cur, scales, out_dtype=out_dtype
-                        )
-                        self.assertEqual(actual.dtype, expected.dtype)
-                        self.assertTrue(torch.equal(actual, expected))
+                        for layout in (scales, scales.T.contiguous().T):
+                            actual = int8_swiglu_linear(
+                                fc1_out, w_cur, layout, out_dtype=out_dtype
+                            )
+                            self.assertEqual(actual.dtype, expected.dtype)
+                            self.assertTrue(torch.equal(actual, expected))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and scales_by_group_supported(torch.device("cuda")),
+        "Group-major scales are used on SM12x",
+    )
+    def test_w8a8_group_major_scales_match_row_major_bits(self):
+        # FC1 (group 128) and FC2 (group 64) widths, partial M/N tiles, FP32
+        # input as in the tensor-parallel FC2, and rows of +-127 and -128.
+        cases = (
+            (128, 128, 256, 64, torch.bfloat16),
+            (300, 1000, 4096, 128, torch.bfloat16),
+            (517, 384, 1088, 64, torch.float32),
+            (1031, 2176, 1088, 64, torch.bfloat16),
+        )
+        for m, n, k, group, dtype in cases:
+            with self.subTest(m=m, n=n, k=k, group=group, dtype=dtype):
+                gen = torch.Generator().manual_seed(m + n)
+                w = torch.randint(-128, 128, (n, k), dtype=torch.int8, generator=gen)
+                w[:2] = 127
+                w[2:4] = -128
+                scales = torch.rand(n, k // group, generator=gen) / 64
+                x = torch.randn(m, k, generator=gen).to(dtype) * 4
+                x[:1] = 1
+                x[1:2] = -1
+                w, scales, x = w.cuda(), scales.cuda(), x.cuda()
+                quantized, act_scales = quantize_rows(x, group)
+                expected = torch.empty(m, n, device="cuda", dtype=dtype)
+                int8_matmul(quantized, act_scales, w, scales, expected)
+                for weight_scales in (scales, scales.T.contiguous().T):
+                    actual = int8_linear(x, w, weight_scales)
+                    self.assertEqual(actual.dtype, dtype)
+                    self.assertTrue(torch.equal(actual, expected))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and scales_by_group_supported(torch.device("cuda")),
+        "The fused FC1 + SwiGLU path is used on SM12x",
+    )
+    def test_w8a8_fused_swiglu_matches_unfused_chain(self):
+        # Partial M tiles, saturated rows, and gate values where SiLU
+        # underflows (large negative) or is the identity (large positive).
+        for m, ffn in ((1, 128), (300, 640), (1031, 1088)):
+            with self.subTest(m=m, ffn=ffn):
+                gen = torch.Generator().manual_seed(m)
+                k = 512
+                w1 = torch.randint(
+                    -128, 128, (2 * ffn, k), dtype=torch.int8, generator=gen
+                )
+                s1 = torch.rand(2 * ffn, k // 128, generator=gen) / 256
+                w2 = torch.randint(-128, 128, (k, ffn), dtype=torch.int8, generator=gen)
+                s2 = torch.rand(k, ffn // 64, generator=gen) / 64
+                x = torch.randn(m, k, generator=gen).bfloat16() * 4
+                x[:1] = 30
+                w1, s1, w2, s2, x = w1.cuda(), s1.cuda(), w2.cuda(), s2.cuda(), x.cuda()
+                gate, up = int8_linear(x, w1, s1).chunk(2, dim=-1)
+                hidden = (F.silu(gate.float()) * up.float()).bfloat16()
+                expected_q, expected_s = quantize_rows(hidden, 64)
+                expected = int8_linear(hidden, w2, s2)
+                w1i = interleave_gate_up(w1).contiguous()
+                s1i = interleave_gate_up(s1).contiguous()
+                for fc1_scales in (s1i, s1i.T.contiguous().T):
+                    q, scales = int8_swiglu_quantize(x, w1i, fc1_scales)
+                    self.assertTrue(torch.equal(q, expected_q))
+                    self.assertTrue(torch.equal(scales, expected_s))
+                    out = int8_linear_quantized(q, scales, w2, s2, x.dtype)
+                    self.assertTrue(torch.equal(out, expected))
 
 
 if __name__ == "__main__":

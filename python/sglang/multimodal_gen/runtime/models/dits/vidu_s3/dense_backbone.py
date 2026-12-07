@@ -40,7 +40,7 @@ from .layers import (
     renoise_avatar_head,
     validate_i0_renoise_t,
 )
-from .quantized import hold_int8_weights_in_bf16
+from .quantized import prepare_int8_weights
 from .requests import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
@@ -236,7 +236,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                 for name in audio_parameters
             )
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
-        hold_int8_weights_in_bf16(self, self.device)
+        prepare_int8_weights(self, self.device)
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             schedule = (
                 (*self.timesteps, self.i0_renoise_t)

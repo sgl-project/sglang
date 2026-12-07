@@ -29,7 +29,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 )
 
 from .layers import TimestepEmbedding
-from .quantized import hold_int8_weights_in_bf16
+from .quantized import prepare_int8_weights
 from .refiner import FinalLayer, LatentUpscaler, RefinerBlock, RMSNorm
 from .requests import (
     ViduS3AvatarRefinerRequest,
@@ -143,7 +143,7 @@ class ViduS3DenseRefiner(nn.Module, LayerwiseOffloadableModuleMixin):
                 channels, config["upscaler_channels"], config["upscaler_blocks"]
             ).float()
         load_weights(self, self.path)
-        hold_int8_weights_in_bf16(self, self.device)
+        prepare_int8_weights(self, self.device)
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             embeddings = tuple(
                 self.timestep_embed(
