@@ -790,10 +790,10 @@ def int8_swiglu_linear(
         q_dtype = torch.bfloat16 if out_bf16 else torch.int8
         with torch.cuda.device(fc1_out.device):
             quantized, scales = swiglu_quantize_rows(flat, group_size, q_dtype)
+            # Both fallback GEMMs read output-channel-major scales.
+            weight_scale = weight_scale.contiguous()
             if out_bf16:
                 bf16_integer_matmul(quantized, scales, weight, weight_scale, output)
             else:
-                int8_matmul(
-                    quantized, scales, weight, weight_scale.contiguous(), output
-                )
+                int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*fc1_out.shape[:-1], n)
