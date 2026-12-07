@@ -2,6 +2,7 @@
 
 # ruff: noqa: E402
 
+import copy
 import dataclasses
 import importlib.util
 import sys
@@ -400,20 +401,20 @@ def test_routed_scaling_opt_out():
 
 
 def test_weight_updates_rejected_per_model():
-    # The mark sits on the model the config built, so a pipeline stage without
-    # MoE layers rejects too. A draft that registers the target's lm_head
-    # (DSpark) does not, nor does one that builds its layers without the config
-    # (LongCat NextN with `mtp` in `disable_quant_module`).
+    # The mark sits on the model whose layers were built with the config, so a
+    # pipeline stage without MoE layers rejects too, and so does a draft that
+    # builds from a copy (Hunyuan V4 NextN). A draft that registers the target's
+    # lm_head (DSpark) does not, nor does one that builds its layers without the
+    # config (LongCat NextN with `mtp` in `disable_quant_module`).
     class Stage(torch.nn.Module):
         def __init__(self, config, quant_config):
             super().__init__()
-            if config.drops_quant_config:
-                quant_config = None
+            quant_config = config.layer_config(quant_config)
             self.proj = torch.nn.Linear(4, 4)
             self.proj.quant_method = quant_config and W4AFp8MoEMethod(quant_config)
             self.lm_head = torch.nn.Linear(4, 4)
 
-    def build(backend, drops_quant_config=False):
+    def build(backend, layer_config=lambda quant_config: quant_config):
         with (
             patch.object(loader, "get_model_architecture", return_value=(Stage, "")),
             patch(
@@ -422,9 +423,7 @@ def test_weight_updates_rejected_per_model():
             ),
         ):
             return loader._initialize_model(
-                SimpleNamespace(
-                    hf_config=SimpleNamespace(drops_quant_config=drops_quant_config)
-                ),
+                SimpleNamespace(hf_config=SimpleNamespace(layer_config=layer_config)),
                 SimpleNamespace(draft_model_idx=None),
                 W4AFp8Config(),
             )
@@ -437,9 +436,9 @@ def test_weight_updates_rejected_per_model():
     draft = torch.nn.Module()
     draft.lm_head = target.lm_head
     assert _unsupported_derived_weight_cache_error(draft) is None
-    unquantized_draft = build(
-        MoeRunnerBackend.FLASHINFER_CUTLASS, drops_quant_config=True
-    )
+    copied_draft = build(MoeRunnerBackend.FLASHINFER_CUTLASS, copy.deepcopy)
+    assert "FlashInfer W4AFP8" in _unsupported_derived_weight_cache_error(copied_draft)
+    unquantized_draft = build(MoeRunnerBackend.FLASHINFER_CUTLASS, lambda _: None)
     assert _unsupported_derived_weight_cache_error(unquantized_draft) is None
 
 
