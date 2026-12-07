@@ -101,6 +101,24 @@ class TestGraniteDoclingProcessor(CustomTestCase):
         self.assertEqual(ids[-len(suffix) :], suffix)
         self.assertEqual(ids.count(self.image_token_id), 256)
 
+    def test_rejects_multi_prompt_image_count_mismatch(self):
+        # Too few images for the placeholders and extra images both raise
+        # instead of leaving a silently dropped group for the batch zip.
+        with self.assertRaises(ValueError):
+            self.processor(text=["<image>", "<image>"], images=[_solid(512, 512)])
+        with self.assertRaises(ValueError):
+            self.processor(
+                text=["<image>", "<image>"],
+                images=[_solid(512, 512), _solid(512, 512), _solid(1024, 512)],
+            )
+        # A matched multi-prompt batch still works.
+        out = self.processor(
+            text=["A<image>", "B<image>"],
+            images=[_solid(512, 512), _solid(512, 512)],
+            return_tensors="pt",
+        )
+        self.assertEqual(out["input_ids"].shape[0], 2)
+
     def test_get_num_multimodal_tokens_matches_prompt(self):
         nums = self.processor._get_num_multimodal_tokens(
             image_sizes=[(512, 512), (512, 1024)]

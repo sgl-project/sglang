@@ -482,7 +482,12 @@ class GraniteDoclingProcessor(ProcessorMixin):
         return BatchFeature(data=data, tensor_type=return_tensors)
 
     def _prepare_images_structure(self, images, text: List[str]) -> List[list]:
-        """Idefics3 layout: one list of images per prompt."""
+        """Idefics3 layout: one list of images per prompt.
+
+        For multi-prompt batches the image list must match the `<image>`
+        placeholders exactly; a mismatched total raises instead of leaving a
+        silently dropped group for the zip in `__call__`.
+        """
         if images is None:
             return [[] for _ in text]
         if isinstance(images, (Image.Image, torch.Tensor)):
@@ -491,13 +496,16 @@ class GraniteDoclingProcessor(ProcessorMixin):
         n_images_in_text = [sample.count(self.image_token) for sample in text]
         if len(text) == 1:
             return [images]
+        if len(images) != sum(n_images_in_text):
+            raise ValueError(
+                f"The number of {self.image_token} tokens in each prompt must "
+                f"match the number of images passed: found {sum(n_images_in_text)} "
+                f"placeholder(s) and {len(images)} image(s)"
+            )
         cumulative = [0]
         for count in n_images_in_text:
             cumulative.append(cumulative[-1] + count)
-        grouped = [images[cumulative[i] : cumulative[i + 1]] for i in range(len(text))]
-        if len(images) > cumulative[-1]:
-            grouped.append(images[cumulative[-1] :])
-        return grouped
+        return [images[cumulative[i] : cumulative[i + 1]] for i in range(len(text))]
 
 
 __all__ = [
