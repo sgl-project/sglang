@@ -9,15 +9,16 @@ from sglang.srt.configs.mamba_utils import (
     Mamba2StateShape,
 )
 from sglang.srt.disaggregation.decode import HybridMambaDecodeReqToTokenPool
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
-from sglang.srt.mem_cache.common import retraction_backup, retraction_restore
+from sglang.srt.mem_cache.common import backup_kv_cache, restore_kv_cache
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
 
 class TestRetractionReplaySSMState(CustomTestCase):
@@ -36,7 +37,7 @@ class TestRetractionReplaySSMState(CustomTestCase):
             mamba_size=8,
             pre_alloc_size=1,
             enable_overlap_schedule=False,
-            max_context_len=32,
+            row_width=32,
             device="cuda",
             enable_memory_saver=False,
             cache_params=Mamba2CacheParams(
@@ -68,9 +69,12 @@ class TestRetractionReplaySSMState(CustomTestCase):
             kvcache=kv if carries_mamba else kv.full_kv_pool,
             need_sort=False,
         )
+        allocator.state = pool.state
         req = Req("retraction", "", array("q", [1, 2, 3]), SamplingParams())
         req.output_ids.extend(range(8))
-        pool.alloc([req])
+        storage = kv_storage_of(pool, allocator)
+        self.assertIsNotNone(storage.acquire([req]))
+        storage.reset_new_rows()
         return req, pool, allocator, kv.full_kv_pool
 
     def test_cpu_retraction_preserves_committed_recurrence(self):
@@ -140,7 +144,7 @@ class TestRetractionReplaySSMState(CustomTestCase):
 
                 for _ in range(2):
                     self.assertTrue(
-                        retraction_backup(req, None, pool, allocator, "cpu_tensor")
+                        backup_kv_cache(req, None, pool, allocator, "cpu_tensor")
                     )
                 self.assertTrue(torch.equal(state.temporal[:, other_slots], untouched))
                 self.assertTrue(
@@ -149,11 +153,11 @@ class TestRetractionReplaySSMState(CustomTestCase):
                 self.assertTrue(torch.equal(mp.replayssm_cache_base[other_rows], bases))
 
                 allocator.free(locations)
-                pool.free_mamba_cache(req)
+                pool.state.release(pool, req)
                 pool.free(req)
                 req.reset_for_retract()
                 held_rows = pool.alloc_rows(1)
-                pool.alloc([req])
+                self.assertIsNotNone(kv_storage_of(pool, allocator).acquire([req]))
                 self.assertNotEqual(req.kv.req_pool_idx, row)
                 pool.free_rows(held_rows)
                 locations = allocator.alloc(n)
@@ -163,7 +167,7 @@ class TestRetractionReplaySSMState(CustomTestCase):
                 req.kv.kv_allocated_len = req.kv.kv_committed_len = n
                 state.temporal[:, req.kv.mamba_pool_idx] = -0.125
                 state.conv[0][:, req.kv.mamba_pool_idx] = 0
-                retraction_restore(req, None, pool, allocator, "cpu_tensor")
+                restore_kv_cache(req, None, pool, allocator, "cpu_tensor")
 
                 torch.testing.assert_close(
                     state.temporal[:, req.kv.mamba_pool_idx].cpu().double(),
@@ -180,6 +184,39 @@ class TestRetractionReplaySSMState(CustomTestCase):
                 )
                 self.assertTrue(torch.all(kv.k_buffer[0][locations] == 0.25))
                 self.assertTrue(torch.all(kv.v_buffer[0][locations] == 0.75))
+
+    def test_retraction_before_first_forward_ignores_previous_owners_ring(self):
+        previous, pool, allocator, _ = self._make_request(torch.float32, False)
+        storage = kv_storage_of(pool, allocator)
+        row = previous.kv.req_pool_idx
+        mamba = pool.mamba_pool
+        cache = mamba.mamba_cache
+        for payload in (
+            cache.replayssm_d,
+            cache.replayssm_k,
+            cache.replayssm_rawv,
+            cache.replayssm_rawk,
+        ):
+            payload.zero_()
+        cache.replayssm_g.fill_(-0.2)
+        mamba.replayssm_spec_write_pos[row] = 3
+        pool.state.release(pool, previous)
+        pool.free(previous)
+
+        req = Req("new-owner", "", array("q", [1, 2, 3]), SamplingParams())
+        self.assertEqual(storage.acquire([req]), [row])
+        self.assertEqual(int(mamba.replayssm_spec_write_pos[row]), 3)
+        cache.temporal[:, req.kv.mamba_pool_idx] = 1.0
+        n = req.seqlen - 1
+        token_indices = allocator.alloc(n)
+        pool.write((row, slice(0, n)), token_indices.to(torch.int32))
+        req.kv.kv_allocated_len = req.kv.kv_committed_len = n
+
+        self.assertTrue(backup_kv_cache(req, None, pool, allocator, "cpu_tensor"))
+        _, temporal = req.kv.retraction_backup.mamba_cpu
+        torch.testing.assert_close(temporal, torch.ones_like(temporal))
+        storage.reset_new_rows()
+        self.assertEqual(int(mamba.replayssm_spec_write_pos[row]), 0)
 
 
 if __name__ == "__main__":

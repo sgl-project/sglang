@@ -31,6 +31,7 @@ from sglang.srt.layers.dp_attention import (
     is_enable_moe_cp_allgather,
 )
 from sglang.srt.layers.moe import (
+    get_moe_a2a_backend,
     is_moe_input_scattered_across_dp_ranks,
     post_experts_reduction_group,
 )
@@ -44,7 +45,7 @@ class TokenAxis(Enum):
     ATTN_DP = auto()
     ATTN_CP = auto()
     # Each attention-TP rank holds a slice of its group's tokens.
-    ATTN_TP_SCATTER = auto()
+    ATTN_TP = auto()
 
 
 class Layout(msgspec.Struct, frozen=True):
@@ -73,19 +74,72 @@ class SumGroup(Enum):
     from get_parallel() when the sum runs."""
 
     ATTN_TP = auto()
+    ATTN_CP = auto()
     TP = auto()
     # The group one all-reduce of a MoE output runs over.
     MOE_OUTPUT = auto()
 
 
-def enable_moe_dense_fully_dp():
+class CpTransportPolicy(Enum):
+    """The paired gather/return protocol of a model's CP variants.
+
+    Layouts decide whether an edge uses it. No batch rows or process-group
+    handles are retained here.
+    """
+
+    ATTN_CP_EQUAL = auto()
+    MOE_CP_PADDED = auto()
+
+    @property
+    def return_sum(self) -> Optional[SumGroup]:
+        return SumGroup.ATTN_CP if self is CpTransportPolicy.ATTN_CP_EQUAL else None
+
+
+def resolve_cp_transport_policy() -> CpTransportPolicy:
+    return (
+        CpTransportPolicy.ATTN_CP_EQUAL
+        if _cp_gathers_over_attn_cp()
+        else CpTransportPolicy.MOE_CP_PADDED
+    )
+
+
+def is_dense_ffn_fully_dp():
     return get_parallel().moe_dense_tp_size == 1
 
 
-def _generic_prefill_cp_shards_tokens() -> bool:
+def batches_are_unpadded() -> bool:
+    """Whether batches may reach the stages without padding to a multiple of
+    attention TP: --disable-attn-tp-gather skips that padding unless attention
+    DP is on."""
+    parallel = get_parallel()
+    return (
+        parallel.attn_tp_size > 1
+        and not parallel.attn_dp_enabled
+        and parallel.disable_attn_tp_gather
+    )
+
+
+def _prefill_cp_shards_tokens() -> bool:
     """Whether the strategy prefill CP path shards prefill tokens across CP ranks."""
     parallel = get_parallel()
     return parallel.attn_cp_size > 1 and parallel.enable_prefill_cp
+
+
+def input_scattered_configured() -> bool:
+    """Whether the parallel configuration allows input-scattered attention:
+    enabled, TP > 1, no attention DP, no prefill CP sharding the tokens, no
+    a2a MoE backend and no dense FFN fully data-parallel. Stages bind the
+    input-scattered variant exactly when this holds; the model's own
+    conditions (``AttnTpContext.init_context``) may only narrow it."""
+    parallel = get_parallel()
+    return (
+        parallel.enable_attn_tp_input_scattered
+        and parallel.tp_size > 1
+        and not parallel.attn_dp_enabled
+        and not _prefill_cp_shards_tokens()
+        and get_moe_a2a_backend().is_none()
+        and not is_dense_ffn_fully_dp()
+    )
 
 
 def _batch_size(forward_batch: ForwardBatch) -> int:
@@ -116,7 +170,7 @@ def moe_cp_gathered_rows(forward_batch: ForwardBatch) -> Optional[List[int]]:
     return None
 
 
-def sparse_moe_gathers_over_moe_cp() -> bool:
+def moe_gathers_over_moe_cp(cp_policy: Optional[CpTransportPolicy] = None) -> bool:
     """Whether a sparse MoE's input is gathered over the MoE-CP group on a CP
     extend: a MoE on the TP group under GQA CP whose MoE-CP group is wider than
     the MoE's data-parallel groups. DSA and MLA CP gather over attention CP
@@ -124,17 +178,15 @@ def sparse_moe_gathers_over_moe_cp() -> bool:
     return (
         not is_moe_input_scattered_across_dp_ranks()
         and is_enable_moe_cp_allgather()
-        and not _gathers_over_attention_cp()
+        and (resolve_cp_transport_policy() if cp_policy is None else cp_policy)
+        is CpTransportPolicy.MOE_CP_PADDED
     )
 
 
-def moe_cp_gathers_sparse_moe_input(forward_batch: ForwardBatch) -> bool:
+def batch_gathers_over_moe_cp(forward_batch: ForwardBatch) -> bool:
     """Whether a sparse MoE's input is gathered over the MoE-CP group on this
     batch: a CP extend, for a MoE that gathers there."""
-    return (
-        sparse_moe_gathers_over_moe_cp()
-        and moe_cp_gathered_rows(forward_batch) is not None
-    )
+    return moe_gathers_over_moe_cp() and moe_cp_gathered_rows(forward_batch) is not None
 
 
 def _cp_shard_token_rows(forward_batch: ForwardBatch) -> List[int]:
@@ -148,6 +200,8 @@ def _sum_group(group: SumGroup) -> GroupCoordinator:
     parallel = get_parallel()
     if group is SumGroup.ATTN_TP:
         return parallel.attn_tp_group
+    if group is SumGroup.ATTN_CP:
+        return parallel.attn_cp_group
     if group is SumGroup.TP:
         return parallel.tp_group
     if group is SumGroup.MOE_OUTPUT:
@@ -162,11 +216,11 @@ def token_axis_sizes(*, cp_active: bool = False) -> Dict[TokenAxis, int]:
     return {
         TokenAxis.ATTN_DP: parallel.attn_dp_size,
         TokenAxis.ATTN_CP: parallel.attn_cp_size if cp_active else 1,
-        TokenAxis.ATTN_TP_SCATTER: parallel.attn_tp_size,
+        TokenAxis.ATTN_TP: parallel.attn_tp_size,
     }
 
 
-def _gathers_over_attention_cp() -> bool:
+def _cp_gathers_over_attn_cp() -> bool:
     """Whether a CP extend gathers the FFN input over the attention-CP group in
     equal shards and takes the output back with a reduce-scatter there: DSA and
     MLA CP. GQA prefill CP gathers over the MoE-CP group instead."""
@@ -179,7 +233,7 @@ def _batch_shards_over_cp(forward_batch: ForwardBatch) -> bool:
     never read the CP predicates."""
     if not forward_batch.forward_mode.is_context_parallel_extend():
         return False
-    if _gathers_over_attention_cp():
+    if resolve_cp_transport_policy() is CpTransportPolicy.ATTN_CP_EQUAL:
         return dsa_use_prefill_cp(forward_batch) or is_mla_cp_active(forward_batch)
     return moe_cp_gathered_rows(forward_batch) is not None
 

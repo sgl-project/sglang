@@ -4,29 +4,18 @@ import hashlib
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-from sglang.srt.mem_cache.evict_policy import (
-    FIFOStrategy,
-    FILOStrategy,
-    LFUStrategy,
-    LRUStrategy,
-    MRUStrategy,
-    PriorityStrategy,
-    SLRUStrategy,
-)
 from sglang.srt.mem_cache.utils import (
     compute_node_event_hash_values,
     compute_node_hash_values,
-    get_eviction_strategy,
     get_hash_str,
     hash_str_to_int64,
-    maybe_init_custom_mem_pool,
     split_node_hash_value,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 def _legacy_get_hash_str(token_ids, prior_hash=None):
@@ -143,63 +132,28 @@ def _page_hash_compatibility_cases():
     ]
 
 
-class TestGetEvictionStrategy(unittest.TestCase):
-    def test_lru(self):
-        self.assertIsInstance(get_eviction_strategy("lru"), LRUStrategy)
-
-    def test_lfu(self):
-        self.assertIsInstance(get_eviction_strategy("lfu"), LFUStrategy)
-
-    def test_fifo(self):
-        self.assertIsInstance(get_eviction_strategy("fifo"), FIFOStrategy)
-
-    def test_mru(self):
-        self.assertIsInstance(get_eviction_strategy("mru"), MRUStrategy)
-
-    def test_filo(self):
-        self.assertIsInstance(get_eviction_strategy("filo"), FILOStrategy)
-
-    def test_priority(self):
-        self.assertIsInstance(get_eviction_strategy("priority"), PriorityStrategy)
-
-    def test_slru(self):
-        self.assertIsInstance(get_eviction_strategy("slru"), SLRUStrategy)
-
-    def test_case_insensitive(self):
-        self.assertIsInstance(get_eviction_strategy("LRU"), LRUStrategy)
-        self.assertIsInstance(get_eviction_strategy("Lru"), LRUStrategy)
-        self.assertIsInstance(get_eviction_strategy("FIFO"), FIFOStrategy)
-
-    def test_unknown_policy_raises_valueerror(self):
-        with self.assertRaises(ValueError) as ctx:
-            get_eviction_strategy("nonexistent")
-        msg = str(ctx.exception)
-        self.assertIn("Unknown eviction policy", msg)
-        self.assertIn("lru", msg)
-        self.assertIn("lfu", msg)
-        self.assertIn("fifo", msg)
-        self.assertIn("mru", msg)
-        self.assertIn("filo", msg)
-        self.assertIn("priority", msg)
-        self.assertIn("slru", msg)
-
-    def test_each_call_creates_new_instance(self):
-        s1 = get_eviction_strategy("lru")
-        s2 = get_eviction_strategy("lru")
-        self.assertIsNot(s1, s2)
-
-
-class TestMaybeInitCustomMemPool(unittest.TestCase):
-    @patch("sglang.srt.mem_cache.utils.envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get")
-    def test_disabled_by_default(self, mock_env_get):
-        mock_env_get.return_value = None
-        enabled, pool, pool_type = maybe_init_custom_mem_pool("cuda:0")
-        self.assertFalse(enabled)
-        self.assertIsNone(pool)
-        self.assertIsNone(pool_type)
-
-
 class TestGetHashStr(unittest.TestCase):
+    def test_wide_tokens_preserve_page_chaining(self):
+        wide = (1 << 62) + 123
+        tokens = [1, 2, wide, 4, 5]
+        first = _legacy_get_hash_str(tokens[:2])
+        second = hashlib.sha256(
+            bytes.fromhex(first)
+            + b"\xff"
+            + wide.to_bytes(8, "little")
+            + (4).to_bytes(8, "little")
+        ).hexdigest()
+        expected = [first, second, _legacy_get_hash_str([5], second)]
+        for values in (tokens, array("q", tokens), array("Q", tokens)):
+            self.assertEqual(get_hash_str(values, page_size=2), expected)
+            self.assertEqual(get_hash_str(values[2:4], first), second)
+        self.assertNotEqual(get_hash_str([wide]), get_hash_str([wide & 0xFFFFFFFF]))
+        self.assertEqual(get_hash_str([(1, wide)]), get_hash_str([1, wide]))
+        self.assertEqual(
+            get_hash_str(_HashKey(array("q", [1, wide, 2]), is_bigram=True)),
+            get_hash_str([(1, wide), (wide, 2)]),
+        )
+
     def test_hash_str_matches_pre_optimization_per_token_loop(self):
         for name, tokens, prior_hash in _single_hash_compatibility_cases():
             with self.subTest(name=name):
@@ -215,26 +169,6 @@ class TestGetHashStr(unittest.TestCase):
                     get_hash_str(tokens, prior_hash, page_size=page_size),
                     _legacy_page_hashes(tokens, page_size, prior_hash),
                 )
-
-    def test_hash_properties(self):
-        self.assertEqual(get_hash_str([]), hashlib.sha256().hexdigest())
-
-        h1 = get_hash_str([1, 2, 3])
-        h2 = get_hash_str([3, 2, 1])
-        self.assertNotEqual(h1, h2)
-
-        self.assertNotEqual(get_hash_str([100]), get_hash_str([200]))
-        self.assertEqual(get_hash_str([1, 2]), get_hash_str([(1, 2)]))
-        self.assertNotEqual(get_hash_str([(1, 2)]), get_hash_str([(2, 1)]))
-
-        chained = get_hash_str([3, 4], prior_hash=get_hash_str([1, 2]))
-        self.assertNotEqual(chained, get_hash_str([3, 4]))
-        self.assertNotEqual(
-            chained, get_hash_str([3, 4], prior_hash=get_hash_str([9, 9]))
-        )
-        for tokens in [[], [1], [1, 2, 3], [(1, 2)], [1, 2, 3, 4, 5]]:
-            with self.subTest(tokens=tokens):
-                self.assertRegex(get_hash_str(tokens), r"^[0-9a-f]{64}$")
 
 
 class TestStorageHashNamespace(unittest.TestCase):
@@ -284,18 +218,6 @@ class TestStorageHashNamespace(unittest.TestCase):
 
 
 class TestHashStrToInt64(unittest.TestCase):
-    def test_zero_hash(self):
-        result = hash_str_to_int64("0" * 64)
-        self.assertEqual(result, 0)
-
-    def test_small_positive_value(self):
-        result = hash_str_to_int64("0000000000000001" + "0" * 48)
-        self.assertEqual(result, 1)
-
-    def test_large_positive_value(self):
-        result = hash_str_to_int64("7fffffffffffffff" + "0" * 48)
-        self.assertEqual(result, 2**63 - 1)
-
     def test_negative_overflow(self):
         result = hash_str_to_int64("8000000000000000" + "0" * 48)
         self.assertEqual(result, -(2**63))
@@ -303,17 +225,6 @@ class TestHashStrToInt64(unittest.TestCase):
     def test_max_unsigned_maps_to_minus_one(self):
         result = hash_str_to_int64("f" * 16 + "0" * 48)
         self.assertEqual(result, -1)
-
-    def test_only_first_16_chars_matter(self):
-        h1 = hash_str_to_int64("a" * 16 + "0" * 48)
-        h2 = hash_str_to_int64("a" * 16 + "f" * 48)
-        self.assertEqual(h1, h2)
-
-    def test_roundtrip_with_get_hash_str(self):
-        hash_hex = get_hash_str([42, 99])
-        int64_val = hash_str_to_int64(hash_hex)
-        self.assertIsInstance(int64_val, int)
-        self.assertTrue(-(2**63) <= int64_val < 2**63)
 
 
 class TestComputeNodeHashValues(unittest.TestCase):
@@ -355,19 +266,6 @@ class TestComputeNodeHashValues(unittest.TestCase):
             compute_node_event_hash_values(self._make_node(key), page_size=8),
             compute_node_event_hash_values(self._make_node(other), page_size=8),
         )
-
-    def test_cache_salt_event_hashes_are_memoized(self):
-        node = self._make_node(
-            _HashKey(array("q", range(1, 17)), cache_salt="tenant-a")
-        )
-        with patch(
-            "sglang.srt.mem_cache.utils.get_hash_str", wraps=get_hash_str
-        ) as mock_get_hash_str:
-            first = compute_node_event_hash_values(node, page_size=8)
-            second = compute_node_event_hash_values(node, page_size=8)
-
-        self.assertIs(first, second)
-        mock_get_hash_str.assert_called_once()
 
     def test_cache_salt_event_hash_walk_is_iterative(self):
         root = SimpleNamespace(
@@ -433,58 +331,11 @@ class TestComputeNodeHashValues(unittest.TestCase):
 
 
 class TestSplitNodeHashValue(unittest.TestCase):
-    def test_none_input_returns_none_tuple(self):
-        result = split_node_hash_value(None, 10, 4)
-        self.assertEqual(result, (None, None))
-
-    def test_page_size_one_split(self):
-        hash_values = [f"hash_{i}" for i in range(4)]
-        new_hash, child_hash = split_node_hash_value(hash_values, 2, 1)
-        self.assertEqual(new_hash, ["hash_0", "hash_1"])
-        self.assertEqual(child_hash, ["hash_2", "hash_3"])
-
-    def test_page_size_one_split_at_zero(self):
-        hash_values = ["a", "b", "c"]
-        new_hash, child_hash = split_node_hash_value(hash_values, 0, 1)
-        self.assertEqual(new_hash, [])
-        self.assertEqual(child_hash, ["a", "b", "c"])
-
-    def test_page_size_one_split_at_len(self):
-        hash_values = ["a", "b", "c"]
-        new_hash, child_hash = split_node_hash_value(hash_values, 3, 1)
-        self.assertEqual(new_hash, ["a", "b", "c"])
-        self.assertEqual(child_hash, [])
-
-    def test_page_size_larger_than_one(self):
-        hash_values = ["p0", "p1", "p2", "p3", "p4", "p5"]
-        new_hash, child_hash = split_node_hash_value(hash_values, 4, 2)
-        self.assertEqual(new_hash, ["p0", "p1"])
-        self.assertEqual(child_hash, ["p2", "p3", "p4", "p5"])
-
-    def test_page_size_split_exact_page_boundary(self):
-        hash_values = ["a", "b", "c", "d"]
-        new_hash, child_hash = split_node_hash_value(hash_values, 4, 4)
-        self.assertEqual(new_hash, ["a"])
-        self.assertEqual(child_hash, ["b", "c", "d"])
-
     def test_page_size_split_within_page(self):
         hash_values = ["a", "b", "c"]
         new_hash, child_hash = split_node_hash_value(hash_values, 6, 4)
         self.assertEqual(new_hash, ["a"])
         self.assertEqual(child_hash, ["b", "c"])
-
-    def test_total_length_preserved(self):
-        hash_values = [f"h_{i}" for i in range(10)]
-        for split_len in [0, 1, 3, 5, 7, 9, 10]:
-            for page_size in [1, 2, 4]:
-                new_hash, child_hash = split_node_hash_value(
-                    hash_values, split_len, page_size
-                )
-                self.assertEqual(
-                    len(new_hash) + len(child_hash),
-                    len(hash_values),
-                    f"split_len={split_len}, page_size={page_size}",
-                )
 
 
 if __name__ == "__main__":

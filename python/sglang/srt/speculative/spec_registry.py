@@ -4,12 +4,13 @@ should use that classmethod API; do not import from this module directly.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import TYPE_CHECKING, Callable, Dict, Optional, Type
 
 import torch
 
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.model_override_base import resolving_view
 
 if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
@@ -90,6 +91,12 @@ class CustomSpecAlgo:
     def is_dflash_family(self) -> bool:
         return False
 
+    def is_dfly(self) -> bool:
+        return False
+
+    def uses_block_verify(self) -> bool:
+        return False
+
     def is_standalone(self) -> bool:
         return False
 
@@ -103,17 +110,79 @@ class CustomSpecAlgo:
         # Whether target EXTEND has no later speculative shared-buffer reader.
         return False
 
+    def supports_decode_radix_cache(self) -> bool:
+        # Opt in once the draft's KV is known to stay inside the target pool.
+        return False
+
     def supports_ragged_verify(self) -> bool:
         return False
 
-    def supports_grammar_overlap(self) -> bool:
-        # Whether the worker advances the grammar FSM inside verify() (via the
-        # scheduler's grammar barrier), letting spec + grammar decode overlap.
+    def supports_sampling_barrier(self) -> bool:
         return False
 
     def has_draft_kv(self) -> bool:
         # Conservative default: the larger KV reserve.
         return True
+
+    def carries_draft_hidden_states(self) -> bool:
+        return False
+
+    def has_draft_model(self) -> bool:
+        """Whether this algorithm's worker builds a draft model runner.
+
+        Default: a draft model path is set, or a trait says the worker builds a
+        draft (EAGLE, EAGLE3, frozen-KV MTP, STANDALONE, DFlash, DSpark, which
+        may use the target's checkpoint). Override when that is wrong.
+        """
+        from sglang.srt.runtime_context import get_spec as get_spec_config
+
+        return get_spec_config().speculative_draft_model_path is not None or (
+            self.is_eagle()
+            or self.is_eagle3()
+            or self.is_frozen_kv_mtp()
+            or self.is_standalone()
+            or self.is_dflash()
+            or self.is_dspark()
+            or self.is_dflash_family()
+        )
+
+    def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
+        """(own runner, own all-to-all): whether this algorithm's worker builds
+        its draft with the draft's own MoE runner and all-to-all backend.
+
+        The draft's MoE choices and shared-expert layout are resolved from this
+        answer, and a draft built in ``draft_model_scope()`` (or its runner's
+        model scope) builds with them. Default: the EAGLE-family rule applied to
+        this class's ``is_*()`` answers; override for a worker that builds
+        otherwise.
+        """
+        from sglang.srt.speculative.spec_info import eagle_family_draft_moe_backends
+
+        return eagle_family_draft_moe_backends(self)
+
+    def need_topk(self) -> bool:
+        return False
+
+    def create_future_map(
+        self,
+        device: torch.device,
+        req_to_token_pool,
+        needs_cpu_seq_lens: bool = True,
+        needs_confidence_relay: bool = False,
+    ) -> FutureMap:
+        from sglang.srt.managers.overlap_utils import FutureMap
+
+        return FutureMap(
+            device,
+            self,
+            req_to_token_pool,
+            needs_cpu_seq_lens,
+            needs_confidence_relay,
+        )
+
+    def get_platform_worker_cls(self) -> Optional[type]:
+        # The registered factory already names the plugin's worker class.
+        return None
 
     def handle_server_args(self, server_args: ServerArgs) -> None:
         pass
@@ -127,7 +196,7 @@ class CustomSpecAlgo:
         runtime states never exceed their startup width. Overrides must not
         return less than ``server_args.speculative_num_draft_tokens``.
         """
-        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang.srt.arg_groups.model_override_base import resolving_view
 
         return resolving_view(server_args).speculative_num_draft_tokens
 
@@ -201,11 +270,10 @@ def _assert_custom_spec_algo_conforms(spec_class: Type[CustomSpecAlgo]) -> None:
     duck-typing contract.
 
     ``from_string`` returns either type and callers dispatch on the shared
-    ``is_*()`` / ``supports_*()`` interface without isinstance checks, so every
-    such method on the enum must also exist on the registered spec class —
-    otherwise a plugin-registered algo hits ``AttributeError`` at a call site
-    (this is how ``is_some`` / ``is_frozen_kv_mtp`` silently went missing). New
-    predicates are covered automatically; no second list to maintain.
+    interface without isinstance checks, so every public method on the enum
+    must also exist on the registered spec class; otherwise a plugin-registered
+    algo hits ``AttributeError`` at a call site. New methods are covered
+    automatically; no second list to maintain.
 
     Called from ``register_algorithm`` rather than at import time because
     ``spec_info`` imports this module, so ``SpeculativeAlgorithm`` does not yet
@@ -217,10 +285,12 @@ def _assert_custom_spec_algo_conforms(spec_class: Type[CustomSpecAlgo]) -> None:
     # empty interface and turn this guard into a silent no-op.
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
+    # Plain functions only: the classmethods (from_string, register) are not
+    # part of the per-algorithm surface.
     interface = {
         name
-        for name in vars(SpeculativeAlgorithm)
-        if name.startswith(("is_", "supports_"))
+        for name, member in vars(SpeculativeAlgorithm).items()
+        if inspect.isfunction(member) and not name.startswith("_")
     }
     missing = sorted(interface - set(dir(spec_class)))
     if missing:

@@ -69,12 +69,12 @@ class C_SglangPrefillAdderHook(BaseHook):
 
         def wrapped_add_one_req(self, *args, **kwargs):
             req = get_obj_from_args(
-                "sglang.srt.managers.schedule_batch.Req",
+                "sglang.srt.managers.req.Req",
                 *args,
                 **kwargs,
             )
             req_infos = request_stats_manager.get_req_stats(req.rid)
-            req_infos.before_adder_device_hit_len = len(req.prefix_indices)
+            req_infos.before_adder_device_hit_len = req.prefix_len
             req_infos.final_host_hit_len = req.host_hit_length
 
             return original_add_one_req(self, *args, **kwargs)
@@ -393,7 +393,14 @@ class C_SchedulerHook(BaseHook):
                     next_created_time = (
                         C_SchedulerHook.REQ_DISPATCHER.next_req_from_future_ts()
                     )
-                    StateManager.set_global_clock(next_created_time + 1e-6)
+                    # Host work can consume the idle gap; do not charge it again after the jump.
+                    last_real_time = StateManager.get_last_real_time_ts()
+                    if last_real_time:
+                        StateManager.step_global_clock(max(now - last_real_time, 0.0))
+                    StateManager.set_global_clock(
+                        max(StateManager.get_global_clock(), next_created_time + 1e-6)
+                    )
+                    StateManager.set_last_real_time_ts(now)
             logger.debug(
                 f"Get new batch prefill: global iteration={StateManager.get_iteration()}, "
                 f"new batch={new_batch.batch_size() if new_batch is not None else 0}, "
@@ -406,12 +413,12 @@ class C_SchedulerHook(BaseHook):
             original_prefetch_kvcache(self, *args, **kwargs)
 
             req = get_obj_from_args(
-                "sglang.srt.managers.schedule_batch.Req",
+                "sglang.srt.managers.req.Req",
                 *args,
                 **kwargs,
             )
             req_stats = request_stats_manager.get_req_stats(req.rid)
-            req_stats.recv_device_hit_len = len(req.prefix_indices)
+            req_stats.recv_device_hit_len = req.prefix_len
             req_stats.recv_host_hit_len = req.host_hit_length
 
         def wrapped_run_batch(self, *args, **kwargs):
@@ -427,13 +434,11 @@ class C_SchedulerHook(BaseHook):
                     for req in batch.reqs:
                         extend_length = getattr(req, "extend_input_len", None)
                         if extend_length is None:
-                            # The range API represents extend tokens as a half-open interval.
-                            extend_length = req.extend_range.length
+                            extend_length = req.extend_len
                         simulation_batch.reqs.append(
                             ScheduleRequest(
                                 extend_length=extend_length,
-                                past_kv_length=len(req.prefix_indices)
-                                + len(req.output_ids),
+                                past_kv_length=req.prefix_len + len(req.output_ids),
                             )
                         )
                 elif batch.forward_mode.is_decode():
@@ -441,8 +446,7 @@ class C_SchedulerHook(BaseHook):
                         simulation_batch.reqs.append(
                             ScheduleRequest(
                                 extend_length=1,
-                                past_kv_length=len(req.prefix_indices)
-                                + len(req.output_ids),
+                                past_kv_length=req.prefix_len + len(req.output_ids),
                             )
                         )
 
