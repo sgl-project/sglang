@@ -112,6 +112,13 @@ class TestLayerNormSPGating(CustomTestCase):
                 )
                 self.assertEqual(gather.called, gathered)
 
+    def test_runs_sp_honors_the_model_token_threshold(self):
+        """A model threshold (flags.sp.min_tokens) keeps smaller extends
+        replicated and takes precedence over --layernorm-sp-min-tokens."""
+        with get_flags().sp.override(enabled=True, min_tokens=4096):
+            self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND, 4095))
+            self.assertTrue(layernorm_sp.runs_sp(ForwardMode.EXTEND, 4096))
+
     def test_runs_sp_ignores_the_active_flag(self):
         """Regression: the exit gather must not key off ``sp_active``.
 
@@ -203,6 +210,54 @@ class TestLayerNormSPValidation(CustomTestCase):
         validate_layernorm_sp_min_tokens(
             min_tokens=1000, prefill_backend=Backend.DISABLED, prefill_bs=[512, 1280]
         )  # must not raise
+
+
+class TestPushCommSizing(CustomTestCase):
+    def _rows(self, chunked, max_prefill, buckets):
+        schedule = SimpleNamespace(
+            chunked_prefill_size=chunked, max_prefill_tokens=max_prefill
+        )
+        exec_bag = SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(prefill=SimpleNamespace(bs=buckets))
+            )
+        )
+        with (
+            patch.object(layernorm_sp, "get_schedule", return_value=schedule),
+            patch.object(layernorm_sp, "get_exec", return_value=exec_bag),
+        ):
+            return layernorm_sp._max_extend_rows()
+
+    def test_chunk_rounds_up_to_its_prefill_bucket(self):
+        self.assertEqual(self._rows(6000, 16384, [4096, 8192, 16384]), 8192)
+        self.assertEqual(self._rows(8192, 16384, [4096, 8192, 16384]), 8192)
+
+    def test_unchunked_uses_max_prefill_tokens(self):
+        for chunked in (None, -1, 0):
+            self.assertEqual(self._rows(chunked, 16384, [4096, 8192]), 16384)
+
+    def test_without_prefill_graphs_uses_the_rows(self):
+        self.assertEqual(self._rows(6000, 16384, None), 6000)
+
+
+class TestPartialSinkUnderTorchCompile(CustomTestCase):
+    def setUp(self):
+        reset_context()
+
+    def test_take_partial_sink_traces_with_fullgraph(self):
+        @torch.compile(fullgraph=True, backend="eager", dynamic=False)
+        def stage(x):
+            return torch.add(x, x, out=layernorm_sp.take_partial_sink(x))
+
+        x = torch.ones(4, 8)
+        self.assertTrue(torch.equal(stage(x), x + x))
+
+        sink = torch.zeros(4, 8)
+        with get_forward().scoped(sp_partial_sink=sink):
+            out = stage(x)
+            self.assertIsNone(get_forward().sp_partial_sink)
+        self.assertEqual(out.data_ptr(), sink.data_ptr())
+        self.assertTrue(torch.equal(sink, x + x))
 
 
 class _Norm:
@@ -386,6 +441,71 @@ class TestSpRegionSteps(CustomTestCase):
             out = postprocess_output(communicator.output, hidden, residual, object())
             self.assertIs(out[0], hidden)
             self.assertIs(out[1], residual)
+
+
+def _m3_parallel(*, ep_ranks=(0, 1)):
+    return SimpleNamespace(
+        tp_size=2,
+        attn_tp_size=2,
+        attn_cp_size=1,
+        pp_size=1,
+        moe_dense_tp_size=2,
+        tp_group=SimpleNamespace(ranks=[0, 1]),
+        moe_ep_group=SimpleNamespace(ranks=list(ep_ranks)),
+    )
+
+
+def _m3_exec(a2a_backend):
+    return SimpleNamespace(
+        moe=SimpleNamespace(moe_a2a_backend=a2a_backend),
+        graph=SimpleNamespace(
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(backend=Backend.DISABLED, bs=[])
+            )
+        ),
+        comm=SimpleNamespace(
+            flashinfer_allreduce_fusion_backend=None,
+            enable_quant_communications=False,
+        ),
+    )
+
+
+class TestMiniMaxM3SpGate(CustomTestCase):
+    def _supported(self, a2a_backend, *, cuda=True, disagg_mode="null", **parallel):
+        with (
+            patch.object(
+                layernorm_sp, "get_parallel", return_value=_m3_parallel(**parallel)
+            ),
+            patch.object(layernorm_sp, "get_exec", return_value=_m3_exec(a2a_backend)),
+            patch.object(layernorm_sp, "is_cuda", return_value=cuda),
+            patch.object(
+                layernorm_sp,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode=disagg_mode),
+            ),
+        ):
+            return layernorm_sp._minimax_m3_sp_supported()
+
+    def test_pd_decode_server_is_rejected(self):
+        self.assertFalse(self._supported("none", disagg_mode="decode"))
+        self.assertTrue(self._supported("none", disagg_mode="prefill"))
+
+    def test_tp_moe_is_supported(self):
+        self.assertTrue(self._supported("none"))
+
+    def test_megamoe_over_the_tp_ranks_is_supported(self):
+        self.assertTrue(self._supported("megamoe"))
+
+    def test_megamoe_over_other_ranks_is_rejected(self):
+        self.assertFalse(self._supported("megamoe", ep_ranks=(0, 1, 2, 3)))
+
+    def test_an_a2a_backend_is_rejected_before_the_moe_flags_are_seeded(self):
+        """SP must not turn on for an a2a MoE it cannot serve just because the
+        MoE runtime flags, seeded later in startup, still read as "none"."""
+        self.assertFalse(self._supported("deepep"))
+
+    def test_non_cuda_devices_are_rejected(self):
+        self.assertFalse(self._supported("none", cuda=False))
 
 
 if __name__ == "__main__":

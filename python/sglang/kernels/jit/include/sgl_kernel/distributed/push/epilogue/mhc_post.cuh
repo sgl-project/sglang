@@ -1,8 +1,7 @@
 #pragma once
 
-#include <sgl_kernel/warp.cuh>
-
 #include <sgl_kernel/distributed/push/epilogue/common.cuh>
+#include <sgl_kernel/distributed/push/epilogue/mxfp8.cuh>
 
 #include <type_traits>
 
@@ -26,9 +25,7 @@ struct MHCPost {
   template <uint32_t kClusterSize, uint32_t kNumWarps>
   using Smem = std::conditional_t<kNorm, ClusterRowSum<kClusterSize, kNumWarps, 1>, NoSmem>;
   static constexpr uint32_t kRowVecs = kHiddenSize / 8;
-  static constexpr uint32_t kScaleWords = kHiddenSize / 32 * 128 / 4;  // u32 words of the scale tile
   static_assert(!kQuant || kNorm, "the quantized row is the normalized one");
-  static_assert(!kQuant || kHiddenSize % 128 == 0, "a scale word holds 4 groups of 32 values");
 
   struct Params {
     bf16_t* out;                // [rows, kHiddenSize]
@@ -48,7 +45,7 @@ struct MHCPost {
   SGL_DEVICE MHCPost(const Params& p, uint32_t row, uint32_t col, uint32_t vid)
       : m_params(p), m_row(row), m_col(col), m_vid(vid) {
     load_inputs();
-    if constexpr (kQuant) zero_scale_padding();
+    if constexpr (kQuant) Mxfp8Rows<kHiddenSize>::zero_padding(p.scales, p.num_tokens, row, col);
   }
 
   template <typename SmemT>
@@ -93,7 +90,9 @@ struct MHCPost {
       }
       const auto normed = smem.rms_norm(y, m_norm_weight, m_params.eps, 1.0f / kHiddenSize);
       normed.store(assume_global(m_params.normalized), m_vid);
-      if constexpr (kQuant) quantize(normed);
+      if constexpr (kQuant) {
+        Mxfp8Rows<kHiddenSize>::quantize(normed, m_params.quantized, m_params.scales, m_row, m_col);
+      }
     }
   }
 
@@ -172,16 +171,6 @@ struct MHCPost {
   }
 
  private:
-  /// Zeroes the scale words of the tile's padding rows; a word holds one row's scales of 4 groups, so these words
-  /// are disjoint from the bytes `store` writes.
-  SGL_DEVICE void zero_scale_padding() const {
-    const auto scales = reinterpret_cast<uint32_t*>(assume_global(m_params.scales));
-    for (uint32_t w = m_row * kRowVecs + m_col; w < kScaleWords; w += m_params.num_tokens * kRowVecs) {
-      const uint32_t swizzled = w % 128;
-      if (swizzled / 4 + (swizzled % 4) * 32 >= m_params.num_tokens) scales[w] = 0;
-    }
-  }
-
   SGL_DEVICE void load_inputs() {
 #pragma unroll
     for (uint32_t s = 0; s < kNumStreams; ++s) {
@@ -192,35 +181,6 @@ struct MHCPost {
     if constexpr (kNorm) {
       m_pre.load(assume_global(m_params.pre), m_row);
       m_norm_weight.load(assume_global(m_params.norm_weight), m_col);
-    }
-  }
-
-  /// fp8 e4m3 codes of one vector and, from the first of the 4 threads of a 32-value group, its ue8m0 scale.
-  SGL_DEVICE void quantize(const Vec& value) const {
-    fp32x2_t v[kVecPairs<bf16_t>];
-    float amax = 0.0f;
-#pragma unroll
-    for (uint32_t j = 0; j < kVecPairs<bf16_t>; ++j) {
-      v[j] = cast<fp32x2_t>(value[j]);
-      amax = fmaxf(amax, fmaxf(fabsf(v[j].x), fabsf(v[j].y)));
-    }
-    amax = warp::reduce_max</*kStart=*/1, /*kFinish=*/4>(amax);
-    const float normalized = amax * (1.0f / 448.0f);
-    const uint32_t bits = __float_as_uint(normalized);
-    const uint32_t exponent = (bits >> 23) & 255;
-    const uint32_t mantissa = bits & 0x7fffff;
-    const bool bump = mantissa != 0 && !(exponent == 0 && mantissa <= 0x400000);
-    const uint32_t sf = normalized <= 0 ? 0 : min(exponent + uint32_t(bump), 254u);
-    const float inv_scale = __uint_as_float(sf == 0 ? 0 : (254 - sf) << 23);
-    AlignedVector<fp8x2_e4m3_t, kVecPairs<bf16_t>> q;
-#pragma unroll
-    for (uint32_t j = 0; j < kVecPairs<bf16_t>; ++j) {
-      q[j] = to_fp8_e4m3(fp32x2_t{v[j].x * inv_scale, v[j].y * inv_scale});
-    }
-    q.store(assume_global(m_params.quantized), m_vid);
-    if (m_col % 4 == 0) {
-      const uint32_t g = m_col / 4;
-      m_params.scales[(g / 4) * 512 + ((m_row % 32) * 4 + (m_row / 32) % 4) * 4 + g % 4] = sf;
     }
   }
 

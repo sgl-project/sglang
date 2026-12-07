@@ -28,6 +28,7 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
 )
+from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
@@ -46,11 +47,20 @@ class CustomAllReduceFusion:
     decode and target-verify rows that fit the registered plane.
     ``defers_finalize``: the layer's MoE can hand off its finalize.
     ``final_norm_eps``: set by install_terminal_finalize when the model's final
-    norm takes a handoff, so the last layer may defer too."""
+    norm takes a handoff, so the last layer may defer too.
+    ``attn_input_mxfp8``: the attention input it reads is handed over as
+    Mxfp8SwizzledInput instead of bf16."""
 
-    def __init__(self, *, hidden_size: int, defers_finalize: bool) -> None:
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        defers_finalize: bool,
+        attn_input_mxfp8: bool = False,
+    ) -> None:
         self.hidden_size = int(hidden_size)
         self.defers_finalize = defers_finalize
+        self.attn_input_mxfp8 = attn_input_mxfp8
         self.final_norm_eps: Optional[float] = None
 
     def attn_input_fusions(self, plan) -> tuple:
@@ -113,6 +123,15 @@ class CustomAllReduceFusion:
             return None
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
+        if self.attn_input_mxfp8:
+            return _as_mxfp8_input(
+                *ar_fusion.moe_finalize_all_reduce_residual_norm_mxfp8(
+                    **self._finalize_args(owed),
+                    residual=residual,
+                    norm_weight=gamma,
+                    eps=plan.norm.variance_epsilon,
+                )
+            )
         return self._run_finalize(owed, residual, gamma, plan.norm.variance_epsilon)
 
     def _all_reduce_add_norm(
@@ -132,13 +151,19 @@ class CustomAllReduceFusion:
             return None
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
-        return ar_fusion.all_reduce_residual_norm(
+        run = (
+            ar_fusion.all_reduce_residual_norm_mxfp8
+            if self.attn_input_mxfp8
+            else ar_fusion.all_reduce_residual_norm
+        )
+        out = run(
             world_size=get_parallel().tp_size,
             partial=owed.partial,
             residual=residual,
             norm_weight=gamma,
             eps=plan.norm.variance_epsilon,
         )
+        return _as_mxfp8_input(*out) if self.attn_input_mxfp8 else out
 
     def _ffn_input_add_norm(self, plan, hidden_states, residual, forward_batch):
         gamma = _bf16_norm_gamma(plan.norm)
@@ -158,13 +183,19 @@ class CustomAllReduceFusion:
             eps=plan.norm.variance_epsilon,
         )
 
-    def _run_finalize(self, handoff, residual, gamma, eps):
-        return ar_fusion.moe_finalize_all_reduce_residual_norm(
+    @staticmethod
+    def _finalize_args(handoff: MoeDeferredFinalize) -> dict:
+        return dict(
             world_size=get_parallel().tp_size,
             gemm2_out=handoff.routed_output,
             expanded_idx_to_permuted_idx=handoff.permuted_indices.reshape(-1),
             expert_weights=handoff.expert_weights,
             shared_output=handoff.gated_shared_output,
+        )
+
+    def _run_finalize(self, handoff, residual, gamma, eps):
+        return ar_fusion.moe_finalize_all_reduce_residual_norm(
+            **self._finalize_args(handoff),
             residual=residual,
             norm_weight=gamma,
             eps=eps,
@@ -188,6 +219,10 @@ class CustomAllReduceFusion:
             and TokenAxis.ATTN_TP not in plan.fused_input_rows(forward_batch).sharded
             and can_fuse_all_reduce(m, self.hidden_size)
         )
+
+
+def _as_mxfp8_input(quantized, scales, residual_out):
+    return Mxfp8SwizzledInput(quantized, scales), residual_out
 
 
 def install_terminal_finalize(

@@ -87,6 +87,15 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="layernorm.gemma_fused_add_rmsnorm_mxfp8",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.layernorm.fused_add_rmsnorm_mxfp8:gemma_fused_add_rmsnorm_mxfp8",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
+    )
+)
+
 # One dispatcher: the generic two-launch kernels, or the SM90 single-pass kernels
 # (hy4_ihc_single_pass) when the caller passes single_pass=True.
 register_kernel(

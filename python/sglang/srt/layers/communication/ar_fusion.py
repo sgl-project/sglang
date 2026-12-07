@@ -149,6 +149,89 @@ def moe_finalize_all_reduce_residual_norm(
     )
 
 
+# The residual + RMSNorm epilogue with the normalized rows only as MXFP8, for an
+# MXFP8 attention input (MiniMax M3.1).
+
+
+def _mxfp8_fake(residual):
+    q, s = fused_all_reduce.push.mxfp8_empty(*residual.shape, residual.device)
+    return q, s, torch.empty_like(residual)
+
+
+def _residual_norm_mxfp8_fake(world_size, partial, residual, norm_weight, eps):
+    return _mxfp8_fake(residual)
+
+
+def _moe_residual_norm_mxfp8_fake(
+    world_size,
+    gemm2_out,
+    expanded_idx_to_permuted_idx,
+    expert_weights,
+    shared_output,
+    residual,
+    norm_weight,
+    eps,
+):
+    return _mxfp8_fake(residual)
+
+
+@register_custom_op(
+    op_name="push_all_reduce_residual_norm_mxfp8",
+    fake_impl=_residual_norm_mxfp8_fake,
+)
+def all_reduce_residual_norm_mxfp8(
+    world_size: int,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(quantized, scales, r)``: :func:`all_reduce_residual_norm` with
+    ``rmsnorm(r)`` as MXFP8 (``fused_all_reduce.push.mxfp8_empty``)."""
+    num_tokens, hidden_size = partial.shape
+    return fused_all_reduce.push.all_reduce_residual_norm_mxfp8(
+        _COMMS.get(world_size),
+        partial,
+        residual,
+        norm_weight,
+        eps,
+        cluster_size=get_cluster_size(hidden_size),
+        two_shot=_two_shot(world_size, num_tokens),
+        residual_out=torch.empty_like(residual),
+    )
+
+
+@register_custom_op(
+    op_name="push_moe_finalize_all_reduce_residual_norm_mxfp8",
+    fake_impl=_moe_residual_norm_mxfp8_fake,
+)
+def moe_finalize_all_reduce_residual_norm_mxfp8(
+    world_size: int,
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    expert_weights: torch.Tensor,
+    shared_output: Optional[torch.Tensor],
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`moe_finalize_all_reduce_residual_norm` with the normed rows as MXFP8."""
+    num_tokens, hidden_size = residual.shape
+    return fused_all_reduce.push.moe_finalize_all_reduce_residual_norm_mxfp8(
+        _COMMS.get(world_size),
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        shared_output,
+        residual,
+        norm_weight,
+        eps,
+        cluster_size=get_cluster_size(hidden_size),
+        two_shot=_two_shot(world_size, num_tokens),
+        residual_out=torch.empty_like(residual),
+    )
+
+
 # mHC post-mix epilogue (DeepSeek V4, HC = 4); residual is [T, 4, H]
 
 
