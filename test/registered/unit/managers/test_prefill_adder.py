@@ -1,4 +1,5 @@
 import itertools
+import random
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -222,6 +223,7 @@ class TestPrefillAdder(CustomTestCase):
         running_batch=None,
         max_num_reqs=1,
         windows=True,
+        new_token_ratio=1.0,
     ):
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.sliding_window_size = 8
@@ -257,6 +259,7 @@ class TestPrefillAdder(CustomTestCase):
             rem_chunk_tokens=16,
             num_mixed_decode_tokens=num_mixed_decode_tokens,
             token_to_kv_pool_allocator=allocator,
+            new_token_ratio=new_token_ratio,
         )
 
     def create_shared_req(self, rid, max_new_tokens=4):
@@ -898,14 +901,19 @@ class TestPrefillAdder(CustomTestCase):
         )  # 50 + 75 + 100 + 125 + 125 - 100 = 375
         running_batch.release_req.assert_called_once()
 
-    def _shared_preemption_adder(self, victims, *, total_bytes=2048, windows=True):
+    def _shared_preemption_adder(
+        self, victims, *, total_bytes=2048, windows=True, new_token_ratio=1.0
+    ):
         """A unified-pool adder whose running ``victims`` reserve their decode
         headroom in the shared arena. Their release is a mock: these tests
         are about which requests preemption releases, not what that frees."""
         self.scheduling_order(schedule_low_priority_values_first=False)
         running_batch = self.create_running_batch(victims)
         adder = self.create_shared_adder(
-            running_batch=running_batch, total_bytes=total_bytes, windows=windows
+            running_batch=running_batch,
+            total_bytes=total_bytes,
+            windows=windows,
+            new_token_ratio=new_token_ratio,
         )
         return adder, running_batch
 
@@ -1042,6 +1050,7 @@ class TestPrefillAdder(CustomTestCase):
                 adder.memory_budget.ignore_eos_decode_fits = (
                     lambda req_states, **kwargs: len(req_states) == 1
                 )
+                adder._released_decode_may_fit = lambda *args: True
                 new_req = self.create_shared_req("new")
                 new_req.priority = 5
                 new_req.sampling_params.ignore_eos = True
@@ -1076,6 +1085,7 @@ class TestPrefillAdder(CustomTestCase):
         adder.memory_budget.ignore_eos_decode_fits = lambda req_states, **kwargs: (
             len(req_states) == 2
         )
+        adder._released_decode_may_fit = lambda *args: True
         new_req = self.create_shared_req("new")
         new_req.priority = 5
         new_req.sampling_params.ignore_eos = True
@@ -1109,6 +1119,7 @@ class TestPrefillAdder(CustomTestCase):
         budget.ignore_eos_decode_fits = lambda req_states, **kwargs: (
             shown.append(list(req_states)) or False
         )
+        adder._released_decode_may_fit = lambda *args: True
         new_req = self.create_shared_req("new")
         new_req.priority = num_running + 5
         new_req.sampling_params.ignore_eos = True
@@ -1135,11 +1146,144 @@ class TestPrefillAdder(CustomTestCase):
         running_batch.release_req.assert_not_called()
         self.assertEqual(shown, expected)
         self.assertEqual(len(sorts), 1)
-        # Each running request once, and the new request once per count.
-        self.assertEqual(len(state_reads), 2 * num_running)
+        # Each running request once, and the new request once for the index
+        # and once per exact check.
+        self.assertEqual(len(state_reads), 2 * num_running + 1)
         self.assertEqual(sum(released), num_running)
         self.assertEqual(budget._released_units, {})
         self.assertEqual(adder._leaving, frozenset())
+
+    def test_decode_peak_updates_bound_a_fresh_scan(self):
+        """Every maintained bound stays at or above the exact expression, so
+        an upper-bound refusal can never prune a feasible victim count."""
+        rng = random.Random(0)
+        reserve = 8
+        for n in (1, 2, 7, 32, 100):
+            states = sorted(
+                ((rng.random() * 1000, rng.randrange(1000)), key)
+                for key in range(n)
+            )
+            order = list(range(n))
+            rng.shuffle(order)
+            peak = schedule_policy._DecodePeak(states, reserve)
+            active = list(states)
+            for key in order:
+                freed = 0
+                expected = 0.0
+                for i, (state, _) in enumerate(active):
+                    expected = max(
+                        expected,
+                        (state[0] + reserve) * (len(active) - i) - freed,
+                    )
+                    freed += state[1]
+                self.assertGreaterEqual(peak.peak, expected)
+                peak.remove(key)
+                active = [item for item in active if item[1] != key]
+
+    def test_an_unsuccessful_ignore_eos_search_prunes_the_decode_scan(self):
+        """The real budget rejects this population at every victim count.
+        Incremental upper bounds must prove most counts infeasible instead of
+        filtering and scanning all surviving decode states for each one."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        num_running = 128
+        running = [
+            self.create_mock_req(
+                f"r{i}", priority=i, max_new_tokens=16384, output_len=64
+            )
+            for i in range(num_running)
+        ]
+        for req in running:
+            req.origin_input_ids = list(range(448))
+        self.mock_tree_cache.disable = True
+        adder, _ = self._shared_preemption_adder(
+            running,
+            total_bytes=131072 * 32,
+            windows=False,
+            new_token_ratio=0.098,
+        )
+        adder.rem_chunk_tokens = None
+        new_req = self.create_shared_req("new", max_new_tokens=98304)
+        new_req.priority = num_running + 1
+        new_req.sampling_params.ignore_eos = True
+        new_req.origin_input_ids = list(range(128))
+        new_req.full_untruncated_fill_ids = list(range(128))
+        exact = adder.memory_budget.ignore_eos_decode_fits
+        exact_calls = []
+        adder.memory_budget.ignore_eos_decode_fits = (
+            lambda states, **kwargs: exact_calls.append(1)
+            or exact(states, **kwargs)
+        )
+
+        self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
+        self.assertLess(len(exact_calls), 4)
+
+    def test_preemption_commits_the_chunk_approved_before_the_release(self):
+        """Extra KV freed by the real release must not make add_one_req choose
+        a larger chunk that the compute gate then rejects."""
+        running = [self.create_mock_req("low", priority=0, max_new_tokens=16)]
+        adder, _ = self._shared_preemption_adder(
+            running, total_bytes=1 << 20, windows=False
+        )
+        adder.rem_chunk_tokens = 384
+        new_req = self.create_shared_req("new")
+        new_req.priority = 5
+        new_req.origin_input_ids = list(range(448))
+        new_req.full_untruncated_fill_ids = list(range(448))
+        release = adder._release_victims
+
+        def release_and_offer_a_larger_chunk(victims, retirer):
+            release(victims, retirer)
+            adder.rem_chunk_tokens = 448
+
+        adder._release_victims = release_and_offer_a_larger_chunk
+        with patch.object(
+            adder,
+            "_check_prefill_tile_budget",
+            side_effect=lambda tokens: (
+                AddReqResult.OTHER if tokens > 384 else None
+            ),
+        ):
+            self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
+            self.assertEqual(adder._preempted_plan.admission.extend_len, 384)
+            adder.add_one_req(new_req, False, None)
+
+        self.assertEqual(adder.can_run_list, [new_req])
+        self.assertEqual(new_req.extend_end, 384)
+        self.assertIs(adder.new_chunked_req, new_req)
+
+    def test_preemption_finds_a_feasible_count_when_more_victims_do_not_fit(self):
+        """One victim selects a 384-token chunk that passes; two or three
+        select a 512-token chunk the compute gate rejects. The search cannot
+        assume that releasing more keeps admission true."""
+        running = [
+            self.create_mock_req(f"low{i}", priority=i, max_new_tokens=16)
+            for i in range(3)
+        ]
+        adder, _ = self._shared_preemption_adder(
+            running, total_bytes=1 << 20, windows=False
+        )
+        adder.rem_chunk_tokens = 512
+        new_req = self.create_shared_req("new")
+        new_req.priority = 10
+        new_req.origin_input_ids = list(range(512))
+        new_req.full_untruncated_fill_ids = list(range(512))
+        adder._check_prefill_budget = lambda *args, **kwargs: (
+            True,
+            384 if len(adder._leaving) == 1 else 512,
+        )
+        with patch.object(
+            adder,
+            "_check_prefill_tile_budget",
+            side_effect=lambda tokens: (
+                AddReqResult.OTHER if tokens > 384 else None
+            ),
+        ):
+            self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
+            self.assertEqual(adder.preempt_list, running[:1])
+            adder.add_one_req(new_req, False, None)
+
+        self.assertEqual(adder.can_run_list, [new_req])
+        self.assertEqual(new_req.extend_end, 384)
 
     def test_an_ignore_eos_search_adds_each_release_to_the_one_before(self):
         """The release a count is checked with is what `released_by` answers
@@ -1167,6 +1311,7 @@ class TestPrefillAdder(CustomTestCase):
             credited.append(release) or crediting_release(release)
         )
         budget.ignore_eos_decode_fits = lambda req_states, **kwargs: False
+        adder._released_decode_may_fit = lambda *args: True
 
         for min_victims in (0, 3):
             with self.subTest(min_victims=min_victims):
@@ -1298,6 +1443,7 @@ class TestPrefillAdder(CustomTestCase):
                 adder.memory_budget.ignore_eos_decode_fits = (
                     lambda req_states, **kwargs: len(req_states) == 1
                 )
+                adder._released_decode_may_fit = lambda *args: True
                 adder.mamba_chunk_grid, adder.strict_chunk_grid = grid, True
                 new_req = self.create_shared_req("new")
                 new_req.priority = 5

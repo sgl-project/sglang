@@ -1038,6 +1038,33 @@ class ChainPrefillBudget(PrefillBudget):
             bs = len(req_states) - i
             peak = max(peak, (tokens_left + reserve_tokens) * bs - tokens_freed)
             tokens_freed += tokens_occupied
+        return self.ignore_eos_peak_fits(
+            peak,
+            paged_input=paged_input,
+            reserve_tokens=reserve_tokens,
+            extend_input_len=extend_input_len,
+            max_new_tokens=max_new_tokens,
+            chunk_limit=chunk_limit,
+            state_slots=state_slots,
+            request_rows=request_rows,
+            cached_tokens=cached_tokens,
+        )
+
+    def ignore_eos_peak_fits(
+        self,
+        peak: float,
+        *,
+        paged_input: int,
+        reserve_tokens: int,
+        extend_input_len: int,
+        max_new_tokens: int,
+        chunk_limit: Optional[int],
+        state_slots: int,
+        request_rows: int = 0,
+        cached_tokens: int,
+    ) -> bool:
+        """Whether an already computed decode peak fits. Split from the scan
+        so preemption can prune a victim count with an upper bound on it."""
         request = self.request_demand(
             extend_input_len,
             max_new_tokens,

@@ -1,5 +1,7 @@
+import gc
 import itertools
 import unittest
+import weakref
 from array import array
 from functools import partial
 from types import SimpleNamespace
@@ -796,6 +798,31 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertFalse(s.full_table_may_admit(running_batch))
         self.assertEqual(asked, [])
         self.assertEqual(traversals, [0])
+
+    def test_the_full_table_index_does_not_own_departed_session_turns(self):
+        """A burst of waiting turns must not stay alive after they leave the
+        queue, and indexing them must preserve the queue's leave observer."""
+        s, running_batch, _ = self._full_shared_table(
+            [_waiting_req(0)], [_queued_req("r", 0)]
+        )
+        observed = []
+        s.waiting_queue.set_on_leave(lambda reqs: observed.extend(reqs))
+        turns = [_queued_req(f"turn{i}", 0) for i in range(100)]
+        for turn in turns:
+            turn.session = SimpleNamespace(streaming=True, session_id=turn.rid)
+        move(turns, s.waiting_queue)
+        self.assertFalse(s.full_table_may_admit(running_batch))
+        refs = [weakref.ref(turn) for turn in turns]
+        retirer = leaving_retirer()
+        for turn in turns:
+            retirer.abort(turn)
+        self.assertEqual(observed, turns)
+        observed.clear()
+        retirer.reset_mock()
+        list(s.waiting_queue)  # compact the departed entries
+        del turns, turn
+        gc.collect()
+        self.assertEqual([ref() for ref in refs], [None] * len(refs))
 
     def test_a_fixed_pool_preempts_for_a_full_batch_before_matching(self):
         """A fixed pool's adder preempts by token counts as soon as the batch

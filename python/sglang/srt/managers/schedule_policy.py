@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 import os
 import random
+import sys
 from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -1222,6 +1223,53 @@ def _priority_rank(req: Req) -> int:
     return _rank_of(req.priority)
 
 
+class _DecodePeak:
+    """An O(1) upper bound on the fixed-length decode peak as requests leave.
+
+    For every remaining stage, its batch is at most the total active count,
+    and its already-freed tokens are nonnegative, giving ``max_coeff * active``.
+    Independently, removing a request can only reduce a stage's batch or add
+    its occupied tokens to the freed prefix, giving ``initial_peak + freed``.
+    The smaller bound is conservative. A loose bound only costs an exact scan;
+    it can never change which victim count admission accepts.
+    """
+
+    def __init__(
+        self,
+        states: Sequence[Tuple[Tuple[float, int], int]],
+        reserve_tokens: int,
+    ):
+        self._index = {key: i for i, (_, key) in enumerate(states)}
+        self._occupied = [state[1] for state, _ in states]
+        coeff = [state[0] + reserve_tokens for state, _ in states]
+        n = len(states)
+        self._active = n
+        self._freed = 0
+        freed = 0
+        initial_peak = 0.0
+        for i, value in enumerate(coeff):
+            initial_peak = max(initial_peak, value * (n - i) - freed)
+            freed += self._occupied[i]
+        self._initial_peak = initial_peak
+        self._max_coeff = max(coeff, default=0.0)
+        scale = max(
+            1.0,
+            abs(initial_peak) + n * abs(self._max_coeff) + sum(self._occupied),
+        )
+        self._error = 8 * sys.float_info.epsilon * max(n, 1) * scale
+
+    @property
+    def peak(self) -> float:
+        bound = min(
+            self._max_coeff * self._active, self._initial_peak + self._freed
+        )
+        return max(0.0, bound) + self._error
+
+    def remove(self, key: int) -> None:
+        self._active -= 1
+        self._freed += self._occupied[self._index[key]]
+
+
 class FullTableWaiters:
     """What a pass with no request row free asks of the waiting queue, kept as
     requests join it so that a pass over an unchanged queue does not traverse
@@ -1247,6 +1295,11 @@ class FullTableWaiters:
         # The requests already waiting, as if they joined now.
         self._joined(waiting_queue)
         waiting_queue.set_on_join(self._joined)
+        waiting_queue.add_on_leave(self._left)
+
+    def _left(self, reqs: Iterable[Req]) -> None:
+        for req in reqs:
+            self._turns.pop(id(req), None)
 
     def _joined(self, reqs: Iterable[Req]) -> None:
         for req in reqs:
@@ -1393,9 +1446,16 @@ class PrefillAdder:
         # While a victim search tries one release after another: the decode
         # states of the running and admitted requests (`_decode_states`).
         self._search_states: Optional[List[Tuple[Tuple[float, int], int]]] = None
-        # The request preemption released memory for: admitted in this pass
-        # even when its host hit does not load back (`add_one_req`).
+        # The request preemption released memory for, and the admission shape
+        # approved before the release. Committing that shape keeps extra free
+        # memory from selecting a chunk the compute budget rejects.
         self._preempted_for: Optional[Req] = None
+        self._preempted_plan = None
+        self._preempted_recompute_plan = None
+        self._checked_plan = None
+        self._checked_recompute_plan = None
+        # Incremental upper bound used to prune impossible ignore-EOS counts.
+        self._search_peak = None
         self.new_chunked_req = None
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
@@ -2248,6 +2308,36 @@ class PrefillAdder:
             cached_tokens=req.prefix_len,
         )
 
+    def _released_decode_may_fit(
+        self, req: Req, truncation_align_size: Optional[int]
+    ) -> bool:
+        """Conservative ignore-EOS feasibility during a victim search.
+
+        The maintained bound is never below the exact peak. If it cannot fit,
+        the exact scan cannot fit either. Otherwise the caller runs the
+        unchanged admission plan, so the answer and the committed states
+        always come from the exact scan.
+        """
+        search = self._search_peak
+        if search is None:
+            return True
+        refusal, paged_input, chunk_limit = self._check_ignore_eos_memory(
+            req, truncation_align_size=truncation_align_size
+        )
+        if refusal is not None:
+            return False
+        return self.memory_budget.ignore_eos_peak_fits(
+            search.peak,
+            paged_input=paged_input,
+            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+            extend_input_len=len(req.full_untruncated_fill_ids) - req.prefix_len,
+            max_new_tokens=self._swa_new_tokens(req),
+            chunk_limit=chunk_limit,
+            state_slots=self._state_slots_for_req(req),
+            request_rows=self._request_rows_for_req(req),
+            cached_tokens=req.prefix_len,
+        )
+
     def _ignore_eos_states(self, req: Req) -> List[Tuple[float, int]]:
         """The decode states the fixed-length check runs with ``req`` admitted,
         fewest tokens left first: the pass's cached ones (`req_states`), or,
@@ -2423,12 +2513,19 @@ class PrefillAdder:
     ):
         # Selection's pin on the prefix stays until the request is committed.
         with ExitStack() as held_locks:
-            plan = self._plan_admission(
-                req,
-                has_chunked_req=has_chunked_req,
-                truncation_align_size=truncation_align_size,
-                held_locks=held_locks,
-            )
+            if req is self._preempted_for and self._preempted_plan is not None:
+                # Commit the shape approved before the release. Replanning with
+                # the extra KV the release freed can select a larger chunk that
+                # the tile budget rejects, after the victims are already gone.
+                held_locks.enter_context(self._lock_node(req.last_node))
+                plan = self._preempted_plan
+            else:
+                plan = self._plan_admission(
+                    req,
+                    has_chunked_req=has_chunked_req,
+                    truncation_align_size=truncation_align_size,
+                    held_locks=held_locks,
+                )
             if isinstance(plan, _Refused):
                 self._defer_staged(req, plan)
                 return plan.result
@@ -2549,18 +2646,24 @@ class PrefillAdder:
                         admission.chunk_limit,
                     )
                 elif req.host_loaded_length < promised_host_hit:
-                    # No FULL was loaded; recomputation may no longer fit.
-                    admission = self._select_prefill_admission(
-                        req,
-                        total_tokens=total_tokens,
-                        state_slots=state_slots,
-                        host_hit_length=0,
-                        window_host_hit_lengths={},
-                        truncation_align_size=truncation_align_size,
-                        has_chunked_req=has_chunked_req,
-                    )
-                    if isinstance(admission, AddReqResult):
-                        return admission
+                    # No FULL was loaded. Use the recompute shape approved
+                    # beside the preemption plan when there is one; otherwise
+                    # retain the fallback for callers outside preemption.
+                    approved = self._preempted_recompute_plan
+                    if req is self._preempted_for and approved is not None:
+                        admission = approved.admission
+                    else:
+                        admission = self._select_prefill_admission(
+                            req,
+                            total_tokens=total_tokens,
+                            state_slots=state_slots,
+                            host_hit_length=0,
+                            window_host_hit_lengths={},
+                            truncation_align_size=truncation_align_size,
+                            has_chunked_req=has_chunked_req,
+                        )
+                        if isinstance(admission, AddReqResult):
+                            return admission
                 req.prefix_len += req.host_loaded_length
                 if self.tree_cache.load_back_is_cache_owned():
                     req.kv.protect_prefix(req.prefix_len)
@@ -3057,6 +3160,8 @@ class PrefillAdder:
                 return False
             self._release_victims(victims, request_retirer)
         self._preempted_for = req
+        self._preempted_plan = self._checked_plan
+        self._preempted_recompute_plan = self._checked_recompute_plan
         return True
 
     def _recomputes_without_load(self, req: Req) -> bool:
@@ -3101,51 +3206,86 @@ class PrefillAdder:
                 truncation_align_size=truncation_align_size,
             )
 
-        def admits_after_releasing(count: int) -> bool:
-            with self._as_if_released(candidates[:count]):
-                return admits()
-
         counts = range(max(min_victims, 1), len(candidates) + 1)
-        if self._prices_ignore_eos_decodes(req):
-            # A decode that stays is credited with the KV it frees on finishing,
-            # so releasing more can admit less: every count is tried.
-            return self._first_release_that_admits(candidates, counts, admits)
-        # Releasing more never admits less, so search for the first count that admits.
-        index = bisect.bisect_left(counts, True, key=admits_after_releasing)
-        return candidates[: counts[index]] if index < len(counts) else []
+        # The full admission predicate is not monotone: a larger release can
+        # select a larger chunk that the compute budget rejects, and an
+        # ignore-EOS decode that stays can release its KV on finishing. Try
+        # every count in order; incremental release accounting and decode-peak
+        # pruning keep the unsuccessful path from rescanning everything.
+        return self._first_release_that_admits(
+            req, candidates, counts, admits, truncation_align_size
+        )
 
     def _first_release_that_admits(
-        self, candidates: List[Req], counts: range, admits: Callable[[], bool]
+        self,
+        req: Req,
+        candidates: List[Req],
+        counts: range,
+        admits: Callable[[], bool],
+        truncation_align_size: Optional[int],
     ) -> List[Req]:
         """The leading ``candidates`` of the first of ``counts`` whose release
         ``admits``; empty when none does. Each count adds one request to the
-        release before it, and the decode states are read once, so a count
-        costs no more than its admission check."""
+        release before it. For ignore-EOS, an incrementally maintained upper
+        bound prunes counts that cannot fit; every feasible or borderline
+        count still runs the exact admission plan."""
         budget = self.memory_budget
         before = candidates[: counts.start - 1]
         leaving = set(map(id, before))
         release = budget.released_by(before)
-        self._search_states = self._decode_states()
+        ignore_eos = self._prices_ignore_eos_decodes(req)
+        self._search_states = self._decode_states() if ignore_eos else None
+        if (
+            ignore_eos
+            and not self.is_hybrid_swa
+            and hasattr(budget, "ignore_eos_peak_fits")
+        ):
+            states = list(self._search_states)
+            state = self._ignore_eos_state(req)
+            if state is not None:
+                at = bisect.bisect_left(
+                    states, state[0], key=lambda item: item[0][0]
+                )
+                states.insert(at, (state, id(req)))
+            self._search_peak = _DecodePeak(states, IGNORE_EOS_RESERVE_TOKENS)
+            for victim in before:
+                self._search_peak.remove(id(victim))
         try:
             for count in counts:
                 victim = candidates[count - 1]
                 leaving.add(id(victim))
                 release = release.plus(budget.released_by([victim]))
+                if self._search_peak is not None:
+                    self._search_peak.remove(id(victim))
                 with self._crediting(leaving, release):
+                    if not self._released_decode_may_fit(
+                        req, truncation_align_size
+                    ):
+                        continue
                     if admits():
                         return candidates[:count]
         finally:
             self._search_states = None
+            self._search_peak = None
         return []
 
     def _admits_with_or_without_load(self, req: Req, **plan_args) -> bool:
         """Whether admission takes ``req`` whether or not its host hit loads
-        back: its plan, and the recompute `add_one_req` falls back to."""
-        if isinstance(self._plan_admission(req, **plan_args), _Refused):
+        back: its plan, and the recompute `add_one_req` falls back to. The
+        successful plans are kept so preemption can commit the same shapes."""
+        self._checked_plan = None
+        self._checked_recompute_plan = None
+        plan = self._plan_admission(req, **plan_args)
+        if isinstance(plan, _Refused):
             return False
-        return not req.needs_host_load_back() or not isinstance(
-            self._plan_admission(req, recompute=True, **plan_args), _Refused
-        )
+        recompute_plan = None
+        if req.needs_host_load_back():
+            recompute_plan = self._plan_admission(req, recompute=True, **plan_args)
+            if isinstance(recompute_plan, _Refused):
+                return False
+        self._checked_plan = plan
+        self._checked_recompute_plan = recompute_plan
+        return True
 
     def _release_victims(
         self, victims: Sequence[Req], request_retirer: RequestRetirer
