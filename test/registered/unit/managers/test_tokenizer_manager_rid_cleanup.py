@@ -2323,7 +2323,7 @@ class TestPendingAbortReplay(CustomTestCase):
                 ("TokenizedGenerateReqInput", "early"),
             ],
         )
-        self.assertFalse(send[2].forward)
+        self.assertFalse(send[2].from_non_owner)
         router.socket_mapping.send_output.assert_not_called()
 
 

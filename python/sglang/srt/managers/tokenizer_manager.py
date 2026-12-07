@@ -3185,7 +3185,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         req = AbortReq(
             rid=rid,
             abort_all=abort_all,
-            forward=not abort_all and state is None,
+            from_non_owner=not abort_all and state is None,
         )
         try:
             self._dispatch_to_scheduler(req)

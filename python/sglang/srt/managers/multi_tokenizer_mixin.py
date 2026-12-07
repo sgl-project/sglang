@@ -530,7 +530,7 @@ class MultiTokenizerRouter:
                     await async_sock_send(self.send_to_scheduler, recv_obj)
                 continue
 
-            if isinstance(recv_obj, AbortReq) and recv_obj.forward:
+            if isinstance(recv_obj, AbortReq) and recv_obj.from_non_owner:
                 # The scheduler drops an abort for a rid it has not received yet.
                 self.pending_aborts.record(recv_obj.rid)
             replay_rids = self._take_pending_aborts(recv_obj)

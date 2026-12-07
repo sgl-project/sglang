@@ -2621,9 +2621,10 @@ class AbortReq(BaseReq, kw_only=True):
     abort_message: Optional[str] = None
     weight_versions: Optional[WeightVersionSpans] = None
     prefill_weight_versions: Optional[WeightVersionSpans] = None
-    # Set by a tokenizer worker that does not hold this rid, so the multi-tokenizer
-    # router replays the abort behind the rid's generate. The scheduler ignores it.
-    forward: bool = False
+    # Sent by a tokenizer worker that does not hold this rid. The multi-tokenizer
+    # router keeps such an abort and replays it behind the rid's request; the
+    # scheduler ignores the flag.
+    from_non_owner: bool = False
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code
