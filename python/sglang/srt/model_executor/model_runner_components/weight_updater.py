@@ -238,7 +238,15 @@ class WeightUpdater:
         def model_load_weights(model, iter):
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            loader.load_weights_and_postprocess(model, iter, target_device)
+            # A filtered reload only rewrites a subset of the weights, so
+            # the load-time completeness check must not run for it; a full
+            # reload is still verified.
+            loader.load_weights_and_postprocess(
+                model,
+                iter,
+                target_device,
+                verify_weights=weight_name_filter is None,
+            )
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):

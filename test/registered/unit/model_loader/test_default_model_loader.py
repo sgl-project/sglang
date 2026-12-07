@@ -10,6 +10,7 @@ import torch
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -17,7 +18,123 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
+class _TrackingModule(torch.nn.Module):
+    """Minimal module whose load_weights reports the parameters it wrote."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 4)
+        self.norm = torch.nn.LayerNorm(4)
+
+    def load_weights(self, weights):
+        loaded = set()
+        params = dict(self.named_parameters())
+        for name, tensor in weights:
+            if name in params:
+                params[name].data.copy_(tensor)
+                loaded.add(name)
+        return loaded
+
+
+def _tracking_weights(*, drop=None):
+    weights = [
+        ("linear.weight", torch.randn(4, 4)),
+        ("linear.bias", torch.randn(4)),
+        ("norm.weight", torch.randn(4)),
+        ("norm.bias", torch.randn(4)),
+    ]
+    return [(name, tensor) for name, tensor in weights if name != drop]
+
+
 class TestDefaultModelLoader(CustomTestCase):
+    def test_missing_weight_raises(self):
+        """A checkpoint that never writes a parameter fails fast.
+
+        Regression test for sglang#55882: dropping one tensor from a
+        checkpoint used to load silently and serve corrupted output.
+        """
+        model = _TrackingModule()
+        with patch.object(loader_mod, "is_cuda_alike", return_value=False):
+            DefaultModelLoader.load_weights_and_postprocess(
+                model,
+                iter(_tracking_weights()),
+                torch.device("cpu"),
+            )
+
+        model = _TrackingModule()
+        with patch.object(loader_mod, "is_cuda_alike", return_value=False):
+            with self.assertRaisesRegex(
+                ValueError,
+                "Following weights were not initialized from checkpoint: "
+                r"\['linear\.bias'\]",
+            ):
+                DefaultModelLoader.load_weights_and_postprocess(
+                    model,
+                    iter(_tracking_weights(drop="linear.bias")),
+                    torch.device("cpu"),
+                )
+
+    def test_track_weights_loading_skips_unverifiable_models(self):
+        # load_weights returning None cannot be verified: no error.
+        model = _TrackingModule()
+        model.load_weights = lambda weights: list(weights) and None
+        with patch.object(loader_mod, "is_cuda_alike", return_value=False):
+            DefaultModelLoader.load_weights_only(
+                model,
+                iter(_tracking_weights(drop="linear.bias")),
+                torch.device("cpu"),
+            )
+
+        # Quantized models are skipped by default: scale tensors are
+        # remapped or synthesized after loading.
+        model = _TrackingModule()
+        model.quant_config = Fp8Config(is_checkpoint_fp8_serialized=True)
+        with patch.object(loader_mod, "is_cuda_alike", return_value=False):
+            DefaultModelLoader.load_weights_only(
+                model,
+                iter(_tracking_weights(drop="linear.bias")),
+                torch.device("cpu"),
+            )
+
+        # A partial (filtered) reload must opt out explicitly.
+        model = _TrackingModule()
+        with patch.object(loader_mod, "is_cuda_alike", return_value=False):
+            DefaultModelLoader.load_weights_only(
+                model,
+                iter(_tracking_weights(drop="linear.bias")),
+                torch.device("cpu"),
+                verify_weights=False,
+            )
+
+        # Names the loader reports that are not model parameters are
+        # ignored instead of raising.
+        model = _TrackingModule()
+        model.load_weights = lambda weights: {"not.a.parameter"}
+        with patch.object(loader_mod, "is_cuda_alike", return_value=False):
+            with self.assertRaisesRegex(ValueError, "linear"):
+                DefaultModelLoader.load_weights_only(
+                    model,
+                    iter(_tracking_weights()),
+                    torch.device("cpu"),
+                )
+
+    def test_track_weights_loading_exempts_postprocess_scales(self):
+        """Parameters owned by a real quant method that synthesizes
+        scales after loading are treated as loaded."""
+        model = _TrackingModule()
+        model.norm.quant_method = SimpleNamespace(
+            uses_meta_device=False,
+            process_weights_after_loading=lambda module: None,
+        )
+        with patch.object(loader_mod, "is_cuda_alike", return_value=False):
+            # norm.weight / norm.bias never come from the checkpoint, but
+            # the quant method synthesizes them after loading.
+            DefaultModelLoader.load_weights_only(
+                model,
+                iter(_tracking_weights(drop="norm.weight")),
+                torch.device("cpu"),
+            )
+
     def test_load_weights_only_precedes_postprocessing(self):
         events = []
         model = Mock()

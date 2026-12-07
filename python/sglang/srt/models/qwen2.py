@@ -169,6 +169,7 @@ class Qwen2Attention(nn.Module):
         max_position_embeddings: int = 32768,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        attention_bias: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -201,7 +202,11 @@ class Qwen2Attention(nn.Module):
             self.head_dim,
             self.total_num_heads,
             self.total_num_kv_heads,
-            bias=True,
+            # Qwen2 checkpoints carry no attention bias unless the config
+            # opts in (attention_bias=True); creating the bias
+            # unconditionally leaves an uninitialized parameter that no
+            # checkpoint ever writes.
+            bias=attention_bias,
             quant_config=quant_config,
             prefix=add_prefix("qkv_proj", prefix),
         )
@@ -296,6 +301,7 @@ class Qwen2DecoderLayer(nn.Module):
             max_position_embeddings=max_position_embeddings,
             quant_config=quant_config,
             prefix=add_prefix("self_attn", prefix),
+            attention_bias=getattr(config, "attention_bias", False),
         )
         self.mlp = Qwen2MLP(
             hidden_size=self.hidden_size,
@@ -606,14 +612,16 @@ class Qwen2ForCausalLM(nn.Module):
         return self.model.end_layer
 
     @supports_quantized_rl_reload
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
         from sglang.srt.environ import envs
 
         if envs.SGLANG_ENABLE_WEIGHT_LOADER_V2.get():
             return self._load_weights_v2(weights)
         return self._legacy_load_weights(weights)
 
-    def _legacy_load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def _legacy_load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]]
+    ) -> set[str]:
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             ("qkv_proj", "q_proj", "q"),
@@ -623,6 +631,7 @@ class Qwen2ForCausalLM(nn.Module):
             ("gate_up_proj", "up_proj", 1),
         ]
 
+        loaded: set[str] = set()
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
             layer_id = get_layer_id(name)
@@ -646,6 +655,7 @@ class Qwen2ForCausalLM(nn.Module):
                             param, "weight_loader", default_weight_loader
                         )
                         weight_loader(param, loaded_weight)
+                        loaded.add("lm_head.weight")
 
             if "rotary_emb.inv_freq" in name or "projector" in name:
                 continue
@@ -668,6 +678,7 @@ class Qwen2ForCausalLM(nn.Module):
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                loaded.add(name)
                 break
             else:
                 # Skip loading extra bias for GPTQ models.
@@ -680,8 +691,11 @@ class Qwen2ForCausalLM(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+                    loaded.add(name)
                 else:
                     logger.warning(f"Parameter {name} not found in params_dict")
+
+        return loaded
 
     def _load_weights_v2(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
         """AutoWeightsLoader-based weight loading.

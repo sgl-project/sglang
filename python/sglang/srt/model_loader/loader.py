@@ -1078,12 +1078,82 @@ class DefaultModelLoader(BaseModelLoader):
         return model.eval()
 
     @staticmethod
-    def load_weights_and_postprocess(model, weights, target_device):
-        DefaultModelLoader.load_weights_only(model, weights, target_device)
+    def load_weights_and_postprocess(
+        model, weights, target_device, *, verify_weights=True
+    ):
+        DefaultModelLoader.load_weights_only(
+            model, weights, target_device, verify_weights=verify_weights
+        )
         DefaultModelLoader.postprocess_weights(model, target_device)
 
     @staticmethod
-    def load_weights_only(model, weights, target_device):
+    def track_weights_loading(model, loaded_weights) -> None:
+        """Fail fast if the checkpoint did not initialize every parameter.
+
+        Mirrors vLLM's ``DefaultModelLoader.track_weights_loading``: the
+        names ``model.load_weights`` reports as written are compared
+        against ``model.named_parameters()`` and any parameter the
+        checkpoint never wrote raises ``ValueError`` listing it, so a
+        checkpoint with a dropped tensor (or a missing shard the file
+        listing could not see) cannot silently serve corrupted output.
+
+        The check only runs when it can be trusted:
+        - ``load_weights`` must report the parameters it wrote (a set).
+          Models that return ``None`` cannot be verified and are skipped.
+        - Quantized models are skipped by default: scale tensors are
+          remapped or synthesized during
+          ``process_weights_after_loading``, so the reported set is not a
+          reliable completeness signal for them.
+        - Parameters owned by a module whose quant method synthesizes
+          scales after loading (online quantization /
+          ``process_weights_after_loading``) are treated as loaded.
+        Tied weights are safe: ``named_parameters()`` lists a shared
+        parameter once, and the loader records the name it wrote.
+        """
+
+        if not isinstance(loaded_weights, collections.abc.Set):
+            return
+        if getattr(model, "quant_config", None) is not None:
+            return
+
+        loaded = set(loaded_weights)
+        # Ignore scales synthesized after loading (online quantization /
+        # process_weights_after_loading). Unlike vLLM, sglang's
+        # unquantized methods also define process_weights_after_loading
+        # (padding/tiling bookkeeping on the weight that was just loaded),
+        # so only real quantization methods count here.
+        from sglang.srt.layers.quantization.unquant import (
+            UnquantizedEmbeddingMethod,
+            UnquantizedFusedMoEMethod,
+            UnquantizedLinearMethod,
+        )
+
+        unquantized_methods = (
+            UnquantizedEmbeddingMethod,
+            UnquantizedFusedMoEMethod,
+            UnquantizedLinearMethod,
+        )
+        for name, module in model.named_modules():
+            quant_method = getattr(module, "quant_method", None)
+            if quant_method is None or isinstance(quant_method, unquantized_methods):
+                continue
+            has_online_quant = getattr(quant_method, "uses_meta_device", False)
+            has_postprocess_quant = (
+                getattr(quant_method, "process_weights_after_loading", None) is not None
+            )
+            if has_online_quant or has_postprocess_quant:
+                for param_name, _ in module.named_parameters():
+                    loaded.add(f"{name}.{param_name}" if name else param_name)
+        weights_to_load = {name for name, _ in model.named_parameters()}
+        missing = weights_to_load - loaded
+        if missing:
+            raise ValueError(
+                "Following weights were not initialized from checkpoint: "
+                f"{sorted(missing)}"
+            )
+
+    @staticmethod
+    def load_weights_only(model, weights, target_device, *, verify_weights=True):
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():
             peak_memory = torch.cuda.max_memory_allocated()
@@ -1113,7 +1183,9 @@ class DefaultModelLoader(BaseModelLoader):
             )
 
         weights = monokernel_weights_iterator(model=model, weights=weights)
-        model.load_weights(weights)
+        loaded_weights = model.load_weights(weights)
+        if verify_weights:
+            DefaultModelLoader.track_weights_loading(model, loaded_weights)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
@@ -1285,10 +1357,18 @@ class QuantizedRLModelLoader(DefaultModelLoader):
             return func
         return types.MethodType(func, obj)
 
-    def load_weights_and_postprocess(self, model, weights, target_device):
+    def load_weights_and_postprocess(
+        self, model, weights, target_device, *, verify_weights=True
+    ):
         """
         Initial load: Load BF16 → Record state → Apply FP8 quantization.
         Called ONCE during model initialization.
+
+        ``verify_weights`` is accepted for compatibility with
+        ``DefaultModelLoader.load_weights_and_postprocess``; the
+        completeness check does not apply here because this loader
+        quantizes the model (so the check is skipped by default) and
+        reloads may cover only a subset of the weights.
         """
         logger.info("[QuantizedRL] Initial load with FP8 quantization")
 
