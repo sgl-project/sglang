@@ -48,7 +48,6 @@ from typing import (
 
 import numpy as np
 import torch
-from torch.profiler import record_function
 
 from sglang.kernels.ops.memory.page_pack import pack_pairs, remap_packed_pages
 from sglang.kernels.ops.memory.virtual_slot import (
@@ -86,6 +85,7 @@ from sglang.srt.mem_cache.kv.alloc.signals import (
 from sglang.srt.mem_cache.kv.memory.arena import KVArena
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.invariants import expect, expect_host, resolve_level
+from sglang.srt.utils.nvtx_utils import profile_range
 
 logger = logging.getLogger(__name__)
 
@@ -1175,7 +1175,7 @@ class Band:
         frontier pages are taken, bound and zeroed in one kernel.
         ``placement``: a float's planned extension block; a ``planned`` take
         extends only into it."""
-        with record_function("Band.acquire"):
+        with profile_range("Band.acquire"):
             if num_pages <= 0:
                 return torch.empty(0, dtype=torch.int64, device=self.device)
             self._note_step_activity()
@@ -1468,7 +1468,7 @@ class Band:
     def take_physical(self, need_size: int) -> Optional[torch.Tensor]:
         """Reserve `need_size` TOKENS (multiple of page_size) for a forward,
         returning backing physical PAGE ids, or `None` on shortfall."""
-        with record_function("Band.take_physical"):
+        with profile_range("Band.take_physical"):
             if need_size > self.cap_available(need_size):
                 return None
             if need_size <= 0:
@@ -1487,7 +1487,7 @@ class Band:
     ) -> Optional[torch.Tensor]:
         """``num_pages`` physical pages for ``consumer`` (`acquire`), within
         the band's live-token cap; a reservation scope in force plans them."""
-        with record_function("Band.take_physical_pages"):
+        with profile_range("Band.take_physical_pages"):
             scope = self._physical_take_scope
             if scope is not None and not scope.applying:
                 return scope.take(self, num_pages, consumer)
@@ -1577,7 +1577,7 @@ class Band:
         ``v_pages`` (`_bind_pages`); with no hole to take, one Triton kernel
         takes, binds and zeroes them. Returns physical page ids [N], or None on
         shortfall."""
-        with record_function("Band.place_pages"):
+        with profile_range("Band.place_pages"):
             if self._physical_take_scope is not None:
                 physical = self.take_physical_pages(N, consumer)
                 if physical is not None:
@@ -1600,7 +1600,7 @@ class Band:
         if not self._zero_pages_on_alloc:
             self.ids.bind(v_pages, phys_pages)
             return
-        with record_function("Band._bind_pages"):
+        with profile_range("Band._bind_pages"):
             self.arena.bind_zero_units(
                 self.sub_pool_name,
                 v_pages,
@@ -1623,7 +1623,7 @@ class Band:
         `wait_stream` barrier because its v2p/p2v writes are picked up by the
         forward via `forward_stream.wait_stream(schedule_stream)` in `run_batch`.
         """
-        with record_function("Band.alloc"):
+        with profile_range("Band.alloc"):
             assert self.is_id_owner, (
                 f"Band({self.sub_pool_name!r}).alloc called on a "
                 "non-id-owner allocator; use alloc_with_virtual instead"
@@ -1653,7 +1653,7 @@ class Band:
         ids), for a physical-holding non-owner such as the SWA `swa` sub-allocator.
         The chain allocator snapshots the virtual pages before the id-owner consumes them.
         """
-        with record_function("Band.alloc_with_virtual"):
+        with profile_range("Band.alloc_with_virtual"):
             if virtual_pages.numel() == 0:
                 return
             phys_pages = self.place_pages(virtual_pages, int(virtual_pages.numel()))
@@ -1691,7 +1691,7 @@ class Band:
         ``owned``: the caller hands ``free_index`` over and never writes it
         again, so an open free group holds it without a copy.
         """
-        with record_function("Band.free"):
+        with profile_range("Band.free"):
             if free_index is None or free_index.numel() == 0:
                 return
             if self.free_group is not None:
@@ -1735,7 +1735,7 @@ class Band:
         """Lazy free path: disjoint-element scatters plus ONE `torch.cat` onto
         `_free_phys_pages`; boundary absorption is deferred to `_flush`."""
         self._stats_n_free_lazy += 1
-        with record_function("Band._free_lazy"):
+        with profile_range("Band._free_lazy"):
             free_v_pages_raw = free_index.detach().to(torch.int64)
             if pages is not None:
                 # `free_segment` already derived these by stride slicing.
@@ -1936,7 +1936,7 @@ class Band:
         if pages.numel() == 0:
             return
         self._stats_n_release_batch += 1
-        with record_function("Band._release_phys_pages_batch"):
+        with profile_range("Band._release_phys_pages_batch"):
             self.release(pages, Release.VACATED, host=host)
 
     def _move_pages_and_rebind(
@@ -2026,7 +2026,7 @@ class Band:
         """Record the most-recent forward's `forward_done` event; pending pages
         are reused only after its retirement. None = no in-flight forward.
         """
-        with record_function("Band.set_latest_forward_done_event"):
+        with profile_range("Band.set_latest_forward_done_event"):
             self.usage.register_forward(event)
             self.usage.latest_forward = event
 
@@ -2049,7 +2049,7 @@ class Band:
         nothing then moves until it retires. Without ``copy`` the caller hands
         ``written_virtual`` over as the ledger's copy, and never writes it again.
         """
-        with record_function("Band.set_inflight_forward"):
+        with profile_range("Band.set_inflight_forward"):
             self.usage.record_forward(
                 forward_done,
                 written_virtual,
@@ -2085,7 +2085,7 @@ class Band:
         forwards = self.usage.forwards()
         if not forwards:
             return []
-        with record_function("Band._inflight_write_sets"):
+        with profile_range("Band._inflight_write_sets"):
             return [
                 (
                     use.signal,
@@ -2154,7 +2154,7 @@ class Band:
         ]
         if not transfers:
             return []
-        with record_function("Band._transfer_page_sets"):
+        with profile_range("Band._transfer_page_sets"):
             return [
                 (
                     use.signal,
@@ -2400,7 +2400,7 @@ class Band:
         self._stats_n_drain_calls += 1
         if not self.usage.has_pending():
             return
-        with record_function("Band._drain_pending_reuse"):
+        with profile_range("Band._drain_pending_reuse"):
             ready = self.usage.take_ready_vacated(
                 urgent=urgent, keep=self.fixed_pages()
             )
@@ -2599,7 +2599,7 @@ class Band:
         # Urgent: read the write sets on the host before any stream wait below.
         write_sets = self._inflight_write_sets() if urgent else None
         self._stats_n_flush_calls += 1
-        with record_function("Band._flush"):
+        with profile_range("Band._flush"):
             self._drain_pending_reuse(urgent=urgent)
 
             # Sort ASCENDING, on the host: a device sort would drop the host copy,
@@ -2834,7 +2834,7 @@ class Band:
         assert not set(srcs) & self.fixed_pages(), (
             f"[{self.sub_pool_name}] page copy of a fixed page"
         )
-        with record_function("Band._commit_move_batch"):
+        with profile_range("Band._commit_move_batch"):
             groups = self._reader_groups(srcs, transfer_sets)
             self._wait_writers(srcs, [], transfer_sets)
             self._clear_destinations(dsts)
@@ -2892,7 +2892,7 @@ class Band:
     def flush_for_allocation(self) -> int:
         """Public urgent flush used by peer allocation-pressure recovery. It
         settles the band's pending pages first (`settle_pending_for_recovery`)."""
-        with record_function("Band.flush_for_allocation"):
+        with profile_range("Band.flush_for_allocation"):
             with settle_pending_for_recovery((self,)):
                 return self._flush(urgent=True)
 
@@ -2919,7 +2919,7 @@ class Band:
         page needs a fence; it then settles the pending pages. The pairs are
         the ones a host flush makes, so every rank lays the band out alike.
         Only for a band that `can_pack_on_device`."""
-        with record_function("Band.pack_on_device"):
+        with profile_range("Band.pack_on_device"):
             assert self.can_pack_on_device(), (
                 f"{self.sub_pool_name}: a device pack needs a lazy end with no "
                 "fixed page and no recorded transfer"
@@ -2974,7 +2974,7 @@ class Band:
         `schedule_stream`. Fast-path the empty state: the scheduler triggers this
         very often and ~99% of calls have no holes and no pending entries.
         """
-        with record_function("Band.flush_opportunistic"):
+        with profile_range("Band.flush_opportunistic"):
             if self._free_phys_pages.numel() == 0 and not self.usage.has_pending():
                 return 0
             with allocator_operation(self._chain_bands(), moves=True):
@@ -3423,7 +3423,7 @@ class FloatBand(Band):
         them again via `torch.unique` is a data-dependent-shape op, i.e. a HOST
         SYNC on the per-step free path. ``owned``: as `Band.free`.
         """
-        with record_function("FloatBand.free"):
+        with profile_range("FloatBand.free"):
             if free_index is None or free_index.numel() == 0:
                 return
             if self.free_group is not None:
@@ -3641,7 +3641,7 @@ class FloatBand(Band):
         """Public gated wrapper around `_flush(urgent=False)`. The override exists
         only for the gate: a float's holes are reusable assets, not a compaction
         backlog, so it keys on `_holes_dirty` instead."""
-        with record_function("FloatBand.flush_opportunistic"):
+        with profile_range("FloatBand.flush_opportunistic"):
             if not self._holes_dirty or self._free_phys_pages.numel() == 0:
                 return 0
             with allocator_operation(self._chain_bands(), moves=True):
