@@ -83,22 +83,13 @@ def create_offloader():
     return NoopOffloader()
 
 
-def _mark_staged(tensor: torch.Tensor) -> torch.Tensor:
-    # Prepared-kernel caches skip marked tensors; a staged tensor is rebuilt every
-    # forward, so a cache entry would only keep its device memory alive.
-    setattr(tensor, "_sglang_layerwise_offloaded", True)
-    return tensor
-
-
 def _get_offloaded_device_state(module: torch.nn.Module, device: torch.device):
     transferred = {}
     device_state = {}
     for name, value in module.state_dict(keep_vars=True).items():
         key = id(value)
         if key not in transferred:
-            transferred[key] = _mark_staged(
-                value.detach().to(device, non_blocking=True)
-            )
+            transferred[key] = value.detach().to(device, non_blocking=True)
         device_state[name] = transferred[key]
     return device_state
 
@@ -199,13 +190,10 @@ class OffloaderV1(BaseOffloader):
 
             def forward(*args, **kwargs):
                 module.forward = original_forward
-                try:
-                    device_state = _get_offloaded_device_state(module, device)
-                    return functional_call(
-                        module, device_state, args=args, kwargs=kwargs
-                    )
-                finally:
-                    module.forward = forward
+                device_state = _get_offloaded_device_state(module, device)
+                output = functional_call(module, device_state, args=args, kwargs=kwargs)
+                module.forward = forward
+                return output
 
             module.forward = forward
 
@@ -323,14 +311,12 @@ def _hook_module_forward_raw(module, on_forward_end, get_parameter_and_buffer_di
 
     def forward(*args, **kwargs):
         module.forward = original_forward
-        try:
-            output = functional_call(
-                module, get_parameter_and_buffer_dicts(), args=args, kwargs=kwargs
-            )
-            on_forward_end()
-            return output
-        finally:
-            module.forward = forward
+        output = functional_call(
+            module, get_parameter_and_buffer_dicts(), args=args, kwargs=kwargs
+        )
+        on_forward_end()
+        module.forward = forward
+        return output
 
     module.forward = forward
 
@@ -398,10 +384,7 @@ class _ModuleOffloader(ABC):
         return self._device_tensors
 
     def _create_device_tensors(self):
-        return {
-            k: _mark_staged(v.create_device_tensor())
-            for k, v in self._param_offloaders.items()
-        }
+        return {k: v.create_device_tensor() for k, v in self._param_offloaders.items()}
 
 
 class _BaseParamOffloader(ABC):
