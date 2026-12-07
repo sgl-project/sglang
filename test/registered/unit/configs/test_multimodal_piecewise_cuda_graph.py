@@ -14,7 +14,7 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
@@ -48,18 +48,26 @@ class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
             return_logprob=False,
             input_ids=[1, 2, 3, 4],
             extend_prefix_lens_cpu=[0],
+            bidir_blocks=None,
         )
 
-    def test_breakable_prefill_takes_nonzero_prefix_on_cuda_only(self):
+    def test_breakable_prefill_with_cached_prefix_by_device(self):
         runner = self._make_prefill_runner(Backend.BREAKABLE)
         forward_batch = self._make_multimodal_forward_batch()
         forward_batch.extend_prefix_lens_cpu = [1]
 
-        target = "sglang.srt.model_executor.runner.prefill_cuda_graph_runner.is_cuda"
-        with patch(target, return_value=True):
-            self.assertTrue(runner.can_run_graph(forward_batch))
-        with patch(target, return_value=False):
-            self.assertFalse(runner.can_run_graph(forward_batch))
+        target = "sglang.srt.model_executor.runner.prefill_cuda_graph_runner"
+        for is_cuda, is_mlu, expected in (
+            (True, False, True),
+            (False, True, True),
+            (False, False, False),
+        ):
+            with (
+                self.subTest(is_cuda=is_cuda, is_mlu=is_mlu),
+                patch(f"{target}.is_cuda", return_value=is_cuda),
+                patch(f"{target}.is_mlu", return_value=is_mlu),
+            ):
+                self.assertEqual(runner.can_run_graph(forward_batch), expected)
 
 
 if __name__ == "__main__":
