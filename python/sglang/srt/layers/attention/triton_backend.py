@@ -424,6 +424,7 @@ class TritonAttnBackend(AttentionBackend):
 
         # ROCm Inkling2: cdiv(kv_len, N) decode splits per request
         self.decode_split_min_tokens = 0
+        self.int32_qo_indptr = False
         if _is_hip:
             _hip.init_inkling2_state(self, model_runner, max_bs)
 
@@ -460,7 +461,7 @@ class TritonAttnBackend(AttentionBackend):
         if not self.skip_prefill:
             self.qo_indptr = torch.zeros(
                 (max_bs + 1,),
-                dtype=torch.int32 if dllm_fa4 else torch.int64,
+                dtype=torch.int32 if dllm_fa4 or self.int32_qo_indptr else torch.int64,
                 device=model_runner.device,
             )
 
@@ -1902,12 +1903,15 @@ class TritonAttnBackend(AttentionBackend):
         rel_bias_scale_after_add=False,
         pack_gqa=None,
         gate_sink=None,
+        ua_rel_proj=None,
     ):
         """gate_sink=(gate, sinks): Inkling2's o * sigmoid(gate) * sigmoid(lse - sink),
         applied in the relative-bias split-KV reduction; the output is then in q's
-        dtype."""
+        dtype. ua_rel_proj: ROCm prefill on the UA fork, whose kernel computes the bias from
+        rel_bias = r (tokens, heads, d_rel) and this projection, transposed to (extent, d_rel)
+        and contiguous."""
         if _is_hip:
-            _hip.check_extend(self, rel_bias, sinks, layer, gate_sink)
+            _hip.check_extend(self, rel_bias, sinks, layer, gate_sink, ua_rel_proj)
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)
         if (
             k is not None
@@ -2181,6 +2185,8 @@ class TritonAttnBackend(AttentionBackend):
                 sliding_window_size,
                 causal,
                 gate_sink=gate_sink,
+                ua_rel_proj=ua_rel_proj,
+                forward_batch=forward_batch,
             )
             return (o, lse) if return_lse else o
 

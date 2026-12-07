@@ -97,13 +97,16 @@ def attention_input_scope(
         forward_batch._attn_output = previous_output
 
 
-def allocate_attention_outputs(layer, query, value, index_query):
+def allocate_attention_outputs(layer, query, value, index_query, gated=False):
     """Allocate graph-owned buffers before entering the eager attention region."""
     rows = query.shape[0]
     sparse = index_query is not None
     # Follow v, not q: qk-norm may emit q in FP8 while the backend writes bf16.
     # Callers pass layers that may not declare a per-layer output dtype.
     out_dtype = getattr(layer, "out_dtype", None)
+    # A gate_sink forward returns its gated output in q's dtype, whatever out_dtype says.
+    if gated:
+        out_dtype = query.dtype
     dtype = out_dtype or (query.dtype if value is None else value.dtype)
     if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         dtype = torch.bfloat16
@@ -124,7 +127,7 @@ def allocate_attention_outputs(layer, query, value, index_query):
 
 
 def _new_attention_output(
-    layer: RadixAttention, q: torch.Tensor, v: Optional[torch.Tensor]
+    layer: RadixAttention, q: torch.Tensor, v: Optional[torch.Tensor], gated: bool
 ) -> torch.Tensor:
     """An uninitialized buffer for the layer's attention output over q's rows.
 
@@ -132,11 +135,14 @@ def _new_attention_output(
     a different dtype without changing the dtype the backend writes. FP8 q/v
     (e.g. mxfp8 KV-cache attention) still produce a bf16 attention output;
     sizing the buffer off an fp8 dtype would silently cast-copy the result to
-    fp8.
+    fp8. A gated (gate_sink) forward returns its output in q's dtype, whatever
+    out_dtype says, so its buffer follows q.
     """
     out_dtype = getattr(layer, "out_dtype", None) or (
         v.dtype if v is not None else q.dtype
     )
+    if gated:
+        out_dtype = q.dtype
     if out_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         out_dtype = torch.bfloat16
     if layer.qk_head_dim != layer.v_head_dim:
@@ -240,7 +246,9 @@ def _attention_on_real_rows(
         if kwargs.get("return_lse")
         or forward_batch.mha_return_lse
         or kwargs.get("idx_q") is not None
-        else _new_attention_output(layer, q, v)
+        else _new_attention_output(
+            layer, q, v, gated=kwargs.get("gate_sink") is not None
+        )
     )
     attn_output = forward_batch._attn_output
     if output is not None:
