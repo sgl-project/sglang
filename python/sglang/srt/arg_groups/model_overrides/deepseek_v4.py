@@ -5,12 +5,11 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    apply_platform_attention_fallback,
     attention_backends_of,
-    build_attention_backend_request,
-    is_attention_backend_not_set,
     is_out_of_tree_platform,
     model_config_of,
-    resolve_platform_attention_backend,
+    resolve_platform_attention_overrides,
     resolving_view,
 )
 from sglang.srt.environ import envs
@@ -32,20 +31,22 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
 
     model_arch = hf_config.architectures[0]
     overrides: Dict[str, Any] = {}
-    if is_attention_backend_not_set(cfg):
-        platform_backend = resolve_platform_attention_backend(
-            build_attention_backend_request(
+    if is_out_of_tree_platform():
+        if cfg.attention_backend is None and (
+            cfg.prefill_attention_backend is None
+            or cfg.decode_attention_backend is None
+        ):
+            platform_overrides = resolve_platform_attention_overrides(
                 server_args,
                 hf_config,
                 is_mla=True,
                 is_dsv4=True,
                 has_sliding_window=True,
             )
-        )
-        overrides["attention_backend"] = (
-            platform_backend if platform_backend is not None else "dsv4"
-        )
-    elif not is_out_of_tree_platform():
+            overrides.update(
+                apply_platform_attention_fallback(cfg, platform_overrides, "dsv4")
+            )
+    else:
         overrides["attention_backend"] = "dsv4"
 
     # MXFP8 serves this checkpoint's 32-wide ue8m0 blocks on SM100/SM103;
@@ -90,6 +91,8 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
         overrides["page_size"] = page_size
     resolved_page_size = overrides.get("page_size", cfg.page_size)
     prefill_backend, decode_backend = attention_backends_of(cfg)
+    prefill_backend = overrides.get("prefill_attention_backend", prefill_backend)
+    decode_backend = overrides.get("decode_attention_backend", decode_backend)
     resolved_backend = overrides.get("attention_backend") or (
         prefill_backend
         if prefill_backend == decode_backend

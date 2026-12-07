@@ -36,10 +36,10 @@ from sglang.srt.arg_groups.arg_utils import (
 from sglang.srt.arg_groups.model_override_base import (
     ResolvedView,
     ResolvingConfig,
-    _active_platform,
     _declaration_overlay,
     _invoke_provider,
     _register_for,
+    apply_platform_attention_fallback,
     attention_backends_of,
     build_attention_backend_request,
     ep_offset_joiner_of,
@@ -51,6 +51,7 @@ from sglang.srt.arg_groups.model_override_base import (
     is_out_of_tree_platform,
     mamba_extra_buffer_of,
     model_config_of,
+    oot_triton_attention_fallback,
     record_of,
     register_model_override_predicate,
     resolve_platform_attention_overrides,
@@ -1378,27 +1379,25 @@ def _deterministic_attention_backend(view: Any) -> dict:
     if view.attention_backend is None:
         if is_out_of_tree_platform():
             if prefill_backend is not None and decode_backend is not None:
+                if prefill_backend == decode_backend:
+                    return {"attention_backend": prefill_backend}
                 return {}
             oot_overrides = resolve_platform_attention_overrides(
                 view, is_deterministic=True
             )
-            if oot_overrides:
+            resolved_overrides = apply_platform_attention_fallback(
+                view,
+                oot_overrides,
+                lambda: oot_triton_attention_fallback(
+                    "deterministic attention backend"
+                ),
+            )
+            if resolved_overrides:
                 logger.warning(
                     "Attention backend not specified. Using platform deterministic defaults: %s.",
-                    oot_overrides,
+                    resolved_overrides,
                 )
-                return oot_overrides
-            active_platform = _active_platform()
-            if active_platform.capabilities.supports_triton:
-                backend = "triton"
-            else:
-                from sglang.srt.platforms.interface import require_out_of_tree_impl
-
-                require_out_of_tree_impl(
-                    active_platform,
-                    hook="resolve_attention_backend",
-                    subsystem="deterministic attention backend",
-                )
+            return resolved_overrides
         elif get_platform().is_xpu:
             # fa3 and flashinfer have no XPU kernels.
             backend = "intel_xpu"
@@ -1450,23 +1449,28 @@ def _attention_backend_default(view: Any) -> dict:
     ):  # override the default attention backend
         return {"attention_backend": view.prefill_attention_backend}
     if view.attention_backend is None:
-        if (
-            is_out_of_tree_platform()
-            and view.prefill_attention_backend is not None
-            and view.decode_attention_backend is not None
-        ):
-            return {}
-        if is_out_of_tree_platform() and is_attention_backend_not_set(view):
+        if is_out_of_tree_platform():
+            if (
+                view.prefill_attention_backend is not None
+                and view.decode_attention_backend is not None
+            ):
+                return {}
             mc = model_config_of(view)
+            use_mla = use_mla_backend(view)
             oot_overrides = resolve_platform_attention_overrides(
-                view, model_config=mc, is_mla=use_mla_backend(view)
+                view, model_config=mc, is_mla=use_mla
             )
-            if oot_overrides:
+            resolved_overrides = apply_platform_attention_fallback(
+                view,
+                oot_overrides,
+                lambda: oot_triton_attention_fallback("default attention backend"),
+            )
+            if resolved_overrides:
                 logger.info(
                     "Attention backend not specified. Resolved platform defaults: %s.",
-                    oot_overrides,
+                    resolved_overrides,
                 )
-                return oot_overrides
+            return resolved_overrides
         backend = get_default_attn_backend(
             view, use_mla_backend(view), model_config_of(view)
         )

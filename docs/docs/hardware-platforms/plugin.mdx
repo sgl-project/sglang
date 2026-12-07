@@ -618,7 +618,7 @@ field defaults to the conservative answer.
     <tr>
       <td><code>resolve_attention_backend(request)</code></td>
       <td><code>None</code> (in-tree) / <code>get_default_attention_backend()</code> (OOT, non-diffusion)</td>
-      <td>Return the default attention backend for an <code>AttentionBackendRequest</code> (<code>model_arch</code>, <code>attention_arch</code>, <code>phase</code>, <code>has_sliding_window</code>, <code>has_attention_sinks</code>, <code>is_mla</code>, <code>is_dsa</code>, <code>is_dsv4</code>, <code>is_hybrid_linear</code>, <code>is_diffusion</code>, <code>head_dim</code>, <code>v_head_dim</code>, <code>swa_head_dim</code>, <code>swa_v_head_dim</code>, <code>kv_cache_dtype</code>, <code>is_speculative</code>, <code>is_deterministic</code>), or <code>None</code> to defer to SGLang&#39;s built-in selection (or per-phase resolution when <code>phase == &quot;both&quot;</code> on OOT).</td>
+      <td>Return the default attention backend for an <code>AttentionBackendRequest</code> (<code>model_arch</code>, <code>attention_arch</code>, <code>phase</code>, <code>has_sliding_window</code>, <code>has_attention_sinks</code>, <code>is_mla</code>, <code>is_dsa</code>, <code>is_dsv4</code>, <code>is_hybrid_linear</code>, <code>is_diffusion</code>, <code>head_dim</code>, <code>v_head_dim</code>, <code>swa_head_dim</code>, <code>swa_v_head_dim</code>, <code>kv_cache_dtype</code>, <code>is_speculative</code>, <code>is_deterministic</code>), or <code>None</code> to defer to SGLang&#39;s built-in selection (or per-phase resolution on OOT, keeping any single resolved phase and honoring an explicit user backend on the other phase).</td>
     </tr>
     <tr>
       <td><code>supports_attention_backend(backend, request)</code></td>

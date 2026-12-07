@@ -6,7 +6,9 @@ creating a dependency back to ``overrides.py``.
 
 import logging
 from collections.abc import Collection
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+import msgspec
 
 import sglang.srt.platforms as _platforms
 from sglang.srt.platforms.interface import (
@@ -756,13 +758,34 @@ def resolve_platform_attention_overrides(
     is_diffusion: bool = False,
     is_deterministic: Optional[bool] = None,
 ) -> Dict[str, str]:
-    """Resolve unified or split prefill/decode attention overrides from the platform.
+    """Resolve unified or per-phase attention overrides from the active platform.
 
-    First queries ``resolve_attention_backend(phase="both")``. When that returns
-    ``None`` on an out-of-tree platform, falls back to querying ``"prefill"``
-    and ``"decode"`` separately so split-phase OOT platforms can supply both
-    backends without patching overrides.
+    Respects backends already specified on ``server_args``:
+    - If ``attention_backend`` or both ``prefill_attention_backend`` and
+      ``decode_attention_backend`` are already set, returns ``{}``.
+    - If only one phase is already set, queries the platform for the remaining
+      unset phase (falling back to ``phase="both"`` if that returns ``None``)
+      without overwriting the explicit phase.
+    - If no backend is set, first queries ``phase="both"``; when that returns
+      ``None`` on an out-of-tree platform, queries ``"prefill"`` and
+      ``"decode"`` independently and keeps whichever phase(s) the platform
+      resolves.
     """
+    cfg = (
+        server_args
+        if isinstance(server_args, (ResolvedView, ResolvingConfig))
+        else resolving_view(server_args)
+        if hasattr(server_args, "_resolved_overrides")
+        else server_args
+    )
+    explicit_unified = getattr(cfg, "attention_backend", None)
+    explicit_prefill = getattr(cfg, "prefill_attention_backend", None)
+    explicit_decode = getattr(cfg, "decode_attention_backend", None)
+    if explicit_unified is not None or (
+        explicit_prefill is not None and explicit_decode is not None
+    ):
+        return {}
+
     common_kwargs = dict(
         model_config=model_config,
         is_mla=is_mla,
@@ -774,33 +797,126 @@ def resolve_platform_attention_overrides(
         is_diffusion=is_diffusion,
         is_deterministic=is_deterministic,
     )
-    unified = resolve_platform_attention_backend(
-        build_attention_backend_request(
-            server_args, hf_config, phase="both", **common_kwargs
+
+    if explicit_prefill is None and explicit_decode is None:
+        unified = resolve_platform_attention_backend(
+            build_attention_backend_request(
+                server_args, hf_config, phase="both", **common_kwargs
+            )
         )
-    )
-    if unified is not None:
-        return {"attention_backend": unified}
-    if not is_out_of_tree_platform() or is_diffusion:
+        if unified is not None:
+            return {"attention_backend": unified}
+        if not is_out_of_tree_platform():
+            return {}
+        prefill = resolve_platform_attention_backend(
+            build_attention_backend_request(
+                server_args, hf_config, phase="prefill", **common_kwargs
+            )
+        )
+        decode = resolve_platform_attention_backend(
+            build_attention_backend_request(
+                server_args, hf_config, phase="decode", **common_kwargs
+            )
+        )
+        if prefill is not None and decode is not None:
+            if prefill == decode:
+                return {"attention_backend": prefill}
+            return {
+                "prefill_attention_backend": prefill,
+                "decode_attention_backend": decode,
+            }
+        overrides: Dict[str, str] = {}
+        if prefill is not None:
+            overrides["prefill_attention_backend"] = prefill
+        if decode is not None:
+            overrides["decode_attention_backend"] = decode
+        return overrides
+
+    if not is_out_of_tree_platform():
         return {}
-    prefill = resolve_platform_attention_backend(
+    missing_phase: AttentionPhase = "prefill" if explicit_prefill is None else "decode"
+    resolved = resolve_platform_attention_backend(
         build_attention_backend_request(
-            server_args, hf_config, phase="prefill", **common_kwargs
+            server_args, hf_config, phase=missing_phase, **common_kwargs
         )
     )
-    decode = resolve_platform_attention_backend(
-        build_attention_backend_request(
-            server_args, hf_config, phase="decode", **common_kwargs
+    if resolved is None:
+        resolved = resolve_platform_attention_backend(
+            build_attention_backend_request(
+                server_args, hf_config, phase="both", **common_kwargs
+            )
         )
+    if resolved is None:
+        return {}
+    return {f"{missing_phase}_attention_backend": resolved}
+
+
+def oot_triton_attention_fallback(subsystem: str) -> str:
+    """Return ``"triton"`` on Triton-capable OOT platforms, else fail fast."""
+    active_platform = _active_platform()
+    if active_platform.capabilities.supports_triton:
+        return "triton"
+    require_out_of_tree_impl(
+        active_platform,
+        hook="resolve_attention_backend",
+        subsystem=subsystem,
     )
+
+
+def apply_platform_attention_fallback(
+    cfg: Any,
+    platform_overrides: Dict[str, str],
+    fallback: Union[str, Callable[[], str]],
+) -> Dict[str, str]:
+    """Merge ``platform_overrides`` with a per-phase ``fallback`` for any unset phase.
+
+    Preserves explicit per-phase choices on ``cfg`` and single-phase choices
+    returned by ``resolve_platform_attention_overrides``:
+    - If ``attention_backend`` or both per-phase backends are already set on
+      ``cfg``, returns ``{}``.
+    - If ``platform_overrides`` already covers every unset phase, returns
+      ``platform_overrides`` without invoking ``fallback`` (also setting
+      ``attention_backend`` when both effective phases match).
+    - If neither phase is set on ``cfg`` or ``platform_overrides``, returns
+      ``{"attention_backend": fallback_backend}``.
+    - Otherwise fills only the remaining unset phase with ``fallback_backend``
+      (also setting ``attention_backend`` when both effective phases match).
+    """
+    existing_prefill = getattr(cfg, "prefill_attention_backend", None)
+    existing_decode = getattr(cfg, "decode_attention_backend", None)
+    if getattr(cfg, "attention_backend", None) is not None or (
+        existing_prefill is not None and existing_decode is not None
+    ):
+        return {}
+
+    result = dict(platform_overrides)
+    if "attention_backend" in result:
+        return result
+
+    prefill = result.get("prefill_attention_backend", existing_prefill)
+    decode = result.get("decode_attention_backend", existing_decode)
     if prefill is not None and decode is not None:
         if prefill == decode:
+            if existing_prefill is None and existing_decode is None:
+                return {"attention_backend": prefill}
+            result["attention_backend"] = prefill
+        return result
+
+    fallback_backend = fallback() if callable(fallback) else fallback
+    if prefill is None and decode is None:
+        return {"attention_backend": fallback_backend}
+
+    if prefill is None:
+        result["prefill_attention_backend"] = fallback_backend
+        prefill = fallback_backend
+    if decode is None:
+        result["decode_attention_backend"] = fallback_backend
+        decode = fallback_backend
+    if prefill == decode:
+        if existing_prefill is None and existing_decode is None:
             return {"attention_backend": prefill}
-        return {
-            "prefill_attention_backend": prefill,
-            "decode_attention_backend": decode,
-        }
-    return {}
+        result["attention_backend"] = prefill
+    return result
 
 
 def is_attention_backend_supported(
@@ -843,6 +959,10 @@ def effective_attention_backends(
     ]
     try:
         resolved = platform.resolve_attention_backend(request)
+        if resolved is None and request.phase != "both":
+            resolved = platform.resolve_attention_backend(
+                msgspec.structs.replace(request, phase="both")
+            )
     except NotImplementedError:
         resolved = None
     if resolved is not None and resolved not in allowed:

@@ -5,11 +5,11 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
-    build_attention_backend_request,
+    apply_platform_attention_fallback,
     is_attention_backend_not_set,
     is_out_of_tree_platform,
     reject_dp_size_under_context_parallel,
-    resolve_platform_attention_backend,
+    resolve_platform_attention_overrides,
     resolving_view,
     use_mla_backend,
 )
@@ -141,15 +141,26 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
         if not is_kimi_k31(hf_config):
             overrides.update(_dsa_dcp_overrides(cfg))
         # Set attention backend for DeepSeek
-        if is_attention_backend_not_set(cfg):
-            platform_backend = resolve_platform_attention_backend(
-                build_attention_backend_request(
+        if is_out_of_tree_platform():
+            if cfg.attention_backend is None and (
+                cfg.prefill_attention_backend is None
+                or cfg.decode_attention_backend is None
+            ):
+                platform_overrides = resolve_platform_attention_overrides(
                     server_args, hf_config, is_mla=True, is_dsa=True
                 )
-            )
-            dsa_backend = platform_backend if platform_backend is not None else "dsa"
-            overrides["attention_backend"] = dsa_backend
-            logger.info(f"Use {dsa_backend} attention backend for DeepSeek with DSA.")
+                resolved = apply_platform_attention_fallback(
+                    cfg, platform_overrides, "dsa"
+                )
+                if resolved:
+                    overrides.update(resolved)
+                    logger.info(
+                        "Use %s attention backend for DeepSeek with DSA.",
+                        resolved.get("attention_backend", resolved),
+                    )
+        elif is_attention_backend_not_set(cfg):
+            overrides["attention_backend"] = "dsa"
+            logger.info("Use dsa attention backend for DeepSeek with DSA.")
         if (
             not get_platform().is_npu
             and not get_platform().is_xpu

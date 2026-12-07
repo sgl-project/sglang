@@ -181,6 +181,56 @@ class SplitPhaseOOTPlatform(SRTPlatform):
         return None
 
 
+class PrefillOnlyOOTPlatform(SRTPlatform):
+    """OOT platform that supplies only a prefill backend and defers decode."""
+
+    _enum = PlatformEnum.OOT
+    device_name = "prefill_only_oot"
+    device_type = "prefill_only_oot"
+
+    def __init__(self, *, supports_triton: bool = False):
+        self.capabilities = PlatformCapabilities(supports_triton=supports_triton)
+
+    def resolve_attention_backend(self, request: AttentionBackendRequest) -> str | None:
+        if request.phase == "prefill":
+            return "plugin_prefill"
+        return None
+
+    def supports_attention_backend(
+        self, backend: str, request: AttentionBackendRequest
+    ) -> bool | None:
+        if request.phase == "prefill" and backend == "plugin_prefill":
+            return True
+        if request.phase == "decode" and backend == "user_decode":
+            return True
+        return None
+
+
+class DecodeOnlyOOTPlatform(SRTPlatform):
+    """OOT platform that supplies only a decode backend and defers prefill."""
+
+    _enum = PlatformEnum.OOT
+    device_name = "decode_only_oot"
+    device_type = "decode_only_oot"
+
+    def __init__(self, *, supports_triton: bool = False):
+        self.capabilities = PlatformCapabilities(supports_triton=supports_triton)
+
+    def resolve_attention_backend(self, request: AttentionBackendRequest) -> str | None:
+        if request.phase == "decode":
+            return "plugin_decode"
+        return None
+
+    def supports_attention_backend(
+        self, backend: str, request: AttentionBackendRequest
+    ) -> bool | None:
+        if request.phase == "decode" and backend == "plugin_decode":
+            return True
+        if request.phase == "prefill" and backend == "user_prefill":
+            return True
+        return None
+
+
 def _make_server_args(
     arch: str,
     *,
@@ -563,6 +613,597 @@ class TestOotAttentionSelection(CustomTestCase):
                     model_override_base.resolved_view(sa_gen)
                 ),
                 {},
+            )
+
+    def test_partial_phase_oot_keeps_plugin_phase_with_explicit_user_other_phase(self):
+        """Single-phase plugin choices survive alongside an explicit user backend on the other phase."""
+        # 1. Direct resolve_platform_attention_overrides contract:
+        #    - keeps a single resolved phase when neither phase is set
+        #    - keeps plugin's phase when user sets the other phase explicitly
+        #    - never overwrites the user's explicit phase on split or unified OOT plugins
+        direct_cases = [
+            (
+                "prefill_only_unset",
+                PrefillOnlyOOTPlatform(),
+                {},
+                {"prefill_attention_backend": "plugin_prefill"},
+            ),
+            (
+                "decode_only_unset",
+                DecodeOnlyOOTPlatform(),
+                {},
+                {"decode_attention_backend": "plugin_decode"},
+            ),
+            (
+                "prefill_only_with_user_decode",
+                PrefillOnlyOOTPlatform(),
+                {"decode_attention_backend": "user_decode"},
+                {"prefill_attention_backend": "plugin_prefill"},
+            ),
+            (
+                "decode_only_with_user_prefill",
+                DecodeOnlyOOTPlatform(),
+                {"prefill_attention_backend": "user_prefill"},
+                {"decode_attention_backend": "plugin_decode"},
+            ),
+            (
+                "split_with_user_decode",
+                SplitPhaseOOTPlatform(),
+                {"decode_attention_backend": "user_decode"},
+                {"prefill_attention_backend": "split_prefill"},
+            ),
+            (
+                "split_with_user_prefill",
+                SplitPhaseOOTPlatform(),
+                {"prefill_attention_backend": "user_prefill"},
+                {"decode_attention_backend": "split_decode"},
+            ),
+            (
+                "unified_with_user_decode",
+                ReferenceOOTPlatform(),
+                {"decode_attention_backend": "ref_fast"},
+                {"prefill_attention_backend": "ref_mha"},
+            ),
+            (
+                "unified_with_user_prefill",
+                ReferenceOOTPlatform(),
+                {"prefill_attention_backend": "ref_fast"},
+                {"decode_attention_backend": "ref_mha"},
+            ),
+            (
+                "user_sets_both_phases",
+                PrefillOnlyOOTPlatform(),
+                {
+                    "prefill_attention_backend": "user_prefill",
+                    "decode_attention_backend": "user_decode",
+                },
+                {},
+            ),
+            (
+                "user_sets_unified",
+                PrefillOnlyOOTPlatform(),
+                {"attention_backend": "user_unified"},
+                {},
+            ),
+        ]
+        for label, platform, sa_kw, expected in direct_cases:
+            with (
+                self.subTest(direct=label),
+                override_platform(**_OOT_PLATFORM_FACTS),
+                patch.object(platforms_module, "current_platform", platform),
+            ):
+                sa, hf, mc = _make_server_args(
+                    "LlamaForCausalLM", device=platform.device_type, **sa_kw
+                )
+                self.assertEqual(
+                    model_override_base.resolve_platform_attention_overrides(
+                        sa, hf, model_config=mc
+                    ),
+                    expected,
+                )
+
+        # 2. Generic _attention_backend_default:
+        #    - plugin prefill + user decode (non-Triton OOT succeeds without fallback)
+        #    - reverse: user prefill + plugin decode (non-Triton OOT succeeds)
+        #    - plugin prefill + unset on Triton-capable OOT keeps prefill and falls back decode to triton
+        #    - plugin prefill + unset on non-Triton OOT fails fast for missing decode
+        #    - plugin prefill == explicit user decode collapses to attention_backend
+        with (
+            self.subTest(generic="plugin_prefill_user_decode"),
+            override_platform(**_OOT_PLATFORM_FACTS),
+            patch.object(
+                platforms_module,
+                "current_platform",
+                PrefillOnlyOOTPlatform(supports_triton=False),
+            ),
+        ):
+            sa, _, _ = _make_server_args(
+                "LlamaForCausalLM",
+                device="prefill_only_oot",
+                decode_attention_backend="user_decode",
+            )
+            declared = overrides._attention_backend_default(
+                model_override_base.resolved_view(sa)
+            )
+            self.assertEqual(declared, {"prefill_attention_backend": "plugin_prefill"})
+            sa._resolved_overrides.append(("_attention_backend_default", declared))
+            self.assertEqual(
+                model_override_base.attention_backends_of(
+                    model_override_base.resolved_view(sa)
+                ),
+                ("plugin_prefill", "user_decode"),
+            )
+
+        with (
+            self.subTest(generic="user_prefill_plugin_decode"),
+            override_platform(**_OOT_PLATFORM_FACTS),
+            patch.object(
+                platforms_module,
+                "current_platform",
+                DecodeOnlyOOTPlatform(supports_triton=False),
+            ),
+        ):
+            sa, _, _ = _make_server_args(
+                "LlamaForCausalLM",
+                device="decode_only_oot",
+                prefill_attention_backend="user_prefill",
+            )
+            declared = overrides._attention_backend_default(
+                model_override_base.resolved_view(sa)
+            )
+            self.assertEqual(declared, {"decode_attention_backend": "plugin_decode"})
+            sa._resolved_overrides.append(("_attention_backend_default", declared))
+            self.assertEqual(
+                model_override_base.attention_backends_of(
+                    model_override_base.resolved_view(sa)
+                ),
+                ("user_prefill", "plugin_decode"),
+            )
+
+        with (
+            self.subTest(generic="plugin_prefill_unset_triton_fallback"),
+            override_platform(**_OOT_PLATFORM_FACTS),
+            patch.object(
+                platforms_module,
+                "current_platform",
+                PrefillOnlyOOTPlatform(supports_triton=True),
+            ),
+        ):
+            sa, _, _ = _make_server_args("LlamaForCausalLM", device="prefill_only_oot")
+            self.assertEqual(
+                overrides._attention_backend_default(
+                    model_override_base.resolved_view(sa)
+                ),
+                {
+                    "prefill_attention_backend": "plugin_prefill",
+                    "decode_attention_backend": "triton",
+                },
+            )
+
+        with (
+            self.subTest(generic="plugin_prefill_unset_non_triton_fails_fast"),
+            override_platform(**_OOT_PLATFORM_FACTS),
+            patch.object(
+                platforms_module,
+                "current_platform",
+                PrefillOnlyOOTPlatform(supports_triton=False),
+            ),
+            self.assertRaisesRegex(NotImplementedError, "resolve_attention_backend"),
+        ):
+            sa, _, _ = _make_server_args("LlamaForCausalLM", device="prefill_only_oot")
+            overrides._attention_backend_default(model_override_base.resolved_view(sa))
+
+        with (
+            self.subTest(generic="matching_plugin_and_user_collapses_unified"),
+            override_platform(**_OOT_PLATFORM_FACTS),
+            patch.object(
+                platforms_module,
+                "current_platform",
+                PrefillOnlyOOTPlatform(supports_triton=False),
+            ),
+        ):
+            sa, _, _ = _make_server_args(
+                "LlamaForCausalLM",
+                device="prefill_only_oot",
+                decode_attention_backend="plugin_prefill",
+            )
+            self.assertEqual(
+                overrides._attention_backend_default(
+                    model_override_base.resolved_view(sa)
+                ),
+                {
+                    "prefill_attention_backend": "plugin_prefill",
+                    "attention_backend": "plugin_prefill",
+                },
+            )
+
+        # 3. Deterministic mode keeps plugin's phase alongside user's explicit other phase.
+        for label, platform, sa_kw, expected_dict, expected_pair in (
+            (
+                "det_plugin_prefill_user_decode",
+                PrefillOnlyOOTPlatform(supports_triton=False),
+                {"decode_attention_backend": "user_decode"},
+                {"prefill_attention_backend": "plugin_prefill"},
+                ("plugin_prefill", "user_decode"),
+            ),
+            (
+                "det_user_prefill_plugin_decode",
+                DecodeOnlyOOTPlatform(supports_triton=False),
+                {"prefill_attention_backend": "user_prefill"},
+                {"decode_attention_backend": "plugin_decode"},
+                ("user_prefill", "plugin_decode"),
+            ),
+            (
+                "det_plugin_prefill_unset_triton_fallback",
+                PrefillOnlyOOTPlatform(supports_triton=True),
+                {},
+                {
+                    "prefill_attention_backend": "plugin_prefill",
+                    "decode_attention_backend": "triton",
+                },
+                ("plugin_prefill", "triton"),
+            ),
+        ):
+            with (
+                self.subTest(deterministic=label),
+                override_platform(**_OOT_PLATFORM_FACTS),
+                patch.object(platforms_module, "current_platform", platform),
+            ):
+                sa, _, _ = _make_server_args(
+                    "LlamaForCausalLM",
+                    device=platform.device_type,
+                    enable_deterministic_inference=True,
+                    **sa_kw,
+                )
+                declared = overrides._deterministic_attention_backend(
+                    model_override_base.resolved_view(sa)
+                )
+                self.assertEqual(declared, expected_dict)
+                sa._resolved_overrides.append(
+                    ("_deterministic_attention_backend", declared)
+                )
+                self.assertEqual(
+                    model_override_base.attention_backends_of(
+                        model_override_base.resolved_view(sa)
+                    ),
+                    expected_pair,
+                )
+
+        # 4. Frontier allowlisted models (GPT-OSS, Gemma4, Llama4, EXAONE4) keep the
+        #    plugin's resolved phase while honoring the user's explicit other phase,
+        #    and keep the plugin's phase with triton fallback when nothing is set.
+        for arch, hf_extra in (
+            ("GptOssForCausalLM", {}),
+            ("Gemma4ForCausalLM", {}),
+            ("Llama4ForCausalLM", {}),
+            ("Exaone4ForCausalLM", {"sliding_window_pattern": "SFSF"}),
+        ):
+            with self.subTest(arch=arch, case="plugin_prefill_user_decode"):
+                sa, _, _ = _make_server_args(
+                    arch,
+                    hf_extra=hf_extra,
+                    device="prefill_only_oot",
+                    decode_attention_backend="user_decode",
+                )
+                view = self._run_model_hook(PrefillOnlyOOTPlatform(), sa)
+                self.assertEqual(
+                    model_override_base.attention_backends_of(view),
+                    ("plugin_prefill", "user_decode"),
+                )
+
+            with self.subTest(arch=arch, case="user_prefill_plugin_decode"):
+                sa, _, _ = _make_server_args(
+                    arch,
+                    hf_extra=hf_extra,
+                    device="decode_only_oot",
+                    prefill_attention_backend="user_prefill",
+                )
+                view = self._run_model_hook(DecodeOnlyOOTPlatform(), sa)
+                self.assertEqual(
+                    model_override_base.attention_backends_of(view),
+                    ("user_prefill", "plugin_decode"),
+                )
+
+            with self.subTest(arch=arch, case="plugin_prefill_unset_triton_fallback"):
+                sa, _, _ = _make_server_args(
+                    arch, hf_extra=hf_extra, device="prefill_only_oot"
+                )
+                view = self._run_model_hook(
+                    PrefillOnlyOOTPlatform(supports_triton=True), sa
+                )
+                self.assertEqual(
+                    model_override_base.attention_backends_of(view),
+                    ("plugin_prefill", "triton"),
+                )
+
+            with self.subTest(
+                arch=arch, case="plugin_prefill_unset_non_triton_fails_fast"
+            ):
+                sa, _, _ = _make_server_args(
+                    arch, hf_extra=hf_extra, device="prefill_only_oot"
+                )
+                with self.assertRaisesRegex(
+                    NotImplementedError, "resolve_attention_backend"
+                ):
+                    self._run_model_hook(
+                        PrefillOnlyOOTPlatform(supports_triton=False), sa
+                    )
+
+        # 5. Remaining model overrides (DSA, DeepSeek-V4, Olmo2, Inkling, LFM3):
+        #    plugin prefill + user decode, and user prefill + plugin decode.
+        override_cases = [
+            (
+                "deepseek_dsa",
+                _deepseek_family_overrides,
+                "DeepseekV32ForCausalLM",
+                {"index_topk": 2048},
+                {"attention_arch": AttentionArch.MLA},
+            ),
+            (
+                "deepseek_v4",
+                _deepseek_v4_overrides,
+                "DeepseekV4ForCausalLM",
+                {"model_type": "deepseek_v4"},
+                {},
+            ),
+            ("olmo2", _olmo2_overrides, "Olmo2ForCausalLM", {}, {}),
+            (
+                "inkling",
+                _inkling_overrides,
+                "InklingForCausalLM",
+                {"model_type": "inkling"},
+                {},
+            ),
+            ("lfm3", _lfm3_overrides, "Lfm3ForCausalLM", {}, {}),
+        ]
+        for label, fn, arch, hf_extra, mc_extra in override_cases:
+            with (
+                self.subTest(
+                    model_override=label, direction="plugin_prefill_user_decode"
+                ),
+                override_platform(**_OOT_PLATFORM_FACTS),
+                patch.object(
+                    platforms_module, "current_platform", PrefillOnlyOOTPlatform()
+                ),
+            ):
+                sa, hf, _ = _make_server_args(
+                    arch,
+                    hf_extra=hf_extra,
+                    mc_extra=mc_extra,
+                    device="prefill_only_oot",
+                    decode_attention_backend="user_decode",
+                )
+                out = fn(sa, hf)
+                self.assertEqual(out.get("prefill_attention_backend"), "plugin_prefill")
+                self.assertNotIn("decode_attention_backend", out)
+                self.assertNotIn("attention_backend", out)
+
+            with (
+                self.subTest(
+                    model_override=label, direction="user_prefill_plugin_decode"
+                ),
+                override_platform(**_OOT_PLATFORM_FACTS),
+                patch.object(
+                    platforms_module, "current_platform", DecodeOnlyOOTPlatform()
+                ),
+            ):
+                sa, hf, _ = _make_server_args(
+                    arch,
+                    hf_extra=hf_extra,
+                    mc_extra=mc_extra,
+                    device="decode_only_oot",
+                    prefill_attention_backend="user_prefill",
+                )
+                out = fn(sa, hf)
+                self.assertEqual(out.get("decode_attention_backend"), "plugin_decode")
+                self.assertNotIn("prefill_attention_backend", out)
+                self.assertNotIn("attention_backend", out)
+
+        # 6. Regression checks for partial-phase edge cases:
+        #    a) DiffusionGemma half-split still consults custom OOT plugins (while
+        #       LegacyOOTPlatform retains the #41293 triton fallback).
+        with (
+            self.subTest(edge="diffusion_gemma_half_split_strict_oot"),
+            override_platform(**_OOT_PLATFORM_FACTS),
+            patch.object(
+                platforms_module, "current_platform", StrictNonTritonOOTPlatform()
+            ),
+        ):
+            sa_diff, hf_diff, _ = _make_server_args(
+                "DiffusionGemmaForBlockDiffusion",
+                device="strict_oot",
+                decode_attention_backend="strict_attn",
+            )
+            self.assertEqual(
+                _gemma4_overrides(sa_diff, hf_diff),
+                {
+                    "prefill_attention_backend": "strict_attn",
+                    "attention_backend": "strict_attn",
+                },
+            )
+        with (
+            self.subTest(edge="diffusion_gemma_half_split_legacy_oot"),
+            override_platform(**_OOT_PLATFORM_FACTS),
+            patch.object(platforms_module, "current_platform", LegacyOOTPlatform()),
+        ):
+            sa_diff_leg, hf_diff_leg, _ = _make_server_args(
+                "DiffusionGemmaForBlockDiffusion",
+                device="legacy_oot",
+                decode_attention_backend="triton",
+            )
+            self.assertEqual(
+                _gemma4_overrides(sa_diff_leg, hf_diff_leg),
+                {
+                    "prefill_attention_backend": "triton",
+                    "attention_backend": "triton",
+                },
+            )
+
+        #    b) Deterministic mode collapses matching prefill==decode into
+        #       attention_backend (both on entry and when filled to match user).
+        with (
+            self.subTest(edge="deterministic_collapses_matching_phases"),
+            override_platform(**_OOT_PLATFORM_FACTS),
+            patch.object(
+                platforms_module,
+                "current_platform",
+                PrefillOnlyOOTPlatform(supports_triton=True),
+            ),
+        ):
+            sa_both_same, _, _ = _make_server_args(
+                "LlamaForCausalLM",
+                device="prefill_only_oot",
+                enable_deterministic_inference=True,
+                prefill_attention_backend="triton",
+                decode_attention_backend="triton",
+            )
+            self.assertEqual(
+                overrides._deterministic_attention_backend(
+                    model_override_base.resolved_view(sa_both_same)
+                ),
+                {"attention_backend": "triton"},
+            )
+            sa_fill_match, _, _ = _make_server_args(
+                "LlamaForCausalLM",
+                device="prefill_only_oot",
+                enable_deterministic_inference=True,
+                prefill_attention_backend="triton",
+            )
+            self.assertEqual(
+                overrides._deterministic_attention_backend(
+                    model_override_base.resolved_view(sa_fill_match)
+                ),
+                {
+                    "decode_attention_backend": "triton",
+                    "attention_backend": "triton",
+                },
+            )
+
+        #    c) DSA and DeepSeek-V4 partial-phase unset fill with dsa/dsv4 (never
+        #       leaking None into generic triton).
+        for label, fn, arch, hf_extra, mc_extra, expected_decode in (
+            (
+                "dsa_partial_unset",
+                _deepseek_family_overrides,
+                "DeepseekV32ForCausalLM",
+                {"index_topk": 2048},
+                {"attention_arch": AttentionArch.MLA},
+                "dsa",
+            ),
+            (
+                "dsv4_partial_unset",
+                _deepseek_v4_overrides,
+                "DeepseekV4ForCausalLM",
+                {"model_type": "deepseek_v4"},
+                {},
+                "dsv4",
+            ),
+        ):
+            with (
+                self.subTest(edge=label),
+                override_platform(**_OOT_PLATFORM_FACTS),
+                patch.object(
+                    platforms_module,
+                    "current_platform",
+                    PrefillOnlyOOTPlatform(supports_triton=True),
+                ),
+            ):
+                sa_ds, hf_ds, _ = _make_server_args(
+                    arch,
+                    hf_extra=hf_extra,
+                    mc_extra=mc_extra,
+                    device="prefill_only_oot",
+                )
+                out_ds = fn(sa_ds, hf_ds)
+                self.assertEqual(out_ds["prefill_attention_backend"], "plugin_prefill")
+                self.assertEqual(out_ds["decode_attention_backend"], expected_decode)
+
+        #    d) LFM3 OOT fallback honors supports_flashinfer -> supports_triton -> fail fast
+        #       without mutating SGLANG_FLASHINFER_USE_PAGED when flashinfer is absent.
+        with (
+            self.subTest(edge="lfm3_oot_capability_fallbacks"),
+            override_platform(**_OOT_PLATFORM_FACTS),
+            envs.SGLANG_FLASHINFER_USE_PAGED.override(None),
+        ):
+            envs.SGLANG_FLASHINFER_USE_PAGED.clear()
+            sa_lfm, hf_lfm, _ = _make_server_args(
+                "Lfm3ForCausalLM", device="defer_no_triton_oot"
+            )
+            with (
+                patch.object(
+                    platforms_module,
+                    "current_platform",
+                    DeferringNonTritonOOTPlatform(),
+                ),
+                self.assertRaisesRegex(
+                    NotImplementedError, "resolve_attention_backend"
+                ),
+            ):
+                _lfm3_overrides(sa_lfm, hf_lfm)
+            self.assertFalse(envs.SGLANG_FLASHINFER_USE_PAGED.is_set())
+
+            sa_lfm_t, hf_lfm_t, _ = _make_server_args(
+                "Lfm3ForCausalLM", device="defer_triton_oot"
+            )
+            with patch.object(
+                platforms_module, "current_platform", DeferringTritonOOTPlatform()
+            ):
+                self.assertEqual(
+                    _lfm3_overrides(sa_lfm_t, hf_lfm_t),
+                    {"attention_backend": "triton"},
+                )
+            self.assertFalse(envs.SGLANG_FLASHINFER_USE_PAGED.is_set())
+
+        #    e) Olmo2 model_hook validates per-phase on OOT (rejects flashinfer on
+        #       either phase, accepts split OOT backends).
+        with self.subTest(edge="olmo2_oot_split_and_flashinfer_rejection"):
+            sa_o2_ok, _, _ = _make_server_args(
+                "Olmo2ForCausalLM",
+                device="prefill_only_oot",
+                decode_attention_backend="user_decode",
+            )
+            view_o2 = self._run_model_hook(PrefillOnlyOOTPlatform(), sa_o2_ok)
+            self.assertEqual(
+                model_override_base.attention_backends_of(view_o2),
+                ("plugin_prefill", "user_decode"),
+            )
+            sa_o2_bad, _, _ = _make_server_args(
+                "Olmo2ForCausalLM",
+                device="prefill_only_oot",
+                decode_attention_backend="flashinfer",
+            )
+            with self.assertRaises(AssertionError):
+                self._run_model_hook(PrefillOnlyOOTPlatform(), sa_o2_bad)
+
+        #    f) effective_attention_backends falls back to phase="both" on per-phase
+        #       requests, matching SRTPlatform.supports_attention_backend.
+        class BothOnlyOOTPlatform(SRTPlatform):
+            _enum = PlatformEnum.OOT
+            device_name = "both_only_oot"
+            device_type = "both_only_oot"
+
+            def resolve_attention_backend(
+                self, request: AttentionBackendRequest
+            ) -> str | None:
+                return "both_only_attn" if request.phase == "both" else None
+
+            def supports_attention_backend(
+                self, backend: str, request: AttentionBackendRequest
+            ) -> bool | None:
+                return backend == "both_only_attn"
+
+        with (
+            self.subTest(edge="effective_attention_backends_falls_back_to_both"),
+            patch.object(platforms_module, "current_platform", BothOnlyOOTPlatform()),
+        ):
+            prefill_req = AttentionBackendRequest(
+                model_arch="Llama4ForCausalLM", phase="prefill"
+            )
+            self.assertEqual(
+                model_override_base.effective_attention_backends(
+                    ("triton", "fa3"), prefill_req
+                ),
+                ("both_only_attn",),
             )
 
     def test_oot_unimplemented_vs_deferral_semantics(self):
@@ -1093,6 +1734,40 @@ class TestInTreeAndCudaAttentionSelectionUnchanged(CustomTestCase):
                 self.assertEqual(
                     model_override_base.get_default_attn_backend(sa, use_mla, mc),
                     expected,
+                )
+
+        # Partial-phase user flags on CUDA keep pre-hook behavior unchanged.
+        with (
+            self.subTest(cuda_partial="resolve_overrides_empty_and_gemma4_half_split"),
+            override_platform(**_cuda_facts(sm=100)),
+            patch.object(platforms_module, "current_platform", cuda_platform),
+        ):
+            sa_g4, hf_g4, _ = _make_server_args(
+                "Gemma4ForCausalLM",
+                device="cuda",
+                decode_attention_backend="triton",
+            )
+            self.assertEqual(
+                model_override_base.resolve_platform_attention_overrides(
+                    sa_g4, hf_g4, has_sliding_window=True
+                ),
+                {},
+            )
+            self.assertEqual(
+                _gemma4_overrides(sa_g4, hf_g4),
+                {"attention_backend": "trtllm_mha"},
+            )
+            sa_llama, _, _ = _make_server_args(
+                "LlamaForCausalLM",
+                device="cuda",
+                decode_attention_backend="triton",
+            )
+            with patch.object(model_override_base, "is_mps", return_value=False):
+                self.assertEqual(
+                    overrides._attention_backend_default(
+                        model_override_base.resolved_view(sa_llama)
+                    ),
+                    {"attention_backend": "trtllm_mha"},
                 )
 
 
