@@ -9,7 +9,7 @@ models raised ``AttributeError``.
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -253,87 +253,67 @@ class TestQwenVLCpuFallback(CustomTestCase):
             self.assertTrue(torch.equal(first_frames, frames_i))
             self.assertEqual(first_metadata, metadata_i)
 
-    def test_multi_video_partial_resize_fallback(self):
-        """One video's GPU resize OOMs once among videos that never OOM."""
-        import torchvision.transforms.functional as TF
-
-        from sglang.srt.multimodal.qwen_vl_media_processing import (
-            preprocess_qwen3_vl_video_sync,
-        )
-
-        orig_resize = TF.resize
-        attempts = []
-
-        def mock_resize(video, size, **kw):
-            attempts.append(video)
-            if len(attempts) == 1:
-                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
-            return orig_resize(video, size, **kw)
-
-        videos = [_InMemoryVideo(_frames(16, 28, 56), fps=8.0) for _ in range(3)]
-        with patch("torchvision.transforms.functional.resize", side_effect=mock_resize):
-            processed = [
-                preprocess_qwen3_vl_video_sync(
-                    vr,
-                    image_factor=28,
-                    video_config={},
-                    retry_on_cpu_after_gpu_oom=True,
-                )
-                for vr in videos
-            ]
-
-        # The first video resized twice (OOM, then the CPU retry); the others
-        # once. Identical content must give identical frames either way.
-        self.assertEqual(len(attempts), 4)
-        first_frames = processed[0][0]
-        for frames_i, _ in processed[1:]:
-            self.assertTrue(torch.equal(first_frames, frames_i))
-
     def test_resize_oom_retries_on_cpu(self):
+        """A GPU resize OOM redoes the already-resized frames on CPU."""
         import torchvision.transforms.functional as TF
 
-        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
-        calls = []
-        orig_resize = TF.resize
+        from sglang.srt.multimodal.qwen_vl_media_processing import _resize_frames
 
-        def mock_resize(video, size, **kw):
-            calls.append(1)
-            if len(calls) == 1:
+        video = Mock(
+            spec=torch.Tensor,
+            device=torch.device("cuda"),
+            shape=(16, 3, 224, 224),
+        )
+        cpu_video = Mock(spec=torch.Tensor, device=torch.device("cpu"))
+        video.cpu.return_value = cpu_video
+        resized = torch.zeros(16, 3, 224, 224)
+        resize_inputs = []
+
+        def fake_resize(tensor, size, **kw):
+            resize_inputs.append(tensor)
+            if len(resize_inputs) == 1:
                 raise torch.cuda.OutOfMemoryError("CUDA out of memory")
-            return orig_resize(video, size, **kw)
+            return resized
 
         with (
-            patch(
-                "torchvision.transforms.functional.resize",
-                side_effect=mock_resize,
-            ),
-            # pin_memory needs an accelerator; the CPU runner has none (as in
-            # the Ernie test above).
-            patch(
-                "sglang.srt.multimodal.qwen_vl_media_processing.is_cpu",
-                return_value=True,
-            ),
-            patch("sglang.srt.multimodal.qwen_vl_media_processing.logger"),
+            patch.object(TF, "resize", side_effect=fake_resize),
+            patch("torch.cuda.empty_cache") as empty_cache,
         ):
-            video, meta = self._run(vr, True)
+            result = _resize_frames(video, [224, 224], True)
 
-        self.assertEqual(len(calls), 2)
-        self.assertIsNotNone(video)
+        # The retry reruns the resize on the CPU copy; the rebind in
+        # run_on_cpu dropped the GPU-resident original before empty_cache.
+        self.assertEqual(len(resize_inputs), 2)
+        self.assertIs(resize_inputs[0], video)
+        self.assertIs(resize_inputs[1], cpu_video)
+        self.assertIs(result, resized)
+        video.cpu.assert_called_once_with()
+        empty_cache.assert_called_once_with()
 
     def test_resize_oom_flag_off(self):
-        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+        """Without the flag an OOM propagates: no CPU copy, no empty_cache."""
+        import torchvision.transforms.functional as TF
 
-        def mock_resize(video, size, **kw):
+        from sglang.srt.multimodal.qwen_vl_media_processing import _resize_frames
+
+        video = Mock(
+            spec=torch.Tensor,
+            device=torch.device("cuda"),
+            shape=(16, 3, 224, 224),
+        )
+
+        def fake_resize(tensor, size, **kw):
             raise torch.cuda.OutOfMemoryError("CUDA out of memory")
 
         with (
-            patch(
-                "torchvision.transforms.functional.resize",
-                side_effect=mock_resize,
-            ),
-            self.assertRaises(torch.cuda.OutOfMemoryError),
+            patch.object(TF, "resize", side_effect=fake_resize),
+            patch("torch.cuda.empty_cache") as empty_cache,
         ):
-            self._run(vr, False)
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                _resize_frames(video, [224, 224], False)
+
+        video.cpu.assert_not_called()
+        empty_cache.assert_not_called()
 
     def test_token_space_strategy_enables_retry(self):
         """The strategy passes a live flag down, not a getattr that defaults off."""

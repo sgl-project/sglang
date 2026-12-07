@@ -8,6 +8,9 @@ import torch
 import torchvision
 from torchvision.transforms import InterpolationMode
 
+from sglang.srt.multimodal.serving_preprocessing import (
+    retry_on_cpu_after_gpu_oom as retry_preprocess_on_cpu,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_cpu
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
@@ -177,19 +180,26 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
 
 def _resize_frames(video, size, retry_on_cpu_after_gpu_oom, **resize_kwargs):
     """Resize frames, retrying on CPU after a GPU OOM when enabled."""
-    try:
+
+    def run():
         return torchvision.transforms.functional.resize(video, size, **resize_kwargs)
-    except torch.cuda.OutOfMemoryError:
-        if not retry_on_cpu_after_gpu_oom:
-            raise
-        logger.warning(
-            "GPU video resize ran out of memory (%s -> %s), retrying on CPU",
-            tuple(video.shape),
-            size,
-        )
-    video = video.cpu()
-    torch.cuda.empty_cache()
-    return torchvision.transforms.functional.resize(video, size, **resize_kwargs)
+
+    def run_on_cpu():
+        # Rebind first: the GPU-resident input frames are exactly the memory
+        # the empty_cache below must reclaim before resizing on CPU.
+        nonlocal video
+        video = video.cpu()
+        torch.cuda.empty_cache()
+        return torchvision.transforms.functional.resize(video, size, **resize_kwargs)
+
+    # retry_on_cpu_after_gpu_oom the function is imported under a different
+    # name: this parameter shadows it otherwise.
+    return retry_preprocess_on_cpu(
+        run,
+        run_on_cpu,
+        device=str(video.device) if retry_on_cpu_after_gpu_oom else None,
+        what=f"Video resize {tuple(video.shape)} -> {size}",
+    )
 
 
 def preprocess_video_sync(
