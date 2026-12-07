@@ -838,7 +838,6 @@ class InputLogprobProcessor:
             # The sorted host indices avoid per-chunk device synchronization.
             lp_lo = bisect.bisect_left(input_logprob_indices_cpu, start_idx)
             lp_hi = bisect.bisect_left(input_logprob_indices_cpu, end_idx)
-            chunk_indices = input_logprob_indices[lp_lo:lp_hi] - start_idx
 
             # Get the logits for this chunk. Each chunk must own its output:
             # writing through the shared graph logits buffer would alias
@@ -902,7 +901,9 @@ class InputLogprobProcessor:
                 ):
                     chunk_logprobs = chunk_logits
                 else:
-                    chunk_logprobs = chunk_logits[chunk_indices]
+                    chunk_logprobs = chunk_logits[
+                        input_logprob_indices[lp_lo:lp_hi] - start_idx
+                    ]
                 del chunk_logits
 
                 # End at the last row inside the chunk; token_to_seq_idx[end_idx]
