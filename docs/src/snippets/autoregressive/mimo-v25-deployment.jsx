@@ -40,11 +40,22 @@ export const MiMoV25Deployment = () => {
         { id: "gb300",    label: "GB300",    default: false },
         { id: "tpu-v7x",  label: "TPU v7x",  default: false, subtitle: "sgl-jax, Pro only" },
         { id: "tpu-v6e",  label: "TPU v6e",  default: false, subtitle: "sgl-jax, Pro only" },
+        { id: "ascend-a5", label: "Ascend 950PR/DT", default: false, subtitle: "A5, Pro only" },
+      ],
+    },
+    deploymentShape: {
+      name: "deploymentShape",
+      title: "Deployment Shape",
+      condition: (values) => values.hardware === "ascend-a5",
+      items: [
+        { id: "single", label: "1 Node",  subtitle: "PD mixed",  default: true },
+        { id: "pd",     label: "2 Nodes", subtitle: "PD disagg", default: false },
       ],
     },
     eagleMtp: {
       name: "eagleMtp",
       title: "EAGLE MTP",
+      condition: (values) => values.hardware !== "ascend-a5",
       items: [
         { id: "enabled",  label: "Enabled",  default: true,  subtitle: "EAGLE" },
         { id: "disabled", label: "Disabled", default: false },
@@ -53,6 +64,7 @@ export const MiMoV25Deployment = () => {
     dpAttention: {
       name: "dpAttention",
       title: "DP Attention",
+      condition: (values) => values.hardware !== "ascend-a5",
       items: [
         { id: "enabled",  label: "Enabled",  default: false, subtitle: "auto for V2.5" },
         { id: "disabled", label: "Disabled", default: true },
@@ -61,6 +73,7 @@ export const MiMoV25Deployment = () => {
     expertParallelism: {
       name: "expertParallelism",
       title: "Expert Parallelism",
+      condition: (values) => values.hardware !== "ascend-a5",
       items: [
         { id: "enabled",  label: "Enabled",  default: false, subtitle: "Pro Hopper" },
         { id: "disabled", label: "Disabled", default: true },
@@ -69,6 +82,7 @@ export const MiMoV25Deployment = () => {
     deepep: {
       name: "deepep",
       title: "DeepEP",
+      condition: (values) => values.hardware !== "ascend-a5",
       items: [
         { id: "enabled",  label: "Enabled",  default: false, subtitle: "needs deep_ep" },
         { id: "disabled", label: "Disabled", default: true,  subtitle: "default" },
@@ -77,6 +91,7 @@ export const MiMoV25Deployment = () => {
     reasoningParser: {
       name: "reasoningParser",
       title: "Reasoning Parser",
+      condition: (values) => values.hardware !== "ascend-a5",
       items: [
         { id: "enabled",  label: "Enabled",  default: true,  subtitle: "mimo" },
         { id: "disabled", label: "Disabled", default: false },
@@ -85,6 +100,7 @@ export const MiMoV25Deployment = () => {
     toolcall: {
       name: "toolcall",
       title: "Tool Call Parser",
+      condition: (values) => values.hardware !== "ascend-a5",
       items: [
         { id: "enabled",  label: "Enabled",  default: true,  subtitle: "mimo" },
         { id: "disabled", label: "Disabled", default: false },
@@ -136,6 +152,12 @@ export const MiMoV25Deployment = () => {
     const blackwell = spec ? spec.blackwell : false;
     const jax = spec ? spec.jax : false;
     const c = {};
+    // Ascend A5 (950PR/DT) recipes exist for MiMo-V2.5-Pro only; the
+    // CUDA-side toggles are hidden for A5.
+    if (hardware === "ascend-a5") {
+      c.modelVariant = { force: "pro", reason: "Ascend A5 recipes exist for MiMo-V2.5-Pro only." };
+      return c;
+    }
     // Both checkpoints are TP-interleaved (Pro: 8, base: 4), so attention-TP per
     // DP group must equal that factor. When the spec carries dp>1 (Pro/Hopper
     // tp=16, base tp=8) DP-attention with `--attn-dp-size = tp/factor` is required; without
@@ -227,8 +249,176 @@ export const MiMoV25Deployment = () => {
     setValues((prev) => ({ ...prev, [optionName]: value }));
   };
 
+  // Ascend A5 (950PR/DT) MiMo-V2.5-Pro MXFP4 recipes, transcribed from:
+  //   single: ascend-npus/model-deployment/tutorials/mimo_v2_5_pro
+  //   PD:     ascend-npus/model-deployment/best-practices/mimo_v2_5_pro
+  const ascendA5SingleCommand = String.raw`# ============================================================
+# Ascend A5 (950PR/DT), 1 node / 8 cards, PD mixed.
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+MODEL_PATH=/path/to/MiMo-V2.5-Pro-FP4-DFlash
+
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+export ASCEND_USE_FIA=1
+export HCCL_BUFFSIZE=300
+export HCCL_HOST_SOCKET_PORT_RANGE=auto
+export HCCL_OP_EXPANSION_MODE=AIV
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
+export SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=1
+export SGLANG_NPU_USE_SCATTER_PA_KV_CACHE=1
+export SGLANG_SET_CPU_AFFINITY=1
+export STREAMS_PER_DEVICE=32
+
+export DEEPEP_HYBRID_DEPLOYMENT=1
+export DEEPEP_HCCL_BUFFSIZE=2500
+export DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=0
+export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=4096
+export DEEPEP_NORMAL_LONG_SEQ_ROUND=10
+
+python3 -m sglang.launch_server \
+    --model-path "$MODEL_PATH" \
+    --host 127.0.0.1 --port 6688 \
+    --trust-remote-code \
+    --attention-backend ascend \
+    --device npu \
+    --tp-size 8 \
+    --chunked-prefill-size 8192 \
+    --max-running-requests 8 \
+    --mem-fraction-static 0.905 \
+    --max-total-tokens 600000 \
+    --swa-full-tokens-ratio 0.3 \
+    --disable-decode-cuda-graph \
+    --moe-a2a-backend deepep \
+    --deepep-mode auto
+`;
+
+  const ascendA5PdCommand = String.raw`# ============================================================
+# Before running, update the following variables:
+#   <prefill-node-ip>, <decode-node-ip>: node IP addresses
+#   <network-interface>: HCCL/GLOO network interface
+#   MODEL_PATH: path to the model weights directory
+#   DRAFT_MODEL_PATH: path to the draft model weights directory
+# ============================================================
+
+# ===== Prefill node (<prefill-node-ip>) =====
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+export ASCEND_MF_TRANSFER_PROTOCOL=device_urma
+export ASCEND_USE_FIA=1
+export HCCL_BUFFSIZE=300
+export HCCL_HOST_SOCKET_PORT_RANGE=auto
+export HCCL_OP_EXPANSION_MODE=AIV
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=600
+export SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=1
+export SGLANG_NPU_USE_SCATTER_PA_KV_CACHE=1
+export SGLANG_SET_CPU_AFFINITY=1
+export STREAMS_PER_DEVICE=32
+export ASCEND_MF_STORE_URL=tcp://<prefill-node-ip>:24670
+
+MODEL_PATH=/path/to/model-weights
+DRAFT_MODEL_PATH=/path/to/draft-model-weights
+
+export DEEPEP_HCCL_BUFFSIZE=2500
+export DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=0
+export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=4096
+export DEEPEP_NORMAL_LONG_SEQ_ROUND=10
+export GLOO_SOCKET_IFNAME=<network-interface>
+export HCCL_SOCKET_IFNAME=<network-interface>
+
+python3 -m sglang.launch_server \
+    --model-path "$MODEL_PATH" \
+    --disaggregation-mode prefill \
+    --host <prefill-node-ip> \
+    --port 8000 \
+    --disaggregation-bootstrap-port 8998 \
+    --attention-backend ascend \
+    --device npu \
+    --tp-size 8 \
+    --chunked-prefill-size 16384 \
+    --trust-remote-code \
+    --max-running-requests 32 \
+    --mem-fraction-static 0.85 \
+    --max-total-tokens 800000 \
+    --swa-full-tokens-ratio 0.3 \
+    --disaggregation-transfer-backend ascend \
+    --moe-a2a-backend deepep \
+    --deepep-mode normal \
+    --disable-radix-cache
+
+# ===== Decode node (<decode-node-ip>) =====
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+export ASCEND_MF_TRANSFER_PROTOCOL=device_urma
+export ASCEND_USE_FIA=1
+export HCCL_BUFFSIZE=300
+export HCCL_HOST_SOCKET_PORT_RANGE=auto
+export HCCL_OP_EXPANSION_MODE=AIV
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=600
+export SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=1
+export SGLANG_NPU_USE_SCATTER_PA_KV_CACHE=1
+export SGLANG_SET_CPU_AFFINITY=1
+export STREAMS_PER_DEVICE=32
+export ASCEND_MF_STORE_URL=tcp://<prefill-node-ip>:24670
+
+MODEL_PATH=/path/to/model-weights
+DRAFT_MODEL_PATH=/path/to/draft-model-weights
+
+export DEEPEP_HCCL_BUFFSIZE=1200
+export GLOO_SOCKET_IFNAME=<network-interface>
+export HCCL_SOCKET_IFNAME=<network-interface>
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+
+python3 -m sglang.launch_server \
+    --model-path "$MODEL_PATH" \
+    --disaggregation-mode decode \
+    --host <decode-node-ip> \
+    --port 8001 \
+    --attention-backend ascend \
+    --device npu \
+    --tp-size 8 \
+    --trust-remote-code \
+    --max-running-requests 16 \
+    --mem-fraction-static 0.9 \
+    --swa-full-tokens-ratio 0.1 \
+    --cuda-graph-bs-decode 1 2 4 8 12 16 \
+    --disaggregation-transfer-backend ascend \
+    --moe-a2a-backend deepep \
+    --deepep-mode low_latency \
+    --speculative-algorithm DFLASH \
+    --speculative-draft-model-path $DRAFT_MODEL_PATH \
+    --speculative-num-draft-tokens 8 \
+    --enable-metrics \
+    --disable-radix-cache
+
+# ===== Router (any host that can reach both nodes) =====
+# --model-id must match the MODEL_PATH the workers were launched with.
+sgl-router \
+    --model-id /path/to/model-weights \
+    --no-tokenizer \
+    --worker-urls http://<prefill-node-ip>:8000 http://<decode-node-ip>:8001 \
+    --host 127.0.0.1 \
+    --port 6688 \
+    --request-timeout-secs 1800 \
+    --stale-request-timeout-secs 1800
+`;
+
   const generateCommand = () => {
-    const { modelVariant, hardware, eagleMtp, dpAttention, expertParallelism, deepep, reasoningParser, toolcall } = values;
+    const { modelVariant, hardware, eagleMtp, dpAttention, expertParallelism, deepep, reasoningParser, toolcall, deploymentShape } = values;
+    if (hardware === "ascend-a5") {
+      return deploymentShape === "pd" ? ascendA5PdCommand : ascendA5SingleCommand;
+    }
     const specKey = `${modelVariant}|${hardware}`;
     const spec = HW_VARIANT_SPEC[specKey];
     const { slug, tp, multinode, nnodes, blackwell, jax } = spec;
@@ -433,6 +623,7 @@ export const MiMoV25Deployment = () => {
   return (
     <div style={containerStyle} className="not-prose">
       {Object.entries(options).map(([key, option]) => {
+        if (typeof option.condition === "function" && !option.condition(values)) return null;
         const items = resolveItems(option, constraints);
         return (
           <div key={key} style={cardStyle}>
