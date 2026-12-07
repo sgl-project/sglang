@@ -152,6 +152,10 @@ def test_fp8_paged_operand_pipeline_matches_bf16_dot(monkeypatch):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
         pytest.skip("FP8-capable CUDA GPU required")
 
+    device_name = torch.cuda.get_device_name(torch.cuda.current_device())
+    if sparse_attn_module._get_validated_fp8_chunk_pipeline_config(device_name) is None:
+        pytest.skip("H20 required for FP8 chunk-pipeline numerical validation")
+
     case = _fp8_paged_pipeline_case()
     run = lambda: sparse_gqa_paged_prefill_triton(*case.paged, max_q=4096)
     _set_qsa_device_name(monkeypatch, "NVIDIA H20")
@@ -2434,10 +2438,9 @@ def test_qsa_cp_extend_reads_cached_prefix_in_place(
 
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("heads", [1, 3, 6, 12])
-def test_qsa_large_fp8_prefill_float_reference(monkeypatch, head_dim, heads):
+def test_qsa_large_fp8_prefill_float_reference(head_dim, heads):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
         pytest.skip("FP8-capable CUDA GPU required")
-    _set_qsa_device_name(monkeypatch, "NVIDIA H20")
     torch.manual_seed(19)
     rows, prefix, topk = (
         (4096, 4096, 1024) if (head_dim, heads) == (256, 3) else (2053, 64, 64)
