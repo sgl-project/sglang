@@ -453,6 +453,63 @@ fn grpc_resume_expiry_restart_and_admission_capacity() {
 }
 
 #[test]
+fn grpc_resume_unacknowledged_terminals_hold_admission_slots() {
+    // Consume the entire response without acknowledging its terminal frame.
+    async fn finish(
+        rt: &Runtime,
+        client: &mut Client,
+        rid: &str,
+        token: i64,
+    ) -> proto::GenerationLease {
+        let mut stream = client.generate(request(rid)).await.unwrap().into_inner();
+        let lease = attached(&mut stream, 0).await;
+        let scheduler_rid = only_generate(rt);
+        emit(rt, &scheduler_rid, &[token], true);
+        assert_eq!(next_frame(&mut stream, 1).await, (vec![token], true));
+        assert!(stream.message().await.unwrap().is_none());
+        lease
+    }
+
+    run(async {
+        let (rt, addr) = decode(Limits {
+            executions: 2,
+            ..Limits::default()
+        });
+        let mut client = connect_grpc(addr).await;
+        let first = finish(&rt, &mut client, "first", 11).await;
+        let second = finish(&rt, &mut client, "second", 22).await;
+
+        let rejected = client.generate(request("third")).await.unwrap_err();
+        assert_eq!(rejected.code(), Code::ResourceExhausted);
+        no_scheduler_messages(&rt);
+
+        confirm(&mut client, &first, 1).await;
+        let third = finish(&rt, &mut client, "third", 33).await;
+        let mut reader = connect_grpc(addr).await;
+        let mut stream = reader
+            .resume_generate(resume(&second, 0))
+            .await
+            .unwrap()
+            .into_inner();
+        let lease = attached(&mut stream, 0).await;
+        assert_eq!(lease.handle, second.handle);
+        assert_eq!(next_frame(&mut stream, 1).await, (vec![22], true));
+        assert!(stream.message().await.unwrap().is_none());
+        confirm(&mut reader, &lease, 1).await;
+        confirm(&mut client, &third, 1).await;
+        no_scheduler_messages(&rt);
+
+        // Prompt ACKs allow more completed requests than the slot limit.
+        for token in 1..=3 {
+            let lease = finish(&rt, &mut client, &format!("prompt-ack-{token}"), token).await;
+            confirm(&mut client, &lease, 1).await;
+        }
+        no_scheduler_messages(&rt);
+        rt.request_shutdown();
+    });
+}
+
+#[test]
 fn grpc_resume_replay_limit_records_error_and_reclaims_slot() {
     run(async {
         let (rt, address) = decode(Limits {
