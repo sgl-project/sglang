@@ -15,7 +15,7 @@ from sglang.srt.managers import multimodal_processor
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors import base_processor, qwen_vl
+from sglang.srt.multimodal.processors import base_processor, kimi_k3, qwen_vl
 from sglang.srt.multimodal.processors.base_processor import (
     _pixel_values_transport_dtype,
 )
@@ -254,6 +254,29 @@ class TestPixelValuesTransportDtype(CustomTestCase):
         builds, and without the model dtype it silently keeps sending fp32."""
         proc = self._bind(base_gpu_id=1, device_sms=[90, 80])
         self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
+
+    def test_kimi_defers_by_the_size_it_would_send(self):
+        """Kimi-K3 sends the raw image only when it is no larger than the pixel
+        values it would send instead, which the cast halves."""
+        proc = kimi_k3.KimiK3ImageProcessor.__new__(kimi_k3.KimiK3ImageProcessor)
+        proc._feature_transport = SimpleNamespace(mm_feature_transport="cpu")
+        proc._processor = SimpleNamespace(
+            preprocess_config=SimpleNamespace(
+                patch_size=14,
+                merge_kernel_size=2,
+                in_patch_limit=450,
+                patch_limit_on_one_side=512,
+                fixed_output_tokens=None,
+            )
+        )
+        # Resized to 296x296 and padded to 308x308: the raw image is smaller
+        # than its fp32 pixel values and larger than its bf16 ones.
+        image = Image.new("RGB", (560, 560))
+        with patch.object(kimi_k3, "is_cuda", return_value=True):
+            for dtype, defer in ((None, True), (torch.bfloat16, False)):
+                proc._pixel_values_dtype = dtype
+                with self.subTest(dtype=dtype):
+                    self.assertIs(proc._should_defer_gpu_preprocessing([image]), defer)
 
     def test_any_pre_sm80_gpu_keeps_fp32_pixels(self):
         """Below sm80 the runner computes a bf16 checkpoint in fp16, so pixels

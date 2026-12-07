@@ -565,6 +565,8 @@ class KimiK3ImageProcessor(
 
         raw_bytes = 0
         processed_bytes = 0
+        # Eager pixel values travel in the transport dtype (`_cast_pixel_values`).
+        itemsize = (self._pixel_values_dtype or torch.float32).itemsize
         config = self._processor.preprocess_config
         patch_size = config.patch_size
         for image in images:
@@ -592,7 +594,7 @@ class KimiK3ImageProcessor(
             raw_bytes += channels * width * height
             padded_width = resize_config["new_width"] + resize_config["pad_width"]
             padded_height = resize_config["new_height"] + resize_config["pad_height"]
-            processed_bytes += 3 * padded_width * padded_height * torch.float32.itemsize
+            processed_bytes += 3 * padded_width * padded_height * itemsize
 
         return raw_bytes <= processed_bytes
 
