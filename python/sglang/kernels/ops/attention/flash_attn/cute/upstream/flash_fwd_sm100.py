@@ -33,37 +33,37 @@ from cutlass.cutlass_dsl import Arch, BaseDSL
 
 from quack import copy_utils, layout_utils
 
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.compat import LayoutEnum, SmemAllocator, TmemAllocator
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.copy_utils import store_zero_fp32_row
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.paged_kv import PagedKVManager, resolve_paged_token
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.cute_dsl_utils import assume_tensor_aligned
-from sglang.kernels.ops.attention.flash_attn.cute.hd256 import utils
-import sglang.kernels.ops.attention.flash_attn.cute.hd256.pipeline as pipeline_custom
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.compat import LayoutEnum, SmemAllocator, TmemAllocator
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.copy_utils import store_zero_fp32_row
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.paged_kv import PagedKVManager, resolve_paged_token
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.cute_dsl_utils import assume_tensor_aligned
+from sglang.kernels.ops.attention.flash_attn.cute.upstream import utils
+import sglang.kernels.ops.attention.flash_attn.cute.upstream.pipeline as pipeline_custom
 import cutlass.pipeline as cutlass_pipeline
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.mask import AttentionMask
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.softmax import (
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.mask import AttentionMask
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.softmax import (
     SoftmaxSm100,
     apply_score_mod_inner,
     apply_learnable_sink,
     load_learnable_sink,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.seqlen_info import SeqlenInfoQK
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.block_info import BlockInfo
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.block_sparsity import BlockSparseTensors
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.block_sparse_utils import (
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.seqlen_info import SeqlenInfoQK
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.block_info import BlockInfo
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.block_sparsity import BlockSparseTensors
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.block_sparse_utils import (
     get_total_block_count,
     produce_block_sparse_loads_sm100,
     softmax_block_sparse_sm100,
     handle_block_sparse_empty_tile_correction_sm100,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.pack_gqa import PackGQA, pack_gqa_layout
-from sglang.kernels.ops.attention.flash_attn.cute.hd256 import mma_sm100_desc as sm100_desc
-from sglang.kernels.ops.attention.flash_attn.cute.hd256 import blackwell_helpers as sm100_utils
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.named_barrier import NamedBarrierFwdSm100
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.pack_gqa import PackGQA, pack_gqa_layout
+from sglang.kernels.ops.attention.flash_attn.cute.upstream import mma_sm100_desc as sm100_desc
+from sglang.kernels.ops.attention.flash_attn.cute.upstream import blackwell_helpers as sm100_utils
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.named_barrier import NamedBarrierFwdSm100
 from cutlass.cute import FastDivmodDivisorV2
 from quack.cute_dsl_utils import ParamsBase
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.tile_scheduler import (
     SchedulerState,
     SchedulingMode,
     TileSchedulerArguments,
@@ -74,10 +74,10 @@ from sglang.kernels.ops.attention.flash_attn.cute.hd256.tile_scheduler import (
     SingleTileVarlenScheduler,
     DynamicPersistentVarlenScheduler,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.fa_logging import fa_log, fa_printf
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.utils import smid
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.utils import AuxData
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.config import (
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.fa_logging import fa_log, fa_printf
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.utils import smid
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.utils import AuxData
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.config import (
     SM100_LAUNCH_REGISTERS,
     SM100_MAX_KV_STAGE,
     SM100_PV_ONES_ALIGN_BYTES,

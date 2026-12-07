@@ -6,8 +6,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, const_expr
 
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.compat import SmemAllocator
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.utils import get_batch_from_cu_tensor
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.compat import SmemAllocator
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.utils import get_batch_from_cu_tensor
 
 
 class CuSeqlensToBlocksKernel:

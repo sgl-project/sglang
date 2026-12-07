@@ -1681,7 +1681,7 @@ def routes_dynamic_varlen(config: FwdConfig, inputs: FwdHeuristicInputs) -> bool
         and inputs.batch_size * m_tile > inputs.total_q * rows_per_token
     ):
         return False
-    from sglang.kernels.ops.attention.flash_attn.cute.hd256.tile_scheduler import DynamicPersistentVarlenScheduler as Sched
+    from sglang.kernels.ops.attention.flash_attn.cute.upstream.tile_scheduler import DynamicPersistentVarlenScheduler as Sched
 
     max_tiles = Sched.max_claimable_tiles(
         inputs.total_q,

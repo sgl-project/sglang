@@ -25,23 +25,23 @@ from cutlass.cute.typing import Float32, Int32
 from cutlass import const_expr
 from quack import copy_utils
 
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.block_info import BlockInfo
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.block_sparsity import BlockSparseTensors
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.config import FwdConfig
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.compat import SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.cute_dsl_utils import assume_tensor_aligned
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.flash_fwd_sm100 import DescaleTensors
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.named_barrier import NamedBarrierFwdSm100SwapAB
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.pipeline import NamedBarrier
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.tile_scheduler import SingleTileScheduler, TileSchedulerArguments
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.pack_gqa import pack_gqa_layout, select_modes
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.paged_kv import resolve_paged_token
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.seqlen_info import SeqlenInfoQK
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.softmax import apply_score_mod_inner
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.mask import call_mask_mod
-from sglang.kernels.ops.attention.flash_attn.cute.hd256 import utils
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.utils import AuxData, scalar_to_ssa, ssa_to_scalar
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.block_info import BlockInfo
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.block_sparsity import BlockSparseTensors
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.config import FwdConfig
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.compat import SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.cute_dsl_utils import assume_tensor_aligned
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.flash_fwd_sm100 import DescaleTensors
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.named_barrier import NamedBarrierFwdSm100SwapAB
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.pipeline import NamedBarrier
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.tile_scheduler import SingleTileScheduler, TileSchedulerArguments
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.pack_gqa import pack_gqa_layout, select_modes
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.paged_kv import resolve_paged_token
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.seqlen_info import SeqlenInfoQK
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.softmax import apply_score_mod_inner
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.mask import call_mask_mod
+from sglang.kernels.ops.attention.flash_attn.cute.upstream import utils
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.utils import AuxData, scalar_to_ssa, ssa_to_scalar
 
 
 exp2_fast = partial(cute.math.exp2, fastmath=True)

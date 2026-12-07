@@ -25,15 +25,15 @@ from cutlass.cutlass_dsl import Arch, BaseDSL
 
 from quack import copy_utils, layout_utils
 
-from sglang.kernels.ops.attention.flash_attn.cute.hd256 import utils
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.seqlen_info import SeqlenInfo, sequence_row_offset
+from sglang.kernels.ops.attention.flash_attn.cute.upstream import utils
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.seqlen_info import SeqlenInfo, sequence_row_offset
 from quack.cute_dsl_utils import ParamsBase
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.tile_scheduler import (
     SingleTileScheduler,
     SingleTileVarlenScheduler,
     TileSchedulerArguments,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.pack_gqa import pack_gqa_layout
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.pack_gqa import pack_gqa_layout
 
 
 def offset_rows(mT: cute.Tensor, row_offset) -> cute.Tensor:

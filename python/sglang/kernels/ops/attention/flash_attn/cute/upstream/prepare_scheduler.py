@@ -10,8 +10,8 @@ import cutlass.cute as cute
 from cutlass import Int32, const_expr, Float32
 from cutlass.cute import FastDivmodDivisorV2
 from cutlass.cutlass_dsl import Arch, BaseDSL
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.compat import SmemAllocator
-import sglang.kernels.ops.attention.flash_attn.cute.hd256.utils as utils
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.compat import SmemAllocator
+import sglang.kernels.ops.attention.flash_attn.cute.upstream.utils as utils
 
 
 class SchedulerMetadataTensorsTorch(NamedTuple):

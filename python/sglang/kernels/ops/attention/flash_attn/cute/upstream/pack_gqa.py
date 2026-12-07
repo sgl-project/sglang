@@ -9,7 +9,7 @@ from cutlass.cute.nvgpu import cpasync
 
 
 from quack import layout_utils
-import sglang.kernels.ops.attention.flash_attn.cute.hd256.utils as utils
+import sglang.kernels.ops.attention.flash_attn.cute.upstream.utils as utils
 
 
 def pack_gqa_layout(T, qhead_per_kvhead, nheads_kv, head_idx, seqlen_idx=0):

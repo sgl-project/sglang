@@ -21,8 +21,8 @@ from cutlass.utils.hardware_info import HardwareInfo
 
 from quack.cute_dsl_utils import ParamsBase
 
-import sglang.kernels.ops.attention.flash_attn.cute.hd256.utils as utils
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.fast_math import clz
+import sglang.kernels.ops.attention.flash_attn.cute.upstream.utils as utils
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.fast_math import clz
 
 
 class SchedulingMode(IntEnum):

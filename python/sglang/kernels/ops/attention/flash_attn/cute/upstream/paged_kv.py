@@ -6,7 +6,7 @@ import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync
 from cutlass import Int32, const_expr
 
-from sglang.kernels.ops.attention.flash_attn.cute.hd256 import utils
+from sglang.kernels.ops.attention.flash_attn.cute.upstream import utils
 from quack.cute_dsl_utils import ParamsBase
 from cutlass.cute import FastDivmodDivisorV2
 

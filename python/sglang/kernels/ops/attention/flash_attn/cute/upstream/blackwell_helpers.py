@@ -8,7 +8,7 @@ from cutlass import Int32, Boolean, const_expr
 from cutlass.cute.nvgpu import tcgen05
 from cutlass._mlir.dialects import llvm
 
-import sglang.kernels.ops.attention.flash_attn.cute.hd256.mma_sm100_desc as sm100_desc
+import sglang.kernels.ops.attention.flash_attn.cute.upstream.mma_sm100_desc as sm100_desc
 
 
 def _tcgen05_mma_kind(op: cute.nvgpu.tcgen05.mma.MmaOp) -> str:

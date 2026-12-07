@@ -10,10 +10,10 @@ import cutlass.cute as cute
 from cutlass import Float32, Boolean
 
 from quack import layout_utils
-import sglang.kernels.ops.attention.flash_attn.cute.hd256.utils as utils
+import sglang.kernels.ops.attention.flash_attn.cute.upstream.utils as utils
 from quack.cute_dsl_utils import ParamsBase
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.seqlen_info import SeqlenInfoQK
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.utils import AuxData
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.seqlen_info import SeqlenInfoQK
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.utils import AuxData
 
 
 @cute.jit

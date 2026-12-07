@@ -14,11 +14,11 @@ from cutlass import Float32, Int32, const_expr
 from quack import copy_utils
 
 # Import data structures from block_sparsity
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.block_sparsity import BlockSparseTensors
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.named_barrier import NamedBarrierBwd
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.seqlen_info import SeqlenInfoQK
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.softmax import apply_learnable_sink, load_learnable_sink
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.utils import AuxData
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.block_sparsity import BlockSparseTensors
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.named_barrier import NamedBarrierBwd
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.seqlen_info import SeqlenInfoQK
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.softmax import apply_learnable_sink, load_learnable_sink
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.utils import AuxData
 
 
 @cute.jit

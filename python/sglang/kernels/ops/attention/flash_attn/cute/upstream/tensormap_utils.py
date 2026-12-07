@@ -7,7 +7,7 @@ past the end then arrive zero-filled from a bounded footprint (#3071).
 
 import cutlass
 import cutlass.cute as cute
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.compat import TensorMapManager, TensorMapUpdateMode
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.compat import TensorMapManager, TensorMapUpdateMode
 
 
 @cute.jit

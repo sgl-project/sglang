@@ -18,7 +18,7 @@ import cutlass
 import cutlass.cute as cute
 import tvm_ffi
 from cutlass.cutlass_dsl import JitCompiledFunction
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.fa_logging import fa_log
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.fa_logging import fa_log
 
 # Pre-load cute DSL runtime libraries with RTLD_GLOBAL so that their symbols
 # (e.g. _cudaLibraryLoadData) are visible to .so modules loaded later via dlopen.

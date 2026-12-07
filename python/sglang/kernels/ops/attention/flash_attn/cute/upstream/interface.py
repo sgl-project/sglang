@@ -18,9 +18,9 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Float32
 from quack.compile_utils import make_fake_tensor as fake_tensor
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.cache_utils import get_jit_cache
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.testing import is_fake_mode
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.config import (
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.cache_utils import get_jit_cache
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.testing import is_fake_mode
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.config import (
     BwdConfig,
     BwdHeuristicInputs,
     FwdConfig,
@@ -44,15 +44,15 @@ from sglang.kernels.ops.attention.flash_attn.cute.hd256.config import (
 
 
 if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
-    from sglang.kernels.ops.attention.flash_attn.cute.hd256 import cute_dsl_ptxas  # noqa: F401
+    from sglang.kernels.ops.attention.flash_attn.cute.upstream import cute_dsl_ptxas  # noqa: F401
 
     # Patch to dump ptx and then use system ptxas to compile to cubin
     cute_dsl_ptxas.patch()
 
 
-from sglang.kernels.ops.attention.flash_attn.cute.hd256 import utils
-from sglang.kernels.ops.attention.flash_attn.cute.hd256 import fa_logging
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.cute_dsl_utils import (
+from sglang.kernels.ops.attention.flash_attn.cute.upstream import utils
+from sglang.kernels.ops.attention.flash_attn.cute.upstream import fa_logging
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.cute_dsl_utils import (
     get_aux_tensor_metadata,
     get_broadcast_dims,
     get_num_sms_for_selection,
@@ -61,16 +61,16 @@ from sglang.kernels.ops.attention.flash_attn.cute.hd256.cute_dsl_utils import (
     to_cute_tensor,
     validate_output_layout,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.flash_fwd_sm100 import FlashAttentionForwardSm100, DescaleTensors
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.flash_bwd_preprocess import FlashAttentionBackwardPreprocess, PackGQA
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.flash_fwd_combine import FlashAttentionForwardCombine
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.prepare_scheduler import FlashPrepareScheduler, SchedulerMetadataTensorsTorch
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.tile_scheduler import DynamicPersistentVarlenScheduler
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.cu_blocks_kernel import CuSeqlensToBlocksKernel, CuBlocksToBatchKernel
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.flash_fwd_sm100 import FlashAttentionForwardSm100, DescaleTensors
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.flash_bwd_preprocess import FlashAttentionBackwardPreprocess, PackGQA
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.flash_fwd_combine import FlashAttentionForwardCombine
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.prepare_scheduler import FlashPrepareScheduler, SchedulerMetadataTensorsTorch
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.tile_scheduler import DynamicPersistentVarlenScheduler
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.cu_blocks_kernel import CuSeqlensToBlocksKernel, CuBlocksToBatchKernel
 
 
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.utils import AuxData
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.block_sparsity import (
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.utils import AuxData
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.block_sparsity import (
     BlockSparseTensorsTorch,
     get_sparse_q_block_size,
     to_cute_block_sparse_tensors,
@@ -1526,7 +1526,7 @@ def _flash_attn_fwd(
                     else {}
                 )
                 if use_swapab:
-                    from sglang.kernels.ops.attention.flash_attn.cute.hd256.flash_fwd_decode_sm100 import FlashAttentionForwardSm100SwapAB
+                    from sglang.kernels.ops.attention.flash_attn.cute.upstream.flash_fwd_decode_sm100 import FlashAttentionForwardSm100SwapAB
                     fwd_cls = FlashAttentionForwardSm100SwapAB
                 fa_fwd = fwd_cls(
                     head_dim,

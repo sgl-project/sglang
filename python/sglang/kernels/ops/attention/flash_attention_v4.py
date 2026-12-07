@@ -226,7 +226,7 @@ def _routes_to_upstream_hd256(
 ) -> bool:
     # The vendored dedicated hd256 kernel rejects per-request lengths (paged KV),
     # sliding windows, softcap and mask_mod; the upstream snapshot under
-    # flash_attn/cute/hd256 serves those. Calls it already runs stay on it.
+    # flash_attn/cute/upstream serves those. Calls it already runs stay on it.
     # An FP8 KV cache gives FP8 Q/K/V (one dtype) with optional per-(sequence,
     # kv head) descales; the snapshot takes those as TensorwiseScales and writes
     # a bf16 output. Mixed Q and KV dtypes keep the old path and its error.
@@ -278,7 +278,7 @@ def _upstream_hd256_fwd(
     return_softmax_lse,
     out,
 ):
-    from sglang.kernels.ops.attention.flash_attn.cute.hd256.interface import (
+    from sglang.kernels.ops.attention.flash_attn.cute.upstream.interface import (
         TensorwiseScales,
         _flash_attn_fwd,
     )

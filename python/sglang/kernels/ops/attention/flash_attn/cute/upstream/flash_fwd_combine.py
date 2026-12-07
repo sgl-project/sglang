@@ -14,11 +14,11 @@ from cutlass import Float32, Int32, Boolean, const_expr
 
 from quack.cute_dsl_utils import ParamsBase
 
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.compat import SmemAllocator
-from sglang.kernels.ops.attention.flash_attn.cute.hd256 import utils
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.cute_dsl_utils import assume_tensor_aligned
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.seqlen_info import SeqlenInfo
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.compat import SmemAllocator
+from sglang.kernels.ops.attention.flash_attn.cute.upstream import utils
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.cute_dsl_utils import assume_tensor_aligned
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.seqlen_info import SeqlenInfo
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.tile_scheduler import (
     SingleTileScheduler,
     SingleTileVarlenScheduler,
     TileSchedulerArguments,

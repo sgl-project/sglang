@@ -8,9 +8,9 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32, const_expr
 
 from quack import layout_utils
-import sglang.kernels.ops.attention.flash_attn.cute.hd256.utils as utils
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.seqlen_info import SeqlenInfoQK
-from sglang.kernels.ops.attention.flash_attn.cute.hd256.utils import AuxData
+import sglang.kernels.ops.attention.flash_attn.cute.upstream.utils as utils
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.seqlen_info import SeqlenInfoQK
+from sglang.kernels.ops.attention.flash_attn.cute.upstream.utils import AuxData
 
 MaskGenFn: TypeAlias = Callable[[int], Uint32]
 MASK_R2P_CHUNK_SIZE: int = 32
