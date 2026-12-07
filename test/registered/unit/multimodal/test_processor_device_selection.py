@@ -300,6 +300,7 @@ class TestCpuDecode(CustomTestCase):
                 with self.subTest(cls=cls.__name__, path=path):
                     processor = _make(cls, mm_preprocessing_device="cpu")
                     processor.gpu_image_decode = False
+                    processor._gpu_image_decode_override = False
                     processor._video_decode_device = "cpu"
                     processor.io_executor = ThreadPoolExecutor(max_workers=1)
                     self.addCleanup(processor.io_executor.shutdown)
@@ -322,6 +323,41 @@ class TestCpuDecode(CustomTestCase):
                     load_image.assert_called_once()
                     self.assertEqual(load_image.call_args.args, ("img", False))
                     load_video.assert_called_once_with("clip", use_gpu=False)
+
+    def test_auto_keeps_legacy_loader_overrides_working(self):
+        """Under auto, the loaders must not send decode arguments that a
+        per-item loader override predating them would reject."""
+        image = SimpleNamespace(mode="RGB", load=lambda: None)
+        loaded = []
+
+        class _LegacyLoaderProcessor(_StubProcessor):
+            @classmethod
+            def _load_single_item(
+                cls,
+                data,
+                modality,
+                frame_count_limit=None,
+                audio_sample_rate=None,
+                discard_alpha_channel=True,
+            ):
+                loaded.append(data)
+                return image
+
+        tokens = MultimodalSpecialTokens(image_token="<image>").build(None)
+        for path in ("fast_load_mm_data", "legacy_load_mm_data"):
+            with self.subTest(path=path):
+                loaded.clear()
+                processor = _make(_LegacyLoaderProcessor)
+                processor.io_executor = ThreadPoolExecutor(max_workers=1)
+                self.addCleanup(processor.io_executor.shutdown)
+                asyncio.run(
+                    getattr(processor, path)(
+                        prompt="<image>",
+                        multimodal_tokens=tokens,
+                        image_data=["img"],
+                    )
+                )
+                self.assertEqual(loaded, ["img"])
 
     def test_load_single_item_uses_the_given_decode_mode(self):
         image = SimpleNamespace(mode="RGB", load=lambda: None)

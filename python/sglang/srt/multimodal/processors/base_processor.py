@@ -34,6 +34,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
 )
 from sglang.srt.multimodal.media_budget import clear_inherited_media_budget
 from sglang.srt.multimodal.media_io import (
+    GPUImageDecodeMode,
     configure_media_url_security,
     media_url_security_config,
 )
@@ -256,6 +257,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     mm_tokens: Optional[MultimodalSpecialTokens] = None
     # Video decode device for the loaders; None keeps the class's video placement.
     _video_decode_device: Optional[str] = None
+    # Image decode mode for the loaders; None keeps the class's decode mode.
+    _gpu_image_decode_override: Optional[GPUImageDecodeMode] = None
 
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
@@ -294,6 +297,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         # preprocessing keeps free.
         if get_mm().mm_preprocessing_device == "cpu":
             self.gpu_image_decode = False
+            self._gpu_image_decode_override = False
             self._video_decode_device = "cpu"
         self._cpu_executor_lock = threading.Lock()
         self.cpu_executor = self._create_cpu_executor()
@@ -855,7 +859,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                         discard_alpha_channel,
                         **self._chosen_load_kwargs(
                             video_decode_device=self._video_decode_device,
-                            gpu_image_decode=self.gpu_image_decode,
+                            gpu_image_decode=self._gpu_image_decode_override,
                         ),
                     )
                 )
@@ -1011,7 +1015,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             audio_sample_rate=audio_sample_rate,
             discard_alpha_channel=discard_alpha_channel,
             video_decode_device=self._video_decode_device,
-            gpu_image_decode=self.gpu_image_decode,
+            gpu_image_decode=self._gpu_image_decode_override,
         )
 
         return BaseMultiModalProcessorOutput(
