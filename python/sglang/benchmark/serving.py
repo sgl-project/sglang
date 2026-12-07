@@ -27,6 +27,7 @@ import traceback
 import uuid
 import warnings
 from argparse import ArgumentParser
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -1698,8 +1699,15 @@ async def benchmark(
     )
     goodput = None
     if args.goodput:
+        slo_items = (
+            args.goodput.items() if isinstance(args.goodput, Mapping) else args.goodput
+        )
+        # Meeting every SLO for a metric is equivalent to meeting its lowest limit.
+        goodput_slos = {}
+        for metric, threshold in slo_items:
+            goodput_slos[metric] = min(threshold, goodput_slos.get(metric, threshold))
         goodput = calculate_goodput(
-            outputs=outputs, goodput_slos=dict(args.goodput), dur_s=benchmark_duration
+            outputs=outputs, goodput_slos=goodput_slos, dur_s=benchmark_duration
         )
 
     print("\n{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))

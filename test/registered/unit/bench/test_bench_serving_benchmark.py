@@ -68,7 +68,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
         self.output_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.output_dir.cleanup)
 
-    def _run(self, rows, backend, use_trace_timestamps=False):
+    def _run(self, rows, backend, use_trace_timestamps=False, goodput=None):
         set_global_args(
             Namespace(
                 backend=backend,
@@ -82,7 +82,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
                 header=None,
                 cache_report=False,
                 plot_throughput=False,
-                goodput=None,
+                goodput=goodput,
                 sharegpt_output_len=None,
                 random_input_len=None,
                 random_output_len=None,
@@ -134,6 +134,21 @@ class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
         self.assertGreaterEqual(
             second_arrival - first_arrival, TRACE_GAP_MS / 1000.0 * 0.75
         )
+
+
+class TestBenchServingGoodput(_BenchmarkRunTestCase):
+    def test_uses_strictest_slo_per_metric(self):
+        row = DatasetRow(prompt="p", prompt_len=1, output_len=1)
+        expected_slos = {"ttft": 50.5, "e2el": 200.0}
+        cases = (
+            [("ttft", 50.5), ("e2el", 200.0), ("ttft", 100.0)],
+            [("ttft", 100.0), ("e2el", 200.0), ("ttft", 50.5)],
+            expected_slos.copy(),
+        )
+        for slos in cases:
+            with self.subTest(slos=slos):
+                result = self._run([row], backend="vllm-chat", goodput=slos)
+                self.assertEqual(result["goodput_slos_ms"], expected_slos)
 
 
 class TestBenchServingCiCacheFlush(_BenchmarkRunTestCase):
