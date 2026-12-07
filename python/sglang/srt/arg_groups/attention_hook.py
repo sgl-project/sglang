@@ -243,6 +243,19 @@ def handle_attention_backend_compatibility(server_args: Any):
                 "fmha_v2 prefill path does not implement CP shard masking."
             )
 
+    # FA4 decode of an MLA model is absorbed MLA, and its qv argument only exists on
+    # SM100/SM110 in flash_attn.cute; elsewhere decode graph capture fails.
+    if (
+        decode_backend == "fa4"
+        and use_mla_backend(server_args)
+        and not get_platform().is_sm100_or_sm110
+    ):
+        raise ValueError(
+            "The fa4 decode backend runs absorbed MLA, which needs SM100/SM110; "
+            "this GPU cannot run it for an MLA model. Use "
+            "--decode-attention-backend fa3."
+        )
+
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 
     run_post_process_pass(server_args, _fa4_page_constraint)

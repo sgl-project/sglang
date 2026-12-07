@@ -2544,6 +2544,51 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestFa4MlaDecodeArchGate(CustomTestCase):
+    """fa4 decode of an MLA model must be refused at startup off SM100/SM110:
+    it would run absorbed MLA, and decode graph capture dies on that."""
+
+    def _make_args(self, attention_backend, prefill=None, decode=None, mla=True):
+        from sglang.srt.configs.model_config import AttentionArch
+
+        args = ServerArgs(model_path="dummy")
+        args.attention_backend = attention_backend
+        args.prefill_attention_backend = prefill
+        args.decode_attention_backend = decode
+        args._model_config = MagicMock()
+        args._model_config.attention_arch = (
+            AttentionArch.MLA if mla else AttentionArch.MHA
+        )
+        return args
+
+    @override_platform(is_sm90=True, is_sm100=False, is_sm100_or_sm110=False)
+    def test_sm90_mla_combined_fa4_rejected(self):
+        with self.assertRaisesRegex(
+            ValueError, "absorbed MLA, which needs SM100/SM110"
+        ):
+            handle_attention_backend_compatibility(self._make_args("fa4"))
+
+    @override_platform(is_sm90=True, is_sm100=False, is_sm100_or_sm110=False)
+    def test_sm90_mla_decode_fa4_rejected(self):
+        args = self._make_args(None, prefill="fa3", decode="fa4")
+        with self.assertRaisesRegex(ValueError, "--decode-attention-backend fa3"):
+            handle_attention_backend_compatibility(args)
+
+    @override_platform(is_sm90=True, is_sm100=False, is_sm100_or_sm110=False)
+    def test_sm90_mla_prefill_only_fa4_allowed(self):
+        handle_attention_backend_compatibility(
+            self._make_args(None, prefill="fa4", decode="fa3")
+        )
+
+    @override_platform(is_sm90=True, is_sm100=False, is_sm100_or_sm110=False)
+    def test_sm90_mha_fa4_allowed(self):
+        handle_attention_backend_compatibility(self._make_args("fa4", mla=False))
+
+    @override_platform(is_sm100=True, is_sm100_or_sm110=True)
+    def test_sm100_mla_fa4_allowed(self):
+        handle_attention_backend_compatibility(self._make_args("fa4"))
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
