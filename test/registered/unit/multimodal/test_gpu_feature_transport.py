@@ -11,7 +11,7 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class TestCudaVmmFeatureTransport(unittest.TestCase):
@@ -610,6 +610,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         req.session = None
         req.grammar = object()
         req.origin_input_ids = [1, 2]
+        req.bidir_prefix_len = -1
         req.return_logprob = True
         req.logprob_start_len = 0
         req.to_finish = None

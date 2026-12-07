@@ -11,9 +11,11 @@ from sglang.srt.disaggregation.common.utils import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
 )
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import (
+    TransferBackend,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
 )
@@ -21,7 +23,7 @@ from sglang.srt.disaggregation.warmup import warmup
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _plan(*, src, dst, page_size, dcp_size, dcp_rank, **kwargs):
@@ -218,6 +220,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         )
         req = SimpleNamespace(
             rid="sharded-host-indices",
+            bootstrap_host="10.0.0.1",
             kv=SimpleNamespace(req_pool_idx=0),
             origin_input_ids=[0] * total,
             extend_end=total,
@@ -239,6 +242,8 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             disagg_metadata_buffers=Mock(),
             disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager),
             disagg_prefill_pending_chunk_rids=set(),
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            transfer_backend=TransferBackend.NIXL,
         )
         with patch(
             "sglang.srt.disaggregation.prefill.async_d2h",
