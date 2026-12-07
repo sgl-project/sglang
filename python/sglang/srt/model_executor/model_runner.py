@@ -296,6 +296,11 @@ from sglang.srt.state_capturer.routed_experts import (
     get_global_experts_capturer,
     set_global_experts_capturer,
 )
+from sglang.srt.state_capturer.routed_experts_forcing import (
+    RoutedExpertsForcing,
+    forcing_forward,
+    set_global_routed_experts_forcing,
+)
 from sglang.srt.true_on_policy import is_tp_invariant_target
 from sglang.srt.utils import (
     get_available_gpu_memory,
@@ -1244,6 +1249,7 @@ class ModelRunner:
         if not self.is_draft_worker:
             self.init_routed_experts_capturer()
         self.init_indexer_capturer()
+        self.maybe_init_routed_experts_forcing()
 
         self.graph_shared_output = None
         # Set once real decode CUDA graphs are captured (makes on-flip role-switch
@@ -1569,6 +1575,20 @@ class ModelRunner:
                 stage_end_layer=self.layer_info.end_layer,
                 device=self.device,
                 max_decode_tokens=self._max_decode_capture_tokens(),
+            )
+        )
+
+    def maybe_init_routed_experts_forcing(self):
+        if (
+            not get_exec().features.enable_routed_experts_forcing
+            or self.is_draft_worker
+        ):
+            return
+        set_global_routed_experts_forcing(
+            RoutedExpertsForcing.create(
+                model=self.model,
+                capturer=get_global_experts_capturer(),
+                expert_location=get_global_expert_location_metadata(),
             )
         )
 
@@ -2416,7 +2436,12 @@ class ModelRunner:
                 ForwardContext(attn_backend=self.attn_backend),
                 forward_batch=forward_batch,
             )
-        with ctx_mgr:
+        forcing_ctx = (
+            contextlib.nullcontext()
+            if forward_batch.forced_routes is None
+            else forcing_forward(forward_batch.forced_routes, device=self.device)
+        )
+        with ctx_mgr, forcing_ctx:
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
                 if self.device == "cpu"
@@ -2479,6 +2504,8 @@ class ModelRunner:
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
                 and forward_batch.token_indices_to_pool is None
+                # A prefill graph replays the gates' own top-k: forced extends run eagerly.
+                and forward_batch.forced_routes is None
                 and _prefill_cuda_graph_allows_context_parallel(
                     self.prefill_cuda_graph_runner, forward_batch
                 )

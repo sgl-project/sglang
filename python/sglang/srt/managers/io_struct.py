@@ -356,6 +356,9 @@ class GenerateReqInput:
     # Ascending layer ids in (0, num_hidden_layers) at which the stored routed experts
     # and indexer top-k are cut into one field per layer block; tokenizer-only.
     replay_layer_splits: Optional[List[int]] = None
+    # Routed-experts forcing: the session whose held routed experts are reused for
+    # recomputed positions below routed_experts_start_len.
+    routed_experts_session_key: Optional[str] = None
 
     # The modalities of the image data [image, multi-images, video]
     modalities: Optional[List[str]] = None
@@ -560,6 +563,11 @@ class GenerateReqInput:
             raise ValueError(
                 "return_outputs_via_store supports one prompt with n=1 "
                 "and no beam search."
+            )
+        if self.routed_experts_session_key is not None and not self.is_single:
+            raise ValueError(
+                "routed_experts_session_key is not supported with batch requests "
+                "or n > 1."
             )
 
         if self.is_single:
@@ -1260,6 +1268,7 @@ class GenerateReqInput:
             return_indexer_topk=self.return_indexer_topk,
             return_outputs_via_store=self.return_outputs_via_store,
             replay_layer_splits=self.replay_layer_splits,
+            routed_experts_session_key=self.routed_experts_session_key,
             modalities=self.modalities[i] if self.modalities else None,
             session_params=self.session_params,
             lora_path=self.lora_path[i] if self.lora_path is not None else None,
@@ -1461,6 +1470,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+    # See GenerateReqInput.routed_experts_session_key; a defaulted tail field for
+    # the same reason.
+    routed_experts_session_key: Optional[str] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -2112,6 +2124,9 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
 
+    # Routed-experts forcing counters per finished keyed request.
+    routed_experts_forcing: Optional[List[Optional[dict]]] = None
+
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
     """Drops the detokenizer's state of a request that ended outside the output
@@ -2207,6 +2222,8 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     # --output-store-backend is set; TokenizerManager encodes them per request.
     routed_experts_raw: Optional[List[Optional[np.ndarray]]] = None
     indexer_topk_raw: Optional[List[Optional[torch.Tensor]]] = None
+    # See BatchTokenIDOutput.routed_experts_forcing.
+    routed_experts_forcing: Optional[List[Optional[dict]]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:

@@ -43,7 +43,6 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 REPO_ROOT = Path(__file__).resolve().parents[5]
 FIXTURES = REPO_ROOT / "rust" / "sglang-api-types" / "testdata" / "json_parity.json"
 
-
 class RustServer(enum.Enum):
     """What the Rust server does with a request field the schema lacks. Its
     decoder drops unknown keys, so a field it neither reads nor refuses is
@@ -214,6 +213,10 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "Returns experts only under --enable-return-routed-experts, refused at "
         "startup. Known difference: Python still 400s a "
         "`routed_experts_start_len` outside the prompt; Rust accepts it.",
+    ),
+    "routed_experts_session_key": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Only used under --enable-routed-experts-forcing, refused at startup.",
     ),
     "sampling_logprobs_mode": (
         RustServer.REFUSED,

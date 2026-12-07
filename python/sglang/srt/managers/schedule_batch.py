@@ -97,6 +97,9 @@ from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCoopera
 from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
+from sglang.srt.state_capturer.routed_experts_forcing import (
+    get_global_routed_experts_forcing,
+)
 
 if TYPE_CHECKING:
     from typing import Any
@@ -110,6 +113,7 @@ if TYPE_CHECKING:
         RequestRetirer,
     )
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+    from sglang.srt.state_capturer.routed_experts_store import ForcingBatch
 
 logger = logging.getLogger(__name__)
 
@@ -596,6 +600,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Token replacement embeddings and absolute positions (optional).
     replace_embeds: Optional[torch.Tensor] = None
     replace_positions: Optional[torch.Tensor] = None
+
+    # Held routes this extend recomputes, on the host (None: nothing forced).
+    forced_routes: Optional[ForcingBatch] = None
 
     # Read by ForwardBatch ngram embedding init
     ne_token_table: torch.Tensor = None
@@ -1192,6 +1199,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
         self.replace_embeds = replace_embeds_tensor
         self.replace_positions = replace_positions_tensor
+        forcing = get_global_routed_experts_forcing()
+        self.forced_routes = (
+            None
+            if forcing is None
+            else forcing.build_batch(
+                reqs=reqs, prefix_lens=prefix_lens, extend_lens=extend_lens
+            )
+        )
         for mm_input in multimodal_inputs:
             if mm_input is None:
                 continue
@@ -1534,6 +1549,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.extend_logprob_start_lens + [0] * running_bs
         )
         self.is_prefill_only = False
+        if self.forced_routes is not None:
+            # The decode tails follow the extend rows and are never forced.
+            self.forced_routes = self.forced_routes.padded_to(self.extend_num_tokens)
 
     def convert_decode_to_extend(self):
         """View every decode request as a 1-token extend with its context as
@@ -1737,6 +1755,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.input_embeds = None
         self.replace_embeds = None
         self.replace_positions = None
+        # Decode computes only new positions.
+        self.forced_routes = None
 
         self.mamba_cow_src_indices = None
         self.mamba_cow_dst_indices = None

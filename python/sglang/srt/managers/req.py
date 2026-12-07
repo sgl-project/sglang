@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
+    from sglang.srt.state_capturer.routed_experts_forcing import ForcingState
     from sglang.srt.sampling.custom_logit_processor import PageGuardState
     from sglang.srt.session.session_controller import Session
 
@@ -671,6 +672,8 @@ class Req(ReqDllmMixin):
         self.indexer_topk: Optional[torch.Tensor] = (
             None  # cpu tensor: shape (seqlen, num_indexer_layers, index_topk)
         )
+        # Set for a request with a routed_experts_session_key; kept across retracts.
+        self.routed_experts_forcing_state: Optional[ForcingState] = None
         # Customized info
         self.customized_info: Optional[Dict[str, List[Any]]] = None
 

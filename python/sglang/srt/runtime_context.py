@@ -692,6 +692,8 @@ class Resources(_FlagGroupBase):
     # State capturers (installed by their subsystems when capture is on).
     indexer_capturer: Any = None
     experts_capturer: Any = None
+    # Routed-experts forcing (state_capturer.routed_experts_forcing), when on.
+    routed_experts_forcing: Any = None
     # The shared TCPStore created during distributed initialization.
     tcp_store: Any = None
     # The FlashInfer managed autotune store this process tunes into and serves
@@ -758,6 +760,9 @@ class ForwardFlags:
         # of the DP shard (True) or the gathered full shard on every rank
         # (False). None means the stage did not declare it.
         "moe_input_attn_tp_sliced": None,
+        # This extend's held routes on the device (routed-experts forcing), read
+        # by select_experts; None in every graph-captured forward.
+        "routed_experts_forced": None,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,
@@ -777,6 +782,7 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "routed_experts_forced",
         }
     )
 
