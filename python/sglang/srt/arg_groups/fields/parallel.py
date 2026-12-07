@@ -226,6 +226,16 @@ class Parallel(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    enable_token_parallel_sampling: A[
+        bool,
+        Arg(
+            help="Replace the decode lm_head vocab all-gather with an all-to-all "
+            "so each TP rank samples only its share of the batch rows and "
+            "all-gathers the sampled token IDs and logprobs. Requires tp_size > 1 "
+            "(or attn_tp_size > 1 with --enable-dp-lm-head under attention DP) "
+            "and no speculative decoding, watermarking, or custom logit processors.",
+        ),
+    ] = False
     enable_attn_tp_input_scattered: A[
         bool,
         Arg(
