@@ -23,7 +23,34 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency 
 class ViduS3TransformerLoader(ComponentLoader):
     expected_library = "diffusers"
 
+    def component_load_precision(self, server_args, component_name):
+        precision = server_args.component_precisions.get(component_name)
+        if precision is None:
+            return None
+        variant = server_args.model_variant.split("-")[1]
+        if precision != "bf16" or (
+            component_name == "transformer" and variant == "pro"
+        ):
+            raise ValueError(
+                "Vidu S3 accepts --component-precisions bf16 only for the INT8 Mini "
+                "backbone and the refiners"
+            )
+        return precision
+
     def load_customized(self, component_model_path, server_args, component_name):
+        model = self._build(component_model_path, server_args, component_name)
+        if self.component_load_precision(server_args, component_name) == "bf16":
+            # Approximate: dense BF16 weights and unquantized activations
+            # instead of the checkpoint's groupwise W8A8 projections.
+            from sglang.multimodal_gen.runtime.models.dits.vidu_s3.quantized import (
+                dequantize_int8_linears,
+            )
+
+            dequantize_int8_linears(model, torch.bfloat16)
+            torch.cuda.empty_cache()
+        return model
+
+    def _build(self, component_model_path, server_args, component_name):
         from sglang.multimodal_gen.runtime.models.dits.vidu_s3.dense_backbone import (
             ViduS3DenseBackbone,
         )
@@ -48,12 +75,20 @@ class ViduS3TransformerLoader(ComponentLoader):
             )
         if component_name == "transformer_2":
             return ViduS3DenseRefiner(**kwargs, cp_group=group)
+        if task == "avatar":
+            kwargs.update(
+                i0_renoise_t=server_args.pipeline_config.i0_renoise_t,
+                sink_clean=server_args.pipeline_config.sink_clean,
+            )
         if variant == "mini":
+            # Offloaded backbones rebuild each block's prefix instead of retaining
+            # a second copy of the history for every block in a denoising window.
+            resident = server_args.residency_mode(component_name) == RESIDENT
             return ViduS3DenseBackbone(
                 **kwargs,
                 cp_group=group,
-                reuse_editing_source_kv=server_args.residency_mode(component_name)
-                == RESIDENT,
+                reuse_editing_source_kv=resident,
+                cache_denoising_prefixes=resident,
             )
         return ViduS3MoEBackbone(**kwargs, tp_group=group)
 
@@ -89,11 +124,14 @@ class ViduS3TextLoader(ComponentLoader):
     expected_library = "transformers"
 
     def load_customized(self, component_model_path, server_args, component_name):
+        from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+            fold_text_encoder,
+        )
         from sglang.multimodal_gen.runtime.models.encoders.vidu_s3_text import (
             ViduS3TextEncoder,
         )
 
-        fold = server_args.encoder_parallel == "fold" and server_args.num_gpus > 1
+        fold = fold_text_encoder(server_args)
         self._native_load_manages_placement = (
             not fold and server_args.explicit_residency_mode(component_name) is None
         )
@@ -114,6 +152,8 @@ class ViduS3AudioLoader(ComponentLoader):
     expected_library = ("diffusers", "transformers")
 
     def load_customized(self, component_model_path, server_args, component_name):
+        # CPU is the first native precision baseline. A resident placement is
+        # applied by the component loader when requested.
         self._native_load_manages_placement = (
             server_args.explicit_residency_mode(component_name) is None
         )

@@ -7,6 +7,8 @@ from __future__ import annotations
 import math
 
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor, nn
 from torch.nn import functional as F
 
@@ -17,6 +19,8 @@ from .quantized import Int8Linear
 
 logger = init_logger(__name__)
 _SWIGLU = BitExactFusionGate("Vidu S3 FP32 SwiGLU", per_signature=True)
+_SWIGLU_INT8 = BitExactFusionGate("Vidu S3 fused SwiGLU+INT8", per_signature=True)
+
 _INT8_SWIGLU = BitExactFusionGate("Vidu S3 INT8 FC1 + SwiGLU", per_signature=True)
 
 
@@ -45,6 +49,113 @@ def _swiglu(packed: Tensor, dtype: torch.dtype) -> Tensor:
             logger=logger,
         )
     return eager()
+
+
+@triton.jit
+def _rmsnorm_scale_kernel(
+    X,
+    SCALE,
+    SELECTOR,
+    RESIDUAL,
+    OUT,
+    HIDDEN,
+    SCALE_ROW,
+    BLOCK: tl.constexpr,
+    HAS_SELECTOR: tl.constexpr,
+    ADD_RESIDUAL: tl.constexpr,
+    ROUND_NORM: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    valid = col < HIDDEN
+    value = tl.load(X + token * HIDDEN + col, valid, other=0).to(tl.float32)
+    normalized = value * tl.rsqrt(tl.sum(value * value, axis=0) / HIDDEN + 1e-6)
+    if ROUND_NORM:
+        normalized = normalized.to(tl.bfloat16, fp_downcast_rounding="rtne").to(
+            tl.float32
+        )
+    scale = SCALE
+    if HAS_SELECTOR:
+        scale += tl.load(SELECTOR + token).to(tl.int64) * SCALE_ROW
+    delta = normalized * tl.load(scale + col, valid, other=0).to(tl.float32)
+    delta = delta.to(tl.bfloat16, fp_downcast_rounding="rtne")
+    if ADD_RESIDUAL:
+        original = tl.load(RESIDUAL + token * HIDDEN + col, valid, other=0)
+        delta = (original.to(tl.float32) + delta.to(tl.float32)).to(
+            tl.bfloat16, fp_downcast_rounding="rtne"
+        )
+    tl.store(OUT + token * HIDDEN + col, delta, valid)
+
+
+def fused_rmsnorm_scale(
+    x: Tensor,
+    scale: Tensor,
+    residual: Tensor | None = None,
+    *,
+    selector: Tensor | None = None,
+    round_norm: bool,
+) -> Tensor | None:
+    """``[residual +] rmsnorm(x) * scale`` in one pass, or None if unsupported.
+
+    Keeps the caller's BF16 rounding points (after the norm when round_norm,
+    after the scale, after the residual add) and FP32 statistics; only the
+    order of the sum of squares differs from ATen. Callers gate this on
+    request_allows_lossless().
+    """
+    hidden = x.shape[-1] if x.dim() else 0
+    if not (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and 0 < hidden <= 8192
+        and scale.stride(-1) == 1
+        and scale.dim() == (1 if selector is None else 2)
+        and scale.shape[-1] == hidden
+        and (
+            residual is None
+            or (
+                residual.is_contiguous()
+                and residual.shape == x.shape
+                and residual.dtype == x.dtype
+            )
+        )
+        and (selector is None or selector.numel() * hidden == x.numel())
+    ):
+        return None
+    out = torch.empty_like(x)
+    tokens = x.numel() // hidden
+    if tokens:
+        with torch.cuda.device(x.device):
+            _rmsnorm_scale_kernel[(tokens,)](
+                x,
+                scale,
+                scale if selector is None else selector.contiguous(),
+                x if residual is None else residual,
+                out,
+                hidden,
+                scale.stride(0) if selector is not None else 0,
+                triton.next_power_of_2(hidden),
+                selector is not None,
+                residual is not None,
+                round_norm,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+    return out
+
+
+def validate_i0_renoise_t(t: float | None) -> float:
+    if t is None:
+        return 0.0
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 <= t <= 1:
+        raise ValueError("i0_renoise_t must be a number in [0, 1]")
+    return float(t)
+
+
+def renoise_avatar_head(tokens: Tensor, t: float, seed: int) -> Tensor:
+    rng = torch.Generator(device="cpu").manual_seed((seed + 1) % (2**64))
+    noise = torch.randn(tokens.shape, generator=rng, device="cpu", dtype=torch.float32)
+    return (1 - t) * tokens + t * noise.to(tokens.device)
 
 
 class ViduS3BackboneBlock(nn.Module):
@@ -180,7 +291,38 @@ class GatedMLP(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         if self.fc1_interleaved:
             return self._int8_swiglu_forward(x)
-        hidden = _swiglu(self.linear_fc1(x), x.dtype)
+        fc1_out = self.linear_fc1(x)
+        if (
+            isinstance(self.linear_fc2, Int8Linear)
+            and fc1_out.is_cuda
+            and torch.version.hip is None
+            and fc1_out.dtype == x.dtype == torch.bfloat16
+            and not fc1_out.requires_grad
+            and not torch.compiler.is_compiling()
+        ):
+            out_dtype = torch.float32 if self.tp_group is not None else None
+
+            def eager() -> Tensor:
+                hidden = _swiglu(fc1_out, x.dtype)
+                if out_dtype is not None:
+                    hidden = hidden.to(out_dtype)
+                return self.linear_fc2(hidden)
+
+            out = _SWIGLU_INT8.run(
+                lambda: self.linear_fc2.forward_swiglu(fc1_out, out_dtype=out_dtype),
+                eager,
+                sig=(
+                    fc1_out.device,
+                    fc1_out.shape[-1],
+                    self.linear_fc2.weight.dtype,
+                    out_dtype,
+                ),
+                logger=logger,
+            )
+            if self.tp_group is None:
+                return out
+            return self.tp_group.all_reduce(out).to(x.dtype)
+        hidden = _swiglu(fc1_out, x.dtype)
         if self.tp_group is None:
             return self.linear_fc2(hidden)
         # Round only after combining the partial products of the INT8 K groups.

@@ -9,12 +9,22 @@ from sglang.kernels.ops.gemm.vidu_s3_int8 import (
     int8_linear,
     int8_linear_quantized,
     int8_matmul,
+    int8_swiglu_linear,
     int8_swiglu_quantize,
     interleave_gate_up,
     quantize_rows,
     scales_by_group_supported,
 )
-from sglang.kernels.ops.gemm.vidu_s3_w4a8 import packed_matmul_into, w4a8_linear
+from sglang.kernels.ops.gemm.vidu_s3_w4a8 import (
+    packed_matmul_into,
+    unpack_w4a8_weight,
+    w4a8_linear,
+)
+from sglang.kernels.ops.moe.vidu_s3_moe import dispatch
+from sglang.multimodal_gen.runtime.models.dits.vidu_s3.quantized import (
+    GroupedW4A8Linear,
+    W4A8Linear,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -22,6 +32,39 @@ register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-la
 
 
 class TestViduS3QuantizedLinear(CustomTestCase):
+    def test_w4a8_reloads_with_inference_buffers(self):
+        x = torch.ones(2, 128, dtype=torch.bfloat16, device="cuda")
+        routing = dispatch(torch.tensor([[0], [1]], device="cuda"), 2)
+        for grouped in (False, True):
+            for unversioned in ("weight", "group_scale", "both"):
+                with self.subTest(grouped=grouped, unversioned=unversioned):
+                    layer = (
+                        GroupedW4A8Linear(2, 128, 64)
+                        if grouped
+                        else W4A8Linear(128, 64)
+                    ).cuda()
+                    with torch.inference_mode():
+                        for field in ("weight", "group_scale"):
+                            if unversioned in (field, "both"):
+                                setattr(layer, field, getattr(layer, field).clone())
+                        layer.inv_smooth.fill_(1)
+                        layer.channel_scale.fill_(1)
+                        for packed, scale, expected in (
+                            (0x11, 1, 128),
+                            (0x22, 1, 256),
+                            (0x22, 2, 512),
+                        ):
+                            layer.weight.fill_(packed)
+                            layer.group_scale.fill_(scale)
+                            if grouped:
+                                out = layer(x, routing, gather=True)
+                                out = out[routing.reverse_indices[:, 0].long()]
+                            else:
+                                out = layer(x)
+                            torch.testing.assert_close(
+                                out, torch.full_like(out, expected), rtol=0, atol=0
+                            )
+
     def test_w4a8_planar_sign_magnitude_and_zero_padding(self):
         # Include partial edge tiles on both the small and large projection paths.
         for m, n, k in ((5, 19, 128), (5, 19, 193), (129, 1025, 193)):
@@ -51,6 +94,17 @@ class TestViduS3QuantizedLinear(CustomTestCase):
             x.cuda(), packed, scale.cuda(), channel.cuda(), smooth.cuda()
         )
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        for u_dtype in (torch.int8, torch.bfloat16):
+            unpacked = unpack_w4a8_weight(packed, scale.cuda(), dtype=u_dtype)
+            actual_unpacked = w4a8_linear(
+                x.cuda(),
+                packed,
+                scale.cuda(),
+                channel.cuda(),
+                smooth.cuda(),
+                unpacked_weight=unpacked,
+            )
+            torch.testing.assert_close(actual_unpacked.cpu(), expected, rtol=0, atol=0)
 
     def test_w4a8_integer_accumulation_across_k_tiles(self):
         m, n, k = 129, 1025, 4096
@@ -81,6 +135,21 @@ class TestViduS3QuantizedLinear(CustomTestCase):
             out,
         )
         torch.testing.assert_close(out[rows][:, cols].cpu(), expected, rtol=0, atol=0)
+        for u_dtype in (torch.int8, torch.bfloat16):
+            unpacked = unpack_w4a8_weight(packed.cuda(), group.cuda(), dtype=u_dtype)
+            out_unpacked = torch.empty((m, n), device="cuda", dtype=torch.float32)
+            packed_matmul_into(
+                a.cuda(),
+                torch.ones(m, device="cuda"),
+                packed.cuda(),
+                group.cuda(),
+                torch.ones(n, device="cuda"),
+                out_unpacked,
+                unpacked_weight=unpacked,
+            )
+            torch.testing.assert_close(
+                out_unpacked[rows][:, cols].cpu(), expected, rtol=0, atol=0
+            )
 
     def test_w8a8_independent_scales_per_k_group(self):
         for m, n in ((7, 13), (513, 129)):
@@ -176,6 +245,36 @@ class TestViduS3QuantizedLinear(CustomTestCase):
                 actual = int8_linear(x, w.bfloat16(), scales)
                 self.assertEqual(actual.dtype, dtype)
                 self.assertTrue(torch.equal(actual, expected))
+
+    def test_fused_swiglu_int8_linear_matches_reference_bits(self):
+        gen = torch.Generator().manual_seed(17)
+        weight_dtypes = [torch.int8]
+        if exact_bf16_supported(torch.device("cuda")):
+            weight_dtypes.append(torch.bfloat16)
+        for m, n, k, group in ((17, 64, 128, 64), (517, 384, 512, 64)):
+            fc1_out = (torch.randn(m, 2 * k, generator=gen) * 3.0).bfloat16().cuda()
+            w = torch.randint(-127, 128, (n, k), dtype=torch.int8, generator=gen).cuda()
+            scales = (torch.rand(n, k // group, generator=gen) / 64).cuda()
+            gate, up = fc1_out.chunk(2, dim=-1)
+            hidden = (torch.nn.functional.silu(gate.float()) * up.float()).to(
+                torch.bfloat16
+            )
+            for w_dtype in weight_dtypes:
+                w_cur = w.to(w_dtype)
+                for out_dtype in (None, torch.float32):
+                    with self.subTest(
+                        m=m, n=n, k=k, w_dtype=w_dtype, out_dtype=out_dtype
+                    ):
+                        ref_in = (
+                            hidden.float() if out_dtype == torch.float32 else hidden
+                        )
+                        expected = int8_linear(ref_in, w_cur, scales)
+                        for layout in (scales, scales.T.contiguous().T):
+                            actual = int8_swiglu_linear(
+                                fc1_out, w_cur, layout, out_dtype=out_dtype
+                            )
+                            self.assertEqual(actual.dtype, expected.dtype)
+                            self.assertTrue(torch.equal(actual, expected))
 
     @unittest.skipUnless(
         torch.cuda.is_available() and scales_by_group_supported(torch.device("cuda")),

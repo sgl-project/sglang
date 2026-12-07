@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.gemm.vidu_s3_w4a8 import w4a8_linear
+from sglang.kernels.ops.gemm.vidu_s3_w4a8 import unpack_w4a8_weight, w4a8_linear
 from sglang.kernels.ops.moe.shuffle_weighted_sum import shuffle_weighted_sum
 from sglang.kernels.ops.moe.vidu_s3_moe import dispatch, grouped_w4a8_linear
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -94,6 +94,20 @@ class TestViduS3MoE(CustomTestCase):
         torch.testing.assert_close(
             out[routing.reverse_indices[:, 0].long()], expected, rtol=0, atol=0
         )
+        unpacked = unpack_w4a8_weight(packed, scales, dtype=torch.int8)
+        out_unpacked = grouped_w4a8_linear(
+            x,
+            packed,
+            scales,
+            channels,
+            torch.ones(experts, k, device="cuda"),
+            routing,
+            gather=True,
+            unpacked_weight=unpacked,
+        )
+        torch.testing.assert_close(
+            out_unpacked[routing.reverse_indices[:, 0].long()], expected, rtol=0, atol=0
+        )
 
     def test_dispatch_grouped_linear_and_combine_match_per_expert(self):
         gen = torch.Generator(device="cuda").manual_seed(47)
@@ -143,6 +157,20 @@ class TestViduS3MoE(CustomTestCase):
         )
         torch.testing.assert_close(
             grouped[routing.reverse_indices.long()], by_slot, rtol=0, atol=0
+        )
+        unpacked = unpack_w4a8_weight(packed, scales, dtype=torch.int8)
+        grouped_unpacked = grouped_w4a8_linear(
+            x,
+            packed,
+            scales,
+            channels,
+            smooth,
+            routing,
+            gather=True,
+            unpacked_weight=unpacked,
+        )
+        torch.testing.assert_close(
+            grouped_unpacked[routing.reverse_indices.long()], by_slot, rtol=0, atol=0
         )
         combined = torch.zeros(tokens, n, device="cuda")
         for slot in range(2):

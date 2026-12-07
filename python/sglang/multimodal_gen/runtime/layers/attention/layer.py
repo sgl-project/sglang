@@ -2612,6 +2612,16 @@ def _make_breakable_attention_forward(forward_method):
                     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
                 )
             )
+            # "local": a LocalAttention call with fixed shapes has no
+            # collectives, so it stays inside the captured segment on any
+            # backend and sequence-parallel size.
+            if (
+                not capture_dense
+                and getattr(self, "capture_dense_attention", False) == "local"
+                and kwargs.get("seq_lens") is None
+                and kwargs.get("attn_mask_meta") is None
+            ):
+                capture_dense = True
             if not capture_dense:
                 return bcg_forward(self, *args, **kwargs)
         return forward_method(self, *args, **kwargs)

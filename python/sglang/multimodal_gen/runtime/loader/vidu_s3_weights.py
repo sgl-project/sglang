@@ -220,19 +220,36 @@ def load_weights(
     *,
     tp_rank: int = 0,
     tp_size: int = 1,
+    slices: int = 1,
     unused_checkpoint_keys: Collection[str] = (),
 ) -> None:
-    """Read shared tensors or this rank's leading-axis slice; never quantize or repack."""
+    """Read shared tensors or this rank's leading-axis slices; never quantize or repack.
+
+    With ``slices > 1`` a rank reads several consecutive export slices. Column
+    slices concatenate along the output dimension; quantized row slices keep
+    their slice axis (each has its own scales); BF16 row slices concatenate
+    along the input dimension.
+    """
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.quantized import (
+        GroupedW4A8Linear,
+    )
+
     expected = model.state_dict()
-    rank_keys = set()
+    rank_keys = {}
     dense_slices = {}
     for prefix, module in model.named_modules():
         for key, layout in getattr(module, "checkpoint_slices", {}).items():
             dense_slices[f"{prefix}.{key}"] = layout
         partition = getattr(module, "tp_partition", None)
         if partition is not None:
+            if partition == "row" and getattr(module, "slices", 1) > 1:
+                merge = "stack"
+            elif partition == "column":
+                merge = 1 if isinstance(module, GroupedW4A8Linear) else 0
+            else:
+                merge = -1
             rank_keys.update(
-                f"{prefix}.{name}"
+                (f"{prefix}.{name}", merge)
                 for name in module.state_dict()
                 if not (partition == "column" and name == "inv_smooth")
             )
@@ -258,11 +275,15 @@ def load_weights(
                 target = expected[name]
                 view = source.get_slice(name)
                 shape = tuple(view.get_shape())
-                stored_shape = (
-                    (tp_size, *target.shape)
-                    if name in rank_keys
-                    else tuple(target.shape)
-                )
+                stored_shape = tuple(target.shape)
+                if name in rank_keys:
+                    merge = rank_keys[name]
+                    local = list(target.shape)
+                    if merge == "stack":
+                        local = local[1:]
+                    elif slices > 1:
+                        local[merge] //= slices
+                    stored_shape = (tp_size * slices, *local)
                 if name in dense_slices:
                     axis, segments, full_width, start = dense_slices[name]
                     stored_shape = list(target.shape)
@@ -273,7 +294,14 @@ def load_weights(
                         f"{name}: expected stored shape {stored_shape}, got {shape}"
                     )
                 if name in rank_keys:
-                    value = view[tp_rank]
+                    if slices == 1:
+                        value = view[tp_rank]
+                    else:
+                        value = view[tp_rank * slices : (tp_rank + 1) * slices]
+                        merge = rank_keys[name]
+                        if merge != "stack":
+                            axis = merge % (value.dim() - 1)
+                            value = torch.cat(value.unbind(0), dim=axis).contiguous()
                 elif name in dense_slices:
                     local = target.shape[axis] // segments
                     pieces = []

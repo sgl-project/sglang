@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wan2.2 encoder and EMA LightVAE decoder used by Vidu S3."""
 
+import copy
 from collections import OrderedDict
 from pathlib import Path
 
@@ -22,10 +23,15 @@ from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+# Graphs of the video encoder kept per codec, and the free memory a capture needs.
+_ENCODE_GRAPHS = 4
+_ENCODE_GRAPH_MIN_FREE = 16 << 30
 
 
 class TileEncodeGraphs:
@@ -57,8 +63,8 @@ class TileEncodeGraphs:
         if (
             self.disabled
             or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing()
             or not all(t.is_cuda for t in tensors)
+            or torch.cuda.is_current_stream_capturing()
         ):
             return False
         # graphs read weights by address; offload, reload or replacement moves them
@@ -132,7 +138,9 @@ class TileEncodeGraphs:
             self.pools = [torch.cuda.graph_pool_handle() for _ in range(self.streams)]
         entries = []
         for pool in self.pools:
-            static_tile = tile.clone(memory_format=torch.contiguous_format)
+            # Conditioning may capture in inference mode and feedback replay in no_grad.
+            with torch.inference_mode(False):
+                static_tile = tile.detach().clone(memory_format=torch.contiguous_format)
             graph = torch.cuda.CUDAGraph()
             # thread_local: the MP4 writer thread may use CUDA during capture
             with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
@@ -195,38 +203,185 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             self.register_buffer(f"{side}_inv_std", 1 / std, persistent=False)
         if unused:
             raise ValueError(f"Unused Vidu S3 VAE weights: {sorted(unused)}")
+        self.fast_decoder = self._channels_last_decoder(self.decoder)
         self.tile_graphs = TileEncodeGraphs()
+        self._encode_graphs = OrderedDict()
+        self._encode_shapes = set()
+        self._video_graph_weights = None
+        self._encode_graphs_failed = False
+
+    @staticmethod
+    def _channels_last_decoder(decoder):
+        """A copy of the decoder for quality levels above "exact".
+
+        Its Conv3d weights are channels_last_3d, so cuDNN runs the same NDHWC
+        kernels without transposing every input and output, and the Wan
+        decoder's layout-preserving fast paths stay on. The math is unchanged
+        but rounding order differs (about 68 dB PSNR on the Editing example),
+        so quality="exact" keeps the original decoder.
+        """
+        fast = copy.deepcopy(decoder)
+        gate = VaeFastPathGate()
+        gate.enabled = True
+        for module in fast.modules():
+            if isinstance(module, nn.Conv3d):
+                module.weight.data = module.weight.data.to(
+                    memory_format=torch.channels_last_3d
+                )
+            module._sgl_gate = gate
+        return fast
+
+    def reset_decode_state(self):
+        self.decoder.reset_causal_decode_state()
+        self.fast_decoder.reset_causal_decode_state()
+
+    def _raw_encode(self, pixels, *, use_cache: bool = True):
+        if not use_cache:
+            raw = getattr(self.encoder.encode, "__wrapped__", None)
+            if raw is not None:
+                return raw(self.encoder, pixels)
+        return self.encoder.encode(pixels)
+
+    def _select_tile_encoder(self, pixels, use_cache):
+        eager = self._encode_tile if use_cache else self._encode_tile_uncached
+        if (
+            not pixels.is_cuda
+            or pixels.size(2) == 1
+            or self.layerwise_offload_managers
+            or self._encode_graphs_failed
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return eager
+        # A captured graph reads the original storages. Check addresses once per
+        # local video slab, including normalization buffers used after encoding.
+        tensors = [
+            *self.encoder.parameters(),
+            *self.encoder.buffers(),
+            self.encoder_mean,
+            self.encoder_inv_std,
+        ]
+        if not all(t.device == pixels.device for t in tensors):
+            return eager
+        weights = tuple(t.data_ptr() for t in tensors)
+        if self._video_graph_weights != weights:
+            self._encode_graphs.clear()
+            self._encode_shapes.clear()
+            self._video_graph_weights = weights
+        return self._graphed_encode_tile
 
     def _encode_tile(self, pixels):
-        posterior = self.encoder.encode(pixels.contiguous())
+        posterior = self._raw_encode(pixels.contiguous())
         return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
 
-    def _encode_tiles(self, pixels):
-        tiles = [
-            pixels[..., y : y + 256, x : x + 256]
-            for y in range(0, pixels.size(-2), 192)
-            for x in range(0, pixels.size(-1), 192)
-        ]
+    def _encode_tile_uncached(self, pixels):
+        # The undecorated encode: a cache lookup would hash (and sync) inside
+        # the capture. The stage caches the whole clip encode instead.
+        posterior = self._raw_encode(pixels.contiguous(), use_cache=False)
+        return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
+
+    def _graphed_encode_tile(self, pixels):
+        """Replay a CUDA graph of one video tile encode.
+
+        The causal encoder launches tens of kernels per layer for every
+        four-frame group, so a narrow edge tile spends most of its time on
+        the CPU. A graph replays the same kernels on the same values, so the
+        latents are bit-identical. A shape is captured the second time it
+        appears, keeping one-off resolutions eager.
+        """
+        if self._encode_graphs_failed:
+            return self._encode_tile_uncached(pixels)
+        key = (tuple(pixels.shape), pixels.dtype, pixels.device)
+        entry = self._encode_graphs.get(key)
+        if entry is None:
+            if key not in self._encode_shapes:
+                self._encode_shapes.add(key)
+                return self._encode_tile_uncached(pixels)
+            if torch.cuda.mem_get_info(pixels.device)[0] < _ENCODE_GRAPH_MIN_FREE:
+                return self._encode_tile_uncached(pixels)
+            try:
+                entry = self._capture_encode_tile(pixels)
+            except RuntimeError as exc:
+                logger.warning("Vidu S3 VAE encode graph capture failed: %s", exc)
+                self._encode_graphs_failed = True
+                return self._encode_tile_uncached(pixels)
+            self._encode_graphs[key] = entry
+            while len(self._encode_graphs) > _ENCODE_GRAPHS:
+                self._encode_graphs.popitem(last=False)
+        self._encode_graphs.move_to_end(key)
+        graph, static, out = entry
+        static.copy_(pixels)
+        graph.replay()
+        return out.clone()
+
+    def _capture_encode_tile(self, pixels):
+        with torch.inference_mode(False):
+            static = pixels.detach().clone(memory_format=torch.contiguous_format)
+        stream = torch.cuda.Stream(pixels.device)
+        stream.wait_stream(torch.cuda.current_stream(pixels.device))
+        with torch.cuda.stream(stream):
+            self._encode_tile_uncached(static)
+        torch.cuda.current_stream(pixels.device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = self._encode_tile_uncached(static)
+        return graph, static, out
+
+    def _encode_tiles(
+        self, pixels, *, use_cache: bool = True, batch_tiles: bool = False
+    ):
+        ys = range(0, pixels.size(-2), 192)
+        xs = range(0, pixels.size(-1), 192)
+        if batch_tiles and pixels.size(0) == 1:
+            ys_list, xs_list = list(ys), list(xs)
+            groups: dict[tuple[int, int], list[tuple[int, int, torch.Tensor]]] = {}
+            for i, y in enumerate(ys_list):
+                for j, x in enumerate(xs_list):
+                    tile = pixels[..., y : y + 256, x : x + 256]
+                    groups.setdefault((tile.size(-2), tile.size(-1)), []).append(
+                        (i, j, tile)
+                    )
+            rows = [[None] * len(xs_list) for _ in range(len(ys_list))]
+            # Cap concurrent tile batch size for long source clips while encoding
+            # all single-frame feedback tiles of each shape in one forward pass.
+            temporal_groups = max(1, (pixels.size(2) + 3) // 4)
+            max_batch = max(1, 24 // temporal_groups)
+            for items in groups.values():
+                for start in range(0, len(items), max_batch):
+                    chunk = items[start : start + max_batch]
+                    batch_px = torch.cat([it[2] for it in chunk], dim=0).contiguous()
+                    posterior = self._raw_encode(batch_px, use_cache=False)
+                    latents = (
+                        posterior.mode() - self.encoder_mean
+                    ) * self.encoder_inv_std
+                    for idx, (i, j, _) in enumerate(chunk):
+                        rows[i][j] = latents[idx : idx + 1]
+            return self._blend_tiles(
+                [tile for row in rows for tile in row], pixels.size(-1)
+            )
+
+        tiles = [pixels[..., y : y + 256, x : x + 256] for y in ys for x in xs]
         if (
-            pixels.size(2) == 1
+            pixels.is_cuda
+            and pixels.size(2) == 1
             and not self.layerwise_offload_managers
             and self.tile_graphs.usable(
                 [*self.encoder.parameters(), self.encoder_mean, self.encoder_inv_std]
             )
         ):
-            # Replays skip the per-tile posterior cache, so cache the blended
-            # frame: one digest instead of one per overlapping tile.
+            # Cache the blended local frame. The gather across ranks is outside
+            # this lookup and still runs on every rank.
             return cached_vae_call(
                 self,
                 "encode_tiles",
                 (pixels,),
                 lambda: self._blend_tiles(
-                    self.tile_graphs.encode(tiles, self._encode_tile), pixels.size(-1)
+                    self.tile_graphs.encode(tiles, self._encode_tile_uncached),
+                    pixels.size(-1),
                 ),
             )
-        return self._blend_tiles(
-            [self._encode_tile(tile) for tile in tiles], pixels.size(-1)
-        )
+        encode_tile = self._select_tile_encoder(pixels, use_cache)
+        return self._blend_tiles([encode_tile(tile) for tile in tiles], pixels.size(-1))
 
     @staticmethod
     def _blend_tiles(tiles, width):
@@ -257,7 +412,9 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             dim=-2,
         )
 
-    def encode(self, pixels, *, image=False):
+    def encode(
+        self, pixels, *, image=False, use_cache: bool = True, batch_tiles: bool = False
+    ):
         rank, size = dist.get_rank(self.group), dist.get_world_size(self.group)
         h, w = pixels.shape[-2:]
         pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
@@ -280,9 +437,10 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         if not self.use_tiling or (
             image and local.size(-2) * local.size(-1) <= 1376 * 224
         ):
-            z = self._encode_tile(local)
+            encode_tile = self._select_tile_encoder(local, use_cache)
+            z = encode_tile(local)
         else:
-            z = self._encode_tiles(local)
+            z = self._encode_tiles(local, use_cache=use_cache, batch_tiles=batch_tiles)
         z = z.narrow(axis, start - left, width).contiguous()
         if size == 1:
             return z.float()
@@ -290,12 +448,23 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         dist.all_gather(parts, z, group=self.group)
         return torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
 
-    def decode_chunk(self, z):
+    def encode_feedback(self, pixels, *, batch_tiles: bool = False):
+        """Encode a generated chunk-tail frame for the next refiner chunk.
+
+        Skip per-tile posterior caching. The graphed encoder can cache the
+        blended frame across requests with identical feedback pixels.
+        """
+        return self.encode(pixels, image=True, use_cache=False, batch_tiles=batch_tiles)
+
+    def decode_chunk(self, z, *, fast=False):
+        return self.decode_with_decoder(z, self.fast_decoder if fast else self.decoder)
+
+    def decode_with_decoder(self, z, decoder):
         rank, size = dist.get_rank(self.group), dist.get_world_size(self.group)
         axis = -2 if z.size(-2) >= z.size(-1) else -1
         total = z.size(axis)
         if not self.tile_decode or size == 1 or total < size:
-            return self.decoder.causal_decode(
+            return decoder.causal_decode(
                 z.to(self.decoder_mean) / self.decoder_inv_std + self.decoder_mean
             )
         halo = 4
@@ -317,7 +486,7 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             / self.decoder_inv_std
             + self.decoder_mean
         )
-        pixels = self.decoder.causal_decode(local)
+        pixels = decoder.causal_decode(local)
         pixels = pixels.narrow(
             axis, (start - left) * 16, widths[rank] * 16
         ).contiguous()

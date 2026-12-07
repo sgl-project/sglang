@@ -67,8 +67,28 @@ def test_cli_and_http_admit_the_same_request(
         common["audio_path"] = str(audio)
         portrait = str(tmp_path / "portrait.png")
         Image.new("RGB", (16, 16)).save(portrait)
-        offline = {**common, "image_path": portrait}
-        online = {**common, "input_reference": portrait, "seconds": 2}
+        ref = tmp_path / "object.png"
+        Image.new("RGB", (32, 48)).save(ref)
+        timeline = tmp_path / "references.json"
+        timeline.write_text(
+            json.dumps(
+                [{"start": 0.1, "images": [ref.name]}, {"start": 1, "images": []}]
+            )
+        )
+        offline = {
+            **common,
+            "image_path": portrait,
+            "reference_timeline": str(timeline),
+        }
+        online = {
+            **common,
+            "input_reference": portrait,
+            "seconds": 2,
+            "reference_timeline": [
+                {"start": 0.1, "images": [str(ref)]},
+                {"start": 1, "images": []},
+            ],
+        }
     else:
         refs = [str(tmp_path / name) for name in ("first.png", "second.png")]
         for ref in refs:
@@ -110,6 +130,21 @@ def test_cli_and_http_admit_the_same_request(
         cli_req.extra["vidu_caption_segments"]
         == http_req.extra["vidu_caption_segments"]
     )
+
+    if avatar:
+        assert (
+            cli_req.extra["avatar_reference_changes"]
+            == http_req.extra["avatar_reference_changes"]
+        )
+        assert [paths for _, paths in http_req.extra["avatar_reference_changes"]] == [
+            (str(ref),),
+            (),
+        ]
+        # A client supplies data, not a JSON file to read from the HTTP server.
+        response = client.post(
+            "/v1/videos", json={**online, "reference_timeline": str(timeline)}
+        )
+        assert response.status_code == 400
 
     invalid = (
         {"num_frames": 73}
@@ -410,6 +445,49 @@ def test_avatar_prompt_gap_at_sample_time(end, start, accepted):
             parse_prompt_timeline(prompt, duration=2)
 
 
+@pytest.mark.parametrize(
+    "seconds,explicit,frames",
+    [(2.7, False, 61), (1.0, False, 25), (2.7, True, 25), (0.9, False, None)],
+)
+def test_avatar_length_defaults_to_driving_audio(tmp_path, seconds, explicit, frames):
+    """Without an explicit length, Avatar renders the audio in half-second steps."""
+    portrait = tmp_path / "portrait.png"
+    Image.new("RGB", (64, 64)).save(portrait)
+    audio = tmp_path / "audio.wav"
+    sf.write(audio, np.zeros(round(8000 * seconds)), 8000)
+    sampling = ViduS3SamplingParams(
+        task_type=ModelTaskType.S2V,
+        image_path=str(portrait),
+        audio_path=str(audio),
+        num_frames=25,
+    )
+    request = SimpleNamespace(
+        extra={"explicit_fields": ["num_frames"]} if explicit else {}, prompt="talk"
+    )
+    if frames is None:
+        with pytest.raises(ValueError, match="shorter than one second"):
+            sampling.prepare_video_request_for_queue(request)
+        return
+    sampling.prepare_video_request_for_queue(request)
+    assert sampling.num_frames == frames
+
+
+def test_editing_reference_matches_reference_preprocessing(tmp_path):
+    """Transparent pixels become white and the canvas floors the 512x512 area."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.media import (
+        _editing_size,
+        _reference_image,
+    )
+
+    path = tmp_path / "subject.png"
+    Image.new("RGBA", (300, 200), (255, 0, 0, 0)).save(path)
+    pixels = _reference_image(path)
+    width, height = _editing_size(300, 200)
+    assert (width, height) == (624, 416)
+    assert pixels.shape == (1, 3, 1, height, width)
+    assert torch.equal(pixels, torch.ones_like(pixels))
+
+
 @pytest.fixture(scope="module")
 def rotated_clip(tmp_path_factory):
     # Three 12-fps frames become six at the model's 24 fps.
@@ -447,9 +525,12 @@ def rotated_clip(tmp_path_factory):
 
 
 @pytest.mark.parametrize("limit", [None, 3, 6, 9])
-def test_editing_rotated_clip_admission(rotated_clip, limit):
+@pytest.mark.parametrize("reference", [False, True])
+def test_editing_rotated_clip_admission(rotated_clip, limit, reference):
     """Editing follows display rotation and counts available frames after resampling."""
     params = ViduS3SamplingParams(task_type=ModelTaskType.V2V, video_path=rotated_clip)
+    params._reference_preprocessing = reference
+    decode = media._reference_video if reference else media._video
     req = SimpleNamespace(prompt="edit", extra={})
     if limit is not None:
         params.num_frames = limit
@@ -459,11 +540,14 @@ def test_editing_rotated_clip_admission(rotated_clip, limit):
         with pytest.raises(ValueError, match="6 frames at 24 fps"):
             params.prepare_video_request_for_queue(req)
         with pytest.raises(ValueError, match="6 frames at 24 fps"):
-            media._video(rotated_clip, (32, 64), limit)
+            decode(rotated_clip, (32, 64), limit)
     else:
         params.prepare_video_request_for_queue(req)
-        assert (params.width, params.height) == (736, 1440)
-        pixels, frames = media._video(rotated_clip, (32, 64), limit)
+        # Editing floors the 512x512-area canvas to multiples of 16 (352x720 low-res).
+        assert (params.width, params.height) == (
+            (704, 1440) if reference else (736, 1440)
+        )
+        pixels, frames = decode(rotated_clip, (32, 64), limit)
         assert frames == (limit or 6)
         assert pixels.shape == (1, 3, 9, 64, 32)
 
@@ -493,18 +577,55 @@ def test_editing_video_rgb_bytes_and_tail(monkeypatch, frames):
     )
 
 
-def test_editing_incomplete_rgb_frame(monkeypatch):
+@pytest.mark.parametrize("frames", [1, 9, 12, 13])
+def test_editing_video_normalization_and_tail(monkeypatch, frames):
+    # Same-size bilinear resampling is the identity, so the normalized source
+    # comes back exactly; the reference resizes in float, not in RGB bytes.
+    rgb = np.arange(frames * 8 * 16 * 3, dtype=np.uint8).reshape(frames, 8, 16, 3)
+
+    def batches(*args, block_bytes):
+        data = rgb.tobytes()
+        for start in range(0, len(data), block_bytes):
+            yield data[start : start + block_bytes]
+
+    monkeypatch.setattr(media, "_read_video", batches)
+    monkeypatch.setattr(
+        media, "_editing_source_metadata", lambda *args, **kwargs: (16, 8, frames)
+    )
+    actual, valid = media._reference_video("clip.mp4", (16, 8), frames)
+    assert torch.equal(
+        media._reference_video("clip.mp4", (16, 8), frames, source_size=(16, 8))[0],
+        actual,
+    )
+    expected = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None].float() / 127.5 - 1
+    assert actual.dtype == torch.float32
+    padded = 9 if frames <= 9 else 13
+    assert valid == frames
+    assert actual.shape == (1, 3, padded, 8, 16)
+    assert torch.equal(actual[:, :, :frames], expected)
+    assert torch.equal(
+        actual[:, :, frames:],
+        expected[:, :, -1:].expand(-1, -1, padded - frames, -1, -1),
+    )
+
+
+@pytest.mark.parametrize("reference", [False, True])
+def test_editing_incomplete_rgb_frame(monkeypatch, reference):
     def truncated_blocks(*args, **kwargs):
         yield bytes(16 * 8 * 3)
         yield b"x"
 
     monkeypatch.setattr(media, "_read_video", truncated_blocks)
     with pytest.raises(ValueError, match="Incomplete RGB frame"):
-        media._video("clip.mp4", (16, 8), None)
+        if reference:
+            media._reference_video("clip.mp4", (16, 8), None, source_size=(16, 8))
+        else:
+            media._video("clip.mp4", (16, 8), None)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux pipe sizing")
-def test_editing_pipe_capacity_fallback(monkeypatch, rotated_clip):
+@pytest.mark.parametrize("decode", [media._video, media._reference_video])
+def test_editing_pipe_capacity_fallback(monkeypatch, rotated_clip, decode):
     import fcntl
 
     original = fcntl.fcntl
@@ -516,9 +637,9 @@ def test_editing_pipe_capacity_fallback(monkeypatch, rotated_clip):
             raise PermissionError("pipe capacity is capped")
         return original(fd, op, *args)
 
-    expected, _ = media._video(rotated_clip, (32, 64), None)
+    expected, _ = decode(rotated_clip, (32, 64), None)
     monkeypatch.setattr(fcntl, "fcntl", limited_pipe)
-    pixels, frames = media._video(rotated_clip, (32, 64), None)
+    pixels, frames = decode(rotated_clip, (32, 64), None)
     assert len(calls) == 1
     assert frames == 6
     assert torch.equal(pixels, expected)

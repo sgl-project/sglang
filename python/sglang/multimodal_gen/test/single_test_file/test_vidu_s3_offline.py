@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Four-GPU offline smoke; ASSETS and MODEL_PATH may point to local snapshots."""
 
+import json
 import os
 import subprocess
 import sys
@@ -118,6 +119,13 @@ def test_offline_video(tmp_path, variant, assets):
             assets / "avatar_example_image.png",
             "--audio-path",
             assets / "avatar_example_audio.wav",
+            "--reference-timeline",
+            json.dumps(
+                [
+                    {"start": 0, "images": [str(assets / "avatar_example_image.png")]},
+                    {"start": 1, "images": []},
+                ]
+            ),
         ]
         if avatar
         else [

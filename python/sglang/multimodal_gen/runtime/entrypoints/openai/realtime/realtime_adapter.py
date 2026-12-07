@@ -135,6 +135,12 @@ def build_realtime_sampling_params(
 
 
 class BaseRealtimeModelAdapter:
+    # Chunks the generate loop may keep queued at the scheduler. Above one, the
+    # next chunk is submitted while the previous result is still in transit,
+    # so the GPU does not wait on host-side transport. The model's stages must
+    # tolerate requests that arrive back to back for the same session.
+    max_inflight_chunks: int = 1
+
     def __init__(self):
         self.output_adapter = RawRGBRealtimeOutputAdapter()
 

@@ -9,6 +9,11 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 VIDU_S3_HF_ID = "GensPI/Vidu-S3"
 
 
+def fold_text_encoder(server_args) -> bool:
+    """Use folded T5Gemma projections only when explicitly requested."""
+    return server_args.num_gpus > 1 and server_args.encoder_parallel == "fold"
+
+
 def is_vidu_s3_model(model_path: str) -> bool:
     if model_path.rstrip("/").casefold() == VIDU_S3_HF_ID.casefold():
         return True
@@ -32,6 +37,9 @@ class ViduS3PipelineConfig(PipelineConfig):
     skip_input_image_preprocess: bool = True
     should_use_guidance: bool = False
     vae_precision: str = "bf16"
+    reference_preprocessing: bool = False
+    i0_renoise_t: float = 0.0
+    sink_clean: bool = True
     native_only_components: tuple[str, ...] = (
         "transformer",
         "transformer_2",
@@ -41,19 +49,51 @@ class ViduS3PipelineConfig(PipelineConfig):
         "audio_vae",
     )
 
+    # The Mini Editing backbone captures each window step on its second sighting.
+    bcg_captures_on_repeat = True
+
+    @property
+    def supports_realtime_variant(self) -> bool:
+        return self.task_type == ModelTaskType.S2V
+
+    @staticmethod
+    def add_pipeline_cli_args(parser):
+        from argparse import BooleanOptionalAction
+
+        group = parser.add_argument_group("Vidu S3 Avatar")
+        group.add_argument(
+            "--reference-images",
+            nargs="+",
+            default=None,
+            help="Ordered reference images.",
+        )
+        group.add_argument(
+            "--reference-timeline",
+            default=None,
+            help="Reference image changes as a JSON array or local JSON file.",
+        )
+        group.add_argument(
+            "--i0-renoise-t",
+            type=float,
+            default=None,
+            help="Noise level for the replacement portrait video KV (0 disables replacement).",
+        )
+        group.add_argument(
+            "--sink-clean",
+            action=BooleanOptionalAction,
+            default=None,
+            help="Commit Avatar sink KV at t=0 after denoising.",
+        )
+
     def validate_server_args(self, server_args):
         variant = server_args.model_variant
         if variant not in ("avatar-mini", "avatar-pro", "editing-mini", "editing-pro"):
             raise ValueError(
                 "Select --model-variant avatar-mini, avatar-pro, editing-mini or editing-pro"
             )
-        if (
-            server_args.warmup_mode == "server"
-            or server_args.warmup_resolutions is not None
-        ):
+        if server_args.warmup_resolutions is not None:
             raise ValueError(
-                "Vidu S3 requires task media for warmup. Use --warmup-mode off "
-                "and omit --warmup-resolutions to disable synthetic warmup."
+                "Vidu S3 warms up on a synthetic 720p clip; omit --warmup-resolutions."
             )
         self.task_type = (
             ModelTaskType.S2V if variant.startswith("avatar-") else ModelTaskType.V2V
@@ -74,13 +114,14 @@ class ViduS3PipelineConfig(PipelineConfig):
                 "Vidu S3 processes one clip per request; use --encoder-parallel fold for sharded text encoding"
             )
         if variant.endswith("-pro") and (
-            server_args.num_gpus != 4 or server_args.tp_size not in (None, 1, 4)
+            server_args.num_gpus not in (1, 2, 4)
+            or server_args.tp_size not in (None, 1, server_args.num_gpus)
         ):
             raise ValueError(
-                "Vidu S3 Pro is exported with four tensor-parallel weight slices"
+                "Vidu S3 Pro runs its four exported weight slices on 1, 2 or 4 GPUs"
             )
-        if server_args.num_gpus not in (1, 4):
-            raise ValueError("Vidu S3 Mini supports one or four GPUs")
+        if variant.endswith("-mini") and server_args.num_gpus not in (1, 2, 4):
+            raise ValueError("Vidu S3 Mini supports one, two, or four GPUs")
 
     def get_model_deployment_config(self):
         from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (

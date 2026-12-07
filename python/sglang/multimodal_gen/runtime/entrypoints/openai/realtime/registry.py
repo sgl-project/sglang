@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
+from importlib import import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -11,7 +14,7 @@ if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
-_REALTIME_ADAPTER_REGISTRY: dict[type, type[BaseRealtimeModelAdapter]] = {}
+_REALTIME_ADAPTER_REGISTRY: dict[type, Callable[[], BaseRealtimeModelAdapter]] = {}
 _BUILTIN_ADAPTERS_REGISTERED = False
 
 
@@ -20,6 +23,11 @@ def register_realtime_model_adapter(
     adapter_cls: type[BaseRealtimeModelAdapter],
 ) -> None:
     _REALTIME_ADAPTER_REGISTRY[pipeline_config_cls] = adapter_cls
+
+
+def _load_builtin(module: str, name: str) -> BaseRealtimeModelAdapter:
+    # Some adapters import GPU-only stages. Load just the requested adapter.
+    return getattr(import_module(f"{__package__}.adapters.{module}"), name)()
 
 
 def _register_builtin_realtime_model_adapters() -> None:
@@ -37,56 +45,56 @@ def _register_builtin_realtime_model_adapters() -> None:
     from sglang.multimodal_gen.configs.pipeline_configs.sana_wm import (
         SanaWMRealtimeConfig,
     )
-    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.cosmos_dreams_realtime_adapter import (
-        CosmosDreamsRealtimeAdapter,
-    )
-    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.lingbot_world_realtime_adapter import (
-        LingBotWorldRealtimeAdapter,
-    )
-    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.nomas_realtime_adapter import (
-        NomasRealtimeAdapter,
-    )
-    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.sana_wm_realtime_adapter import (
-        SanaWMRealtimeAdapter,
+    from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+        ViduS3PipelineConfig,
     )
 
-    register_realtime_model_adapter(
-        CosmosDreamsRealtimeConfig,
-        CosmosDreamsRealtimeAdapter,
-    )
-    register_realtime_model_adapter(
-        LingBotWorldCausalDMDConfig,
-        LingBotWorldRealtimeAdapter,
-    )
-    register_realtime_model_adapter(
-        SanaWMRealtimeConfig,
-        SanaWMRealtimeAdapter,
-    )
-    register_realtime_model_adapter(NomasPipelineConfig, NomasRealtimeAdapter)
+    for config, module, name in (
+        (
+            CosmosDreamsRealtimeConfig,
+            "cosmos_dreams_realtime_adapter",
+            "CosmosDreamsRealtimeAdapter",
+        ),
+        (
+            LingBotWorldCausalDMDConfig,
+            "lingbot_world_realtime_adapter",
+            "LingBotWorldRealtimeAdapter",
+        ),
+        (SanaWMRealtimeConfig, "sana_wm_realtime_adapter", "SanaWMRealtimeAdapter"),
+        (NomasPipelineConfig, "nomas_realtime_adapter", "NomasRealtimeAdapter"),
+        (ViduS3PipelineConfig, "vidu_s3_realtime_adapter", "ViduS3RealtimeAdapter"),
+    ):
+        _REALTIME_ADAPTER_REGISTRY[config] = partial(_load_builtin, module, name)
     _BUILTIN_ADAPTERS_REGISTERED = True
 
 
-def get_realtime_model_adapter(
+def _adapter_factory(
     server_args: ServerArgs,
-) -> BaseRealtimeModelAdapter:
+) -> Callable[[], BaseRealtimeModelAdapter] | None:
     _register_builtin_realtime_model_adapters()
-
-    pipeline_config = server_args.pipeline_config
-    for config_cls in type(pipeline_config).__mro__:
-        adapter_cls = _REALTIME_ADAPTER_REGISTRY.get(config_cls)
-        if adapter_cls is not None:
-            return adapter_cls()
-
-    raise ValueError(
-        "Realtime video is not supported for pipeline config "
-        f"{type(pipeline_config).__name__}; no realtime adapter is registered."
+    config = server_args.pipeline_config
+    if not getattr(config, "supports_realtime_variant", True):
+        return None
+    return next(
+        (
+            _REALTIME_ADAPTER_REGISTRY[cls]
+            for cls in type(config).__mro__
+            if cls in _REALTIME_ADAPTER_REGISTRY
+        ),
+        None,
     )
+
+
+def get_realtime_model_adapter(server_args: ServerArgs) -> BaseRealtimeModelAdapter:
+    factory = _adapter_factory(server_args)
+    if factory is None:
+        raise ValueError(
+            "Realtime video is not supported for pipeline config "
+            f"{type(server_args.pipeline_config).__name__}; no realtime adapter is registered for this variant."
+        )
+    return factory()
 
 
 def has_realtime_model_adapter(server_args: ServerArgs) -> bool:
-    """Whether the resolved pipeline config has a registered adapter."""
-    _register_builtin_realtime_model_adapters()
-    return any(
-        config_cls in _REALTIME_ADAPTER_REGISTRY
-        for config_cls in type(server_args.pipeline_config).__mro__
-    )
+    """Whether the resolved pipeline variant supports realtime video."""
+    return _adapter_factory(server_args) is not None

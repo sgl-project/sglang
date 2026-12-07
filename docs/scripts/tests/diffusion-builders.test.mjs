@@ -620,17 +620,88 @@ test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating
 
 test("Vidu S3 verification follows the measured GPU and variant", () => {
   const config = get("GensPI/Vidu-S3.mdx");
-  for (const hw of ["b300", "b200", "rtx5090"]) {
+  const measured = {
+    h200: { mini: [1, 2, 4], pro: [1, 2, 4] },
+    b300: { mini: [1, 2, 4], pro: [1, 4] },
+    b200: { mini: [1], pro: [] },
+    rtxpro6000: { mini: [1, 2], pro: [] },
+    rtx5090: { mini: [1], pro: [] },
+  };
+  for (const [hw, variants] of Object.entries(measured)) {
     for (const weights of ["editing-mini", "avatar-mini", "editing-pro", "avatar-pro"]) {
-      for (const gpus of [1, 4]) {
+      const variant = weights.split("-")[1];
+      const gpuLimits = config.commandBuilder.resource.limits.gpus_per_node;
+      assert.equal(gpuLimits.disabledWhen({ hw, weights }), hw === "rtxpro6000" && variant === "pro");
+      if (gpuLimits.disabledWhen({ hw, weights })) {
+        assert.deepEqual(gpuLimits.allowedValues({ hw, weights }), [gpuLimits.disabledValue]);
+      }
+      for (const gpus of [1, 2, 4]) {
         const cell = resolve(config, { hw, weights, gpus_per_node: gpus });
-        const valid = gpus === 4 || weights.endsWith("-mini");
-        const measured = hw === "b300" || (hw === "b200" && gpus === 1);
-        const expected = !valid ? "error" : measured ? "verified" : "unverified";
+        const valid = (hw !== "rtxpro6000" || gpus === 1 || (variant === "mini" && gpus === 2)) &&
+          (hw !== "rtx5090" || gpus === 4 || (variant === "mini" && gpus === 1));
+        if (hw === "rtxpro6000" && variant === "mini" && gpus === 2) {
+          assert.ok(cell.flags.includes("--num-gpus 2"));
+          assert.equal(cell.builder.topology.ulysses_degree, 2);
+        }
+        const measuredHere = variants[variant].includes(gpus) || (hw === "rtxpro6000" && weights === "editing-pro" && gpus === 1);
+        const expected = !valid ? "error" : measuredHere ? "verified" : "unverified";
         assert.deepEqual(cell.builder.verification, { serve: expected, request: expected });
         assert.ok(cell.flags.includes("--revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd"));
-        assert.equal(cell.flags.includes("--dit-cpu-offload true"), hw === "rtx5090");
+        assert.equal(cell.flags.includes("--dit-cpu-offload true"), hw === "rtx5090" || (hw === "rtxpro6000" && variant === "pro"));
       }
+    }
+  }
+});
+
+test("Vidu S3 request transport preserves prompt files and switches media form fields", () => {
+  const config = get("GensPI/Vidu-S3.mdx");
+  const saving = config.overlayDims.find((dim) => dim.id === "saving");
+  const uploadDim = config.overlayDims.find((dim) => dim.id === "media");
+  const background = saving.options.find((opt) => opt.id === "background");
+  const upload = uploadDim.options.find((opt) => opt.id === "upload");
+  assert.equal(saving.scope, "serve");
+  assert.deepEqual(background.flags, ["--async-output-save"]);
+  assert.ok(background.verifiedWhen({ hw: "b300", gpus_per_node: 4, weights: "avatar-pro" }));
+  assert.equal(background.verifiedWhen({ hw: "b300", gpus_per_node: 2, weights: "avatar-pro" }), false);
+  assert.equal(uploadDim.scope, "request");
+  for (const weights of ["editing-mini", "editing-pro", "avatar-mini", "avatar-pro"]) {
+    const avatar = weights.startsWith("avatar-");
+    const options = { weights, hw: "rtx5090", gpus_per_node: 1 };
+    const request = curl(config, { ...options, media: "upload" });
+    assert.match(request, /-F "prompt=<\$ASSETS\//);
+    assert.ok(request.includes(avatar ? "audio_reference=@" : "video_reference=@"));
+    assert.ok(request.includes(avatar ? "input_reference=@" : "reference_image_files=@"));
+    assert.ok(request.includes("num_frames=" + (avatar ? 49 : 48)));
+    assert.equal(spawnSync("bash", ["-n"], { input: request }).status, 0);
+    assert.equal(upload.verifiedWhen(options), weights.endsWith("-mini"));
+    assert.equal(upload.verifiedWhen({ ...options, hw: "rtxpro6000" }), weights.endsWith("-mini"));
+    assert.equal(upload.verifiedWhen({ ...options, hw: "rtxpro6000", gpus_per_node: 2 }), false);
+    assert.match(curl(config, { ...options, media: "paths" }), /--rawfile prompt/);
+    assert.equal(curl(config, options), curl(config, { ...options, saving: "background" }));
+  }
+});
+
+test("Vidu S3 request quality is selectable for JSON and multipart", () => {
+  const config = get("GensPI/Vidu-S3.mdx");
+  const dim = config.overlayDims.find((item) => item.id === "quality");
+  assert.equal(dim.scope, "request");
+  assert.equal(dim.default, "exact");
+  const high = dim.options.find((item) => item.id === "high");
+  const opts = { hw: "rtxpro6000", weights: "editing-pro", gpus_per_node: 1 };
+  assert.ok(high.verifiedWhen(opts));
+  assert.equal(high.verifiedWhen({ ...opts, weights: "avatar-pro" }), false);
+  const lossless = dim.options.find((item) => item.id === "lossless");
+  for (const tier of [lossless, high]) {
+    assert.ok(tier.verifiedWhen({ ...opts, weights: "avatar-mini", gpus_per_node: 2 }));
+    assert.equal(tier.verifiedWhen({ ...opts, weights: "avatar-mini", gpus_per_node: 4 }), false);
+  }
+  for (const quality of ["exact", "lossless", "high"]) {
+    const json = curl(config, { ...opts, quality });
+    const form = curl(config, { ...opts, quality, media: "upload" });
+    assert.equal(json.includes(`quality: "${quality}"`), quality !== "exact");
+    assert.equal(form.includes(`-F quality=${quality}`), quality !== "exact");
+    for (const command of [json, form]) {
+      assert.equal(spawnSync("bash", ["-n"], { input: command }).status, 0);
     }
   }
 });
