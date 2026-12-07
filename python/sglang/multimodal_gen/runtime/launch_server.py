@@ -261,7 +261,7 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
         ],
         "sglang-diffusionWorker-",
         _ulysses_peer_devices(server_args, local_num_gpus),
-        server_args.numa_node,
+        numa_node=server_args.numa_node,
     )
 
     logger.debug("All workers are ready")

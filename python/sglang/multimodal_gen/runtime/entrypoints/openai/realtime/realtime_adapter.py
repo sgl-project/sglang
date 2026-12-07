@@ -247,7 +247,9 @@ class BaseRealtimeModelAdapter:
     ) -> None:
         batch.realtime_session_id = session.id
         batch.return_raw_frames = True
-        batch.extra["async_raw_frames"] = self.async_raw_frames
+        extra = getattr(batch, "extra", None)
+        if isinstance(extra, dict):
+            extra["async_raw_frames"] = self.async_raw_frames
         batch.block_idx = chunk.index
         batch.realtime_event_id = event_id
         if session.request is None:
