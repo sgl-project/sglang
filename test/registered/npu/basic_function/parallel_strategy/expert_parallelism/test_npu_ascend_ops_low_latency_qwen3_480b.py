@@ -20,7 +20,6 @@ class TestAscendOpsQwenLowLatency(GSM8KAscendMixin, TestMMLU, CustomTestCase):
 
     [Test Category] Expert Parallelism
     [Test Target] --moe-a2a-backend, --moe-ascend-ops-config
-    [Test Suggestions] Mixing deployment + low_latency mode is not recommended.
     """
 
     model = QWEN3_CODER_480B_A35B_INSTRUCT_W8A8_QUAROT_WEIGHTS_PATH

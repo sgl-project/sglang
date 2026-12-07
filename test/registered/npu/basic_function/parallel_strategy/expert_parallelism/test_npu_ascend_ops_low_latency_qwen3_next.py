@@ -16,7 +16,7 @@ register_npu_ci(
 )
 
 
-class TestQwen3Next(GSM8KAscendMixin, TestMMLU, CustomTestCase):
+class TestAscendOpsQwen3NextLowLatency(GSM8KAscendMixin, TestMMLU, CustomTestCase):
     """
     Testcase:Test the Qwen3-Next-80B-A3B-Instruct-W8A8 model with the Ascend Ops MoE A2A backend (prefill alltoallv,
     decode low_latency) enabled, and verify that there is no drop in accuracy compared to when the A2A backend is not enabled.

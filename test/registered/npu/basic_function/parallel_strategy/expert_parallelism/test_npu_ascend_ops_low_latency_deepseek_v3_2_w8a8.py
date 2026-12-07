@@ -17,7 +17,6 @@ class TestAscendOpsDeepseekV32LowLatency(GSM8KAscendMixin, TestMMLU, CustomTestC
 
     [Test Category] Expert Parallelism
     [Test Target] --moe-a2a-backend ascend_ops;--moe-ascend-ops-config
-    [Test Suggestions] Mixing deployment + low_latency mode is not recommended.
     """
 
     model = DEEPSEEK_V3_2_W8A8_WEIGHTS_PATH

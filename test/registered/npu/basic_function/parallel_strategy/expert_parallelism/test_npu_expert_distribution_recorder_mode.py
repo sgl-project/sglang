@@ -40,6 +40,8 @@ class TestExpertDistributionRecorderModeStatic(CustomTestCase):
         "--moe-ascend-ops-config",
         '{"prefill": "alltoallv", "decode": "low_latency"}',
     ]
+    # Extra env vars only needed by subclasses whose A2A backend still depends on DeepEP.
+    extra_env = {}
 
     path = "/tmp/pt"
 
@@ -71,9 +73,9 @@ class TestExpertDistributionRecorderModeStatic(CustomTestCase):
                 "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
                 "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1",
                 "HCCL_BUFFSIZE": "1024",
-                "DEEPEP_HYBRID_DEPLOYMENT": "1",
                 "SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR": f"{cls.path}",
                 "TRANSFORMERS_VERBOSITY": "error",
+                **cls.extra_env,
             },
         )
 
@@ -134,6 +136,7 @@ class TestExpertDistributionRecorderModeStatApprox(
 ):
     # stat_approx still relies on DeepEP's normal-mode dispatch statistics.
     a2a_args = ["--moe-a2a-backend", "deepep", "--deepep-mode", "normal"]
+    extra_env = {"DEEPEP_HYBRID_DEPLOYMENT": "1"}
     expert_distribution_recorder_mode = "stat_approx"
 
 
