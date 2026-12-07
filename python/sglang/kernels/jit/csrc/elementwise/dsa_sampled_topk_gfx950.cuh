@@ -35,6 +35,7 @@ constexpr uint32_t kSampleMaxLen = (1u << 31) / kSampleWeight;
 struct OutMap {
   const int32_t* __restrict__ page_table;
   const int32_t* __restrict__ cu_seqlens_q;
+  const int32_t* __restrict__ row_to_batch;
   const int32_t* __restrict__ offsets;
   int64_t pt_stride;
   uint32_t prefill_bs;
@@ -55,7 +56,7 @@ SGL_DEVICE uint32_t order_key32(float x) {
 }
 
 SGL_DEVICE float key32_to_float(uint32_t k) {
-  const uint32_t bits = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
+  uint32_t bits = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
   return __uint_as_float(bits);
 }
 
@@ -177,6 +178,9 @@ SGL_DEVICE int32_t out_base_of(const OutMap& m, uint32_t row) {
 }
 
 SGL_DEVICE uint32_t pt_row_of(const OutMap& m, uint32_t row, uint32_t* s_row) {
+  if (m.row_to_batch != nullptr) {
+    return static_cast<uint32_t>(m.row_to_batch[row]);
+  }
   if (m.cu_seqlens_q == nullptr) {
     return row;
   }
@@ -279,102 +283,167 @@ SGL_DEVICE uint32_t estimate_sampled_threshold(const float* __restrict__ row_ptr
   const uint32_t tid = threadIdx.x;
   const uintptr_t base_addr = reinterpret_cast<uintptr_t>(row_ptr);
   const bool aligned16 = (base_addr & 15u) == 0u;
-  const uint32_t k_head = order_key32(row_ptr[tid]);
-
-  const uint32_t tail_base = (row_len - kSampleTail) & ~3u;
-  uint32_t k_tail[4];
-  if (aligned16) {
-    const float4 vt = reinterpret_cast<const float4*>(row_ptr + tail_base)[tid];
-    k_tail[0] = order_key32(vt.x);
-    k_tail[1] = order_key32(vt.y);
-    k_tail[2] = order_key32(vt.z);
-    k_tail[3] = order_key32(vt.w);
-  } else {
-#pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) {
-      k_tail[j] = order_key32(row_ptr[tail_base + tid * 4u + j]);
-    }
-  }
 
   const uint32_t mid_len = row_len - kSampleHead - kSampleTail;
   const uint32_t stride = (mid_len - kSampleLine) / (kSampleMidBlocks - 1u);
   const uint32_t mid_weight = static_cast<uint32_t>((static_cast<uint64_t>(mid_len) * kSampleWeight) / kSampleMidElems);
 
-  uint32_t k_mid[8];
+  // Pass 0: stream samples, accumulate top-12-bit histogram, and park k_mid[0..7] in LDS.
+#pragma unroll
+  for (uint32_t i = tid; i < kHistBins; i += kBlockSize) {
+    s.hist[i] = 0u;
+  }
+  __syncthreads();
+
+  const uint32_t k_head = order_key32(row_ptr[tid]);
+  wave_hist_add(s.hist, true, k_head >> 20, kSampleWeight);
+
+  const uint32_t tail_base = (row_len - kSampleTail) & ~3u;
+  if (aligned16) {
+    const float4 vt = reinterpret_cast<const float4*>(row_ptr + tail_base)[tid];
+    wave_hist_add(s.hist, true, order_key32(vt.x) >> 20, kSampleWeight);
+    wave_hist_add(s.hist, true, order_key32(vt.y) >> 20, kSampleWeight);
+    wave_hist_add(s.hist, true, order_key32(vt.z) >> 20, kSampleWeight);
+    wave_hist_add(s.hist, true, order_key32(vt.w) >> 20, kSampleWeight);
+  } else {
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      wave_hist_add(s.hist, true, order_key32(row_ptr[tail_base + tid * 4u + j]) >> 20, kSampleWeight);
+    }
+  }
+
   if (aligned16) {
     const uint32_t blk = tid >> 1;
     const uint32_t half_blk = tid & 1u;
     const uint32_t col0 = kSampleHead + ((blk * stride) & ~3u) + half_blk * 8u;
     const float4* __restrict__ mp = reinterpret_cast<const float4*>(row_ptr + col0);
     const float4 vm0 = mp[0];
+    const uint32_t m0 = order_key32(vm0.x);
+    const uint32_t m1 = order_key32(vm0.y);
+    const uint32_t m2 = order_key32(vm0.z);
+    const uint32_t m3 = order_key32(vm0.w);
+    s.list_keys[tid] = m0;
+    s.list_keys[kBlockSize + tid] = m1;
+    s.list_keys[2u * kBlockSize + tid] = m2;
+    s.list_keys[3u * kBlockSize + tid] = m3;
+    wave_hist_add(s.hist, true, m0 >> 20, mid_weight);
+    wave_hist_add(s.hist, true, m1 >> 20, mid_weight);
+    wave_hist_add(s.hist, true, m2 >> 20, mid_weight);
+    wave_hist_add(s.hist, true, m3 >> 20, mid_weight);
+
     const float4 vm1 = mp[1];
-    k_mid[0] = order_key32(vm0.x);
-    k_mid[1] = order_key32(vm0.y);
-    k_mid[2] = order_key32(vm0.z);
-    k_mid[3] = order_key32(vm0.w);
-    k_mid[4] = order_key32(vm1.x);
-    k_mid[5] = order_key32(vm1.y);
-    k_mid[6] = order_key32(vm1.z);
-    k_mid[7] = order_key32(vm1.w);
+    const uint32_t m4 = order_key32(vm1.x);
+    const uint32_t m5 = order_key32(vm1.y);
+    const uint32_t m6 = order_key32(vm1.z);
+    const uint32_t m7 = order_key32(vm1.w);
+    s.list_offsets[tid] = m4;
+    s.list_offsets[kBlockSize + tid] = m5;
+    s.list_offsets[2u * kBlockSize + tid] = m6;
+    s.list_offsets[3u * kBlockSize + tid] = m7;
+    wave_hist_add(s.hist, true, m4 >> 20, mid_weight);
+    wave_hist_add(s.hist, true, m5 >> 20, mid_weight);
+    wave_hist_add(s.hist, true, m6 >> 20, mid_weight);
+    wave_hist_add(s.hist, true, m7 >> 20, mid_weight);
   } else {
 #pragma unroll
-    for (uint32_t j = 0; j < 8; ++j) {
+    for (uint32_t j = 0; j < 4; ++j) {
       const uint32_t sample_idx = tid * 8u + j;
       const uint32_t blk = sample_idx / kSampleLine;
       const uint32_t off = sample_idx % kSampleLine;
       const uint32_t col = kSampleHead + ((blk * stride) & ~3u) + off;
-      k_mid[j] = order_key32(row_ptr[col]);
+      const uint32_t km = order_key32(row_ptr[col]);
+      s.list_keys[j * kBlockSize + tid] = km;
+      wave_hist_add(s.hist, true, km >> 20, mid_weight);
     }
-  }
-
-  uint32_t prefix = 0;
-  uint32_t remaining = kSampleTarget * kSampleWeight;
-
-#pragma unroll
-  for (uint32_t pass = 0; pass < 2; ++pass) {
-    const uint32_t shift = (pass == 0) ? 20u : 8u;
-#pragma unroll
-    for (uint32_t i = tid; i < kHistBins; i += kBlockSize) {
-      s.hist[i] = 0u;
-    }
-    __syncthreads();
-
-    wave_hist_add(s.hist, pass == 0 || (k_head >> 20) == prefix, (k_head >> shift) & 0xFFFu, kSampleWeight);
 #pragma unroll
     for (uint32_t j = 0; j < 4; ++j) {
-      wave_hist_add(s.hist, pass == 0 || (k_tail[j] >> 20) == prefix, (k_tail[j] >> shift) & 0xFFFu, kSampleWeight);
+      const uint32_t sample_idx = tid * 8u + 4u + j;
+      const uint32_t blk = sample_idx / kSampleLine;
+      const uint32_t off = sample_idx % kSampleLine;
+      const uint32_t col = kSampleHead + ((blk * stride) & ~3u) + off;
+      const uint32_t km = order_key32(row_ptr[col]);
+      s.list_offsets[j * kBlockSize + tid] = km;
+      wave_hist_add(s.hist, true, km >> 20, mid_weight);
     }
-#pragma unroll
-    for (uint32_t j = 0; j < 8; ++j) {
-      wave_hist_add(s.hist, pass == 0 || (k_mid[j] >> 20) == prefix, (k_mid[j] >> shift) & 0xFFFu, mid_weight);
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-      s.thr_bin = 0u;
-      s.above = 0u;
-      s.bin_count = 0u;
-    }
-    __syncthreads();
-    find_threshold_4096(s.hist, s.scratch, remaining, &s.thr_bin, &s.above, &s.bin_count);
-    __syncthreads();
-
-    prefix = (prefix << 12) | s.thr_bin;
-    remaining = (remaining > s.above) ? (remaining - s.above) : 1u;
   }
-  return prefix << 8;
+  __syncthreads();
+
+  uint32_t remaining = kSampleTarget * kSampleWeight;
+  if (tid == 0) {
+    s.thr_bin = 0u;
+    s.above = 0u;
+    s.bin_count = 0u;
+  }
+  __syncthreads();
+  find_threshold_4096(s.hist, s.scratch, remaining, &s.thr_bin, &s.above, &s.bin_count);
+  __syncthreads();
+
+  const uint32_t prefix0 = s.thr_bin;
+  remaining = (remaining > s.above) ? (remaining - s.above) : 1u;
+
+  // Pass 1: refine next 8 bits (20-bit total precision, 256 bins) using parked k_mid in LDS.
+  if (tid < 256u) {
+    s.hist[tid] = 0u;
+  }
+  __syncthreads();
+
+  wave_hist_add(s.hist, (k_head >> 20) == prefix0, (k_head >> 12) & 0xFFu, kSampleWeight);
+  if (aligned16) {
+    const float4 vt = reinterpret_cast<const float4*>(row_ptr + tail_base)[tid];
+    const uint32_t kt0 = order_key32(vt.x);
+    const uint32_t kt1 = order_key32(vt.y);
+    const uint32_t kt2 = order_key32(vt.z);
+    const uint32_t kt3 = order_key32(vt.w);
+    wave_hist_add(s.hist, (kt0 >> 20) == prefix0, (kt0 >> 12) & 0xFFu, kSampleWeight);
+    wave_hist_add(s.hist, (kt1 >> 20) == prefix0, (kt1 >> 12) & 0xFFu, kSampleWeight);
+    wave_hist_add(s.hist, (kt2 >> 20) == prefix0, (kt2 >> 12) & 0xFFu, kSampleWeight);
+    wave_hist_add(s.hist, (kt3 >> 20) == prefix0, (kt3 >> 12) & 0xFFu, kSampleWeight);
+  } else {
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      const uint32_t kt = order_key32(row_ptr[tail_base + tid * 4u + j]);
+      wave_hist_add(s.hist, (kt >> 20) == prefix0, (kt >> 12) & 0xFFu, kSampleWeight);
+    }
+  }
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    const uint32_t km = s.list_keys[j * kBlockSize + tid];
+    wave_hist_add(s.hist, (km >> 20) == prefix0, (km >> 12) & 0xFFu, mid_weight);
+  }
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    const uint32_t km = s.list_offsets[j * kBlockSize + tid];
+    wave_hist_add(s.hist, (km >> 20) == prefix0, (km >> 12) & 0xFFu, mid_weight);
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    s.thr_bin = 0u;
+    s.above = 0u;
+    s.bin_count = 0u;
+  }
+  __syncthreads();
+  find_threshold_small(s.hist, 256u, s.scratch, remaining, &s.thr_bin, &s.above, &s.bin_count);
+  __syncthreads();
+
+  return ((prefix0 << 8) | s.thr_bin) << 12;
 }
 
 SGL_DEVICE void
 select_exact_from_lds(uint32_t kept, uint32_t min_key, int32_t* __restrict__ out_row, int32_t out_base, Smem& s) {
+  constexpr uint32_t kPerThread = kCap / kBlockSize;
   const uint32_t tid = threadIdx.x;
   uint32_t prefix = 0u;
   uint32_t remaining = kTopK;
   uint32_t strict_above = 0u;
 
   uint32_t local_max = 0u;
-  for (uint32_t i = tid; i < kept; i += kBlockSize) {
-    local_max = max(local_max, s.list_keys[i]);
+#pragma unroll
+  for (uint32_t j = 0; j < kPerThread; ++j) {
+    const uint32_t idx = j * kBlockSize + tid;
+    if (idx < kept) {
+      local_max = max(local_max, s.list_keys[idx]);
+    }
   }
   const uint32_t max_key = block_max_u32(local_max, s.scratch);
 
@@ -386,11 +455,12 @@ select_exact_from_lds(uint32_t kept, uint32_t min_key, int32_t* __restrict__ out
       s.hist[i] = 0u;
     }
     __syncthreads();
-    for (uint32_t base = 0u; base < kept; base += kBlockSize) {
-      const uint32_t i = base + tid;
-      const bool act = i < kept;
-      const uint32_t bin = act ? ((s.list_keys[i] >> 20) & 0xFFFu) : 0u;
-      wave_hist_add(s.hist, act, bin, 1u);
+#pragma unroll
+    for (uint32_t j = 0; j < kPerThread; ++j) {
+      const uint32_t idx = j * kBlockSize + tid;
+      const bool valid = idx < kept;
+      const uint32_t key = valid ? s.list_keys[idx] : 0u;
+      wave_hist_add(s.hist, valid, (key >> 20) & 0xFFFu, 1u);
     }
     __syncthreads();
     if (tid == 0) {
@@ -411,12 +481,12 @@ select_exact_from_lds(uint32_t kept, uint32_t min_key, int32_t* __restrict__ out
     s.hist[i] = 0u;
   }
   __syncthreads();
-  for (uint32_t base = 0u; base < kept; base += kBlockSize) {
-    const uint32_t i = base + tid;
-    const bool in_b = i < kept;
-    const uint32_t k = in_b ? s.list_keys[i] : 0u;
-    const bool act = in_b && ((k >> 20) == prefix);
-    wave_hist_add(s.hist, act, (k >> 8) & 0xFFFu, 1u);
+#pragma unroll
+  for (uint32_t j = 0; j < kPerThread; ++j) {
+    const uint32_t idx = j * kBlockSize + tid;
+    const bool valid = idx < kept;
+    const uint32_t key = valid ? s.list_keys[idx] : 0u;
+    wave_hist_add(s.hist, valid && ((key >> 20) == prefix), (key >> 8) & 0xFFFu, 1u);
   }
   __syncthreads();
   if (tid == 0) {
@@ -435,12 +505,12 @@ select_exact_from_lds(uint32_t kept, uint32_t min_key, int32_t* __restrict__ out
     s.hist[tid] = 0u;
   }
   __syncthreads();
-  for (uint32_t base = 0u; base < kept; base += kBlockSize) {
-    const uint32_t i = base + tid;
-    const bool in_b = i < kept;
-    const uint32_t k = in_b ? s.list_keys[i] : 0u;
-    const bool act = in_b && ((k >> 8) == prefix);
-    wave_hist_add(s.hist, act, k & 0xFFu, 1u);
+#pragma unroll
+  for (uint32_t j = 0; j < kPerThread; ++j) {
+    const uint32_t idx = j * kBlockSize + tid;
+    const bool valid = idx < kept;
+    const uint32_t key = valid ? s.list_keys[idx] : 0u;
+    wave_hist_add(s.hist, valid && ((key >> 8) == prefix), key & 0xFFu, 1u);
   }
   __syncthreads();
   if (tid == 0) {
@@ -461,12 +531,16 @@ select_exact_from_lds(uint32_t kept, uint32_t min_key, int32_t* __restrict__ out
   }
   __syncthreads();
 
-  for (uint32_t i = tid; i < kept; i += kBlockSize) {
-    const uint32_t k = s.list_keys[i];
-    const bool is_gt = k > cutoff;
+  const uint32_t lane = tid & (kWaveSize - 1);
+  const uint64_t lower = (lane == 0) ? 0ull : ((1ull << lane) - 1ull);
+#pragma unroll
+  for (uint32_t j = 0; j < kPerThread; ++j) {
+    const uint32_t idx = j * kBlockSize + tid;
+    const bool valid = idx < kept;
+    const uint32_t key = valid ? s.list_keys[idx] : 0u;
+    const bool is_gt = valid && (key > cutoff);
     const uint64_t gt_mask = __ballot(is_gt);
     if (gt_mask != 0ull) {
-      const uint32_t lane = tid & (kWaveSize - 1);
       const uint32_t leader = __ffsll(static_cast<long long>(gt_mask)) - 1;
       uint32_t base = 0u;
       if (lane == leader) {
@@ -474,14 +548,13 @@ select_exact_from_lds(uint32_t kept, uint32_t min_key, int32_t* __restrict__ out
       }
       base = __shfl(base, leader, kWaveSize);
       if (is_gt) {
-        const uint64_t lower = (lane == 0) ? 0ull : ((1ull << lane) - 1ull);
-        out_row[base + __popcll(gt_mask & lower)] = static_cast<int32_t>(s.list_offsets[i]) + out_base;
+        out_row[base + __popcll(gt_mask & lower)] = static_cast<int32_t>(s.list_offsets[idx]) + out_base;
       }
     }
-    if (k == cutoff) {
+    if (valid && (key == cutoff)) {
       const uint32_t t = atomicAdd(&s.tie_taken, 1u);
       if (t < tie_quota) {
-        out_row[strict_above + t] = static_cast<int32_t>(s.list_offsets[i]) + out_base;
+        out_row[strict_above + t] = static_cast<int32_t>(s.list_offsets[idx]) + out_base;
       }
     }
   }
@@ -717,179 +790,110 @@ __global__ __launch_bounds__(kBlockSize, 8) void dsa_sampled_topk_kernel(Params 
     if (row_len >= kSampleMinLen && row_len < kSampleMaxLen) {
       const uint32_t thr = estimate_sampled_threshold(row_ptr, row_len, s);
       const float thr_f = key32_to_float(thr);
-      if (!isnan(thr_f)) {
-        if (tid == 0) {
-          s.kept = 0u;
-        }
-        __syncthreads();
+      if (tid == 0) {
+        s.kept = 0u;
+      }
+      __syncthreads();
 
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(row_ptr);
-        const uint32_t misalign = static_cast<uint32_t>((addr & 15u) >> 2);
-        const uint32_t pro = misalign == 0u ? 0u : min(4u - misalign, row_len);
-        const uint32_t vec_n = (row_len - pro) >> 2;
-        const uint32_t epi = pro + (vec_n << 2);
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(row_ptr);
+      const uint32_t misalign = static_cast<uint32_t>((addr & 15u) >> 2);
+      const uint32_t pro = misalign == 0u ? 0u : min(4u - misalign, row_len);
+      const uint32_t vec_n = (row_len - pro) >> 2;
+      const uint32_t epi = pro + (vec_n << 2);
 
-        {
-          const bool in_b = tid < pro;
-          const uint32_t k = in_b ? order_key32(row_ptr[tid]) : 0u;
-          wave_append_candidate(in_b && (k >= thr), k, tid, s);
-        }
-        const float4* __restrict__ vptr = reinterpret_cast<const float4*>(row_ptr + pro);
-        constexpr uint32_t kTileVec = kBlockSize * 2u;
-        const uint32_t vec_full = vec_n & ~(kTileVec - 1u);
-        for (uint32_t base_i = 0; base_i < vec_full; base_i += kTileVec) {
-          const uint32_t i0 = base_i + tid;
-          const uint32_t i1 = i0 + kBlockSize;
-          const float4 v0 = vptr[i0];
-          const float4 v1 = vptr[i1];
-          const bool p0 = !(v0.x < thr_f);
-          const bool p1 = !(v0.y < thr_f);
-          const bool p2 = !(v0.z < thr_f);
-          const bool p3 = !(v0.w < thr_f);
-          const bool p4 = !(v1.x < thr_f);
-          const bool p5 = !(v1.y < thr_f);
-          const bool p6 = !(v1.z < thr_f);
-          const bool p7 = !(v1.w < thr_f);
-          if (__ballot(p0 | p1 | p2 | p3 | p4 | p5 | p6 | p7) != 0ull) {
-            if (p0 | p1 | p2 | p3 | p4 | p5 | p6 | p7) {
-              const uint32_t k0 = p0 ? order_key32(v0.x) : 0u;
-              const uint32_t k1 = p1 ? order_key32(v0.y) : 0u;
-              const uint32_t k2 = p2 ? order_key32(v0.z) : 0u;
-              const uint32_t k3 = p3 ? order_key32(v0.w) : 0u;
-              const uint32_t k4 = p4 ? order_key32(v1.x) : 0u;
-              const uint32_t k5 = p5 ? order_key32(v1.y) : 0u;
-              const uint32_t k6 = p6 ? order_key32(v1.z) : 0u;
-              const uint32_t k7 = p7 ? order_key32(v1.w) : 0u;
-              const bool e0 = p0 && (k0 >= thr);
-              const bool e1 = p1 && (k1 >= thr);
-              const bool e2 = p2 && (k2 >= thr);
-              const bool e3 = p3 && (k3 >= thr);
-              const bool e4 = p4 && (k4 >= thr);
-              const bool e5 = p5 && (k5 >= thr);
-              const bool e6 = p6 && (k6 >= thr);
-              const bool e7 = p7 && (k7 >= thr);
-              const uint32_t cnt = static_cast<uint32_t>(e0) + static_cast<uint32_t>(e1) + static_cast<uint32_t>(e2) +
-                                   static_cast<uint32_t>(e3) + static_cast<uint32_t>(e4) + static_cast<uint32_t>(e5) +
-                                   static_cast<uint32_t>(e6) + static_cast<uint32_t>(e7);
-              if (cnt > 0u) {
-                uint32_t slot = atomicAdd(&s.kept, cnt);
-                const uint32_t pos0 = pro + (i0 << 2);
-                const uint32_t pos1 = pro + (i1 << 2);
-                if (e0) {
-                  if (slot < kCap) {
-                    s.list_keys[slot] = k0;
-                    s.list_offsets[slot] = pos0;
-                  }
-                  ++slot;
-                }
-                if (e1) {
-                  if (slot < kCap) {
-                    s.list_keys[slot] = k1;
-                    s.list_offsets[slot] = pos0 + 1u;
-                  }
-                  ++slot;
-                }
-                if (e2) {
-                  if (slot < kCap) {
-                    s.list_keys[slot] = k2;
-                    s.list_offsets[slot] = pos0 + 2u;
-                  }
-                  ++slot;
-                }
-                if (e3) {
-                  if (slot < kCap) {
-                    s.list_keys[slot] = k3;
-                    s.list_offsets[slot] = pos0 + 3u;
-                  }
-                  ++slot;
-                }
-                if (e4) {
-                  if (slot < kCap) {
-                    s.list_keys[slot] = k4;
-                    s.list_offsets[slot] = pos1;
-                  }
-                  ++slot;
-                }
-                if (e5) {
-                  if (slot < kCap) {
-                    s.list_keys[slot] = k5;
-                    s.list_offsets[slot] = pos1 + 1u;
-                  }
-                  ++slot;
-                }
-                if (e6) {
-                  if (slot < kCap) {
-                    s.list_keys[slot] = k6;
-                    s.list_offsets[slot] = pos1 + 2u;
-                  }
-                  ++slot;
-                }
-                if (e7) {
-                  if (slot < kCap) {
-                    s.list_keys[slot] = k7;
-                    s.list_offsets[slot] = pos1 + 3u;
-                  }
-                }
-              }
-            }
-          }
-        }
-        for (uint32_t base_i = vec_full; base_i < vec_n; base_i += kBlockSize) {
-          const uint32_t i = base_i + tid;
-          if (i < vec_n) {
-            const float4 v = vptr[i];
-            const uint32_t pos = pro + (i << 2);
-            const uint32_t k0 = order_key32(v.x);
-            const uint32_t k1 = order_key32(v.y);
-            const uint32_t k2 = order_key32(v.z);
-            const uint32_t k3 = order_key32(v.w);
-            const uint32_t cnt = static_cast<uint32_t>(k0 >= thr) + static_cast<uint32_t>(k1 >= thr) +
-                                 static_cast<uint32_t>(k2 >= thr) + static_cast<uint32_t>(k3 >= thr);
-            if (cnt > 0u) {
-              uint32_t slot = atomicAdd(&s.kept, cnt);
-              if (k0 >= thr) {
+      {
+        const bool in_b = tid < pro;
+        const uint32_t k = in_b ? order_key32(row_ptr[tid]) : 0u;
+        wave_append_candidate(in_b && (k >= thr), k, tid, s);
+      }
+      const float4* __restrict__ vptr = reinterpret_cast<const float4*>(row_ptr + pro);
+      constexpr uint32_t kTileVec = kBlockSize * 2u;
+      const uint32_t vec_full = vec_n & ~(kTileVec - 1u);
+      for (uint32_t base_i = 0; base_i < vec_full; base_i += kTileVec) {
+        const uint32_t i0 = base_i + tid;
+        const uint32_t i1 = i0 + kBlockSize;
+        const float4 v0 = vptr[i0];
+        const float4 v1 = vptr[i1];
+        // !(v < thr_f) is a single v_cmp_nlt_f32 and is true for all keys >= thr (incl. +NaN and +-0).
+        const bool any = (!(v0.x < thr_f)) | (!(v0.y < thr_f)) | (!(v0.z < thr_f)) | (!(v0.w < thr_f)) |
+                         (!(v1.x < thr_f)) | (!(v1.y < thr_f)) | (!(v1.z < thr_f)) | (!(v1.w < thr_f));
+        if (any) {
+          uint32_t pass_mask = 0u;
+          if (!(v0.x < thr_f) && order_key32(v0.x) >= thr) pass_mask |= 1u << 0;
+          if (!(v0.y < thr_f) && order_key32(v0.y) >= thr) pass_mask |= 1u << 1;
+          if (!(v0.z < thr_f) && order_key32(v0.z) >= thr) pass_mask |= 1u << 2;
+          if (!(v0.w < thr_f) && order_key32(v0.w) >= thr) pass_mask |= 1u << 3;
+          if (!(v1.x < thr_f) && order_key32(v1.x) >= thr) pass_mask |= 1u << 4;
+          if (!(v1.y < thr_f) && order_key32(v1.y) >= thr) pass_mask |= 1u << 5;
+          if (!(v1.z < thr_f) && order_key32(v1.z) >= thr) pass_mask |= 1u << 6;
+          if (!(v1.w < thr_f) && order_key32(v1.w) >= thr) pass_mask |= 1u << 7;
+          if (pass_mask != 0u) {
+            uint32_t slot = atomicAdd(&s.kept, __popc(pass_mask));
+            const uint32_t pos0 = pro + (i0 << 2);
+            const uint32_t pos1 = pro + (i1 << 2);
+            auto emit = [&](uint32_t bit, float val, uint32_t pos) {
+              if (pass_mask & (1u << bit)) {
                 if (slot < kCap) {
-                  s.list_keys[slot] = k0;
+                  s.list_keys[slot] = order_key32(val);
                   s.list_offsets[slot] = pos;
                 }
                 ++slot;
               }
-              if (k1 >= thr) {
-                if (slot < kCap) {
-                  s.list_keys[slot] = k1;
-                  s.list_offsets[slot] = pos + 1u;
+            };
+            emit(0u, v0.x, pos0);
+            emit(1u, v0.y, pos0 + 1u);
+            emit(2u, v0.z, pos0 + 2u);
+            emit(3u, v0.w, pos0 + 3u);
+            emit(4u, v1.x, pos1);
+            emit(5u, v1.y, pos1 + 1u);
+            emit(6u, v1.z, pos1 + 2u);
+            emit(7u, v1.w, pos1 + 3u);
+          }
+        }
+      }
+      for (uint32_t base_i = vec_full; base_i < vec_n; base_i += kBlockSize) {
+        const uint32_t i = base_i + tid;
+        if (i < vec_n) {
+          const float4 v = vptr[i];
+          const bool any = (!(v.x < thr_f)) | (!(v.y < thr_f)) | (!(v.z < thr_f)) | (!(v.w < thr_f));
+          if (any) {
+            uint32_t pass_mask = 0u;
+            if (!(v.x < thr_f) && order_key32(v.x) >= thr) pass_mask |= 1u << 0;
+            if (!(v.y < thr_f) && order_key32(v.y) >= thr) pass_mask |= 1u << 1;
+            if (!(v.z < thr_f) && order_key32(v.z) >= thr) pass_mask |= 1u << 2;
+            if (!(v.w < thr_f) && order_key32(v.w) >= thr) pass_mask |= 1u << 3;
+            if (pass_mask != 0u) {
+              uint32_t slot = atomicAdd(&s.kept, __popc(pass_mask));
+              const uint32_t pos = pro + (i << 2);
+              auto emit = [&](uint32_t bit, float val, uint32_t p_off) {
+                if (pass_mask & (1u << bit)) {
+                  if (slot < kCap) {
+                    s.list_keys[slot] = order_key32(val);
+                    s.list_offsets[slot] = p_off;
+                  }
+                  ++slot;
                 }
-                ++slot;
-              }
-              if (k2 >= thr) {
-                if (slot < kCap) {
-                  s.list_keys[slot] = k2;
-                  s.list_offsets[slot] = pos + 2u;
-                }
-                ++slot;
-              }
-              if (k3 >= thr) {
-                if (slot < kCap) {
-                  s.list_keys[slot] = k3;
-                  s.list_offsets[slot] = pos + 3u;
-                }
-              }
+              };
+              emit(0u, v.x, pos);
+              emit(1u, v.y, pos + 1u);
+              emit(2u, v.z, pos + 2u);
+              emit(3u, v.w, pos + 3u);
             }
           }
         }
-        {
-          const uint32_t tail_idx = epi + tid;
-          const bool in_b = tail_idx < row_len;
-          const uint32_t k = in_b ? order_key32(row_ptr[tail_idx]) : 0u;
-          wave_append_candidate(in_b && (k >= thr), k, tail_idx, s);
-        }
-        __syncthreads();
+      }
+      {
+        const uint32_t tail_idx = epi + tid;
+        const bool in_b = tail_idx < row_len;
+        const uint32_t k = in_b ? order_key32(row_ptr[tail_idx]) : 0u;
+        wave_append_candidate(in_b && (k >= thr), k, tail_idx, s);
+      }
+      __syncthreads();
 
-        const uint32_t kept = s.kept;
-        if (kept >= kTopK && kept <= kCap) {
-          select_exact_from_lds(kept, thr, out_row, out_base, s);
-          handled = true;
-        }
+      const uint32_t kept = s.kept;
+      if (kept >= kTopK && kept <= kCap) {
+        select_exact_from_lds(kept, thr, out_row, out_base, s);
+        handled = true;
       }
     }
 
@@ -912,16 +916,15 @@ __global__ __launch_bounds__(kBlockSize, 8) void dsa_sampled_topk_kernel(Params 
 }  // namespace dsa_sampled_topk_detail
 
 struct DSASampledTopK {
-  static void run_v2(
+  static std::pair<uint32_t, const int32_t*> verify_common(
       const tvm::ffi::TensorView score,
       const tvm::ffi::TensorView lengths,
       const tvm::ffi::TensorView out,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts) {
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
+      host::SymbolicSize& batch_size,
+      host::SymbolicDevice& device) {
     using namespace host;
-    auto batch_size = SymbolicSize{"batch"};
-    auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
-
     TensorMatcher({batch_size, -1})  // score
         .with_strides({-1, 1})
         .with_dtype<fp32_t>()
@@ -943,7 +946,18 @@ struct DSASampledTopK {
           .verify(row_starts.value());
       rs_ptr = static_cast<const int32_t*>(row_starts.value().data_ptr());
     }
-    const auto batch = static_cast<uint32_t>(batch_size.unwrap());
+    return {static_cast<uint32_t>(batch_size.unwrap()), rs_ptr};
+  }
+
+  static void run_v2(
+      const tvm::ffi::TensorView score,
+      const tvm::ffi::TensorView lengths,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts) {
+    using namespace host;
+    auto batch_size = SymbolicSize{"batch"};
+    auto device = SymbolicDevice{};
+    const auto [batch, rs_ptr] = verify_common(score, lengths, out, row_starts, batch_size, device);
     if (batch == 0) {
       return;
     }
@@ -952,7 +966,7 @@ struct DSASampledTopK {
         static_cast<int32_t*>(out.data_ptr()),
         rs_ptr,
         static_cast<const int32_t*>(lengths.data_ptr()),
-        {nullptr, nullptr, nullptr, 0, 0},
+        {nullptr, nullptr, nullptr, nullptr, 0, 0},
         score.stride(0),
     };
     LaunchKernel(batch, dsa_sampled_topk_detail::kBlockSize, device.unwrap())(
@@ -964,56 +978,50 @@ struct DSASampledTopK {
       const tvm::ffi::TensorView lengths,
       const tvm::ffi::TensorView out,
       const tvm::ffi::TensorView src_page_table,
-      const tvm::ffi::TensorView cu_seqlens_q,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> cu_seqlens_q,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_to_batch,
       const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts) {
     using namespace host;
     auto batch_size = SymbolicSize{"batch"};
     auto device = SymbolicDevice{};
-    device.set_options<kDLGPU>();
-
-    TensorMatcher({batch_size, -1})  // score
-        .with_strides({-1, 1})
-        .with_dtype<fp32_t>()
-        .with_device(device)
-        .verify(score);
-    TensorMatcher({batch_size})  // lengths
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(lengths);
-    TensorMatcher({batch_size, dsa_sampled_topk_detail::kTopK})  // out
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(out);
+    const auto [batch, rs_ptr] = verify_common(score, lengths, out, row_starts, batch_size, device);
     TensorMatcher({-1, -1})  // src_page_table
         .with_strides({-1, 1})
         .with_dtype<int32_t>()
         .with_device(device)
         .verify(src_page_table);
-    TensorMatcher({-1})  // cu_seqlens_q
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(cu_seqlens_q);
-    const int32_t* rs_ptr = nullptr;
-    if (row_starts.has_value()) {
-      TensorMatcher({batch_size})  // row_starts
+    const int32_t* cu_ptr = nullptr;
+    const int32_t* r2b_ptr = nullptr;
+    uint32_t prefill_bs = 0;
+    if (row_to_batch.has_value()) {
+      TensorMatcher({batch_size})  // row_to_batch
           .with_dtype<int32_t>()
           .with_device(device)
-          .verify(row_starts.value());
-      rs_ptr = static_cast<const int32_t*>(row_starts.value().data_ptr());
+          .verify(row_to_batch.value());
+      r2b_ptr = static_cast<const int32_t*>(row_to_batch.value().data_ptr());
+      CHECK_HOST(batch == 0 || src_page_table.size(0) > 0) << "src_page_table must be non-empty";
+    } else {
+      CHECK_HOST(cu_seqlens_q.has_value()) << "run_paged requires cu_seqlens_q or row_to_batch";
+      TensorMatcher({-1})  // cu_seqlens_q
+          .with_dtype<int32_t>()
+          .with_device(device)
+          .verify(cu_seqlens_q.value());
+      const int64_t q_len = cu_seqlens_q.value().size(0);
+      CHECK_HOST(q_len >= 1) << "cu_seqlens_q must be non-empty";
+      const int64_t pbs = q_len - 1;
+      CHECK_HOST(src_page_table.size(0) == pbs)
+          << "src_page_table rows (" << src_page_table.size(0) << ") must match prefill_bs (" << pbs << ")";
+      CHECK_HOST(pbs <= static_cast<int64_t>(batch))
+          << "prefill_bs (" << pbs << ") exceeds score batch (" << batch << ")";
+      if (batch > 0) {
+        CHECK_HOST(pbs > 0) << "cu_seqlens_q must describe at least one request for nonempty batch";
+      }
+      cu_ptr = static_cast<const int32_t*>(cu_seqlens_q.value().data_ptr());
+      prefill_bs = static_cast<uint32_t>(pbs);
     }
-    const auto batch = static_cast<uint32_t>(batch_size.unwrap());
-    const int64_t q_len = cu_seqlens_q.size(0);
-    CHECK_HOST(q_len >= 1) << "cu_seqlens_q must be non-empty";
-    const int64_t prefill_bs = q_len - 1;
-    CHECK_HOST(src_page_table.size(0) == prefill_bs)
-        << "src_page_table rows (" << src_page_table.size(0) << ") must match prefill_bs (" << prefill_bs << ")";
-    CHECK_HOST(prefill_bs <= static_cast<int64_t>(batch))
-        << "prefill_bs (" << prefill_bs << ") exceeds score batch (" << batch << ")";
     if (batch == 0) {
       return;
     }
-    CHECK_HOST(prefill_bs > 0) << "cu_seqlens_q must describe at least one request for nonempty batch";
-    const int32_t* cu_ptr = static_cast<const int32_t*>(cu_seqlens_q.data_ptr());
     dsa_sampled_topk_detail::Params p{
         static_cast<const float*>(score.data_ptr()),
         static_cast<int32_t*>(out.data_ptr()),
@@ -1022,9 +1030,10 @@ struct DSASampledTopK {
         {
             static_cast<const int32_t*>(src_page_table.data_ptr()),
             cu_ptr,
+            r2b_ptr,
             nullptr,
             src_page_table.stride(0),
-            static_cast<uint32_t>(prefill_bs),
+            prefill_bs,
         },
         score.stride(0),
     };
@@ -1041,34 +1050,11 @@ struct DSASampledTopK {
     using namespace host;
     auto batch_size = SymbolicSize{"batch"};
     auto device = SymbolicDevice{};
-    device.set_options<kDLGPU>();
-
-    TensorMatcher({batch_size, -1})  // score
-        .with_strides({-1, 1})
-        .with_dtype<fp32_t>()
-        .with_device(device)
-        .verify(score);
-    TensorMatcher({batch_size})  // lengths
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(lengths);
-    TensorMatcher({batch_size, dsa_sampled_topk_detail::kTopK})  // out
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(out);
+    const auto [batch, rs_ptr] = verify_common(score, lengths, out, row_starts, batch_size, device);
     TensorMatcher({batch_size})  // topk_indices_offset
         .with_dtype<int32_t>()
         .with_device(device)
         .verify(topk_indices_offset);
-    const int32_t* rs_ptr = nullptr;
-    if (row_starts.has_value()) {
-      TensorMatcher({batch_size})  // row_starts
-          .with_dtype<int32_t>()
-          .with_device(device)
-          .verify(row_starts.value());
-      rs_ptr = static_cast<const int32_t*>(row_starts.value().data_ptr());
-    }
-    const auto batch = static_cast<uint32_t>(batch_size.unwrap());
     if (batch == 0) {
       return;
     }
@@ -1077,7 +1063,7 @@ struct DSASampledTopK {
         static_cast<int32_t*>(out.data_ptr()),
         rs_ptr,
         static_cast<const int32_t*>(lengths.data_ptr()),
-        {nullptr, nullptr, static_cast<const int32_t*>(topk_indices_offset.data_ptr()), 0, 0},
+        {nullptr, nullptr, nullptr, static_cast<const int32_t*>(topk_indices_offset.data_ptr()), 0, 0},
         score.stride(0),
     };
     LaunchKernel(batch, dsa_sampled_topk_detail::kBlockSize, device.unwrap())(

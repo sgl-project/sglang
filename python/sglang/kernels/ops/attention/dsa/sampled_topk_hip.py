@@ -68,14 +68,15 @@ def dsa_sampled_topk_transform_fused(
     score: torch.Tensor,
     lengths: torch.Tensor,
     page_table_size_1: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_q: Optional[torch.Tensor],
     topk: int,
     row_starts: Optional[torch.Tensor] = None,
+    row_to_batch: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     assert topk == SAMPLED_TOPK_K
     out = torch.empty((score.shape[0], topk), dtype=torch.int32, device=score.device)
     _module().run_paged(
-        score, lengths, out, page_table_size_1, cu_seqlens_q, row_starts
+        score, lengths, out, page_table_size_1, cu_seqlens_q, row_to_batch, row_starts
     )
     return out
 
@@ -118,16 +119,31 @@ def try_dsa_sampled_topk_transform(
     if not can_use_sampled_topk(logits, topk):
         return None
     if is_paged:
-        page_table_size_1 = (
-            page_table_1[batch_idx_list] if batch_idx_list is not None else page_table_1
-        )
+        row_to_batch = None
+        if batch_idx_list is not None:
+            # Zero-copy row_to_batch only applies when batch_idx_list is already a
+            # per-row int32 device map; request-level selectors (with cu_seqlens_q or
+            # Python lists) fall back to the legacy page_table_1[batch_idx_list] path.
+            if (
+                cu_seqlens_q is None
+                and isinstance(batch_idx_list, torch.Tensor)
+                and batch_idx_list.device == logits.device
+                and batch_idx_list.dtype == torch.int32
+                and batch_idx_list.ndim == 1
+                and batch_idx_list.shape[0] == logits.shape[0]
+                and batch_idx_list.is_contiguous()
+            ):
+                row_to_batch = batch_idx_list
+            else:
+                return None
         return dsa_sampled_topk_transform_fused(
             score=logits,
             lengths=lengths,
-            page_table_size_1=page_table_size_1,
+            page_table_size_1=page_table_1,
             cu_seqlens_q=cu_seqlens_q,
             topk=topk,
             row_starts=row_starts,
+            row_to_batch=row_to_batch,
         )
     if topk_indices_offset is None:
         raise RuntimeError(
