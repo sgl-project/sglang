@@ -48,13 +48,11 @@ from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
     BatchStrOutput,
     BatchTokenIDOutput,
-    BatchTokenizedGenerateReqInput,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     FreezeGCReq,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
-    TokenizedGenerateReqInput,
     TokenizerWorkerRegistrationReq,
     async_sock_recv,
     async_sock_send,
@@ -62,6 +60,7 @@ from sglang.srt.managers.io_struct import (
     row_output_ids,
     sock_recv,
     sock_send,
+    tokenized_requests,
     unwrap_from_pickle,
     wrap_as_pickle,
 )
@@ -466,8 +465,7 @@ class MultiTokenizerRouter:
 
         # Worker IPC names for pause/continue broadcasting
         self.all_worker_ipcs: set[str] = set()
-        # Aborts from workers that did not hold the rid, replayed behind the
-        # rid's generate if it passes later.
+        # Aborts from workers without the rid, replayed behind its generate
         self.pending_aborts = PendingAbortTable()
         # Shared socket mapping (both coroutines run on self._loop, so safe)
         self.socket_mapping = SocketMapping()
@@ -533,8 +531,7 @@ class MultiTokenizerRouter:
                 continue
 
             if isinstance(recv_obj, AbortReq) and recv_obj.forward:
-                # The sender does not hold this rid, and the scheduler drops an
-                # abort for a rid it has not received yet; keep it for the generate.
+                # The scheduler drops an abort for a rid it has not received yet.
                 self.pending_aborts.record(recv_obj.rid)
             replay_rids = self._take_pending_aborts(recv_obj)
             forwarded = False
@@ -552,21 +549,18 @@ class MultiTokenizerRouter:
                     if not forwarded:
                         discard_shm_features(recv_obj)
             for rid in replay_rids:
-                # Same socket as the generate, so the scheduler sees the abort
-                # after it and removes the request from its queues.
+                # Same socket as the generate, so the scheduler sees it after.
                 logger.debug(f"Replaying an abort that preceded its generate. {rid=}")
                 await async_sock_send(self.send_to_scheduler, AbortReq(rid=rid))
 
     def _take_pending_aborts(self, recv_obj) -> List[str]:
         if not self.pending_aborts:
             return []
-        if isinstance(recv_obj, TokenizedGenerateReqInput):
-            rids = [recv_obj.rid]
-        elif isinstance(recv_obj, BatchTokenizedGenerateReqInput):
-            rids = [tokenized.rid for tokenized in recv_obj.batch]
-        else:
-            return []
-        return [rid for rid in rids if self.pending_aborts.consume(rid)]
+        return [
+            req.rid
+            for req in tokenized_requests(recv_obj)
+            if self.pending_aborts.consume(req.rid)
+        ]
 
     async def handle_loop(self):
         """Backward path: detokenizer → route results to correct worker."""
@@ -576,13 +570,13 @@ class MultiTokenizerRouter:
 
     async def _distribute_result_to_workers(self, recv_obj):
         if isinstance(recv_obj, BaseReq):
-            # Any output proves the scheduler holds the rid, so its forwarded
-            # abort already took effect and must not be replayed.
+            # Any output shows the scheduler held the rid: the abort took effect.
             self.pending_aborts.discard(recv_obj.rid)
             ipc_names = [recv_obj.http_worker_ipc]
         elif isinstance(recv_obj, BaseBatchReq):
-            for rid in recv_obj.rids or []:
-                self.pending_aborts.discard(rid)
+            if self.pending_aborts:
+                for rid in recv_obj.rids or []:
+                    self.pending_aborts.discard(rid)
             ipc_names = recv_obj.http_worker_ipcs
         else:
             raise ValueError(f"Unknown recv_obj type: {type(recv_obj)}")

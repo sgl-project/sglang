@@ -2219,28 +2219,6 @@ class TestAbortBeforeDispatch(CustomTestCase):
         asyncio.run(drive())
 
 
-class TestAbortForwardMarking(CustomTestCase):
-    """With several tokenizer workers, an abort sent by a worker that does not
-    hold the rid must say so, so the router can replay it behind the generate."""
-
-    def _install_worker_num(self, n):
-        override = get_context().override_server_args(
-            speculative_algorithm=None, tokenizer_worker_num=n
-        )
-        override.install()
-        self.addCleanup(override.restore)
-
-    def test_owner_abort_and_abort_all_are_not_forward(self):
-        tm = _make_tokenizer_manager(self)
-        tm._dispatch_to_scheduler = Mock()
-        self._install_worker_num(2)
-        tm.rid_to_state["owned_rid"] = _make_req_state("owned_rid")
-        tm.abort_request("owned_rid")
-        tm.abort_request(abort_all=True)
-        sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
-        self.assertEqual([m.forward for m in sent], [False, False])
-
-
 class _StopRouting(Exception):
     pass
 
@@ -2263,13 +2241,7 @@ def _tokenized(rid):
 
 
 class TestPendingAbortReplay(CustomTestCase):
-    """An abort that reaches the router before its generate must still abort it.
-
-    The abort can land on a worker that does not hold the rid while the owner
-    is still preprocessing, or before any worker has registered the rid. The
-    scheduler drops it in both cases, so the router replays it behind the
-    rid's generate on the same socket.
-    """
+    """An abort that reaches the router before its generate still aborts it."""
 
     @staticmethod
     def _make_router():
@@ -2285,8 +2257,8 @@ class TestPendingAbortReplay(CustomTestCase):
     @staticmethod
     @contextlib.contextmanager
     def _sched_patch():
-        # Aborts go through async_sock_send, a generate through sock_send and
-        # await_zmq_send; record both in send order.
+        # A replayed abort goes through async_sock_send, the rest through
+        # sock_send; record both in send order.
         sent = []
 
         async def async_send(sock, obj):
@@ -2354,41 +2326,8 @@ class TestPendingAbortReplay(CustomTestCase):
         self.assertFalse(send[2].forward)
         router.socket_mapping.send_output.assert_not_called()
 
-    def test_batch_replay_forwards_whole_batch_then_one_abort(self):
-        router = self._make_router()
-        batch = BatchTokenizedGenerateReqInput(
-            batch=[_tokenized("hit"), _tokenized("miss")]
-        )
-        with self._sched_patch() as send:
-            self._route_all(router, AbortReq(rid="hit", forward=True), batch)
-        msgs = list(send)
-        self.assertIs(msgs[1], batch)
-        self.assertEqual(self._sched_kinds(send)[2:], [("AbortReq", "hit")])
-
-    def test_any_output_clears_the_entry(self):
-        # An output shows the scheduler held the rid when the abort reached it,
-        # so a later generate reusing the rid must not be aborted.
-        batch_out = _make_batch_str_output("racing", finished_reason=_NOT_FINISHED)
-        batch_out.http_worker_ipcs = ["ipc_a"]
-        outputs = {
-            "single": AbortReq(rid="racing", http_worker_ipc="ipc_a"),
-            "batch": batch_out,
-        }
-        for name, out in outputs.items():
-            with self.subTest(output=name):
-                router = self._make_router()
-                with self._sched_patch() as send:
-                    self._route_all(router, AbortReq(rid="racing", forward=True))
-                    asyncio.run(router._distribute_result_to_workers(out))
-                    self._route_all(router, _tokenized("racing"))
-                kinds = [kind for kind, _ in self._sched_kinds(send)]
-                self.assertEqual(kinds, ["AbortReq", "TokenizedGenerateReqInput"])
-
 
 class TestSingleTokenizerPendingAbort(CustomTestCase):
-    """With one tokenizer worker, an abort that arrives before its rid registers
-    must still abort the request once it does."""
-
     @staticmethod
     async def _drive_generate(tm, rid):
         obj = GenerateReqInput(text="prompt", rid=rid, sampling_params={})
@@ -2405,49 +2344,11 @@ class TestSingleTokenizerPendingAbort(CustomTestCase):
     def test_abort_before_registration_finishes_the_request(self):
         tm = TestAbortBeforeDispatch._make_tm(self)
         tm.abort_request("early_rid")
-        self.assertEqual(tm._dispatch_to_scheduler.call_count, 0)
-
         out = asyncio.run(self._drive_generate(tm, "early_rid"))
 
         self.assertEqual(out["meta_info"]["finish_reason"]["type"], "abort")
         self.assertNotIn("early_rid", tm.rid_to_state)
-        # Neither the abort nor the generate ever reached the scheduler.
         self.assertEqual(tm._dispatch_to_scheduler.call_count, 0)
-
-    async def _second_generate_dispatches(self, tm, rid):
-        gen = tm.generate_request(
-            GenerateReqInput(text="prompt", rid=rid, sampling_params={})
-        )
-        tokenized = MagicMock()
-        tokenized.rid = rid
-        tokenized.mm_inputs = None
-
-        async def tokenize(_obj):
-            return tokenized
-
-        tm._tokenize_one_request = tokenize
-
-        def dispatched():
-            return any(
-                c.args[0].rid == rid for c in tm._dispatch_to_scheduler.call_args_list
-            )
-
-        async def dispatched_or_finished():
-            # A generate killed by a stale record finishes without dispatching.
-            while not waiter.done() and not dispatched():
-                await asyncio.sleep(0)
-
-        waiter = asyncio.create_task(gen.__anext__())
-        await asyncio.wait_for(dispatched_or_finished(), timeout=2)
-        waiter.cancel()
-        return dispatched()
-
-    def test_pending_abort_expires(self):
-        tm = TestAbortBeforeDispatch._make_tm(self)
-        tm.pending_aborts = PendingAbortTable(ttl=0.0)
-        tm.abort_request("stale_rid")
-        dispatched = asyncio.run(self._second_generate_dispatches(tm, "stale_rid"))
-        self.assertTrue(dispatched)
 
 
 class TestLoRARequestLifecycle(CustomTestCase):

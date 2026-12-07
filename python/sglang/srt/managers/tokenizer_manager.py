@@ -941,8 +941,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def init_running_status(self):
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
-        # Single-tokenizer aborts for rids not registered yet, consumed when the
-        # rid registers. With several workers the router keeps this table instead.
+        # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
@@ -1212,8 +1211,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         }
         for rid, state in request_states.items():
             if self.pending_aborts.consume(rid):
-                # Aborted before it registered: never dispatched (the
-                # skip-dispatch path), and the waiter finishes it as aborted.
+                # Aborted before it registered: finished without dispatch.
                 state.abort_sent = True
         for state in request_states.values():
             state.waiting_at_pause_gate = True
@@ -3181,16 +3179,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     return
                 state.abort_sent = True
             elif get_serving().tokenizer_worker_num == 1:
-                # The rid is not registered yet (the request can still be in
-                # the HTTP handler backlog). Remember the abort so registration
-                # consumes it; dropping it would let the request run unaborted.
+                # Not registered yet: the request may still be in the HTTP backlog.
                 self.pending_aborts.record(rid)
                 return
         req = AbortReq(
             rid=rid,
             abort_all=abort_all,
-            # A rid this worker does not hold: the router also replays the abort
-            # behind the rid's generate in case that has not passed yet.
             forward=not abort_all and state is None,
         )
         try:
