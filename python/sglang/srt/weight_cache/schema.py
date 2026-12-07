@@ -28,7 +28,8 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     # The class the model is built from ("module.QualName"): one model_arch can
     # resolve to several, for example with --model-impl transformers.
     model_class: str
-    hf_config_hash: str  # effective HF config after model overrides, without paths
+    # Effective HF config excluding local paths and the serving context limit.
+    hf_config_hash: str
     dtype: str
     # "draft" for a speculative-decoding draft model. It can have its target's
     # checkpoint and config and still load other weights, for example from

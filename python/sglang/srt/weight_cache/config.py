@@ -46,6 +46,8 @@ def _hf_config_hash(hf_config: PretrainedConfig) -> str:
     fields = json.loads(
         hf_config.to_json_string(use_diff=False), object_hook=omit_local_paths
     )
+    # ModelConfig adds the serving context limit to the top-level HF config.
+    fields.pop("context_len", None)
     encoded = json.dumps(fields, sort_keys=True).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -78,14 +80,15 @@ def weight_files_of(path: str, revision, load_format: str) -> str:
         return ""
 
     load_config = LoadConfig(load_format=load_format)
+    # The process loading the checkpoint verifies its contents when requested.
     try:
         if load_config.load_format == LoadFormat.RUNAI_STREAMER:
             _, files = RunaiModelStreamerLoader(load_config)._prepare_weights(
-                path, revision
+                path, revision, verify_checksum=False
             )
         else:
             _, files, _ = DefaultModelLoader(load_config)._prepare_weights(
-                path, revision, fall_back_to_pt=True
+                path, revision, fall_back_to_pt=True, verify_checksum=False
             )
     except ValueError:  # this format does not read the checkpoint's files
         files = []

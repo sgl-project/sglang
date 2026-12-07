@@ -958,6 +958,16 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["config"], daemon.config)
 
+    def test_the_daemon_serves_an_engine_with_a_different_context_length(self):
+        daemon_config = _model_config(hf_config=PretrainedConfig(context_len=8192))
+        engine_config = _model_config(hf_config=PretrainedConfig(context_len=4096))
+        daemon = self._daemon(model_config=daemon_config)
+
+        result = self._fetch(daemon, model_config=engine_config)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(engine_config.hf_config.context_len, 4096)
+
     def test_a_mismatch_raises_with_daemon_and_engine_values(self):
         with self.assertRaises(RuntimeError) as ctx:
             self._fetch(self._daemon(tp_rank=1))
@@ -1147,6 +1157,37 @@ class TestLoadSpecRecordsTheWeightFiles(CustomTestCase):
                 f.write(b"more")
             self.assertNotEqual(auto, weight_files_of(folder, None, "auto"))
         self.assertEqual(weight_files_of("org/model", None, "auto"), "")
+
+    def test_checkpoint_fingerprint_skips_verification(self):
+        from sglang.srt.model_loader.loader import RunaiModelStreamerLoader
+        from sglang.srt.utils import model_file_verifier, runai_utils
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        with tempfile.TemporaryDirectory() as folder:
+            shard = Path(folder, "model.safetensors")
+            shard.write_bytes(b"weights")
+            model_config = _model_config(model_path=folder)
+            checksum_source = "checksums.json"
+            for load_format, loader_cls in (
+                (LoadFormat.AUTO, DefaultModelLoader),
+                (LoadFormat.RUNAI_STREAMER, RunaiModelStreamerLoader),
+            ):
+                with (
+                    self.subTest(load_format=load_format),
+                    _runtime_context(model_path=folder, model_checksum=checksum_source),
+                    mock.patch.object(model_file_verifier, "verify") as verify,
+                    mock.patch.object(
+                        runai_utils, "list_safetensors", return_value=[str(shard)]
+                    ),
+                ):
+                    self.assertTrue(weight_files_of(folder, None, load_format.value))
+                    verify.assert_not_called()
+
+                    loader = loader_cls(LoadConfig(load_format=load_format))
+                    loader.download_model(model_config)
+                    verify.assert_called_once_with(
+                        model_path=folder, checksums_source=checksum_source
+                    )
 
     def test_a_copy_of_the_same_files_matches(self):
         """A re-downloaded or rsynced checkpoint keeps the names and sizes of
