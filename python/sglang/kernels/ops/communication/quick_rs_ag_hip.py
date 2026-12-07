@@ -86,7 +86,11 @@ class QuickRsAg:
     so close every rank together after its last call has completed.
 
     ``rs_two_tiles_min``: reduce-scatters of at least this many tiles send two per flag release (same output for
-    every level); 0 never. Defaults to 512 on gfx950 at world size 8, else 0; every rank must pass the same value.
+    every level); 0 never. Defaults to 512 on gfx950 at world size 8, else 0.
+
+    Every rank must pass the same ``max_bytes`` and ``rs_two_tiles_min``: both fix where a rank writes into its
+    peers' buffers, so the constructor compares them across ranks and raises on a difference. ``level`` is the
+    reducing level (FP / INT8 / INT6 / INT4); RAW is an all-gather level only (``all_gather(level=RAW)``).
     """
 
     def __init__(
@@ -98,6 +102,11 @@ class QuickRsAg:
     ):
         self._ptr = 0
         _check_level(level)
+        if level == RAW:
+            raise ValueError(
+                "RAW is an all-gather level only: construct with FP / INT8 / INT6 / INT4 "
+                "and pass level=RAW to all_gather"
+            )
         self.group, self.level = group, level
         self.rank, self.world_size = dist.get_rank(group), dist.get_world_size(group)
         # Checked before the JIT build, which only succeeds on a ROCm toolchain.
@@ -127,14 +136,19 @@ class QuickRsAg:
         handle = torch.empty(_module().handle_bytes(), dtype=torch.uint8, device="cpu")
         _module().get_handle(self._ptr, handle)
         peers = [None] * self.world_size
-        dist.all_gather_object(peers, (handle, rs_two_tiles_min), group=group)
-        # a rank sending two tiles per flag and one waiting on every tile's flag would hang
-        if any(m != rs_two_tiles_min for _, m in peers):
-            self.close()
-            raise ValueError(
-                "rs_two_tiles_min differs across ranks: " + str([m for _, m in peers])
-            )
-        _module().open_handles(self._ptr, torch.stack([h.cpu() for h, _ in peers]))
+        dist.all_gather_object(
+            peers, (handle, rs_two_tiles_min, max_bytes), group=group
+        )
+        # max_bytes sets the buffer layout every rank writes into on its peers (flag area, phase offsets): a
+        # difference would write outside a peer's buffer. A rank sending two tiles per flag and one waiting on
+        # every tile's flag would hang.
+        for i, name in ((2, "max_bytes"), (1, "rs_two_tiles_min")):
+            if any(p[i] != peers[0][i] for p in peers):
+                self.close()
+                raise ValueError(
+                    f"{name} differs across ranks: " + str([p[i] for p in peers])
+                )
+        _module().open_handles(self._ptr, torch.stack([p[0].cpu() for p in peers]))
 
     def reduce_scatter(
         self,
@@ -143,9 +157,9 @@ class QuickRsAg:
         halo_rows: int = 0,
     ) -> torch.Tensor:
         """(T, H) per rank -> (T / W + halo_rows, H) rows of the sum: this rank's block preceded by halo_rows rows
-        (rank 0: followed by them), bitwise equal to those rows on the rank that owns them. T divisible by W; with
-        a halo, (T / W) * H and halo_rows * H must be multiples of 64 elements. Must follow an all_gather (or be
-        the first call)."""
+        (rank 0: followed by them), bitwise equal to those rows on the rank that owns them. T divisible by W, and
+        (T / W) * H * 2 bytes a multiple of 16; with a halo, (T / W) * H and halo_rows * H must be multiples of 64
+        elements. Must follow an all_gather (or be the first call)."""
         if full.ndim != 2 or not full.is_contiguous():
             raise ValueError("reduce_scatter takes a contiguous (T, H) tensor")
         t, h = full.shape
