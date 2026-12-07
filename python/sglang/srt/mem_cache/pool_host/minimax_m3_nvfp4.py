@@ -174,7 +174,7 @@ class MiniMaxM3Nvfp4IndexKPoolHost(HostKVCache):
         from sglang.kernels.ops.kvcache.nvfp4_hicache import warmup_page_row_transfer
 
         # The kernel IO backend has no fallback; fail at construction, not mid-serving.
-        warmup_page_row_transfer()
+        warmup_page_row_transfer(device)
         host_table = torch.tensor(
             [self._host_layer_pages(i).data_ptr() for i in range(self.layer_num)],
             dtype=torch.uint64,
