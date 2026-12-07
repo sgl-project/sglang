@@ -624,7 +624,7 @@ test("Vidu S3 verification follows the measured GPU and variant", () => {
     h200: { mini: [1, 2, 4], pro: [1, 2, 4] },
     b300: { mini: [1, 2, 4], pro: [1, 4] },
     b200: { mini: [1], pro: [] },
-    rtx5090: { mini: [], pro: [] },
+    rtx5090: { mini: [1], pro: [] },
   };
   for (const [hw, variants] of Object.entries(measured)) {
     for (const weights of ["editing-mini", "avatar-mini", "editing-pro", "avatar-pro"]) {

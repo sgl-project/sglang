@@ -13,7 +13,7 @@ import { config } from '/src/snippets/configs/GensPI/vidu-s3.jsx';
 
 ## 1. Quick start
 
-On Linux with NVIDIA CUDA, both Mini variants ran on one B200, one B300, and four NVLink-connected B300s. Both Pro variants ran on a single B300 and on four NVLink-connected B300s. On one B300 with PyTorch SDPA and the CPU text encoder, Editing Pro produced 48 frames and Avatar Pro produced 49 frames with 48 kHz audio. The picker includes a single-RTX-5090 offload configuration for Mini and the four-RTX-5090 configuration from the original integration. These RTX 5090 recipes await validation on this branch. Install the [diffusion dependencies](/docs/sglang-diffusion/installation) and set `ASSETS` to the directory containing the request media on the server. The commands below can also create a synthetic two-second clip and driving soundtrack. Use an authorized local snapshot or sign in to Hugging Face with access to Vidu S3 and Google T5Gemma. To write an MP4 directly, use the [offline commands](#3-generate-offline). The builder shows the local server and a matching request using `jq`.
+On Linux with NVIDIA CUDA, both Mini variants ran on one B200, one B300, and four NVLink-connected B300s. Both Pro variants ran on a single B300 and on four NVLink-connected B300s. On one B300 with PyTorch SDPA and the CPU text encoder, Editing Pro produced 48 frames and Avatar Pro produced 49 frames with 48 kHz audio. On a single 32 GB RTX 5090 with DiT CPU offload and PyTorch SDPA, the two-second synthetic examples below produced a 48-frame Editing Mini video and a 49-frame Avatar Mini video with 48 kHz stereo audio. Both MP4 files matched the first native implementation byte for byte on the same card and inputs. The four-RTX-5090 configuration from the original port still awaits validation. Install the [diffusion dependencies](/docs/sglang-diffusion/installation) and set `ASSETS` to the directory containing the request media on the server. The commands below can also create a synthetic two-second clip and driving soundtrack. Use an authorized local snapshot or sign in to Hugging Face with access to Vidu S3 and Google T5Gemma. To write an MP4 directly, use the [offline commands](#3-generate-offline). The builder shows the local server and a matching request using `jq`.
 
 ```bash Install and select the example assets
 uv pip install -e "python[diffusion]" --prerelease=allow
@@ -256,6 +256,8 @@ Avatar selects the active prompt at body times 0, 0.5, 1.0 seconds, and so on. S
 ```json
 [[0, 1, "Look at the camera."], [1, 2, "Wave at the camera."]]
 ```
+
+If a prompt-writing tool gives you a JSON array of objects, pass the array as the prompt file content. An entry such as `{"time_range":[0,1],"prompt":"Look at the camera."}` selects the same text and interval as the first entry above. Preserve embedded newlines when passing a multiline prompt through the HTTP API; the builder uses `jq --rawfile` for this.
 
 For offline Avatar Mini and Pro, `--image-path` supplies the initial portrait. To condition generation on additional objects, pass up to three ordered paths with `--reference-images`. Refer to them in the caption as `<Image1>`, `<Image2>`, and `<Image3>`.
 

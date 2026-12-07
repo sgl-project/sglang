@@ -42,6 +42,7 @@ export const config = {
       verifiedRecipes: [
         { id: "b300-mini", default: true, hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "b200-mini", default: true, hw: "b200", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
+        { id: "rtx5090-mini", default: true, hw: "rtx5090", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "b300-pro", hw: "b300", weights: "editing-pro", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
         { id: "b300-mini-four", hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
         { id: "h200-mini", hw: "h200", weights: "editing-mini", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
@@ -73,7 +74,7 @@ export const config = {
       const mini = s.weights.endsWith("-mini");
       const verified = errors.length === 0 && (
         s.hw === "h200" || (s.hw === "b300" && (mini || gpus === 1 || gpus === 4)) ||
-        (s.hw === "b200" && mini && gpus === 1)
+        (["b200", "rtx5090"].includes(s.hw) && mini && gpus === 1)
       );
       const status = errors.length ? "error" : verified ? "verified" : "unverified";
       return { match: { hw: s.hw }, nnodes: 1, verified, flags,
