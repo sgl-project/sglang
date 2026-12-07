@@ -11,8 +11,8 @@ from sglang.srt.arg_groups.pd_disaggregation_hook import (
     handle_pd_disaggregation,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
