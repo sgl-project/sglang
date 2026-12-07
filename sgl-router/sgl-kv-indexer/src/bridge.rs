@@ -641,6 +641,12 @@ fn decode_event_map(
     lora: &mut LoraIndex,
 ) -> Result<(), BridgeError> {
     let event_type = expect_str(required_map_field(entries, "type")?, "KV event type")?;
+    // A storage backend's own residency (e.g. KVCR DRAM) names its owner. It
+    // is not this worker's GPU or host cache, so it must not reach these tiers.
+    if map_field(entries, "ownership").is_some_and(|value| !value.is_nil()) {
+        debug!(event_type, "ignoring backend-owned SGLang KV event");
+        return Ok(());
+    }
     let medium = |field: &str| -> Result<Option<&str>, BridgeError> {
         match map_field(entries, "medium") {
             Some(value) => expect_optional_str(value, field),
@@ -1555,6 +1561,27 @@ mod tests {
             .unwrap()
             .actions
             .is_empty());
+    }
+
+    #[test]
+    fn backend_owned_events_are_skipped() {
+        let owned = || ("ownership", Value::String("kvcr".into()));
+        let mut removed_owned = removed(&[1], "CPU_PINNED");
+        if let Value::Map(entries) = &mut removed_owned {
+            entries.push((
+                Value::String("ownership".into()),
+                Value::String("kvcr".into()),
+            ));
+        }
+        assert_eq!(
+            actions_of(vec![
+                stored(&[1], "CPU_PINNED"),
+                stored_with_extra(&[2], None, "CPU_PINNED", vec![owned()]),
+                removed_owned,
+                stored_with_extra(&[3], None, "GPU", vec![("ownership", Value::Nil)]),
+            ]),
+            vec![rep(dram(), &["1"]), rep(hbm(), &["3"])]
+        );
     }
 
     #[test]
