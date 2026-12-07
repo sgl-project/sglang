@@ -778,6 +778,7 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "sp_partial_sink",
         }
     )
 

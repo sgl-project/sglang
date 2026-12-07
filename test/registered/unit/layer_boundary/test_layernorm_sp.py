@@ -240,6 +240,26 @@ class TestPushCommSizing(CustomTestCase):
         self.assertEqual(self._rows(6000, 16384, None), 6000)
 
 
+class TestPartialSinkUnderTorchCompile(CustomTestCase):
+    def setUp(self):
+        reset_context()
+
+    def test_take_partial_sink_traces_with_fullgraph(self):
+        @torch.compile(fullgraph=True, backend="eager", dynamic=False)
+        def stage(x):
+            return torch.add(x, x, out=layernorm_sp.take_partial_sink(x))
+
+        x = torch.ones(4, 8)
+        self.assertTrue(torch.equal(stage(x), x + x))
+
+        sink = torch.zeros(4, 8)
+        with get_forward().scoped(sp_partial_sink=sink):
+            out = stage(x)
+            self.assertIsNone(get_forward().sp_partial_sink)
+        self.assertEqual(out.data_ptr(), sink.data_ptr())
+        self.assertTrue(torch.equal(sink, x + x))
+
+
 class _Norm:
     def __call__(self, x, residual=None, post_residual_addition=None):
         if residual is None:

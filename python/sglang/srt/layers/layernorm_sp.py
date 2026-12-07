@@ -539,8 +539,10 @@ def take_partial_sink(like: torch.Tensor) -> Optional[torch.Tensor]:
     into (``torch.add(..., out=sink)``), or None to allocate as usual."""
     forward = get_forward()
     sink = forward.sp_partial_sink
+    if sink is None:
+        return None
     forward.set("sp_partial_sink", None)
-    if sink is None or sink.shape != like.shape or sink.dtype != like.dtype:
+    if sink.shape != like.shape or sink.dtype != like.dtype:
         return None
     return sink
 
