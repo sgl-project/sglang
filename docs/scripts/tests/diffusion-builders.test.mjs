@@ -624,14 +624,18 @@ test("Vidu S3 verification follows the measured GPU and variant", () => {
     h200: { mini: [1, 2, 4], pro: [1, 2, 4] },
     b300: { mini: [1, 2, 4], pro: [1, 4] },
     b200: { mini: [1], pro: [] },
+    rtxpro6000: { mini: [1], pro: [] },
     rtx5090: { mini: [1], pro: [] },
   };
   for (const [hw, variants] of Object.entries(measured)) {
     for (const weights of ["editing-mini", "avatar-mini", "editing-pro", "avatar-pro"]) {
       const variant = weights.split("-")[1];
+      const gpuLimits = config.commandBuilder.resource.limits.gpus_per_node;
+      assert.equal(gpuLimits.disabledWhen({ hw, weights }), gpuLimits.allowedValues({ hw, weights }).length === 1);
       for (const gpus of [1, 2, 4]) {
         const cell = resolve(config, { hw, weights, gpus_per_node: gpus });
-        const valid = hw !== "rtx5090" || gpus === 4 || (variant === "mini" && gpus === 1);
+        const valid = (hw !== "rtxpro6000" || gpus === 1) &&
+          (hw !== "rtx5090" || gpus === 4 || (variant === "mini" && gpus === 1));
         const expected = !valid ? "error" : variants[variant].includes(gpus) ? "verified" : "unverified";
         assert.deepEqual(cell.builder.verification, { serve: expected, request: expected });
         assert.ok(cell.flags.includes("--revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd"));

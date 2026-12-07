@@ -193,12 +193,14 @@ Click **Run**. The video appears under `ComfyUI/output/video/`. ComfyUI sends th
 
 ## 6. Performance and reproducibility
 
-On one B300, these are median warm HTTP times for the Mini checkpoints with the CPU text encoder, PyTorch SDPA and the default `exact` quality. Each cell covers six requests across two fresh servers. Startup and the first request are excluded.
+The table gives median warm HTTP times for the Mini checkpoints with the CPU text encoder, PyTorch SDPA and the default `exact` quality. Each cell covers six requests across two fresh servers. Startup and the first request are excluded.
 
-| Output | Same seed | New seed on each request |
-| --- | ---: | ---: |
-| Editing Mini · 832×1248 · 48 frames | 4.68 s | 5.08 s |
-| Avatar Mini · 768×1376 · 49 frames with audio | 4.44 s | 4.64 s |
+| GPU (1 card) | Output | Same seed | New seed on each request |
+| --- | --- | ---: | ---: |
+| B300 | Editing Mini · 832×1248 · 48 frames | 4.68 s | 5.08 s |
+| B300 | Avatar Mini · 768×1376 · 49 frames with audio | 4.44 s | 4.64 s |
+| RTX PRO 6000 Blackwell Server Edition | Editing Mini · 832×1248 · 48 frames | 5.68 s | 6.87 s |
+| RTX PRO 6000 Blackwell Server Edition | Avatar Mini · 768×1376 · 49 frames with audio | 5.41 s | 5.65 s |
 
 Keep quality, GPU topology, attention backend and encoder placement fixed when reproducing an output. The default `exact` recipe reproduced the first native MP4s on these examples. Switching to `lossless` changed the decoded pixels for both examples. Moving the text encoder to the GPU can also change the output at a fixed seed.
 

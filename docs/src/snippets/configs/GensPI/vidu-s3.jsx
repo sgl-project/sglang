@@ -4,11 +4,12 @@ const single5090Mini = (s) =>
 export const config = {
   github: { cookbookModel: "GensPI/Vidu-S3" },
   modelName: "Vidu S3",
-  supportedHardware: ["b300", "b200", "h200", "rtx5090"],
+  supportedHardware: ["b300", "b200", "h200", "rtxpro6000", "rtx5090"],
   hardware: [
     { id: "b300", label: "B300", vram: "288GB", vendor: "blackwell" },
     { id: "b200", label: "B200", vram: "180GB", vendor: "blackwell" },
     { id: "h200", label: "H200", vram: "141GB", vendor: "hopper" },
+    { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
   ],
   groupHardware: false,
@@ -55,12 +56,18 @@ export const config = {
         nodes: { min: 1, max: 1 },
         gpus_per_node: {
           min: 1, max: 4,
-          allowedValues: (s) => s.hw === "rtx5090" ? (s.weights?.endsWith("-pro") ? [4] : [1, 4]) : [1, 2, 4],
+          disabledWhen: (s) => s.hw === "rtxpro6000" || (s.hw === "rtx5090" && s.weights?.endsWith("-pro")),
+          allowedValues: (s) => {
+            if (s.hw === "rtxpro6000") return [1];
+            if (s.hw === "rtx5090") return s.weights?.endsWith("-pro") ? [4] : [1, 4];
+            return [1, 2, 4];
+          },
         },
       },
       verifiedRecipes: [
         { id: "b300-mini", default: true, hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "b200-mini", default: true, hw: "b200", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
+        { id: "rtxpro6000-mini", default: true, hw: "rtxpro6000", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "rtx5090-mini", default: true, hw: "rtx5090", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "b300-pro", hw: "b300", weights: "editing-pro", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
         { id: "b300-mini-four", hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
@@ -93,7 +100,7 @@ export const config = {
       const mini = s.weights.endsWith("-mini");
       const verified = errors.length === 0 && (
         s.hw === "h200" || (s.hw === "b300" && (mini || gpus === 1 || gpus === 4)) ||
-        (["b200", "rtx5090"].includes(s.hw) && mini && gpus === 1)
+        (["b200", "rtxpro6000", "rtx5090"].includes(s.hw) && mini && gpus === 1)
       );
       const status = errors.length ? "error" : verified ? "verified" : "unverified";
       return { match: { hw: s.hw }, nnodes: 1, verified, flags,
