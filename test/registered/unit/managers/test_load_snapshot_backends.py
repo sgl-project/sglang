@@ -87,10 +87,9 @@ class TestDispatchLoadAck(CustomTestCase):
     def test_scheduler_publishes_receipt_with_the_same_load_snapshot(self):
         from sglang.srt.managers.scheduler import Scheduler
 
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.dispatch_load_ack = DispatchLoadAck()
-        scheduler.observe_dp_dispatch_accounted(
-            SimpleNamespace(dp_dispatch_seq=1, dp_dispatch_cum_tokens=56897)
+        scheduler = SimpleNamespace(dispatch_load_ack=DispatchLoadAck())
+        Scheduler.observe_dp_dispatch_accounted(
+            scheduler, SimpleNamespace(dp_dispatch_seq=1, dp_dispatch_cum_tokens=56897)
         )
         written = []
         scheduler.load_snapshot_writer = SimpleNamespace(
@@ -99,7 +98,7 @@ class TestDispatchLoadAck(CustomTestCase):
         scheduler.load_inquirer = SimpleNamespace(
             get_loads=lambda: LoadSnapshot(dp_rank=0, num_total_tokens=57000)
         )
-        snapshot = scheduler.publish_load_snapshot(force=True)
+        snapshot = Scheduler.publish_load_snapshot(scheduler, force=True)
         self.assertIs(snapshot, written[0])
         self.assertEqual(snapshot.num_total_tokens, 57000)
         self.assertEqual(

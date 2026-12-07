@@ -15,6 +15,25 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+class DecodeRouting:
+    """Two local worker endpoints with the production DP routing methods."""
+
+    _routable_workers = DataParallelController._routable_workers
+    maybe_external_dp_rank_routing = (
+        DataParallelController.maybe_external_dp_rank_routing
+    )
+    decode_session_tokens_scheduler = (
+        DataParallelController.decode_session_tokens_scheduler
+    )
+    _send_selected_worker = DataParallelController._send_selected_worker
+
+    def __init__(self):
+        self.workers = [Mock(), Mock()]
+        self._active_workers = [0, 1]
+        self._draining_slots = set()
+        self.dp_budget = DPBudget(2)
+
+
 class TestDecodeSessionPlacement(CustomTestCase):
     def select(
         self,
@@ -241,11 +260,7 @@ class TestDecodeSessionPlacement(CustomTestCase):
         """
         for output_limit in (0, 32000):
             with self.subTest(output_limit=output_limit):
-                controller = DataParallelController.__new__(DataParallelController)
-                controller.workers = [Mock(), Mock()]
-                controller._active_workers = [0, 1]
-                controller._draining_slots = set()
-                controller.dp_budget = DPBudget(2)
+                controller = DecodeRouting()
                 controller.dp_budget.total_tokens = [220000, 50000]
                 controller.dp_budget.total_requests = [2, 1]
                 controller.dp_budget.capacity = [291840, 291840]
@@ -286,11 +301,7 @@ class TestDecodeSessionPlacement(CustomTestCase):
                 self.assertEqual(controller.dp_budget.total_requests, [4, 1])
 
     def test_controller_sends_override_once_and_remembers_it(self):
-        controller = DataParallelController.__new__(DataParallelController)
-        controller.workers = [Mock(), Mock()]
-        controller._active_workers = [0, 1]
-        controller._draining_slots = set()
-        controller.dp_budget = DPBudget(2)
+        controller = DecodeRouting()
         controller.decode_sessions = DecodeSessionPlacement(2)
         req = SimpleNamespace(
             routed_dp_rank=1,
