@@ -51,6 +51,18 @@ _CUDA_SM9X_SM10X = frozenset(
 # ---------------------------------------------------------------------------
 _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
     (
+        "diffusion.lingbot_vla_rmsnorm",
+        KernelBackend.TRITON,
+        "norm.lingbot_vla_rmsnorm_triton:lingbot_vla_rmsnorm",
+        _CUDA,
+    ),
+    (
+        "diffusion.lingbot_vla_routed_experts",
+        KernelBackend.TRITON,
+        "gemm.lingbot_vla_moe_triton:lingbot_vla_routed_experts",
+        frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    ),
+    (
         "diffusion.rmsnorm_mean_square_bitexact",
         KernelBackend.TRITON,
         "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_mean_square_bitexact",
@@ -830,6 +842,7 @@ _EXPORTS: dict[str, str] = {
     "try_fused_scale_residual_norm_scale_shift_nvfp4": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "apply_rms_weight_bf16": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_mean_square": "norm.rmsnorm_cast_before_weight_bitexact",
+    "lingbot_vla_rmsnorm": "norm.lingbot_vla_rmsnorm_triton",
     "rmsnorm_mean_square_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_cast_before_weight": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_cast_before_weight_scale": "norm.rmsnorm_cast_before_weight_bitexact",
@@ -957,6 +970,7 @@ _EXPORTS: dict[str, str] = {
     "flux3_nvfp4_linear_swiglu_fp4": "gemm.flux3_nvfp4_prims_ts",
     "flux3_nvfp4_qkv_qknorm_rope": "gemm.flux3_nvfp4_prims_ts",
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
+    "lingbot_vla_routed_experts": "gemm.lingbot_vla_moe_triton",
     "try_winograd_conv3d": "conv.winograd_conv3d_triton",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
