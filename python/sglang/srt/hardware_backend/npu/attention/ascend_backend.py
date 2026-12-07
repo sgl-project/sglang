@@ -142,6 +142,10 @@ class ForwardMetadata:
     # DCP refreshes this list with the live local Host bounds for replay.
     seq_lens_cpu_list: Optional[List[int]] = None
     seq_lens_list_cumsum: Optional[List[int]] = None
+    # Cached TND fusion-attention metadata for head_dim > 128 extend path
+    fa_tnd_cu_seqlens_q: Optional[List[int]] = None
+    fa_tnd_cu_seqlens_kv: Optional[List[int]] = None
+    fa_tnd_kv_token_indices: Optional[torch.Tensor] = None
     seq_lens: Optional[torch.Tensor] = None
     cu_seqlens_q: Optional[torch.Tensor] = None  # Query offsets, including leading 0.
     actual_seq_lengths_q: Optional[torch.Tensor] = None
@@ -2973,30 +2977,42 @@ class AscendAttnBackend(AttentionBackend):
                             diagonal=1,
                         )
                     q_ = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
-                    q_lens = self.forward_metadata.extend_seq_lens_cpu_int.tolist()
-                    kv_lens = self.forward_metadata.seq_lens_cpu_int.tolist()
-                    if q_lens == kv_lens:
+                    metadata = self.forward_metadata
+                    if metadata.fa_tnd_cu_seqlens_q is None:
+                        q_lens = metadata.extend_seq_lens_cpu_int.tolist()
+                        kv_lens = metadata.seq_lens_cpu_int.tolist()
+                        metadata.fa_tnd_cu_seqlens_q = list(accumulate(q_lens))
+                        metadata.fa_tnd_cu_seqlens_kv = list(accumulate(kv_lens))
+                        if q_lens != kv_lens:
+                            max_kv_len = max(kv_lens)
+                            rows = self.req_to_token_pool.req_to_token[
+                                forward_batch.req_pool_indices, :max_kv_len
+                            ]
+                            seq_lens = (
+                                metadata.seq_lens
+                                if metadata.seq_lens is not None
+                                else forward_batch.seq_lens
+                            )
+                            mask = (
+                                torch.arange(max_kv_len, device=rows.device).unsqueeze(
+                                    0
+                                )
+                                < seq_lens.unsqueeze(1)
+                            )
+                            metadata.fa_tnd_kv_token_indices = rows[mask]
+                    if metadata.fa_tnd_kv_token_indices is None:
                         k_all = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
                         v_all = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
                     else:
-                        req_indices = forward_batch.req_pool_indices.tolist()
-                        kv_token_idx = torch.cat(
-                            [
-                                self.req_to_token_pool.req_to_token[r_idx, :kv_l]
-                                for r_idx, kv_l in zip(req_indices, kv_lens)
-                            ]
-                        )
                         k_all = k_cache.view(
                             -1, layer.tp_k_head_num, layer.qk_head_dim
-                        )[kv_token_idx]
+                        )[metadata.fa_tnd_kv_token_indices]
                         v_all = v_cache.view(
                             -1, layer.tp_v_head_num, layer.v_head_dim
-                        )[kv_token_idx]
+                        )[metadata.fa_tnd_kv_token_indices]
                     if k_all.dtype != q_.dtype:
                         k_all = k_all.to(q_.dtype)
                         v_all = v_all.to(q_.dtype)
-                    cu_q = list(accumulate(q_lens))
-                    cu_kv = list(accumulate(kv_lens))
                     attn_output = torch_npu.npu_fusion_attention(
                         q_,
                         k_all,
@@ -3006,8 +3022,8 @@ class AscendAttnBackend(AttentionBackend):
                         atten_mask=self._fa_tnd_mask,
                         scale=layer.scaling,
                         sparse_mode=3,
-                        actual_seq_qlen=cu_q,
-                        actual_seq_kvlen=cu_kv,
+                        actual_seq_qlen=metadata.fa_tnd_cu_seqlens_q,
+                        actual_seq_kvlen=metadata.fa_tnd_cu_seqlens_kv,
                     )[0].view(-1, layer.tp_q_head_num * layer.v_head_dim)
                 else:
                     if layer.qk_head_dim != layer.v_head_dim:
