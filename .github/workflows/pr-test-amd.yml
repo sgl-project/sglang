@@ -175,6 +175,8 @@ jobs:
       multimodal_gen: ${{ steps.filter.outputs.multimodal_gen || steps.run-mode.outputs.run_all_tests }}
       vlm: ${{ steps.filter.outputs.vlm }}
       continue_on_error: ${{ steps.set-continue-on-error.outputs.continue_on_error }}
+      maintenance_runners: ${{ steps.maintenance.outputs.runners }}
+      maintenance_notice: ${{ steps.maintenance.outputs.notice }}
       # Keep rocm10 on the twice-daily cadence. The 04:00 UTC schedules run
       # rocm724 on Saturday and rocm720 on Sunday. Dispatch/call inputs select one version
       # or all three, while a pull_request falls through to the rocm10 default.
@@ -184,6 +186,27 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      # While issue #54979 is open, jobs on the runner labels it lists fail at once
+      # instead of queueing. Fails open: on any error no label is in maintenance.
+      - name: Read runner maintenance
+        id: maintenance
+        continue-on-error: true
+        uses: actions/github-script@v8
+        with:
+          retries: 2
+          script: |
+            const { data: issue } = await github.rest.issues.get({ ...context.repo, issue_number: 54979 });
+            if (issue.state !== 'open') return;
+            const field = name => (issue.body || '').replace(/`/g, '')
+              .match(new RegExp(`^[ \\t]*${name}[ \\t]*:(.*)$`, 'im'))?.[1].trim() ?? '';
+            const runners = field('MAINTENANCE_RUNNERS').toLowerCase().split(/[\s,]+/).filter(Boolean);
+            if (!runners.length) return;
+            const notice = `Runner in maintenance: ${runners.join(', ')}. ${field('MESSAGE')} See ${issue.html_url}; ` +
+              'when it ends, use "Re-run all jobs" or push a new commit.';
+            core.setOutput('runners', `,${runners.join(',')},`);
+            core.setOutput('notice', notice);
+            core.warning(notice);
 
       - name: Determine run mode
         id: run-mode
@@ -343,8 +366,15 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -398,8 +428,15 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
-    runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -436,8 +473,15 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -471,8 +515,15 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -505,8 +556,15 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -568,8 +626,15 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0, 1, 2, 3, 4, 5, 6, 7]
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -606,8 +671,15 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -652,8 +724,15 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         runner: ${{ fromJson((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.pr_head_sha)) && endsWith(github.workflow_ref, '/.github/workflows/pr-test-amd.yml@refs/heads/main') && '["linux-sglang-mi35x-spur"]' || '["linux-mi35x-gpu-1"]') }}
-    runs-on: ${{matrix.runner}}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', matrix.runner)) && 'ubuntu-latest' || matrix.runner }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', matrix.runner))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -719,8 +798,15 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0]
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -754,8 +840,15 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0]
-    runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -790,8 +883,15 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0, 1, 2, 3]
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -899,7 +999,7 @@ jobs:
       # Run after failed server tests too, so a regression cannot hide them.
       # Skips the CUDA-only ltx2_vae_channels_last memory-format assertion.
       - name: Run diffusion unit tests
-        if: success() || failure()
+        if: (success() || failure()) && steps.maintenance.outcome != 'failure'
         timeout-minutes: 30
         run: |
           docker exec \
@@ -946,8 +1046,15 @@ jobs:
         # 180 min step timeout, and halve the ~2h per-job container pull plus
         # dependency install.
         part: [0, 1]
-    runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -1117,8 +1224,15 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0]
-    runs-on: ${{ format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -1172,8 +1286,15 @@ jobs:
         # One job: since the large-model tests moved to nightly (#46708) this
         # suite is ~7 min of 8-GPU all-reduce/all-gather tests.
         part: [0]
-    runs-on: ${{ format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300')))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -1219,8 +1340,15 @@ jobs:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         runner: ${{ fromJson((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.pr_head_sha)) && endsWith(github.workflow_ref, '/.github/workflows/pr-test-amd.yml@refs/heads/main') && '["linux-sglang-mi35x-spur"]' || '["linux-mi35x-gpu-8"]') }}
         part: [0]
-    runs-on: ${{matrix.runner}}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', matrix.runner)) && 'ubuntu-latest' || matrix.runner }}
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', matrix.runner))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -1289,9 +1417,16 @@ jobs:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         runner: [linux-mi35x-gpu-8.fabric]
 
-    runs-on: ${{matrix.runner}}
+    runs-on: ${{ contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', matrix.runner)) && 'ubuntu-latest' || matrix.runner }}
 
     steps:
+      - name: Fail if the runner is in maintenance
+        id: maintenance
+        if: contains(needs.check-changes.outputs.maintenance_runners, format(',{0},', matrix.runner))
+        env:
+          NOTICE: ${{ needs.check-changes.outputs.maintenance_notice }}
+        run: echo "::error::$NOTICE" && exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
