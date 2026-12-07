@@ -14,6 +14,7 @@ import sys
 
 import pytest
 import torch
+import triton.knobs
 
 from sglang.srt.layers.attention.mamba.mamba2_precompile import (
     Mamba2PrefillDims,
@@ -86,16 +87,6 @@ def _strided_conv_cache(*, dims: Mamba2PrefillDims, slots: int, device):
     return entries[:, :conv_size].unflatten(1, (dims.conv_dim, dims.conv_kernel - 1))
 
 
-def _kernel_load_hook():
-    triton_knobs = pytest.importorskip("triton.knobs")
-    load_hook = getattr(
-        getattr(triton_knobs, "runtime", None), "kernel_load_start_hook", None
-    )
-    if load_hook is None or not hasattr(load_hook, "remove"):
-        pytest.skip("this Triton build has no kernel load hook")
-    return load_hook
-
-
 def _late_loads(*, load_hook, dims, params, conv_states=None) -> list[str]:
     """Kernels loaded while serving-like prefill batches run."""
     late_loads = []
@@ -128,7 +119,7 @@ def _late_loads(*, load_hook, dims, params, conv_states=None) -> list[str]:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
 def test_no_kernel_loads_after_sweep():
-    load_hook = _kernel_load_hook()
+    load_hook = triton.knobs.runtime.kernel_load_start_hook
     device = torch.device("cuda")
     dims, params = _small_model(device=device)
     with torch.inference_mode():
@@ -146,7 +137,7 @@ def test_no_kernel_loads_after_sweep():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
 def test_no_kernel_loads_with_strided_conv_cache():
-    load_hook = _kernel_load_hook()
+    load_hook = triton.knobs.runtime.kernel_load_start_hook
     device = torch.device("cuda")
     dims, params = _small_model(device=device)
     # Room for the largest serving-like batch (31 requests) after slot 0.

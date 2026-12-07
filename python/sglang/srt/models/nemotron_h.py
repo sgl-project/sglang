@@ -93,7 +93,14 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.nemotron_h_utils import make_stage_boundary, stage_facts
 from sglang.srt.models.utils import WeightsMapper
-from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_schedule
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_model,
+    get_parallel,
+    get_schedule,
+    max_prefill_buffer_tokens,
+)
 from sglang.srt.utils import (
     LazyValue,
     get_current_device_stream_fast,
@@ -917,17 +924,6 @@ class NemotronHModel(nn.Module):
         return hidden_states
 
 
-def _mamba2_precompile_max_tokens() -> int | None:
-    """The largest prefill batch to precompile Mamba2 kernels for: the chunked
-    prefill size, or None (no limit) without one or under PP dynamic chunking."""
-    schedule = get_schedule()
-    if (schedule.chunked_prefill_size or 0) > 0 and not (
-        schedule.enable_dynamic_chunking and get_parallel().pp_size > 1
-    ):
-        return schedule.chunked_prefill_size
-    return None
-
-
 class NemotronHForCausalLM(nn.Module):
     stacked_params_mapping = [
         # (param_name, shard_name, shard_id)
@@ -1267,13 +1263,16 @@ class NemotronHForCausalLM(nn.Module):
 
     def precompile_kernels_after_loading(self) -> None:
         # No prefill CUDA graphs here, so compile Mamba2 prefill kernels before serving.
+        # PD decode workers never run an extend forward, so they skip it.
+        if get_disagg().disaggregation_mode == "decode":
+            return
         start = time.perf_counter()
         cases = precompile_mamba2_prefill_kernels(
             self,
             chunk_size=self.config.mamba_chunk_size,
             cache_params=self.config.mamba2_cache_params,
             use_triton_causal_conv=True,
-            max_tokens=_mamba2_precompile_max_tokens(),
+            max_tokens=max_prefill_buffer_tokens() or None,
         )
         if cases:
             logger.info(
@@ -1285,12 +1284,14 @@ class NemotronHForCausalLM(nn.Module):
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
         # The causal conv1d specializes on the conv cache's strides, which the
         # state pool fixes; precompile_kernels_after_loading ran before it existed.
+        if get_disagg().disaggregation_mode == "decode":
+            return
         start = time.perf_counter()
         cases = precompile_mamba2_prefill_conv_for_cache(
             self._mamba2_serving_conv_caches(model_runner.attn_backend),
             chunk_size=self.config.mamba_chunk_size,
             cache_params=self.config.mamba2_cache_params,
-            max_tokens=_mamba2_precompile_max_tokens(),
+            max_tokens=max_prefill_buffer_tokens() or None,
         )
         if cases:
             logger.info(
