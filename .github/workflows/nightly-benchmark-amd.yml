@@ -11,6 +11,9 @@ name: Nightly Benchmark (AMD)
 # ROCm/sglang-ci dashboard finds the curves by the `<curve>-agentx-mi35x` job
 # ids and reads the `agentx-<curve without dashes>-<point>` artifacts.
 #
+# The fixed-length bench at the end is the other kind of job here: random
+# ISL/OSL throughput for fixed server configs (see its section).
+#
 # Time limits: the launcher waits for a node while another point holds it, and
 # a GitHub step timeout counts that wait too. So the run itself is bounded by the
 # Slurm TIME_LIMIT (counted from the job's start: --timeout-per-file plus 30 min
@@ -18,8 +21,15 @@ name: Nightly Benchmark (AMD)
 # timeout is TIME_LIMIT plus up to 6 h in the Slurm queue.
 on:
   schedule:
-    # The rocm10 MI35x image lands about 12:00 UTC.
-    - cron: '0 14 * * *'
+    # The rocm10 MI35x image lands about 12:00 UTC. Two schedules, so each model
+    # runs every other day and a day's jobs fit the four perf-bench nodes: one
+    # fires on odd days of the month, the other on even days. Each job names
+    # its schedule in its `if:`; those copies must match these strings
+    # exactly. The fixed-length bench runs on odd days. After a
+    # month with an odd number of days the odd-day models run two days in a
+    # row and the even-day models wait three.
+    - cron: '0 14 1-31/2 * *'
+    - cron: '0 14 2-30/2 * *'
   workflow_dispatch:
     inputs:
       dsv41_flash_point:
@@ -58,6 +68,17 @@ on:
         default: 'none'
         type: choice
         options: [none, all, tp8-c1, tp8-c4, tp8-dcp8-c8, tp8-dcp8-c16, tp8-dcp8-c24, tp8-dcp8-c32, tp8-dcp8-c48, tp8-dcp8-c56]
+      fixed_length_bench:
+        description: 'Fixed-length bench model to run (none: skip the bench)'
+        required: false
+        default: 'none'
+        type: choice
+        options: [none, all, qwen35-fp8, qwen35-mxfp4]
+      fixed_length_bench_cell:
+        description: 'One server cell of that model, e.g. tp4-c16 (empty: every cell)'
+        required: false
+        default: ''
+        type: string
 
 # sbatch exports the launcher's environment to the cluster job, where
 # amd_ci_start_container.sh logs in to Docker Hub. HF_TOKEN comes from the
@@ -77,7 +98,7 @@ jobs:
   # ============================================================================
   dsv41-flash-agentx-mi35x:
     name: dsv41-flash-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.dsv41_flash_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.dsv41_flash_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -135,7 +156,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   dsv41-flash-agentx-summary:
     needs: dsv41-flash-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.dsv41_flash_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.dsv41_flash_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -175,7 +196,7 @@ jobs:
   # ============================================================================
   qwen35-mxfp4-agentx-mi35x:
     name: qwen35-mxfp4-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.qwen35_mxfp4_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.qwen35_mxfp4_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -234,7 +255,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   qwen35-mxfp4-agentx-summary:
     needs: qwen35-mxfp4-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.qwen35_mxfp4_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.qwen35_mxfp4_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -276,7 +297,7 @@ jobs:
   # ============================================================================
   glm52-mxfp4-agentx-mi35x:
     name: glm52-mxfp4-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.glm52_mxfp4_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.glm52_mxfp4_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -335,7 +356,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   glm52-mxfp4-agentx-summary:
     needs: glm52-mxfp4-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.glm52_mxfp4_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.glm52_mxfp4_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -377,7 +398,7 @@ jobs:
   # ============================================================================
   minimax-m31-flash-agentx-mi35x:
     name: minimax-m31-flash-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.minimax_m31_flash_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.minimax_m31_flash_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -436,7 +457,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   minimax-m31-flash-agentx-summary:
     needs: minimax-m31-flash-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.minimax_m31_flash_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.minimax_m31_flash_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -477,7 +498,7 @@ jobs:
   # ============================================================================
   muse-spark-agentx-mi35x:
     name: muse-spark-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.muse_spark_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.muse_spark_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -536,7 +557,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   muse-spark-agentx-summary:
     needs: muse-spark-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.muse_spark_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.muse_spark_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -581,7 +602,7 @@ jobs:
   # ============================================================================
   kimi-k31-pro-agentx-mi35x:
     name: kimi-k31-pro-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.kimi_k31_pro_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.kimi_k31_pro_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -640,7 +661,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   kimi-k31-pro-agentx-summary:
     needs: kimi-k31-pro-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.kimi_k31_pro_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.kimi_k31_pro_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -670,3 +691,79 @@ jobs:
           path: agentx-kimik31pro-summary.json
           retention-days: 90
           overwrite: true
+
+  # ============================================================================
+  # Fixed-length bench: random ISL/OSL (1K/1K, 8K/1K, 70K/300) on fixed server
+  # configs, each model every other day. A model is one test under
+  # test/registered/amd/perf/mi35x/test_<model>_fixed_length_bench_mi35x.py
+  # (harness in sglang.test.amd.fixed_length_bench_common) and one job here,
+  # which runs the model's server cells one after another on one node: 2-3 h
+  # for a Qwen3.5 model. The test file is the only place a model's servers and
+  # concurrencies are written; adding a model is its test file and its name in
+  # the input's options and the list below. Every cell gates on GSM8K before it
+  # measures. Unlike the curves above, no loading env is added to the recipes.
+  # ============================================================================
+  fixed-length-bench-mi35x:
+    name: ${{ matrix.model }}-fixed-length-bench-mi35x
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.fixed_length_bench != 'none')
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJson(inputs.fixed_length_bench && inputs.fixed_length_bench != 'all' && format('["{0}"]', inputs.fixed_length_bench) || '["qwen35-fp8", "qwen35-mxfp4"]') }}
+    runs-on: linux-sglang-mi35x-perf-bench
+    timeout-minutes: 850
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Every test of the suite but the model's skips itself.
+      - name: Run the model on a cluster node
+        timeout-minutes: 840
+        env:
+          FIXED_LENGTH_BENCH_MODEL: ${{ matrix.model }}
+          FIXED_LENGTH_BENCH_CELL: ${{ inputs.fixed_length_bench_cell }}
+          MATRIX_CONFIG_NAME: ${{ matrix.model }}
+          TIME_LIMIT: '08:00:00'
+        run: |
+          bash scripts/ci/slurm/launch_amd_ci_mi35x.sh \
+            --suite nightly-perf-test-8-gpu-amd-mi35x-fixed-length-bench \
+            --env "FIXED_LENGTH_BENCH_MODEL=$FIXED_LENGTH_BENCH_MODEL" \
+            --env "FIXED_LENGTH_BENCH_CELL=$FIXED_LENGTH_BENCH_CELL" \
+            -- --nightly --timeout-per-file 27000
+
+      - name: Summarize
+        if: always()
+        env:
+          REPORT: ci_artifacts/fixed-length-bench-${{ matrix.model }}.md
+        run: cat "$REPORT" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-length-bench-${{ matrix.model }}
+          # Only this model's files: a job that fails before its checkout can
+          # still find an earlier job's files in ci_artifacts/.
+          path: |
+            ci_artifacts/fixed-length-bench-${{ matrix.model }}.json
+            ci_artifacts/fixed-length-bench-${{ matrix.model }}.md
+          # A model name no test answers to runs nothing and must not pass.
+          if-no-files-found: error
+          retention-days: 90
+          # A re-run attempt replaces the earlier attempt's result.
+          overwrite: true
+
+      - name: Cancel cluster jobs on failure/cancel
+        if: failure() || cancelled()
+        continue-on-error: true
+        run: |
+          # Same prefix launch_amd_ci_mi35x.sh names its jobs with. %200j widens
+          # the name column; Spur's squeue does not accept --me.
+          PREFIX="amd-ci-${RUNNER_NAME}-${GITHUB_RUN_ID}-"
+          JOBS=$(squeue --noheader --format="%i %200j" | grep -F "$PREFIX" | awk '{print $1}' || true)
+          if [ -n "$JOBS" ]; then
+            echo "Cancelling: $JOBS"
+            scancel $JOBS
+          fi

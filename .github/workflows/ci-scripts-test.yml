@@ -5,8 +5,12 @@ on:
     paths:
       - "scripts/ci/**"
       - ".github/workflows/pr-test.yml"
+      - ".github/workflows/pr-test-amd.yml"
       - ".github/workflows/_pr-test-check-changes.yml"
       - ".github/workflows/_pr-test-detect-changes.yml"
+      - ".github/workflows/_pr-test-stage.yml"
+      - ".github/workflows/_pr-test-stage-cpu.yml"
+      - "python/sglang/test/ci/path_routing.py"
       - ".github/workflows/pr-test-jit-kernel.yml"
       - ".github/workflows/pr-gate.yml"
       - ".github/workflows/ci-scripts-test.yml"
@@ -33,3 +37,4 @@ jobs:
       - name: Run tests
         run: |
           python -m unittest discover -s scripts/ci -p 'test_diffusion_*.py' -v
+          python -m unittest discover -s scripts/ci -p 'test_vlm_*.py' -v
