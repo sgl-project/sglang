@@ -44,7 +44,7 @@ import { benchmarks } from "/src/snippets/configs/inclusionAI/ling-3.2-flash-ben
 
 ## Playground
 
-The Playground changes the parallelism and MoE backend of the selected recipe, or adds **FA3 DCP=2** to a Hopper standard-decoding recipe, and shows the command diff. Apart from FA3 DCP=2 on H200 (see [FA3 DCP=2](#fa3-dcp2)), commands it changes are not verified. DCP cannot be combined with speculative decoding.
+The Playground changes the parallelism and MoE backend of the selected recipe, or adds **FA3 DCP=2** to a Hopper standard-decoding recipe, and shows the command diff. Apart from FA3 DCP=2 on H200 (see [FA3 DCP=2](#fa3-dcp=2)), commands it changes are not verified. DCP cannot be combined with speculative decoding.
 
 import { Playground } from "/src/snippets/_playground.jsx";
 
@@ -100,8 +100,8 @@ import { Playground } from "/src/snippets/_playground.jsx";
     </tr>
     <tr style={{borderBottom: "1px solid rgba(127,127,127,0.2)"}}>
       <td style={{textAlign: "left", padding: "6px 8px"}}>8× H100 or H800</td>
-      <td style={{textAlign: "left", padding: "6px 8px"}}>TP8 + EP8</td>
-      <td style={{textAlign: "left", padding: "6px 8px"}}>Not verified; the Ling-3.1-flash layout. The FP8 weights leave little KV-cache memory on 8 × 80 GB.</td>
+      <td style={{textAlign: "left", padding: "6px 8px"}}>TP8</td>
+      <td style={{textAlign: "left", padding: "6px 8px"}}>Not verified; the H200 TP8 layout. The FP8 weights leave little KV-cache memory on 8 × 80 GB.</td>
     </tr>
     <tr style={{borderBottom: "1px solid rgba(127,127,127,0.2)"}}>
       <td style={{textAlign: "left", padding: "6px 8px"}}>8× MI300X, MI325X, MI350X or MI355X</td>

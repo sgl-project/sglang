@@ -1,12 +1,14 @@
-// Every entry was measured on the release checkpoint at the SGLang commit in its sglang_version,
-// with the chat-template detection from pull request #55910. Speed rows are random prompts with
+// sglang_version names the published image. Every entry was measured on the release checkpoint from
+// a source install of an earlier commit of the pull request the image is built from: H200 entries at
+// ebb8d102f5983349b8107be861d0d11db54dfbd5, GB300 entries at 1f42b57f4bfe87cb54b1ef38da6ba4f3d9e62c2d,
+// each with the chat-template detection from pull request #55910. Speed rows are random prompts with
 // fixed lengths, 32 requests per row, seed 42, temperature 0, after one warm-up request.
 // tokens_per_sec_per_gpu is total (input + output) tok/s per GPU. GSM8K is the full 1319-question
 // set with thinking enabled; each recipe ran it twice on one server and the card shows the second run.
 export const benchmarks = [
   {
     match: { hw: "h200", spec: "off" },
-    sglang_version: "ebb8d102f5983349b8107be861d0d11db54dfbd5",
+    sglang_version: "lmsysorg/sglang:ling-3.2-flash",
     latencyPercentile: "P50",
     notes: "8× H200, TP8, standard decoding, Triton MoE with A2A off, 131,072-token context. Output throughput: 149.27 tok/s (2048/512, c1), 145.71 tok/s (8192/1024, c1), 862.70 tok/s (8192/1024, c16). GSM8K: two full runs, 97.27% (1283 correct) and 96.97% (1279), each 1319 stop / 0 length / 0 error; the card shows the second. The speed rows ran on a second launch of the same recipe.",
     speed: [
@@ -21,7 +23,7 @@ export const benchmarks = [
   },
   {
     match: { hw: "h200", spec: "nextn" },
-    sglang_version: "ebb8d102f5983349b8107be861d0d11db54dfbd5",
+    sglang_version: "lmsysorg/sglang:ling-3.2-flash",
     latencyPercentile: "P50",
     notes: "8× H200, TP8, MTP (NEXTN: 3 steps, top-k 1, 4 draft tokens), memory fraction 0.8, 131,072-token context. Output throughput: 310.42 tok/s (2048/512, c1), 299.15 tok/s (8192/1024, c1), 1203.56 tok/s (8192/1024, c16); accept length 3.01 to 3.04 on these random prompts. GSM8K: two full runs, 96.82% (1277 correct, 1317 stop / 2 length / 0 error) and 96.74% (1276, 1319 / 0 / 0), accept length 2.68; the card shows the second. With speculative decoding SGLang admitted 48 concurrent requests.",
     speed: [
@@ -36,7 +38,7 @@ export const benchmarks = [
   },
   {
     match: { hw: "h200", spec: "dspark" },
-    sglang_version: "ebb8d102f5983349b8107be861d0d11db54dfbd5",
+    sglang_version: "lmsysorg/sglang:ling-3.2-flash",
     latencyPercentile: "P50",
     notes: "8× H200, TP8, DSpark with the separate draft checkpoint, memory fraction 0.8, 131,072-token context, measured after the FlashInfer top-k kernel was compiled ahead of time. Output throughput: 429.03 tok/s (2048/512, c1), 443.88 tok/s (8192/1024, c1), 1364.26 tok/s (8192/1024, c16); accept length 4.69 to 5.17 on these random prompts and 2.70 to 2.71 on natural text. GSM8K: two full runs, 96.82% (1277 correct) and 96.66% (1275), each 1319 stop / 0 length / 0 error, accept length 3.94 to 3.97; the card shows the second.",
     speed: [
@@ -51,7 +53,7 @@ export const benchmarks = [
   },
   {
     match: { hw: "gb300", spec: "off" },
-    sglang_version: "1f42b57f4bfe87cb54b1ef38da6ba4f3d9e62c2d",
+    sglang_version: "lmsysorg/sglang:ling-3.2-flash",
     latencyPercentile: "P50",
     notes: "4× GB300, TP4, standard decoding, Triton MoE with A2A off, PyTorch BF16 GEMM, 131,072-token context. Output throughput: 142.81 tok/s (2048/512, c1), 93.19 tok/s (8192/1024, c1), 690.95 tok/s (8192/1024, c16). The 8192/1024 c1 row includes one unexplained TTFT outlier (P99 79.7 s) that lowers its throughput; no sample was removed. GSM8K: two full runs, 96.51% (1273 correct) and 96.66% (1275), each 1319 stop / 0 length / 0 error; the card shows the second.",
     speed: [
@@ -66,7 +68,7 @@ export const benchmarks = [
   },
   {
     match: { hw: "gb300", spec: "nextn" },
-    sglang_version: "1f42b57f4bfe87cb54b1ef38da6ba4f3d9e62c2d",
+    sglang_version: "lmsysorg/sglang:ling-3.2-flash",
     latencyPercentile: "P50",
     notes: "4× GB300, TP4, MTP (NEXTN: 3 steps, top-k 1, 4 draft tokens; trtllm_mla draft backend, page size 64), memory fraction 0.8, 131,072-token context. Output throughput: 237.50 tok/s (2048/512, c1), 231.06 tok/s (8192/1024, c1), 1013.34 tok/s (8192/1024, c16); accept length 2.96 to 3.02 on these random prompts. GSM8K: two full runs, both 96.74% (1276 correct), 1319 stop / 0 length / 0 error, accept length 2.66. With speculative decoding SGLang admitted 48 concurrent requests.",
     speed: [
@@ -81,7 +83,7 @@ export const benchmarks = [
   },
   {
     match: { hw: "gb300", spec: "dspark" },
-    sglang_version: "1f42b57f4bfe87cb54b1ef38da6ba4f3d9e62c2d",
+    sglang_version: "lmsysorg/sglang:ling-3.2-flash",
     latencyPercentile: "P50",
     notes: "4× GB300, TP4, DSpark with the separate draft checkpoint, memory fraction 0.8, 131,072-token context, measured after the FlashInfer top-k kernel was compiled ahead of time. Output throughput: 342.14 tok/s (2048/512, c1), 354.82 tok/s (8192/1024, c1), 1271.60 tok/s (8192/1024, c16); accept length 4.88 to 5.32 on these random prompts and 2.81 to 2.83 on natural text. GSM8K: two full runs, 96.74% (1276 correct) and 96.59% (1274), each 1319 stop / 0 length / 0 error, accept length 3.95; the card shows the second.",
     speed: [
