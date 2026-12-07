@@ -884,8 +884,13 @@ class LogitsProcessor(nn.Module):
                 row_shard = self._plan_verify_row_shard(
                     pruned_states, sample_indices, logits_metadata
                 )
-                logits = self._get_logits(
-                    pruned_states, lm_head, logits_metadata, row_shard=row_shard
+                # Pass row_shard only when set: subclasses override _get_logits.
+                logits = (
+                    self._get_logits(pruned_states, lm_head, logits_metadata)
+                    if row_shard is None
+                    else self._get_logits(
+                        pruned_states, lm_head, logits_metadata, row_shard=row_shard
+                    )
                 )
             else:
                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
