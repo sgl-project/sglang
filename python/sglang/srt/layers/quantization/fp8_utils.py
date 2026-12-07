@@ -49,7 +49,6 @@ from sglang.srt.utils import (
     get_device_capability,
     get_device_name,
     get_device_sm,
-    get_hip_version,
     is_cuda,
     is_flashinfer_available,
     is_gfx95_supported,
@@ -61,7 +60,11 @@ from sglang.srt.utils import (
     is_sail,
     is_xpu,
 )
-from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.aiter import (
+    use_aiter,
+    use_aiter_bpreshuffle_gfx95,
+    use_aiter_gfx95,
+)
 from sglang.srt.utils.common import torch_release
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.log_utils import print_warning_once
@@ -87,13 +90,13 @@ _is_sail = is_sail()
 # CK builds it lacks the MFMA/WMMA instructions those kernels rely on. Force the
 # pure-triton block-fp8 path on gfx1250.
 _use_aiter_ck = use_aiter() and not _is_gfx1250_supported
-_use_aiter_gfx95 = _use_aiter_ck and _is_gfx95_supported
+_use_aiter_gfx95 = use_aiter_gfx95()
 _use_aiter_gfx942 = _use_aiter_ck and is_gfx942_supported()
 # Conservative, not a tuned crossover: ptpc beat block-fp8 up to M=512 on
 # MiniMax-M3 TP4 gfx950 shapes, but lost past M=64 on narrow ones (K=768).
 MXFP8_DENSE_PTPC_DECODE_MAX_M = 128
 # ROCm 7.0 hipcc miscompiles gemm_a8w8_blockscale_bpreshuffle on gfx95 (#23319).
-_use_aiter_bpreshuffle_gfx95 = _use_aiter_gfx95 and get_hip_version() >= (7, 2, 0)
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 # gfx95 + ROCm < 7.2: bpreshuffle CK is disabled (above), and the non-bpreshuffle
 # fallback ck_gemm_a8w8_blockscale returns NaN above a per-shape M for some shapes
 # (measured NaN onset: (2560,4096)@M>=4096, (4096,1024)@M>=8192 at TP8; at TP4 the

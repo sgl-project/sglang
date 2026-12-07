@@ -19,7 +19,7 @@ import sys
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.device import is_hip
+from sglang.srt.utils.device import get_hip_version, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,16 @@ logger = logging.getLogger(__name__)
 def use_aiter() -> bool:
     """Whether AITER kernels are on: a ROCm build with SGLANG_USE_AITER set."""
     return get_platform().is_hip and envs.SGLANG_USE_AITER.get()
+
+
+def use_aiter_gfx95() -> bool:
+    """Whether AITER is on and the GPU is gfx95."""
+    return use_aiter() and get_platform().is_gfx95
+
+
+def use_aiter_bpreshuffle_gfx95() -> bool:
+    """Whether AITER's bpreshuffle GEMMs can run: gfx95 with ROCm 7.2 or newer."""
+    return use_aiter_gfx95() and get_hip_version() >= (7, 2, 0)
 
 
 _aiter_chip_info_cached = False

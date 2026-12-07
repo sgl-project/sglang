@@ -196,7 +196,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_hip,
     _is_npu,
     _is_xpu,
-    _use_aiter_bpreshuffle_gfx95,
     is_wint4afp8_or_wint4a16_config,
     quant_blocks_shared_experts_fusion,
 )
@@ -233,9 +232,10 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     log_info_on_rank0,
 )
-from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 from sglang.srt.utils.custom_op import register_custom_op
 
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 if _is_npu:
     from sgl_kernel_npu.operators import matmul as npu_matmul_ops
     from sgl_kernel_npu.operators import norm as npu_norm_ops

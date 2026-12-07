@@ -15,7 +15,6 @@ from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NormReadout,
     _is_gfx95_supported,
-    _use_aiter,
 )
 from sglang.srt.layers.layer_boundary.residual.add_norm_hip import gemma_norm_fp8
 from sglang.srt.layers.layernorm import GemmaRMSNorm
@@ -29,6 +28,7 @@ from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.aiter import use_aiter
 
+_use_aiter = use_aiter()
 _FP8_KV_DTYPES = (
     torch.float8_e4m3fn,
     torch.float8_e5m2,
