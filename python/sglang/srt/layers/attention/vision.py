@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import itertools
 import math
 from functools import lru_cache, partial
 from typing import Any, Callable, List, Optional, Tuple
@@ -410,12 +409,7 @@ class VisionSdpaAttention(nn.Module):
     ) -> torch.Tensor:
         q, k, v = (x.reshape(-1, self.num_heads, self.head_size) for x in (q, k, v))
         return sdpa_packed_segments(
-            q,
-            k,
-            v,
-            (0, *itertools.accumulate(seq_lens)),
-            scale=self.scale,
-            dropout_p=self.dropout,
+            q, k, v, seq_lens, scale=self.scale, dropout_p=self.dropout
         )
 
     def forward(

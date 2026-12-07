@@ -305,20 +305,14 @@ def test_packed_sdpa_preserves_training_dropout_and_missing_api_fallbacks():
         [784, 784, 784],
     ],
 )
-@pytest.mark.parametrize("case", ["sdpa", "sdpa_with_cudnn", "dynamic_cudnn"])
+@pytest.mark.parametrize("case", ["sdpa", "sdpa_with_cudnn"])
 def test_packed_sdpa_batches_short_equal_segments_only_without_cudnn(case, lengths):
-    impl_cls = sdpa_backend.SDPAImpl
-    if case == "dynamic_cudnn":
-        if torch.cuda.get_device_capability()[0] < 10:
-            pytest.skip("cuDNN SDPA routing is Blackwell-only")
-        if len(set(lengths)) == 1:
-            pytest.skip("equal segments already run as one cuDNN batch")
-        impl_cls = sdpa_backend.DynamicCudnnSDPAImpl
+    # the dynamic cuDNN impl is covered on B300 in test_model_fast_paths_sm103.py
     bounds = [0]
     for length in lengths:
         bounds.append(bounds[-1] + length)
     q, k, v = torch.randn(3, bounds[-1], 16, 80, device="cuda", dtype=torch.bfloat16)
-    attention = impl_cls(16, 80, causal=False, softmax_scale=80**-0.5)
+    attention = sdpa_backend.SDPAImpl(16, 80, causal=False, softmax_scale=80**-0.5)
     with torch.no_grad(), _cudnn_sdp(case == "sdpa_with_cudnn"):
         expected = torch.cat(
             [
@@ -343,7 +337,7 @@ def test_packed_sdpa_batches_short_equal_segments_only_without_cudnn(case, lengt
         # one call per distinct short length; segments past a key block run alone
         short = {n for n in lengths if 0 < n <= 128}
         assert forward.call_count == len(short) + sum(n > 128 for n in lengths)
-    elif case == "sdpa_with_cudnn":
+    else:
         assert forward.call_count == sum(n > 0 for n in lengths)
     assert torch.equal(actual, expected)
 

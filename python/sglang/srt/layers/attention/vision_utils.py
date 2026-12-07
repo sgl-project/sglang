@@ -1,7 +1,8 @@
 """Utility functions for vision attention layers."""
 
 import functools
-from typing import Callable
+import itertools
+from typing import Callable, NamedTuple, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -14,28 +15,47 @@ def _flash_key_block(head_dim: int) -> int:
     return 256 if head_dim <= 64 else 128 if head_dim <= 128 else 64
 
 
+@functools.lru_cache(maxsize=None)
+def _flash_serves(device_index: int, head_dim: int) -> bool:
+    # PyTorch's flash forward: SM 8.0 and newer, head dim up to 256.
+    return (
+        torch.backends.cuda.is_flash_attention_available()
+        and torch.cuda.get_device_capability(device_index) >= (8, 0)
+        and head_dim <= 256
+        and head_dim % 8 == 0
+    )
+
+
 def can_batch_packed_segments(query: torch.Tensor) -> bool:
     """Whether attend_packed_segments may batch segments of ``query``.
 
-    Only NVIDIA fp16/bf16 inputs outside autograd, torch.compile and graph
-    capture, and only while cuDNN SDPA is off: cuDNN chooses its kernel per
-    shape, and on Hopper a batch did not always match its segments bitwise.
+    Only NVIDIA fp16/bf16 inputs that PyTorch's flash forward serves, outside
+    autograd, torch.compile and graph capture, and only while cuDNN SDPA is
+    off: cuDNN chooses its kernel per shape, and on Hopper a batch did not
+    always match its segments bitwise. Other kernels keep one call per segment.
     """
     return (
         not torch.backends.cuda.cudnn_sdp_enabled()
+        and torch.backends.cuda.flash_sdp_enabled()
         and query.is_cuda
         and torch.version.hip is None
         and query.dtype in (torch.float16, torch.bfloat16)
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
         and not torch.cuda.is_current_stream_capturing()
+        and _flash_serves(query.device.index, query.shape[-1])
     )
 
 
-@functools.lru_cache(maxsize=64)
-def _packed_segment_plan(
-    bounds: tuple[int, ...], max_batched_len: int, device: torch.device
-) -> tuple[tuple, tuple]:
+class _SegmentPlan(NamedTuple):
+    singles: tuple[tuple[int, int], ...]
+    # (length, segment starts) of equal short segments that run as one batch
+    groups: tuple[tuple[int, tuple[int, ...]], ...]
+    segments: int  # non-empty segments, i.e. calls without batching
+
+
+@functools.lru_cache(maxsize=256)
+def _segment_plan(bounds: tuple[int, ...], max_batched_len: int) -> _SegmentPlan:
     singles, starts_by_len = [], {}
     for start, stop in zip(bounds[:-1], bounds[1:]):
         if start < stop <= start + max_batched_len:
@@ -46,10 +66,40 @@ def _packed_segment_plan(
     for length, starts in starts_by_len.items():
         if len(starts) == 1:
             singles.append((starts[0], starts[0] + length))
-            continue
-        index = torch.tensor(starts)[:, None] + torch.arange(length)
-        groups.append((length, len(starts), index.flatten().to(device)))
-    return tuple(singles), tuple(groups)
+        else:
+            groups.append((length, tuple(starts)))
+    segments = len(singles) + sum(len(starts) for _, starts in groups)
+    return _SegmentPlan(tuple(singles), tuple(groups), segments)
+
+
+@functools.lru_cache(maxsize=64)
+def _group_index(length: int, starts: tuple[int, ...], device: torch.device):
+    index = torch.tensor(starts)[:, None] + torch.arange(length)
+    return index.flatten().to(device)
+
+
+def release_packed_segment_indices() -> None:
+    """Drop the cached device gather indices, e.g. before the GPU is released."""
+    _group_index.cache_clear()
+
+
+def _attend_plan(query, key, value, plan: _SegmentPlan, attend) -> torch.Tensor:
+    out = query.new_empty(*query.shape[:-1], value.shape[-1])
+    for start, stop in plan.singles:
+        attend(
+            *(t[start:stop].unsqueeze(0) for t in (query, key, value)),
+            out[start:stop].unsqueeze(0),
+        )
+    for length, starts in plan.groups:
+        index = _group_index(length, starts, query.device)
+        count = len(starts)
+        batch_out = out.new_empty(count, length, *out.shape[1:])
+        attend(
+            *(t[index].unflatten(0, (count, length)) for t in (query, key, value)),
+            batch_out,
+        )
+        out.index_copy_(0, index, batch_out.flatten(0, 1))
+    return out
 
 
 def attend_packed_segments(
@@ -73,86 +123,60 @@ def attend_packed_segments(
     change the result, e.g. with dropout. Rows outside every segment are left
     unset.
     """
-    out = query.new_empty(*query.shape[:-1], value.shape[-1])
     max_batched_len = 0
     if batch and can_batch_packed_segments(query):
         max_batched_len = _flash_key_block(query.shape[-1])
-    singles, groups = _packed_segment_plan(tuple(bounds), max_batched_len, query.device)
-    for start, stop in singles:
-        attend(
-            *(t[start:stop].unsqueeze(0) for t in (query, key, value)),
-            out[start:stop].unsqueeze(0),
-        )
-    for length, count, index in groups:
-        batch_out = out.new_empty(count, length, *out.shape[1:])
-        attend(
-            *(t[index].unflatten(0, (count, length)) for t in (query, key, value)),
-            batch_out,
-        )
-        out.index_copy_(0, index, batch_out.flatten(0, 1))
-    return out
+    plan = _segment_plan(tuple(bounds), max_batched_len)
+    return _attend_plan(query, key, value, plan, attend)
 
 
 def sdpa_packed_segments(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    bounds: tuple[int, ...],
+    lengths: Sequence[int],
     *,
     scale: float | None = None,
     dropout_p: float = 0.0,
 ) -> torch.Tensor:
     """``F.scaled_dot_product_attention`` within each segment of packed
-    ``[tokens, heads, head_dim]`` inputs. ``bounds`` are host offsets from 0
-    to the token count.
+    ``[tokens, heads, head_dim]`` inputs. ``lengths`` are the segment lengths
+    on the host and add up to the token count.
 
     Every call that runs alone sees its segment with the strides of
     ``t[start:stop].transpose(0, 1).unsqueeze(0)``: cuDNN's result can depend
-    on them. Without batching, this runs the loop SRT or Kimi-K3 had.
+    on them. Without batching, this runs the loop SRT or Kimi-K3 had. The
+    result may be a non-contiguous ``[tokens, heads, head_dim]`` view.
     """
     if not dropout_p and can_batch_packed_segments(query):
-        singles, groups = _packed_segment_plan(
-            tuple(bounds), _flash_key_block(query.shape[-1]), query.device
+        plan = _segment_plan(
+            (0, *itertools.accumulate(lengths)), _flash_key_block(query.shape[-1])
         )
         # batch only when that at least halves the attention calls: a batch
         # adds gathers and copies that a few saved calls do not pay for
-        if len(singles) + 2 * len(groups) <= sum(n for _, n, _ in groups):
-
-            def attend(q, k, v, out):
-                if q.shape[0] == 1:
-                    q, k, v = (t[0].transpose(0, 1).unsqueeze(0) for t in (q, k, v))
-                else:
-                    q, k, v = (t.transpose(1, 2) for t in (q, k, v))
-                out.copy_(
-                    F.scaled_dot_product_attention(q, k, v, scale=scale).transpose(1, 2)
-                )
-
-            return attend_packed_segments(query, key, value, bounds, attend)
-    lengths = [stop - start for start, stop in zip(bounds[:-1], bounds[1:])]
-    # Kimi-K3's loop slices each segment, which costs host time per segment,
-    # and joins the outputs with one plain copy: flash and cuDNN lay them out
-    # as [1, s, h, d]. SRT's loop splits views once and joins with two
-    # transposing copies. On H200 Kimi-K3's is faster for up to two segments
-    # or segments of 640 tokens or more, SRT's for more and shorter ones.
-    if len(lengths) <= 2 or min(lengths) >= 640:
-        return torch.cat(
-            [
-                F.scaled_dot_product_attention(
-                    query[start:stop].transpose(0, 1).unsqueeze(0),
-                    key[start:stop].transpose(0, 1).unsqueeze(0),
-                    value[start:stop].transpose(0, 1).unsqueeze(0),
-                    dropout_p=dropout_p,
-                    scale=scale,
-                )
-                .squeeze(0)
-                .transpose(0, 1)
-                for start, stop in zip(bounds[:-1], bounds[1:])
-            ]
-        )
+        if 2 * (len(plan.singles) + len(plan.groups)) <= plan.segments:
+            return _attend_plan(
+                query, key, value, plan, functools.partial(_sdpa_into, scale=scale)
+            )
     q, k, v = (
         t.transpose(0, 1).unsqueeze(0).split(lengths, dim=2)
         for t in (query, key, value)
     )
+    # Both loops make the same calls on the same views. Kimi-K3's joins the
+    # outputs with one plain copy but runs two more host ops per segment;
+    # SRT's joins them with a transposing copy and leaves the caller a second
+    # one. On H200 Kimi-K3's is faster for up to four segments, or when every
+    # segment is long enough for the GPU, not the host, to set the pace: from
+    # 512 tokens with 8 or more heads per rank, from 768 with fewer.
+    long_segment = 512 if query.shape[1] >= 8 else 768
+    if len(lengths) <= 4 or min(lengths) >= long_segment:
+        outs = [
+            F.scaled_dot_product_attention(qi, ki, vi, dropout_p=dropout_p, scale=scale)
+            .squeeze(0)
+            .transpose(0, 1)
+            for qi, ki, vi in zip(q, k, v)
+        ]
+        return outs[0] if len(outs) == 1 else torch.cat(outs)
     out = torch.cat(
         [
             F.scaled_dot_product_attention(qi, ki, vi, dropout_p=dropout_p, scale=scale)
@@ -160,7 +184,15 @@ def sdpa_packed_segments(
         ],
         dim=2,
     )
-    return out[0].transpose(0, 1).contiguous()
+    return out[0].transpose(0, 1)
+
+
+def _sdpa_into(q, k, v, out, *, scale):
+    if q.shape[0] == 1:
+        q, k, v = (t[0].transpose(0, 1).unsqueeze(0) for t in (q, k, v))
+    else:
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
+    out.copy_(F.scaled_dot_product_attention(q, k, v, scale=scale).transpose(1, 2))
 
 
 def update_vit_attn_dummy_heads_config(config):

@@ -198,15 +198,32 @@ def test_per_sequence_sdpa_matches_masked(flatten_batch, cu):
 
 def test_packed_segment_plan_groups_short_equal_segments():
     bounds = (0, 4, 8, 8, 10, 14, 30, 32)
-    singles, groups = vision_utils._packed_segment_plan(bounds, 8, torch.device("cpu"))
+    plan = vision_utils._segment_plan(bounds, 8)
     # lengths 4, 4, 0, 2, 4, 16, 2: the 16-token segment exceeds the block
-    assert singles == ((14, 30),)
-    assert [(length, count) for length, count, _ in groups] == [(4, 3), (2, 2)]
-    covered = torch.cat([index for _, _, index in groups]).tolist()
-    covered += list(range(14, 30))
+    assert plan.singles == ((14, 30),) and plan.segments == 6
+    assert plan.groups == ((4, (0, 4, 10)), (2, (8, 30)))
+    covered = [
+        vision_utils._group_index(length, starts, torch.device("cpu"))
+        for length, starts in plan.groups
+    ]
+    covered = torch.cat(covered).tolist() + list(range(14, 30))
     assert sorted(covered) == list(range(32))
-    singles, groups = vision_utils._packed_segment_plan(bounds, 0, torch.device("cpu"))
-    assert groups == () and len(singles) == 6
+    plan = vision_utils._segment_plan(bounds, 0)
+    assert plan.groups == () and len(plan.singles) == 6
+
+
+@pytest.mark.parametrize(
+    ("capability", "head_dim", "served"),
+    [((7, 5), 80, False), ((8, 0), 80, True), ((9, 0), 72, True), ((9, 0), 76, False)],
+)
+def test_packed_segment_batching_needs_the_flash_kernel(
+    monkeypatch, capability, head_dim, served
+):
+    monkeypatch.setattr(
+        torch.backends.cuda, "is_flash_attention_available", lambda: True
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index: capability)
+    assert vision_utils._flash_serves.__wrapped__(0, head_dim) is served
 
 
 def test_attend_packed_segments_matches_per_segment_calls():
@@ -237,17 +254,17 @@ def test_attend_packed_segments_matches_per_segment_calls():
 
 
 @pytest.mark.parametrize(
-    ("batch", "lengths", "calls"),
+    ("batch", "lengths", "calls", "contiguous"),
     [
-        (False, [3, 3, 3, 0, 3, 3, 3, 5], 8),
-        (True, [3, 3, 3, 0, 3, 3, 3, 5], 2),  # six 3s batched, the 5 alone
-        (True, [5, 7, 8, 7], 4),  # batching two 7s saves too few calls
-        (False, [300, 400], 2),  # two segments take Kimi-K3's loop
-        (False, [640, 700, 650], 3),  # so do long ones
+        (False, [3, 3, 3, 0, 3, 3, 3, 5], 8, False),  # SRT's loop
+        (True, [3, 3, 3, 0, 3, 3, 3, 5], 2, True),  # six 3s batched, the 5 alone
+        (True, [5, 7, 8, 7], 4, True),  # batching two 7s saves too few calls
+        (False, [300, 400], 2, True),  # up to four segments take Kimi-K3's loop
+        (False, [800] * 5, 5, True),  # so do long ones
     ],
 )
 def test_sdpa_packed_segments_keeps_the_layout_of_one_call_per_segment(
-    monkeypatch, batch, lengths, calls
+    monkeypatch, batch, lengths, calls, contiguous
 ):
     torch.manual_seed(0)
     bounds = (0, *itertools.accumulate(lengths))
@@ -273,9 +290,13 @@ def test_sdpa_packed_segments_keeps_the_layout_of_one_call_per_segment(
 
     monkeypatch.setattr(F, "scaled_dot_product_attention", recording_sdpa)
     monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: batch)
-    actual = vision_utils.sdpa_packed_segments(q, k, v, bounds, scale=0.3)
+    vision_utils.release_packed_segment_indices()
+    actual = vision_utils.sdpa_packed_segments(q, k, v, lengths, scale=0.3)
 
-    assert actual.is_contiguous() and len(seen) == calls
+    assert len(seen) == calls and actual.is_contiguous() == contiguous
+    # gather indices are built only for a batch that runs
+    batched = calls < sum(n > 0 for n in lengths)
+    assert (vision_utils._group_index.cache_info().currsize > 0) == batched
     for count, stride, scale in seen:
         assert scale == 0.3 and (count > 1 or stride == lone_strides)
     for (start, stop), want in zip(segments, expected):
