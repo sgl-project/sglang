@@ -608,7 +608,7 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
             not _is_npu
-            and x.is_cuda
+            and (x.is_cuda or x.device.type == "musa")
             and self._jit_group_size is not None
             and x.dtype in (torch.bfloat16, torch.float16)
         ):
