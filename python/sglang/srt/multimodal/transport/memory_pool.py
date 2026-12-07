@@ -21,6 +21,10 @@ _READY_POLL_INITIAL_SEC = 0.0005
 _READY_POLL_MAX_SEC = 0.05
 
 
+class InactivePoolLeaseError(RuntimeError):
+    """The requested pool generation is no longer active."""
+
+
 def get_mm_feature_consumer_count() -> int:
     """Number of scheduler ranks receiving one routed multimodal request."""
     parallel = get_parallel()
@@ -315,10 +319,6 @@ class StreamOrderedMmFeaturePool:
         self._recycle_thread.start()
 
     @property
-    def usable_size(self) -> int:
-        return self.memory_size - self.data_start
-
-    @property
     def active_lease_count(self) -> int:
         with self._lock:
             return len(self._occupied)
@@ -470,7 +470,7 @@ class StreamOrderedMmFeaturePool:
                 or lease.ready_byte_offset != ready_byte_offset
                 or lease.ack_byte_offset != ack_byte_offset
             ):
-                raise RuntimeError(
+                raise InactivePoolLeaseError(
                     f"Cannot cancel inactive {self.transport_name} pool lease "
                     f"(slot={slot}, generation={generation})"
                 )

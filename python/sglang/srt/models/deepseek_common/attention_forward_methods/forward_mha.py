@@ -29,13 +29,15 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_hip,
+    _is_mlu,
     _is_musa,
     _is_npu,
-    _use_aiter_gfx95,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.utils import BumpAllocator, next_power_of_2
+from sglang.srt.utils.aiter import use_aiter_gfx95
 
+_use_aiter_gfx95 = use_aiter_gfx95()
 if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
@@ -665,7 +667,7 @@ class DeepseekMHAForwardMixin:
         dst_dtype: torch.dtype,
         forward_batch: ForwardBatch,
     ):
-        if _is_cuda or _use_aiter_gfx95:
+        if _is_cuda or _use_aiter_gfx95 or _is_mlu:
             kv_a, k_pe = (
                 get_kv_layers()
                 .read(self.attn_mha.layer_id)
