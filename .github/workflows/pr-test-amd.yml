@@ -167,12 +167,16 @@ jobs:
 
   # A PR that changes docker/rocm.Dockerfile is tested on rocm10 images built
   # from that Dockerfile: the nightly image predates the change, so testing on
-  # it would pass while the next nightly image breaks. The tag is the
-  # Dockerfile's blob hash, so pushes that leave the Dockerfile alone reuse it.
+  # it would pass while the next nightly image breaks. The tag hashes the
+  # Dockerfile and the context file it copies into AITER, so pushes that leave
+  # both alone reuse the images.
   pr-image:
     needs: [call-gate]
     # PR runs only: pull_request, or a dispatch for a PR's head commit.
-    if: always() && (github.event_name == 'pull_request' || inputs.pr_head_sha) && needs.call-gate.outputs.opted-in != 'false'
+    if: |
+      always() && !cancelled() && needs.call-gate.result == 'success'
+      && (github.event_name == 'pull_request' || inputs.pr_head_sha)
+      && needs.call-gate.outputs.opted-in != 'false'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.detect.outputs.image }}
@@ -183,14 +187,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+          # The PR's base, not main's tip: main may have changed the Dockerfile since.
+          BASE: ${{ github.event.pull_request.base.sha }}
           ROCM_VERSION: ${{ inputs.rocm_version || 'rocm10' }}
           CUSTOM_IMAGE: ${{ inputs.amd_ci_image }}
           FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          CO_FILE: python/sglang/kernels/ops/attention/dsv4/asm/gfx950/mla_v4/mla_a8w8_qh64_qseqlen1_gqaratio64_nm.co
         run: |
-          blob() { gh api "repos/${GITHUB_REPOSITORY}/contents/docker/rocm.Dockerfile?ref=$1" --jq .sha; }
-          pr_blob=$(blob "$REF")
-          main_blob=$(blob main)
-          if [[ "$pr_blob" == "$main_blob" || -n "$CUSTOM_IMAGE" ]] \
+          api() { for i in 1 2 3; do gh api "$@" && return; sleep 10; done; return 1; }
+          blob() { api "repos/${GITHUB_REPOSITORY}/contents/$1?ref=$2" --jq .sha; }
+          # A dispatch for a PR head has no event base: use its merge base with main.
+          base=${BASE:-$(api "repos/${GITHUB_REPOSITORY}/compare/main...${REF}" --jq .merge_base_commit.sha)}
+          pr_blob=$(blob docker/rocm.Dockerfile "$REF")
+          base_blob=$(blob docker/rocm.Dockerfile "$base")
+          if [[ "$pr_blob" == "$base_blob" || -n "$CUSTOM_IMAGE" ]] \
              || [[ "$ROCM_VERSION" != "rocm10" && "$ROCM_VERSION" != "all" ]]; then
             echo "Testing on the nightly image (Dockerfile unchanged, custom image, or not rocm10)."
             exit 0
@@ -199,7 +209,8 @@ jobs:
             echo "::error::This fork PR changes docker/rocm.Dockerfile, and a fork PR cannot push the test image. A maintainer can run PR Test (AMD) by workflow_dispatch with pr_head_sha=${{ github.event.pull_request.head.sha }}."
             exit 1
           fi
-          image="rocm/sgl-dev:ci-dockerfile-${pr_blob:0:12}-rocm10"
+          key=$(echo "${pr_blob} $(blob "$CO_FILE" "$REF")" | sha256sum | cut -c1-12)
+          image="rocm/sgl-dev:ci-dockerfile-${key}-rocm10"
           echo "image=${image}" >> "$GITHUB_OUTPUT"
           if docker manifest inspect "${image}-mi30x" >/dev/null 2>&1 \
              && docker manifest inspect "${image}-mi35x" >/dev/null 2>&1; then
@@ -210,7 +221,7 @@ jobs:
 
   build-pr-image:
     needs: [pr-image]
-    if: always() && needs.pr-image.outputs.build == 'true'
+    if: always() && !cancelled() && needs.pr-image.outputs.build == 'true'
     runs-on: amd-docker-scale
     timeout-minutes: 300
     strategy:
@@ -242,7 +253,8 @@ jobs:
             --build-arg ENABLE_NIXL=1 \
             --build-arg SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 \
             --build-arg UBUNTU_MIRROR=https://archive.ubuntu.com \
-            -t "${IMAGE}"
+            -t "${IMAGE}" \
+            --no-cache
 
       - name: Login to Docker Hub (AMD)
         uses: docker/login-action@v3
