@@ -1,0 +1,478 @@
+---
+title: "Hopper & Blackwell Workstation (SM120) long-context agentic serving & memory guardrails"
+sidebarTitle: "Hopper & SM120 guardrails"
+description: "Production tuning rules, operator compatibility tables, and memory guardrails for long-context agentic serving on Hopper (H20/H200), datacenter Blackwell (B200/B300/GB300), and Blackwell Workstation (SM120) GPUs with SGLang."
+---
+
+Long-context agentic workloads — coding assistants, multi-turn tool loops, and repository-scale reasoning — stress KV-cache capacity, prefix-cache routing, and GPU/host memory headroom far harder than short single-turn chat. Under multi-hour traffic, a single misconfigured operator flag, allocator setting, or batch slot ratio can silently discard capacity or cause delayed out-of-memory failures.
+
+This guide distills seven source-verified production guardrails for running SGLang (`v0.5.23` and `main`) on NVIDIA Hopper (`H20`, `H200`), datacenter Blackwell (`B200`, `B300`, `GB300`), and Blackwell Workstation (`SM120`: `RTX PRO 6000`, `RTX PRO 6000D`, `RTX 5090`).
+
+## Hardware architecture matrix
+
+Before choosing attention, MoE, or KV-transfer backends, verify which compute capability and interconnect your nodes provide. Datacenter Blackwell (`sm_100` / `sm_103`) and workstation Blackwell (`sm_120`) share the Blackwell name but expose different Tensor Core instructions and interconnects.
+
+| Platform family | Example GPUs | Compute capability | Interconnect | Valid Sparse / Hybrid Attention (`fp8_e4m3` KV) | Valid NVFP4 MoE / GEMM backend | Valid intra-node MoE A2A |
+|---|---|---|---|---|---|---|
+| Hopper | H20, H200 | `sm_90` | NVLink 4 | `flashmla_sparse_q8` (prefill) + `flashmla_kv` (decode) | N/A (use FP8 / `deep_gemm`) | `none` (NCCL; recommended for steady-state DEP8), `deepep` |
+| Blackwell Datacenter | B200, B300, GB200, GB300 | `sm_100` / `sm_103` | NVLink 5 (`tcgen05` UMMA) | `trtllm` (DSA), `trtllm_mha` / `flashinfer` (GDN) | `flashinfer_trtllm`, `flashinfer_cutedsl` | `flashinfer_nvlink_one_sided`, `deepep`, `none` |
+| Blackwell Workstation | RTX PRO 6000, RTX PRO 6000D, RTX 5090 | `sm_120` | PCIe Gen5 x16 (no NVLink, no `tcgen05`) | `--attention-backend triton` (`QwenSparseAttnBackend` + GDN); `flashinfer_sparse_mla` (`GlmMoeDsa` `qk_rope_head_dim=64` only) | `flashinfer_cutlass`, `marlin`, `triton` | `none` (NCCL over PCIe only) |
+
+---
+
+## 1. Hopper sparse MLA prefill and KV pool expansion
+
+On Hopper (`H20` and `H200`, `sm_90`), models built on DeepSeek Sparse Attention (DSA) such as GLM-5.3 and DeepSeek-V3.2 can run native FP8 sparse prefill with `--dsa-prefill-backend flashmla_sparse_q8` over an `fp8_e4m3` (or `bfloat16`) KV cache, avoiding FP8-to-BF16 dequantization during long-context prefill.
+
+### Source-verified constraints for `flashmla_sparse_q8`
+
+Check four hard invariants enforced in `python/sglang/srt/layers/attention/dsa_backend.py`:
+
+1. **64-head WGMMA tile divisibility rule.** When the number of local query heads per attention-TP rank (`local_heads = num_q_heads // attn_tp`) is under `64`, SGLang pads queries to `64` and requires `64 % local_heads == 0` (so `local_heads` must be one of `1, 2, 4, 8, 16, 32`, or at least `64`). For a 64-head model, `attn_tp` in `{1, 2, 4, 8}` produces `{64, 32, 16, 8}` local heads and passes; a non-divisor layout such as `48` local heads raises `ValueError` at runtime.
+2. **Prefill-only restriction.** `--dsa-decode-backend flashmla_sparse_q8` raises `ValueError` at launch (`_validate_flashmla_sparse_q8_backend`). Pair `--dsa-prefill-backend flashmla_sparse_q8` with `--dsa-decode-backend flashmla_kv` for `--kv-cache-dtype fp8_e4m3`, or with `tilelang` / `fa3` for `bfloat16` KV cache. Do not combine `flashmla_sparse_q8` with `--enable-hisparse` or NoPE MLA models (`qk_rope_head_dim=0`) using `fp8_e4m3` KV.
+3. **`v0.5.23` vs `main` `--enable-mixed-chunk` compatibility.** In SGLang `v0.5.23`, `_validate_flashmla_sparse_q8_backend` rejects `--enable-mixed-chunk` at startup because the `q8` path runs on ragged extend batches only. On `main`, `_forward_flashmla_sparse_q8kv8` handles both `EXTEND` and `MIXED` batches, lifting that startup restriction.
+4. **Reclaim `+3.14 GiB/GPU` by disabling prefill CUDA graphs.** Breakable prefill CUDA graphs reserve roughly `3.14 GiB/GPU` of static HBM. For long-context chunked prefill (`--chunked-prefill-size >= 8192`), eager prefill has negligible launch overhead and returns `+3.14 GiB/GPU` directly to the KV cache and activation headroom.
+
+<Tabs>
+  <Tab title="SGLang main">
+```bash Hopper H200 TP8 launch command (main)
+python3 -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3 \
+  --trust-remote-code \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend flashmla_sparse_q8 \
+  --dsa-decode-backend flashmla_kv \
+  --moe-runner-backend deep_gemm \
+  --disable-prefill-cuda-graph \
+  --chunked-prefill-size 8192 \
+  --max-prefill-tokens 8192 \
+  --mem-fraction-static 0.86 \
+  --page-size 64 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Tab>
+  <Tab title="SGLang v0.5.23">
+```bash Hopper H200 TP8 launch command (v0.5.23)
+python3 -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3 \
+  --trust-remote-code \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend flashmla_sparse_q8 \
+  --dsa-decode-backend flashmla_kv \
+  --moe-runner-backend deep_gemm \
+  --cuda-graph-backend-prefill disabled \
+  --chunked-prefill-size 8192 \
+  --max-prefill-tokens 8192 \
+  --mem-fraction-static 0.86 \
+  --page-size 64 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Tab>
+</Tabs>
+
+---
+
+## 2. Intra-node Hopper DEP8 steady-state memory guardrail
+
+Running data-parallel attention with expert parallelism (`DEP8`: `tp=8`, `attn_dp=8`, `ep=8`) on an 8-GPU NVLink Hopper node multiplies aggregate KV cache capacity across independent DP ranks, but it also replicates attention projections, norms, and shared experts on every GPU (`+12.5 GiB/GPU` relative to `TP8` on ~700B FP8 MoE models).
+
+<Warning>
+  On intra-node Hopper `DEP8`, `--moe-a2a-backend deepep` reserves an additional `~2.36 GiB/GPU` (`2.53 GB`) symmetric NVSHMEM buffer in static HBM. Combining `deepep` with `--mem-fraction-static >= 0.88` under multi-hour long-context agentic load squeezes dynamic activation headroom below safe bounds and risks delayed CUDA OOM kills during bursty prefill or MoE All-to-All spikes.
+</Warning>
+
+Apply four guardrails for multi-hour steady-state Hopper `DEP8` stability:
+
+1. **Use NCCL All-to-All (`--moe-a2a-backend none`) intra-node.** Switching from `deepep` to `none` immediately reclaims `+2.36 GiB/GPU` (`2.53 GB`, or ~46K additional FP8 MLA KV tokens per rank on a 78-layer DSA model). If your workload specifically requires intra-node `deepep`, pin `NVSHMEM_REMOTE_TRANSPORT=none`, `NVSHMEM_IB_ENABLE_IBGDA=0`, and `NCCL_CUMEM_ENABLE=1` so NVSHMEM does not attempt remote RDMA initialization.
+2. **Enable `--enable-dp-lm-head`.** Sharding the vocabulary projection and active logits buffer across the 8 DP ranks saves roughly `1.73 GiB/GPU` of dynamic memory.
+3. **Cap `--mem-fraction-static` at `0.85` (or lower) and disable prefill CUDA graphs.** On 141 GiB H200 GPUs, `mem-fraction-static=0.85` plus `--moe-a2a-backend none`, `--enable-dp-lm-head`, and disabled prefill CUDA graphs preserves `>= 16.5 GiB/GPU` of effective dynamic headroom — comfortably above the `12.5 GiB/GPU` steady-state Hopper `DP+EP` floor.
+4. **Route sessions with consistent hashing across DP ranks.** Because each DP rank holds an independent Radix prefix tree, round-robin routing evicts and recomputes multi-turn agent prefixes. Place `sglang-router` with `--policy consistent_hashing --dp-aware --request-id-headers x-correlation-id` in front of the `DEP8` worker so every turn of a session lands on the same DP rank. See the [DP Attention and Router guide](/docs/advanced_features/dp_dpa_router_guide) for router deployment details.
+
+```bash Hopper H200 DEP8 steady-state server and consistent-hashing router (main)
+# 1) Launch the 8-GPU DEP8 worker (use --enable-dp-attention --data-parallel-size 8
+#    and --cuda-graph-backend-prefill disabled on v0.5.23)
+python3 -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3 \
+  --trust-remote-code \
+  --tensor-parallel-size 8 \
+  --attn-dp-size 8 \
+  --expert-parallel-size 8 \
+  --enable-dp-lm-head \
+  --moe-runner-backend deep_gemm \
+  --moe-a2a-backend none \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend flashmla_sparse_q8 \
+  --dsa-decode-backend flashmla_kv \
+  --disable-prefill-cuda-graph \
+  --mem-fraction-static 0.85 \
+  --max-running-requests 24 \
+  --cuda-graph-max-bs-decode 3 \
+  --chunked-prefill-size 8192 \
+  --max-prefill-tokens 8192 \
+  --page-size 64 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 2 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 3 \
+  --host 0.0.0.0 \
+  --port 30000
+
+# 2) Front the DEP8 worker with session-sticky consistent hashing
+python3 -m sglang_router.launch_router \
+  --worker-urls http://127.0.0.1:30000 \
+  --policy consistent_hashing \
+  --dp-aware \
+  --request-id-headers x-correlation-id \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+---
+
+## 3. DP-Attention slot alignment (`max-running-requests` vs `attn-dp-size`)
+
+When attention data parallelism is active (`--attn-dp-size > 1` on `main`, or `--enable-dp-attention --data-parallel-size > 1` on `v0.5.23`), SGLang computes per-rank request slots via integer floor division in `python/sglang/srt/model_executor/pool_configurator.py` (`max(1, max_running_requests // attn_dp_size)`) as well as `kv_cache_configurator.py`, `arg_groups/memory_hook.py`, and `arg_groups/moe_hook.py`.
+
+Misaligning `--max-running-requests` with `--attn-dp-size` and `--cuda-graph-max-bs-decode` triggers two silent regressions:
+
+1. **Silent slot truncation.** If `max_running_requests % attn_dp_size != 0`, SGLang silently drops `max_running_requests % attn_dp_size` global slots. For example, `--max-running-requests 20 --attn-dp-size 8` allocates `20 // 8 = 2` slots per rank (`16` total), quietly losing `4` concurrent requests.
+2. **Unreachable decode CUDA graphs.** If `(max_running_requests // attn_dp_size) < cuda_graph_max_bs_decode`, the engine spends startup time and static HBM capturing decode CUDA graphs up to `cuda_graph_max_bs_decode` that no DP rank can ever schedule.
+
+Always enforce both invariants on every DP-Attention worker:
+
+```text Slot alignment invariants
+max_running_requests % attn_dp_size == 0
+(max_running_requests // attn_dp_size) >= cuda_graph_max_bs_decode
+```
+
+| `attn_dp_size` | Target slots per rank (`cuda-graph-max-bs-decode`) | Minimum aligned `--max-running-requests` | Example misconfigured setting (avoid) |
+|---:|---:|---:|---|
+| 4 | 2 | `8` | `10` (truncates 2 slots; `10 // 4 = 2`) |
+| 4 | 4 | `16` | `12` with `cuda-graph-max-bs-decode 4` (`12 // 4 = 3 < 4`) |
+| 8 | 2 | `16` | `8` with `cuda-graph-max-bs-decode 2` (`8 // 8 = 1 < 2`) |
+| 8 | 3 | `24` | `20` (truncates 4 slots; `20 // 8 = 2`) |
+| 8 | 4 | `32` | `24` with `cuda-graph-max-bs-decode 4` (`24 // 8 = 3 < 4`) |
+| 8 | 8 | `64` | `48` with `cuda-graph-max-bs-decode 8` (`48 // 8 = 6 < 8`) |
+
+---
+
+## 4. Host DRAM proportional sizing for HiCache and direct I/O exclusions
+
+Hierarchical KV caching (`--enable-hierarchical-cache`) extends prefix reuse into host DRAM (L2) so multi-turn agent sessions survive GPU KV eviction. See [HiCache best practices](/docs/advanced_features/hicache_best_practices) for architecture overview; apply the following memory and flag guardrails in production.
+
+### Proportional per-GPU host DRAM budget
+
+`--hicache-size` specifies host KV capacity in **GB per GPU rank**, not per server. Multiply by the active worker GPU count on the node and include architecture-specific auxiliary host pools:
+
+- **DSA indexer host pool (`+23%` on 78-layer DSA models).** Models using DeepSeek Sparse Attention maintain a parallel host indexer pool alongside host KV. Setting `--hicache-size 120` on an 8-GPU node allocates `8 * 120 = 960 GB` of KV plus `~221 GB` of indexer storage (`~1,181 GB` total host RAM).
+- **Hybrid Mamba/GDN/KDA and Engram host pools.** Hybrid recurrent models allocate a second host pool for Mamba/GDN states (`sglang:hicache_host_mamba_used_states` vs `sglang:hicache_host_mamba_total_states`), and Engram models allocate host embedding caches. Count these pools inside the same server host DRAM envelope.
+- **Proportional sharing across colocated or partial-node jobs.** Size each worker's host DRAM budget proportionally to `worker_gpus_on_node / total_gpus_on_node`, leaving headroom for OS buffers and `~4.5 GiB/GPU` of Python/CUDA process RSS. Do not allocate host KV offload pools on 0-GPU router or frontend nodes.
+
+```text Host DRAM budget formula
+Total_Node_Host_KV_GB = N_worker_gpus * hicache_size_GB * (1 + alpha_indexer) + Host_Mamba_Engram_GB
+# Example: 8xH200 GLM-5.3 (alpha_indexer = 0.23), --hicache-size 120
+#   8 * 120 * 1.23 = 1,180.8 GB (fits cleanly inside a 1.5 TB host DRAM server)
+```
+
+### Direct I/O mutual exclusions and `write_back` TreeCore rule
+
+When using zero-copy direct DMA (`--hicache-io-backend direct --hicache-mem-layout page_first_direct`):
+
+- **Do not combine with `--enable-torch-symm-mem`.** Symmetric memory allocations conflict with direct host-device KV transfers.
+- **Do not combine with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.** CUDA VMM expandable segments break contiguous direct page transfers.
+- **Do not pass `--hicache-mem-layout page_first` with `direct`.** `page_first` requires `--hicache-io-backend kernel` (and `--enable-unified-memory` or `--hicache-mem-layout page_unified` also requires `kernel`, enforced in `python/sglang/srt/arg_groups/hicache_hook.py`).
+- **Do not combine `--enable-hierarchical-cache` with `--enable-unified-cache-external-linker`.** The two offload paths are mutually exclusive.
+- **Pin `SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python` under `--hicache-write-policy write_back`.** Multi-rank TP/PP workers can otherwise mix Rust and Python TreeCore digests and abort with `write_back duplicate-reclaim victims diverged across PP/TP ranks`.
+
+```bash HiCache direct I/O with write_back on a multi-GPU worker
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+python3 -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3 \
+  --trust-remote-code \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --kv-cache-dtype fp8_e4m3 \
+  --page-size 64 \
+  --enable-hierarchical-cache \
+  --hicache-size 120 \
+  --hicache-write-policy write_back \
+  --hicache-io-backend direct \
+  --hicache-mem-layout page_first_direct \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+---
+
+## 5. Multi-stage `PP=4` last-stage balancing and NVFP4 CuteDSL draft override
+
+On 78-layer MoE checkpoints quantized with experts-only NVFP4 (`--quantization modelopt_fp4`, such as `GLM-5.3-NVFP4` served across 4 pipeline stages on `B300` or `GB300`), default pipeline partitioning causes severe HBM imbalance on the last stage.
+
+### Balance Stage `PP-1` with `SGLANG_PP_LAYER_PARTITION`
+
+In `python/sglang/srt/distributed/utils.py`, `get_pp_indices` places the remainder layers onto the **last** `num_layers % pp_size` stages. For `78` layers and `pp_size = 4`:
+
+- **Default partition (`19, 19, 20, 20`):** Stage 3 (`pp_rank=3`) receives `20` transformer layers **plus** the unquantized `lm_head` (`~1.86 GB`) **plus** 100% of the unquantized BF16 1-layer NextN/MTP draft module (`~19.7 GB`). Because every PP stage must reserve the same KV capacity, Stage 3 bottlenecks the entire worker.
+- **Balanced partition (`SGLANG_PP_LAYER_PARTITION=20,20,20,18`):** Shifting two layers off Stage 3 offsets the `lm_head` and BF16 NextN draft footprint while preserving `20 + 20 + 20 + 18 = 78` layers. `get_pp_indices` automatically ignores `SGLANG_PP_LAYER_PARTITION` for `pp_size=1` singleton draft groups.
+
+### Override the speculative MoE runner under `flashinfer_cutedsl`
+
+When pairing `--quantization modelopt_fp4` and `--moe-runner-backend flashinfer_cutedsl` with EAGLE/NEXTN speculative decoding, the NextN draft layer typically retains unquantized BF16 MoE weights that crash on CuteDSL W4A4 kernels unless overridden:
+
+- Always pass `--speculative-moe-runner-backend flashinfer_trtllm` alongside `--moe-runner-backend flashinfer_cutedsl` when MTP/EAGLE is active.
+- On intra-node Blackwell (`sm_100`/`sm_103`) `DEP8` decode workers using `--moe-a2a-backend flashinfer_nvlink_one_sided` with MTP, also pass `--speculative-moe-a2a-backend none` (plus `NVSHMEM_REMOTE_TRANSPORT=none`, `NVSHMEM_IB_ENABLE_IBGDA=0`, `NCCL_CUMEM_ENABLE=1` for single-node workers).
+
+<Warning>
+  `check_pipeline_parallel_compat` in `python/sglang/srt/arg_groups/validation_hook.py` forbids combining `--pipeline-parallel-size > 1` with EAGLE/NEXTN/DSPARK/DFLASH speculative decoding on disaggregated `--disaggregation-mode decode` workers. Use `PP > 1` + MTP only on disaggregated `prefill` workers (or non-disaggregated workers where `SGLANG_ENABLE_PP_SPEC=1` applies without DP-Attention), and keep disaggregated `decode` workers at `PP=1`. See [Pipeline parallelism](/docs/advanced_features/pipeline_parallelism).
+</Warning>
+
+```bash Blackwell B300 PP=4 disaggregated prefill worker with balanced layer partition
+SGLANG_PP_LAYER_PARTITION=20,20,20,18 \
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+python3 -m sglang.launch_server \
+  --model-path nvidia/GLM-5.3-NVFP4 \
+  --trust-remote-code \
+  --disaggregation-mode prefill \
+  --disaggregation-transfer-backend mooncake \
+  --tensor-parallel-size 8 \
+  --pipeline-parallel-size 4 \
+  --expert-parallel-size 8 \
+  --quantization modelopt_fp4 \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend trtllm \
+  --dsa-decode-backend trtllm \
+  --moe-runner-backend flashinfer_cutedsl \
+  --fp4-gemm-backend flashinfer_cutedsl \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 2 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 3 \
+  --speculative-moe-runner-backend flashinfer_trtllm \
+  --disable-prefill-cuda-graph \
+  --disable-decode-cuda-graph \
+  --mem-fraction-static 0.86 \
+  --chunked-prefill-size 8192 \
+  --max-prefill-tokens 8192 \
+  --max-running-requests 16 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+---
+
+## 6. AWS EFA Mooncake KV transfer allocator rule (`MOONCAKE_PROTOCOL=efa`)
+
+When running disaggregated serving over AWS Elastic Fabric Adapter (EFA) with `--disaggregation-transfer-backend mooncake` and `MOONCAKE_PROTOCOL=efa`, `_validate_efa_allocator_compatibility` in `python/sglang/srt/disaggregation/mooncake/utils.py` raises `ValueError` at startup if any CUDA Virtual Memory Management (VMM) allocator is enabled, because the libfabric EFA provider cannot register or transfer CUDA VMM allocations.
+
+### Strict EFA allocator prohibitions
+
+- **Unset `expandable_segments`.** Neither `PYTORCH_CUDA_ALLOC_CONF` nor `PYTORCH_ALLOC_CONF` may contain `expandable_segments:True`.
+- **Unset `SGLANG_MOONCAKE_CUSTOM_MEM_POOL`.** Both `NVLINK` (including boolean `True`, which maps to `NVLINK`) and `BAREX` allocate CUDA VMM pools and fail startup validation under `MOONCAKE_PROTOCOL=efa`.
+
+### Recommended EFA Mooncake environment variables
+
+| Environment variable | Value under `MOONCAKE_PROTOCOL=efa` | Purpose |
+|---|---|---|
+| `MOONCAKE_PROTOCOL` | `efa` | Selects libfabric EFA transport for Mooncake KV transfer |
+| `FI_EFA_ENABLE_SHM_TRANSFER` | `0` | Avoids shared-memory transport contention across multi-rank EFA workers |
+| `MC_TCP_BIND_ADDRESS` | `<node-ip-or-hostname>` | Binds the Mooncake TCP bootstrap control plane explicitly to the node address |
+| `MC_ENABLE_DEST_DEVICE_AFFINITY` | `1` | Pins destination EFA rails to local GPU PCIe/NUMA affinity |
+| `MC_MS_FILTERS` | `<comma-separated-efa-devices>` | Restricts Mooncake discovery to active EFA interfaces |
+| `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT` | `3600` | Prevents handshake timeouts during cold model load or long-context bursts |
+| `SGLANG_DISAGGREGATION_WAITING_TIMEOUT` | `3600` | Prevents premature queue aborts during bursty disaggregated prefills |
+| `PYTORCH_CUDA_ALLOC_CONF` | *(omit `expandable_segments:True`)* | Required so PyTorch uses standard non-VMM allocations compatible with libfabric EFA |
+| `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` | *(unset)* | Prevents CUDA VMM `NVLINK`/`BAREX` custom pool registration failure under EFA |
+
+```bash Blackwell B300 DEP8 disaggregated decode worker over AWS EFA Mooncake
+unset PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF SGLANG_MOONCAKE_CUSTOM_MEM_POOL
+MOONCAKE_PROTOCOL=efa \
+FI_EFA_ENABLE_SHM_TRANSFER=0 \
+MC_TCP_BIND_ADDRESS="<node-ip-or-hostname>" \
+MC_ENABLE_DEST_DEVICE_AFFINITY=1 \
+NVSHMEM_REMOTE_TRANSPORT=none \
+NVSHMEM_IB_ENABLE_IBGDA=0 \
+NCCL_CUMEM_ENABLE=1 \
+SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3600 \
+SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3600 \
+python3 -m sglang.launch_server \
+  --model-path nvidia/GLM-5.3-NVFP4 \
+  --trust-remote-code \
+  --disaggregation-mode decode \
+  --disaggregation-transfer-backend mooncake \
+  --tensor-parallel-size 8 \
+  --attn-dp-size 8 \
+  --expert-parallel-size 8 \
+  --enable-dp-lm-head \
+  --quantization modelopt_fp4 \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend trtllm \
+  --dsa-decode-backend trtllm \
+  --moe-runner-backend flashinfer_trtllm \
+  --fp4-gemm-backend flashinfer_cutedsl \
+  --moe-a2a-backend flashinfer_nvlink_one_sided \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 2 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 3 \
+  --speculative-moe-a2a-backend none \
+  --disable-prefill-cuda-graph \
+  --disable-radix-cache \
+  --mem-fraction-static 0.88 \
+  --max-running-requests 32 \
+  --cuda-graph-max-bs-decode 4 \
+  --chunked-prefill-size 64 \
+  --host 0.0.0.0 \
+  --port 30100
+```
+
+See [PD disaggregation](/docs/advanced_features/pd_disaggregation) for full prefill/decode router integration.
+
+---
+
+## 7. Blackwell Workstation (`SM120`) operator selection and host RAM guardrails
+
+Blackwell workstation and GeForce GPUs (`RTX PRO 6000` / `RTX PRO 6000D` 96 GiB GDDR7 and `RTX 5090` 32 GiB GDDR7) report compute capability `(12, 0)` (`sm_120`) and connect over **PCIe Gen5 x16** (~`64 GB/s` unidirectional) without NVLink. Unlike datacenter `SM100`/`SM103` (`B200`/`B300`), `SM120` lacks `tcgen05` UMMA Tensor Core instructions, and unlike Hopper `SM90`, it lacks Hopper WGMMA `flash_mla` / `FA3` kernels.
+
+### Source-verified `SM120` operator rules
+
+Copying datacenter `B200`/`B300` or `H200` recipes directly onto `SM120` causes immediate startup or kernel failures. Follow these exact substitutions verified in `python/sglang/srt/arg_groups/overrides.py` and `python/sglang/srt/arg_groups/attention_hook.py`:
+
+| Subsystem | Use on `SM120` | Never use on `SM120` | Reason |
+|---|---|---|---|
+| NVFP4 MoE (`modelopt_fp4`) | `--moe-runner-backend flashinfer_cutlass` (or `marlin` / `triton`) | `flashinfer_trtllm`, `flashinfer_trtllm_routed`, `flashinfer_cutedsl`, `flashinfer_megamoe` | `trtllm-gen` and CuteDSL MoE kernels require `SM100` `tcgen05` (`overrides.py` auto-selects `flashinfer_cutlass` on `SM120`) |
+| NVFP4 GEMM | `--fp4-gemm-backend flashinfer_cutlass` (or `marlin`) | `flashinfer_cutedsl`, `flashinfer_trtllm` | `SM100` `tcgen05` block-scaled GEMM instructions are absent on `SM120` |
+| QSA + Hybrid GDN (`Qwen3.8-Flash-Next`) | `--attention-backend triton` (`QwenSparseAttnBackend`), `--qsa-indexer-dtype auto` (`bfloat16`), `--no-ple-offload-embedding`, `--max-mamba-cache-size` | `--prefill-attention-backend trtllm_mha` (with `fp8_e4m3`), `--qsa-indexer-dtype fp8_e4m3` | `qwen4_exp.py` restricts `fp8_e4m3` QSA indexer to `SM90`/`SM100`; omitting `--max-mamba-cache-size` reserves `47.4%` (`0.9 / 1.9`) of free GDDR7 for Mamba slots |
+| GLM DSA Sparse MLA (`GlmMoeDsaForCausalLM` only) | `--dsa-prefill-backend flashinfer_sparse_mla` (or `triton_sparse_mla`) `--dsa-decode-backend flashinfer_sparse_mla` + `SGLANG_OPT_USE_TILELANG_INDEXER=1` (non-MTP on stock `deep_gemm`) | `trtllm`, `flashmla_kv`, `flashmla_sparse_q8`, or `Glm5Next` (`qk_rope_head_dim=0`) with `fp8_e4m3` DSA | `flash_mla_sm120.py` restricts `flashinfer_sparse_mla` strictly to `GlmMoeDsaForCausalLM` (`qk_rope_head_dim=64`) and raises `ValueError` on `Glm5Next` (`GLM-5.3-Flash`) and `DeepSeek-V3.2` |
+| Dense MHA with `fp8_e4m3` KV | `--attention-backend flashinfer` or `triton` | `--prefill-attention-backend trtllm_mha`, `fa3`, `flashmla`, `trtllm_mla`, `cutedsl_mla` | `attention_hook.py` raises `ValueError: TRTLLM FMHAv2 prefill on SM120 does not support fp8_e4m3 KV cache or skip-softmax` |
+| MoE All-to-All | `--moe-a2a-backend none` (standard NCCL/PCIe) | `flashinfer_nvlink_one_sided`, `deepep`, `flashinfer_megamoe` | Requires NVLink fabric or RDMA IBGDA unavailable on PCIe-only `SM120` workstations |
+
+### Single-socket workstation host RAM ceiling (`96–128 GiB` hosts)
+
+Multi-GPU `SM120` workstations often pair `2–4` GPUs (`64–384 GiB` total GDDR7) with only `96–128 GiB` of host DRAM (for example, `~106.9 GiB` usable memory on a single-socket host). Copying datacenter HiCache values (`--hicache-size 100`), host PLE embedding offload (`47.7 GiB/rank` on `Qwen3.8-Flash-Next`), or attempting to fit a `377 GiB` 744B NVFP4 checkpoint onto `4x 96 GiB = 384 GiB` (`322.6 GiB` static pool at `--mem-fraction-static 0.84`) triggers immediate host or device OOM.
+
+Keep estimated total host RAM strictly below **80%** of installed host memory (at most `85 GiB` on a `107 GiB` host; note `--hicache-size` allocates in binary `GiB`):
+
+```text Workstation host RAM guardrail
+Est_Host_RAM_GiB = 10.0 (OS + client) + 4.5 * N_GPU (worker RSS) + N_GPU * hicache_size_GiB * (1 + alpha_indexer)
+Requirement: Est_Host_RAM_GiB < 0.80 * Installed_Host_RAM_GiB
+```
+
+- **4x RTX PRO 6000 (384 GiB GDDR7) on a 107 GiB host (`85 GiB` ceiling):** OS + 4 worker processes consume `~28 GiB`, leaving at most `57 GiB` for HiCache (`<= 12–14 GiB/GPU` non-DSA, `~76.0 GiB` total at `--hicache-size 12`). Models with `~126 GiB` NVFP4 weights (such as `Qwen3.8-Flash-Next-NVFP4`) fit with generous KV headroom when `--no-ple-offload-embedding` shards the `47.7 GiB` PLE table 4-ways in GDDR7 (`11.9 GiB/GPU`) and `--max-mamba-cache-size` prevents SGLang's `0.9` Mamba ratio fallback from carving out `47.4%` of remaining GDDR7. Full `~377 GiB` 744B NVFP4 checkpoints (`GLM-5.3-NVFP4`) require an **8x 96 GiB (`768 GiB`)** workstation (`TP8`).
+- **2x RTX 5090 (64 GiB GDDR7) on a 107 GiB host (`85 GiB` ceiling):** OS + 2 worker processes consume `~19 GiB`, leaving up to `66 GiB` for HiCache (`<= 26 GiB/GPU` with `+23%` DSA indexer, or `<= 32 GiB/GPU` non-DSA).
+
+<Tabs>
+  <Tab title="4x RTX PRO 6000 (384 GiB) — Qwen3.8-Flash-Next NVFP4">
+```bash Blackwell Workstation SM120 (4x RTX PRO 6000 96 GiB) DEP4 launch command
+python3 -m sglang.launch_server \
+  --model-path RadixArk/Qwen3.8-Flash-Next-NVFP4 \
+  --trust-remote-code \
+  --tensor-parallel-size 4 \
+  --attn-dp-size 4 \
+  --expert-parallel-size 4 \
+  --enable-dp-lm-head \
+  --quantization modelopt_fp4 \
+  --kv-cache-dtype fp8_e4m3 \
+  --moe-runner-backend flashinfer_cutlass \
+  --fp4-gemm-backend flashinfer_cutlass \
+  --moe-a2a-backend none \
+  --attention-backend triton \
+  --mamba-ssm-dtype bfloat16 \
+  --mamba-radix-cache-strategy extra_buffer_lazy \
+  --max-mamba-cache-size 128 \
+  --enable-linear-replayssm-spec \
+  --no-ple-offload-embedding \
+  --speculative-algorithm NEXTN \
+  --speculative-num-steps 1 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 2 \
+  --disable-prefill-cuda-graph \
+  --mem-fraction-static 0.84 \
+  --chunked-prefill-size 8192 \
+  --max-prefill-tokens 8192 \
+  --max-running-requests 32 \
+  --cuda-graph-max-bs-decode 8 \
+  --enable-hierarchical-cache \
+  --hicache-size 12 \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  --page-size 64 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Tab>
+  <Tab title="8x RTX PRO 6000 (768 GiB) — GLM-5.3 NVFP4">
+```bash Blackwell Workstation SM120 (8x RTX PRO 6000 96 GiB) TP8 launch command
+SGLANG_OPT_USE_TILELANG_INDEXER=1 \
+SGLANG_FP8_PAGED_MQA_LOGITS_TORCH=1 \
+python3 -m sglang.launch_server \
+  --model-path nvidia/GLM-5.3-NVFP4 \
+  --trust-remote-code \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --quantization modelopt_fp4 \
+  --kv-cache-dtype fp8_e4m3 \
+  --moe-runner-backend flashinfer_cutlass \
+  --fp4-gemm-backend flashinfer_cutlass \
+  --moe-a2a-backend none \
+  --dsa-prefill-backend flashinfer_sparse_mla \
+  --dsa-decode-backend flashinfer_sparse_mla \
+  --disable-prefill-cuda-graph \
+  --mem-fraction-static 0.84 \
+  --chunked-prefill-size 8192 \
+  --max-prefill-tokens 8192 \
+  --max-running-requests 16 \
+  --cuda-graph-max-bs-decode 16 \
+  --page-size 64 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Tab>
+</Tabs>
+
+---
+
+## 8. Pre-flight verification checklist
+
+Use this table to audit production launch scripts before rolling out long-context agentic traffic:
+
+| # | Guardrail | Pass condition | Primary SGLang reference |
+|---|---|---|---|
+| 1 | Hopper `flashmla_sparse_q8` | `64 % (num_q_heads // attn_tp) == 0` when `< 64`; decode uses `flashmla_kv` / `tilelang` / `fa3`; prefill CUDA graph disabled (`+3.14 GiB/GPU`) | `python/sglang/srt/layers/attention/dsa_backend.py` |
+| 2 | Hopper intra-node `DEP8` memory | `--moe-a2a-backend none` (`+2.36 GiB/GPU`), `--enable-dp-lm-head`, `--mem-fraction-static <= 0.85`, `sglang-router --policy consistent_hashing --dp-aware` | [DP Attention & Router guide](/docs/advanced_features/dp_dpa_router_guide) |
+| 3 | DP-Attention slot alignment | `max_running_requests % attn_dp_size == 0` and `(max_running_requests // attn_dp_size) >= cuda_graph_max_bs_decode` | `python/sglang/srt/model_executor/pool_configurator.py` |
+| 4 | HiCache host DRAM & direct I/O | Per-node `N_gpu * hicache_size * (1 + alpha_indexer) + mamba/engram` within proportional DRAM cap; `direct` + `page_first_direct` omits `--enable-torch-symm-mem` and `expandable_segments:True`; `write_back` sets `SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python` | `python/sglang/srt/arg_groups/hicache_hook.py` |
+| 5 | `PP=4` balance & CuteDSL draft | `SGLANG_PP_LAYER_PARTITION=20,20,20,18` on 78-layer models; `--speculative-moe-runner-backend flashinfer_trtllm` under `flashinfer_cutedsl` + MTP; `PP=1` on disagg `decode` with MTP | `python/sglang/srt/distributed/utils.py`, `arg_groups/validation_hook.py` |
+| 6 | AWS EFA Mooncake allocator | Under `MOONCAKE_PROTOCOL=efa`, omit `expandable_segments:True` and unset `SGLANG_MOONCAKE_CUSTOM_MEM_POOL`; set `FI_EFA_ENABLE_SHM_TRANSFER=0` and `MC_TCP_BIND_ADDRESS` | `python/sglang/srt/disaggregation/mooncake/utils.py` |
+| 7 | `SM120` workstation operators & RAM | `flashinfer_cutlass` (MoE + FP4 GEMM), `--attention-backend triton` (`QwenSparseAttnBackend` + `--no-ple-offload-embedding` + `--max-mamba-cache-size`) or `flashinfer_sparse_mla` (`GlmMoeDsa` `qk_rope_head_dim=64` only), no `trtllm_mha` prefill with `fp8_e4m3`, `--moe-a2a-backend none`, total host RAM `< 80%` | `python/sglang/srt/arg_groups/overrides.py`, `arg_groups/attention_hook.py` |
+
+## Related documentation
+
+- [GLM-5.3 Cookbook](/cookbook/autoregressive/GLM/GLM-5.3)
+- [DeepSeek-V3.2 Cookbook](/cookbook/autoregressive/DeepSeek/DeepSeek-V3_2)
+- [HiCache Best Practices](/docs/advanced_features/hicache_best_practices)
+- [DP Attention and Router Guide](/docs/advanced_features/dp_dpa_router_guide)
+- [PD Disaggregation](/docs/advanced_features/pd_disaggregation)
+- [Pipeline Parallelism](/docs/advanced_features/pipeline_parallelism)
+- [Attention Backends](/docs/advanced_features/attention_backend)
+- [Speculative Decoding](/docs/advanced_features/speculative_decoding)

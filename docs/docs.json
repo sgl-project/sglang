@@ -1832,6 +1832,12 @@
                   "cookbook/base/benchmarks/autoregressive_model_benchmark",
                   "cookbook/base/benchmarks/diffusion_model_benchmark"
                 ]
+              },
+              {
+                "group": "Production Guides",
+                "pages": [
+                  "cookbook/base/guides/hopper-sm120-agentic-guardrails"
+                ]
               }
             ]
           }
