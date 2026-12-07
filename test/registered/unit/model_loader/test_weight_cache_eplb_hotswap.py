@@ -67,6 +67,9 @@ from sglang.srt.weight_cache.vmm_layout import (
     plan_vmm_pack,
     plan_vmm_pack_pinned,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 CPU = torch.device("cpu")
 
@@ -844,8 +847,8 @@ class TestDaemonEndToEndEp2RebalanceAndPoolReuse(unittest.TestCase):
                 t.join(timeout=5.0)
 
 
-class TestPhase2AuditR1Regressions(unittest.TestCase):
-    """Targeted regression tests for every P0/P1 finding from Phase 2 GPT R1 audit."""
+class TestEplbEdgeCasesAndSafety(unittest.TestCase):
+    """Regression tests for dynamic EPLB edge cases, OOM safety, and Warm Standby."""
 
     def test_asymmetric_rank0_only_swap_preserves_kv_uniformly_and_skips_rank1_alloc(
         self,
@@ -1091,7 +1094,7 @@ class TestPhase2AuditR1Regressions(unittest.TestCase):
         self.assertEqual(released, ["H0"])
 
     def test_ep2_pre_p2p_buffer_oom_fails_both_ranks_without_entering_p2p(self):
-        """R2 P0-3: If rank 0 OOMs during prepare_eplb_exchange_buffers, Pre-P2P
+        """If rank 0 OOMs during prepare_eplb_exchange_buffers, Pre-P2P
         Gloo vote aborts both ranks cleanly and exchange_fn is NEVER entered."""
         old_rows = [[0, 1, 2, 3], [0, 1, 2, 3]]
         new_rows = [[0, 1, 2, 3], [2, 0, 3, 1]]
@@ -1247,7 +1250,7 @@ class TestPhase2AuditR1Regressions(unittest.TestCase):
     def test_warm_standby_attestation_validates_new_ep2_expert_map_and_rejects_old(
         self,
     ):
-        """R2 P0-4: update_attestation_for_eplb updates expert_map facts so a
+        """update_attestation_for_eplb updates expert_map facts so a
         cold-start Warm Standby reader passes with new_rows and rejects old_rows."""
         from sglang.srt.eplb.expert_location import (
             ExpertLocationMetadata,
@@ -1373,7 +1376,7 @@ class TestPhase2AuditR1Regressions(unittest.TestCase):
                 )
 
     def test_recorder_reset_invoked_before_adopt_and_single_expert_fp8_detected(self):
-        """R2 P1-4 (recorder.reset() called before adopt) + P0-6 (1-local-expert FP8)."""
+        """Verifies recorder.reset() runs before adopt and 1-local-expert FP8 is detected."""
         from sglang.srt.weight_cache.hotswap import validate_post_hotswap
 
         events: list[str] = []
