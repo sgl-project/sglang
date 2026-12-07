@@ -34,7 +34,7 @@ no sliding window, no logit cap, decoder-only attention. Enable it with
 import functools
 import importlib.util
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import msgspec
 import torch
@@ -42,6 +42,7 @@ import torch
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     update_trtllm_mha_graph_metadata,
 )
+from sglang.srt.arg_groups.model_override_base import attention_backends_of
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -62,12 +63,14 @@ _DECODE_GROUPS = (4, 6, 7, 8)
 
 
 def uses_zenmargin_pool(server_args) -> bool:
-    """True when the KV pool holds ZenMargin records (the backend serves both phases)."""
-    return "zenmargin" in (
-        server_args.attention_backend,
-        server_args.prefill_attention_backend,
-        server_args.decode_attention_backend,
-    )
+    """True when the KV pool holds ZenMargin records. The arg post-process allows the backend only for
+    both phases; a mix reaching here would build a pool the other backend misreads, so it is an error."""
+    phases = attention_backends_of(server_args)
+    if "zenmargin" in phases and phases != ("zenmargin", "zenmargin"):
+        raise ValueError(
+            f"zenmargin must serve both prefill and decode, got (prefill, decode) = {phases}"
+        )
+    return phases == ("zenmargin", "zenmargin")
 
 
 @functools.cache
@@ -135,7 +138,6 @@ class ZenMarginAttnBackend(AttentionBackend):
         self.delta = envs.SGLANG_ZENMARGIN_DELTA.get()
         self.hadamard = True
 
-
         self.calibrate_out = envs.SGLANG_ZENMARGIN_CALIBRATE.get()
         self.scales = {}
         if self.calibrate_out:
@@ -157,7 +159,9 @@ class ZenMarginAttnBackend(AttentionBackend):
                     gv.to(self.device).float().contiguous(),
                     mu.to(self.device).float().contiguous(),
                 )
-            logger.info(f"ZenMargin scales loaded from {path} ({len(self.scales)} layers)")
+            logger.info(
+                f"ZenMargin scales loaded from {path} ({len(self.scales)} layers)"
+            )
         self.forward_metadata = None
 
     # ------------------------------------------------------------------ metadata
@@ -182,15 +186,23 @@ class ZenMarginAttnBackend(AttentionBackend):
         max_pages = -(-max_kv // _PAGE)
         req_idx = forward_batch.req_pool_indices
         cols = torch.arange(max_pages, device=self.device) * _PAGE
-        page_table = (self.req_to_token[req_idx[:, None], cols[None, :]] // _PAGE).to(torch.int32)
+        page_table = (self.req_to_token[req_idx[:, None], cols[None, :]] // _PAGE).to(
+            torch.int32
+        )
         kv_lens = forward_batch.seq_lens.to(torch.int32)
         if mode.is_decode_or_idle():
             jobs = self._zp.decode_jobs(kv_lens, page_table)
         else:
             jobs = self._zp.extend_jobs(prefix, new, page_table)
         self.forward_metadata = ZenMarginMetadata(
-            kv_lens=kv_lens, page_table=page_table, req_idx=req_idx,
-            max_kv=max_kv, jobs=jobs, prefix=prefix, new=new, indptr=indptr,
+            kv_lens=kv_lens,
+            page_table=page_table,
+            req_idx=req_idx,
+            max_kv=max_kv,
+            jobs=jobs,
+            prefix=prefix,
+            new=new,
+            indptr=indptr,
         )
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
@@ -198,12 +210,18 @@ class ZenMarginAttnBackend(AttentionBackend):
         self.max_num_pages = -(-self.max_kv_len // _PAGE)
         self.decode_graph_buffers = {
             "kv_lens": torch.ones(max_bs, dtype=torch.int32, device=self.device),
-            "cu_seqlens_k": torch.zeros(max_bs + 1, dtype=torch.int32, device=self.device),
-            "page_table": torch.zeros(max_bs, self.max_num_pages, dtype=torch.int32, device=self.device),
+            "cu_seqlens_k": torch.zeros(
+                max_bs + 1, dtype=torch.int32, device=self.device
+            ),
+            "page_table": torch.zeros(
+                max_bs, self.max_num_pages, dtype=torch.int32, device=self.device
+            ),
             "jobs": torch.zeros(max_bs, 6, dtype=torch.int32, device=self.device),
         }
 
-    def init_forward_metadata_out_graph(self, forward_batch: ForwardBatch, in_capture: bool = False):
+    def init_forward_metadata_out_graph(
+        self, forward_batch: ForwardBatch, in_capture: bool = False
+    ):
         assert forward_batch.forward_mode.is_decode_or_idle(), (
             f"zenmargin: CUDA graphs cover decode only, got {forward_batch.forward_mode}"
         )
@@ -211,8 +229,10 @@ class ZenMarginAttnBackend(AttentionBackend):
         buf = self.decode_graph_buffers
         # the split count of the decode kernel follows max_kv, so it is fixed for the graph
         self.forward_metadata = ZenMarginMetadata(
-            kv_lens=buf["kv_lens"][:bs], page_table=buf["page_table"][:bs],
-            req_idx=forward_batch.req_pool_indices[:bs], max_kv=self.max_kv_len,
+            kv_lens=buf["kv_lens"][:bs],
+            page_table=buf["page_table"][:bs],
+            req_idx=forward_batch.req_pool_indices[:bs],
+            max_kv=self.max_kv_len,
             jobs=buf["jobs"][:bs],
         )
 
@@ -240,9 +260,13 @@ class ZenMarginAttnBackend(AttentionBackend):
     # ------------------------------------------------------------------ helpers
     def _check_layer(self, layer: RadixAttention):
         if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
-            raise ValueError("The zenmargin attention backend does not support sliding window.")
+            raise ValueError(
+                "The zenmargin attention backend does not support sliding window."
+            )
         if layer.logit_cap > 0:
-            raise ValueError("The zenmargin attention backend does not support logit cap.")
+            raise ValueError(
+                "The zenmargin attention backend does not support logit cap."
+            )
 
     def _records(self, layer_id: int):
         k_buf, v_buf = self.token_to_kv_pool.get_kv_buffer(layer_id)
@@ -254,8 +278,15 @@ class ZenMarginAttnBackend(AttentionBackend):
         rec1, rec2 = self._records(layer.layer_id)
         H = self.num_kv_heads
         self._zp.append_kv(
-            k.view(-1, H, _HEAD_DIM), v.view(-1, H, _HEAD_DIM), self.forward_metadata.jobs,
-            rec1, rec2, gk, gv, mu, hadamard=self.hadamard,
+            k.view(-1, H, _HEAD_DIM),
+            v.view(-1, H, _HEAD_DIM),
+            self.forward_metadata.jobs,
+            rec1,
+            rec2,
+            gk,
+            gv,
+            mu,
+            hadamard=self.hadamard,
         )
 
     # ------------------------------------------------------------------ calibration
@@ -270,8 +301,13 @@ class ZenMarginAttnBackend(AttentionBackend):
             s, e = md.indptr[b], md.indptr[b + 1]
             if e == s:
                 continue
-            assert md.prefix[b] == 0, "calibration mode needs whole prompts (--disable-radix-cache, no chunking)"
-            kk, vv = k[s:e].transpose(0, 1).contiguous(), v[s:e].transpose(0, 1).contiguous()
+            assert md.prefix[b] == 0, (
+                "calibration mode needs whole prompts (--disable-radix-cache, no chunking)"
+            )
+            kk, vv = (
+                k[s:e].transpose(0, 1).contiguous(),
+                v[s:e].transpose(0, 1).contiguous(),
+            )
             if e - s >= 1024:
                 gk, gv, mu = self._zp.calibrate(kk, vv, hadamard=self.hadamard)
                 cur = self.calib.get(layer.layer_id)
@@ -283,8 +319,12 @@ class ZenMarginAttnBackend(AttentionBackend):
                     cur[2] = cur[2] + mu
                     cur[3] += 1
             o = torch.nn.functional.scaled_dot_product_attention(
-                q[s:e].transpose(0, 1).unsqueeze(0), kk.unsqueeze(0), vv.unsqueeze(0),
-                is_causal=True, scale=layer.scaling, enable_gqa=True,
+                q[s:e].transpose(0, 1).unsqueeze(0),
+                kk.unsqueeze(0),
+                vv.unsqueeze(0),
+                is_causal=True,
+                scale=layer.scaling,
+                enable_gqa=True,
             )
             out[s:e] = o[0].transpose(0, 1)
         if layer.layer_id == max(self.calib.keys(), default=-1):
@@ -294,13 +334,28 @@ class ZenMarginAttnBackend(AttentionBackend):
                 for lid, (gk, gv, mu, n) in self.calib.items()
             }
             n_prompts = min(c[3] for c in self.calib.values())
-            torch.save({"layers": layers, "headroom": headroom, "prompts": n_prompts, "hadamard": self.hadamard},
-                       self.calibrate_out)
+            torch.save(
+                {
+                    "layers": layers,
+                    "headroom": headroom,
+                    "prompts": n_prompts,
+                    "hadamard": self.hadamard,
+                },
+                self.calibrate_out,
+            )
         return out.view(-1, H * G * _HEAD_DIM)
 
     # ------------------------------------------------------------------ forward
-    def forward_extend(self, q, k, v, layer: RadixAttention, forward_batch: ForwardBatch,
-                       save_kv_cache: bool = True, **kwargs):
+    def forward_extend(
+        self,
+        q,
+        k,
+        v,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ):
         self._check_layer(layer)
         if self.calibrate_out:
             return self._calibrate_extend(q, k, v, layer)
@@ -310,13 +365,30 @@ class ZenMarginAttnBackend(AttentionBackend):
         gk, gv, _ = self.scales[layer.layer_id]
         rec1, rec2 = self._records(layer.layer_id)
         o = self._zp.prefill_paged(
-            q.view(-1, self.num_q_heads, _HEAD_DIM), md.indptr, md.prefix, md.page_table,
-            rec1, rec2, gk, gv, sm_scale=layer.scaling, delta=self.delta, hadamard=self.hadamard,
+            q.view(-1, self.num_q_heads, _HEAD_DIM),
+            md.indptr,
+            md.prefix,
+            md.page_table,
+            rec1,
+            rec2,
+            gk,
+            gv,
+            sm_scale=layer.scaling,
+            delta=self.delta,
+            hadamard=self.hadamard,
         )
         return o.view(-1, self.num_q_heads * _HEAD_DIM)
 
-    def forward_decode(self, q, k, v, layer: RadixAttention, forward_batch: ForwardBatch,
-                       save_kv_cache: bool = True, **kwargs):
+    def forward_decode(
+        self,
+        q,
+        k,
+        v,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ):
         self._check_layer(layer)
         if self.calibrate_out:
             return torch.zeros_like(q).view(-1, self.num_q_heads * _HEAD_DIM)
@@ -326,7 +398,16 @@ class ZenMarginAttnBackend(AttentionBackend):
         gk, gv, _ = self.scales[layer.layer_id]
         rec1, rec2 = self._records(layer.layer_id)
         o = self._zp.decode_paged(
-            q.view(-1, self.num_q_heads, _HEAD_DIM).contiguous(), md.kv_lens, md.page_table, md.max_kv,
-            rec1, rec2, gk, gv, sm_scale=layer.scaling, delta=self.delta, hadamard=self.hadamard,
+            q.view(-1, self.num_q_heads, _HEAD_DIM).contiguous(),
+            md.kv_lens,
+            md.page_table,
+            md.max_kv,
+            rec1,
+            rec2,
+            gk,
+            gv,
+            sm_scale=layer.scaling,
+            delta=self.delta,
+            hadamard=self.hadamard,
         )
         return o.view(-1, self.num_q_heads * _HEAD_DIM)

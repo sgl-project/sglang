@@ -1462,11 +1462,15 @@ def _mla_backend_page_constraints(view: Any) -> dict:
                 f"HPC-Ops attention only supports a page_size of 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
-    if (
-        view.attention_backend == "zenmargin"
-        or view.decode_attention_backend == "zenmargin"
-        or view.prefill_attention_backend == "zenmargin"
-    ):
+    zenmargin_phases = attention_backends_of(view)
+    if "zenmargin" in zenmargin_phases:
+        # The KV pool then holds packed two-limb NVFP4 records that no other backend can read.
+        if zenmargin_phases != ("zenmargin", "zenmargin"):
+            raise ValueError(
+                "ZenMargin attention must serve both prefill and decode (--attention-backend zenmargin): "
+                "its KV cache holds packed two-limb NVFP4 records that other backends cannot read; got "
+                f"prefill={zenmargin_phases[0]!r}, decode={zenmargin_phases[1]!r}."
+            )
         if page_size != 64:
             logger.warning(
                 f"ZenMargin attention stores one 64-token stage per page, changing page_size from {page_size} to 64."
