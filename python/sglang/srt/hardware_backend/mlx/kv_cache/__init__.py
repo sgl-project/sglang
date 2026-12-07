@@ -34,14 +34,17 @@ from sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state import (
 )
 from sglang.srt.hardware_backend.mlx.kv_cache.layout import MlxModelCacheLayout
 from sglang.srt.hardware_backend.mlx.kv_cache.model_patching import (
+    collect_unwrapped_parameters,
     find_attention_layers,
     get_num_layers,
     patch_model_attention,
+    unpatch_model_attention,
 )
 
 __all__ = [
     "BatchedDecodeContext",
     "clear_context",
+    "collect_unwrapped_parameters",
     "AttentionOffsetCache",
     "ContiguousAttentionKVCache",
     "find_attention_layers",
@@ -64,6 +67,7 @@ __all__ = [
     "patch_model_attention",
     "PoolBackedAttentionKVCache",
     "set_context",
+    "unpatch_model_attention",
     "uses_sliding_window_attention",
     "WindowedAttentionKVCache",
 ]

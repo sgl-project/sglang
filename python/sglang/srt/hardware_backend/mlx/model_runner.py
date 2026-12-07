@@ -23,12 +23,15 @@ GPU execution.  The lazy API is a thin split of the synchronous API:
 state.
 """
 
+import json
 import logging
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import psutil
 from mlx.utils import tree_flatten
@@ -50,12 +53,14 @@ from sglang.srt.hardware_backend.mlx.kv_cache import (
     PoolBackedAttentionKVCache,
     WindowedAttentionKVCache,
     clear_context,
+    collect_unwrapped_parameters,
     find_attention_layers,
     get_head_dim,
     get_layer_window_sizes,
     get_num_kv_heads,
     patch_model_attention,
     set_context,
+    unpatch_model_attention,
     uses_sliding_window_attention,
 )
 from sglang.srt.hardware_backend.mlx.remote_code_gate import (
@@ -516,7 +521,9 @@ class MlxModelRunner:
             tokenizer_config={"trust_remote_code": self.trust_remote_code},
             return_config=True,
         )
-        self.model, _tokenizer, config = loaded
+        self.model, self._tokenizer, config = loaded
+        self._model_dir = model_dir
+        self._model_config_dict = dict(config or {})
 
         if self._quantization in _MLX_QUANTIZATION_PRESETS:
             bits, group_size = _MLX_QUANTIZATION_PRESETS[self._quantization]
@@ -1694,14 +1701,287 @@ class MlxModelRunner:
         self._req_pool_idx.pop(req_id, None)
         self._req_synced_offset.pop(req_id, None)
 
+    def _refresh_runtime_hooks(self) -> None:
+        """Re-apply attention wrappers, headless trunk reference, and AOT kernels."""
+        trunk = getattr(self.model, "model", None)
+        self._trunk = trunk if callable(trunk) else None
+        patch_model_attention(self.model)
+        layers, attrs = find_attention_layers(self.model)
+        self._cache_layout = MlxModelCacheLayout.from_attention_discovery(
+            layers, attrs, layer_window_sizes=get_layer_window_sizes(self.model)
+        )
+        self._aot_kernels = self._build_aot_kernels()
+
+    def _load_safetensors_from_dir(self, model_dir: Path) -> dict[str, mx.array]:
+        """Load safetensors tensors from ``model_dir`` respecting an index if present."""
+        index_path = model_dir / "model.safetensors.index.json"
+        if index_path.is_file():
+            index_data = json.loads(index_path.read_text())
+            weight_map = index_data.get("weight_map")
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError(f"Invalid weight_map in {index_path}")
+            shard_names = list(dict.fromkeys(weight_map.values()))
+            shard_paths = []
+            resolved_dir = model_dir.resolve()
+            for name in shard_names:
+                shard_path = (model_dir / str(name)).resolve()
+                if not shard_path.is_relative_to(resolved_dir):
+                    raise ValueError(f"Invalid shard path outside model_dir: {name}")
+                if not shard_path.is_file():
+                    raise FileNotFoundError(f"Missing weight shard: {shard_path}")
+                shard_paths.append(shard_path)
+        else:
+            shard_paths = sorted(model_dir.glob("*.safetensors"))
+            if not shard_paths:
+                raise FileNotFoundError(f"No .safetensors files found in {model_dir}")
+
+        weights: dict[str, mx.array] = {}
+        for shard_path in shard_paths:
+            loaded = mx.load(str(shard_path))
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Unexpected shard payload in {shard_path}")
+            overlap = weights.keys() & loaded.keys()
+            if overlap:
+                sample = ", ".join(sorted(overlap)[:3])
+                raise ValueError(f"Duplicate weight keys across shards: {sample}")
+            weights.update(loaded)
+        return weights
+
+    _COMPATIBLE_CONFIG_KEYS = (
+        "model_type",
+        "architectures",
+        "hidden_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "intermediate_size",
+        "vocab_size",
+        "head_dim",
+        "max_position_embeddings",
+        "tie_word_embeddings",
+        "rms_norm_eps",
+        "rope_theta",
+        "rope_scaling",
+        "hidden_act",
+        "attention_bias",
+        "mlp_bias",
+        "sliding_window",
+        "layer_types",
+    )
+    _MOE_CONFIG_KEYS = (
+        "num_local_experts",
+        "num_experts",
+        "n_routed_experts",
+        "moe_intermediate_size",
+    )
+    _TOKENIZER_ASSET_FILES = (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "tokenizer.model",
+        "spiece.model",
+        "vocab.json",
+    )
+
+    @staticmethod
+    def _validate_load_format(load_format: str | None) -> None:
+        if load_format not in (None, "auto", "safetensors"):
+            raise ValueError(
+                f"Unsupported load_format for MLX update_weights_from_disk: {load_format!r}"
+            )
+
+    @classmethod
+    def _check_dense_unquantized_text_config(
+        cls, cfg: dict[str, Any], source: str
+    ) -> None:
+        text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+        if (
+            cfg.get("quantization") is not None
+            or cfg.get("quantization_config") is not None
+            or text_cfg.get("quantization_config") is not None
+        ):
+            raise ValueError(
+                f"{source} is quantized; MLX update_weights_from_disk supports only unquantized models"
+            )
+        for mm_key in ("vision_config", "audio_config", "multimodal_config"):
+            if cfg.get(mm_key) is not None:
+                raise ValueError(
+                    f"{source} declares {mm_key}; MLX update_weights_from_disk supports only text models"
+                )
+        for moe_key in cls._MOE_CONFIG_KEYS:
+            val = cfg.get(moe_key) or text_cfg.get(moe_key)
+            if val:
+                raise ValueError(
+                    f"{source} declares {moe_key}={val}; MLX update_weights_from_disk supports only dense models"
+                )
+
+    def _validate_dense_unquantized_text_runtime(self) -> None:
+        if getattr(self, "_quantization", None) in _MLX_QUANTIZATION_PRESETS:
+            raise ValueError(
+                f"Runtime uses quantization preset {self._quantization!r}; "
+                "MLX update_weights_from_disk supports only unquantized models"
+            )
+        base_cfg = getattr(self, "_model_config_dict", None) or {}
+        self._check_dense_unquantized_text_config(base_cfg, "Active MLX model")
+        for attr in ("vision_tower", "visual", "language_model"):
+            if hasattr(self.model, attr):
+                raise ValueError(
+                    f"Active MLX model has {attr!r}; MLX update_weights_from_disk supports only text models"
+                )
+        quant_types = tuple(
+            cls for cls in (
+                getattr(nn, "QuantizedLinear", None),
+                getattr(nn, "QuantizedEmbedding", None),
+                getattr(nn, "QQLinear", None),
+            )
+            if cls is not None
+        )
+        moe_class_names = {
+            "SwitchLinear",
+            "QuantizedSwitchLinear",
+            "SwitchGLU",
+            "FusedSwiGLU",
+        }
+        for _, module in self.model.named_modules():
+            if quant_types and isinstance(module, quant_types):
+                raise ValueError(
+                    "Active MLX model contains quantized layers; only unquantized models are supported"
+                )
+            if type(module).__name__ in moe_class_names:
+                raise ValueError(
+                    f"Active MLX model contains MoE module {type(module).__name__}; only dense models are supported"
+                )
+
+    def _validate_candidate_config(self, model_dir: Path) -> None:
+        if (model_dir / "hf_quant_config.json").exists():
+            raise ValueError(
+                "Candidate checkpoint includes hf_quant_config.json; quantized checkpoints are not supported"
+            )
+        cand_cfg = json.loads((model_dir / "config.json").read_text())
+        self._check_dense_unquantized_text_config(cand_cfg, "Candidate checkpoint")
+        base_cfg = getattr(self, "_model_config_dict", None)
+        if base_cfg is not None:
+            if cand_cfg.get("model_file") != base_cfg.get("model_file"):
+                raise ValueError(
+                    "Candidate checkpoint model_file does not match active model"
+                )
+            for key in self._COMPATIBLE_CONFIG_KEYS:
+                if key in base_cfg or key in cand_cfg:
+                    if base_cfg.get(key) != cand_cfg.get(key):
+                        raise ValueError(
+                            f"Incompatible config field {key!r}: expected {base_cfg.get(key)!r}, got {cand_cfg.get(key)!r}"
+                        )
+        model_args = getattr(self.model, "args", None)
+        from_dict = getattr(type(model_args), "from_dict", None)
+        if model_args is not None and callable(from_dict):
+            if from_dict(cand_cfg) != model_args:
+                raise ValueError("Candidate ModelArgs do not match active MLX model")
+
+    @staticmethod
+    def _tokenizer_signature(tokenizer: Any, model_dir: Path | None) -> tuple:
+        inner = getattr(tokenizer, "_tokenizer", tokenizer)
+        vocab_fn = getattr(inner, "get_vocab", None) or getattr(tokenizer, "get_vocab", None)
+        vocab = vocab_fn() if callable(vocab_fn) else None
+        tok_cfg_cls = None
+        if model_dir is not None:
+            tok_cfg_path = model_dir / "tokenizer_config.json"
+            if tok_cfg_path.is_file():
+                tok_cfg = json.loads(tok_cfg_path.read_text())
+                if isinstance(tok_cfg, dict):
+                    tok_cfg_cls = tok_cfg.get("tokenizer_class")
+        return (
+            tok_cfg_cls,
+            vocab,
+            getattr(inner, "bos_token_id", None),
+            getattr(inner, "eos_token_id", None),
+            getattr(inner, "pad_token_id", None),
+            getattr(inner, "unk_token_id", None),
+            tuple(getattr(inner, "all_special_ids", ()) or ()),
+        )
+
+    def _validate_candidate_tokenizer(self, model_dir: Path) -> None:
+        base_tok = getattr(self, "_tokenizer", None)
+        if base_tok is None:
+            return
+        if not any((model_dir / name).is_file() for name in self._TOKENIZER_ASSET_FILES):
+            raise FileNotFoundError(
+                f"Candidate checkpoint {model_dir} is missing tokenizer assets"
+            )
+        from mlx_lm.tokenizer_utils import load as load_mlx_tokenizer
+
+        cand_tok = load_mlx_tokenizer(
+            model_dir,
+            tokenizer_config_extra={"trust_remote_code": self.trust_remote_code},
+        )
+        base_sig = self._tokenizer_signature(base_tok, getattr(self, "_model_dir", None))
+        cand_sig = self._tokenizer_signature(cand_tok, model_dir)
+        if cand_sig != base_sig:
+            raise ValueError(
+                "Candidate checkpoint tokenizer assets are incompatible with active tokenizer"
+            )
+
+    def update_weights_from_disk(
+        self,
+        model_path: str,
+        load_format: str | None = None,
+    ) -> tuple[bool, str]:
+        """Validate and atomically load compatible safetensors weights from disk."""
+        model_dir = Path(model_path).expanduser()
+        if not model_dir.is_dir():
+            return False, f"Model path does not exist or is not a directory: {model_path}"
+        try:
+            self._validate_load_format(load_format)
+            self._validate_dense_unquantized_text_runtime()
+            ensure_remote_code_allowed(model_dir, self.trust_remote_code)
+            self._validate_candidate_config(model_dir)
+            self._validate_candidate_tokenizer(model_dir)
+            weights = self._load_safetensors_from_dir(model_dir)
+            if hasattr(self.model, "sanitize"):
+                weights = self.model.sanitize(weights)
+            expected = collect_unwrapped_parameters(self.model)
+            missing = expected.keys() - weights.keys()
+            extra = weights.keys() - expected.keys()
+            if missing or extra:
+                parts = []
+                if missing:
+                    parts.append(f"missing={sorted(missing)[:5]}")
+                if extra:
+                    parts.append(f"extra={sorted(extra)[:5]}")
+                return False, f"Checkpoint parameter names do not match live model ({'; '.join(parts)})"
+            for name, ref in expected.items():
+                cand = weights[name]
+                if cand.shape != ref.shape:
+                    return (
+                        False,
+                        f"Shape mismatch for {name}: expected {ref.shape}, got {cand.shape}",
+                    )
+                if cand.dtype != ref.dtype:
+                    return (
+                        False,
+                        f"Dtype mismatch for {name}: expected {ref.dtype}, got {cand.dtype}",
+                    )
+            mx.eval(list(weights.values()))
+        except Exception as exc:
+            return False, f"Failed to validate MLX checkpoint {model_path}: {exc}"
+
+        unpatch_model_attention(self.model)
+        try:
+            self.model.load_weights(list(weights.items()), strict=True)
+            mx.eval(self.model.parameters())
+        finally:
+            self._refresh_runtime_hooks()
+        self.model_path = str(model_dir)
+        self._model_dir = model_dir
+        mx.clear_cache()
+        return True, "Succeeded to update model weights."
+
     def clear(self):
-        """Clear all request states."""
+        """Clear all request states and pooled native MLX caches."""
         self._req_token_ids.clear()
         self._req_sampling.clear()
-        for cache in self._req_caches.values():
-            self._release_cache(cache)
         self._req_caches.clear()
+        self._cache_pool.clear()
         self._req_pool_idx.clear()
         self._req_synced_offset.clear()
         if self._attention_kv_pool is not None:
             self._attention_kv_pool.clear()
+        mx.clear_cache()

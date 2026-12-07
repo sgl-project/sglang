@@ -194,17 +194,75 @@ class SchedulerWeightUpdaterManager:
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
 
+    @staticmethod
+    def _supported_transports(runner: Any) -> Optional[frozenset[str]]:
+        updater = getattr(runner, "weight_updater", None)
+        supported = getattr(updater, "supported_weight_update_transports", None)
+        if isinstance(supported, (set, frozenset, tuple, list)):
+            return frozenset(supported)
+        return None
+
+    def _unsupported_transport_error(
+        self, operation: str, transport: str, selector: str = "all"
+    ) -> Optional[str]:
+        """Return an explicit rejection when any selected runner only allows other transports."""
+        for _, runner in self._select_runners(selector):
+            supported = self._supported_transports(runner)
+            if supported is not None and transport not in supported:
+                updater = getattr(runner, "weight_updater", None)
+                formatter = getattr(updater, "unsupported_transport_message", None)
+                if callable(formatter):
+                    return formatter(operation)
+                return (
+                    f"Runner weight updater supports only {sorted(supported)} "
+                    f"weight updates; {operation} is not supported."
+                )
+        return None
+
+    def _check_disk_only_admission(
+        self, runners: List[Tuple[str, Any]]
+    ) -> Optional[str]:
+        """Enforce single-runner and idle/overlap-drained admission before disk mutation."""
+        if not any(
+            self._supported_transports(runner) == frozenset({"disk"})
+            for _, runner in runners
+        ):
+            return None
+        if self.draft_worker is not None or len(runners) != 1:
+            return (
+                "Native MLX update_weights_from_disk supports only a single "
+                "runner without a draft worker."
+            )
+        if getattr(self.scheduler, "result_queue", None):
+            return (
+                "Cannot update weights while MLX overlap work is still "
+                "pending; retry after draining."
+            )
+        pause_state = getattr(self.scheduler, "pause_state", None)
+        paused = bool(getattr(pause_state, "paused", False))
+        if not self.is_fully_idle(ignore_waiting=paused):
+            return (
+                "Cannot update weights while requests are running or queued; "
+                "retry after draining."
+            )
+        return None
+
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
         if error := self._weight_update_error("update_weights_from_disk"):
             return UpdateWeightFromDiskReqOutput(
                 success=False, message=error, num_paused_requests=0
             )
+        runners = self._select_runners()
+        if (err := self._check_disk_only_admission(runners)) is not None:
+            return UpdateWeightFromDiskReqOutput(
+                success=False, message=err, num_paused_requests=0
+            )
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
-            for role, runner in self._select_runners():
+            for role, runner in runners:
                 success, message = runner.weight_updater.update_weights_from_disk(
                     recv_req.model_path,
                     recv_req.load_format,
@@ -214,13 +272,13 @@ class SchedulerWeightUpdaterManager:
                     break
                 target_updated |= role == "target"
             self._refresh_draft_weight_copies()
-            if success:
-                self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
                 )
+            if success:
+                self.record_weight_version_after_update(recv_req.weight_version)
             if not success:
                 logger.error(message)
             return UpdateWeightFromDiskReqOutput(
@@ -229,6 +287,8 @@ class SchedulerWeightUpdaterManager:
 
     def init_weights_update_group(self, recv_req: InitWeightsUpdateGroupReqInput):
         """Initialize the online model parameter update group."""
+        if (err := self._unsupported_transport_error("init_weights_update_group", "distributed")) is not None:
+            return InitWeightsUpdateGroupReqOutput(success=False, message=err)
         success, message = self.tp_worker.init_weights_update_group(recv_req)
         return InitWeightsUpdateGroupReqOutput(success=success, message=message)
 
@@ -237,6 +297,8 @@ class SchedulerWeightUpdaterManager:
         recv_req: DestroyWeightsUpdateGroupReqInput,
     ):
         """Destroy the online model parameter update group."""
+        if (err := self._unsupported_transport_error("destroy_weights_update_group", "distributed")) is not None:
+            return DestroyWeightsUpdateGroupReqOutput(success=False, message=err)
         success, message = self.tp_worker.destroy_weights_update_group(recv_req)
         return DestroyWeightsUpdateGroupReqOutput(success=success, message=message)
 
@@ -294,6 +356,8 @@ class SchedulerWeightUpdaterManager:
         recv_req: UpdateWeightsFromDistributedReqInput,
     ) -> Tuple[bool, str]:
         """Update the online model parameter, fanning out to the selected runners."""
+        if (err := self._unsupported_transport_error("update_weights_from_distributed", "distributed", recv_req.selector)) is not None:
+            return UpdateWeightsFromDistributedReqOutput(success=False, message=err)
         if self._session is None:
             return UpdateWeightsFromDistributedReqOutput(
                 success=False,
@@ -350,6 +414,8 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
+        if (err := self._unsupported_transport_error("update_weights_from_tensor", "tensor", recv_req.selector)) is not None:
+            return UpdateWeightsFromTensorReqOutput(success=False, message=err)
         if self._session is None:
             return UpdateWeightsFromTensorReqOutput(
                 success=False,
@@ -400,6 +466,8 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
+        if (err := self._unsupported_transport_error("update_weights_from_ipc", "ipc")) is not None:
+            return UpdateWeightsFromIPCReqOutput(success=False, message=err)
         if error := self._weight_update_error("update_weights_from_ipc"):
             return UpdateWeightsFromIPCReqOutput(success=False, message=error)
         with self._observe_weight_load("ipc"):
@@ -414,13 +482,13 @@ class SchedulerWeightUpdaterManager:
                     break
                 target_updated |= role == "target"
             self._refresh_draft_weight_copies()
-            if success:
-                self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
                 )
+            if success:
+                self.record_weight_version_after_update(recv_req.weight_version)
             if not success:
                 logger.error(message)
             control_request_barrier()
@@ -432,6 +500,8 @@ class SchedulerWeightUpdaterManager:
 
     def begin_weight_update(self, recv_req: BeginWeightUpdateReqInput):
         """Open the session: restore in-place-packed weights on the selected runners."""
+        if (err := self._unsupported_transport_error("begin_weight_update", "online", recv_req.selector)) is not None:
+            return BeginWeightUpdateReqOutput(success=False, message=err)
         if self._session is not None:
             return BeginWeightUpdateReqOutput(
                 success=False,
@@ -449,6 +519,9 @@ class SchedulerWeightUpdaterManager:
 
     def end_weight_update(self, recv_req: EndWeightUpdateReqInput):
         """Finalize the runners begin opened; post_load_weights only if no load ran (P2P/RDMA)."""
+        selector = self._session.selector if self._session is not None else "all"
+        if (err := self._unsupported_transport_error("end_weight_update", "online", selector)) is not None:
+            return EndWeightUpdateReqOutput(success=False, message=err)
         if self._session is None:
             return EndWeightUpdateReqOutput(
                 success=False,
@@ -478,6 +551,8 @@ class SchedulerWeightUpdaterManager:
 
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
         """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""
+        if (err := self._unsupported_transport_error("plugin_weight_update", "plugin", recv_req.selector)) is not None:
+            return PluginWeightUpdateReqOutput(success=False, message=err)
         if self._session is None:
             return PluginWeightUpdateReqOutput(
                 success=False,
@@ -665,6 +740,8 @@ class SchedulerWeightUpdaterManager:
         return ResumeMemoryOccupationReqOutput()
 
     def check_weights(self, recv_req: CheckWeightsReqInput):
+        if (err := self._unsupported_transport_error("check_weights", "check", recv_req.selector)) is not None:
+            return CheckWeightsReqOutput(success=False, message=err)
         try:
             role_payloads = []
             for role, runner in self._select_runners(recv_req.selector):

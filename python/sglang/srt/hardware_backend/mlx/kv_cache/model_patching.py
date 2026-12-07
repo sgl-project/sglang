@@ -77,6 +77,54 @@ def patch_model_attention(model: Any) -> int:
     return patched
 
 
+def unpatch_model_attention(model: Any) -> int:
+    """Restore unwrapped attention modules from :class:`MLXAttentionWrapper`."""
+    layer_list, attn_attrs = find_attention_layers(model)
+    unpatched = 0
+    for layer, attn_attr in zip(layer_list, attn_attrs):
+        if attn_attr is None:
+            continue
+        attn = getattr(layer, attn_attr)
+        if isinstance(attn, MLXAttentionWrapper):
+            setattr(layer, attn_attr, attn._inner)
+            unpatched += 1
+    return unpatched
+
+
+def collect_unwrapped_parameters(model: Any) -> dict[str, Any]:
+    """Collect parameter arrays using unpatched module paths without mutating ``model``."""
+    import mlx.core as mx
+
+    params: dict[str, Any] = {}
+
+    def _visit(node: Any, prefix: str) -> None:
+        if isinstance(node, MLXAttentionWrapper):
+            _visit(node._inner, prefix)
+            return
+        if isinstance(node, nn.Module):
+            for key, value in node.items():
+                if not node.valid_parameter_filter(node, key, value):
+                    continue
+                next_prefix = f"{prefix}.{key}" if prefix else str(key)
+                _visit(value, next_prefix)
+            return
+        if isinstance(node, dict):
+            for key, value in node.items():
+                next_prefix = f"{prefix}.{key}" if prefix else str(key)
+                _visit(value, next_prefix)
+            return
+        if isinstance(node, (list, tuple)):
+            for idx, value in enumerate(node):
+                next_prefix = f"{prefix}.{idx}" if prefix else str(idx)
+                _visit(value, next_prefix)
+            return
+        if isinstance(node, mx.array):
+            params[prefix] = node
+
+    _visit(model, "")
+    return params
+
+
 def get_num_layers(model: Any) -> int:
     """Return the number of transformer layers."""
     layer_list, _ = find_attention_layers(model)
