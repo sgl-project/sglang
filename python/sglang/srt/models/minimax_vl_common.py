@@ -804,8 +804,7 @@ class MiniMaxVLVisionModel(nn.Module):
             prefix=add_prefix("patch_merge_mlp", prefix),
             use_data_parallel=self.use_data_parallel,
         )
-        # aiter's tuned rows send these shapes to FlyDSL kernels, which are slow on
-        # first use (a new image size can need a new one) and add host time per call.
+        # Skip AITER: FlyDSL is slow on new image sizes and adds host time per call.
         for module in self.modules():
             if isinstance(module, LinearBase):
                 module.skip_aiter_gemm = True
