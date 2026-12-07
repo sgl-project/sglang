@@ -150,7 +150,7 @@ from sglang.test.test_utils import (
     CustomTestCase,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 register_cpu_ci(est_time=11, suite="extra-test-cpu-intel")
 
 # Mock get_device() so all tests run on CPU-only CI runners
@@ -1785,6 +1785,16 @@ class TestKV4Compatibility(unittest.TestCase):
             handle_nvfp4_prefill_kv_dequant_dtype(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_prefill_kv_dequant_dtype_rejects_deterministic_inference(self):
+        """NVFP4 decode is trtllm_mha only; this resolver runs after the
+        deterministic backend check, so it must not switch decode silently."""
+        args = self._make_unrouted_nvfp4_args(
+            enable_deterministic_inference=True, attention_backend="flashinfer"
+        )
+        with self.assertRaisesRegex(ValueError, "deterministic inference"):
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_prefill_kv_dequant_dtype_rejects_non_nvfp4_storage(self):
         args = ServerArgs(
             model_path="dummy",
@@ -2121,6 +2131,28 @@ class TestLoadBalanceMethod(unittest.TestCase):
             str(context.exception),
         )
 
+    def test_pd_decode_radix_cache_prompt_only_needs_the_decode_radix_cache(self):
+        for mode, radix in (("decode", False), ("prefill", False), ("null", False)):
+            server_args = ServerArgs(
+                model_path="dummy",
+                disaggregation_mode=mode,
+                disaggregation_decode_enable_radix_cache=radix,
+                disaggregation_decode_radix_cache_prompt_only=True,
+                disaggregation_transfer_backend="nixl",
+            )
+            with self.assertRaisesRegex(
+                ValueError, "--disaggregation-decode-radix-cache-prompt-only requires"
+            ):
+                handle_pd_disaggregation(server_args)
+
+        server_args = self._load_balance_args(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_radix_cache_prompt_only=True,
+            disaggregation_transfer_backend="nixl",
+        )
+        self.assertFalse(resolution_result(server_args, "disable_radix_cache"))
+
     def test_pd_decode_radix_cache_allows_mooncake_tcp(self):
         server_args = self._load_balance_args(
             disaggregation_mode="decode",
@@ -2453,6 +2485,7 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
         )
 
         with (
+            override_platform(is_xpu=False),
             patch(
                 "sglang.srt.arg_groups.hisparse_hook.model_config_of",
                 return_value=model_config,
@@ -4580,6 +4613,20 @@ class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
         ceilings = [self._resolve_decode(g * 1024, 1).max_bs for g in gib]
         self.assertEqual(ceilings, sorted(ceilings), dict(zip(gib, ceilings)))
 
+    def test_default_ceiling_for_20_to_35_gib(self):
+        cases = (
+            # (reported MiB, tp_size, expected decode max_bs)
+            (20 * 1024, 1, 128),
+            (24 * 1024, 1, 128),  # 4090, A10
+            (35 * 1024 - 1, 1, 128),
+            (24 * 1024, 4, 160),
+            (20 * 1024 - 1, 1, 8),  # 16 GiB tier, unchanged
+        )
+        for gpu_mem_mb, tp_size, expected in cases:
+            with self.subTest(gpu_mem_mb=gpu_mem_mb, tp_size=tp_size):
+                decode = self._resolve_decode(gpu_mem_mb, tp_size)
+                self.assertEqual((decode.max_bs, decode.bs[-1]), (expected, expected))
+
     def test_default_ceiling_for_35_to_60_gib(self):
         cases = (
             # (reported MiB, tp_size, expected decode max_bs)
@@ -5730,27 +5777,32 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
 
     def test_hicache_storage_allowlist(self):
         self.assertTrue(kv_shard_storage_backend_supported("file"))
+        self.assertTrue(kv_shard_storage_backend_supported("mooncake"))
         with (
             patch(
                 "sglang.srt.arg_groups.kv_shard_hook._KV_SHARD_STORAGE_BACKENDS",
-                {"file"},
+                {"file", "mooncake"},
             ),
             envs.SGLANG_DISAGG_STAGING_BUFFER.override(False),
         ):
             register_kv_shard_storage_backend("dynamic")
-            for backend in (None, "file", "dynamic"):
+            for backend, key_scheme in (
+                (None, "rank-suffix"),
+                ("file", "unified"),
+                ("mooncake", "unified"),
+                ("dynamic", "rank-suffix"),
+            ):
                 with self.subTest(backend=backend):
                     args = self._rounding_args(
                         raw_mem_fraction=0.8, resolved_mem_fraction=0.8
                     )
                     args.enable_hierarchical_cache = True
                     args.hicache_storage_backend = backend
-                    if backend == "file":
-                        args.hicache_host_memory_mode = "cache"
-                        args.hicache_storage_key_scheme = "unified"
+                    args.hicache_host_memory_mode = "cache"
+                    args.hicache_storage_key_scheme = key_scheme
                     handle_kv_cache_sharding(args, 80 * 1024)
 
-        for backend in ("dynamic", "fast_file", "mooncake"):
+        for backend in ("dynamic", "fast_file"):
             with self.subTest(backend=backend):
                 args = self._args(
                     enable_hierarchical_cache=True, hicache_storage_backend=backend
@@ -5758,28 +5810,38 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, backend):
                     handle_kv_cache_sharding(args)
 
-    def test_hicache_file_storage_requires_unified_keys(self):
-        args = self._args(
-            enable_hierarchical_cache=True,
-            hicache_host_memory_mode="cache",
-            hicache_storage_backend="file",
-            hicache_storage_key_scheme="rank-suffix",
-        )
-        with self.assertRaisesRegex(ValueError, "requires .*key-scheme unified"):
-            handle_kv_cache_sharding(args)
+    def test_hicache_native_storage_requires_unified_keys_and_cache_mode(self):
+        for backend in ("file", "mooncake"):
+            for host_mode, key_scheme, error in (
+                ("cache", "rank-suffix", "requires .*key-scheme unified"),
+                ("buffer_only", "unified", "requires .*host-memory-mode cache"),
+            ):
+                with self.subTest(
+                    backend=backend, host_mode=host_mode, key_scheme=key_scheme
+                ):
+                    args = self._args(
+                        enable_hierarchical_cache=True,
+                        hicache_host_memory_mode=host_mode,
+                        hicache_storage_backend=backend,
+                        hicache_storage_key_scheme=key_scheme,
+                    )
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_kv_cache_sharding(args)
 
-    def test_hicache_file_storage_rejects_dsa(self):
-        args = self._args(
-            enable_hierarchical_cache=True,
-            hicache_host_memory_mode="cache",
-            hicache_storage_backend="file",
-            hicache_storage_key_scheme="unified",
-        )
-        args._model_config.hf_config = SimpleNamespace(
-            architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
-        )
-        with self.assertRaisesRegex(ValueError, "for DSA models"):
-            handle_kv_cache_sharding(args)
+    def test_hicache_native_storage_rejects_dsa(self):
+        for backend in ("file", "mooncake"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    enable_hierarchical_cache=True,
+                    hicache_host_memory_mode="cache",
+                    hicache_storage_backend=backend,
+                    hicache_storage_key_scheme="unified",
+                )
+                args._model_config.hf_config = SimpleNamespace(
+                    architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+                )
+                with self.assertRaisesRegex(ValueError, "for DSA models"):
+                    handle_kv_cache_sharding(args)
 
     def test_incompatible_cache_tree_modes_are_rejected(self):
         cases = (

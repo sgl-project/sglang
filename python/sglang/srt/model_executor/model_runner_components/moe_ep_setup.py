@@ -8,14 +8,15 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.moe.hash_topk import HashTopK
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.runtime_context import get_context, get_exec
-from sglang.srt.utils import get_bool_env_var, is_hip, log_info_on_rank0
+from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
 logger = logging.getLogger(__name__)
 
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+_use_aiter = use_aiter()
 
 
 def create_moe_load_balancer(*, model_config: ModelConfig):
