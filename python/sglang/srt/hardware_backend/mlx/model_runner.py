@@ -1793,7 +1793,9 @@ class MlxModelRunner:
     def _check_dense_unquantized_text_config(
         cls, cfg: dict[str, Any], source: str
     ) -> None:
-        text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+        text_cfg = (
+            cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+        )
         if (
             cfg.get("quantization") is not None
             or cfg.get("quantization_config") is not None
@@ -1828,7 +1830,8 @@ class MlxModelRunner:
                     f"Active MLX model has {attr!r}; MLX update_weights_from_disk supports only text models"
                 )
         quant_types = tuple(
-            cls for cls in (
+            cls
+            for cls in (
                 getattr(nn, "QuantizedLinear", None),
                 getattr(nn, "QuantizedEmbedding", None),
                 getattr(nn, "QQLinear", None),
@@ -1879,7 +1882,9 @@ class MlxModelRunner:
     @staticmethod
     def _tokenizer_signature(tokenizer: Any, model_dir: Path | None) -> tuple:
         inner = getattr(tokenizer, "_tokenizer", tokenizer)
-        vocab_fn = getattr(inner, "get_vocab", None) or getattr(tokenizer, "get_vocab", None)
+        vocab_fn = getattr(inner, "get_vocab", None) or getattr(
+            tokenizer, "get_vocab", None
+        )
         vocab = vocab_fn() if callable(vocab_fn) else None
         tok_cfg_cls = None
         if model_dir is not None:
@@ -1902,7 +1907,9 @@ class MlxModelRunner:
         base_tok = getattr(self, "_tokenizer", None)
         if base_tok is None:
             return
-        if not any((model_dir / name).is_file() for name in self._TOKENIZER_ASSET_FILES):
+        if not any(
+            (model_dir / name).is_file() for name in self._TOKENIZER_ASSET_FILES
+        ):
             raise FileNotFoundError(
                 f"Candidate checkpoint {model_dir} is missing tokenizer assets"
             )
@@ -1912,7 +1919,9 @@ class MlxModelRunner:
             model_dir,
             tokenizer_config_extra={"trust_remote_code": self.trust_remote_code},
         )
-        base_sig = self._tokenizer_signature(base_tok, getattr(self, "_model_dir", None))
+        base_sig = self._tokenizer_signature(
+            base_tok, getattr(self, "_model_dir", None)
+        )
         cand_sig = self._tokenizer_signature(cand_tok, model_dir)
         if cand_sig != base_sig:
             raise ValueError(
@@ -1927,7 +1936,10 @@ class MlxModelRunner:
         """Validate and atomically load compatible safetensors weights from disk."""
         model_dir = Path(model_path).expanduser()
         if not model_dir.is_dir():
-            return False, f"Model path does not exist or is not a directory: {model_path}"
+            return (
+                False,
+                f"Model path does not exist or is not a directory: {model_path}",
+            )
         try:
             self._validate_load_format(load_format)
             self._validate_dense_unquantized_text_runtime()
@@ -1946,7 +1958,10 @@ class MlxModelRunner:
                     parts.append(f"missing={sorted(missing)[:5]}")
                 if extra:
                     parts.append(f"extra={sorted(extra)[:5]}")
-                return False, f"Checkpoint parameter names do not match live model ({'; '.join(parts)})"
+                return (
+                    False,
+                    f"Checkpoint parameter names do not match live model ({'; '.join(parts)})",
+                )
             for name, ref in expected.items():
                 cand = weights[name]
                 if cand.shape != ref.shape:
