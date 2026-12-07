@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import List, Optional
+from typing import List, Optional, Union
+
+import msgspec
 
 from sglang.srt.entrypoints.openai.protocol import (
     TranscriptionRequest,
@@ -10,20 +12,46 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 
 
+class TranscriptionPrompt(msgspec.Struct, frozen=True):
+    """The ASR chat turn the server renders and sends as the request text.
+
+    ``content_format`` picks how the audio placeholder gets into the turn:
+    ``"parts"`` passes ``[audio, text]`` content parts to the HF processor's chat
+    template, which emits the placeholder itself; ``"text"`` inlines the
+    processor's audio token into a string turn rendered by the tokenizer's chat
+    template, for templates that only take string content.
+    """
+
+    instruction: str
+    audio_first: bool = True
+    system: Optional[str] = None
+    content_format: str = "text"
+
+
 class TranscriptionAdapter(ABC):
     """Abstract base for model-specific transcription logic.
 
     Subclass this and decorate with ``@register_transcription_adapter("Key")``
-    to add support for a new ASR model.  See the sibling modules for
-    the built-in Whisper and Qwen3-ASR implementations.
+    to add support for a new ASR model. Decoder-only speech LMs that only need a
+    prompt, sampling settings and output cleanup subclass ``SpeechLMAdapter``
+    (``speech_lm.py``) and set data attributes; Whisper and Qwen3-ASR keep their
+    own modules.
     """
 
     @abstractmethod
     def build_sampling_params(self, request: TranscriptionRequest) -> dict:
         """Return the ``sampling_params`` dict for ``GenerateReqInput``."""
 
-    def build_prompt(self, request: TranscriptionRequest, tokenizer) -> str:
-        """Build the transcription prompt; empty delegates to the processor."""
+    def build_prompt(
+        self, request: TranscriptionRequest, tokenizer
+    ) -> Union[str, TranscriptionPrompt]:
+        """The request text, or a ``TranscriptionPrompt`` for the server to render.
+
+        A ``TranscriptionPrompt`` is rendered with the model's own chat template
+        (see ``SpeechLMAdapter``). Empty text, the default, leaves the prompt to
+        the multimodal processor, as Whisper, Qwen3-ASR and MiMo-V2-ASR need for
+        their decoder prefixes.
+        """
         return ""
 
     @property
@@ -167,7 +195,10 @@ class TranscriptionAdapter(ABC):
 
 
 _ADAPTER_REGISTRY: dict[str, type[TranscriptionAdapter]] = {}
-_DEFAULT_ADAPTER_KEY = "Whisper"
+# ``SpeechLMAdapter`` is registered under this key, which no HF architecture name
+# contains, and serves every architecture without a matching adapter. Whisper's
+# adapter adds sampling keys only the Whisper processor consumes.
+_DEFAULT_ADAPTER_KEY = "__speech_lm_default__"
 
 
 def register_transcription_adapter(

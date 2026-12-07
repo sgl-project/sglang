@@ -1,7 +1,7 @@
 from sglang.srt.entrypoints.openai.transcription_adapters.base import (
     register_transcription_adapter,
 )
-from sglang.srt.entrypoints.openai.transcription_adapters.qwen2_audio import (
+from sglang.srt.entrypoints.openai.transcription_adapters.speech_lm import (
     Qwen2AudioAdapter,
 )
 

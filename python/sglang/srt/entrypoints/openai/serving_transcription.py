@@ -97,7 +97,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         else:
             sampling_params = self._adapter.build_sampling_params(request)
         adapted_request = GenerateReqInput(
-            text=self._adapter.build_prompt(request, self.tokenizer_manager.tokenizer),
+            text=self._render_prompt(request),
             audio_data=request.audio_data,
             sampling_params=sampling_params,
             stream=request.stream,
@@ -106,6 +106,25 @@ class OpenAIServingTranscription(OpenAIServingBase):
         )
 
         return adapted_request, request
+
+    def _render_prompt(self, request: TranscriptionRequest) -> str:
+        """The ASR prompt to send as the request text.
+
+        Speech LMs get their chat turn rendered here with the model's own chat
+        template, so the multimodal processor sees an ordinary audio prompt.
+        Adapters that build the text themselves return it as is; empty text
+        (Whisper, Qwen3-ASR) leaves the decoder prompt to the processor.
+        """
+        prompt = self._adapter.build_prompt(request, self.tokenizer_manager.tokenizer)
+        if isinstance(prompt, str):
+            return prompt
+        mm_processor = self.tokenizer_manager.mm_processor
+        if mm_processor is None:
+            raise ValueError(
+                "Transcription needs the multimodal processor; launch the "
+                "server with multimodal enabled."
+            )
+        return mm_processor.render_transcription_prompt(prompt)
 
     @staticmethod
     def _get_audio_duration(audio_data: bytes) -> float:
