@@ -88,7 +88,8 @@ def _candidate_lse_partials_kernel(
         row_inverse_temperature = inverse_temperature
     values *= row_inverse_temperature
     maximum = tl.max(values, axis=0)
-    total = tl.sum(tl.exp(values - maximum), axis=0)
+    safe_maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
+    total = tl.sum(tl.exp(values - safe_maximum), axis=0)
     output = row * NUM_BLOCKS + block
     tl.store(partial_max + output, maximum)
     tl.store(partial_sum + output, total)
@@ -119,12 +120,13 @@ def _candidate_lse_finalize_kernel(
         other=-float("inf"),
     )
     maximum = tl.max(block_max, axis=0)
+    safe_maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
     block_sum = tl.load(
         partial_sum + row * NUM_BLOCKS + blocks,
         mask=blocks < NUM_BLOCKS,
         other=0.0,
     )
-    total = tl.sum(block_sum * tl.exp(block_max - maximum), axis=0)
+    total = tl.sum(block_sum * tl.exp(block_max - safe_maximum), axis=0)
     normalizer = maximum + tl.log(total)
 
     ranks = tl.arange(0, BLOCK_K)

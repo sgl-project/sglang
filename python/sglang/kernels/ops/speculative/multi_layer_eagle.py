@@ -304,11 +304,12 @@ def fill_widened_draft_extend_inputs_triton(
 
 @triton.jit
 def _wide_row_softmax_partials_kernel(
-    logits_ptr,  # [bs, vocab] fp32
+    logits_ptr,  # [bs, logits_row_stride] fp32
     temperatures_ptr,  # [bs, 1] fp32 (dummy when HAS_TEMPS is False)
     partial_max_ptr,  # [bs, nblocks] fp32
     partial_sum_ptr,  # [bs, nblocks] fp32
     vocab,
+    logits_row_stride,
     nblocks,
     HAS_TEMPS: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -318,12 +319,15 @@ def _wide_row_softmax_partials_kernel(
     offs = blk * BLOCK + tl.arange(0, BLOCK)
     mask = offs < vocab
     z = tl.load(
-        logits_ptr + row.to(tl.int64) * vocab + offs, mask=mask, other=-float("inf")
+        logits_ptr + row.to(tl.int64) * logits_row_stride + offs,
+        mask=mask,
+        other=-float("inf"),
     )
     if HAS_TEMPS:
         z = z / tl.load(temperatures_ptr + row)
     m = tl.max(z, axis=0)
-    s = tl.sum(tl.exp(z - m), axis=0)
+    safe_m = tl.where(m == -float("inf"), 0.0, m)
+    s = tl.sum(tl.exp(z - safe_m), axis=0)
     tl.store(partial_max_ptr + row * nblocks + blk, m)
     tl.store(partial_sum_ptr + row * nblocks + blk, s)
 
@@ -343,7 +347,8 @@ def _wide_row_softmax_finalize_kernel(
     m = tl.load(partial_max_ptr + row * nblocks + offs, mask=mask, other=-float("inf"))
     s = tl.load(partial_sum_ptr + row * nblocks + offs, mask=mask, other=0.0)
     gm = tl.max(m, axis=0)
-    gs = tl.sum(s * tl.exp(m - gm), axis=0)
+    safe_gm = tl.where(gm == -float("inf"), 0.0, gm)
+    gs = tl.sum(s * tl.exp(m - safe_gm), axis=0)
     tl.store(row_max_ptr + row, gm)
     tl.store(row_sum_ptr + row, gs)
 
@@ -356,6 +361,7 @@ def _wide_row_softmax_write_kernel(
     row_sum_ptr,
     out_ptr,  # [bs, out_row_stride] fp32; row i written at i * out_row_stride
     vocab,
+    logits_row_stride,
     out_row_stride,
     HAS_TEMPS: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -365,7 +371,9 @@ def _wide_row_softmax_write_kernel(
     offs = blk * BLOCK + tl.arange(0, BLOCK)
     mask = offs < vocab
     z = tl.load(
-        logits_ptr + row.to(tl.int64) * vocab + offs, mask=mask, other=-float("inf")
+        logits_ptr + row.to(tl.int64) * logits_row_stride + offs,
+        mask=mask,
+        other=-float("inf"),
     )
     if HAS_TEMPS:
         z = z / tl.load(temperatures_ptr + row)
@@ -384,7 +392,9 @@ def wide_row_softmax_triton(
     per-row temperature (q = softmax(logits / T)), written into ``out``
     (any row stride >= vocab). torch.softmax gives one block per row, which
     serializes a single wide draft-vocab row onto one SM."""
+    assert logits.stride(1) == 1, "logits must have unit inner stride"
     bs, vocab = logits.shape
+    logits_row_stride = logits.stride(0)
     BLOCK = 4096
     nblocks = triton.cdiv(vocab, BLOCK)
     partial_max = torch.empty((bs, nblocks), dtype=torch.float32, device=logits.device)
@@ -399,6 +409,7 @@ def wide_row_softmax_triton(
         partial_max,
         partial_sum,
         vocab,
+        logits_row_stride,
         nblocks,
         HAS_TEMPS=has_temps,
         BLOCK=BLOCK,
@@ -418,6 +429,7 @@ def wide_row_softmax_triton(
         row_sum,
         out,
         vocab,
+        logits_row_stride,
         out.stride(0),
         HAS_TEMPS=has_temps,
         BLOCK=BLOCK,
