@@ -43,11 +43,11 @@ except Exception:  # pragma: no cover - CPU-only or missing optional deps
     UnifiedRadixCacheFixtures = UnifiedRadixCacheStorageFixtures = object
     _HAS_KIT = False
 
-# peek's cluster order needs peek-kv>=0.3.0 (clpm_order's min_cluster_depth).
+# peek's cluster order needs peek-kv>=0.4.0 (clpm_order's aged_lead).
 _clpm = (
     getattr(pending_tree_mod._PendingTree, "clpm_order", None) if _HAS_PEEK else None
 )
-_HAS_PEEK_CLUSTER = _clpm is not None and "min_cluster_depth" in (
+_HAS_PEEK_CLUSTER = _clpm is not None and "aged_lead" in (
     getattr(_clpm, "__text_signature__", "") or ""
 )
 
@@ -910,7 +910,7 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
         # engages and feeds it device+host hits, so a prefix demoted to host is
         # still seen as cached -- num_matched matches what lpm's match returns.
         if not _HAS_PEEK_CLUSTER:
-            self.skipTest("peek requires peek-kv>=0.3.0")
+            self.skipTest("peek requires peek-kv>=0.4.0")
         g = self._make_seq(5000, 40)
         self._ins(g)
         self._ins(g + self._make_seq(9000, 4))
@@ -944,7 +944,7 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
         # admitted once and the second is deferred (the linker loads into
         # request-private slots, so admitting both would load it twice).
         if not _HAS_PEEK_CLUSTER:
-            self.skipTest("peek requires peek-kv>=0.3.0")
+            self.skipTest("peek requires peek-kv>=0.4.0")
         from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 
         cache, _, _ = build_fixture(self.cfg, tree_core_backend="python")
@@ -981,22 +981,24 @@ class TestPeekRegistration(CustomTestCase):
 
     @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
     def test_old_peek_kv_fails_at_startup(self):
-        """peek-kv before 0.3.0 lacks min_cluster_depth: peek must refuse to
+        """peek-kv before 0.4.0 lacks aged_lead: peek must refuse to
         start, not crash the scheduler on its first ranked pass."""
 
         class _OldTree:
-            def clpm_order(self, rids, main_hits):  # pre-0.3.0 signature stand-in
+            def clpm_order(self, rids, main_hits):  # pre-0.4.0 signature stand-in
                 pass
 
-        _OldTree.clpm_order.__text_signature__ = "($self, rids, main_hits)"
+        _OldTree.clpm_order.__text_signature__ = (
+            "($self, rids, main_hits, min_cluster_depth=0)"
+        )
         with patch.object(pending_tree_mod, "_PendingTree", _OldTree):
             with self.assertRaises(ImportError) as ctx:
                 _policy("peek", RadixCache.create_simulated())
-            self.assertIn("peek-kv>=0.3.0", str(ctx.exception))
+            self.assertIn("peek-kv>=0.4.0", str(ctx.exception))
             # peek-lpm does not call clpm_order and keeps working.
             pending_tree_mod.PendingQueueTree()
 
-    @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
+    @unittest.skipUnless(_HAS_PEEK_CLUSTER, "peek requires peek-kv>=0.4.0")
     def test_out_of_scope_cache_runs_as_lpm(self):
         tree_cache = RadixCache.create_simulated()
         tree_cache.insert(InsertParams(key=RadixKey(token_ids=array("q", [1, 2, 3]))))
@@ -1007,7 +1009,7 @@ class TestPeekRegistration(CustomTestCase):
         self.assertEqual([r.rid for r in sp.calc_priority(q)], ["a", "b"])
 
 
-@unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
+@unittest.skipUnless(_HAS_PEEK_CLUSTER, "peek requires peek-kv>=0.4.0")
 @unittest.skipUnless(torch.cuda.is_available(), "cache fixtures require CUDA")
 class TestPeekOrder(CustomTestCase):
     """On the Python tree core, where the walk ranks the queue."""
@@ -1265,6 +1267,42 @@ class TestPeekOrder(CustomTestCase):
         ]
         sp.calc_priority(q)
         self.assertEqual(q[0].num_matched_prefix_tokens, 60)
+
+    def test_aged_cold_request_is_not_starved_by_warm_ones(self):
+        # A cold request past the age budget leads the fairness lane, whatever
+        # its section; before peek-kv 0.4.0's aged_first it stayed behind every
+        # newer warm request (lpm does too).
+        warm = list(range(300, 360))
+        self._insert(warm)
+        q = [_req("cold", [9000 + j for j in range(40)], 100.0)]
+        q += [_req(f"w{i}", warm + [7000 + i], 1190.0 + i * 0.01) for i in range(30)]
+        sp = self._peek()
+        with patch.object(spm.time, "perf_counter", return_value=1200.0):
+            order = [r.rid for r in sp.calc_priority(q)]
+        self.assertLess(order.index("cold"), 10, order)
+
+    def test_fairness_credit_admits_aged_request_one_per_pass(self):
+        # One admission per pass (position 0) and a cached cluster gaining a
+        # member each pass: the lane alone keeps position 0 for the cluster at
+        # shares up to 0.5; the credit gives the old cold request position 0
+        # within a few passes, and its admission pays for it.
+        warm = list(range(300, 360))
+        self._insert(warm)
+        q = [_req("cold", [9000 + j for j in range(40)], 100.0)]
+        q += [_req(f"w{i}", warm + [7000 + i], 1190.0 + i * 0.01) for i in range(20)]
+        sp = self._peek()
+        admitted = []
+        with patch.object(spm.time, "perf_counter", return_value=1200.0):
+            for step in range(10):
+                q = sp.calc_priority(q)
+                admitted.append(q.pop(0).rid)
+                if admitted[-1] == "cold":
+                    break
+                q.append(_req(f"n{step}", warm + [8000 + step], 1199.0))
+            self.assertEqual(admitted[-1], "cold", admitted)
+            self.assertLessEqual(len(admitted), 5, admitted)
+            sp.calc_priority(q)
+        self.assertLess(sp.peek_fairness_credit, 1.0)
 
     def test_random_queues_are_permutations_and_deterministic(self):
         rng = random.Random(3)
@@ -1593,7 +1631,7 @@ class TestPeekLpmWithL3Storage(UnifiedRadixCacheStorageFixtures, CustomTestCase)
         # peek on an L3 file backend: a prefix prefetched from storage is warm
         # (host hits from the walk) and goes ahead of cold requests.
         if not _HAS_PEEK_CLUSTER:
-            self.skipTest("peek requires peek-kv>=0.3.0")
+            self.skipTest("peek requires peek-kv>=0.4.0")
         from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
         from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 

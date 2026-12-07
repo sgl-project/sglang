@@ -318,6 +318,15 @@ class SchedulePolicy:
         # Carried across passes. Under TP/PP the lane's clock is processed prefill
         # tokens, as uniboost's, so every rank admits the same batch.
         self.peek_fairness_share = PEEK_INITIAL_FAIRNESS_SHARE
+        # The fairness lane's credit across passes: each admitted request adds
+        # the share; at 1 the oldest request past the age budget goes first, and
+        # its admission pays 1. The share then holds when a pass admits one
+        # request (the share of one pass's order gives position 0 to the cluster
+        # lane at shares up to 0.5). Rank-invariant: it counts rids leaving the
+        # queue, and the lead uses the order's clock.
+        self.peek_fairness_credit = 0.0
+        self._peek_candidates: Set[str] = set()
+        self._peek_led: Optional[str] = None
         self.peek_rank_invariant = peek_rank_invariant
         self._peek_logged_fallback = False
 
@@ -1001,6 +1010,16 @@ class SchedulePolicy:
         else:
             arrival = [r.time_stats.wait_queue_entry_time for r in waiting_queue]
             now = time.perf_counter()
+        # Last pass's candidates that left the queue were admitted (or aborted).
+        in_queue = {r.rid for r in waiting_queue}
+        left = self._peek_candidates - in_queue
+        credit = self.peek_fairness_credit + self.peek_fairness_share * len(left)
+        if self._peek_led in left:
+            credit -= 1.0
+        self.peek_fairness_credit = min(max(credit, 0.0), 1.0)
+        self._peek_candidates = in_queue
+        self._peek_led = None
+        lead = self.peek_fairness_credit >= 1.0
         out = self.pending_tree.cluster_order(
             waiting_queue,
             order_hits,
@@ -1012,6 +1031,7 @@ class SchedulePolicy:
             fairness_share=self.peek_fairness_share,
             age_budget_s=PEEK_AGE_BUDGET_S,
             min_cluster_depth=PEEK_MIN_CLUSTER_DEPTH,
+            aged_lead=lead,
         )
         if out is None or not _is_permutation(out[0], len(waiting_queue)):
             # Stale tree tokens or a bad permutation: rank this pass as lpm,
@@ -1032,6 +1052,8 @@ class SchedulePolicy:
             return
         order, share = out
         self.peek_fairness_share = share
+        if lead and now - arrival[order[0]] >= PEEK_AGE_BUDGET_S:
+            self._peek_led = waiting_queue[order[0]].rid
         waiting_queue[:] = [waiting_queue[i] for i in order]
 
     @staticmethod

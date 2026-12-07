@@ -55,12 +55,12 @@ class PendingQueueTree:
                 "'peek-kv' package; "
                 'install it with `pip install "sglang[peek]"`.'
             )
-        # min_cluster_depth needs peek-kv>=0.3.0: fail at startup, not mid-run.
-        if needs_cluster_order and "min_cluster_depth" not in (
+        # aged_first/aged_lead need peek-kv>=0.4.0: fail at startup, not mid-run.
+        if needs_cluster_order and "aged_lead" not in (
             _PendingTree.clpm_order.__text_signature__ or ""
         ):
             raise ImportError(
-                "--schedule-policy peek requires peek-kv>=0.3.0; "
+                "--schedule-policy peek requires peek-kv>=0.4.0; "
                 'upgrade it with `pip install -U "sglang[peek]"`.'
             )
         self.tree = _PendingTree()
@@ -306,6 +306,7 @@ class PendingQueueTree:
         fairness_share: float,
         age_budget_s: float,
         min_cluster_depth: int,
+        aged_lead: bool = False,
     ) -> Optional[Tuple[List[int], float]]:
         """(admission order as queue indices, next pass's lane share), or None if a
         request's tokens are stale. ``arrival``/``now`` in seconds."""
@@ -326,6 +327,13 @@ class PendingQueueTree:
             slo_budget_s=age_budget_s,
             prev_b=fairness_share,
             min_cluster_depth=min_cluster_depth,
+            # A request waiting past the age budget leads the fairness lane by
+            # arrival, whatever its section, so a cold request cannot wait
+            # behind a stream of newer warm ones indefinitely.
+            aged_first=True,
+            # The policy's fairness credit is due: the oldest aged request goes
+            # first, so the lane's share holds across passes.
+            aged_lead=aged_lead,
         )
         if out is None:
             return None
