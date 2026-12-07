@@ -10,7 +10,10 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
-from sglang.srt.observability.prefill_admission_trace import record_admission_wait
+from sglang.srt.observability.prefill_admission_trace import (
+    admission_trace_enabled,
+    record_admission_wait,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -2218,7 +2221,7 @@ class PrefillAdder:
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
-            if envs.SGLANG_TRACE_PREFILL_ADMISSION.get():
+            if admission_trace_enabled(req):
                 record_admission_wait(
                     req,
                     "prefill_max_requests",
@@ -2469,7 +2472,7 @@ class PrefillAdder:
             and self.can_run_list
             and input_tokens >= self.rem_input_tokens
         ):
-            if envs.SGLANG_TRACE_PREFILL_ADMISSION.get():
+            if admission_trace_enabled(req):
                 record_admission_wait(
                     req,
                     "prefill_input_budget",

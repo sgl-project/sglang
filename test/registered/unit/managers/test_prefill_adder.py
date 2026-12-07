@@ -226,8 +226,8 @@ class TestPrefillAdder(CustomTestCase):
 
     @unittest.skipIf(trace is None, "OpenTelemetry API not installed")
     def test_max_requests_trace_does_not_change_admission(self):
-        for enabled, sampled in ((False, True), (True, False), (True, True)):
-            with self.subTest(enabled=enabled, sampled=sampled):
+        for level, sampled in ((3, True), (4, False), (4, True)):
+            with self.subTest(level=level, sampled=sampled):
                 adder = self.create_adder(
                     self.create_running_batch(), prefill_max_requests=1
                 )
@@ -235,23 +235,24 @@ class TestPrefillAdder(CustomTestCase):
                 adder.can_run_list.append(chosen)
                 ctx = SimpleNamespace(
                     tracing_enable=sampled,
-                    trace_level=3,
+                    trace_level=level,
                     root_span_context=_parent(),
-                    trace_slice=MagicMock(),
+                    trace_event=MagicMock(),
                 )
                 req = SimpleNamespace(time_stats=SimpleNamespace(trace_ctx=ctx))
-                with schedule_policy.envs.SGLANG_TRACE_PREFILL_ADMISSION.override(
-                    enabled
-                ):
-                    for _ in range(2):
-                        self.assertEqual(
-                            adder.add_one_req(req, False, None), AddReqResult.OTHER
-                        )
-                self.assertEqual(adder.can_run_list, [chosen])
-                self.assertEqual(ctx.trace_slice.call_count, int(enabled and sampled))
-                if enabled and sampled:
+                for _ in range(2):
                     self.assertEqual(
-                        ctx.trace_slice.call_args.args[0].attrs,
+                        adder.add_one_req(req, False, None), AddReqResult.OTHER
+                    )
+                self.assertEqual(adder.can_run_list, [chosen])
+                expected = int(level >= 4 and sampled)
+                self.assertEqual(ctx.trace_event.call_count, expected)
+                if expected:
+                    args = ctx.trace_event.call_args.args
+                    self.assertEqual(args[0], "try_schedule")
+                    self.assertEqual(args[1], 4)
+                    self.assertEqual(
+                        args[3],
                         {
                             "reason": "prefill_max_requests",
                             "selected_requests": 1,
@@ -267,15 +268,12 @@ class TestPrefillAdder(CustomTestCase):
         req.full_untruncated_fill_ids = [1] * 12
         ctx = SimpleNamespace(
             tracing_enable=True,
-            trace_level=3,
+            trace_level=4,
             root_span_context=_parent(),
-            trace_slice=MagicMock(),
+            trace_event=MagicMock(),
         )
         req.time_stats.trace_ctx = ctx
-        with (
-            schedule_policy.envs.SGLANG_TRACE_PREFILL_ADMISSION.override(True),
-            patch.object(adder, "_check_prefill_budget", return_value=(True, None)),
-        ):
+        with patch.object(adder, "_check_prefill_budget", return_value=(True, None)):
             for _ in range(2):
                 verdict = adder._select_prefill_admission(
                     req,
@@ -288,9 +286,12 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.rem_input_tokens, 10)
         self.assertIsNone(req.extend_end)
         self.assertEqual(len(adder.can_run_list), 1)
-        ctx.trace_slice.assert_called_once()
+        ctx.trace_event.assert_called_once()
+        args = ctx.trace_event.call_args.args
+        self.assertEqual(args[0], "try_schedule")
+        self.assertEqual(args[1], 4)
         self.assertEqual(
-            ctx.trace_slice.call_args.args[0].attrs,
+            args[3],
             {
                 "reason": "prefill_input_budget",
                 "input_tokens": 12,
