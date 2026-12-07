@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_mha_k_triton
+from sglang.srt.layers.attention.backend_resolution import resolve_attn_backend
 from sglang.srt.layers.dcp import all_gather_kv_cache_for_mha_extend
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.quantization.fp8_utils import (
@@ -28,7 +29,6 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (
     forward_dsa_indexer_for_mha,
-    resolve_attn_backend,
 )
 from sglang.srt.models.deepseek_common.utils import (
     _is_block_scale_fp8,

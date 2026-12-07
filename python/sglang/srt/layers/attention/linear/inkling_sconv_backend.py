@@ -41,6 +41,18 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.mamba.inkling_sconv_triton import (
+    HIS_ONES,
+    HIS_PREFIX,
+    HIS_SEQ_MINUS_EXT,
+    HIS_ZEROS,
+    SconvDecodeMetadata,
+    SconvExtendMetadata,
+    SconvMetadataOut,
+    fused_decode_sconv_metadata,
+    fused_extend_sconv_metadata,
+    precompute_helion_extend_metadata,
+)
 from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
     fused_replay_state_indices,
 )
@@ -57,18 +69,6 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardStateSlots,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.models.inkling_common.kernels.sconv import (
-    HIS_ONES,
-    HIS_PREFIX,
-    HIS_SEQ_MINUS_EXT,
-    HIS_ZEROS,
-    SconvDecodeMetadata,
-    SconvExtendMetadata,
-    SconvMetadataOut,
-    fused_decode_sconv_metadata,
-    fused_extend_sconv_metadata,
-    precompute_helion_extend_metadata,
-)
 from sglang.srt.runtime_context import (
     get_exec,
     get_spec,

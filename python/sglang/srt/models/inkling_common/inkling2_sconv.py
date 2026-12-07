@@ -8,8 +8,8 @@ from sglang.kernels.ops.mamba.inkling2_sconv import (
     routed_sconv_epilogue,
     short_convolution,
 )
+from sglang.kernels.ops.mamba.inkling_sconv_triton import update_sconv_cache
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.models.inkling_common.kernels.sconv import update_sconv_cache
 from sglang.srt.models.inkling_common.sconv import (
     SconvType,
 )

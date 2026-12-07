@@ -100,9 +100,7 @@ def write_mtp_seed(
     can convert prefill-only index representations (e.g. fused RAGGED logical
     offsets) into what the next draft decode consumes.
     """
-    from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (
-        resolve_attn_backend,
-    )
+    from sglang.srt.layers.attention.backend_resolution import resolve_attn_backend
 
     select = forward_batch.spec_info.dsa_seed_topk_select
     src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]

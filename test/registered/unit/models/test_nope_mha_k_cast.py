@@ -5,6 +5,7 @@ from unittest import mock
 import pytest
 import torch
 
+from sglang.srt.layers.attention import backend_resolution
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     forward_mha,
     forward_mha_rocm,
@@ -105,6 +106,7 @@ def test_fp8_dsa_prefix_read_uses_the_hybrid_full_attn_child():
     with (
         mock.patch.object(forward_mha, "_use_aiter_gfx95", True),
         mock.patch.object(forward_mha, "get_attn_backend", return_value=outer),
+        mock.patch.object(backend_resolution, "get_attn_backend", return_value=outer),
         mock.patch.object(forward_mha, "get_kv_layers", return_value=fake_layers),
         mock.patch.object(
             forward_mha,
