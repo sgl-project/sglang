@@ -25,8 +25,9 @@ from sglang.srt.model_loader.loader import (
 from sglang.srt.model_loader.utils import get_model_architecture
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
-from .protocol import compute_env_stamp, hash_quant_config, resolve_cache_quantization
+from .protocol import compute_env_stamp, resolve_cache_quantization
 from .schema import LoadSpec
+from .transport import weight_cache_quant_hash
 
 if TYPE_CHECKING:
     import torch
@@ -176,12 +177,14 @@ def build_load_spec(
     checkpoint_id: str,
     device: torch.device,
     draft_model_idx: Optional[int] = None,
+    transport: Optional[str] = None,
 ) -> LoadSpec:
     """Describe the weights this rank is about to load.
 
     Call it after the parallel groups and the GEMM backends are initialized, and
     before the model is built: construction and loading rewrite the HF and
-    quantization configs.
+    quantization configs. For IPC, pass the daemon's transport so HIP VMM
+    peers also compare the unquantized expert weight layout.
     """
     quant_method, quant_config = resolve_cache_quantization(model_config)
     architectures = model_config.hf_config.architectures
@@ -208,7 +211,12 @@ def build_load_spec(
         draft_model_idx=draft_model_idx,
         # Quantization config.
         quant_method=quant_method,
-        quant_config_hash=hash_quant_config(quant_config),
+        quant_config_hash=weight_cache_quant_hash(
+            quant_method,
+            quant_config,
+            transport=transport,
+            moe_runner_backend=moe_runner.value,
+        ),
         quant_files_hash=_quant_files_hash(model_config, quant_method),
         weight_files=_weight_files(model_config),
         # Parallel config: the layout.

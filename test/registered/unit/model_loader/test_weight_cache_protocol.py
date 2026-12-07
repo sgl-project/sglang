@@ -58,12 +58,14 @@ from sglang.srt.weight_cache.protocol import (
 from sglang.srt.weight_cache.schema import LoadSpec
 from sglang.srt.weight_cache.transport import (
     TORCH_IPC_BACKEND,
+    VMM_FD_BACKEND,
     TorchIpcTransportBackend,
+    weight_cache_quant_hash,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 def _model_config(
@@ -101,7 +103,12 @@ def _runtime_context(*, tp_size=2, tp_rank=0, **server_args):
 
 
 def _make_load_spec(
-    model_config=None, *, checkpoint_id="rev1", draft_model_idx=None, **context
+    model_config=None,
+    *,
+    checkpoint_id="rev1",
+    draft_model_idx=None,
+    transport=None,
+    **context,
 ):
     with _runtime_context(**context):
         return build_load_spec(
@@ -109,6 +116,7 @@ def _make_load_spec(
             checkpoint_id=checkpoint_id,
             device=torch.device("cpu"),
             draft_model_idx=draft_model_idx,
+            transport=transport,
         )
 
 
@@ -589,7 +597,9 @@ class TestDaemonProtocolVersion(CustomTestCase):
             client.settimeout(5)
             server.settimeout(5)
             handler = executor.submit(self.daemon._handle_connection, server)
-            handshake_with_daemon(client)
+            self.assertEqual(
+                handshake_with_daemon(client), self.daemon.transport_backend.name
+            )
             send_msg(
                 client,
                 {
@@ -609,7 +619,75 @@ class TestDaemonProtocolVersion(CustomTestCase):
         self.assertEqual(response["entries"], {})
         self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
 
-    def test_loader_fetches_from_the_daemon(self):
+    def test_rocm_bf16_moe_mismatch_precedes_weight_transfer(self):
+        from sglang.srt.layers.moe import MoeRunnerBackend
+        from sglang.srt.layers.quantization import unquant
+        from sglang.srt.platforms import current_platform
+
+        def config_for(runner, use_aiter, deterministic=False):
+            with mock.patch.multiple(
+                unquant, _use_aiter=use_aiter, _skip_aiter_unquant=deterministic
+            ):
+                return _make_load_spec(
+                    _model_config(dtype=torch.bfloat16),
+                    transport=VMM_FD_BACKEND,
+                    moe_runner_backend=runner.value,
+                )
+
+        with mock.patch.object(current_platform, "is_rocm", return_value=True):
+            aiter_auto = config_for(MoeRunnerBackend.AUTO, True)
+            triton_auto = config_for(MoeRunnerBackend.AUTO, False)
+            self.assertEqual(
+                triton_auto, config_for(MoeRunnerBackend.AUTO, True, deterministic=True)
+            )
+            for daemon_config, engine_config in (
+                (aiter_auto, triton_auto),
+                (
+                    config_for(MoeRunnerBackend.AITER, True),
+                    config_for(MoeRunnerBackend.TRITON, True),
+                ),
+            ):
+                with self.subTest(runner=daemon_config.moe_runner_backend):
+                    self.daemon.config = msgspec.to_builtins(daemon_config)
+                    response = self._exchange(
+                        {
+                            "type": "fetch_state",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "config": msgspec.to_builtins(engine_config),
+                        }
+                    )
+                    self.assertNotEqual(
+                        daemon_config.quant_config_hash, engine_config.quant_config_hash
+                    )
+                    self.assertEqual(response["status"], "mismatch")
+            self.daemon.transport_backend.send_fetch_state_response.assert_not_called()
+
+    def test_rocm_dense_fingerprint_ignores_unset_moe_flags(self):
+        """The scheduler sets MoE flags only for MoE models, so a dense engine's
+        flags can differ from its daemon's; the fingerprints must still match."""
+        from sglang.srt.layers.moe import MoeRunnerBackend
+        from sglang.srt.layers.quantization import unquant
+        from sglang.srt.platforms import current_platform
+
+        hashes = set()
+        for runtime_flag in (MoeRunnerBackend.AUTO, MoeRunnerBackend.TRITON):
+            with (
+                mock.patch.object(current_platform, "is_rocm", return_value=True),
+                mock.patch.multiple(
+                    unquant,
+                    _use_aiter=True,
+                    _skip_aiter_unquant=False,
+                    get_moe_runner_backend=mock.Mock(return_value=runtime_flag),
+                ),
+            ):
+                hashes.add(
+                    _make_load_spec(
+                        transport=VMM_FD_BACKEND, moe_runner_backend="triton"
+                    ).quant_config_hash
+                )
+        self.assertEqual(len(hashes), 1)
+
+    def _loader_fetch(self, handle_request=None, error=None):
         from sglang.srt.configs.load_config import LoadConfig, LoadFormat
         from sglang.srt.weight_cache import ipc_loader
 
@@ -626,12 +704,14 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 conn, _ = listener.accept()
                 with conn:
                     conn.settimeout(5)
-                    self.daemon._handle_connection(conn)
+                    (handle_request or self.daemon._handle_connection)(conn)
 
             loader = ipc_loader.WeightCacheModelLoader(
                 load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE),
                 socket_path=socket_path,
             )
+            model_config = _model_config()
+            device_config = SimpleNamespace(device=torch.device("cpu"))
             # The engine builds the daemon's LoadSpec (_make_message) itself.
             with (
                 ThreadPoolExecutor(max_workers=1) as executor,
@@ -641,13 +721,81 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 ),
             ):
                 daemon = executor.submit(serve_client)
-                response = loader._fetch_from_cache(
-                    _model_config(), SimpleNamespace(device=torch.device("cpu"))
-                )
+                if error is None:
+                    response = loader._fetch_from_cache(model_config, device_config)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        loader._fetch_from_cache(model_config, device_config)
+                    response = None
                 daemon.result(timeout=5)
+        return response
+
+    def test_loader_fetches_from_the_daemon(self):
+        response = self._loader_fetch()
         self.assertEqual(response["config"], self.daemon.config)
         self.assertEqual(response["transport_backend"], TORCH_IPC_BACKEND)
         self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
+
+    def test_loader_negotiates_hip_vmm_weight_fingerprint_before_mapping(self):
+        from sglang.srt.layers.quantization import unquant
+        from sglang.srt.weight_cache import ipc_loader
+
+        for rocm, announced, served, error in (
+            (True, VMM_FD_BACKEND, VMM_FD_BACKEND, None),
+            (True, None, VMM_FD_BACKEND, "requires a daemon that advertises"),
+            (True, TORCH_IPC_BACKEND, VMM_FD_BACKEND, "announced.*but served"),
+            (True, None, TORCH_IPC_BACKEND, None),
+            (False, None, VMM_FD_BACKEND, None),
+        ):
+            with self.subTest(rocm=rocm, announced=announced, served=served):
+                backend = mock.Mock()
+                backend.recv_fetch_state_response.side_effect = lambda sock, result: (
+                    result
+                )
+                with (
+                    mock.patch.object(
+                        ipc_loader.current_platform, "is_rocm", return_value=rocm
+                    ),
+                    mock.patch.object(unquant, "_use_aiter", False),
+                    mock.patch.object(
+                        ipc_loader, "get_client_transport_backend", return_value=backend
+                    ) as choose_backend,
+                    mock.patch.object(ipc_loader, "check_hip_vmm_support"),
+                ):
+                    expected_hash = hash_quant_config(None)
+                    if rocm and announced == VMM_FD_BACKEND:
+                        expected_hash = weight_cache_quant_hash(
+                            "",
+                            None,
+                            transport=VMM_FD_BACKEND,
+                            moe_runner_backend=self.daemon.config["moe_runner_backend"],
+                        )
+                        self.assertNotEqual(expected_hash, hash_quant_config(None))
+
+                    def handle_request(conn):
+                        handshake = recv_msg(conn)
+                        self.assertEqual(handshake["type"], "handshake")
+                        reply = {"status": "ok", "protocol_version": PROTOCOL_VERSION}
+                        if announced is not None:
+                            reply["transport_backend"] = announced
+                        send_msg(conn, reply)
+                        fetch = recv_msg(conn)
+                        self.assertEqual(
+                            fetch["config"]["quant_config_hash"], expected_hash
+                        )
+                        send_msg(conn, {"status": "ok", "transport_backend": served})
+
+                    response = self._loader_fetch(handle_request, error)
+                    if error is None:
+                        self.assertEqual(response["transport_backend"], served)
+                        self.assertEqual(
+                            choose_backend.call_args_list,
+                            [mock.call(TORCH_IPC_BACKEND), mock.call(served)],
+                        )
+                        backend.recv_fetch_state_response.assert_called_once()
+                    else:
+                        choose_backend.assert_called_once_with(TORCH_IPC_BACKEND)
+                        backend.recv_fetch_state_response.assert_not_called()
 
     def test_invalid_client_version_is_rejected_before_config_parse(self):
         for request_type in ("handshake", "fetch_state"):

@@ -81,6 +81,7 @@ from .protocol import (
 from .transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
+    check_hip_vmm_support,
     create_daemon_transport_backend,
     resolve_daemon_transport,
 )
@@ -345,8 +346,8 @@ class WeightCacheDaemon:
 
         from .config import build_load_spec, path_checkpoint_id
 
-        # Resolve the kernel backends as the engine's scheduler does: they decide
-        # post-processing, and LoadSpec compares them.
+        # Weight post-processing reads these process-wide kernel choices (such as
+        # the AITER expert shuffle), so set them as the scheduler does before loading.
         initialize_moe_config()
         initialize_fp8_gemm_config()
         initialize_fp4_gemm_config()
@@ -363,6 +364,7 @@ class WeightCacheDaemon:
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
         check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        check_hip_vmm_support(self.transport_name, quant_method)
         # Elastic EP moves an engine rank's expert shard when it recovers or
         # joins, and rearms EPLB rebalancing: this daemon holds one shard.
         if get_exec().moe.elastic_ep_backend is not None:
@@ -385,6 +387,7 @@ class WeightCacheDaemon:
                 model_config,
                 checkpoint_id=path_checkpoint_id(),
                 device=torch.device(current_platform.device_type, self.gpu_id),
+                transport=self.transport_name,
             )
         )
 
@@ -433,7 +436,13 @@ class WeightCacheDaemon:
         )
 
         # Export all parameters and buffers through the transport backend
-        self._export_state()
+        self._export_state(
+            preserve_aiter_shuffle=(
+                self.transport_name == VMM_FD_BACKEND
+                and current_platform.is_rocm()
+                and not quant_method
+            )
+        )
         if self.transport_name == VMM_FD_BACKEND:
             # The packed weights live in cuMemCreate allocations, which the
             # caching allocator does not count. Add them to what it still
@@ -477,7 +486,7 @@ class WeightCacheDaemon:
                         f"engine itself), or use --weight-cache-transport vmm_fd."
                     )
 
-    def _export_state(self):
+    def _export_state(self, *, preserve_aiter_shuffle=False):
         """Export model state entries through the selected transport backend."""
         self.state_entries.clear()
 
@@ -485,9 +494,14 @@ class WeightCacheDaemon:
         # under every name. state_dict() below emits both tied keys, and with the
         # deduped set the duplicate would be mis-registered as a buffer, not a
         # parameter, on the client.
-        param_names = set(
-            name for name, _ in self.model.named_parameters(remove_duplicate=False)
-        )
+        param_flags = {
+            name: (
+                preserve_aiter_shuffle
+                and name.rsplit(".", 1)[-1] in ("w13_weight", "w2_weight")
+                and getattr(param, "is_shuffled", False) is True
+            )
+            for name, param in self.model.named_parameters(remove_duplicate=False)
+        }
         state_dict_names = set(self.model.state_dict().keys())
 
         # Comprehensions below leave no loop variable behind: with vmm_fd, a
@@ -495,7 +509,7 @@ class WeightCacheDaemon:
 
         # Export all items from state_dict (parameters + persistent buffers)
         state_tensors: Dict[str, Tuple[torch.Tensor, bool]] = {
-            name: (tensor.data, name in param_names)
+            name: (tensor.data, name in param_flags)
             for name, tensor in self.model.state_dict().items()
         }
 
@@ -524,6 +538,10 @@ class WeightCacheDaemon:
             _TRANSFORMERS_MOE_LAYERS.clear()
             gc.collect()
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
+        if preserve_aiter_shuffle:
+            for name, entry in self.state_entries.items():
+                if param_flags.get(name):
+                    entry["aiter_shuffled"] = True
 
         if self.transport_name == VMM_FD_BACKEND:
             # vmm_fd entries carry no handle blob: a client maps the packed
@@ -651,7 +669,14 @@ class WeightCacheDaemon:
         try:
             if req.get("type") == "handshake":
                 check_protocol_version(req.get("protocol_version"))
-                send_msg(conn, {"status": "ok", "protocol_version": PROTOCOL_VERSION})
+                send_msg(
+                    conn,
+                    {
+                        "status": "ok",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transport_backend": self.transport_backend.name,
+                    },
+                )
                 req = recv_msg(conn)
 
             if req.get("type") == "fetch_state":
