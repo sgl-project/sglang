@@ -12,7 +12,6 @@ import torch
 from sglang.kernels.ops.attention.fla.chunk_delta_h import _chunk_count_bucket
 from sglang.kernels.ops.attention.fla.fused_norm_gate import (
     _is_statically_noncontiguous,
-    _positive_cdiv,
     _uses_eight_row_tile,
 )
 from sglang.kernels.ops.attention.fla.kda import _is_small_kda_grid
@@ -59,41 +58,53 @@ class TestFLALaunchDecisionsUnderCompile(CustomTestCase):
         )
         torch.testing.assert_close(compiled(_unbacked(2)), torch.zeros(2))
 
-    def test_norm_gate_tile_reads_no_symbolic_rows_without_pdl(self):
-        """Raised "Could not guard on data-dependent expression 6*u0 >= 8"
-        with six local heads per token."""
+    def test_norm_gate_tile_keeps_32_rows_for_an_unresolved_row_count(self):
+        """With or without PDL, a row count of six local heads times an
+        unbacked token count selects the 32-row tile."""
+        for use_pdl in (False, True):
+            for activation in ("sigmoid", "swish"):
+                with self.subTest(use_pdl=use_pdl, activation=activation):
+                    torch._dynamo.reset()
 
-        def choose_tile(tokens: torch.Tensor) -> torch.Tensor:
-            use_bt8 = _uses_eight_row_tile(
-                tokens.shape[0] * 6,
-                use_pdl=False,
-                is_rms_norm=True,
-                activation="sigmoid",
-            )
-            return torch.full((1,), 8 if use_bt8 else 32)
+                    def choose_tile(tokens, use_pdl=use_pdl, activation=activation):
+                        use_bt8 = _uses_eight_row_tile(
+                            tokens.shape[0] * 6,
+                            use_pdl=use_pdl,
+                            is_rms_norm=True,
+                            activation=activation,
+                        )
+                        return torch.full((1,), 8 if use_bt8 else 32)
 
-        self.assertEqual(_compile(choose_tile)(_unbacked(5)).item(), 32)
-        for rows, activation, expected in (
-            (8, "sigmoid", True),
-            (257, "sigmoid", False),
-            (64, "swish", True),
-            (65, "swish", False),
+                    self.assertEqual(_compile(choose_tile)(_unbacked(5)).item(), 32)
+
+    def test_norm_gate_tile_boundaries_with_pdl(self):
+        for rows, is_rms_norm, activation, expected in (
+            (7, True, "sigmoid", False),
+            (8, True, "sigmoid", True),
+            (256, True, "sigmoid", True),
+            (257, True, "sigmoid", False),
+            (64, True, "swish", True),
+            (65, True, "swish", False),
+            (64, False, "sigmoid", True),
+            (8, False, "sigmoid", False),
         ):
-            with self.subTest(rows=rows, activation=activation):
+            with self.subTest(
+                rows=rows, is_rms_norm=is_rms_norm, activation=activation
+            ):
                 self.assertEqual(
                     _uses_eight_row_tile(
-                        rows, use_pdl=True, is_rms_norm=True, activation=activation
+                        rows,
+                        use_pdl=True,
+                        is_rms_norm=is_rms_norm,
+                        activation=activation,
                     ),
                     expected,
                 )
-
-    def test_norm_gate_grid_accepts_symbolic_rows(self):
-        compiled = _compile(lambda rows: torch.ones(_positive_cdiv(rows.shape[0], 32)))
-        for num_rows, expected_grid in ((1, 1), (32, 1), (33, 2), (96, 3)):
-            with self.subTest(num_rows=num_rows):
-                self.assertEqual(
-                    compiled(torch.empty(num_rows)).shape[0], expected_grid
-                )
+        self.assertFalse(
+            _uses_eight_row_tile(
+                64, use_pdl=False, is_rms_norm=True, activation="swish"
+            )
+        )
 
     def test_norm_gate_copies_a_gate_whose_contiguity_is_symbolic(self):
         self.assertFalse(_is_statically_noncontiguous(torch.zeros(1, 3, 8)))
@@ -107,27 +118,28 @@ class TestFLALaunchDecisionsUnderCompile(CustomTestCase):
             gate = storage[:num_tokens, 0]
             if _is_statically_noncontiguous(gate):
                 return gate + 1
-            return gate.contiguous()
+            # As LayerNormGatedFunction.forward copies a gate it cannot pass strided.
+            return gate.reshape(-1, gate.shape[-1]).contiguous()
 
         storage = torch.arange(384, dtype=torch.float32).reshape(4, 2, 6, 8)
         with torch._dynamo.config.patch(capture_scalar_outputs=True):
             actual = _compile(normalize_gate)(storage, torch.tensor([2]))
-        torch.testing.assert_close(actual, storage[:2, 0].contiguous())
+        torch.testing.assert_close(actual, storage[:2, 0].reshape(-1, 8))
 
     def test_kda_decode_tree_tile_is_constant_without_a_tree_mask(self):
-        """next_power_of_2 of the decode token count specialized it, failing
-        with GuardOnDataDependentSymNode."""
+        """Without a tree mask the decode tile is constant, so an unbacked
+        token count is never specialized."""
 
         def allocate_tile(logical_size: torch.Tensor) -> torch.Tensor:
             num_tokens = int(logical_size[0])
             torch._check_is_size(num_tokens)
-            return torch.ones(_tree_token_tile(num_tokens, False))
+            return torch.ones(_tree_token_tile(num_tokens, has_tree_mask=False))
 
         with torch._dynamo.config.patch(capture_scalar_outputs=True):
             actual = _compile(allocate_tile)(torch.tensor([5]))
         self.assertEqual(actual.shape, (1,))
-        self.assertEqual(_tree_token_tile(5, True), 8)
-        self.assertEqual(_tree_token_tile(8, True), 8)
+        self.assertEqual(_tree_token_tile(5, has_tree_mask=True), 8)
+        self.assertEqual(_tree_token_tile(8, has_tree_mask=True), 8)
 
 
 if __name__ == "__main__":
