@@ -3,8 +3,10 @@ name: PR Test (Xeon)
 on:
   push:
     branches: [ main ]
-  # The workflow file comes from the base branch, so a PR cannot add or edit the steps
-  # that run on the Xeon runners, nor the gate (pr-gate.yml, approval-mode commit).
+  # The workflow file comes from the base branch, so a PR cannot edit this workflow's
+  # steps or its gate (pr-gate.yml, approval-mode commit). A PR could still add its own
+  # `pull_request` workflow targeting xeon-spr: the runners' job-started guard
+  # (scripts/ci/xpu/runner_job_started_guard.sh, deployed on the Xeon hosts) refuses those.
   # No `labeled` type: the approving slash command reruns the gated run.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -84,6 +86,7 @@ jobs:
               - "test/**/!(*.md)"
               - "python/sglang/kernels/aot/**/!(*.md|THIRDPARTYNOTICES.txt|LICENSE)"
               - ".github/workflows/pr-test-xeon.yml"
+              - "scripts/ci/xeon/**"
               - "docker/xeon.Dockerfile"
 
   # ==================== PR Gate ==================== #
@@ -103,7 +106,8 @@ jobs:
     env:
       # PR code runs in this job: no HF token, cache overlays, no workspace bind mount
       # (scripts/ci/xeon/xeon_ci_start_container.sh).
-      XEON_CI_UNTRUSTED: ${{ github.event_name == 'pull_request_target' && '1' || '0' }}
+      # Any PR event, including a reusable call from a PR-triggered caller.
+      XEON_CI_UNTRUSTED: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && '1' || '0' }}
 
     strategy:
       fail-fast: true
@@ -134,7 +138,8 @@ jobs:
       - name: Checkout trusted CI scripts
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          # Under a PR event github.sha can be the PR merge commit; the base is trusted.
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           path: trusted-ci
           sparse-checkout: scripts/ci/xeon
           persist-credentials: false
@@ -153,7 +158,8 @@ jobs:
         with:
           clean: false
           persist-credentials: false
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
+          # On a PR event, always the head commit pr-gate approved, never a caller's ref.
+          ref: ${{ github.event.pull_request.head.sha || inputs.ref || github.sha }}
           # Fork PR code under pull_request_target: pr-gate.yml approved this exact commit
           # first, and the checkout keeps no credentials.
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
@@ -210,9 +216,14 @@ jobs:
           docker build \
             --build-arg "SGLANG_REPO=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
             --build-arg "VER_SGLANG=${CHECKOUT_SHA}" \
+            --iidfile "${RUNNER_TEMP}/xeon-image-id" \
             . -f docker/xeon.Dockerfile  -t sglang_xeon --no-cache
+          # Verify and start this build's immutable ID, not the shared tag another job
+          # on the same daemon could move in between.
+          IMAGE_ID=$(cat "${RUNNER_TEMP}/xeon-image-id")
+          echo "XEON_IMAGE_ID=${IMAGE_ID}" >> "$GITHUB_ENV"
 
-          IMAGE_SHA=$(docker run --rm --entrypoint git sglang_xeon rev-parse HEAD)
+          IMAGE_SHA=$(docker run --rm --entrypoint git "$IMAGE_ID" rev-parse HEAD)
           if [[ "$IMAGE_SHA" != "$CHECKOUT_SHA" ]]; then
             echo "::error::Xeon image source ${IMAGE_SHA} does not match checkout ${CHECKOUT_SHA}"
             exit 1
@@ -234,7 +245,7 @@ jobs:
           run_socket () {
             local sid=$1 cpus=$2 mems=$3 pid=$4
             local cname=ci_sglang_${{ matrix.name }}_s${sid}
-            bash "${TRUSTED_CI}/xeon_ci_start_container.sh" --name "$cname" -- \
+            bash "${TRUSTED_CI}/xeon_ci_start_container.sh" --name "$cname" --image "$XEON_IMAGE_ID" -- \
               --cpuset-cpus="$cpus" --cpuset-mems="$mems" --memory=240g \
               --shm-size=32g \
               -e SGLANG_CPU_OMP_THREADS_BIND="$cpus" || return 1

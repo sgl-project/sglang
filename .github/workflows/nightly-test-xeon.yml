@@ -103,7 +103,11 @@ jobs:
           mkdir -p "$REPORT_DIR"
           touch "$REPORT_DIR/model-summary.md"
           # Trusted run (schedule / dispatch / call): token passed by name and masked.
-          bash scripts/ci/xeon/xeon_ci_start_container.sh --name ci_sglang_${{ matrix.name }} -- --shm-size=32g
+          # The script comes from the workflow's own revision, so an older inputs.ref
+          # (without scripts/ci/xeon) still works.
+          START="${RUNNER_TEMP}/xeon_ci_start_container.sh"
+          git show "${{ github.sha }}:scripts/ci/xeon/xeon_ci_start_container.sh" > "$START"
+          bash "$START" --name ci_sglang_${{ matrix.name }} -- --shm-size=32g
 
       - name: Check AMX support
         id: check_amx
