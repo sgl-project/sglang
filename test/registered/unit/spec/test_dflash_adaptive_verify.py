@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import random
+import threading
 import types
 import unittest
+import weakref
 from typing import Sequence, Tuple
 from unittest import mock
 
@@ -434,6 +437,9 @@ class TestDFlashWorkerV2AdaptiveVerify(unittest.TestCase):
         )
         worker._observe_acceptance = types.MethodType(
             worker_mod.DFlashWorkerV2._observe_acceptance, worker
+        )
+        worker._observe_adaptive_verify_accept_lens = types.MethodType(
+            worker_mod.DFlashWorkerV2._observe_adaptive_verify_accept_lens, worker
         )
         worker._select_adaptive_verify_width = types.MethodType(
             worker_mod.DFlashWorkerV2._select_adaptive_verify_width, worker
@@ -986,6 +992,658 @@ class TestDFlashWorkerV2AdaptiveVerify(unittest.TestCase):
                 raise RuntimeError("boom")
         self.assertEqual(target_mr.attn_backend, "attn_8")
         self.assertEqual(target_mr.decode_cuda_graph_runner, "graph_8")
+
+    def _run_tp_adaptive_verify_init(
+        self,
+        *,
+        candidate_widths: Sequence[int] = (4, 6, 8),
+        world_size: int = 2,
+        has_target_graphs: bool = True,
+        fail_attn_widths_by_rank: dict[int, set[int]] | None = None,
+        fail_graph_widths_by_rank: dict[int, set[int]] | None = None,
+        is_cuda_flag: bool = False,
+        mem_gb_by_rank_width: dict[tuple[int, int], float | Exception] | None = None,
+        runner_cls_override=None,
+    ):
+        """Run adaptive verify target-state init in lockstep across fake TP ranks."""
+        worker_mod = self._import_worker_mod()
+        fail_attn = fail_attn_widths_by_rank or {}
+        fail_graph = fail_graph_widths_by_rank or {}
+        mem_map = mem_gb_by_rank_width or {}
+        mem_query_calls: list[tuple[int, bool]] = []
+        attn_attempts: dict[int, list[int]] = {r: [] for r in range(world_size)}
+
+        class _FakeAttnBackend:
+            def __init__(self, rank: int, width: int):
+                self.rank = rank
+                self.width = width
+
+        class _FakeGraphRunner:
+            def __init__(
+                self,
+                model_runner,
+                *,
+                attn_backend=None,
+                speculative_num_steps=None,
+                speculative_num_draft_tokens=None,
+            ):
+                rank = model_runner._test_rank
+                width = int(speculative_num_draft_tokens)
+                graph_attempts[rank].append(width)
+                if width in fail_graph.get(rank, ()):
+                    raise RuntimeError(f"rank {rank} graph OOM at width={width}")
+                self.rank = rank
+                self.attn_backend = attn_backend
+                self.speculative_num_draft_tokens = width
+
+        tl = threading.local()
+
+        @contextlib.contextmanager
+        def _fake_override(**kwargs):
+            state = getattr(tl, "spec_state", None)
+            if state is None:
+                state = {"speculative_num_draft_tokens": 8}
+                tl.spec_state = state
+            saved = dict(state)
+            state.update(kwargs)
+            try:
+                yield
+            finally:
+                state.clear()
+                state.update(saved)
+
+        fake_spec = types.SimpleNamespace(override=_fake_override)
+        fake_cpu_group = object()
+        fake_parallel = types.SimpleNamespace(
+            tp_group=types.SimpleNamespace(
+                world_size=world_size, cpu_group=fake_cpu_group
+            )
+        )
+
+        workers = []
+        graph_attempts: dict[int, list[int]] = {r: [] for r in range(world_size)}
+        created_attn_refs: dict[tuple[int, int], weakref.ref] = {}
+        eager_runner = ("eager",)
+        mem_idx_by_rank: dict[int, int] = {r: 0 for r in range(world_size)}
+        secondary_ordered = tuple(
+            sorted({int(w) for w in candidate_widths if 2 <= int(w) < 8})
+        )
+
+        def _fake_get_available_gpu_memory(
+            device, gpu_id, distributed=False, empty_cache=True, cpu_group=None
+        ):
+            rank = int(gpu_id)
+            mem_query_calls.append((rank, bool(distributed)))
+            idx = mem_idx_by_rank[rank]
+            mem_idx_by_rank[rank] = idx + 1
+            width = secondary_ordered[idx]
+            outcome = mem_map.get((rank, width), 20.0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return float(outcome)
+
+        for rank in range(world_size):
+            _, worker = self._make_minimal_worker(block_size=8)
+            worker.gpu_id = rank
+            worker._target_tp_rank = rank
+            cfg = AdaptiveVerifyConfig(
+                candidate_widths=tuple(candidate_widths),
+                min_batch_size=2,
+                sync_mode="sync",
+                switch_hysteresis=0.0,
+                log_interval=0,
+            )
+            worker._adaptive_verify_config = cfg
+            worker._adaptive_verify_controller = DFlashAdaptiveVerifyController(
+                block_size=8, config=cfg, log_rank=False
+            )
+
+            def _make_get_attn(r: int):
+                def _get_attn(init_new_workspace=False):
+                    width = int(tl.spec_state["speculative_num_draft_tokens"])
+                    attn_attempts[r].append(width)
+                    if width in fail_attn.get(r, ()):
+                        raise RuntimeError(f"rank {r} attn OOM at width={width}")
+                    backend = _FakeAttnBackend(r, width)
+                    created_attn_refs[(r, width)] = weakref.ref(backend)
+                    return backend
+
+                return _get_attn
+
+            runner_cls = (
+                runner_cls_override
+                if runner_cls_override is not None
+                else _FakeGraphRunner
+            )
+            target_mr = types.SimpleNamespace(
+                _test_rank=rank,
+                attn_backend=("attn", 8),
+                decode_cuda_graph_runner=(
+                    ("graph", 8) if has_target_graphs else eager_runner
+                ),
+                eager_runner=eager_runner,
+                init_new_workspace=False,
+                _get_attention_backend=_make_get_attn(rank),
+                _decode_cuda_graph_runner_cls=lambda cls=runner_cls: cls,
+            )
+            worker._target_worker = types.SimpleNamespace(model_runner=target_mr)
+            workers.append(worker)
+
+        all_reduce_calls: list[tuple[tuple[int, ...], object]] = []
+        slots: list[torch.Tensor] = []
+        lock = threading.Lock()
+        start_barrier = threading.Barrier(world_size, timeout=5.0)
+        end_barrier = threading.Barrier(world_size, timeout=5.0)
+
+        def _fake_all_reduce(tensor, op=None, group=None):
+            self.assertIs(op, torch.distributed.ReduceOp.MIN)
+            self.assertIs(group, fake_cpu_group)
+            with lock:
+                slots.append(tensor)
+            leader = start_barrier.wait()
+            if leader == 0:
+                shapes = {tuple(t.shape) for t in slots}
+                self.assertEqual(len(shapes), 1)
+                reduced = torch.stack([t.clone() for t in slots], dim=0).amin(dim=0)
+                for t in slots:
+                    t.copy_(reduced)
+                all_reduce_calls.append((tuple(tensor.shape), group))
+                slots.clear()
+            end_barrier.wait()
+
+        errors: list[BaseException | None] = [None] * world_size
+
+        def _run_rank(r: int):
+            try:
+                workers[r]._init_adaptive_verify_target_states()
+            except BaseException as exc:  # pragma: no cover - re-raised below
+                errors[r] = exc
+                start_barrier.abort()
+                end_barrier.abort()
+
+        with (
+            mock.patch.object(worker_mod, "get_spec", return_value=fake_spec),
+            mock.patch.object(worker_mod, "get_parallel", return_value=fake_parallel),
+            mock.patch.object(worker_mod, "is_cuda", return_value=is_cuda_flag),
+            mock.patch.object(
+                worker_mod,
+                "get_available_gpu_memory",
+                side_effect=_fake_get_available_gpu_memory,
+            ),
+            mock.patch.object(torch.distributed, "is_initialized", return_value=True),
+            mock.patch.object(
+                torch.distributed, "all_reduce", side_effect=_fake_all_reduce
+            ),
+            self.assertLogs(worker_mod.logger, level="WARNING") as log_cm,
+        ):
+            # Emit one dummy sentinel warning only if caller expects none; we
+            # inspect real warnings below by filtering it out.
+            worker_mod.logger.warning("__tp_sync_test_sentinel__")
+            threads = [
+                threading.Thread(target=_run_rank, args=(r,)) for r in range(world_size)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10.0)
+                self.assertFalse(thread.is_alive())
+
+        for err in errors:
+            if err is not None:
+                raise err
+
+        warnings = [
+            msg for msg in log_cm.output if "__tp_sync_test_sentinel__" not in msg
+        ]
+        self._last_tp_init_mem_queries = mem_query_calls
+        self._last_tp_init_attn_attempts = attn_attempts
+        return workers, graph_attempts, created_attn_refs, all_reduce_calls, warnings
+
+    def test_tp_sync_asymmetric_graph_failure_drops_width_and_releases_refs(self):
+        workers, graph_attempts, attn_refs, all_reduce_calls, warnings = (
+            self._run_tp_adaptive_verify_init(
+                candidate_widths=(4, 6, 8),
+                world_size=2,
+                has_target_graphs=True,
+                fail_graph_widths_by_rank={1: {4}},
+            )
+        )
+        # Both ranks agree on {6, 8}; rank 0 drops width=4 cleanly.
+        self.assertEqual(
+            sorted(workers[0]._adaptive_verify_target_states.keys()), [6, 8]
+        )
+        self.assertEqual(
+            sorted(workers[1]._adaptive_verify_target_states.keys()), [6, 8]
+        )
+        self.assertEqual(graph_attempts[0], [4, 6])
+        self.assertEqual(graph_attempts[1], [4, 6])
+        self.assertGreaterEqual(len(all_reduce_calls), 1)
+        # Rank 0 released its dropped width=4 state reference.
+        gc.collect()
+        self.assertIsNone(attn_refs[(0, 4)]())
+        self.assertIsNotNone(attn_refs[(0, 6)]())
+        self.assertTrue(
+            any(
+                "dropped widths [4]" in msg and "agreed widths=[6, 8]" in msg
+                for msg in warnings
+            ),
+            f"Expected TP disagreement warning in {warnings}",
+        )
+
+    def test_tp_sync_asymmetric_attn_failure_skips_graph_capture_on_all_ranks(self):
+        workers, graph_attempts, attn_refs, _, warnings = (
+            self._run_tp_adaptive_verify_init(
+                candidate_widths=(4, 6, 8),
+                world_size=2,
+                has_target_graphs=True,
+                fail_attn_widths_by_rank={1: {4}},
+            )
+        )
+        # Pre-capture consensus prevents rank 0 from entering graph capture for width=4.
+        self.assertEqual(graph_attempts[0], [6])
+        self.assertEqual(graph_attempts[1], [6])
+        self.assertEqual(
+            sorted(workers[0]._adaptive_verify_target_states.keys()), [6, 8]
+        )
+        self.assertEqual(
+            sorted(workers[1]._adaptive_verify_target_states.keys()), [6, 8]
+        )
+        gc.collect()
+        self.assertIsNone(attn_refs[(0, 4)]())
+        self.assertTrue(
+            any(
+                "dropped widths [4]" in msg and "agreed widths=[6, 8]" in msg
+                for msg in warnings
+            ),
+            f"Expected TP disagreement warning in {warnings}",
+        )
+
+    def test_tp_sync_all_secondary_widths_fail_across_ranks_falls_back_to_full(self):
+        workers, _, _, _, warnings = self._run_tp_adaptive_verify_init(
+            candidate_widths=(4, 6, 8),
+            world_size=2,
+            has_target_graphs=False,
+            fail_attn_widths_by_rank={0: {4}, 1: {6}},
+        )
+        # Intersection is {full_width} only on every rank.
+        for worker in workers:
+            self.assertEqual(sorted(worker._adaptive_verify_target_states.keys()), [8])
+
+        batch = types.SimpleNamespace(
+            return_logprob=False,
+            has_grammar=False,
+            hisparse_coordinator=None,
+            sampling_info=types.SimpleNamespace(
+                sampling_mask_batch_indices=None, watermark=None
+            ),
+        )
+        for worker in workers:
+            worker._draft_confidence = torch.full((32, 7), 0.50)
+            self.assertEqual(
+                worker._select_adaptive_verify_width(batch=batch, bs=32), 8
+            )
+            self.assertEqual(worker._adaptive_verify_controller.step_count, 0)
+        self.assertTrue(
+            any(
+                "dropped widths [4, 6]" in msg and "agreed widths=[8]" in msg
+                for msg in warnings
+            ),
+            f"Expected TP disagreement warning in {warnings}",
+        )
+
+    def test_tp_sync_deduplicates_candidate_widths_before_collectives(self):
+        workers, _, _, _, _ = self._run_tp_adaptive_verify_init(
+            candidate_widths=(6, 4, 4, 8, 6),
+            world_size=2,
+            has_target_graphs=True,
+            fail_graph_widths_by_rank={1: {4}},
+        )
+        self.assertEqual(
+            sorted(workers[0]._adaptive_verify_target_states.keys()), [6, 8]
+        )
+        self.assertEqual(
+            sorted(workers[1]._adaptive_verify_target_states.keys()), [6, 8]
+        )
+
+    def test_tp_sync_single_rank_skips_distributed_collectives(self):
+        workers, _, _, all_reduce_calls, warnings = self._run_tp_adaptive_verify_init(
+            candidate_widths=(4, 6, 8),
+            world_size=1,
+            has_target_graphs=True,
+        )
+        self.assertEqual(
+            sorted(workers[0]._adaptive_verify_target_states.keys()), [4, 6, 8]
+        )
+        self.assertEqual(all_reduce_calls, [])
+        self.assertEqual(warnings, [])
+
+    def test_tp_sync_symmetric_success_preserves_all_widths_without_warning(self):
+        workers, graph_attempts, _, all_reduce_calls, warnings = (
+            self._run_tp_adaptive_verify_init(
+                candidate_widths=(4, 6, 8),
+                world_size=2,
+                has_target_graphs=True,
+            )
+        )
+        for rank, worker in enumerate(workers):
+            self.assertEqual(
+                sorted(worker._adaptive_verify_target_states.keys()), [4, 6, 8]
+            )
+            self.assertEqual(graph_attempts[rank], [4, 6])
+        self.assertGreaterEqual(len(all_reduce_calls), 1)
+        self.assertEqual(warnings, [])
+
+    def test_tp_sync_empty_flags_guard_skips_collective(self):
+        worker_mod = self._import_worker_mod()
+        with mock.patch.object(torch.distributed, "all_reduce") as mock_ar:
+            self.assertEqual(
+                worker_mod._reduce_tp_flag_consensus([], object()), ([], [])
+            )
+            mock_ar.assert_not_called()
+
+    def test_tp_sync_asymmetric_memory_query_exception_and_low_mem_no_deadlock(self):
+        # Rank 1 raises inside local GPU memory query for width=4 while rank 0
+        # has plenty of VRAM; width=6 has sufficient VRAM on both ranks.
+        workers, graph_attempts, _, _, warnings = self._run_tp_adaptive_verify_init(
+            candidate_widths=(4, 6, 8),
+            world_size=2,
+            has_target_graphs=True,
+            is_cuda_flag=True,
+            mem_gb_by_rank_width={
+                (0, 4): 10.0,
+                (1, 4): RuntimeError("CUDA driver error in mem_get_info"),
+                (0, 6): 10.0,
+                (1, 6): 10.0,
+            },
+        )
+        # Every memory query must run locally (distributed=False) so an
+        # exception on one rank never strands peers inside a nested collective.
+        self.assertTrue(
+            all(not dist_flag for _, dist_flag in self._last_tp_init_mem_queries)
+        )
+        self.assertEqual(len(self._last_tp_init_mem_queries), 4)
+        # Both ranks skip attention-backend and graph capture for width=4.
+        self.assertEqual(self._last_tp_init_attn_attempts[0], [6])
+        self.assertEqual(self._last_tp_init_attn_attempts[1], [6])
+        self.assertEqual(graph_attempts[0], [6])
+        self.assertEqual(graph_attempts[1], [6])
+        self.assertEqual(
+            sorted(workers[0]._adaptive_verify_target_states.keys()), [6, 8]
+        )
+        self.assertEqual(
+            sorted(workers[1]._adaptive_verify_target_states.keys()), [6, 8]
+        )
+        self.assertTrue(
+            any(
+                "dropped widths [4]" in msg and "agreed widths=[6, 8]" in msg
+                for msg in warnings
+            ),
+            f"Expected TP disagreement warning in {warnings}",
+        )
+
+        # Asymmetric low-VRAM (<2.0 GB on rank 1) drops width=4 cleanly too.
+        workers_low, graph_attempts_low, _, _, _ = self._run_tp_adaptive_verify_init(
+            candidate_widths=(4, 6, 8),
+            world_size=2,
+            has_target_graphs=True,
+            is_cuda_flag=True,
+            mem_gb_by_rank_width={
+                (0, 4): 10.0,
+                (1, 4): 1.0,
+                (0, 6): 10.0,
+                (1, 6): 10.0,
+            },
+        )
+        self.assertEqual(self._last_tp_init_attn_attempts[0], [6])
+        self.assertEqual(self._last_tp_init_attn_attempts[1], [6])
+        self.assertEqual(graph_attempts_low[0], [6])
+        self.assertEqual(graph_attempts_low[1], [6])
+        self.assertEqual(
+            sorted(workers_low[0]._adaptive_verify_target_states.keys()), [6, 8]
+        )
+        self.assertEqual(
+            sorted(workers_low[1]._adaptive_verify_target_states.keys()), [6, 8]
+        )
+
+    def test_tp_sync_dropped_graph_runner_calls_cleanup_and_breaks_cycle_without_gc(
+        self,
+    ):
+        cleanup_calls: list[tuple[int, int]] = []
+        reset_calls: list[tuple[int, int]] = []
+        runner_refs: dict[tuple[int, int], weakref.ref] = {}
+        backend_refs: dict[tuple[int, int], weakref.ref] = {}
+
+        class _FakeCudaGraph:
+            def __init__(self, rank: int, width: int):
+                self.rank = rank
+                self.width = width
+
+            def reset(self) -> None:
+                reset_calls.append((self.rank, self.width))
+
+        class _CyclicBackend:
+            def __init__(self, runner, rank: int, width: int):
+                self._cuda_graph_runner = runner
+                self._rank = rank
+                self._width = width
+                self._graphs = {(1, None): _FakeCudaGraph(rank, width)}
+
+            def cleanup(self) -> None:
+                cleanup_calls.append((self._rank, self._width))
+                for g in self._graphs.values():
+                    g.reset()
+                self._graphs.clear()
+
+        class _CyclicGraphRunner:
+            def __init__(
+                self,
+                model_runner,
+                *,
+                attn_backend=None,
+                speculative_num_steps=None,
+                speculative_num_draft_tokens=None,
+            ):
+                rank = model_runner._test_rank
+                width = int(speculative_num_draft_tokens)
+                if rank == 1 and width == 4:
+                    raise RuntimeError("rank 1 OOM during width=4 capture")
+                self.attn_backend = attn_backend
+                self.backend = _CyclicBackend(self, rank, width)
+                runner_refs[(rank, width)] = weakref.ref(self)
+                backend_refs[(rank, width)] = weakref.ref(self.backend)
+
+        gc.collect()
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            workers, _, attn_refs, _, _ = self._run_tp_adaptive_verify_init(
+                candidate_widths=(4, 6, 8),
+                world_size=2,
+                has_target_graphs=True,
+                runner_cls_override=_CyclicGraphRunner,
+            )
+            # Without running cyclic GC, dropped width=4 must have had backend
+            # cleanup() + graph.reset() invoked AND its runner<->backend cycle
+            # broken so runner, backend, and attn_backend are freed immediately.
+            self.assertEqual(cleanup_calls, [(0, 4)])
+            self.assertEqual(reset_calls, [(0, 4)])
+            self.assertIsNone(runner_refs[(0, 4)]())
+            self.assertIsNone(backend_refs[(0, 4)]())
+            self.assertIsNone(attn_refs[(0, 4)]())
+            # Kept width=6 stays live on both ranks.
+            self.assertIsNotNone(runner_refs[(0, 6)]())
+            self.assertIsNotNone(runner_refs[(1, 6)]())
+            self.assertEqual(
+                sorted(workers[0]._adaptive_verify_target_states.keys()), [6, 8]
+            )
+            self.assertEqual(
+                sorted(workers[1]._adaptive_verify_target_states.keys()), [6, 8]
+            )
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+            gc.collect()
+
+    def test_tp_sync_runtime_width_broadcast_prevents_lagged_event_divergence(self):
+        worker_mod = self._import_worker_mod()
+
+        class _ControllableEvent:
+            def __init__(self, ready: bool):
+                self._ready = ready
+
+            def query(self) -> bool:
+                return self._ready
+
+            def record(self) -> None:
+                pass
+
+        workers = []
+        for rank in range(2):
+            _, w = self._make_minimal_worker(block_size=8)
+            w._target_tp_rank = rank
+            cfg = AdaptiveVerifyConfig(
+                candidate_widths=(4, 6, 8),
+                min_batch_size=2,
+                sync_mode="lagged",
+                ema_alpha=0.25,
+                switch_hysteresis=0.02,
+                log_interval=0,
+            )
+            w._adaptive_verify_config = cfg
+            w._adaptive_verify_controller = DFlashAdaptiveVerifyController(
+                block_size=8, config=cfg, log_rank=False
+            )
+            w._adaptive_verify_target_states = {
+                4: ("a4", "g4"),
+                6: ("a6", "g6"),
+                8: ("a8", "g8"),
+            }
+            for _ in range(10):
+                w._adaptive_verify_controller._update_ema_survival(
+                    [0.95, 0.90, 0.85, 0.80, 0.75, 0.70, 0.65]
+                )
+            workers.append(w)
+
+        batch = types.SimpleNamespace(
+            return_logprob=False,
+            has_grammar=False,
+            hisparse_coordinator=None,
+            sampling_info=types.SimpleNamespace(
+                sampling_mask_batch_indices=None, watermark=None
+            ),
+        )
+        # Use non-zero subgroup global ranks [2, 3] to also verify src=ranks[0].
+        fake_cpu_group = object()
+        tl = threading.local()
+
+        def _fake_get_parallel():
+            r = tl.rank
+            return types.SimpleNamespace(
+                tp_rank=r,
+                tp_group=types.SimpleNamespace(
+                    world_size=2,
+                    rank_in_group=r,
+                    ranks=[2, 3],
+                    cpu_group=fake_cpu_group,
+                ),
+            )
+
+        broadcast_srcs: list[int] = []
+        slots: dict[int, torch.Tensor] = {}
+        lock = threading.Lock()
+        b1 = threading.Barrier(2, timeout=5.0)
+        b2 = threading.Barrier(2, timeout=5.0)
+
+        def _fake_broadcast(tensor, src=0, group=None):
+            self.assertIs(group, fake_cpu_group)
+            with lock:
+                slots[tl.rank] = tensor
+            if b1.wait() == 0:
+                self.assertEqual(src, 2)
+                broadcast_srcs.append(src)
+                leader_val = slots[0].clone()
+                for t in slots.values():
+                    t.copy_(leader_val)
+                slots.clear()
+            b2.wait()
+
+        low_surv = torch.tensor(
+            [0.10, 0.01, 0.001, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32
+        )
+        chosen: dict[int, list[int]] = {0: [], 1: []}
+        errors: list[BaseException | None] = [None, None]
+        ema1_before = list(workers[1]._adaptive_verify_controller._ema_survival)
+
+        def _run_rank(r: int):
+            tl.rank = r
+            try:
+                for step in range(1, 9):
+                    ctrl = workers[r]._adaptive_verify_controller
+                    ctrl._lagged_cpu_buf = low_surv.clone()
+                    ctrl._lagged_valid_len = 7
+                    # Simulate rank-1 lagged D2H event skew on step 3.
+                    ctrl._lagged_event = _ControllableEvent(not (r == 1 and step == 3))
+                    width = workers[r]._select_adaptive_verify_width(batch=batch, bs=16)
+                    chosen[r].append(width)
+                    workers[r]._observe_adaptive_verify_accept_lens(
+                        torch.tensor([0, 0, 0, 0], dtype=torch.int32),
+                        verify_width=width,
+                    )
+            except BaseException as exc:  # pragma: no cover - re-raised below
+                errors[r] = exc
+                b1.abort()
+                b2.abort()
+
+        with (
+            mock.patch.object(
+                worker_mod, "get_parallel", side_effect=_fake_get_parallel
+            ),
+            mock.patch.object(torch.distributed, "is_initialized", return_value=True),
+            mock.patch.object(
+                torch.distributed, "broadcast", side_effect=_fake_broadcast
+            ),
+        ):
+            threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10.0)
+                self.assertFalse(thread.is_alive())
+
+        for err in errors:
+            if err is not None:
+                raise err
+
+        # Both ranks execute the exact same width schedule (shrinking 8 -> 4).
+        self.assertEqual(chosen[0], chosen[1])
+        self.assertIn(8, chosen[0])
+        self.assertIn(4, chosen[0])
+        self.assertEqual(len(broadcast_srcs), 8)
+        # Only rank 0 drives controller state and observe_accept_lens; rank 1
+        # never updates its controller or stages lagged observations.
+        self.assertEqual(workers[0]._adaptive_verify_controller.step_count, 8)
+        self.assertEqual(workers[1]._adaptive_verify_controller.step_count, 0)
+        self.assertEqual(
+            workers[1]._adaptive_verify_controller._ema_survival, ema1_before
+        )
+        self.assertNotEqual(
+            workers[0]._adaptive_verify_controller._ema_survival, ema1_before
+        )
+
+        # Single-rank (tp_size == 1) skips broadcast completely.
+        single_parallel = types.SimpleNamespace(
+            tp_rank=0,
+            tp_group=types.SimpleNamespace(
+                world_size=1, rank_in_group=0, ranks=[0], cpu_group=fake_cpu_group
+            ),
+        )
+        with (
+            mock.patch.object(worker_mod, "get_parallel", return_value=single_parallel),
+            mock.patch.object(torch.distributed, "is_initialized", return_value=True),
+            mock.patch.object(torch.distributed, "broadcast") as mock_bcast,
+        ):
+            workers[0]._select_adaptive_verify_width(batch=batch, bs=16)
+            mock_bcast.assert_not_called()
 
 
 if __name__ == "__main__":

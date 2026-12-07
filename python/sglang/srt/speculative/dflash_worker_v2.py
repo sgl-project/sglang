@@ -56,6 +56,9 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import SamplingPrewarmResult
+from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+    release_decode_cuda_graph,
+)
 from sglang.srt.model_executor.runner_utils.pool import (
     disable_graph_pool_borrow,
     graph_pool_borrow_enabled,
@@ -178,6 +181,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import (
     async_h2d,
+    get_available_gpu_memory,
     is_cuda,
     is_gfx95_supported,
     is_hip,
@@ -212,6 +216,102 @@ def _unit_scale_on_hip(scale):
     """ROCm: a missing draft KV scale becomes 1.0, which takes the fused fp8 write (bit-exact
     with the eager saturating cast it replaces); other platforms keep None."""
     return 1.0 if scale is None and is_hip() else scale
+
+
+def _get_adaptive_verify_tp_group():
+    """Return the target TP group when multi-rank CPU TP sync is active."""
+    if not torch.distributed.is_initialized():
+        return None
+    tp_group = get_parallel().tp_group
+    if (
+        tp_group is None
+        or int(tp_group.world_size) <= 1
+        or getattr(tp_group, "cpu_group", None) is None
+    ):
+        return None
+    return tp_group
+
+
+def _get_adaptive_verify_tp_cpu_group():
+    """Return the target TP CPU process group when multi-rank TP sync is active."""
+    tp_group = _get_adaptive_verify_tp_group()
+    return None if tp_group is None else tp_group.cpu_group
+
+
+def _is_tp_group_leader(tp_group, fallback_rank: int) -> bool:
+    """Return True if the current process is rank 0 within ``tp_group``."""
+    rank_in_group = getattr(tp_group, "rank_in_group", None)
+    if rank_in_group is not None:
+        return int(rank_in_group) == 0
+    tp_rank = getattr(get_parallel(), "tp_rank", None)
+    if tp_rank is not None:
+        return int(tp_rank) == 0
+    return int(fallback_rank) == 0
+
+
+def _resolve_tp_group_src_rank(tp_group) -> int:
+    """Resolve the global source rank corresponding to group rank 0."""
+    ranks = getattr(tp_group, "ranks", None)
+    if ranks:
+        return int(ranks[0])
+    cpu_group = getattr(tp_group, "cpu_group", None)
+    if isinstance(cpu_group, torch.distributed.ProcessGroup):
+        return int(torch.distributed.get_global_rank(cpu_group, 0))
+    return 0
+
+
+def _reduce_tp_flag_consensus(
+    flags: list[bool], cpu_group
+) -> tuple[list[bool], list[bool]]:
+    """Compute per-entry (all_true, any_true) across TP ranks with one MIN reduce."""
+    if not flags:
+        return [], []
+    local_ok = [1 if flag else 0 for flag in flags]
+    n = len(local_ok)
+    # Pack [ok, 1 - ok] so a single ReduceOp.MIN computes both
+    # all_true (min(ok) == 1) and any_true (min(1 - ok) == 0).
+    sync_buf = torch.tensor(
+        local_ok + [1 - v for v in local_ok],
+        dtype=torch.int32,
+    )
+    torch.distributed.all_reduce(
+        sync_buf,
+        op=torch.distributed.ReduceOp.MIN,
+        group=cpu_group,
+    )
+    reduced = sync_buf.tolist()
+    all_ok = [v == 1 for v in reduced[:n]]
+    any_ok = [v == 0 for v in reduced[n:]]
+    return all_ok, any_ok
+
+
+def _broadcast_tp_verify_width(width: int, tp_group) -> int:
+    """Broadcast rank 0's chosen verify width across the target TP CPU group."""
+    src = _resolve_tp_group_src_rank(tp_group)
+    buf = torch.tensor([int(width)], dtype=torch.int32)
+    torch.distributed.broadcast(buf, src=src, group=tp_group.cpu_group)
+    return int(buf.item())
+
+
+def _release_dropped_adaptive_verify_state(
+    dropped_state: tuple, *, eager_runner
+) -> None:
+    """Release captured CUDA graphs and break runner/backend reference cycles."""
+    attn_backend_k, graph_runner_k = dropped_state
+    if graph_runner_k is not None and graph_runner_k is not eager_runner:
+        backend = getattr(graph_runner_k, "backend", None)
+        if backend is not None and callable(getattr(backend, "cleanup", None)):
+            release_decode_cuda_graph(
+                decode_runner=graph_runner_k,
+                eager_runner=eager_runner,
+            )
+            # Break the runner <-> backend cycle explicitly so both the runner
+            # and its attention backend are freed by refcounting even when
+            # cyclic GC is disabled or the heap is frozen.
+            graph_runner_k.backend = None
+        if hasattr(graph_runner_k, "attn_backend"):
+            graph_runner_k.attn_backend = None
+    del attn_backend_k, graph_runner_k
 
 
 class _DflashDraftSampler:
@@ -1241,42 +1341,85 @@ class DFlashWorkerV2(BaseSpecWorker):
             return
         target_model_runner = self._target_worker.model_runner
         full_width = int(self.block_size)
+        eager_runner = getattr(target_model_runner, "eager_runner", None)
+        base_graph_runner = target_model_runner.decode_cuda_graph_runner
+        prev_states = getattr(self, "_adaptive_verify_target_states", None) or {}
         self._adaptive_verify_target_states = {
             full_width: (
                 target_model_runner.attn_backend,
-                target_model_runner.decode_cuda_graph_runner,
+                base_graph_runner,
             )
         }
-        has_target_graphs = (
-            target_model_runner.decode_cuda_graph_runner is not None
-            and target_model_runner.decode_cuda_graph_runner
-            is not getattr(target_model_runner, "eager_runner", None)
+        for prev_width, prev_state in prev_states.items():
+            if prev_width != full_width and prev_state[1] is not base_graph_runner:
+                _release_dropped_adaptive_verify_state(
+                    prev_state, eager_runner=eager_runner
+                )
+        prev_states.clear()
+
+        # Deduplicate and sort candidate widths before any TP collective so every
+        # rank iterates the exact same sequence regardless of local failures.
+        secondary_widths = tuple(
+            sorted(
+                {
+                    int(width)
+                    for width in self._adaptive_verify_config.candidate_widths
+                    if 2 <= int(width) < full_width
+                }
+            )
         )
-        for width in self._adaptive_verify_config.candidate_widths:
-            width = int(width)
-            if (
-                width >= full_width
-                or width < 2
-                or width in self._adaptive_verify_target_states
-            ):
-                continue
-            try:
-                if has_target_graphs and is_cuda():
-                    available_mem = self._tp_sync.available_memory_gb(
-                        SpecTpSyncSite.DFLASH_MEM,
+        if not secondary_widths:
+            return
+
+        has_target_graphs = (
+            base_graph_runner is not None and base_graph_runner is not eager_runner
+        )
+        cpu_group = _get_adaptive_verify_tp_cpu_group()
+        dropped_on_tp_disagreement: list[int] = []
+
+        for width in secondary_widths:
+            if has_target_graphs and is_cuda():
+                mem_ok = True
+                try:
+                    # Query local free memory without a nested collective so an
+                    # asymmetric exception here can never desynchronize peers on
+                    # cpu_group; consensus happens unconditionally below.
+                    available_mem = get_available_gpu_memory(
                         self.device,
                         self.gpu_id,
-                        group=get_parallel().tp_group,
+                        distributed=False,
                     )
                     if available_mem < 2.0:
-                        if self._target_tp_rank == 0:
-                            logger.warning(
-                                "DFLASH adaptive verify skipping width=%d graph "
-                                "capture (only %.2f GB GPU memory free).",
-                                width,
-                                available_mem,
-                            )
+                        mem_ok = False
+                        logger.warning(
+                            "DFLASH adaptive verify skipping width=%d graph "
+                            "capture on tp_rank=%d (only %.2f GB GPU memory free).",
+                            width,
+                            self._target_tp_rank,
+                            available_mem,
+                        )
+                except Exception as exc:
+                    mem_ok = False
+                    logger.warning(
+                        "DFLASH adaptive verify failed to query GPU memory "
+                        "for width=%d on tp_rank=%d (skipping width): %s",
+                        width,
+                        self._target_tp_rank,
+                        exc,
+                    )
+                if cpu_group is not None:
+                    all_mem_ok, any_mem_ok = _reduce_tp_flag_consensus(
+                        [mem_ok], cpu_group
+                    )
+                    if not all_mem_ok[0]:
+                        if any_mem_ok[0]:
+                            dropped_on_tp_disagreement.append(width)
                         continue
+                elif not mem_ok:
+                    continue
+
+            attn_backend_k = None
+            try:
                 with get_spec().override(speculative_num_draft_tokens=width):
                     backup_init = target_model_runner.init_new_workspace
                     try:
@@ -1285,8 +1428,34 @@ class DFlashWorkerV2(BaseSpecWorker):
                         )
                     finally:
                         target_model_runner.init_new_workspace = backup_init
-                    graph_runner_k = None
-                    if has_target_graphs:
+            except Exception as exc:
+                logger.warning(
+                    "DFLASH adaptive verify failed to initialize attention backend "
+                    "for width=%d on tp_rank=%d (skipping width): %s",
+                    width,
+                    self._target_tp_rank,
+                    exc,
+                )
+                attn_backend_k = None
+
+            if has_target_graphs:
+                if cpu_group is not None:
+                    # Agree across TP ranks before graph capture so a single-rank
+                    # attention-backend failure never leaves peers blocked in
+                    # target forward collectives during capture.
+                    all_ready, any_ready = _reduce_tp_flag_consensus(
+                        [attn_backend_k is not None], cpu_group
+                    )
+                    if not all_ready[0]:
+                        if attn_backend_k is not None:
+                            del attn_backend_k
+                        if any_ready[0]:
+                            dropped_on_tp_disagreement.append(width)
+                        continue
+                elif attn_backend_k is None:
+                    continue
+                try:
+                    with get_spec().override(speculative_num_draft_tokens=width):
                         runner_cls = target_model_runner._decode_cuda_graph_runner_cls()
                         graph_runner_k = runner_cls(
                             target_model_runner,
@@ -1294,25 +1463,58 @@ class DFlashWorkerV2(BaseSpecWorker):
                             speculative_num_steps=None,
                             speculative_num_draft_tokens=width,
                         )
-                self._adaptive_verify_target_states[width] = (
-                    attn_backend_k,
-                    graph_runner_k,
-                )
-                if self._target_tp_rank == 0:
-                    logger.info(
-                        "DFLASH adaptive verify initialized target state for "
-                        "width=%d (cuda_graph=%s).",
-                        width,
-                        graph_runner_k is not None,
-                    )
-            except Exception as exc:
-                if self._target_tp_rank == 0:
+                except Exception as exc:
                     logger.warning(
-                        "DFLASH adaptive verify failed to initialize target state "
-                        "for width=%d (skipping width): %s",
+                        "DFLASH adaptive verify failed to capture target graph "
+                        "for width=%d on tp_rank=%d (skipping width): %s",
                         width,
+                        self._target_tp_rank,
                         exc,
                     )
+                    del attn_backend_k
+                    continue
+            else:
+                if attn_backend_k is None:
+                    continue
+                graph_runner_k = None
+
+            self._adaptive_verify_target_states[width] = (
+                attn_backend_k,
+                graph_runner_k,
+            )
+            if self._target_tp_rank == 0:
+                logger.info(
+                    "DFLASH adaptive verify initialized target state for "
+                    "width=%d (cuda_graph=%s).",
+                    width,
+                    graph_runner_k is not None,
+                )
+
+        if cpu_group is not None:
+            all_ok, any_ok = _reduce_tp_flag_consensus(
+                [
+                    width in self._adaptive_verify_target_states
+                    for width in secondary_widths
+                ],
+                cpu_group,
+            )
+            for width, agreed, had_any in zip(secondary_widths, all_ok, any_ok):
+                if not agreed:
+                    if width in self._adaptive_verify_target_states:
+                        dropped_state = self._adaptive_verify_target_states.pop(width)
+                        _release_dropped_adaptive_verify_state(
+                            dropped_state, eager_runner=eager_runner
+                        )
+                        del dropped_state
+                    if had_any:
+                        dropped_on_tp_disagreement.append(width)
+            if dropped_on_tp_disagreement and self._target_tp_rank == 0:
+                logger.warning(
+                    "DFLASH adaptive verify dropped widths %s due to TP rank "
+                    "disagreement (agreed widths=%s).",
+                    sorted(set(dropped_on_tp_disagreement)),
+                    sorted(self._adaptive_verify_target_states.keys()),
+                )
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -4148,10 +4350,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             elif (
                 self._adaptive_verify_controller is not None
+                and len(self._adaptive_verify_target_states) > 1
                 and self._draft_confidence is None
                 and SIMULATE_ACC_LEN <= 0
             ):
-                self._adaptive_verify_controller.observe_accept_lens(
+                self._observe_adaptive_verify_accept_lens(
                     accept.num_correct_drafts,
                     verify_width=verify_width,
                 )
@@ -4280,6 +4483,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._verify_planner is not None:
             self._verify_planner.note_non_decode_step()
 
+    def _observe_adaptive_verify_accept_lens(
+        self, num_correct_drafts, *, verify_width: int
+    ) -> None:
+        if (
+            self._adaptive_verify_controller is None
+            or len(self._adaptive_verify_target_states) <= 1
+        ):
+            return
+        tp_group = _get_adaptive_verify_tp_group()
+        if tp_group is not None and not _is_tp_group_leader(
+            tp_group, self._target_tp_rank
+        ):
+            return
+        self._adaptive_verify_controller.observe_accept_lens(
+            num_correct_drafts,
+            verify_width=verify_width,
+        )
+
     def _select_adaptive_verify_width(self, *, batch: ScheduleBatch, bs: int) -> int:
         full_width = int(self.block_size)
         sampling_info = getattr(batch, "sampling_info", None)
@@ -4303,12 +4524,32 @@ class DFlashWorkerV2(BaseSpecWorker):
             or len(self._adaptive_verify_target_states) <= 1
         ):
             return full_width
-        plan = self._adaptive_verify_controller.choose_width(
-            batch_size=bs,
-            confidence=self._draft_confidence,
-            available_widths=tuple(sorted(self._adaptive_verify_target_states.keys())),
-        )
-        return int(plan.width)
+
+        tp_group = _get_adaptive_verify_tp_group()
+        if tp_group is None:
+            plan = self._adaptive_verify_controller.choose_width(
+                batch_size=bs,
+                confidence=self._draft_confidence,
+                available_widths=tuple(
+                    sorted(self._adaptive_verify_target_states.keys())
+                ),
+            )
+            return int(plan.width)
+
+        # Rank 0 owns adaptive controller state and broadcasts the chosen width
+        # so asynchronous lagged-event polling jitter cannot diverge TP ranks.
+        if _is_tp_group_leader(tp_group, self._target_tp_rank):
+            plan = self._adaptive_verify_controller.choose_width(
+                batch_size=bs,
+                confidence=self._draft_confidence,
+                available_widths=tuple(
+                    sorted(self._adaptive_verify_target_states.keys())
+                ),
+            )
+            chosen_width = int(plan.width)
+        else:
+            chosen_width = full_width
+        return _broadcast_tp_verify_width(chosen_width, tp_group)
 
     def _slice_verify_window_for_width(
         self,
