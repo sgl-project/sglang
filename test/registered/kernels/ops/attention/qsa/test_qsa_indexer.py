@@ -18,7 +18,9 @@ from sglang.srt.layers.attention.qsa.kernel import (
     torch_expand_qsa_block_indices,
 )
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 
@@ -63,14 +65,14 @@ def _make_rotary(mrope_section, mrope_interleaved, device, dtype=torch.bfloat16)
     )
 
 
-def _make_indexer(rotary, device, dtype=torch.bfloat16):
+def _make_indexer(rotary, device, dtype=torch.bfloat16, layer_id=0):
     # Build under the model dtype like ModelRunner does; device-only .to()
     # afterwards so the fp32 cos_sin_cache buffer keeps its dtype.
     prev_dtype = torch.get_default_dtype()
     torch.set_default_dtype(dtype)
     try:
         indexer = QSAIndexer(
-            _make_config(), layer_id=0, quant_config=None, rotary_emb=rotary
+            _make_config(), layer_id=layer_id, quant_config=None, rotary_emb=rotary
         )
         indexer.to(device=device)
     finally:
@@ -632,6 +634,151 @@ def test_decode_selection_equivalent():
         ref_set = set(idx_ref[row][idx_ref[row] >= 0].tolist())
         new_set = set(idx_new[row][idx_new[row] >= 0].tolist())
         assert ref_set == new_set, f"row {row}: selection mismatch"
+
+
+class _TwoLayerPool(FakePool):
+    """Per-layer key rings and compressed caches; one shared RoPE ring."""
+
+    qsa_compress_ratio = RATIO
+    qsa_block_topk = 512
+    qsa_compressed_page_size = 16
+
+    def __init__(self, num_slots, num_compressed, device):
+        super().__init__(num_slots, num_compressed, device)
+        self.key_states = [self.key_state, torch.zeros_like(self.key_state)]
+        # A sentinel marks compressed slots that were never written.
+        self.compressed_layers = [
+            torch.full_like(self.compressed, 7.0) for _ in self.key_states
+        ]
+
+    def get_qsa_key_state_buffer(self, layer_id):
+        return self.key_states[layer_id]
+
+    def set_qsa_key_state_buffer(self, layer_id, loc, token_k):
+        self.key_states[layer_id][loc.long()] = token_k.to(self.key_state.dtype)
+
+    def get_qsa_compressed_k_buffer(self, layer_id):
+        return self.compressed_layers[layer_id]
+
+    def set_qsa_compressed_k_buffer(self, layer_id, loc, compressed_k):
+        self.compressed_layers[layer_id][loc.long()] = compressed_k.to(
+            self.qsa_compressed_dtype
+        )
+
+
+def _extend(*, backend, indexers, hidden, rows, host_lens=True):
+    """One forward of (req, prefix_len, extend_len) rows through every layer."""
+    device = hidden.device
+    logical = torch.cat([torch.arange(p, p + n, device=device) for _, p, n in rows])
+    rope = torch.stack([logical, logical + 7, 2 * logical + 3])
+    seq_lens = [p + n for _, p, n in rows]
+    extend_lens = [n for _, _, n in rows]
+    forward_batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        seq_lens=torch.tensor(seq_lens, device=device, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32) if host_lens else None,
+        extend_seq_lens=torch.tensor(extend_lens, device=device, dtype=torch.int32),
+        extend_seq_lens_cpu=extend_lens if host_lens else None,
+        req_pool_indices=torch.tensor(
+            [req for req, _, _ in rows], device=device, dtype=torch.int32
+        ),
+        positions=logical,
+        mrope_positions=rope,
+        input_ids=torch.zeros(logical.numel(), device=device, dtype=torch.long),
+        out_cache_loc=torch.arange(logical.numel(), device=device, dtype=torch.int32),
+    )
+    backend.init_forward_metadata(forward_batch)
+    metadata = backend.forward_metadata.indexer_metadata
+    hidden_states = torch.cat([hidden[req, p : p + n] for req, p, n in rows])
+    for indexer in indexers:
+        indexer._forward_impl(hidden_states, rope, forward_batch, metadata)
+    return metadata
+
+
+@pytest.mark.parametrize(
+    "fused,host_lens", [(True, True), (False, True), (True, False)]
+)
+def test_unaligned_extend_prefixes_match_single_prefill(fused, host_lens):
+    """Chunked extends whose prefixes start mid-group, including a tail that reuses
+    the open group's ring slots, must match one prefill and write no other slot."""
+    device = torch.device("cuda")
+    torch.manual_seed(3)
+    max_reqs, max_seq = 8, 64
+    rotary = _make_rotary([24, 20, 20], True, device)
+    indexers = [_make_indexer(rotary, device, layer_id=i) for i in range(2)]
+    if not fused:
+        for indexer in indexers:
+            indexer._use_fused_prep = lambda tensor: False
+    # Chunk boundaries per request, the last being its length. The second forward's
+    # unaligned rows complete nothing, the third and fourth complete groups whose
+    # ring slots no tail reuses, and the later ones have tails that reuse them.
+    cuts = {
+        1: [0, 5, 6, 8, 13, 15, 22, 37],
+        2: [0, 2, 3, 8, 10, 12, 30],
+        3: [0, 1, 2, 4, 7, 23],
+        4: [0, 8, 18, 19, 20, 40],
+    }
+    hidden = torch.randn(max_reqs, max_seq, HIDDEN, device=device, dtype=torch.bfloat16)
+    # Token slots start past compressed slot 0, which rows without a group write.
+    req_to_token = (
+        torch.arange(max_reqs * max_seq, device=device, dtype=torch.int32).view(
+            max_reqs, max_seq
+        )
+        + 4 * RATIO
+    )
+
+    def backend_and_pool():
+        pool = _TwoLayerPool(max_reqs * RATIO, 4096, device)
+        runner = SimpleNamespace(
+            device=device,
+            token_to_kv_pool=pool,
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=req_to_token, row_width=max_seq
+            ),
+            model_config=SimpleNamespace(
+                context_len=max_seq,
+                hf_config=SimpleNamespace(indexer_compress_ratio=RATIO),
+            ),
+        )
+        return QwenSparseAttnBackend(runner), pool
+
+    ref_backend, ref_pool = backend_and_pool()
+    whole = [(req, 0, c[-1]) for req, c in cuts.items()]
+    metadata = _extend(
+        backend=ref_backend, indexers=indexers, hidden=hidden, rows=whole
+    )
+    assert metadata.straddle_plan is None
+
+    backend, pool = backend_and_pool()
+    for step in range(max(len(c) for c in cuts.values()) - 1):
+        rows = [
+            (req, c[step], c[step + 1] - c[step])
+            for req, c in cuts.items()
+            if step + 1 < len(c)
+        ]
+        _extend(
+            backend=backend,
+            indexers=indexers,
+            hidden=hidden,
+            rows=rows,
+            host_lens=host_lens,
+        )
+
+    written = torch.zeros(4096, dtype=torch.bool, device=device)
+    written[0] = True
+    for req, c in cuts.items():
+        slots = req_to_token[req, : c[-1] // RATIO * RATIO : RATIO].long() // RATIO
+        written[slots] = True
+        for layer in range(len(indexers)):
+            torch.testing.assert_close(
+                pool.compressed_layers[layer][slots].float(),
+                ref_pool.compressed_layers[layer][slots].float(),
+                atol=2e-2,
+                rtol=2e-2,
+                msg=lambda m: f"layer {layer} req {req}: {m}",
+            )
+    for compressed in pool.compressed_layers:
+        assert (compressed[~written] == 7.0).all()
 
 
 if __name__ == "__main__":
