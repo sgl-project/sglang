@@ -148,3 +148,50 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
             torch.testing.assert_close(layer.bias, expected_bias, rtol=0, atol=0)
         tp.all_reduce.assert_not_called()
         attn.all_reduce.assert_not_called()
+
+    def test_sdpa_fallback_reads_strided_qkv(self):
+        from sglang.multimodal_gen.runtime.models.encoders import qwen_vl_vision
+
+        server = ServerArgs(model_path="dummy", device="cpu", tp_size=1, attn_dp_size=1)
+        publish(server, role="test", ranks=SpawnRanks(world_rank=0))
+        initialize_dp_attention_flags(server)
+        # a selected kernel without a packed varlen path, like flashinfer_fa2
+        unpacked = Mock(
+            supports_packed_varlen=Mock(return_value=False),
+            get_enum=Mock(return_value=SimpleNamespace(name="FLASHINFER_FA2")),
+        )
+        with patch.object(qwen_vl_vision, "get_attn_backend", return_value=unpacked):
+            module = qwen_vl_vision.qwen_vl_vision_attention(
+                SimpleNamespace(hidden_size=32, num_heads=4),
+                prefix="visual",
+                model_name="Qwen",
+            )
+        self.assertIsInstance(module.qkv_backend, qwen_vl_vision._StridedSdpaAttention)
+        self.assertTrue(module.pass_strided_qkv)
+
+        generator = torch.Generator().manual_seed(0)
+        with torch.no_grad():
+            for parameter in module.parameters():
+                parameter.copy_(torch.randn(parameter.shape, generator=generator) / 8)
+        x = torch.randn(1, 10, 32, generator=generator)
+        cu_seqlens = torch.tensor([0, 4, 10], dtype=torch.int32)
+        with (
+            torch.no_grad(),
+            patch(
+                "sglang.srt.layers.quantization.unquant._skip_aiter_unquant",
+                True,
+            ),
+            patch(
+                "sglang.srt.layers.linear.is_allocation_symmetric",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.linear.use_symmetric_memory",
+                return_value=nullcontext(),
+            ),
+        ):
+            strided = module(x, cu_seqlens=cu_seqlens)
+            # what VisionAttention hands the "sdpa" string backend: dense copies
+            module.pass_strided_qkv = False
+            dense = module(x, cu_seqlens=cu_seqlens)
+        torch.testing.assert_close(strided, dense, rtol=0, atol=0)
