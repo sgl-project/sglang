@@ -816,6 +816,45 @@ class ServingChatTestCase(CustomTestCase):
                     )
                     self.assertEqual(result.stop, template_stop + list(request_stop))
 
+    def test_conversation_template_enable_thinking_suffix(self):
+        """enable_thinking True / False appends the template's enable_thinking_suffix
+        (MiniCPM-V 4.5: `<think>` or an empty think block, as its own chat template
+        does). Left unset, it follows the reasoning parser: thinking with qwen3,
+        nothing without one. Templates without a suffix are unchanged."""
+        turn = "<|im_start|>user\nHi?<|im_end|>\n<|im_start|>assistant\n"
+
+        def render(template, chat_template_kwargs):
+            self.template_manager.chat_template_name = template
+            request = ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Hi?"}],
+                chat_template_kwargs=chat_template_kwargs,
+            )
+            return self.chat._apply_conversation_template(
+                request, is_multimodal=False
+            ).prompt
+
+        for parser in (None, "qwen3"):
+            with self.subTest(reasoning_parser=parser):
+                self.chat.reasoning_parser = parser
+                self.chat._reasoning_detector = (
+                    ReasoningParser.DetectorMap[parser]() if parser else None
+                )
+                self.assertEqual(
+                    render("minicpmv-4.5", {"enable_thinking": False}),
+                    turn + "<think>\n\n</think>\n\n",
+                )
+                self.assertEqual(
+                    render("minicpmv-4.5", None), turn + ("<think>\n" if parser else "")
+                )
+                self.assertEqual(
+                    render("minicpmv-4.5", {"enable_thinking": True}),
+                    turn + "<think>\n",
+                )
+                self.assertNotIn(
+                    "<think>", render("minicpmv", {"enable_thinking": False})
+                )
+
     # ------------- conversion tests -------------
 
     def test_response_template_prefix_uses_prompt_token_ids(self):
