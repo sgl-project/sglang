@@ -1,0 +1,493 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for Phase 3 cross-parallelism weight reuse (Tier 0 / Tier 1 / Tier 3)."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import torch
+from safetensors.torch import save_file
+from torch import nn
+
+from sglang.srt.weight_cache import load_diff
+from sglang.srt.weight_cache.cross_parallel import (
+    HostSafetensorsSliceCache,
+    assemble_composite_model,
+    compute_effective_shard_key,
+    export_composite_manifest,
+    is_tier0_compatible,
+    plan_composite_assembly,
+    plan_safetensors_selective_load,
+    selective_safetensors_weight_iterator,
+    tier0_content_digest,
+)
+from sglang.srt.weight_cache.daemon_loader import DaemonRegistry
+from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest
+
+
+def _make_spec(
+    *,
+    tp_size: int = 2,
+    tp_rank: int = 0,
+    pp_size: int = 1,
+    pp_rank: int = 0,
+    dp_size: int = 1,
+    ep_size: int = 2,
+    moe_ep_rank: int = 0,
+    moe_dp_size: int = 1,
+    attn_dp_size: int = 1,
+    attn_cp_size: int = 1,
+    moe_dense_tp_size=None,
+    enable_dp_lm_head: bool = False,
+    pp_layer_partition=None,
+    quant_method: str = "",
+) -> LoadSpec:
+    return LoadSpec(
+        checkpoint_id="deepseek-v3-toy",
+        model_arch="DeepseekV3ForCausalLM",
+        model_class="DeepseekV3ForCausalLM",
+        hf_config_hash="hf-dsv3",
+        dtype="bfloat16",
+        role="target",
+        draft_model_idx=None,
+        quant_method=quant_method,
+        quant_config_hash="",
+        quant_files_hash="",
+        weight_files="",
+        tp_size=tp_size,
+        pp_size=pp_size,
+        dp_size=dp_size,
+        ep_size=ep_size,
+        moe_dp_size=moe_dp_size,
+        attn_dp_size=attn_dp_size,
+        attn_cp_size=attn_cp_size,
+        moe_cp_size=1,
+        moe_dense_tp_size=moe_dense_tp_size,
+        enable_dp_lm_head=enable_dp_lm_head,
+        pp_layer_partition=pp_layer_partition,
+        tp_rank=tp_rank,
+        pp_rank=pp_rank,
+        moe_dp_rank=0,
+        moe_ep_rank=moe_ep_rank,
+        ep_num_redundant_experts=0,
+        enable_eplb=False,
+        init_expert_location="trivial",
+        expert_placement="ep0",
+        moe_a2a_backend="none",
+        moe_runner_backend="auto",
+        fp4_gemm_runner_backend="auto",
+        fp8_gemm_runner_backend="auto",
+        bf16_gemm_backend="auto",
+        flashinfer_cutedsl_swap_ab=None,
+        enable_fp32_lm_head=False,
+        device_capability="cpu",
+        torch_version="2.0",
+    )
+
+
+class _ToyMoELayer(nn.Module):
+    def __init__(
+        self,
+        *,
+        hidden: int = 8,
+        attn_out: int = 8,
+        num_local_experts: int = 4,
+        expert_dim: int = 32,
+        reduced_per_tensor_fp8: bool = False,
+    ):
+        super().__init__()
+        self.input_layernorm = nn.Linear(hidden, hidden, bias=False)
+        self.self_attn_qkv = nn.Linear(hidden, attn_out, bias=False)
+        self.router = nn.Linear(hidden, 8, bias=False)
+        # Routed experts dominate layer bytes (~90%+) just like DeepSeek-V3 / Qwen3-MoE
+        self.w13_weight = nn.Parameter(torch.zeros(num_local_experts, expert_dim, hidden))
+        self.w2_weight = nn.Parameter(torch.zeros(num_local_experts, hidden, expert_dim))
+        if reduced_per_tensor_fp8:
+            self.register_buffer("w13_input_scale", torch.tensor(0.5))
+
+
+class _ToyPPStageMoE(nn.Module):
+    """MoE model supporting arbitrary PP stage ranges and tied/untied lm_head."""
+
+    def __init__(
+        self,
+        *,
+        num_layers: int,
+        has_embed: bool = True,
+        has_lm_head: bool = True,
+        tie_lm_head: bool = False,
+        hidden: int = 8,
+        attn_out: int = 8,
+        num_local_experts: int = 4,
+        expert_dim: int = 32,
+        reduced_per_tensor_fp8: bool = False,
+    ):
+        super().__init__()
+        if has_embed:
+            self.embed_tokens = nn.Embedding(16, hidden)
+        self.layers = nn.ModuleList(
+            [
+                _ToyMoELayer(
+                    hidden=hidden,
+                    attn_out=attn_out,
+                    num_local_experts=num_local_experts,
+                    expert_dim=expert_dim,
+                    reduced_per_tensor_fp8=reduced_per_tensor_fp8,
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        if has_lm_head:
+            self.norm = nn.Linear(hidden, hidden, bias=False)
+            self.lm_head = nn.Linear(hidden, 16, bias=False)
+            if tie_lm_head and has_embed:
+                self.lm_head.weight = self.embed_tokens.weight
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        return {
+            i: [layer.w13_weight, layer.w2_weight]
+            for i, layer in enumerate(self.layers)
+        }
+
+
+class TestTier0ContentShardKey(unittest.TestCase):
+    def test_pure_replica_dp_scaling_matches_zero_copy_and_registry_alias(self):
+        """DP=1 <-> DP=2 <-> DP=8 produce identical Tier 0 content_digest."""
+        s_dp1 = _make_spec(tp_size=4, tp_rank=1, ep_size=4, moe_ep_rank=1, dp_size=1)
+        s_dp4 = _make_spec(tp_size=4, tp_rank=1, ep_size=4, moe_ep_rank=1, dp_size=4)
+        s_dp8 = _make_spec(tp_size=4, tp_rank=1, ep_size=4, moe_ep_rank=1, dp_size=8)
+
+        # Strict digest differs on dp_size, but Tier 0 content_digest matches 100%!
+        self.assertNotEqual(s_dp1.digest(), s_dp4.digest())
+        self.assertTrue(is_tier0_compatible(s_dp1, s_dp4))
+        self.assertTrue(is_tier0_compatible(s_dp1, s_dp8))
+        self.assertEqual(
+            s_dp1.content_digest(include_rank=False),
+            s_dp4.content_digest(include_rank=False),
+        )
+
+        # DaemonRegistry Tier 0 alias lets DP=4 client hit DP=1 snapshot zero-copy
+        reg = DaemonRegistry()
+        man = SnapshotManifest(
+            version="v0",
+            spec_digest=s_dp1.digest(),
+            policy_digest="pol",
+            source={"kind": "vmm_fd"},
+            storages={},
+            load_diff=b"",
+            attestation=b"",
+        )
+        fake_transport = object()
+        reg.stage(s_dp1.digest(), man, fake_transport)
+        reg.show(s_dp1.digest(include_rank=False), "v0")
+        reg.register_tier0_alias(
+            tier0_tag=s_dp1.content_digest(include_rank=True),
+            tier0_group_tag=s_dp1.content_digest(include_rank=False),
+            primary_tag=s_dp1.digest(),
+            primary_group_tag=s_dp1.digest(include_rank=False),
+        )
+        hit = reg.find(
+            s_dp4.content_digest(include_rank=True),
+            s_dp4.content_digest(include_rank=False),
+        )
+        self.assertIs(hit, man)
+        self.assertIs(reg.transport(s_dp4.content_digest(include_rank=True), "v0"), fake_transport)
+
+    def test_cp_only_vs_attn_dp_differentiate_embed_shard(self):
+        """Spec §3.1 counterexample: VocabParallelEmbedding uses attn_tp under
+        attn_dp>1, whereas CP-only (attn_dp=1, attn_cp>1) uses full tp_size."""
+        s_cp = _make_spec(tp_size=4, tp_rank=2, ep_size=4, moe_ep_rank=2, attn_dp_size=1, attn_cp_size=2)
+        s_adp = _make_spec(tp_size=4, tp_rank=2, ep_size=4, moe_ep_rank=2, attn_dp_size=2, attn_cp_size=1)
+
+        k_cp = compute_effective_shard_key(s_cp)
+        k_adp = compute_effective_shard_key(s_adp)
+        self.assertEqual(k_cp.embed_shard, (4, 2))
+        self.assertEqual(k_adp.embed_shard, (2, 0))
+        self.assertFalse(is_tier0_compatible(s_cp, s_adp))
+        self.assertNotEqual(
+            tier0_content_digest(s_cp, include_rank=False),
+            tier0_content_digest(s_adp, include_rank=False),
+        )
+
+    def test_dcp_replicate_q_and_dense_mlp_flags_change_digest(self):
+        s = _make_spec(tp_size=4, tp_rank=1, ep_size=4, moe_ep_rank=1, attn_dp_size=2)
+        d_base = tier0_content_digest(s)
+        d_dcp = tier0_content_digest(s, dcp_replicate_q_proj=True)
+        d_dense = tier0_content_digest(s, enable_dense_mlp_attn_tp=True)
+        self.assertNotEqual(d_base, d_dcp)
+        self.assertNotEqual(d_base, d_dense)
+
+
+class TestTier1CompositeManifestPPAndCrossEP(unittest.TestCase):
+    def _export(self, model, spec, *, source_id, layer_offset=0, expert_rows=None):
+        base = load_diff.record_construction(model)
+        with mock.patch(
+            "sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None
+        ):
+            storages, _ = load_diff.export(model=model, constructed=base, spec=spec)
+        comp = export_composite_manifest(
+            source_id=source_id,
+            model=model,
+            storages=storages,
+            spec=spec,
+            layer_id_offset=layer_offset,
+            expert_rows=expert_rows,
+        )
+        return comp, storages
+
+    def test_pp1_to_pp2_and_pp2_to_pp1_achieve_100_percent_reuse(self):
+        """PP=1 (4 layers) -> PP=2 (Stage 0 layers 0..1, Stage 1 layers 2..3)
+        and back PP=2 -> PP=1 achieve 100% Tier 1 reuse with 0 misses and bit-exact weights."""
+        m_pp1 = _ToyPPStageMoE(num_layers=4, num_local_experts=4, tie_lm_head=True)
+        with torch.no_grad():
+            m_pp1.embed_tokens.weight.fill_(1.5)
+            m_pp1.norm.weight.fill_(2.5)
+            for i, layer in enumerate(m_pp1.layers):
+                layer.input_layernorm.weight.fill_(10.0 + i)
+                layer.self_attn_qkv.weight.fill_(20.0 + i)
+                layer.router.weight.fill_(30.0 + i)
+                for e in range(4):
+                    layer.w13_weight[e].fill_(100.0 * i + e + 1)
+                    layer.w2_weight[e].fill_(200.0 * i + e + 1)
+
+        s_pp1 = _make_spec(tp_size=2, tp_rank=0, pp_size=1, pp_rank=0, ep_size=2, moe_ep_rank=0)
+        comp_pp1, st_pp1 = self._export(m_pp1, s_pp1, source_id="pp1_r0")
+        # Verify tied lm_head -> embed_tokens metadata was captured
+        lm_comp = next(c for c in comp_pp1.components if c.kind == "lm_head")
+        self.assertEqual(lm_comp.tied_to, "embed_tokens.weight")
+
+        # Split PP=1 -> PP=2 Stage 0 (layers 0,1 + embed) and Stage 1 (layers 2,3 + lm_head)
+        storage_store = {"pp1_r0": st_pp1}
+        s_pp2_0 = _make_spec(tp_size=2, tp_rank=0, pp_size=2, pp_rank=0, ep_size=2, moe_ep_rank=0)
+        s_pp2_1 = _make_spec(tp_size=2, tp_rank=0, pp_size=2, pp_rank=1, ep_size=2, moe_ep_rank=0)
+
+        m_stage0 = _ToyPPStageMoE(num_layers=2, has_embed=True, has_lm_head=False, num_local_experts=4)
+        m_stage1 = _ToyPPStageMoE(num_layers=2, has_embed=False, has_lm_head=True, num_local_experts=4)
+
+        plan0 = plan_composite_assembly(
+            target_spec=s_pp2_0,
+            target_model=m_stage0,
+            available_manifests=[comp_pp1],
+            target_layer_id_offset=0,
+        )
+        plan1 = plan_composite_assembly(
+            target_spec=s_pp2_1,
+            target_model=m_stage1,
+            available_manifests=[comp_pp1],
+            target_layer_id_offset=2,
+        )
+        self.assertEqual(plan0.misses, ())
+        self.assertEqual(plan1.misses, ())
+        self.assertAlmostEqual(plan0.reuse_ratio, 1.0)
+        self.assertAlmostEqual(plan1.reuse_ratio, 1.0)
+
+        assemble_composite_model(
+            target_model=m_stage0,
+            plan=plan0,
+            read_storage_fn=lambda sid, sname: storage_store[sid][sname],
+            layer_id_offset=0,
+        )
+        assemble_composite_model(
+            target_model=m_stage1,
+            plan=plan1,
+            read_storage_fn=lambda sid, sname: storage_store[sid][sname],
+            layer_id_offset=2,
+        )
+
+        self.assertTrue(torch.equal(m_stage0.embed_tokens.weight, m_pp1.embed_tokens.weight))
+        self.assertTrue(torch.equal(m_stage0.layers[1].w13_weight, m_pp1.layers[1].w13_weight))
+        self.assertTrue(torch.equal(m_stage1.layers[0].w13_weight, m_pp1.layers[2].w13_weight))
+        self.assertTrue(torch.equal(m_stage1.layers[1].self_attn_qkv.weight, m_pp1.layers[3].self_attn_qkv.weight))
+        self.assertTrue(torch.equal(m_stage1.lm_head.weight, m_pp1.lm_head.weight))
+
+        # Merge back PP=2 (Stage 0 + Stage 1) -> PP=1 (4 layers): 100% reuse!
+        c_st0, s_st0 = self._export(m_stage0, s_pp2_0, source_id="pp2_s0", layer_offset=0)
+        c_st1, s_st1 = self._export(m_stage1, s_pp2_1, source_id="pp2_s1", layer_offset=2)
+        storage_store["pp2_s0"] = s_st0
+        storage_store["pp2_s1"] = s_st1
+
+        m_merged = _ToyPPStageMoE(num_layers=4, num_local_experts=4)
+        plan_merge = plan_composite_assembly(
+            target_spec=s_pp1,
+            target_model=m_merged,
+            available_manifests=[c_st0, c_st1],
+            target_layer_id_offset=0,
+        )
+        self.assertEqual(plan_merge.misses, ())
+        self.assertAlmostEqual(plan_merge.reuse_ratio, 1.0)
+        assemble_composite_model(
+            target_model=m_merged,
+            plan=plan_merge,
+            read_storage_fn=lambda sid, sname: storage_store[sid][sname],
+        )
+        for i in range(4):
+            self.assertTrue(torch.equal(m_merged.layers[i].w13_weight, m_pp1.layers[i].w13_weight))
+            self.assertTrue(torch.equal(m_merged.layers[i].w2_weight, m_pp1.layers[i].w2_weight))
+
+    def test_pd_switch_ep2_to_ep4_reuses_over_85_percent_moe_and_tier3_fills_attn(self):
+        """P<->D switch (Prefill TP=2/EP=2 -> Decode TP=4/EP=4, moe_tp=1, 8 logical experts):
+        100% of routed MoE experts (~90% bytes) hit Tier 1 zero-recompute even with
+        non-trivial expert permutation; ONLY mismatched attn/embed/lm_head go to Tier 3."""
+        # Source: 2 Prefill EP ranks, 4 local experts each -> 8 logical experts [0..7]
+        src_manifests = []
+        src_storages = {}
+        for r in range(2):
+            m = _ToyPPStageMoE(num_layers=2, attn_out=8, num_local_experts=4, expert_dim=128)
+            with torch.no_grad():
+                for lid, layer in enumerate(m.layers):
+                    for s in range(4):
+                        global_e = r * 4 + s
+                        layer.w13_weight[s].fill_(float(lid * 100 + global_e + 1))
+                        layer.w2_weight[s].fill_(float(lid * 1000 + global_e + 1))
+            spec = _make_spec(tp_size=2, tp_rank=r, ep_size=2, moe_ep_rank=r)
+            comp, st = self._export(m, spec, source_id=f"prefill_r{r}")
+            src_manifests.append(comp)
+            src_storages[f"prefill_r{r}"] = st
+
+        # Target: 4 Decode EP ranks (TP=4/EP=4, attn_out=4 -> half width!), 2 local experts each
+        # Use a permuted expert placement on layer 1: [7, 0, 6, 1, 5, 2, 4, 3]
+        target_rows = [[0, 1, 2, 3, 4, 5, 6, 7], [7, 0, 6, 1, 5, 2, 4, 3]]
+        for r in range(4):
+            m_dec = _ToyPPStageMoE(num_layers=2, attn_out=4, num_local_experts=2, expert_dim=128)
+            spec_dec = _make_spec(tp_size=4, tp_rank=r, ep_size=4, moe_ep_rank=r)
+            plan = plan_composite_assembly(
+                target_spec=spec_dec,
+                target_model=m_dec,
+                available_manifests=src_manifests,
+                target_expert_rows=target_rows,
+            )
+            # Routed experts are ~90%+ of this model's bytes and 100% hit Tier 1!
+            self.assertGreater(plan.reuse_ratio, 0.90)
+            # Zero moe_expert misses; ONLY embed / lm_head / layer_backbone missed
+            self.assertTrue(all(ms.target_kind != "moe_expert" for ms in plan.misses))
+
+            tier3_called_with = []
+
+            def _tier3_fill(missed_paths):
+                tier3_called_with.extend(missed_paths)
+                with torch.no_grad():
+                    m_dec.embed_tokens.weight.fill_(77.0)
+                    for layer in m_dec.layers:
+                        layer.self_attn_qkv.weight.fill_(88.0)
+
+            assemble_composite_model(
+                target_model=m_dec,
+                plan=plan,
+                read_storage_fn=lambda sid, sname: src_storages[sid][sname],
+                tier3_load_fn=_tier3_fill,
+            )
+            self.assertTrue(len(tier3_called_with) > 0)
+            # Verify EVERY logical expert on Decode rank r matches its exact source weight!
+            for lid in range(2):
+                expected = target_rows[lid][r * 2 : (r + 1) * 2]
+                for slot, eid in enumerate(expected):
+                    self.assertTrue(
+                        torch.allclose(
+                            m_dec.layers[lid].w13_weight[slot],
+                            torch.full((128, 8), float(lid * 100 + eid + 1)),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.allclose(
+                            m_dec.layers[lid].w2_weight[slot],
+                            torch.full((8, 128), float(lid * 1000 + eid + 1)),
+                        )
+                    )
+
+    def test_static_per_tensor_fp8_refuses_cross_ep_reuse_and_falls_back_to_tier3(self):
+        """Spec §3.2 safety gate: reduced per-tensor FP8 MoE scales are bound to
+        their EP group, so EP=2 -> EP=4 refuses cross-EP expert reuse."""
+        m_src = _ToyPPStageMoE(
+            num_layers=1, num_local_experts=4, reduced_per_tensor_fp8=True
+        )
+        s_src = _make_spec(tp_size=2, tp_rank=0, ep_size=2, moe_ep_rank=0, quant_method="fp8")
+        comp_src, _ = self._export(m_src, s_src, source_id="fp8_ep2")
+        self.assertFalse(comp_src.experts_self_contained)
+
+        m_dst = _ToyPPStageMoE(
+            num_layers=1, num_local_experts=2, reduced_per_tensor_fp8=True
+        )
+        s_dst = _make_spec(tp_size=4, tp_rank=0, ep_size=4, moe_ep_rank=0, quant_method="fp8")
+        plan = plan_composite_assembly(
+            target_spec=s_dst,
+            target_model=m_dst,
+            available_manifests=[comp_src],
+        )
+        # No moe_expert hit; bound layer missed cleanly to Tier 3!
+        self.assertEqual(plan.hits, ())
+        self.assertTrue(any(ms.target_kind == "moe_layer_bound" for ms in plan.misses))
+
+
+class TestTier3SelectiveSafetensorsLoader(unittest.TestCase):
+    def test_index_filter_skips_expert_shards_pulls_scales_and_uses_host_cache(self):
+        with tempfile.TemporaryDirectory() as ckpt:
+            # 1 shard for attn/embed + 3 shards holding MoE experts (should NEVER be opened!)
+            save_file(
+                {
+                    "model.embed_tokens.weight": torch.ones(4, 4),
+                    "model.layers.0.self_attn.q_proj.weight": torch.full((4, 4), 2.0),
+                    "model.layers.0.self_attn.q_proj.weight_scale_inv": torch.tensor([0.25]),
+                },
+                os.path.join(ckpt, "shard_attn.safetensors"),
+            )
+            weight_map = {
+                "model.embed_tokens.weight": "shard_attn.safetensors",
+                "model.layers.0.self_attn.q_proj.weight": "shard_attn.safetensors",
+                "model.layers.0.self_attn.q_proj.weight_scale_inv": "shard_attn.safetensors",
+            }
+            for idx in range(3):
+                sname = f"shard_experts_{idx}.safetensors"
+                k = f"model.layers.0.mlp.experts.{idx}.gate_proj.weight"
+                save_file({k: torch.full((8, 8), float(idx))}, os.path.join(ckpt, sname))
+                weight_map[k] = sname
+
+            with open(os.path.join(ckpt, "model.safetensors.index.json"), "w") as f:
+                json.dump({"metadata": {}, "weight_map": weight_map}, f)
+
+            plan = plan_safetensors_selective_load(
+                ckpt,
+                requested_keys=("model.layers.0.self_attn.q_proj.weight", "lm_head.weight"),
+                tied_key_map={"lm_head.weight": "model.embed_tokens.weight"},
+            )
+            # Only shard_attn.safetensors selected; all 3 MoE expert shards skipped!
+            self.assertEqual(plan.skipped_shard_count, 3)
+            self.assertEqual(list(plan.shard_to_keys.keys()), ["shard_attn.safetensors"])
+            self.assertEqual(
+                set(plan.selected_keys),
+                {
+                    "model.embed_tokens.weight",
+                    "model.layers.0.self_attn.q_proj.weight",
+                    "model.layers.0.self_attn.q_proj.weight_scale_inv",
+                },
+            )
+
+            # First load opens ONLY shard_attn.safetensors and populates HostSafetensorsSliceCache
+            opened_first: list[str] = []
+            cache = HostSafetensorsSliceCache()
+            got1 = dict(
+                selective_safetensors_weight_iterator(
+                    plan, host_cache=cache, on_shard_open=opened_first.append
+                )
+            )
+            self.assertEqual(opened_first, ["shard_attn.safetensors"])
+            self.assertEqual(set(got1.keys()), set(plan.selected_keys))
+            self.assertTrue(torch.allclose(got1["model.layers.0.self_attn.q_proj.weight"], torch.full((4, 4), 2.0)))
+
+            # Second switch hits HostSafetensorsSliceCache -> opens ZERO shard files!
+            opened_second: list[str] = []
+            got2 = dict(
+                selective_safetensors_weight_iterator(
+                    plan, host_cache=cache, on_shard_open=opened_second.append
+                )
+            )
+            self.assertEqual(opened_second, [])
+            self.assertEqual(set(got2.keys()), set(plan.selected_keys))
+
+
+if __name__ == "__main__":
+    unittest.main()

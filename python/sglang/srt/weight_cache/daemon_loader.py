@@ -198,8 +198,25 @@ class DaemonRegistry:
         self._retracted: set = set()  # (group tag, version), never shown again
         self._pinned_layouts: Dict[str, Any] = {}  # tag -> PinnedVmmLayout
         self._tag_group: Dict[str, str] = {}  # tag -> group_tag
+        # Phase 3 Tier 0 aliases: content_digest -> primary strict digest
+        self._tier0_tag_alias: Dict[str, str] = {}
+        self._tier0_group_alias: Dict[str, str] = {}
         self._on_stage = on_stage
         self._on_withdraw = on_withdraw
+
+    def register_tier0_alias(
+        self,
+        *,
+        tier0_tag: str,
+        tier0_group_tag: str,
+        primary_tag: str,
+        primary_group_tag: str,
+    ) -> None:
+        """Register a Phase 3 Tier 0 content-sharding alias so pure-replica DP
+        clients (e.g. DP=4 hitting a DP=1 daemon) resolve zero-copy."""
+        with self._lock:
+            self._tier0_tag_alias[tier0_tag] = primary_tag
+            self._tier0_group_alias[tier0_group_tag] = primary_group_tag
 
     def stage(
         self, tag: str, manifest: SnapshotManifest, transport: WeightTransport
@@ -252,25 +269,32 @@ class DaemonRegistry:
         version: Optional[str] = None,
     ) -> Optional[SnapshotManifest]:
         """The manifest of ``tag`` at ``version`` (if committed) or at the
-        version ``group_tag`` currently shows."""
+        version ``group_tag`` currently shows. Also resolves Phase 3 Tier 0
+        content-sharding aliases if no exact strict match exists."""
         with self._lock:
+            resolved_tag = self._tier0_tag_alias.get(tag, tag)
+            resolved_group = self._tier0_group_alias.get(group_tag, group_tag)
             if version is not None:
-                if version not in self._committed or (group_tag, version) in self._retracted:
+                if (
+                    version not in self._committed
+                    or (resolved_group, version) in self._retracted
+                ):
                     return None
                 wanted = version
             else:
-                wanted = self._visible.get(group_tag)
+                wanted = self._visible.get(resolved_group)
             if wanted is None:
                 return None
-            entry = self._staged.get((tag, wanted))
+            entry = self._staged.get((resolved_tag, wanted))
         return None if entry is None else entry[0]
 
     def transport(self, tag: str, version: str) -> Optional[WeightTransport]:
         """The transport of a committed version."""
         with self._lock:
+            resolved_tag = self._tier0_tag_alias.get(tag, tag)
             if version not in self._visible.values() and version not in self._committed:
                 return None
-            entry = self._staged.get((tag, version))
+            entry = self._staged.get((resolved_tag, version))
         return None if entry is None else entry[1]
 
     def transport_for_version(

@@ -105,6 +105,24 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
                 del fields[name]
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
+    def content_digest(
+        self,
+        *,
+        include_rank: bool = True,
+        enable_dense_mlp_attn_tp: bool = False,
+        dcp_replicate_q_proj: bool = False,
+    ) -> str:
+        """Phase 3 Tier 0 content-sharding digest (strips pure-replica dp_size
+        while preserving all 6 effective submodule shard coordinates)."""
+        from .cross_parallel import tier0_content_digest
+
+        return tier0_content_digest(
+            self,
+            include_rank=include_rank,
+            enable_dense_mlp_attn_tp=enable_dense_mlp_attn_tp,
+            dcp_replicate_q_proj=dcp_replicate_q_proj,
+        )
+
 
 class StorageMeta(msgspec.Struct, frozen=True, kw_only=True):
     """One allocation of the owner's model, moved as raw bytes."""
