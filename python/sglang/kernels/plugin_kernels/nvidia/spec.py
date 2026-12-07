@@ -15,7 +15,6 @@ from sglang.kernels.plugin_kernels.megakernel.spec import BuildContext as BuildC
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     BuiltMegakernel as BuiltMegakernel,
 )
-from sglang.kernels.plugin_kernels.megakernel.spec import Feature as Feature
 from sglang.kernels.plugin_kernels.megakernel.spec import HooksFactory as HooksFactory
 from sglang.kernels.plugin_kernels.megakernel.spec import LocalKeysFn as LocalKeysFn
 from sglang.kernels.plugin_kernels.megakernel.spec import (

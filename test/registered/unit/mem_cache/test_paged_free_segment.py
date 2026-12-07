@@ -7,7 +7,7 @@ deferral. See PagedTokenToKVPoolAllocator.free_segment for why unique is avoided
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -17,7 +17,7 @@ from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.common import _release_overallocated_kv_indices
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 PAGE_SIZE = 4
 NUM_PAGES = 64
@@ -125,6 +125,47 @@ class TestFreeSegment(unittest.TestCase):
         alloc.free_group_end()
 
         self.assertEqual(len(alloc.free_pages), before + 1)
+
+    def test_prompt_only_decode_radix_cache_frees_output_tail_without_spec(self):
+        # Req.owned_kv_len stops at the prompt under a prompt-only decode radix
+        # cache, so a finished non-speculative request hands its output KV
+        # [prompt, allocated) to this path; without the exemption it asserted.
+        tree_cache = SimpleNamespace(logical_page_size=PAGE_SIZE, free_kv_row=Mock())
+        req = SimpleNamespace(
+            kv=ReqKvInfo(req_pool_idx=0),
+            finished_len=None,
+            origin_input_ids=list(range(PAGE_SIZE)),
+        )
+        no_spec = patch(
+            "sglang.srt.mem_cache.common.get_spec",
+            return_value=SimpleNamespace(speculative_algorithm=None),
+        )
+        no_strip = patch(
+            "sglang.srt.mem_cache.common.get_serving",
+            return_value=SimpleNamespace(strip_thinking_cache=False),
+        )
+
+        def disagg(prompt_only):
+            return patch(
+                "sglang.srt.mem_cache.common.get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_radix_cache_prompt_only=prompt_only
+                ),
+            )
+
+        with no_spec, no_strip, disagg(False), self.assertRaises(AssertionError):
+            _release_overallocated_kv_indices(
+                req, start_p=PAGE_SIZE, end_p=2 * PAGE_SIZE, tree_cache=tree_cache
+            )
+        tree_cache.free_kv_row.assert_not_called()
+
+        with no_spec, no_strip, disagg(True):
+            _release_overallocated_kv_indices(
+                req, start_p=PAGE_SIZE, end_p=2 * PAGE_SIZE, tree_cache=tree_cache
+            )
+        tree_cache.free_kv_row.assert_called_once_with(
+            req.kv, [(PAGE_SIZE, 2 * PAGE_SIZE)]
+        )
 
 
 class TestFreeSegments(unittest.TestCase):

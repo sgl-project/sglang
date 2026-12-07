@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.srt.kernel_plugins.nvidia.binding import (
@@ -19,7 +20,7 @@ from sglang.test.test_utils import CustomTestCase
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _fakes import ARCH, ISA, REPLICATION, server_args  # noqa: E402
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class TestMegakernelGuards(CustomTestCase):
@@ -38,6 +39,26 @@ class TestMegakernelGuards(CustomTestCase):
                 model=model, hf_config=None, capture_tail_hooks=[], is_draft=False
             )
         self.assertEqual(vars(model), {})
+
+    def test_launch_checks_use_resolved_settings_and_provider_support(self):
+        registry.register(architecture=ARCH, path="_fakes:SPEC")
+        args = server_args(enable_nvidia_megakernel=True, speculative_algorithm=None)
+        declare_resolution(
+            args, "test", pp_size=2, enable_lora=True, speculative_algorithm="DSPARK"
+        )
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[ARCH]), dtype="bfloat16"
+        )
+        with (
+            patch.object(binding, "plugin_reasons", return_value=[]),
+            patch.object(binding, "device_isa", return_value=ISA),
+            patch.object(binding, "model_config_of", return_value=model_config),
+            self.assertRaises(ValueError) as error,
+        ):
+            binding.handle_nvidia_megakernel(args)
+        self.assertIn("pp_size=2 is in use", str(error.exception))
+        self.assertIn("enable_lora=True is in use", str(error.exception))
+        self.assertNotIn("speculative_algorithm", str(error.exception))
 
     def test_an_unmet_tp_size_is_refused_and_an_empty_field_accepts_any(self):
         hf_config = SimpleNamespace(architectures=[ARCH], model_type="fake")

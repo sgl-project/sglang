@@ -12,7 +12,7 @@ One container owns process-static runtime state: `sglang.srt.runtime_context.Run
 |------|----------|-------|-----------|
 | raw config seed | `get_server_args()` | the published `ServerArgs` — the startup record, for debugging, dumps and provenance. **Business code does not read fields off it**: the read ratchet pins that at zero, and "Reading config: the seed is off limits" below says what to read instead, which forms the ratchet sees, and what is outside it by construction (a runtime-computed name; a whole-object hand-off) | published at process entry; re-publish is **last-publish-wins** (the tokenizer publish in the launcher process; sequential engine rebuild in one process, e.g. unit tests) and re-projects the bags; read-only |
 | resolved config | `get_exec()` `get_memory()` `get_schedule()` `get_model()` `get_spec()` `get_serving()` `get_observability()` `get_disagg()` `get_lora()` `get_mm()` `get_device()` | namespace **config bags** — the single source of truth for resolved config; leaves are real attributes (dynamo-traceable). Each is a **module function of no arguments**, and a module binds the name once: `manager.get_disagg()`, `self.get_disagg = get_disagg`, or a same-named import next to the bag one (`from model_loader import get_model`) all import fine and fail only when that path runs. `ruff --select F811` catches the import collision; `RuntimeContext` has no bag-named member and no `__getattr__`, so the member-call shapes are an `AttributeError` at call time — give it a delegating `__getattr__` and they go silent instead | projected at `publish` from the declarations over `server_args`' raw fields; mutated only via `get_context().override` |
-| runtime flags | `get_flags()` | state that is *not* a pure function of config: `capture` (cuda-graph lifecycle), `moe` (ACTIVE backends, swappable), `dp` (DP-attention runtime flags) | materialized at subsystem init; groups offer `override()` for tests |
+| runtime flags | `get_flags()` | state that is *not* a pure function of config: `capture` (cuda-graph lifecycle), `moe` (the served model's seeded MoE choices; a model's selection is the `get_model().moe_backends` leaf), `dp` (DP-attention runtime flags) | materialized at subsystem init; groups offer `override()` for tests |
 | resources | `get_resources()`, `get_stream(name)`, `get_buffer(name, factory)` | process-level handles: graph pools, EPLB state, EP dispatcher state, named side streams, workspace buffers | lazy; cleared by `reset_context()` |
 | per-forward | `get_forward()` | forward-scoped flags (multi-stream switch, MoE output buffer, attn-TP inputs, extend-in-batch) | contextvar-backed; `scoped(**kw)` restores on exit; new threads see defaults |
 | parallel | `get_parallel()` | one spelling per name: scoped override, then permanent stamp, then published parallel config leaf | ranks: stamped at publish; group handles: stamped at distributed init; configured and derived widths: after publish |
@@ -99,11 +99,10 @@ with what the operator typed, not with what resolution decided.**
   fields stay the operator's input; `resolution_result(sa, field)` and the bags
   are what answer for the decision. Returning a variant here is a bug: the
   launcher rebinds its local and everyone else keeps the unresolved object.
-- **A value another runner / worker owns is a constructor argument, not a config
-  copy.** The draft worker's `context_length`, load format and attention backend
-  travel as arguments to `TpModelWorker` / `ModelRunner` and live on the runner
-  (`ModelRunner.draft_attention_backend`, `kv_cache_dtype_str`, …); the encoder
-  DP worker's device is `MMEncoder(gpu_id=...)`. There is no `ServerArgs.derive`
+- **A value that differs per runner or worker is never a config copy.** A
+  runner-instance fact travels as a constructor argument (the encoder DP worker's
+  device is `MMEncoder(gpu_id=...)`); a value describing the model a runner builds
+  or executes follows "Per-model values" below. There is no `ServerArgs.derive`
   any more — a config object is never copied-and-edited; test doubles that need a
   modified copy use `sglang.test.test_utils.server_args_variant`.
 
@@ -130,27 +129,78 @@ bag to override at all.
   is process-wide config (`attention_backend`, `skip_tokenizer_init`,
   `kv_cache_dtype`) reads from the bags like any other, and why a residual
   instance read on this path is stale the moment someone overrides that leaf.
-  What is genuinely per-runner travels two ways, neither of them a config
-  instance: **constructor arguments** (`ModelRunner(draft_attention_backend=...)`,
-  `MMEncoder(gpu_id=...)`) and **runner attributes holding the resolved value**
-  (`model_runner.kv_cache_dtype_str`, `prefill_attention_backend_str`,
-  `linear_attn_backends`) — threaded to consumers as
-  arguments, never backfilled onto a shared object. A per-runner choice also stays
-  *out* of the bags: recording it there is how a second runner inherits the first
-  one's answer, which is exactly the bug `linear_attn_backends` replaced. The two
-  sanctioned bends in that rule are *scoped*. `ModelRunner._load_format_scope`
-  exposes the draft's `--speculative-draft-load-format` through
-  `get_model().override(load_format=...)` for exactly the duration of the draft
-  build, because model construction reads that bag leaf — the override restores
-  on exit, so nothing outlives the scope. The shared-expert layout is another scoped view:
-  `get_model().shared_experts` selects the immutable `SharedExpertsConfig` owned
-  by the loaded model (`model.shared_experts_config`). The loader binds it for
-  construction, and runners bind it for execution, warmup and graph capture.
-  Both the fused count and ordinary TopK slot count belong to this object;
-  neither is a separately mutable flag. A scope selects a built layout and
-  restores the previous reference on exit, including exceptions. It cannot
-  resize weights, buffers or a captured graph. When the model is in hand, read
-  its owned config directly (as the routed-experts capturer does).
+  What genuinely differs per runner or worker is one of two kinds, neither of
+  them a config instance:
+  - **Runner-instance facts** — which device, process groups, pools and peers a
+    runner or worker has (`MMEncoder(gpu_id=...)`) — travel as constructor
+    arguments and live on that object, never backfilled onto a shared object.
+    When there is a runner in hand, read these from it; that is a different rule
+    from "read the instance".
+  - **Values describing the model** — how the model a runner builds or executes is
+    configured — follow "Per-model values" below. Their source is the model
+    namespace, not a runner: a value that a runner computes and then threads down
+    through constructor arguments, or stamps on itself for consumers to read, can
+    only be changed where it is computed, so neither a test nor a second runner can
+    select it with one override. Some per-model values still come from a runner that
+    way (`ModelRunner(draft_attention_backend=...)`,
+    `model_runner.kv_cache_dtype_str`, `prefill_attention_backend_str`); they
+    predate the shape.
+
+  A per-runner choice is never written into a leaf that every runner reads: such
+  a write is how a second runner inherits the first one's answer, which is
+  exactly the bug `linear_attn_backends` replaced. A per-model value is held per
+  model instead, as below, so one model never reads another's.
+- **Per-model values** — a value that describes *the model being built or
+  executed* (resolved for that model from its checkpoint and the launch
+  configuration, and possibly different for a target and its draft in the same
+  process) has one shape:
+  - **Resolved once per model, immutable.** One resolver decides it; nothing
+    downstream re-derives it or adjusts it.
+  - **Owned per model.** It describes one model and is not kept in a runtime
+    flag group (`get_flags()`); keeping a target and its draft apart never
+    relies on a speculative copy of the value or on hand-written save/restore
+    around a draft build. Values resolved before any runner exists are held per
+    model role (target, draft); every runner of that model, such as multi-layer
+    EAGLE's step runners, shares its role's entry.
+  - **Read from the `get_model()` namespace.** The code that works on a model
+    selects that model's value with `get_model().override(...)` for exactly that
+    span; the override restores on exit, exceptions included, so nothing
+    outlives the scope and a target and its draft never see each other's value.
+    A scope selects a value; it cannot resize weights, buffers or a captured
+    graph built under another. A module may hand what it read to the submodules
+    it builds. A test controls the value by overriding the same leaf.
+  - **Built modules read it once, at construction, and keep it.** A layer, quant
+    method or backend does not re-read it while executing; only per-batch code
+    that owns no such module reads the leaf during execution.
+
+  `ModelRunner._load_format_scope` follows this shape: it selects the draft's
+  `--speculative-draft-load-format` through `get_model().override(load_format=...)`
+  for exactly the duration of the draft build, because model construction reads
+  that leaf. The values the scheduler resolves for each model role before any
+  runner exists follow it too: the linear-attention kernels
+  (`get_model().linear_attn_backends`), the shared-expert layout
+  (`get_model().shared_experts`, see "Adding a model-specific config
+  adjustment"), the MoE runner and all-to-all choices
+  (`get_model().moe_backends`) and the quantization method the model is built
+  with (`get_model().quantization`: the method `ModelConfig` resolved, which a
+  scope binds over the launch's `--quantization`; a load format that quantizes
+  the checkpoint itself, such as `flash_rl`, is part of that resolution, and code
+  on a draft that asks how the target is quantized calls
+  `target_model_quantization()`), one `ModelExecutionConfig` per role. Who selects
+  them: a runner's `ModelRunner.model_context()` for everything it loads, builds,
+  captures and executes; `model_role_scope(role)` / `draft_model_scope()` for
+  code without a runner in hand (a speculative worker building its draft, or
+  calling into it between the draft runner's forwards; a function that only
+  works on the draft takes `@in_draft_model_scope`); and the scheduler, which
+  selects the served model's entry for its own per-batch work right after
+  installing. Read them through `current_moe_backends()` / the MoE accessors,
+  `current_shared_experts()` and `bound_linear_attn_backends()`: in a process
+  that installed the configs, a read outside every scope raises rather than
+  answering with some model's value. These are the intended pattern,
+  not exceptions to the rule above. A value whose handling predates this shape, in
+  code or in a description elsewhere in this file, is brought to it by the change
+  that reworks how that value is resolved, held or read; other values handled the
+  old way nearby are left for their own change.
 - **Per-instance boundaries** — the tokenizer-manager family, everything under
   `entrypoints/`, and the tokenizer-process multimodal processors read the bags.
   The old justification for keeping them on `self.server_args` ("several
@@ -171,8 +221,9 @@ bag to override at all.
   resolution-filled field read off it inside a runner-owned constructor answers
   with the pre-resolution value instead of the effective one. The answer is not
   automatically a bag read: pick where the value should come from — usually the
-  `get_*()` bag, sometimes a runner stamp or a constructor argument (the per-mode
-  attention pair and the encode-server `gpu_id` above are both this). The per-instance
+  `get_*()` bag; a per-model value comes from the `get_model()` namespace as
+  "Per-model values" says; a runner-instance fact is a constructor argument (the
+  encode-server `gpu_id` above). The per-instance
   boundaries above are **not** exempt from this unless-clause (the multi-Engine
   exemption is retracted); each one gets its own disposition.
   Check direct attributes, `getattr`, and records stored on `self`; validate
@@ -330,10 +381,12 @@ this).
   differ), and DCP's derived width and enablement are
   `get_parallel().attn_dcp_size` / `.dcp_enabled` (published configuration
   unless explicitly overridden).
-- **this runner's resolved value** → the runner
-  (`prefill_attention_backend_str`, `kv_cache_dtype_str`,
-  `draft_attention_backend`); for what the model's layers bake in at
-  construction, the layer (`num_fused_shared_experts` on a MoE block).
+- **a fact about this runner itself** (its device, groups, pools) → the runner.
+- **a value describing the model being built or executed** → the `get_model()`
+  leaf, as "Per-model values" says; once a layer has read it at construction,
+  the layer (`num_fused_shared_experts` on a MoE block). Some such values are
+  still read off the runner (`prefill_attention_backend_str`,
+  `kv_cache_dtype_str`, `draft_attention_backend`); they predate that shape.
 
 `self.server_args.field` is still right for handed per-instance config (see
 "Reads that legitimately stay on a ServerArgs instance" above for the full set —
@@ -452,21 +505,25 @@ under `sglang/srt/arg_groups/model_overrides/`, with the helpers from
   callable receives *pristine* `server_args` + `hf_config` and must not write.
 - Normalization that must see earlier declarations → a post-process pass invoked via
   `run_post_process_pass` at its slot (reads a view, returns a declaration dict).
-- Values only knowable at load time are **per-runner state**, not declarations:
+- Values only knowable at load time are **per-model values**, not declarations:
   there is no `declare_load_time_override` any more. A model-family decision that
-  its checkpoint drives (shared-experts fusion) is a question the *loader* asks
-  the model class — `shared_experts_fusion_disable_reason(hf_config,
-  quant_config)`, a classmethod answering without an instance — at the single
-  model-instantiation point, together with how many shared experts it fuses
-  (`num_fusable_shared_experts(hf_config)`; an entry class without both hooks
-  fuses none). `resolve_shared_experts_config` returns one immutable config;
-  the loader scopes it through `get_model().override(shared_experts=config)`
-  while building and retains it on the resulting model. `num_shared_topk_slots`
+  its checkpoint drives (shared-experts fusion) is a question asked of the model
+  class — `shared_experts_fusion_disable_reason(hf_config, quant_config)`, a
+  classmethod answering without an instance — together with how many shared
+  experts it fuses (`num_fusable_shared_experts(hf_config)`; an entry class
+  without both hooks fuses none). The scheduler asks it once per model role,
+  before any worker exists, under the MoE choices that role's layers are built
+  with and with the quant config its loader builds it with
+  (`ModelExecutionConfig.shared_experts`); the runner's `model_context()`
+  selects it for loading, construction and execution. A caller that builds a
+  model without a runner binds `resolve_model_shared_experts` itself.
+  `resolve_shared_experts_config` returns one immutable config. `num_shared_topk_slots`
   derives from the fused count and frozen Waterfill policy, so ordinary routing
   and Waterfill cannot both claim the shared slots. `TopK`/`HashTopK` retain the
   same config; `top_k` counts only routed experts at construction.
-  `draft_model_build_scope` still selects draft boundary/MMA preferences; it
-  does not save shared-expert flags. Target and draft each own their layout.
+  The draft's boundary reduction and MegaMoE MMA type are part of its MoE
+  choices (`ModelExecutionConfig.moe_backends`), selected the same way. Target
+  and draft each own their layout.
   These values have model lifetime, so they do not belong in `get_forward()`.
   A process-level load-time fact (the sm80 dtype fallback —
   device-driven, identical for every runner) records directly via
@@ -487,14 +544,20 @@ resolution time.
 ## Runtime flags (`get_flags()`)
 
 For state that init-time code *derives* and runtime code reads — parsed enums, platform
-probes, swappable ACTIVE values. Not for config mirrors (read the bag leaf instead).
+probes. Not for config mirrors (read the bag leaf instead), and
+not for a new per-model value: a flag group is process-wide, so it follows
+"Per-model values" instead.
 
 - Groups are typed dataclasses on `Flags` (`capture` / `moe` / `dp`): typo-safe writes,
   transactional test-only `override(**kw)` context manager.
 - `flags.moe` is materialized by `initialize_moe_config()` at scheduler init (it
-  reads `exec.moe` / `spec` / `model`, and takes no record);
-  accessors (`get_moe_a2a_backend` etc.) are thin shims with lazy defaults. The speculative
-  contexts (`speculative_moe_backend_context`) swap the ACTIVE leaves around draft forwards.
+  reads `exec.moe` / `spec` / `model`, and takes no record). Its runner, all-to-all and
+  FP4-allgather fields are the served model's seeded choices, not the active values: each
+  model's MoE choices are resolved into its execution entry, and accessors
+  (`get_moe_a2a_backend` etc.) read the current model's `get_model().moe_backends`; they
+  fall back to these flags only in a process that installed no model execution configs
+  (tools, unit tests), and raise when read outside every model scope in one that did. A
+  draft's MoE choices are its own resolved entry, never a swapped flag.
 - `flags.dp` is materialized by `initialize_dp_attention`; `is_dp_attention_enabled()` is a
   shim over `flags.dp.enabled`.
 - Adding a leaf: declare the dataclass field with a default equal to the pre-init behavior,
@@ -572,8 +635,9 @@ ONE thread — do not design for TBO threads that don't exist.
    `ServerArgs.__setattr__` — the named lift that out-of-tree plugins used to
    ask for is gone, they assign onto a stand-in instead — this *is* the guarantee that
    no writer can desync the bags, so there is no writer ratchet any more. Change
-   resolved config with `get_context().override`; hand a per-runner value to its
-   runner as a constructor argument. Projected bags are sealed the same way (leaf
+   resolved config with `get_context().override`; hand a runner-instance fact to
+   its runner as a constructor argument, and select a per-model value as
+   "Per-model values" says. Projected bags are sealed the same way (leaf
    assignment raises).
 2. **No textual mutation ratchet**: the strict guard above is the only mutation
    check.
@@ -584,8 +648,9 @@ ONE thread — do not design for TBO threads that don't exist.
 4. **The legacy accessor is retired** (`test_runtime_context.py`): every
    `get_global_server_args()` call now raises, because it answered with the record --
    a caller reading a field resolution had decided got a stale value and no error.
-   The replacement for a *decision* is a bag leaf, a named accessor, or the owning
-   runner's stamp — not `get_server_args().field`, which the read ratchet below pins
+   The replacement for a *decision* is a bag leaf (a `get_model()` leaf for a
+   per-model value), a named accessor, or, for a runner-instance fact, the owning
+   runner — not `get_server_args().field`, which the read ratchet below pins
    at zero. `runtime_context.get_server_args()` is only for the
    whole-object shapes (dumps, provenance, a hand-off to a callee that takes a config).
 5. **Global config read check** (`test_global_config_read_ratchet.py`): no business code
@@ -604,7 +669,8 @@ ONE thread — do not design for TBO threads that don't exist.
    choice between two answers and nothing needs registering.
 6. **Module-state rule** (review only, no automated guard): a new module-level
    runtime global in the flag-owning layers belongs on a flags group / resources slot
-   instead.
+   instead (a per-model value: the `get_model()` namespace, as "Per-model values"
+   says).
 7. **Namespace coverage** (`test_server_args_namespaces.py`,
    `test_runtime_context_config_bags.py`): every `ServerArgs` field resolves to a
    namespace — from the `arg_groups/fields/` class that declares it — and the
@@ -619,9 +685,11 @@ Never module-skip a test "until the migration settles" — seed the context inst
   are the easiest thing to lose when relocating a method body. A draft is built from
   the target's published config — there is no draft config copy and no nested publish
   any more — so a body moved out of a draft-aware call site keeps reading the target's
-  bags, and only that guard tells the two apart. What the draft build *does* scope is
-  narrower and named: `draft_model_build_scope()` for the MoE fusion gates,
-  `speculative_moe_backend_context()` for the runner backends.
+  bags, and only that guard tells the two apart. What the draft build *does* select
+  is the draft's resolved per-model values: `draft_model_scope()` (and the draft
+  runner's `model_context()`) select its linear-attention kernels, shared-expert
+  layout and MoE choices, including the construction-time ones (the draft
+  marker, boundary reduction and the MegaMoE MMA type).
 - **Registry-completeness timing**: a gate that consults an extensible list is only correct
   after the registrars ran (platform `init_backend()` at module import). See "load-time vs
   resolution-time".
