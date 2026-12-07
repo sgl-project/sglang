@@ -956,7 +956,19 @@ class MambaComponent(TreeComponent):
         # None means donate nothing, not "no slot found".
         pool = self.cache.req_to_token_pool
         keep_idx = pool.get_mamba_ping_pong_keep_idx(req)
-        cache_len = req.kv.mamba_last_track_seqlen or 0
+        cache_len = req.kv.mamba_last_track_seqlen
+        if cache_len is None:
+            # No new checkpoint in the final short chunk: re-touch the committed
+            # prefix only while its device state survives. Decode may leave it
+            # unlocked; an evicted state cannot use an untracked ping-pong slot.
+            cache_len = 0
+            if (
+                self.tree_core.get_component_device_value(
+                    req.last_node, self.component_type
+                )
+                is not None
+            ):
+                cache_len = req.kv.cache_protected_len
 
         if cache_len <= token_ids_len:
             return cache_len, keep_idx
@@ -1149,6 +1161,18 @@ class MambaComponent(TreeComponent):
             mamba_value_inserted = (
                 insert_result is not None and not insert_result.mamba_exist
             )
+            if (
+                self.cache.enable_mamba_extra_buffer
+                and req.kv.mamba_last_track_seqlen is None
+                and insert_result is not None
+                and not insert_result.rotation_tail_declined
+            ):
+                # prepare_for_caching_req fell back to the committed prefix, whose
+                # node must already hold a state; an untracked slot must never land.
+                assert insert_result.mamba_exist, (
+                    "finish-time insert without a tracked Mamba state must hit an "
+                    "existing node"
+                )
 
             if self.quantizes_checkpoints:
                 insert_value_unused = (
