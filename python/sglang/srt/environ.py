@@ -901,6 +901,9 @@ class Envs:
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
+    # Highest PD control-plane header version to advertise and speak; 0 falls
+    # back to every backend's legacy frames. Unset: all the backend supports.
+    SGLANG_DISAGGREGATION_MAX_HEADER_VER = EnvInt(None)
     # Deferred decode-side KV release: on abort, hold an in-flight request's KV
     # pages/slot until the prefill acks the transfer drained, or the timeout
     # below fires. Only applies to backends that ack the drain
