@@ -537,8 +537,8 @@ class OpenAIServingChat(OpenAIServingBase):
 
         If continue_final_message is enabled and the last message is from assistant,
         extract its content and remove it from the message list.
-        If continue_final_message is False and the last message is from assistant,
-        convert it to a user message to ensure the last message is always from user.
+        Otherwise, convert a final text reply to a user message only when
+        it has no reasoning_content for the template to render.
 
         Only processes text-based content (strings), ignoring multimodal content (lists).
 
@@ -560,7 +560,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     # Extract content and remove the assistant message
                     assistant_prefix = last_content
                     messages = messages[:-1]
-                else:
+                elif messages[-1].get("reasoning_content") is None:
                     # Convert the last assistant message to user message
                     messages[-1] = {"role": "user", "content": last_content}
         return messages, assistant_prefix
@@ -1218,6 +1218,29 @@ class OpenAIServingChat(OpenAIServingBase):
             and not processed_messages.modalities
         )
 
+    def _prepare_reasoning_effort(self, request: ChatCompletionRequest) -> None:
+        reasoning_effort = None
+        if not uses_hunyuan_reasoning_effort(
+            self.reasoning_parser, self.template_manager.reasoning_config
+        ):
+            template_kwargs = request.chat_template_kwargs or {}
+            reasoning_effort = template_kwargs.get("reasoning_effort")
+            # Keep an explicit effort for template rendering and output parsing.
+            if (
+                reasoning_effort is None
+                or self.chat_encoding_spec is not None
+                or self.template_manager.chat_template_name is not None
+            ):
+                template_kwargs.pop("reasoning_effort", None)
+
+        if self.is_gpt_oss and reasoning_effort == "none":
+            raise ValueError(
+                f"Harmony does not support reasoning effort {reasoning_effort}"
+            )
+
+        if reasoning_effort is not None:
+            request.reasoning_effort = reasoning_effort
+
     def _convert_to_internal_request(
         self,
         request: ChatCompletionRequest,
@@ -1233,23 +1256,7 @@ class OpenAIServingChat(OpenAIServingBase):
             if raw_request.headers.get("x-sglext-return-output-ids") == "1":
                 request.return_output_ids_in_sglext = True
 
-        reasoning_effort = None
-        if not uses_hunyuan_reasoning_effort(
-            self.reasoning_parser, self.template_manager.reasoning_config
-        ):
-            reasoning_effort = (
-                request.chat_template_kwargs.pop("reasoning_effort", None)
-                if request.chat_template_kwargs
-                else None
-            )
-
-        if self.is_gpt_oss and reasoning_effort == "none":
-            raise ValueError(
-                f"Harmony does not support reasoning effort {reasoning_effort}"
-            )
-
-        if reasoning_effort is not None:
-            request.reasoning_effort = reasoning_effort
+        self._prepare_reasoning_effort(request)
 
         if request.stream:
             if request.return_prompt_token_ids:
@@ -3520,10 +3527,11 @@ class OpenAIServingChat(OpenAIServingBase):
     def supports_native_reasoning_history(self) -> bool:
         """Whether the chat encoder or template takes history as ``reasoning_content``
         rather than via :meth:`wrap_reasoning_history`; see
-        :func:`chat_encoding.spec_owns_reasoning_history` for why.
+        :func:`chat_encoding.spec_owns_reasoning_history` for why. Rewrapping
+        can change whitespace at the end marker and break prefix-cache reuse.
         """
         return chat_encoding.spec_owns_reasoning_history(self.chat_encoding_spec) or (
-            isinstance(self._reasoning_detector, ResponseTemplateReasoningDetector)
+            self._reasoning_detector is not None
             and self.template_manager.chat_template_name is None
             and self._template_reads_reasoning_content
         )

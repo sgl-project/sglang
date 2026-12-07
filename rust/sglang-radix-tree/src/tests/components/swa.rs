@@ -52,7 +52,7 @@ fn swa_window_ranges_coalesce_clip_and_stop_only_without_full() {
             .is_empty()
     );
     assert!(
-        tc.swa_tombstone_ranges(&[9], Default::default(), 0, 1)
+        tc.swa_tombstone_ranges(&vec![9], Default::default(), 0, 1)
             .unwrap()
             .is_empty()
     );
@@ -179,7 +179,7 @@ fn swa_window_attach_rejects_incomplete_or_live_spans_before_mutation() {
     assert_eq!(tc.swa_evictable_size(), 2);
     let error = tc
         .attach_swa_window(
-            &[1, 2, 9, 10],
+            &vec![1, 2, 9, 10],
             Default::default(),
             1,
             4,

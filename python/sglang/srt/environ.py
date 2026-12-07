@@ -1064,6 +1064,9 @@ class Envs:
     MOONCAKE_TENANT_ID = EnvStr("default")
     MOONCAKE_ENABLE_EGM_STORE_POOL = EnvBool(False)
     MOONCAKE_EGM_NUMA_NODES = EnvStr(None)
+    # HBM each rank lends to the pool when the Mooncake config omits
+    # hbm_segment_size: bytes, "<n>gb", or "auto".
+    MOONCAKE_HBM_SEGMENT_SIZE = EnvStr(None)
 
     # ===================================================================
     # Ascend MemCache (HiCache L3); see https://gitcode.com/Ascend/memcache
@@ -1391,6 +1394,9 @@ class Envs:
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
+    # Resident KV tokens per request (0 defaults to max query width * model TopK).
+    SGLANG_NPU_SPARSE_KV_CACHE_SIZE = EnvInt(0)
+    SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA = EnvBool(False)
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
@@ -1452,6 +1458,11 @@ class Envs:
     SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE = EnvBool(False)
     SGLANG_FP8_IGNORED_LAYERS = EnvStr("")
     SGLANG_FP4_IGNORED_LAYERS = EnvStr("")
+    # On by default; set SGLANG_ENABLE_FP8_SMALL_M_W8A16=0 as a kill switch.
+    # SM10x W8A16 GEMM for the block-FP8 decode projections at M <= 16
+    # (kernels/ops/gemm/fused_a_gemm.py). An explicit --fp8-gemm-backend also
+    # keeps every layer on that backend.
+    SGLANG_ENABLE_FP8_SMALL_M_W8A16 = EnvBool(True)
     SGLANG_NVFP4_ONLINE_DENSE_LINEAR = EnvBool(False)
 
     # ===================================================================
@@ -2061,6 +2072,9 @@ class Envs:
     # Read by the Rust preprocessing extension (rust/sglang-mm), not by Python:
     # its CPU pool's thread count. None = unset = min(8, CPU cores).
     SGLANG_MM_RS_THREADS = EnvInt(None)
+    # Read by rust/sglang-mm: one request's total media bytes, in MiB.
+    # None = unset = 1280; 0 = no total, only the per-source caps.
+    SGLANG_MM_RS_MAX_REQUEST_MB = EnvInt(None)
     SGLANG_VIT_ENABLE_CUDA_GRAPH = EnvBool(False)
     # Use the fully-vectorized ViT position-embedding interpolation (no per-image
     # Python loop / CPU<->GPU sync). Bit-exact with the legacy implementation;

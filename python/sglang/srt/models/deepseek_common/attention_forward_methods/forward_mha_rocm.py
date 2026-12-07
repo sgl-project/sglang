@@ -33,13 +33,18 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha imp
 from sglang.srt.models.deepseek_common.utils import (
     _is_block_scale_fp8,
     _is_gfx1250_supported,
-    _use_aiter,
-    _use_aiter_bpreshuffle_gfx95,
-    _use_aiter_gfx95,
 )
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import BumpAllocator, get_bool_env_var
+from sglang.srt.utils.aiter import (
+    use_aiter,
+    use_aiter_bpreshuffle_gfx95,
+    use_aiter_gfx95,
+)
 
+_use_aiter = use_aiter()
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
+_use_aiter_gfx95 = use_aiter_gfx95()
 if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 

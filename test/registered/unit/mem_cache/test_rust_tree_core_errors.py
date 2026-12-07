@@ -12,7 +12,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.tree_slots import tree_slots_of
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.fixture(params=["production", "inspection"])
@@ -47,6 +47,79 @@ def _raw_binding(core_class, is_eagle=False, slots=((0, "token"),), **overrides)
     )
     overrides.setdefault("empty_device_indices", torch.empty(0, dtype=torch.int64))
     return binding_class(native.TreeCoreInitParamsBinding(**overrides), list(slots))
+
+
+@pytest.mark.parametrize("is_eagle", [False, True])
+@pytest.mark.parametrize("mutation", ["reorder", "duplicate", "past_end", "short_key"])
+@pytest.mark.parametrize(
+    "operation",
+    ["match", "full_match", "swa_ranges", "swa_attach", "insert", "begin_insert"],
+)
+def test_native_calls_revalidate_mutated_media_boundaries(
+    core_class, is_eagle, mutation, operation
+):
+    """Malformed mutable params must neither retag cached KV nor alter SWA slots."""
+    core = core_class(
+        _params(
+            is_eagle=is_eagle,
+            enable_media_prefix=True,
+            sliding_window_size=4,
+            tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=4),
+        )
+    )
+    native, binding = core._bindings, core._binding
+    tokens = array("q", range(4 + is_eagle))
+    boundaries = [(2, b"a" * 32)]
+    values = torch.arange(10, 14, dtype=torch.int64)
+    inserted = binding.insert(
+        native.InsertParamsBinding(
+            tokens, values, media_boundaries=boundaries, swa_evicted_seqlen=4
+        )
+    )
+    query = native.MatchParamsBinding(tokens, media_boundaries=boundaries)
+    if operation in ("insert", "begin_insert"):
+        params = native.InsertParamsBinding(tokens, values, media_boundaries=boundaries)
+    else:
+        params = native.MatchParamsBinding(tokens, media_boundaries=boundaries)
+    if mutation == "short_key":
+        params.key = [0, 1]
+    else:
+        offsets = {
+            "reorder": (1, 0),
+            "duplicate": (0, 0),
+            "past_end": (len(tokens),),
+        }[mutation]
+        params.media_boundaries = [(offset, b"a" * 32) for offset in offsets]
+    calls = {
+        "match": (binding.match_prefix, (params,)),
+        "full_match": (binding.match_full_device_prefix, (params,)),
+        "swa_ranges": (binding.swa_tombstone_ranges, (params, 0, 4)),
+        "swa_attach": (binding.attach_swa_window, (params, 0, 4, values)),
+        "insert": (binding.insert, (params,)),
+        "begin_insert": (binding.begin_insert, (params,)),
+    }
+    call, args = calls[operation]
+    with pytest.raises(ValueError, match="media identity offsets must increase"):
+        call(*args)
+
+    # rejection must precede tree mutation or a resumable insert becoming active
+    assert not binding.has_ongoing_insert()
+    assert binding.full_evictable_size() == 4
+    assert core.component_evictable_size(ComponentType.SWA) == 0
+    assert binding.match_full_device_prefix(query)[0] == 4
+    assert (
+        binding.collect_full_device_indices(
+            inserted.last_device_node, binding.root_node_handle(None)
+        ).tolist()
+        == values.tolist()
+    )
+    assert binding.swa_tombstone_ranges(query, 0, 4) == [(0, 4)]
+
+    # valid operations still work after rejecting malformed params
+    assert binding.attach_swa_window(query, 0, 4, values) == []
+    assert binding.match_prefix(query).device_prefix_len == 4
+    assert binding.swa_tombstone_ranges(query, 0, 4) == []
+    core.sanity_check([], [])
 
 
 @pytest.mark.parametrize("is_eagle", [False, True])

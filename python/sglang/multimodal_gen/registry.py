@@ -37,6 +37,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux3_image import (
     FLUX3_IMAGE_NAME_PATTERNS,
     is_flux3_image_package,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
+    is_lingbot_vla2_package,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.praxis import (
     PRAXIS_HF_PATHS,
     is_praxis_package,
@@ -754,6 +757,8 @@ def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
         return "PraxisPipeline"
     if is_flux3_image_package(model_path):
         return "Flux3ImagePipeline"
+    if is_lingbot_vla2_package(model_path):
+        return "LingBotVLA2Pipeline"
 
     normalized_model_path = _normalize_hf_cache_path(model_path)
     model_short_name = get_model_short_name(normalized_model_path)

@@ -1,5 +1,5 @@
 use crate::cache_action::{
-    BackupKV, FreeDeviceKV, RecoverSwaWithLockedFull, UpdatePendingBackupOnNodeSplit,
+    BackupKV, FreeDeviceKV, RecoverSwaWithLockedFull, SwaRebuild, UpdatePendingBackupOnNodeSplit,
 };
 use std::sync::Mutex;
 
@@ -1539,17 +1539,17 @@ fn lookups_read_a_key_borrowed_from_a_larger_buffer() {
     // A lookup key need not be an owned Vec: this one is a window of a buffer
     // that the caller keeps.
     let buffer = [7i64, 1, 2, 3, 9];
-    let borrowed = &buffer[1..4];
+    let borrowed = <Vec<i64> as ChildKeyType>::query_key(&buffer[1..4], &[]);
     let owned = vec![1i64, 2, 3];
     let namespace = KeyNamespaceRef::new(None, None);
 
     assert_eq!(
-        tc.match_full_device_prefix(borrowed, namespace),
+        tc.match_full_device_prefix(&borrowed, namespace),
         tc.match_full_device_prefix(&owned, namespace)
     );
     let from_borrowed = tc
         .match_prefix(&MatchPrefixParams {
-            key: borrowed,
+            key: &borrowed,
             namespace,
         })
         .last_visited_node_id;
@@ -1661,7 +1661,7 @@ fn match_full_device_prefix_is_read_only_and_accounts_the_pinned_node() {
     let (a, _b) = matched_chain(&mut tc);
 
     let (matched_len, node_id, pinned_len) =
-        tc.match_full_device_prefix(&[1, 9], KeyNamespaceRef::new(None, None));
+        tc.match_full_device_prefix(&vec![1, 9], KeyNamespaceRef::new(None, None));
 
     assert_eq!(matched_len, 1);
     assert_eq!(node_id, tc.arena.node(a).id);
@@ -1743,7 +1743,7 @@ fn insert_first_write_creates_the_namespace() {
     // The namespace is isolated under its own root edges, created by the write.
     assert!(tc.arena.namespace_exists(Some("lora-1")));
     let result = tc.match_prefix(&MatchPrefixParams {
-        key: &[1, 2],
+        key: &vec![1, 2],
         namespace: KeyNamespaceRef::new(Some("lora-1"), None),
     });
     assert_eq!(result.device_prefix_len, 0);
@@ -1756,7 +1756,7 @@ fn match_prefix_empty_query_anchors_at_the_root() {
     let root_handle = tc.root_node_handle(None);
     for extra_key in [Some("lora-1"), None] {
         let result = tc.match_prefix(&MatchPrefixParams {
-            key: &[],
+            key: &vec![],
             namespace: KeyNamespaceRef::new(extra_key, None),
         });
         assert_eq!(result.last_visited_node_id, None);
@@ -4506,7 +4506,7 @@ fn prefetch_anchor_info_maps_the_namespace() {
     );
     let salted = tc
         .match_prefix(&MatchPrefixParams {
-            key: &[7, 8],
+            key: &vec![7, 8],
             namespace: KeyNamespaceRef::new(Some("chat"), Some("tenant-a")),
         })
         .best_match_node_id;
@@ -4529,7 +4529,7 @@ fn prefetch_anchor_info_maps_the_namespace() {
     });
     let split_mid = tc
         .match_prefix(&MatchPrefixParams {
-            key: &[7],
+            key: &vec![7],
             namespace: KeyNamespaceRef::new(Some("chat"), Some("tenant-a")),
         })
         .best_match_node_id;
@@ -5871,25 +5871,25 @@ fn dfs_weight_order_groups_the_heaviest_subtree_first() {
 
     let branch_a = tc
         .match_prefix(&MatchPrefixParams {
-            key: &[1, 99],
+            key: &vec![1, 99],
             namespace: KeyNamespaceRef::default(),
         })
         .last_device_node_id;
     let leaf_a1 = tc
         .match_prefix(&MatchPrefixParams {
-            key: &[1, 10],
+            key: &vec![1, 10],
             namespace: KeyNamespaceRef::default(),
         })
         .last_device_node_id;
     let leaf_a2 = tc
         .match_prefix(&MatchPrefixParams {
-            key: &[1, 11],
+            key: &vec![1, 11],
             namespace: KeyNamespaceRef::default(),
         })
         .last_device_node_id;
     let leaf_b = tc
         .match_prefix(&MatchPrefixParams {
-            key: &[2, 20],
+            key: &vec![2, 20],
             namespace: KeyNamespaceRef::default(),
         })
         .last_device_node_id;
@@ -5954,7 +5954,7 @@ fn insert_into_a_named_namespace_is_isolated() {
     let miss = tc.match_prefix(&match_params(&vec![1, 2]));
     assert_eq!(miss.device_prefix_len, 0);
     let hit = tc.match_prefix(&MatchPrefixParams {
-        key: &[1, 2],
+        key: &vec![1, 2],
         namespace: KeyNamespaceRef::new(Some("lora-1"), None),
     });
     assert!(matched_device_indices(&tc, &hit).equal(&Tensor::from_slice(&[10i64, 11])));
@@ -8771,7 +8771,7 @@ fn match_prefix_on_an_unknown_namespace_allocates_nothing() {
     tc.insert(&insert_params(&vec![1, 2, 3], &[10, 11, 12]));
     let arena_len = tc.arena.len();
     let result = tc.match_prefix(&MatchPrefixParams {
-        key: &[1, 2, 3],
+        key: &vec![1, 2, 3],
         namespace: KeyNamespaceRef::new(Some("ghost"), None),
     });
     assert_eq!(result.device_prefix_len, 0);
@@ -8799,7 +8799,7 @@ fn refresh_dispatches_fire_per_walk_phase_in_a_namespace() {
     });
     let leaf = tc
         .match_prefix(&MatchPrefixParams {
-            key: &[7, 8],
+            key: &vec![7, 8],
             namespace: KeyNamespaceRef::new(Some("chat"), None),
         })
         .best_match_node_id;
@@ -9117,6 +9117,276 @@ fn begin_insert_empty_key_completes_in_one_step() {
     assert_eq!(result.prefix_len, 0);
     assert!(result.mamba_exist);
     assert!(!tc.has_ongoing_insert());
+}
+
+fn check_insert_query_snapshot<K: ChildKeyType>(with_media: bool) {
+    for raw_len in 0usize..=7 {
+        let mut tc = UnifiedTreeCore::<K>::new(
+            CacheInitParams {
+                page_size: 2,
+                ..Default::default()
+            },
+            vec![FULL],
+        );
+        let aligned_len = raw_len.saturating_sub(usize::from(K::IS_BIGRAM)) / 2 * 2;
+        let walk = {
+            let tokens: Vec<i64> = (0..raw_len as i64).collect();
+            let boundaries = if with_media && raw_len > 2 {
+                vec![(2, [7; 32])]
+            } else {
+                vec![]
+            };
+            let query = K::query_key(&tokens, &boundaries);
+            tc.start_insert_walk_(&InsertParams {
+                rotation_base: None,
+                key: &query,
+                namespace: Default::default(),
+                session_id: None,
+                value: Tensor::arange(raw_len as i64, (Kind::Int64, Device::Cpu)),
+                prev_prefix_len: 0,
+                swa_evicted_seqlen: 0,
+                swa_branching_seqlen: None,
+                mamba_value: None,
+                mamba_host_value: None,
+                allow_missing_mamba: false,
+                inserted_len: 0,
+                priority: 0,
+                track_adopted_ranges: true,
+            })
+        };
+        // the input query and its raw tokens/digests are gone before the walk resumes
+        if let InsertWalkStart::Walk(walk) = walk {
+            assert_eq!(walk.key.atom_len(), aligned_len);
+            tc.ongoing_insert_walk_state = Some(walk);
+            let step = tc.resume_insert();
+            let result = step
+                .result
+                .expect("first insert completes without a barrier");
+            assert_eq!(
+                result.adopted_ranges.unwrap()[&FULL],
+                vec![(0, aligned_len)]
+            );
+            assert!(step.actions.is_empty());
+        } else {
+            assert_eq!(aligned_len, 0);
+        }
+        let tokens: Vec<i64> = (0..raw_len as i64).collect();
+        for different_media in [false, true] {
+            let boundaries = if with_media && raw_len > 2 {
+                let mut digest = [7; 32];
+                if different_media {
+                    digest[31] = 8;
+                }
+                vec![(2, digest)]
+            } else {
+                vec![]
+            };
+            let query = K::query_key(&tokens, &boundaries);
+            let result = tc.match_prefix(&MatchPrefixParams {
+                key: &query,
+                namespace: Default::default(),
+            });
+            let expected = if with_media && different_media && raw_len > 2 {
+                aligned_len.min((2 - usize::from(K::IS_BIGRAM)) / 2 * 2)
+            } else {
+                aligned_len
+            };
+            assert_eq!(result.device_prefix_len, expected);
+        }
+        assert_eq!(tc.evictable_size_(FULL), aligned_len);
+        tc.sanity_check(&[], &[]);
+    }
+}
+
+#[test]
+fn insert_query_owns_aligned_keys_before_resuming() {
+    check_insert_query_snapshot::<Vec<i64>>(false);
+    check_insert_query_snapshot::<Vec<(i64, i64)>>(false);
+    check_insert_query_snapshot::<Vec<crate::node::MediaToken>>(true);
+    check_insert_query_snapshot::<Vec<(crate::node::MediaToken, crate::node::MediaToken)>>(true);
+}
+
+fn check_cold_insert_moves_key_allocation<K: ChildKeyType>(
+    with_media: bool,
+    component: ComponentType,
+) {
+    for page_size in [1, 2, 64] {
+        let raw_len = 3 * page_size + 2;
+        let aligned_len = (raw_len - usize::from(K::IS_BIGRAM)) / page_size * page_size;
+        let mut tc = UnifiedTreeCore::<K>::new(
+            CacheInitParams {
+                page_size,
+                swa_sliding_window_size: (component == SWA).then_some(raw_len),
+                mamba_cache_chunk_size: (component == MAMBA).then_some(page_size),
+                ..Default::default()
+            },
+            if component == FULL {
+                vec![FULL]
+            } else {
+                vec![FULL, component]
+            },
+        );
+        let walk = {
+            let tokens: Vec<i64> = (0..raw_len as i64).collect();
+            let boundaries = if with_media {
+                vec![(page_size, [7; 32]), (2 * page_size, [9; 32])]
+            } else {
+                vec![]
+            };
+            let query = K::query_key(&tokens, &boundaries);
+            tc.start_insert_walk_(&InsertParams {
+                rotation_base: None,
+                key: &query,
+                namespace: Default::default(),
+                session_id: None,
+                value: Tensor::arange(raw_len as i64, (Kind::Int64, Device::Cpu)),
+                prev_prefix_len: 0,
+                swa_evicted_seqlen: 0,
+                swa_branching_seqlen: (component == SWA).then_some(aligned_len),
+                mamba_value: (component == MAMBA).then(|| Tensor::from_slice(&[97i64])),
+                mamba_host_value: None,
+                allow_missing_mamba: false,
+                inserted_len: 0,
+                priority: 0,
+                track_adopted_ranges: true,
+            })
+        };
+        let InsertWalkStart::Walk(walk) = walk else {
+            panic!("a nonempty key must start an owned walk");
+        };
+        let walk_key_ptr = walk.key.as_ref().as_ptr();
+        assert_eq!(walk.key.atom_len(), aligned_len);
+        tc.ongoing_insert_walk_state = Some(walk);
+        let mut step = tc.resume_insert();
+        if component == SWA {
+            // the commit publishes the moved key before the real rebuild barrier
+            assert!(step.result.is_none());
+            assert!(tc.has_ongoing_insert());
+            assert_eq!(action_kinds(&step.actions), vec!["swa_rebuild"]);
+            let rebuild = expect_action::<SwaRebuild>(step.actions[0].as_ref());
+            let leaf = tc
+                .arena
+                .resolve(rebuild.node_id)
+                .expect("live rebuild leaf");
+            assert_eq!(tc.arena.node(leaf).key.as_ref().as_ptr(), walk_key_ptr);
+            assert!(!tc.arena.has_device_value(leaf, SWA));
+            assert_eq!(tc.evictable_size_(SWA), 0);
+            assert!(rebuild.source_value.equal(&Tensor::arange(
+                aligned_len as i64,
+                (Kind::Int64, Device::Cpu),
+            )));
+            // substitute only the allocator's full-to-SWA index translation
+            tc.set_component_device_value(rebuild.node_id, SWA, &rebuild.source_value + 1000)
+                .expect("live rebuild leaf");
+            step = tc.resume_insert();
+        }
+        let result = step
+            .result
+            .expect("the cold commit and its actions complete");
+        assert!(step.actions.is_empty());
+        assert!(!tc.has_ongoing_insert());
+        assert!(tc.end_insert().is_empty());
+        assert_eq!(result.prefix_len, 0);
+        let adopted = result.adopted_ranges.expect("adopted ranges are tracked");
+        assert_eq!(adopted[&FULL], vec![(0, aligned_len)]);
+        let leaf = tc
+            .arena
+            .resolve(result.last_device_node_id.unwrap())
+            .expect("the cold leaf remains live");
+        assert_eq!(tc.arena.node(leaf).key.as_ref().as_ptr(), walk_key_ptr);
+        assert!(tc.arena.device_value(leaf, FULL).equal(&Tensor::arange(
+            aligned_len as i64,
+            (Kind::Int64, Device::Cpu),
+        )));
+        if component == SWA {
+            assert!(result.swa_branch_inserted);
+            assert_eq!(adopted[&SWA], vec![(0, aligned_len)]);
+            assert!(
+                tc.arena.device_value(leaf, SWA).equal(
+                    &(Tensor::arange(aligned_len as i64, (Kind::Int64, Device::Cpu)) + 1000)
+                )
+            );
+        } else if component == MAMBA {
+            assert!(!result.mamba_exist);
+            assert!(
+                tc.arena
+                    .device_value(leaf, MAMBA)
+                    .equal(&Tensor::from_slice(&[97i64]))
+            );
+        }
+        if component != FULL {
+            assert!(tc.device_lru_list(component).in_list(Some(leaf)));
+        }
+
+        let tokens: Vec<i64> = (0..raw_len as i64).collect();
+        let boundaries = if with_media {
+            vec![(page_size, [7; 32]), (2 * page_size, [9; 32])]
+        } else {
+            vec![]
+        };
+        let query = K::query_key(&tokens, &boundaries);
+        assert_eq!(tc.arena.node(leaf).key, query.owned_prefix(aligned_len));
+        assert_eq!(
+            tc.match_prefix(&MatchPrefixParams {
+                key: &query,
+                namespace: Default::default(),
+            })
+            .device_prefix_len,
+            aligned_len,
+        );
+        for boundary_idx in 0..boundaries.len() {
+            let mut different = boundaries.clone();
+            different[boundary_idx].1[31] ^= 1;
+            let query = K::query_key(&tokens, &different);
+            let matching_atoms = different[boundary_idx].0 - usize::from(K::IS_BIGRAM);
+            let expected = matching_atoms / page_size * page_size;
+            assert_eq!(
+                tc.match_full_device_prefix(&query, Default::default()).0,
+                expected
+            );
+            let result = tc.match_prefix(&MatchPrefixParams {
+                key: &query,
+                namespace: Default::default(),
+            });
+            assert_eq!(result.full_kv_hit_length, expected);
+            assert_eq!(
+                result.device_prefix_len,
+                // a changed image cannot reuse the checkpoint on the original tail
+                if component == MAMBA { 0 } else { expected },
+            );
+        }
+        // partial media matches must preserve the original component backing
+        assert_eq!(
+            tc.match_prefix(&MatchPrefixParams {
+                key: &query,
+                namespace: Default::default(),
+            })
+            .device_prefix_len,
+            aligned_len,
+        );
+        if component != FULL {
+            assert_eq!(tc.protected_size_(component), 0);
+            assert_eq!(
+                tc.evictable_size_(component),
+                if component == SWA { aligned_len } else { 1 }
+            );
+        }
+        assert_eq!(tc.evictable_size_(FULL), aligned_len);
+        assert_eq!(tc.protected_size_(FULL), 0);
+        tc.sanity_check(&[], &[]);
+    }
+}
+
+#[test]
+fn cold_insert_transfers_owned_key_allocation_to_leaf() {
+    for component in [FULL, SWA, MAMBA] {
+        check_cold_insert_moves_key_allocation::<Vec<i64>>(false, component);
+        check_cold_insert_moves_key_allocation::<Vec<(i64, i64)>>(false, component);
+        check_cold_insert_moves_key_allocation::<Vec<crate::node::MediaToken>>(true, component);
+        check_cold_insert_moves_key_allocation::<
+            Vec<(crate::node::MediaToken, crate::node::MediaToken)>,
+        >(true, component);
+    }
 }
 
 #[test]

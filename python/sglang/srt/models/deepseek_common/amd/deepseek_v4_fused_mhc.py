@@ -18,6 +18,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.device import is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
@@ -89,11 +90,7 @@ def _is_fused_mhc_post_pre_enabled() -> bool:
 
 
 def _is_aiter_gfx95_mhc_available() -> bool:
-    return (
-        _is_hip
-        and envs.SGLANG_USE_AITER.get()
-        and (is_gfx95_supported() or is_gfx942_supported())
-    )
+    return use_aiter() and (is_gfx95_supported() or is_gfx942_supported())
 
 
 def _is_production_mhc_enabled() -> bool:
