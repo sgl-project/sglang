@@ -7,6 +7,7 @@ import copy
 import logging
 from typing import Any
 
+from sglang.srt.arg_groups.arg_utils import with_fallback
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -34,7 +35,20 @@ def finalize_prefill_token_budget(server_args: Any) -> None:
     that later changes the chunk size can run it again to refit the budget.
     """
     cfg = resolving_view(server_args)
-    requested = server_args.max_prefill_tokens
+    requested = with_fallback(
+        type(server_args), "max_prefill_tokens", server_args.max_prefill_tokens
+    )
+    if server_args.max_prefill_tokens is None:
+        # Keep model defaults, without reusing this pass's earlier chunk expansion.
+        for source, values in reversed(
+            vars(server_args).get("_resolved_overrides") or ()
+        ):
+            if (
+                source != "finalize_prefill_token_budget"
+                and "max_prefill_tokens" in values
+            ):
+                requested = values["max_prefill_tokens"]
+                break
     chunk = cfg.chunked_prefill_size
     target = requested if chunk is None or chunk <= 0 else max(chunk, requested)
     if target == cfg.max_prefill_tokens:
@@ -90,6 +104,8 @@ def handle_gpu_memory_settings(server_args: Any):
       The cuda graph memory is proportional to the decode max_bs.
       We use reserved_mem = chunked_prefill_size * 1.5 + max_bs * 2 to estimate the size of activations and cuda graph buffers in GB,
       and set mem_fraction_static = (GPU memory capacity - reserved_mem) / GPU memory capacity.
+
+      Model-specific estimates can replace the generic activation reserve.
 
       The coefficient 1.5 is a heuristic value, in the future, we can do better estimation by looking at the model types, hidden sizes or even do a dummy run.
     """
@@ -318,6 +334,14 @@ def handle_gpu_memory_settings(server_args: Any):
 
     if cfg.mem_fraction_static is None:
         model_config = model_config_of(server_args)
+        from sglang.srt.arg_groups.model_overrides.nemotron_decision import (
+            apply_nemotron_decision_prefill_defaults,
+            nemotron_decision_activation_reserve_mb,
+        )
+
+        apply_nemotron_decision_prefill_defaults(
+            server_args, model_config, gpu_mem=gpu_mem
+        )
         is_vlm = (
             model_config.is_multimodal
             and not cfg.language_only
@@ -345,7 +369,14 @@ def handle_gpu_memory_settings(server_args: Any):
                 activation_tokens = max(cfg.max_prefill_tokens, 2048)
             # Constant meta data (e.g., from attention backend) + activation slack.
             reserved_mem = 512
-            reserved_mem += activation_tokens * 1.5
+            decision_reserve = nemotron_decision_activation_reserve_mb(
+                model_config, activation_tokens, gpu_mem
+            )
+            reserved_mem += (
+                activation_tokens * 1.5
+                if decision_reserve is None
+                else decision_reserve
+            )
             # Some adjustments for large parallel size
             reserved_mem += cfg.tp_size * cfg.pp_size / 8 * 1024
             reserved_mem += reserve_for_graph_mb(server_args)

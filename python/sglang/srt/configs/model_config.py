@@ -42,6 +42,10 @@ from sglang.srt.configs.ernie55 import (
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
+from sglang.srt.configs.nemotron_decision import (
+    is_nemotron_decision,
+    load_nemotron_decision_config,
+)
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -790,6 +794,11 @@ class ModelConfig:
                 num_passes=inkling2_loop_num_passes,
                 share_cache=inkling2_loop_share_cache,
             )
+        self.nemotron_decision_config = (
+            load_nemotron_decision_config(self.model_path, revision)
+            if is_nemotron_decision(self.hf_config)
+            else None
+        )
         self.decision_config = None
         if self.hf_config.architectures == ["Qwen3_5Model"]:
             self.decision_config = load_decision_config(self.model_path, revision)
@@ -2275,20 +2284,15 @@ class ModelConfig:
             return None
 
     def _is_already_quantized(self) -> bool:
-        """Check if the model is already quantized based on config files."""
-        # Check for quantization in hf_config (config.json)
-        if getattr(self.hf_config, "quantization_config", None) or getattr(
-            self.hf_config, "compression_config", None
-        ):
+        """Check checkpoint metadata using the same lookup as the weight loader."""
+        from sglang.srt.configs.quant_utils import has_hf_quant_config
+        from sglang.srt.model_loader.checkpoint_quantization import (
+            resolve_checkpoint_quant_spec,
+        )
+
+        if resolve_checkpoint_quant_spec(self.hf_config) is not None:
             return True
-
-        # Check for HuggingFace quantization config
-        quant_cfg = getattr(self.hf_config, "quantization_config", None)
-        if quant_cfg is None:
-            from sglang.srt.configs.quant_utils import has_hf_quant_config
-
-            return has_hf_quant_config(self.model_path)
-        return True
+        return has_hf_quant_config(self.model_path, revision=self.revision)
 
     def _apply_load_format_quantization(self, load_format: Optional[str]) -> None:
         """``flash_rl`` builds an unquantized checkpoint with native FP8."""
