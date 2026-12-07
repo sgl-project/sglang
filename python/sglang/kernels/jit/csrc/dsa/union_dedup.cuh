@@ -45,7 +45,8 @@ __global__ void __launch_bounds__(kThreads) union_dedup_kernel(const __grid_cons
   constexpr int32_t kTable = 1 << kLogTable;
   constexpr int32_t kHalf = kTable / 2;
   constexpr int32_t kPerThread = kTable / kThreads;
-  static_assert(kPerThread * kThreads == kTable && kPerThread <= 64, "slot mask is 64 bits");
+  static_assert(kPerThread * kThreads == kTable, "threads must divide the table");
+  static_assert(kPerThread <= 64, "each thread holds its slots in registers; bound the register use");
   static_assert(kOwnerShift + kGroup <= 31, "owner bits must stay below the sign bit");
   using Scan = cub::BlockScan<int32_t, kThreads>;
   extern __shared__ int32_t table[];
