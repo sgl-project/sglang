@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 
 class BaseTokenToKVPoolAllocator(abc.ABC):
+    # alloc_decode accepts req_to_token_write (one-launch alloc + req_to_token write).
+    supports_fused_decode_write = False
     # Whether every pool takes its rows from one shared memory, so the prefix
     # cache reclaims an allocation's demand as one; else each pool is its own.
     pools_share_memory = False
@@ -59,6 +61,10 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
 
     # Whether freed pages can wait for in-flight KV writes before PD reuse.
     supports_reuse_guard = False
+    # Whether a freed page's next writer runs behind the forward stream's later work.
+    frees_follow_forward_stream = False
+    # Whether a free changes its pages' state on the freeing stream at once.
+    frees_act_at_once = False
 
     @abc.abstractmethod
     def __init__(

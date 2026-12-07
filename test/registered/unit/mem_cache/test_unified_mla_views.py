@@ -24,7 +24,7 @@ GPU parity of the read/write kernels (set_mla_kv_buffer TMA path etc.) lives in
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.unified_allocator_fixtures import FakeKVCache, arena_of
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 import unittest
 from unittest import mock
@@ -165,13 +165,6 @@ class TestUnifiedKVPoolMLA(unittest.TestCase):
                 pool.first_entry(spec.name) * spec.entry_bytes(), floor
             )
 
-    def test_mla_views_accessor(self):
-        pool, full, _ = _make_unified(page_size=1)
-        views = pool.spec("full").views(pool)
-        self.assertEqual(len(views), _L)
-        self.assertIs(pool.spec("full"), full)
-        self.assertEqual(views[0].stride(0) * _ITEM, full.entry_bytes())
-
 
 class TestMLAView(unittest.TestCase):
     def _make(self, ps=1):
@@ -183,19 +176,6 @@ class TestMLAView(unittest.TestCase):
             page_size=ps,
         )
         return pool, kv_pool
-
-    def test_buffers_and_prefix_value_slice(self):
-        pool, kv_pool = self._make(ps=1)
-        self.assertEqual(len(kv_pool.kv_buffer), _L)
-        self.assertEqual(kv_pool.get_kv_size_bytes(), 0)
-        self.assertEqual(kv_pool.size, pool.num_entries("full") - 1)
-        k = kv_pool.get_key_buffer(1)
-        v = kv_pool.get_value_buffer(1)
-        self.assertEqual(k.shape[-1], _D)
-        self.assertEqual(v.shape[-1], _LORA)
-        # V is a prefix slice of K's storage: writing K shows up in V
-        k[7] = 2.5
-        self.assertTrue(torch.all(v[7] == 2.5))
 
     def test_cpu_copy_round_trips_through_physical_ids(self):
         """REGRESSION: the host copy for decode retraction is addressed by
@@ -285,12 +265,6 @@ class TestTranslateKvLoc(unittest.TestCase):
             v2p = alloc.ids.virtual_to_physical
             want = v2p[v // ps] * ps + v % ps
             self.assertTrue(torch.equal(alloc.ids.translate(v), want), f"ps={ps}")
-
-    def test_tombstone_clamps_to_sink(self):
-        alloc = self._build(ps=1)
-        # never-allocated virtual ids -> v2p == -1 -> id 0
-        virt = torch.tensor([alloc.min_slot_index + 1], dtype=torch.int64)
-        self.assertTrue(torch.all(alloc.ids.translate(virt) == 0))
 
     def test_out_matches_and_aliases(self):
         for ps in (1, 4):

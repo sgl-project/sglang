@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.qk_gemma_norm_rope import qk_gemma_norm_rope
 from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkvzba_split_reshape_cat,
 )
+from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
@@ -44,7 +45,9 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.utils import validate_quant_param_compatibility
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
@@ -65,27 +68,31 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
 )
-from sglang.srt.models.qwen2_moe import Qwen2MoeMLP, Qwen2MoeSparseMoeBlock
+from sglang.srt.models.qwen2_moe import (
+    Qwen2MoeMLP,
+    Qwen2MoeSparseMoeBlock,
+    num_fusable_qwen_shared_experts,
+    qwen_shared_experts_fusion_disable_reason,
+)
 from sglang.srt.runtime_context import get_parallel, get_stream
 from sglang.srt.utils import (
     LazyValue,
     cpu_has_amx_support,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _is_npu = is_npu()
 _is_cpu = is_cpu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 # The fused attention prologue is a gfx950-only aiter op; gate the arch here so
 # other HIP devices never take the fused path.
 _use_fused_prologue = _use_aiter and is_gfx95_supported()
@@ -135,12 +142,10 @@ def _supports_triton_prologue(
 
 
 if _is_npu:
-    from sgl_kernel_npu.fla.utils import (
+    from sgl_kernel_npu.operators.attention.gdn import (
         fused_qkvzba_split_reshape_cat as fused_qkvzba_split_reshape_cat_npu,
     )
-    from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import (
-        split_qkvgate_gemma_rmsnorm_rope,
-    )
+    from sgl_kernel_npu.operators.norm import split_qkvgate_gemma_rmsnorm_rope
 
     fused_qkvzba_split_reshape_cat = fused_qkvzba_split_reshape_cat_npu
 
@@ -237,12 +242,8 @@ class Qwen3GatedDeltaNet(nn.Module):
 
         # Override weight_loader for packed checkpoint format.
         # Must capture original_loader BEFORE overwriting.
-        self._override_weight_loader(
-            self.in_proj_qkvz, self._make_packed_weight_loader(self.in_proj_qkvz)
-        )
-        self._override_weight_loader(
-            self.in_proj_ba, self._make_packed_weight_loader(self.in_proj_ba)
-        )
+        self._bind_packed_weight_loaders(self.in_proj_qkvz)
+        self._bind_packed_weight_loaders(self.in_proj_ba)
 
         # Conv1d weight loader setup
         query_key_settings = (self.key_dim, 0, False)
@@ -337,12 +338,18 @@ class Qwen3GatedDeltaNet(nn.Module):
         ModelWeightParameter exposes weight_loader as a read-only property
         backed by _weight_loader, while plain parameters store it as a
         regular attribute.  This helper handles both cases."""
+        if new_loader is None:
+            return
         for attr_name in (
             "weight",
             "weight_scale_inv",
             "weight_scale",
             "input_scale",
             "weight_offset",
+            "qweight",
+            "qzeros",
+            "scales",
+            "g_idx",
         ):
             param = getattr(module, attr_name, None)
             if param is None:
@@ -352,19 +359,55 @@ class Qwen3GatedDeltaNet(nn.Module):
             else:
                 param.weight_loader = new_loader
 
+    @classmethod
+    def _bind_packed_weight_loaders(cls, module):
+        """Bind packed-checkpoint-aware loaders to all present params on a module."""
+        for attr_name in (
+            "weight",
+            "weight_scale_inv",
+            "weight_scale",
+            "input_scale",
+            "weight_offset",
+            "qweight",
+            "qzeros",
+            "scales",
+            "g_idx",
+        ):
+            param = getattr(module, attr_name, None)
+            if param is None:
+                continue
+            original_loader = getattr(param, "weight_loader", None)
+            if original_loader is None:
+                continue
+            wrapped_loader = cls._make_packed_weight_loader(module, original_loader)
+            if hasattr(param, "_weight_loader"):
+                param._weight_loader = wrapped_loader
+            else:
+                param.weight_loader = wrapped_loader
+
     @staticmethod
-    def _make_packed_weight_loader(module):
+    def _make_packed_weight_loader(module, original_loader=None):
         """Create a weight_loader that does contiguous TP slicing for fused
         (packed-format) checkpoint weights (shard_id=None), and delegates
         to the standard MergedColumnParallelLinear loader for split checkpoint
         weights (shard_id=int/tuple)."""
-        original_loader = module.weight.weight_loader
+        if original_loader is None:
+            weight = getattr(module, "weight", None)
+            original_loader = getattr(weight, "weight_loader", None)
 
         def weight_loader(param, loaded_weight, loaded_shard_id=None):
             if loaded_shard_id is None:
                 # Fused checkpoint: weight is in packed (per-head-group)
                 # format. Do contiguous TP slice like ColumnParallelLinear.
                 output_dim = getattr(param, "output_dim", None)
+                if (
+                    output_dim is None
+                    and loaded_weight.numel() == 1
+                    and param.data.shape != loaded_weight.shape
+                    and original_loader is not None
+                ):
+                    original_loader(param, loaded_weight, loaded_shard_id)
+                    return
                 group = module.tp_group
                 if (
                     output_dim is not None
@@ -392,6 +435,10 @@ class Qwen3GatedDeltaNet(nn.Module):
                     param.data.copy_(loaded_weight)
             else:
                 # Split checkpoint (int or tuple shard_id) → standard path
+                if original_loader is None:
+                    raise AttributeError(
+                        f"{type(module).__name__} parameter has no original weight_loader"
+                    )
                 original_loader(param, loaded_weight, loaded_shard_id)
 
         return weight_loader
@@ -616,8 +663,6 @@ class Qwen3HybridLinearDecoderLayer(nn.Module):
                 alt_stream=alt_stream,
                 prefix=add_prefix("mlp", prefix.replace(".linear_attn", "")),
                 is_nextn=is_nextn,
-                support_shared_expert_fusion=True,
-                enable_cuda_shared_expert_fusion=True,
                 reduce_results=False,
             )
         else:
@@ -788,8 +833,6 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
                 alt_stream=alt_stream,
                 prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
                 is_nextn=is_nextn,
-                support_shared_expert_fusion=True,
-                enable_cuda_shared_expert_fusion=True,
                 reduce_results=False,
             )
         else:
@@ -912,7 +955,7 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
             q_gate = q_gate.view(*orig_shape, self.num_heads, -1)
             q, gate = torch.chunk(q_gate, 2, dim=-1)
             q = q.reshape(*orig_shape, -1)
-            gate = gate.reshape(*orig_shape, -1)
+            # gate stays as 3D strided view; fused_sigmoid_mul handles it directly
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             gate = None
@@ -975,15 +1018,14 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
         attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
-            if _is_hip:
-                from sglang.kernels.ops.elementwise.elementwise import (
-                    fused_sigmoid_mul,
+            if _is_cuda or _is_hip:
+                # round_sigmoid keeps CUDA bit-identical to torch sigmoid-then-mul.
+                attn_output = fused_sigmoid_mul(
+                    attn_output, gate, inplace=True, round_sigmoid=_is_cuda
                 )
-
-                attn_output = fused_sigmoid_mul(attn_output, gate)
             else:
-                gate = torch.sigmoid(gate)
-                attn_output = attn_output * gate
+                gate = gate.reshape(gate.shape[0], -1)
+                attn_output = attn_output * torch.sigmoid(gate)
 
         output, _ = self.o_proj(attn_output)
         return output
@@ -1138,6 +1180,19 @@ class Qwen3NextForCausalLM(nn.Module):
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
+    # Qwen2MoeSparseMoeBlock appends the fused shared expert after routing.
+    shared_experts_appended_by_layer = True
+
+    @staticmethod
+    def shared_experts_fusion_disable_reason(hf_config, quant_config):
+        return qwen_shared_experts_fusion_disable_reason(
+            hf_config, quant_config, fuses_on_cuda=True
+        )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return num_fusable_qwen_shared_experts(hf_config, fuses_on_cuda=True)
+
     def __init__(
         self,
         config: Qwen3NextConfig,
@@ -1172,7 +1227,7 @@ class Qwen3NextForCausalLM(nn.Module):
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
 
-        self.num_fused_shared_experts = self._get_num_fused_shared_experts()
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         if self.num_fused_shared_experts > 1:
             raise ValueError(
                 "Qwen3-Next shared expert fusion currently supports exactly one "
@@ -1192,14 +1247,6 @@ class Qwen3NextForCausalLM(nn.Module):
     @property
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
-
-    def _get_num_fused_shared_experts(self) -> int:
-        if not hasattr(self.model, "layers"):
-            return 0
-        for layer in self.model.layers:
-            if isinstance(layer.mlp, Qwen2MoeSparseMoeBlock):
-                return layer.mlp.num_fused_shared_experts
-        return 0
 
     @torch.no_grad()
     def forward(
@@ -1329,6 +1376,7 @@ class Qwen3NextForCausalLM(nn.Module):
                     continue
 
                 replaced_name = name.replace(weight_name, param_name)
+                validate_quant_param_compatibility(replaced_name, params_dict)
                 # Skip loading extra bias for GPTQ models.
                 if replaced_name.endswith(".bias") and replaced_name not in params_dict:
                     continue
@@ -1370,6 +1418,7 @@ class Qwen3NextForCausalLM(nn.Module):
                     )
                     break
                 else:
+                    validate_quant_param_compatibility(name, params_dict)
                     # Skip loading extra bias for GPTQ models.
                     if name.endswith(".bias") and name not in params_dict:
                         continue
