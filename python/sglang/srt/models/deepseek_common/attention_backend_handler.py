@@ -1,5 +1,4 @@
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -202,9 +201,7 @@ def handle_attention_dsa(attn, forward_batch):
     in init_forward_metadata. Read the decision from backend.use_mha.
     """
 
-    backend = get_attn_backend()
-    if isinstance(backend, TboAttnBackend):  # if enable tbo, get primary backend
-        backend = backend.primary
+    backend = get_attn_backend().resolve(forward_batch.forward_mode)
     if hasattr(backend, "use_mha") and backend.use_mha:
         return AttnForwardMethod.MHA_ONE_SHOT
     return AttnForwardMethod.MLA
@@ -224,6 +221,7 @@ def _can_use_triton_dense_fp8_prefill(attn, forward_batch) -> bool:
         and attn.kv_lora_rank == 512
         and not get_parallel().dcp_enabled
         and forward_batch.forward_mode.is_extend_without_speculative()
+        and forward_batch.bidir_blocks is None
         and prefix_lens is not None
         and any(prefix_lens)
     )

@@ -328,7 +328,10 @@ class TemplateManager:
         """Load a Jinja template file."""
         with open(template_path, "r") as f:
             chat_template = "".join(f.readlines()).strip("\n")
-        tokenizer_manager.tokenizer.chat_template = chat_template.replace("\\n", "\n")
+        if tokenizer_manager.tokenizer is not None:
+            tokenizer_manager.tokenizer.chat_template = chat_template.replace(
+                "\\n", "\n"
+            )
         self._chat_template_name = None
         # Detect content format from the loaded template
         self._jinja_template_content_format = detect_jinja_template_content_format(

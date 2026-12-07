@@ -105,7 +105,7 @@ from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.layers.utils.common import add_prefix, bind_or_assign, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -137,13 +137,12 @@ from sglang.srt.models.kimi_k3_vl import (
     KimiK3VisionTower,
 )
 from sglang.srt.models.transformers import maybe_prefix
-from sglang.srt.models.utils import WeightsMapper, bind_or_assign
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
-    fill_transparent_bg,
-    normalization_tensors,
-    to_chw_uint8,
+    composite_transparent_bg,
+    k3_source_hwc,
 )
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.modality import Modality
@@ -160,6 +159,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sail
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
 
@@ -995,7 +995,7 @@ class KimiK3MoE(nn.Module):
         bf16 in _forward_fused, which is bit-identical to the bf16 front."""
         return (
             # gfx950 AITER: a bf16 front would also round the fp32 correction bias
-            (not _is_hip or (_is_gfx95 and get_bool_env_var("SGLANG_USE_AITER")))
+            (not _is_hip or (_is_gfx95 and use_aiter()))
             and self._eligible_for_fused_front
             and self._front_w.dtype == torch.bfloat16
         )
@@ -1049,12 +1049,32 @@ class KimiK3MoE(nn.Module):
             mma_type=_mega_moe_mma_type(self.experts),
         )
 
+    def _can_fuse_mega_moe_norm(self) -> bool:
+        """Whether `routed_expert_norm` can be fused into MegaMoE's combine epilogue."""
+        cached = getattr(self, "_mega_moe_norm_fusable", None)
+        if cached is not None:
+            return cached
+        fusable = (
+            self.routed_expert_norm is not None
+            and (
+                self.experts.should_fuse_routed_scaling_factor_in_topk
+                or self.routed_scaling_factor is None
+                or self.routed_scaling_factor == 1.0
+            )
+            and self.routed_expert_norm.weight.dtype == torch.bfloat16
+            and self.routed_expert_norm.weight.is_contiguous()
+            and self.routed_expert_norm.weight.data_ptr() % 16 == 0
+        )
+        self._mega_moe_norm_fusable = fusable
+        return fusable
+
     def _forward_mega_experts(
         self,
         routed_input: torch.Tensor,
         topk_output,
         *,
         valid_token_count: Optional[torch.Tensor] = None,
+        fuse_norm: bool = False,
     ) -> torch.Tensor:
         """Routed experts via deep_gemm MegaMoE: fused a2a dispatch + grouped
         GEMMs + SiTU + combine over the EP-group symmetric buffer. Semantically
@@ -1137,6 +1157,12 @@ class KimiK3MoE(nn.Module):
             dtype=torch.bfloat16,
             device=routed_input.device,
         )
+        epilogue_kwargs = {}
+        if fuse_norm:
+            epilogue_kwargs["combine_epilogue"] = deep_gemm.MegaMoECombineEpilogue(
+                rms_weights=self.routed_expert_norm.weight,
+                rms_eps=float(self.routed_expert_norm.variance_epsilon),
+            )
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
             deep_gemm.fp8_fp4_mega_moe(
                 y,
@@ -1147,6 +1173,7 @@ class KimiK3MoE(nn.Module):
                 activation="situ",
                 fast_math=True,
                 global_num_tokens=_mega_moe_global_tokens_hint(buf),
+                **epilogue_kwargs,
             )
         y = y[:num_tokens]
         # fp8xfp4: the pre-dispatch routes rows past valid_token_count to -1 and
@@ -1431,11 +1458,20 @@ class KimiK3MoE(nn.Module):
             else:
                 shared_output = self._forward_shared_experts(hidden_states)
 
+        fuse_mega_norm = (
+            self._use_mega_moe
+            and not fine_grained_overlap
+            and self._can_fuse_mega_moe_norm()
+        )
+
         def run_experts(expert_input, topk_output):
             if not fine_grained_overlap:
                 return (
                     self._forward_mega_experts(
-                        expert_input, topk_output, valid_token_count=valid_token_count
+                        expert_input,
+                        topk_output,
+                        valid_token_count=valid_token_count,
+                        fuse_norm=fuse_mega_norm,
                     )
                     if self._use_mega_moe
                     else self.experts(expert_input, topk_output)
@@ -1559,7 +1595,9 @@ class KimiK3MoE(nn.Module):
             # launches; the collective itself has already completed above.
             out = hidden_states.new_empty((0, hidden_states.shape[1]))
         else:
-            latent = self._reduce_latent(expert_output)
+            latent = (
+                expert_output if fuse_mega_norm else self._reduce_latent(expert_output)
+            )
             # up_proj is replicated, so the routed output is now fully reduced.
             out, _ = self.routed_expert_up_proj(latent)
         wait_and_finalize_shared_experts()
@@ -4444,6 +4482,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     }
     encoder_media_processor_config = EncoderMediaProcessorConfig(
         image_decode_mode="nvjpeg_fancy",
+        apply_exif_orientation=False,
         preserve_media_metadata=True,
     )
 
@@ -4644,23 +4683,14 @@ class KimiK3ForConditionalGeneration(nn.Module):
                     item.reconstruct(device_index)
                 selected_items.append(item)
 
-            locally_preprocessed = [
-                item.model_specific_data.get(LOCAL_PREPROCESSED_KEY, False)
-                for item in selected_items
-            ]
-            if any(locally_preprocessed):
-                if not all(locally_preprocessed):
-                    raise ValueError(
-                        "Kimi-K3 cannot mix local preprocessed and deferred images"
-                    )
-                return materialize_multimodal_features(
-                    [item.feature for item in selected_items],
-                    device=device,
-                    dtype=target_dtype,
-                )
-
+            # A partial cache hit re-balances vision DP, so this rank can get raw
+            # images next to ones it already preprocessed; those are ready as is.
             deferred = [
-                item.model_specific_data.get(DEFERRED_PREPROCESSING_KEY)
+                (
+                    None
+                    if item.model_specific_data.get(LOCAL_PREPROCESSED_KEY, False)
+                    else item.model_specific_data.get(DEFERRED_PREPROCESSING_KEY)
+                )
                 for item in selected_items
             ]
             if any(config is not None for config in deferred):
@@ -4688,20 +4718,16 @@ class KimiK3ForConditionalGeneration(nn.Module):
                             _gpu_preprocess_images,
                         )
 
-                        image_scale, image_bias = normalization_tensors(
-                            first_config.image_mean,
-                            first_config.image_std,
-                            device,
-                        )
                         pixel_values, produced_grids = _gpu_preprocess_images(
                             [item.feature for item in group_items],
                             [config.resize_config for config in group_configs],
-                            image_scale,
-                            image_bias,
-                            self.vision_tower.patch_size,
-                            to_chw=lambda image: to_chw_uint8(image, device=device),
-                            post_resize=lambda x: fill_transparent_bg(
-                                x, first_config.transparent_bg_config
+                            image_mean=first_config.image_mean,
+                            image_std=first_config.image_std,
+                            patch_size=self.vision_tower.patch_size,
+                            device=device,
+                            to_hwc=k3_source_hwc,
+                            composite=lambda rgba: composite_transparent_bg(
+                                rgba, first_config.transparent_bg_config
                             ),
                         )
                         expected_grids = grid_thws_host[global_indices]
