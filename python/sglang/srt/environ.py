@@ -2611,6 +2611,9 @@ class Envs:
     SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8 = EnvBool(True)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     SGLANG_DSA_USE_DSV4_BF16_TOPK = EnvBool(True)
+    SGLANG_DSA_TOPK_NO_SIMT = EnvBool(False)
+    SGLANG_DSA_DEEPSELECT_DECODE = EnvBool(False)
+    SGLANG_DSA_DEQUANT_PAGED_FAST = EnvBool(False)
     SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
     SGLANG_OPT_USE_CUDA_MLA_K_CACHE_QUANT = EnvBool(False)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.

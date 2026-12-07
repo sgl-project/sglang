@@ -861,8 +861,11 @@ class DeepseekV2WeightLoaderMixin:
                             weight_scale = weight_scale.view(-1, 1)
 
                     if _is_sail:
-                        # dequant channel-wise fp8 to bf16
-                        w = w.to(torch.bfloat16) * weight_scale.to(torch.bfloat16)
+                        from sglang.srt.hardware_backend.sail.attention import (
+                            dequantize_mla_channelwise_weight,
+                        )
+
+                        w = dequantize_mla_channelwise_weight(w, weight_scale)
                     else:
                         w, scale = channel_quant_to_tensor_quant(weight, weight_scale)
                         self_attn.w_scale = scale

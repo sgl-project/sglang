@@ -62,6 +62,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_parallel,
+    get_platform,
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import create_dummy_verify_input
@@ -368,11 +369,19 @@ class BaseRunner(ABC):
         """Declare and bind the DCP push-combine reduce's workspace; must run
         before CG capture (the symmetric allocation is a DCP-group collective)."""
         parallel = get_parallel()
-        if (
-            not parallel.dcp_enabled
-            or parallel.dcp_comm_backend not in ("a2a", "fi_a2a")
-            or not parallel.dcp_replicate_q_proj
+        if not parallel.dcp_enabled or parallel.dcp_comm_backend not in (
+            "a2a",
+            "fi_a2a",
         ):
+            return
+        needs_push_combine = parallel.dcp_replicate_q_proj
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention import (
+                dcp_push_combine_required,
+            )
+
+            needs_push_combine |= dcp_push_combine_required(self.model_runner.model)
+        if not needs_push_combine:
             return
 
         from sglang.srt.layers.dcp import init_dcp_push_combine

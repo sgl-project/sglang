@@ -6,7 +6,13 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
+from sglang.srt.environ import envs
 
 
 @triton.jit
@@ -106,15 +112,36 @@ def topk_transform_ragged_bf16(
 
 
 @cache_once
-def _prefill_bf16_module(topk: int):
+def _candidates_bf16_module(deterministic: bool = False):
+    mode = 2 if deterministic else envs.SGLANG_TOPK_V2_MODE.get()
+    assert mode in (0, 1, 2), f"SGLANG_TOPK_V2_MODE must be 0, 1 or 2, got {mode}"
+    args = make_cpp_args(is_arch_support_pdl())
+    return load_jit(
+        "sail_dsa_topk_candidates_bf16",
+        *args,
+        f"mode{mode}",
+        cuda_files=["sail/dsa_topk_bf16.cuh"],
+        cuda_wrappers=[
+            (
+                "topk_transform_candidates",
+                f"SailTopKBF16Kernel<{args}>::transform_candidates",
+            )
+        ],
+        extra_cuda_cflags=[f"-DSGL_TOPK_MODE={mode}"],
+    )
+
+
+@cache_once
+def _prefill_bf16_module(topk: int, no_simt: bool = False):
     if not 0 < topk <= 2048:
         raise ValueError(f"SAIL BF16 top-k requires 0 < topk <= 2048, got {topk}")
     return load_jit(
         "sail_dsa_topk_prefill_bf16",
         str(topk),
+        "no_simt" if no_simt else "simt",
         cuda_files=["sail/dsa_topk_prefill_bf16.cuh"],
         cuda_wrappers=[("transform", "TopKPrefillBF16Kernel::transform")],
-        extra_cuda_cflags=[f"-DSGL_TOPK={topk}"],
+        extra_cuda_cflags=[f"-DSGL_TOPK={topk}"] + (["--no-simt"] if no_simt else []),
     )
 
 
@@ -135,6 +162,132 @@ def topk_prefill_bf16(
     Equal scores use index tie-breaking within the threshold bin. NaNs are not
     supported. This is the ordinary DSA consumer, not a V4 indexer entry point.
     """
-    _prefill_bf16_module(out.shape[1]).transform(
+    _prefill_bf16_module(out.shape[1], envs.SGLANG_DSA_TOPK_NO_SIMT.get()).transform(
         scores, row_starts, row_ends, page_table, out, page_size, out_raw_indices
     )
+
+
+MAX_TOPK = 4096
+
+
+@triton.jit(do_not_specialize=["TABLE_WIDTH", "REQ_COUNT"])
+def _gather_slots_from_requests(
+    cols,
+    page_table,
+    req_idx,
+    out,
+    K: tl.constexpr,
+    TABLE_WIDTH,
+    REQ_COUNT,
+    IDX_ROW_STRIDE: tl.constexpr,
+    TABLE_ROW_STRIDE: tl.constexpr,
+    OUT_ROW_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """slot[row, i] = page_table[req_idx[row], cols[row, i]], -1 padded.
+
+    One launch turns the wheel's logical columns into physical page_size=1
+    slots. Only K entries per row are read, so the per-query expansion of the
+    whole page table that the dsv4 path materializes is never built. Owners
+    past REQ_COUNT are masked: a short cu_seqlens tail must not turn into an
+    out-of-range table read."""
+    row = tl.program_id(0)
+    c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = c < K
+    col = tl.load(cols + row * IDX_ROW_STRIDE + c, mask=mask, other=-1)
+    req = tl.load(req_idx + row)
+    valid = mask & (col >= 0) & (col < TABLE_WIDTH) & (req >= 0) & (req < REQ_COUNT)
+    req = tl.where(valid, req, 0)
+    slot = tl.load(page_table + req * TABLE_ROW_STRIDE + col, mask=valid, other=-1)
+    tl.store(out + row * OUT_ROW_STRIDE + c, tl.where(valid, slot, -1), mask=mask)
+
+
+def topk_transform_paged_slots(
+    scores: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    page_table: torch.Tensor,
+    req_idx: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """PAGED decode top-k: wheel selection plus one page-table gather.
+
+    ``page_table`` is the page_size=1 per-request table ``[requests, width]``;
+    ``req_idx[row]`` names the request that owns row ``row``. The selected
+    columns are gathered straight through the table, so the per-query
+    ``index_select`` expansion of ``[rows, width]`` the dsv4 path performs is
+    never materialized.
+
+    Returns physical slots ``[rows, topk]`` int32 with ``-1`` padding, the same
+    contract as the dsv4 fused path. Returns None when the wheel cannot serve
+    the layout, leaving the caller on its existing kernel.
+    """
+    try:
+        import deep_select
+    except ImportError:
+        return None
+
+    if not callable(getattr(deep_select, "topk", None)) or not callable(
+        getattr(deep_select, "get_stride_requirement", None)
+    ):
+        return None
+    if scores.dim() != 2 or scores.dtype != torch.bfloat16:
+        return None
+    rows, cols = scores.shape
+    if rows == 0:
+        return scores.new_empty((0, topk), dtype=torch.int32)
+    if not 0 < topk <= MAX_TOPK:
+        return None
+    if lengths.shape[0] != rows or req_idx.shape[0] != rows:
+        return None
+    if (
+        page_table is None
+        or page_table.dim() != 2
+        or page_table.dtype != torch.int32
+        or lengths.ndim != 1
+        or req_idx.ndim != 1
+    ):
+        return None
+
+    alignment = deep_select.get_stride_requirement()[0]
+    if (
+        scores.stride(1) != 1
+        or scores.stride(0) * scores.element_size() % alignment
+        or scores.data_ptr() % 16
+    ):
+        return None
+
+    lengths = lengths.to(torch.int32).contiguous().clamp(max=cols)
+    req_idx = req_idx.to(torch.int32).contiguous()
+    page_table = page_table.contiguous()
+    if out is None:
+        out = scores.new_empty((rows, topk), dtype=torch.int32)
+
+    _, columns = deep_select.topk(
+        scores,
+        topk,
+        sorted=False,
+        end=lengths,
+        indices_type=torch.int32,
+        sorted_index=False,
+        output_idx=None,
+        output_idx_offset=None,
+        idx_oob_fill_value=-1,
+        # Never let a stray NaN abort the device context inside the server.
+        abort_when_nan_found=False,
+        return_value=False,
+    )
+    _gather_slots_from_requests[(rows, triton.cdiv(topk, 1024))](
+        columns,
+        page_table,
+        req_idx,
+        out,
+        topk,
+        page_table.shape[1],
+        page_table.shape[0],
+        columns.stride(0),
+        page_table.stride(0),
+        out.stride(0),
+        1024,
+    )
+    return out

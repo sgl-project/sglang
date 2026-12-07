@@ -537,6 +537,12 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
             self.fused_qkv_a_proj_with_mqa.weight.weight_loader = (
                 self._load_fused_a_proj_shard
             )
+        self.dcp_v_preproject = False
+        self._dcp_v_weights: Optional[torch.Tensor] = None
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention import configure_dflash_mla
+
+            configure_dflash_mla(self)
 
     def _load_fused_a_proj_shard(
         self,
@@ -567,6 +573,8 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
             self.w_kc, w_kc.transpose(1, 2).contiguous().transpose(1, 2)
         )
         self.w_vc = bind_or_assign(self.w_vc, w_vc.contiguous().transpose(1, 2))
+        if self._dcp_v_weights is not None:
+            self._prepare_dcp_v_weights(get_parallel().dcp_group)
 
     def forward(
         self,

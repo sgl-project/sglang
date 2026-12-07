@@ -2659,21 +2659,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # MLA: use dummy logits with topk kernel's fast path to generate indices
         # When length <= 2048, naive_topk_cuda directly generates [0,1,...,length-1,-1,...]
-        seq_lens_expanded = metadata.get_seqlens_expanded()
-        # TODO(dark): replace the stupid transform with 1 kernel launch here
-        dummy_logits = torch.zeros(
-            seq_lens_expanded.shape[0],
-            self.index_topk,
-            dtype=torch.float32,
-            device=x_meta.device,
-        )
-        raw_topk_result = metadata.topk_transform(dummy_logits, self.index_topk)
+        raw_topk_result = self._k_only_topk(metadata, forward_batch, x_meta.device)
         if topk_result is not None:
             # PCG/BCG: fill the valid prefix of the padded static buffer and
             # leave padded rows at the -1 sentinel.
             topk_result[: raw_topk_result.shape[0]] = raw_topk_result
             return None
         return raw_topk_result
+
+    def _k_only_topk(self, metadata, forward_batch, device):
+        seq_lens_expanded = metadata.get_seqlens_expanded()
+        dummy_logits = torch.zeros(
+            seq_lens_expanded.shape[0],
+            self.index_topk,
+            dtype=torch.float32,
+            device=device,
+        )
+        return metadata.topk_transform(dummy_logits, self.index_topk)
 
     def _store_index_k_cache(
         self,

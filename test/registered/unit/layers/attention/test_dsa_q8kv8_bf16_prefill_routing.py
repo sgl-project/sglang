@@ -13,7 +13,9 @@ from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     _validate_flashmla_sparse_q8_backend,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -189,6 +191,104 @@ def test_kpool_tail_guard_still_rejects_q8_over_a_packed_fp8_pool():
         DeepseekSparseAttnBackendKPoolMixin._check_kpool_tail_backend(
             backend, indices, "flashmla_sparse_q8", "prefill"
         )
+
+
+class TestSailSparseQ8Routing(CustomTestCase):
+    def setUp(self):
+        from sglang.srt.hardware_backend.sail.attention import flash_mla
+
+        self.flash = flash_mla
+        wheel = SimpleNamespace(
+            QuantizedAttentionConfig=lambda **kwargs: kwargs,
+            flash_mla_sparse_quantized_fwd=lambda **kwargs: None,
+            flash_mla_sparse_quantized_decode_fwd=lambda **kwargs: None,
+        )
+        for name, value in (("_flashmla", wheel), ("_import_error", None)):
+            stub = patch.object(flash_mla, name, value)
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def _config(self, **extra):
+        config = dict(
+            prefill_impl="flashmla_sparse_q8",
+            decode_impl="flashmla_sparse_q8",
+            kv_cache_dtype=torch.float8_e4m3fn,
+            kv_cache_store_fp8=False,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            device_capability=(8, 9),
+        )
+        config.update(extra)
+        return config
+
+    def test_raw_decode_and_bf16_prefill_have_distinct_layout_contracts(self):
+        self.flash.validate_sail_flashmla_sparse_q8(**self._config())
+        self.flash.validate_sail_flashmla_sparse_q8(
+            **self._config(
+                decode_impl="flashmla_kv",
+                kv_cache_dtype=torch.bfloat16,
+            )
+        )
+        for extra in (
+            {"kv_cache_store_fp8": True},
+            {"kv_cache_dtype": torch.bfloat16},
+            {"device_capability": (9, 0)},
+            {"replicated_dcp": True},
+            {"hisparse_enabled": True},
+            {"dsa_index_topk": 2050},
+            {"dsa_index_kpool": 4},
+            {"mixed_chunk_enabled": True},
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.flash.validate_sail_flashmla_sparse_q8(**self._config(**extra))
+
+    def test_missing_decode_export_fails_at_validation(self):
+        self.flash._flashmla.flash_mla_sparse_quantized_decode_fwd = None
+        with self.assertRaisesRegex(RuntimeError, "quantized_decode_fwd"):
+            self.flash.validate_sail_flashmla_sparse_q8(**self._config())
+
+    def test_raw_fp8_prefill_keeps_paged_indices_and_sharded_prefill_stays_ragged(self):
+        from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
+            SailDeepseekSparseAttnBackend,
+        )
+
+        backend = SailDeepseekSparseAttnBackend.__new__(SailDeepseekSparseAttnBackend)
+        backend.dsa_prefill_impl = "flashmla_sparse_q8"
+        backend.dsa_kv_cache_store_fp8 = False
+        backend.kv_cache_dtype = torch.float8_e4m3fn
+        backend.dsa_shards_index_k = False
+        self.assertEqual(backend.get_topk_transform_method(ForwardMode.EXTEND), PAGED)
+        backend.dsa_shards_index_k = True
+        self.assertEqual(backend.get_topk_transform_method(ForwardMode.EXTEND), RAGGED)
+        backend.dsa_shards_index_k = False
+        backend.kv_cache_dtype = torch.bfloat16
+        self.assertEqual(backend.get_topk_transform_method(ForwardMode.EXTEND), RAGGED)
+
+    def test_decode_refreshes_stable_fp8_q_buffer(self):
+        def decode(**kwargs):
+            return kwargs["q"].to(torch.bfloat16)[..., :512], kwargs["topk_length"]
+
+        self.flash._flashmla.flash_mla_sparse_quantized_decode_fwd = decode
+        q_buf = torch.empty((4, 2, 576), dtype=torch.float8_e4m3fn)
+        address = q_buf.data_ptr()
+        lengths = torch.tensor([2, 1], dtype=torch.int32)
+        for value in (1.0, 2.0):
+            q = torch.full((2, 2, 576), value, dtype=torch.bfloat16)
+            out, lse = self.flash.forward_sail_flashmla_sparse_q8_decode(
+                q,
+                torch.zeros((3, 576), dtype=torch.float8_e4m3fn),
+                torch.zeros((2, 64), dtype=torch.int32),
+                kv_dim=576,
+                sm_scale=0.1,
+                v_head_dim=512,
+                topk_length=lengths,
+                q_graph_buf=q_buf,
+                dcp_partial=True,
+            )
+            self.assertEqual(q_buf.data_ptr(), address)
+            torch.testing.assert_close(q_buf[:2].float(), q.float(), rtol=0, atol=0)
+            torch.testing.assert_close(out, q[..., :512], rtol=0, atol=0)
+            self.assertIs(lse, lengths)
 
 
 if __name__ == "__main__":

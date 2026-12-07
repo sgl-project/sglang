@@ -1,4 +1,4 @@
-"""Needs 8 GPUs with NVLink multicast.
+"""Needs peer-accessible GPUs; covers multicast and forced P2P unicast.
 
 Usage::
 
@@ -25,7 +25,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=51, stage="extra-b", runner_config="8-gpu-h200")
+register_cuda_ci(est_time=100, stage="extra-b", runner_config="8-gpu-h200")
 
 TOPK = 2048
 PAGE_SIZE = 64
@@ -48,6 +48,18 @@ def _init_once() -> Optional[DcpTopKMerge]:
     atexit.register(dist.destroy_process_group)
     logging.disable(logging.INFO)
     return DcpTopKMerge.create(ps._WORLD, MAX_ROWS, TOPK, ps._WORLD.rank_in_group)
+
+
+@cache_once
+def _p2p_merge() -> Optional[DcpTopKMerge]:
+    _init_once()
+    return DcpTopKMerge.create(
+        ps._WORLD,
+        MAX_ROWS,
+        TOPK,
+        ps._WORLD.rank_in_group,
+        allow_multicast=False,
+    )
 
 
 def _rows(kind: str, seed: int) -> list[torch.Tensor]:
@@ -179,14 +191,17 @@ class _Case:
     "kind",
     ["random", "ties", "periodic", "periodic2", "periodic3", "signed_zeros", "short"],
 )
+@pytest.mark.parametrize("allow_multicast", [True, False])
 @torch.inference_mode()
-def test_dcp_topk_merge(kind: str) -> None:
-    merge = _init_once()
+def test_dcp_topk_merge(kind: str, allow_multicast: bool) -> None:
+    merge = _init_once() if allow_multicast else _p2p_merge()
     world, rank = ps._WORLD.world_size, ps._WORLD.rank_in_group
     if world not in (2, 4, 8):
         pytest.skip("the merge needs 2, 4 or 8 ranks")
     if merge is None:
-        pytest.skip("multimem multicast unavailable")
+        pytest.skip("peer buffers unavailable")
+    if not allow_multicast:
+        assert merge.multicast_ptr == 0
     span = PAGE_SIZE * world
     cases = [_Case(kind, seed, rank, world, span) for seed in SEEDS]
 

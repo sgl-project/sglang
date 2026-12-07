@@ -276,12 +276,24 @@ def topk_transform_candidates_v2(
     ``cluster_size`` None picks one from the row count (rows starting at
     column 0 only); 0 keeps one block per row.
 
-    NOTE: ``scores`` is written in place as for the ragged entry point.
+    BF16 scores are read-only and accept arbitrary row strides; they use
+    one block per row. FP32 scores retain the ragged entry's in-place masking
+    and four-element row-stride alignment contract.
     """
     if cluster_size is None:
         rows = seq_lens.shape[0]
-        cluster_size = 0 if row_starts is not None else _candidates_cluster_size(rows)
-    _jit_topk_v2_module(deterministic).topk_transform_candidates(
+        cluster_size = (
+            0
+            if row_starts is not None or scores.dtype == torch.bfloat16
+            else _candidates_cluster_size(rows)
+        )
+    if scores.dtype == torch.bfloat16:
+        from sglang.kernels.ops.attention.dsa.sail.topk import _candidates_bf16_module
+
+        module = _candidates_bf16_module(deterministic)
+    else:
+        module = _jit_topk_v2_module(deterministic)
+    module.topk_transform_candidates(
         scores,
         seq_lens,
         row_starts,

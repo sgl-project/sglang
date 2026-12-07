@@ -419,6 +419,24 @@ class SailIndexer(Indexer):
             )
         return super()._should_skip_logits_computation(forward_batch)
 
+    def _k_only_topk(self, metadata, forward_batch, device):
+        if _index_k_dcp()[0] > 1 and forward_batch.forward_mode.is_decode_or_idle():
+            from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
+                dcp_all_visible,
+                dcp_localize_compact,
+            )
+
+            slots = dcp_all_visible(
+                metadata.get_seqlens_expanded(),
+                metadata.get_page_table_64(),
+                self.index_topk,
+                get_token_to_kv_pool().page_size,
+            )
+            out_len = metadata.attn_metadata.dcp_topk_length
+            assert out_len is not None
+            return dcp_localize_compact(slots, out_len[: slots.shape[0]])[0]
+        return super()._k_only_topk(metadata, forward_batch, device)
+
     @staticmethod
     def _dcp_gather_index_k(layer_id, metadata, block_tables, seq_lens_cpu):
         pool = get_token_to_kv_pool()

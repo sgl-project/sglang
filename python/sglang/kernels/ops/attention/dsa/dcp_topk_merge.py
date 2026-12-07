@@ -14,13 +14,20 @@ if TYPE_CHECKING:
 
 
 @cache_once
-def _jit_dcp_topk_merge_module(num_ranks: int, topk: int, cand_k: int) -> Module:
+def _jit_dcp_topk_merge_module(
+    num_ranks: int, topk: int, cand_k: int, use_multicast: bool
+) -> Module:
     args = make_cpp_args(num_ranks, topk, cand_k)
+    source = (
+        "dsa/dcp_topk_merge.cuh" if use_multicast else "sail/dsa_dcp_topk_merge.cuh"
+    )
+    kernel = "DcpTopKMergeKernel" if use_multicast else "SailDcpTopKMergeKernel"
     return load_jit(
         "dcp_topk_merge",
         *args,
-        cuda_files=["dsa/dcp_topk_merge.cuh"],
-        cuda_wrappers=[("dcp_topk_merge", f"DcpTopKMergeKernel<{args}>::run")],
+        "multicast" if use_multicast else "peer",
+        cuda_files=[source],
+        cuda_wrappers=[("dcp_topk_merge", f"{kernel}<{args}>::run")],
     )
 
 
@@ -65,7 +72,9 @@ def dcp_topk_merge(
     certificate failed.
     """
     num_ranks = peer_ptrs.shape[0]
-    module = _jit_dcp_topk_merge_module(num_ranks, candidates.shape[1], cand_k)
+    module = _jit_dcp_topk_merge_module(
+        num_ranks, candidates.shape[1], cand_k, multicast_ptr != 0
+    )
     module.dcp_topk_merge(
         candidates,
         buffer,

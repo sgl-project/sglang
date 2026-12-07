@@ -10,6 +10,7 @@ import torch
 from sglang.kernels.ops.attention.dsa.sail.topk import topk_prefill_bf16
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
@@ -155,6 +156,98 @@ def test_unfused_dtype_contract(dtype):
     with patch.object(DSAIndexerMetadata, "topk_transform", consume):
         result = metadata.topk_transform(scores, 3)
     torch.testing.assert_close(result, scores[:, :3].float(), rtol=0, atol=0)
+
+
+class TestSailBF16Candidates(CustomTestCase):
+    def test_odd_stride_candidates_preserve_scores_and_global_positions(self):
+        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_candidates_v2
+
+        for width in (3011, 17003, 33007):
+            with self.subTest(width=width):
+                scores = torch.randn(
+                    (3, width + 2), device="cuda", dtype=torch.bfloat16
+                )[:, :width]
+                before = scores.clone()
+                starts = torch.tensor([1, 3, 5], device="cuda", dtype=torch.int32)
+                lengths = torch.tensor(
+                    [width - 5, 27, 0], device="cuda", dtype=torch.int32
+                )
+                output = torch.empty((3, 512, 2), device="cuda", dtype=torch.int32)
+                topk_transform_candidates_v2(
+                    scores,
+                    lengths,
+                    out_candidates=output,
+                    dcp_size=8,
+                    dcp_rank=3,
+                    row_starts=starts,
+                    deterministic=True,
+                )
+                torch.testing.assert_close(scores, before, rtol=0, atol=0)
+                for row, count in enumerate((512, 27, 0)):
+                    positions = output[row, :count, 1]
+                    self.assertTrue(torch.all(positions % 8 == 3))
+                    local = (positions.long() - 3) // 8
+                    self.assertEqual(local.unique().numel(), count)
+                    actual = output[row, :count, 0].contiguous().view(torch.float32)
+                    window = scores[
+                        row, starts[row] : starts[row] + lengths[row]
+                    ].float()
+                    torch.testing.assert_close(actual, window[local], rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        actual.sort().values,
+                        window.topk(count).values.sort().values,
+                        rtol=0,
+                        atol=0,
+                    )
+                    self.assertTrue(torch.all(output[row, count:, 1] == -1))
+                    self.assertTrue(torch.all(output[row, count:, 0] == 0))
+
+    def test_no_simt_prefill_keeps_the_selection_contract(self):
+        from sglang.srt.runtime_context import get_platform
+
+        if not get_platform().is_sail:
+            self.skipTest("--no-simt requires the SAIL compiler")
+        scores = torch.randn((2, 17011), device="cuda", dtype=torch.bfloat16)
+        starts = torch.tensor([1, 3], device="cuda", dtype=torch.int32)
+        ends = torch.tensor([17000, 47], device="cuda", dtype=torch.int32)
+        table = torch.arange(2 * 266, device="cuda", dtype=torch.int32).reshape(2, 266)
+        output = torch.empty((2, 512), device="cuda", dtype=torch.int32)
+        raw = torch.empty_like(output)
+        with envs.SGLANG_DSA_TOPK_NO_SIMT.override(True):
+            topk_prefill_bf16(scores, starts, ends, table, output, 64, raw)
+        _check(scores, starts, ends, table, output, raw, 64)
+
+    def test_deepselect_paged_owner_mapping_and_masked_rows(self):
+        from sglang.kernels.ops.attention.dsa.sail.topk import (
+            topk_transform_paged_slots,
+        )
+        from sglang.srt.runtime_context import get_platform
+
+        if not get_platform().is_sail:
+            self.skipTest("requires the SAIL DeepSelect wheel")
+        scores = torch.randn((4, 8192), device="cuda", dtype=torch.bfloat16)
+        lengths = torch.tensor([8192, 17, 3000, 100], device="cuda", dtype=torch.int32)
+        owners = torch.tensor([1, 0, 1, -1], device="cuda", dtype=torch.int32)
+        table = torch.arange(2 * 8192, device="cuda", dtype=torch.int32).reshape(
+            2, 8192
+        )
+        before = scores.clone()
+        result = topk_transform_paged_slots(scores, lengths, 512, table, owners)
+        if result is None:
+            self.skipTest("DeepSelect wheel unavailable or incompatible")
+        torch.testing.assert_close(scores, before, rtol=0, atol=0)
+        for row, count in enumerate((512, 17, 512)):
+            logical = result[row, :count].long() - owners[row] * 8192
+            self.assertEqual(logical.unique().numel(), count)
+            self.assertTrue(torch.all((logical >= 0) & (logical < lengths[row])))
+            torch.testing.assert_close(
+                scores[row, logical].sort().values,
+                scores[row, : lengths[row]].topk(count).values.sort().values,
+                rtol=0,
+                atol=0,
+            )
+            self.assertTrue(torch.all(result[row, count:] == -1))
+        self.assertTrue(torch.all(result[3] == -1))
 
 
 if __name__ == "__main__":

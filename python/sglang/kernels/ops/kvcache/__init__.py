@@ -16,7 +16,12 @@ from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 if TYPE_CHECKING:
     import torch
 
-for _name in ("gather_index_rows", "store_index_rows", "quantize_store_mxfp4"):
+for _name in (
+    "gather_index_rows",
+    "store_index_rows",
+    "quantize_store_mxfp4",
+    "dequantize_k_cache_paged_fast_dsa",
+):
     register_kernel(
         KernelSpec(
             op=f"kvcache.sail_dsa_{_name}",

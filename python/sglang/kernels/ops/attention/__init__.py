@@ -122,6 +122,15 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="attention.sail_dsa_topk_transform_paged_slots",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.attention.dsa.sail.topk:topk_transform_paged_slots",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.qk_norm_rope",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.qk_norm_rope:qk_norm_rope",

@@ -28,6 +28,7 @@ from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import (
 )
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 # The DeepGEMM FP4 and CuTe DSL paged MQA logits readers need SM100.
@@ -457,6 +458,63 @@ def test_cutedsl_paged_mqa_logits_reads_strided_view():
 
     assert torch.equal(logits[1], logits[0])
     _assert_outside_untouched(entries, offset, FP8_PAGE_BYTES)
+
+
+class TestSailPagedDequant(CustomTestCase):
+    def test_packed_rows_tail_and_graph_replay(self):
+        _skip_if_unavailable()
+        from sglang.kernels.ops.kvcache.sail.dsa import (
+            dequantize_k_cache_paged_dsa_dispatch,
+            dequantize_k_cache_paged_fast_dsa,
+        )
+        from sglang.srt.environ import envs
+
+        for rope_dim in (0, 64):
+            with self.subTest(rope_dim=rope_dim):
+                q = torch.randint(-8, 9, (32, 512), device="cuda").to(
+                    torch.float8_e4m3fn
+                )
+                scales = torch.rand((32, 4), device="cuda") + 0.5
+                rope = torch.randn((32, rope_dim), device="cuda").bfloat16()
+                cache = torch.cat(
+                    (
+                        q.view(torch.uint8),
+                        scales.view(torch.uint8),
+                        rope.view(torch.uint8),
+                    ),
+                    dim=1,
+                ).view(torch.float8_e4m3fn)
+                ids = torch.tensor([31, 0, 17, 2, 6], device="cuda", dtype=torch.int32)
+                output = torch.empty(
+                    (5, 1, 512 + rope_dim), device="cuda", dtype=torch.bfloat16
+                )
+                expected_rows = torch.cat(
+                    (
+                        (q.float() * scales.repeat_interleave(128, dim=1)).bfloat16(),
+                        rope,
+                    ),
+                    dim=1,
+                )
+                dequantize_k_cache_paged_fast_dsa(cache, ids, out=output)
+                torch.testing.assert_close(
+                    output[:, 0], expected_rows[ids.long()], rtol=0, atol=0
+                )
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    dequantize_k_cache_paged_fast_dsa(cache, ids, out=output)
+                ids.copy_(ids.flip(0))
+                graph.replay()
+                torch.testing.assert_close(
+                    output[:, 0], expected_rows[ids.long()], rtol=0, atol=0
+                )
+                backing = torch.empty(
+                    (32, cache.shape[1] + 16), device="cuda", dtype=cache.dtype
+                )
+                strided = backing[:, : cache.shape[1]]
+                strided.copy_(cache)
+                with envs.SGLANG_DSA_DEQUANT_PAGED_FAST.override(True):
+                    fallback = dequantize_k_cache_paged_dsa_dispatch(strided, ids)
+                torch.testing.assert_close(fallback, output, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

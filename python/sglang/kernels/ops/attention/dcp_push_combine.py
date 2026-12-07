@@ -43,6 +43,27 @@ def _jit_module(world_size: int) -> Module:
     )
 
 
+@cache_once
+def _jit_occupancy_module(world_size: int) -> Module:
+    args = make_cpp_args(world_size, is_arch_support_pdl())
+    return load_jit(
+        "sail_dsa_dcp_push_combine_occupancy",
+        *args,
+        cuda_files=["sail/dsa_dcp_push_combine.cuh"],
+        cuda_wrappers=[
+            (
+                "max_active_blocks",
+                f"SailDcpPushCombineKernel<{args}>::max_active_blocks",
+            )
+        ],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+def max_active_blocks(world_size: int, device_id: int) -> int:
+    return int(_jit_occupancy_module(world_size).max_active_blocks(device_id))
+
+
 _COMMS = CommRegistry("dcp_push_combine")
 
 

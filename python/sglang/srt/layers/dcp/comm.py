@@ -121,8 +121,9 @@ def cp_lse_ag_out_rs_mla(
         )
         cp_attn_lse = cp_attn_lse.to(torch.float32)
         if get_platform().is_sail:
-            # FlashMLA LSE may be a padded-head view; collectives require contiguous input.
-            cp_attn_lse = cp_attn_lse.contiguous()
+            from sglang.srt.hardware_backend.sail.attention import prepare_mla_dcp_lse
+
+            cp_attn_lse = prepare_mla_dcp_lse(cp_attn_lse)
     lses = _ag_lse(cp_attn_lse, cp_group)
     out, _ = correct_attn_out(
         cp_attn_out,
@@ -588,8 +589,15 @@ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
             "a2a reduce"
         )
         return
-    # the grid cap the tuned custom all-reduce config gives this world size
-    push_blocks = get_all_reduce_config(cp_group.world_size).num_push_blocks
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.attention import (
+            dcp_push_combine_num_blocks,
+        )
+
+        push_blocks = dcp_push_combine_num_blocks(cp_group.world_size)
+    else:
+        # the grid cap the tuned custom all-reduce config gives this world size
+        push_blocks = get_all_reduce_config(cp_group.world_size).num_push_blocks
     pc.register_comm(
         lambda: lease.get_communicator(push_blocks=push_blocks),
         world_size=lease.world_size,

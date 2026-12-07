@@ -43,6 +43,64 @@ def dsa_graph_variants_supported(hf_config):
     )
 
 
+def prepare_mla_dcp_lse(lse):
+    # FlashMLA LSE may be a padded-head view; collectives require contiguous input.
+    return lse.contiguous()
+
+
+def dcp_push_combine_num_blocks(world_size):
+    import torch
+
+    from sglang.kernels.ops.attention import dcp_push_combine
+
+    return dcp_push_combine.max_active_blocks(world_size, torch.cuda.current_device())
+
+
+def dcp_push_combine_required(model):
+    from sglang.srt.runtime_context import get_parallel
+
+    return get_parallel().dcp_comm_backend == "a2a" and any(
+        getattr(module, "dcp_v_preproject", False) for module in model.modules()
+    )
+
+
+def dsa_dcp_lse_base_on_e(decode_backend, sharded_index_k):
+    return sharded_index_k and decode_backend not in ("trtllm", "flashmla_sparse_q8")
+
+
+def dsa_uses_raw_fp8_kv_layout(prefill_backend, decode_backend):
+    return (
+        get_platform().device_sm == 89
+        and prefill_backend == decode_backend == "flashmla_sparse_q8"
+    )
+
+
+def configure_mla_forward(module):
+    module.mla_fp8_bmm_supported = False
+
+
+def configure_dflash_mla(module):
+    module.dcp_v_preproject = True
+
+
+def mla_dcp_preproject_policy(attn_output, comm_backend):
+    """Return backend eligibility and small-batch eligibility for MLA preprojection."""
+    import torch
+
+    return True, comm_backend == "a2a" and attn_output.dtype == torch.bfloat16
+
+
+def mla_absorb_core_attention_backends():
+    # SailFlashMLABackend takes the absorbed q/k split into nope and rope parts.
+    return ("flashmla",)
+
+
+def dequantize_mla_channelwise_weight(weight, weight_scale):
+    import torch
+
+    return weight.to(torch.bfloat16) * weight_scale.to(torch.bfloat16)
+
+
 def configure_dsa(view, hf_config):
     """Resolve SAIL defaults only for V3.2/GLM DSA, leaving other attention families unchanged."""
     from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
@@ -70,6 +128,16 @@ def dsa_flashmla_sparse_backend_overrides(view):
     """Allow SAIL FlashMLA sparse/KV pairing for ordinary Kimi DSA with shared compute KV."""
     fields = ("dsa_prefill_backend", "dsa_decode_backend")
     chosen = {getattr(view, field) for field in fields} - {None}
+    if "flashmla_sparse_q8" in chosen:
+        if not chosen <= {"flashmla_sparse", "flashmla_sparse_q8", "flashmla_kv"}:
+            raise ValueError("SAIL DSA q8 cannot share KV with this backend")
+        if view.enable_hisparse:
+            raise ValueError("SAIL DSA flashmla_sparse_q8 does not support HiSparse")
+        return {
+            field: "flashmla_sparse_q8"
+            for field in fields
+            if getattr(view, field) is None
+        }
     if "flashmla_sparse" not in chosen:
         return None
     if not chosen <= {"flashmla_sparse", "flashmla_kv"}:
@@ -194,14 +262,38 @@ def quantize_dsa_k_cache_separate(k_nope, k_rope, *, scale_ue8m0=False):
 
 
 def dsa_fp8_cache_incompatibilities(view):
-    from sglang.srt.arg_groups.model_override_base import attention_backends_of
+    from sglang.srt.arg_groups.model_override_base import (
+        attention_backends_of,
+        model_config_of,
+    )
 
-    if "dsa" not in attention_backends_of(view):
+    backends_by_phase = attention_backends_of(view)
+    if "dsa" not in backends_by_phase:
         return []
     if (
         view.kv_cache_dtype == "fp8_e4m3"
         and get_platform().device_sm >= 89
         and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_kv"
+    ):
+        return []
+    if (
+        view.kv_cache_dtype == "fp8_e4m3"
+        and get_platform().device_sm == 89
+        and backends_by_phase == ("dsa", "dsa")
+        and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_sparse_q8"
+    ):
+        return []
+    if (
+        view.kv_cache_dtype == "fp8_e4m3"
+        and get_platform().device_sm == 89
+        and backends_by_phase == ("dsa", "dsa")
+        and not getattr(view, "enable_mixed_chunk", False)
+        and not getattr(view, "enable_hisparse", False)
+        and not getattr(view, "enable_pdmux", False)
+        and getattr(model_config_of(view).hf_config, "qk_rope_head_dim", None) == 64
+        and view.dsa_prefill_backend in ("flashmla_sparse", "flashmla_sparse_q8")
+        and view.dsa_decode_backend == "flashmla_kv"
+        and getattr(view, "speculative_draft_attention_backend", None) != "flashmla"
     ):
         return []
     backends = ("flashmla_sparse", "flashmla_sparse_q8", "flashmla_kv", "flashmla_auto")

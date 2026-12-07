@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Optional
 
@@ -21,11 +22,45 @@ from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnMultiStepBackend,
     DSAFlashMLAMetadata,
 )
+from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.runtime_context import get_buffer, get_exec, get_schedule
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+def _resolve_flashmla_kv_q_fn(forward_batch: ForwardBatch):
+    if get_exec().kernel.dsa_decode_backend != "flashmla_kv":
+        return None
+    backend = get_attn_backend()
+    if hasattr(backend, "full_attn_backend"):
+        backend = backend.full_attn_backend
+    if hasattr(backend, "_select_backend"):
+        backend = backend._select_backend(forward_batch.forward_mode)
+    if (
+        not getattr(backend, "_flashmla_kv_pad_q_in_place", False)
+        or getattr(backend, "_flashmla_kv_q_pad_graph", None) is None
+    ):
+        return None
+    return getattr(backend, "_flashmla_kv_q", None)
+
+
+def prepare_mla_q_on_alt_stream(
+    module, forward_batch, q_nope, q_pe, w_kc, q_replicate_active
+):
+    if not q_replicate_active or module.rotary_emb is not None:
+        return None
+    flashmla_kv_q = _resolve_flashmla_kv_q_fn(forward_batch)
+    if flashmla_kv_q is None:
+        return None
+    q_nope_out_alt = torch.bmm(q_nope.transpose(0, 1), w_kc).transpose(0, 1)
+    q_all = flashmla_kv_q(q_nope_out_alt, q_pe)
+    num_heads = q_nope_out_alt.shape[1]
+    q_nope_out_alt = q_all[:, :num_heads, : module.kv_lora_rank]
+    q_pe = q_all[:, :num_heads, module.kv_lora_rank :]
+    return q_nope_out_alt, q_pe
 
 
 class SailDSAFlashMLAMetadata(DSAFlashMLAMetadata):
@@ -142,7 +177,56 @@ class SailDSAIndexerMetadata(DSAIndexerMetadata):
             kwargs["logits"] = self._fp32_logits(logits)
         return super()._topk_transform(**kwargs)
 
+    @staticmethod
+    def _log_deepselect_result(result, logits, topk):
+        logged = get_buffer("sail_dsa_deepselect_logged", set)
+        marker = "hit" if result is not None else "unsupported wheel or layout"
+        if marker in logged:
+            return
+        logged.add(marker)
+        logger = logging.getLogger(__name__)
+        if result is None:
+            logger.warning("SGLANG_DSA_DEEPSELECT_DECODE skipped: %s", marker)
+        else:
+            logger.info(
+                "DSA PAGED decode top-k served by SAIL deep_select (rows=%d cols=%d topk=%d)",
+                logits.shape[0],
+                logits.shape[1],
+                topk,
+            )
+
     def topk_transform(self, logits, topk, **kwargs):
+        owners = kwargs.get("batch_idx_list")
+        if (
+            envs.SGLANG_DSA_DEEPSELECT_DECODE.get()
+            and logits.dtype == torch.bfloat16
+            and self.topk_transform_method == TopkTransformMethod.PAGED
+            and self.topk_backend.is_sgl_kernel()
+            and not self.topk_backend.should_use_topk_v2()
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and not self.force_unfused_topk
+            and kwargs.get("ks") is None
+            and isinstance(owners, torch.Tensor)
+            and 0 < logits.shape[0] < 512
+            and 0 < topk <= 4096
+        ):
+            from sglang.kernels.ops.attention.dsa.sail.topk import (
+                topk_transform_paged_slots,
+            )
+
+            lengths = kwargs.get("ke_offset")
+            if lengths is None:
+                lengths = self.get_seqlens_expanded()
+            result = topk_transform_paged_slots(
+                logits,
+                lengths.to(torch.int32),
+                topk,
+                self.get_page_table_1(),
+                owners.to(torch.int32),
+            )
+            self._log_deepselect_result(result, logits, topk)
+            if result is not None:
+                return result
         if (
             logits.dtype == torch.bfloat16
             and envs.SGLANG_DSA_USE_DSV4_BF16_TOPK.get()
@@ -198,6 +282,153 @@ class SailDSAIndexerMetadata(DSAIndexerMetadata):
 
 class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
     """DSA backend running on the SAIL FlashMLA build."""
+
+    _supports_paged_q8 = True
+    _sail_q8_q_graph_buf: Optional[torch.Tensor] = None
+
+    def _validate_sparse_q8_backend(self):
+        if "flashmla_sparse_q8" not in (self.dsa_prefill_impl, self.dsa_decode_impl):
+            return super()._validate_sparse_q8_backend()
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            validate_sail_flashmla_sparse_q8,
+        )
+
+        validate_sail_flashmla_sparse_q8(
+            prefill_impl=self.dsa_prefill_impl,
+            decode_impl=self.dsa_decode_impl,
+            kv_cache_dtype=self.kv_cache_dtype,
+            kv_cache_store_fp8=self.dsa_kv_cache_store_fp8,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            device_capability=self.device_capability,
+            dsa_index_topk=self.dsa_index_topk,
+            dsa_index_kpool=self.dsa_index_kpool,
+            replicated_dcp=self.attn_dcp_size > 1 and not self.dsa_shards_index_k,
+            hisparse_enabled=self.hisparse_coordinator is not None,
+            mixed_chunk_enabled=get_schedule().enable_mixed_chunk,
+        )
+
+    def init_cuda_graph_state(self, max_bs, max_num_tokens):
+        super().init_cuda_graph_state(max_bs, max_num_tokens)
+        if self.dsa_decode_impl == "flashmla_sparse_q8":
+            self._sail_q8_q_graph_buf = torch.empty(
+                (max_num_tokens, self.num_q_heads, self.kv_cache_dim),
+                dtype=torch.float8_e4m3fn,
+                device=self.device,
+            )
+
+    def set_dsa_prefill_impl(self, forward_batch: Optional[ForwardBatch] = None):
+        super().set_dsa_prefill_impl(forward_batch)
+        if (
+            not self.use_mha
+            and self.enable_auto_select_prefill_impl
+            and self.dsa_kv_cache_store_fp8
+        ):
+            self.dsa_prefill_impl = "flashmla_sparse"
+
+    def get_topk_transform_method(self, forward_mode=None):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        if (
+            self.dsa_prefill_impl == "flashmla_sparse_q8"
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.dsa_kv_cache_store_fp8
+            and not self.dsa_shards_index_k
+            and forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        ):
+            return TopkTransformMethod.PAGED
+        return super().get_topk_transform_method(forward_mode)
+
+    def _forward_flashmla_sparse_q8kv8(
+        self,
+        q_nope: torch.Tensor,
+        q_rope: torch.Tensor,
+        kv_bf16: Optional[torch.Tensor],
+        v_head_dim: int,
+        page_table_1: torch.Tensor,
+        sm_scale: float,
+        paged_kv_cache: Optional[torch.Tensor] = None,
+        page_table_1_flattened: Optional[torch.Tensor] = None,
+        layer_id: Optional[int] = None,
+        kv_k: Optional[torch.Tensor] = None,
+        kv_k_rope: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self.dsa_shards_index_k and paged_kv_cache is not None:
+            assert page_table_1_flattened is not None
+            page_table_1_flattened = torch.arange(
+                page_table_1_flattened.numel(),
+                dtype=page_table_1_flattened.dtype,
+                device=page_table_1_flattened.device,
+            )
+        return super()._forward_flashmla_sparse_q8kv8(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv_bf16=kv_bf16,
+            v_head_dim=v_head_dim,
+            page_table_1=page_table_1,
+            sm_scale=sm_scale,
+            paged_kv_cache=paged_kv_cache,
+            page_table_1_flattened=page_table_1_flattened,
+            layer_id=layer_id,
+            kv_k=kv_k,
+            kv_k_rope=kv_k_rope,
+        )
+
+    def _call_flashmla_sparse_q8kv8_fwd(self, **kwargs):
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            flash_mla_sparse_quantized_fwd,
+        )
+
+        for name in ("q_scale", "kv_scale", "max_logits", "lse"):
+            kwargs.pop(name, None)
+        return flash_mla_sparse_quantized_fwd(**kwargs, compute_aux=False)
+
+    def _forward_flashmla_sparse_q8_paged(
+        self,
+        q_all,
+        kv_cache,
+        page_table_1,
+        sm_scale,
+        v_head_dim,
+        metadata,
+        phase,
+        dcp_partial=False,
+    ):
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            forward_sail_flashmla_sparse_q8_decode,
+            forward_sail_flashmla_sparse_q8_prefill,
+        )
+
+        if dcp_partial:
+            topk_length = metadata.dcp_topk_length
+            assert topk_length is not None
+            padding = page_table_1.shape[0] - topk_length.shape[0]
+            if padding > 0:
+                topk_length = torch.nn.functional.pad(topk_length, (0, padding))
+        else:
+            rows = q_all.shape[0]
+            seqlens = metadata.dsa_cache_seqlens_int32
+            topk_length = (
+                seqlens[:rows]
+                if seqlens is not None and seqlens.shape[0] >= rows
+                else None
+            )
+        kwargs = dict(
+            q_all=q_all,
+            kv_cache=kv_cache,
+            page_table_1=page_table_1,
+            kv_dim=self.kv_lora_rank + self.qk_rope_head_dim,
+            sm_scale=sm_scale,
+            v_head_dim=v_head_dim,
+            topk_length=topk_length,
+        )
+        if phase == "decode":
+            return forward_sail_flashmla_sparse_q8_decode(
+                **kwargs,
+                q_graph_buf=self._sail_q8_q_graph_buf,
+                dcp_partial=dcp_partial,
+            )
+        return forward_sail_flashmla_sparse_q8_prefill(**kwargs)
 
     @property
     def _flashmla_decode_compute_fp8(self):
@@ -329,7 +560,11 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
             return kv_cache.view(-1, 1, self.kv_cache_dim).index_select(
                 0, page_table.long()
             )
-        return super()._gather_sparse_prefix_kv(kv_cache, page_table)
+        from sglang.kernels.ops.kvcache.sail.dsa import (
+            dequantize_k_cache_paged_dsa_dispatch,
+        )
+
+        return dequantize_k_cache_paged_dsa_dispatch(kv_cache, page_table)
 
     def _forward_flashmla_sparse(
         self,

@@ -4559,6 +4559,18 @@ def calculate_mla_kv_cache_dim(
     if uses_raw_fp8_kv_layout:
         return kv_cache_dim
 
+    from sglang.srt.runtime_context import get_platform
+
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.attention import (
+            dsa_uses_raw_fp8_kv_layout,
+        )
+
+        if dsa_uses_raw_fp8_kv_layout(
+            get_exec().kernel.dsa_prefill_backend, get_exec().kernel.dsa_decode_backend
+        ):
+            return kv_cache_dim
+
     # On HIP, TileLang and AITER DSA kernels consume the raw MLA KV layout:
     # nope(512 fp8) + rope(64 fp8), without extra per-block scales.
     # Kimi-K3.1 keeps the reference scaled layout; its Triton kernels dequantize it.
