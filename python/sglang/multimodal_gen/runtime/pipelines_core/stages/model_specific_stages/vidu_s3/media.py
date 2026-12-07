@@ -2,6 +2,7 @@
 import math
 import subprocess
 import sys
+from collections import deque
 from contextlib import suppress
 from pathlib import Path
 
@@ -72,12 +73,12 @@ def _check_frames(count, limit):
         raise ValueError("Editing source contains no frames at 24 fps")
 
 
-def _editing_source_metadata(path, frame_limit):
+def _editing_source_metadata(path, frame_limit, *, reference=False):
     # framecrc reports oriented dimensions and one record per sampled frame.
     # wrapped_avframe avoids encoding or transferring the pixels during admission.
     metadata = _read_video(
         path,
-        "fps=24:round=up",
+        "fps=24:round=up" if reference else "fps=24",
         frame_limit,
         ["-c:v", "wrapped_avframe", "-f", "framecrc"],
     )
@@ -102,12 +103,10 @@ def image_size(path, label):
         raise ValueError(f"{label} requires a readable local image: {path}") from exc
 
 
-def probe_source(path, *, avatar, frame_limit, requested=None, source_size=None):
-    """Return the refiner canvas and the number of video frames probed.
-
-    ``source_size``, when a list, receives the oriented source width and height
-    so the media stage can decode without probing the file again.
-    """
+def probe_source(
+    path, *, avatar, frame_limit, requested=None, source_size=None, reference=False
+):
+    """Return the refiner canvas and the number of video frames probed."""
     if isinstance(path, list):
         path = path[0]
     if avatar:
@@ -120,15 +119,70 @@ def probe_source(path, *, avatar, frame_limit, requested=None, source_size=None)
                 f"Editing source video requires a readable local file: {path}"
             )
         try:
-            width, height, frames = _editing_source_metadata(path, frame_limit)
+            width, height, frames = _editing_source_metadata(
+                path, frame_limit, reference=reference
+            )
         except (OSError, subprocess.CalledProcessError) as exc:
             raise ValueError(f"Cannot read Editing source video: {path}") from exc
     if source_size is not None:
         source_size[:] = [width, height]
     if requested is not None:
         return requested, frames
-    low_width, low_height = (_size if avatar else _editing_size)(width, height)
+    low_width, low_height = (_editing_size if reference and not avatar else _size)(
+        width, height
+    )
     return (2 * low_width, 2 * low_height), frames
+
+
+def _image(path, size=None):
+    with Image.open(path) as source:
+        size = size or _size(*source.size)
+        rgb = np.asarray(
+            source.convert("RGB").resize(size, Image.Resampling.BICUBIC),
+            dtype=np.float32,
+        )
+    return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def _video(path, size, limit):
+    width, height = size
+    frame_bytes = width * height * 3
+    block_frames = max(1, (4 * 1024 * 1024) // frame_bytes)
+    blocks = deque(
+        _read_video(
+            path,
+            f"fps=24,scale={width}:{height}:flags=bicubic",
+            limit,
+            ["-f", "rawvideo", "-pix_fmt", "rgb24"],
+            block_bytes=block_frames * frame_bytes,
+        )
+    )
+    frames, partial_frame = divmod(sum(map(len, blocks)), frame_bytes)
+    if partial_frame:
+        raise ValueError("Incomplete RGB frame from Editing source")
+    _check_frames(frames, limit)
+
+    # The VAE consumes at least nine frames and then groups of four.
+    padded = max(9, frames)
+    padded += (1 - padded) % 4
+    if padded == frames:
+        pixels = np.empty((frames, height, width, 3), dtype=np.uint8).transpose(
+            3, 0, 1, 2
+        )
+    else:
+        pixels = np.empty((3, padded, height, width), dtype=np.uint8)
+    # Release each FFmpeg block as its frames enter the final tensor. This
+    # preserves the input strides without retaining a second full clip.
+    start = 0
+    while blocks:
+        rgb = np.frombuffer(blocks.popleft(), np.uint8).reshape(-1, height, width, 3)
+        stop = start + len(rgb)
+        pixels[:, start:stop] = rgb.transpose(3, 0, 1, 2)
+        start = stop
+    if padded > frames:
+        pixels[:, frames:] = pixels[:, frames - 1 : frames]
+    # Keep the clip in RGB bytes across the media stage's rank broadcast.
+    return torch.from_numpy(pixels)[None], frames
 
 
 def _bicubic(image, size):
@@ -164,7 +218,7 @@ def _reference_image(path):
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
 
 
-def _video(path, size, limit, source_size=None, device=None):
+def _reference_video(path, size, limit, source_size=None, device=None):
     """Sample at 24 fps, then resize full-resolution frames in float.
 
     Each output timestamp takes the source frame at or before it, and frames
@@ -175,7 +229,7 @@ def _video(path, size, limit, source_size=None, device=None):
     """
     width, height = size
     if source_size is None:
-        source_width, source_height, _ = _editing_source_metadata(path, limit)
+        source_width, source_height, _ = _editing_source_metadata(path, limit, reference=True)
     else:
         source_width, source_height = source_size
     frame_bytes = source_width * source_height * 3

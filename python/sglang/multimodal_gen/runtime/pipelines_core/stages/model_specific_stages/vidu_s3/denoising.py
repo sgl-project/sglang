@@ -17,6 +17,9 @@ from sglang.multimodal_gen.runtime.models.dits.vidu_s3.requests import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+    toggle_quality_fusions,
+)
 
 from .realtime import ViduS3RealtimeState
 
@@ -111,6 +114,8 @@ class ViduS3BackboneStage(PipelineStage):
         intervals = extra["caption_intervals"]
         last = None
         idx = 0
+        if isinstance(self.model, torch.nn.Module):
+            toggle_quality_fusions([self.model], batch.quality)
         with self.use_declared_component(
             component_name="transformer", module=self.model
         ):
@@ -254,6 +259,8 @@ class ViduS3RefineDecodeStage(PipelineStage):
             remaining -= run.size(2)
 
         start = 0
+        if isinstance(self.model, torch.nn.Module):
+            toggle_quality_fusions([self.model], batch.quality)
         with self.use_declared_component(
             component_name="transformer_2", module=self.model
         ):
@@ -282,7 +289,13 @@ class ViduS3RefineDecodeStage(PipelineStage):
                         z = self.model.infer(req)
                     frames = self.vae.decode_chunk(z, fast=fast_decode)
                     if i + 1 < len(windows):
-                        reference = self.vae.encode(frames[:, :, -1:], image=True)
+                        if hasattr(self.vae, "encode_feedback"):
+                            reference = self.vae.encode_feedback(
+                                frames[:, :, -1:],
+                                batch_tiles=quality_allows(batch.quality, "lossless"),
+                            )
+                        else:
+                            reference = self.vae.encode(frames[:, :, -1:], image=True)
                     if path:
                         replay_latents.append(z.cpu())
                     emit_frames(frames, writer)

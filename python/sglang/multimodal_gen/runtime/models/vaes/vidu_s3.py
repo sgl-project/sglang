@@ -117,16 +117,23 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         self.decoder.reset_causal_decode_state()
         self.fast_decoder.reset_causal_decode_state()
 
-    def _encode_tile(self, pixels):
+    def _raw_encode(self, pixels, *, use_cache: bool = True):
+        if not use_cache:
+            raw = getattr(self.encoder.encode, "__wrapped__", None)
+            if raw is not None:
+                return raw(self.encoder, pixels)
+        return self.encoder.encode(pixels)
+
+    def _encode_tile(self, pixels, *, use_cache: bool = True):
         if pixels.is_cuda and pixels.size(2) > 1 and not self._encode_graphs_failed:
             return self._graphed_encode_tile(pixels)
-        posterior = self.encoder.encode(pixels.contiguous())
+        posterior = self._raw_encode(pixels.contiguous(), use_cache=use_cache)
         return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
 
     def _encode_tile_uncached(self, pixels):
         # The undecorated encode: a cache lookup would hash (and sync) inside
         # the capture. The stage caches the whole clip encode instead.
-        posterior = type(self.encoder).encode.__wrapped__(self.encoder, pixels)
+        posterior = self._raw_encode(pixels, use_cache=False)
         return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
 
     def _graphed_encode_tile(self, pixels):
@@ -173,14 +180,45 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             out = self._encode_tile_uncached(static)
         return graph, static, out
 
-    def _encode_tiles(self, pixels):
-        rows = [
-            [
-                self._encode_tile(pixels[..., y : y + 256, x : x + 256])
-                for x in range(0, pixels.size(-1), 192)
+    def _encode_tiles(
+        self, pixels, *, use_cache: bool = True, batch_tiles: bool = False
+    ):
+        ys = range(0, pixels.size(-2), 192)
+        xs = range(0, pixels.size(-1), 192)
+        if batch_tiles and pixels.size(0) == 1:
+            ys_list, xs_list = list(ys), list(xs)
+            groups: dict[tuple[int, int], list[tuple[int, int, torch.Tensor]]] = {}
+            for i, y in enumerate(ys_list):
+                for j, x in enumerate(xs_list):
+                    tile = pixels[..., y : y + 256, x : x + 256]
+                    groups.setdefault((tile.size(-2), tile.size(-1)), []).append(
+                        (i, j, tile)
+                    )
+            rows = [[None] * len(xs_list) for _ in range(len(ys_list))]
+            # Cap concurrent tile batch size for long source clips while encoding
+            # all single-frame feedback tiles of each shape in one forward pass.
+            temporal_groups = max(1, (pixels.size(2) + 3) // 4)
+            max_batch = max(1, 24 // temporal_groups)
+            for items in groups.values():
+                for start in range(0, len(items), max_batch):
+                    chunk = items[start : start + max_batch]
+                    batch_px = torch.cat([it[2] for it in chunk], dim=0).contiguous()
+                    posterior = self._raw_encode(batch_px, use_cache=False)
+                    latents = (
+                        posterior.mode() - self.encoder_mean
+                    ) * self.encoder_inv_std
+                    for idx, (i, j, _) in enumerate(chunk):
+                        rows[i][j] = latents[idx : idx + 1]
+        else:
+            rows = [
+                [
+                    self._encode_tile(
+                        pixels[..., y : y + 256, x : x + 256], use_cache=use_cache
+                    )
+                    for x in xs
+                ]
+                for y in ys
             ]
-            for y in range(0, pixels.size(-2), 192)
-        ]
         for i, row in enumerate(rows):
             for j, tile in enumerate(row):
                 for dim, previous in (
@@ -206,7 +244,9 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             dim=-2,
         )
 
-    def encode(self, pixels, *, image=False):
+    def encode(
+        self, pixels, *, image=False, use_cache: bool = True, batch_tiles: bool = False
+    ):
         rank, size = dist.get_rank(self.group), dist.get_world_size(self.group)
         h, w = pixels.shape[-2:]
         pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
@@ -229,15 +269,27 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         if not self.use_tiling or (
             image and local.size(-2) * local.size(-1) <= 1376 * 224
         ):
-            z = self._encode_tile(local)
+            z = (
+                self._encode_tile(local)
+                if use_cache
+                else self._encode_tile(local, use_cache=False)
+            )
         else:
-            z = self._encode_tiles(local)
+            z = self._encode_tiles(local, use_cache=use_cache, batch_tiles=batch_tiles)
         z = z.narrow(axis, start - left, width).contiguous()
         if size == 1:
             return z.float()
         parts = [torch.empty_like(z) for _ in range(size)]
         dist.all_gather(parts, z, group=self.group)
         return torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
+
+    def encode_feedback(self, pixels, *, batch_tiles: bool = False):
+        """Encode a generated chunk-tail frame for the next refiner chunk.
+
+        Bypasses ``@cached_vae_encode`` since generated frames are unique per
+        request and avoids thrashing the tile cache with 30+ tiles per chunk.
+        """
+        return self.encode(pixels, image=True, use_cache=False, batch_tiles=batch_tiles)
 
     def decode_chunk(self, z, *, fast=False):
         decoder = self.fast_decoder if fast else self.decoder

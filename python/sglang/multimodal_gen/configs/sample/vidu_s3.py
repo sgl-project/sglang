@@ -7,6 +7,9 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 @dataclass
 class ViduS3SamplingParams(SamplingParams):
+    _reference_preprocessing = False
+    # Preserve the first native output when the request omits a quality level.
+    quality: str = "exact"
     fps: int = 24
     num_frames: int = 49
     guidance_scale: float = 1.0
@@ -102,6 +105,7 @@ class ViduS3SamplingParams(SamplingParams):
             frame_limit=probe_limit,
             requested=(self.width, self.height) if self.width is not None else None,
             source_size=source_size,
+            reference=self._reference_preprocessing,
         )
         if not avatar:
             req.extra["vidu_source_size"] = tuple(source_size)
@@ -228,6 +232,9 @@ class ViduS3SamplingParams(SamplingParams):
 
     def _adjust(self, server_args):
         config = server_args.pipeline_config
+        self._reference_preprocessing = getattr(
+            config, "reference_preprocessing", False
+        )
         if config.task_type == ModelTaskType.V2V and self.image_path:
             if self.reference_images:
                 raise ValueError("Supply Editing references only once")

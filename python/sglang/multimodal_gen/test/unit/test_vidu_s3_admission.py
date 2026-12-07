@@ -490,9 +490,12 @@ def rotated_clip(tmp_path_factory):
 
 
 @pytest.mark.parametrize("limit", [None, 3, 6, 9])
-def test_editing_rotated_clip_admission(rotated_clip, limit):
+@pytest.mark.parametrize("reference", [False, True])
+def test_editing_rotated_clip_admission(rotated_clip, limit, reference):
     """Editing follows display rotation and counts available frames after resampling."""
     params = ViduS3SamplingParams(task_type=ModelTaskType.V2V, video_path=rotated_clip)
+    params._reference_preprocessing = reference
+    decode = media._reference_video if reference else media._video
     req = SimpleNamespace(prompt="edit", extra={})
     if limit is not None:
         params.num_frames = limit
@@ -502,14 +505,41 @@ def test_editing_rotated_clip_admission(rotated_clip, limit):
         with pytest.raises(ValueError, match="6 frames at 24 fps"):
             params.prepare_video_request_for_queue(req)
         with pytest.raises(ValueError, match="6 frames at 24 fps"):
-            media._video(rotated_clip, (32, 64), limit)
+            decode(rotated_clip, (32, 64), limit)
     else:
         params.prepare_video_request_for_queue(req)
         # Editing floors the 512x512-area canvas to multiples of 16 (352x720 low-res).
-        assert (params.width, params.height) == (704, 1440)
-        pixels, frames = media._video(rotated_clip, (32, 64), limit)
+        assert (params.width, params.height) == (
+            (704, 1440) if reference else (736, 1440)
+        )
+        pixels, frames = decode(rotated_clip, (32, 64), limit)
         assert frames == (limit or 6)
         assert pixels.shape == (1, 3, 9, 64, 32)
+
+
+@pytest.mark.parametrize("frames", [1, 9, 12, 13])
+def test_editing_video_rgb_bytes_and_tail(monkeypatch, frames):
+    rgb = np.arange(frames * 8 * 16 * 3, dtype=np.uint8).reshape(frames, 8, 16, 3)
+
+    def read_blocks(*args, block_bytes):
+        assert block_bytes % (8 * 16 * 3) == 0
+        return (rgb[start : start + 3].tobytes() for start in range(0, frames, 3))
+
+    monkeypatch.setattr(media, "_read_video", read_blocks)
+    actual, valid = media._video("clip.mp4", (16, 8), frames)
+    expected = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None]
+    assert actual.dtype == torch.uint8
+    padded = 9 if frames <= 9 else 13
+    assert valid == frames
+    assert actual.shape == (1, 3, padded, 8, 16)
+    assert actual.stride() == (
+        expected.stride() if padded == frames else actual.contiguous().stride()
+    )
+    assert torch.equal(actual[:, :, :frames], expected)
+    assert torch.equal(
+        actual[:, :, frames:],
+        expected[:, :, -1:].expand(-1, -1, padded - frames, -1, -1),
+    )
 
 
 @pytest.mark.parametrize("frames", [1, 9, 12, 13])
@@ -518,17 +548,19 @@ def test_editing_video_normalization_and_tail(monkeypatch, frames):
     # comes back exactly; the reference resizes in float, not in RGB bytes.
     rgb = np.arange(frames * 8 * 16 * 3, dtype=np.uint8).reshape(frames, 8, 16, 3)
 
-    def read_blocks(*args, block_bytes):
-        assert block_bytes % (8 * 16 * 3) == 0
-        return (rgb[start : start + 3].tobytes() for start in range(0, frames, 3))
+    def batches(*args, block_bytes):
+        data = rgb.tobytes()
+        for start in range(0, len(data), block_bytes):
+            yield data[start : start + block_bytes]
 
-    monkeypatch.setattr(media, "_read_video", read_blocks)
+    monkeypatch.setattr(media, "_read_video", batches)
     monkeypatch.setattr(
-        media, "_editing_source_metadata", lambda *args: (16, 8, frames)
+        media, "_editing_source_metadata", lambda *args, **kwargs: (16, 8, frames)
     )
-    actual, valid = media._video("clip.mp4", (16, 8), frames)
+    actual, valid = media._reference_video("clip.mp4", (16, 8), frames)
     assert torch.equal(
-        media._video("clip.mp4", (16, 8), frames, source_size=(16, 8))[0], actual
+        media._reference_video("clip.mp4", (16, 8), frames, source_size=(16, 8))[0],
+        actual,
     )
     expected = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None].float() / 127.5 - 1
     assert actual.dtype == torch.float32
@@ -542,19 +574,23 @@ def test_editing_video_normalization_and_tail(monkeypatch, frames):
     )
 
 
-def test_editing_incomplete_rgb_frame(monkeypatch):
+@pytest.mark.parametrize("reference", [False, True])
+def test_editing_incomplete_rgb_frame(monkeypatch, reference):
     def truncated_blocks(*args, **kwargs):
         yield bytes(16 * 8 * 3)
         yield b"x"
 
     monkeypatch.setattr(media, "_read_video", truncated_blocks)
-    monkeypatch.setattr(media, "_editing_source_metadata", lambda *args: (16, 8, 2))
     with pytest.raises(ValueError, match="Incomplete RGB frame"):
-        media._video("clip.mp4", (16, 8), None)
+        if reference:
+            media._reference_video("clip.mp4", (16, 8), None, source_size=(16, 8))
+        else:
+            media._video("clip.mp4", (16, 8), None)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux pipe sizing")
-def test_editing_pipe_capacity_fallback(monkeypatch, rotated_clip):
+@pytest.mark.parametrize("decode", [media._video, media._reference_video])
+def test_editing_pipe_capacity_fallback(monkeypatch, rotated_clip, decode):
     import fcntl
 
     original = fcntl.fcntl
@@ -566,9 +602,9 @@ def test_editing_pipe_capacity_fallback(monkeypatch, rotated_clip):
             raise PermissionError("pipe capacity is capped")
         return original(fd, op, *args)
 
-    expected, _ = media._video(rotated_clip, (32, 64), None)
+    expected, _ = decode(rotated_clip, (32, 64), None)
     monkeypatch.setattr(fcntl, "fcntl", limited_pipe)
-    pixels, frames = media._video(rotated_clip, (32, 64), None)
+    pixels, frames = decode(rotated_clip, (32, 64), None)
     assert len(calls) == 1
     assert frames == 6
     assert torch.equal(pixels, expected)

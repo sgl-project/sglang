@@ -10,15 +10,8 @@ VIDU_S3_HF_ID = "GensPI/Vidu-S3"
 
 
 def fold_text_encoder(server_args) -> bool:
-    """Shard T5Gemma across a multi-GPU replica unless the user chose otherwise.
-
-    On the CPU the encoder takes seconds per prompt, which dominates a request;
-    folded across the replica it takes tens of milliseconds.
-    """
-    return server_args.num_gpus > 1 and server_args.encoder_parallel in (
-        "auto",
-        "fold",
-    )
+    """Use folded T5Gemma projections only when explicitly requested."""
+    return server_args.num_gpus > 1 and server_args.encoder_parallel == "fold"
 
 
 def is_vidu_s3_model(model_path: str) -> bool:
@@ -44,6 +37,7 @@ class ViduS3PipelineConfig(PipelineConfig):
     skip_input_image_preprocess: bool = True
     should_use_guidance: bool = False
     vae_precision: str = "bf16"
+    reference_preprocessing: bool = False
     native_only_components: tuple[str, ...] = (
         "transformer",
         "transformer_2",
@@ -91,8 +85,8 @@ class ViduS3PipelineConfig(PipelineConfig):
             raise ValueError(
                 "Vidu S3 Pro runs its four exported weight slices on 1, 2 or 4 GPUs"
             )
-        if variant.endswith("-mini") and server_args.num_gpus not in (1, 4):
-            raise ValueError("Vidu S3 Mini supports one or four GPUs")
+        if variant.endswith("-mini") and server_args.num_gpus not in (1, 2, 4):
+            raise ValueError("Vidu S3 Mini supports one, two, or four GPUs")
 
     def get_model_deployment_config(self):
         from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (

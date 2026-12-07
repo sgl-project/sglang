@@ -16,6 +16,27 @@ from torch import Tensor
 from triton.language.extra.cuda import libdevice
 
 
+def unpack_w4a8_weight(
+    weight: Tensor,
+    group_scale: Tensor,
+    *,
+    dtype: torch.dtype = torch.int8,
+) -> Tensor:
+    """Unpack planar K128/G16 sign-magnitude weights to contiguous [..., N, PADDED_K]."""
+    orig_shape = weight.shape
+    padded_k = orig_shape[-1] * 2
+    p = weight.reshape(-1, padded_k // 128, 64).to(torch.int32)
+    low = p & 15
+    high = (p >> 4) & 15
+    nibbles = torch.cat((low, high), dim=-1).reshape(*orig_shape[:-1], padded_k)
+    scales = group_scale.to(torch.int32).repeat_interleave(16, dim=-1)
+    mag = (nibbles & 7) * scales
+    unpacked = torch.where((nibbles & 8) != 0, -mag, mag).to(torch.int8)
+    if dtype != torch.int8:
+        return unpacked.to(dtype).contiguous()
+    return unpacked.contiguous()
+
+
 @triton.jit
 def quantize_rows(
     X,
@@ -25,6 +46,7 @@ def quantize_rows(
     K: tl.constexpr,
     PADDED_K: tl.constexpr,
     BLOCK: tl.constexpr,
+    OUT_BF16: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK)
@@ -36,10 +58,19 @@ def quantize_rows(
     # Match FP32 scalar division in PyTorch CUDA, followed by round-to-even.
     scale = tl.maximum(tl.max(tl.abs(values), axis=0), 1.0e-8) * (1.0 / 127.0)
     quantized = libdevice.nearbyint(tl.div_rn(values, scale))
-    quantized = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
-    tl.store(
-        QUANTIZED + row.to(tl.int64) * PADDED_K + columns, quantized, columns < PADDED_K
-    )
+    quantized_i8 = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
+    if OUT_BF16:
+        tl.store(
+            QUANTIZED + row.to(tl.int64) * PADDED_K + columns,
+            quantized_i8.to(tl.bfloat16),
+            columns < PADDED_K,
+        )
+    else:
+        tl.store(
+            QUANTIZED + row.to(tl.int64) * PADDED_K + columns,
+            quantized_i8,
+            columns < PADDED_K,
+        )
     tl.store(ROW_SCALE + row, scale)
 
 
@@ -128,11 +159,84 @@ def packed_matmul(
     )
 
 
-def w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor]:
-    """Quantize contiguous [M, K] on the current CUDA device to INT8 [M, Kp] and FP32 [M]."""
+@triton.jit(do_not_specialize=["M"])
+def unpacked_matmul_sm103_tma(
+    a_desc,
+    ROW_SCALE,
+    b_desc,
+    CHANNEL_SCALE,
+    OUT_ptr,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    STAGES: tl.constexpr,
+    CAST_IN_REG: tl.constexpr,
+):
+    """Bit-exact unpacked W4A8 GEMM via TMA + BF16 Tensor Cores on SM103."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    row0 = pid_m * BM
+    col0 = pid_n * BN
+    rows = row0.to(tl.int64) + tl.arange(0, BM)
+    cols = col0.to(tl.int64) + tl.arange(0, BN)
+
+    # Each K=128 BF16->FP32 dot has |sum| <= 128 * 128^2 = 2**21 < 2**24,
+    # so casting each partial dot to INT32 reproduces the exact INT32 matmul.
+    total_i32 = tl.zeros((BM, BN), dtype=tl.int32)
+    for k0 in tl.range(0, K, BK, num_stages=STAGES, warp_specialize=True):
+        a = a_desc.load([row0, k0])
+        b = b_desc.load([col0, k0])
+        if CAST_IN_REG:
+            a = a.to(tl.bfloat16)
+            b = b.to(tl.bfloat16)
+        dot = tl.dot(a, b.T, out_dtype=tl.float32)
+        total_i32 += dot.to(tl.int32)
+
+    rs = tl.load(ROW_SCALE + rows, rows < M, other=0.0)
+    cs = tl.load(CHANNEL_SCALE + cols, cols < N, other=0.0)
+    out = (total_i32.to(tl.float32) * rs[:, None]) * cs[None, :]
+    tl.store(
+        OUT_ptr + rows[:, None] * N + cols[None, :],
+        out,
+        (rows[:, None] < M) & (cols[None, :] < N),
+    )
+
+
+@triton.jit(do_not_specialize=["M"])
+def dequant_int32_epilogue(
+    ACC,
+    ROW_SCALE,
+    CHANNEL_SCALE,
+    OUT,
+    M,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = (rows[:, None] < M) & (cols[None, :] < N)
+    acc = tl.load(ACC + rows[:, None] * N + cols[None, :], mask, other=0).to(tl.float32)
+    rs = tl.load(ROW_SCALE + rows, rows < M, other=0.0)
+    cs = tl.load(CHANNEL_SCALE + cols, cols < N, other=0.0)
+    out = (acc * rs[:, None]) * cs[None, :]
+    tl.store(OUT + rows[:, None] * N + cols[None, :], out, mask)
+
+
+def w4a8_quantize_rows(
+    flat: Tensor,
+    inv_smooth: Tensor,
+    *,
+    out_bf16: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Quantize contiguous [M, K] on the current CUDA device to INT8/BF16 [M, Kp] and FP32 [M]."""
     m, k = flat.shape
     padded_k = inv_smooth.shape[0]
-    quantized = torch.empty((m, padded_k), device=flat.device, dtype=torch.int8)
+    q_dtype = torch.bfloat16 if out_bf16 else torch.int8
+    quantized = torch.empty((m, padded_k), device=flat.device, dtype=q_dtype)
     row_scale = torch.empty((m,), device=flat.device, dtype=torch.float32)
     if m:
         block = triton.next_power_of_2(padded_k)
@@ -144,6 +248,7 @@ def w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor
             k,
             padded_k,
             block,
+            out_bf16,
             num_warps=8 if block >= 8192 else 4,
             enable_fp_fusion=False,
         )
@@ -157,25 +262,91 @@ def packed_matmul_into(
     group_scale: Tensor,
     channel_scale: Tensor,
     output: Tensor,
+    *,
+    unpacked_weight: Tensor | None = None,
 ) -> None:
     m, n = output.shape
+    padded_k = quantized.shape[1]
+    cap = torch.cuda.get_device_capability(quantized.device)
+
+    if unpacked_weight is not None and torch.version.hip is None:
+        if (
+            cap != (10, 3)
+            and unpacked_weight.dtype == torch.int8
+            and quantized.dtype == torch.int8
+            and m > 16
+            and n % 8 == 0
+            and padded_k % 8 == 0
+        ):
+            # Native cuBLASLt INT8 Tensor Core GEMM (bit-exact INT32 accumulation).
+            acc = torch._int_mm(quantized, unpacked_weight.T)
+            dequant_int32_epilogue[(triton.cdiv(m, 32), triton.cdiv(n, 128))](
+                acc,
+                row_scale,
+                channel_scale,
+                output,
+                m,
+                n,
+                32,
+                128,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            return
+
+        if (
+            cap == (10, 3)
+            and not torch.compiler.is_compiling()
+            and padded_k % 128 == 0
+            and padded_k < INT32_DOT_K_LIMIT
+            and max(m, n, padded_k) < (1 << 31)
+            and unpacked_weight.dtype in (torch.bfloat16, torch.int8)
+            and unpacked_weight.data_ptr() % 16 == 0
+        ):
+            from triton.tools.tensor_descriptor import TensorDescriptor
+
+            cast_in_reg = unpacked_weight.dtype == torch.int8
+            a_t = (
+                quantized.to(torch.bfloat16)
+                if (not cast_in_reg and quantized.dtype != torch.bfloat16)
+                else quantized
+            )
+            if a_t.data_ptr() % 16 == 0:
+                bm, bn = (128, 128) if (m >= 128 and n >= 128) else (64, 64)
+                nw = 8 if bm == 128 else 4
+                ns = 4 if cast_in_reg else 3
+                a_desc = TensorDescriptor.from_tensor(a_t, [bm, 128])
+                b_desc = TensorDescriptor.from_tensor(unpacked_weight, [bn, 128])
+                unpacked_matmul_sm103_tma[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
+                    a_desc,
+                    row_scale,
+                    b_desc,
+                    channel_scale,
+                    output,
+                    m,
+                    n,
+                    padded_k,
+                    bm,
+                    bn,
+                    128,
+                    ns,
+                    cast_in_reg,
+                    num_warps=nw,
+                    enable_fp_fusion=False,
+                )
+                return
+
+    q_i8 = quantized.to(torch.int8) if quantized.dtype != torch.int8 else quantized
     block_m, block_n, stages = 16, 64, 3
     exact_bf16_dot = False
-    if (
-        m >= 128
-        and n >= 1024
-        and torch.cuda.get_device_capability(quantized.device) in ((9, 0), (10, 3))
-    ):
+    if m >= 128 and n >= 1024 and cap in ((9, 0), (10, 3)):
         # Reuse each unpacked K128 weight tile across more video tokens. On H200
         # the 16x64 fallback is about 30x slower at video shapes; INT32 dots and
         # the epilogue are unchanged, so outputs are bit-identical.
         block_m, block_n, stages = 64, 128, 2
-        exact_bf16_dot = (
-            torch.cuda.get_device_capability(quantized.device) == (10, 3)
-            and quantized.shape[1] < INT32_DOT_K_LIMIT
-        )
+        exact_bf16_dot = cap == (10, 3) and padded_k < INT32_DOT_K_LIMIT
     packed_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
-        quantized,
+        q_i8,
         row_scale,
         weight,
         group_scale,
@@ -183,7 +354,7 @@ def packed_matmul_into(
         output,
         m,
         n,
-        quantized.shape[1],
+        padded_k,
         block_m,
         block_n,
         128,
@@ -200,6 +371,8 @@ def w4a8_linear(
     group_scale: Tensor,
     channel_scale: Tensor,
     inv_smooth: Tensor,
+    *,
+    unpacked_weight: Tensor | None = None,
 ) -> Tensor:
     """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization.
 
@@ -237,14 +410,36 @@ def w4a8_linear(
             raise ValueError(
                 "W4A8 weights and scales must have their declared dtype, be contiguous and share x's device"
             )
+    if unpacked_weight is not None and (
+        unpacked_weight.shape != (n, padded_k)
+        or unpacked_weight.device != x.device
+        or unpacked_weight.dtype not in (torch.int8, torch.bfloat16)
+        or not unpacked_weight.is_contiguous()
+    ):
+        raise ValueError(
+            "Unpacked W4A8 weight must be contiguous [N, padded_K] INT8 or BF16 on x's device"
+        )
 
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
+        out_bf16 = (
+            unpacked_weight is not None
+            and unpacked_weight.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(x.device) == (10, 3)
+        )
         with torch.cuda.device(x.device):
-            quantized, row_scale = w4a8_quantize_rows(flat, inv_smooth)
+            quantized, row_scale = w4a8_quantize_rows(
+                flat, inv_smooth, out_bf16=out_bf16
+            )
             packed_matmul_into(
-                quantized, row_scale, weight, group_scale, channel_scale, output
+                quantized,
+                row_scale,
+                weight,
+                group_scale,
+                channel_scale,
+                output,
+                unpacked_weight=unpacked_weight,
             )
     return output.reshape(*x.shape[:-1], n)

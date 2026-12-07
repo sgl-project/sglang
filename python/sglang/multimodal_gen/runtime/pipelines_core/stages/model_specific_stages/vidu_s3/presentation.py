@@ -7,10 +7,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 @lru_cache(maxsize=16)
-def _mark_alpha(width: int, device: torch.device) -> torch.Tensor:
-    # Rendered once per width and device: the per-window host-to-device copy
-    # from pageable memory waited for all queued GPU work.
-    size = max(18, width // 32)
+def _watermark_alpha_cpu(size: int) -> torch.Tensor:
     try:
         font = ImageFont.truetype("DejaVuSans.ttf", size=size)
     except OSError:
@@ -20,17 +17,20 @@ def _mark_alpha(width: int, device: torch.device) -> torch.Tensor:
     mask = Image.new("L", (right - left + 1, bottom - top + 1))
     draw = ImageDraw.Draw(mask)
     draw.text((-left, -top), text, font=font, fill=255)
-    return (
-        torch.from_numpy(np.array(mask))
-        .to(device=device, dtype=torch.float32)
-        .div_(255)
-    )
+    return torch.from_numpy(np.array(mask, copy=True)).to(dtype=torch.float32).div_(255)
+
+
+@lru_cache(maxsize=16)
+def _watermark_alpha(size: int, device_str: str) -> torch.Tensor:
+    alpha = _watermark_alpha_cpu(size)
+    return alpha if device_str == "cpu" else alpha.to(device=device_str)
 
 
 def marked_video(frames: torch.Tensor) -> torch.Tensor:
     """Apply the Vidu output mark after the last frame has been used for feedback."""
     width, height = frames.size(-1), frames.size(-2)
-    alpha = _mark_alpha(width, frames.device)
+    size = max(18, width // 32)
+    alpha = _watermark_alpha(size, str(frames.device))
     pixels = frames.mul_(0.5).add_(0.5).clamp_(0, 1)
     h, w = alpha.shape
     h, w = min(h, height - 1), min(w, width - 1)

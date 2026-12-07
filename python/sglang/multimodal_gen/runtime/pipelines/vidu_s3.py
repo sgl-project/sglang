@@ -150,8 +150,7 @@ class ViduS3Pipeline(ComposedPipelineBase):
     def create_pipeline_stages(self, server_args):
         avatar = self.snapshot.task == "avatar"
         fold_text = fold_text_encoder(server_args)
-        # Keep these where their loaders place them: the audio encoders on the
-        # GPU, and T5Gemma on the CPU unless it is folded across the replica.
+        # Preserve the native conditioning placement unless explicitly overridden.
         pinned_components = ("audio_encoder", "audio_vae") + (
             () if fold_text else ("text_encoder",)
         )

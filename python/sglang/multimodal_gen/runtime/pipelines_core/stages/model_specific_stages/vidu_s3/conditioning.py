@@ -24,7 +24,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
 )
 
 from .audio import _AUDIO_SAMPLE_RATE, _build_avatar_audio, _read_avatar_waveform
-from .media import _portrait, _reference_image, _video
+from .media import _image, _portrait, _reference_image, _reference_video, _video
 from .realtime import (
     VIDU_REALTIME_CHUNK_FRAMES,
     VIDU_REALTIME_PCM_CONDITION,
@@ -268,25 +268,29 @@ class ViduS3MediaStage(_ViduS3SourceStage):
             path = batch.video_path
             if isinstance(path, list):
                 path = path[0]
-            # The CPU resize took ~0.35 s of the ~0.75 s stage; the GPU one
-            # rounds differently, so quality="exact" keeps the CPU resize. Pro
-            # keeps it at every level: its MoE routing turns that rounding into
-            # a different sample (25 dB on the Editing example, 35 dB on Mini).
-            device = get_local_torch_device()
-            src, frames = _video(
-                path,
-                size,
-                limit,
-                source_size=batch.extra.get("vidu_source_size"),
-                device=(
-                    device
-                    if device.type == "cuda"
-                    and quality_allows(batch.quality, "lossless")
-                    and (server_args.model_variant or "").endswith("-mini")
-                    else None
-                ),
-            )
-            refs = [_reference_image(path) for path in batch.reference_images]
+            if server_args.pipeline_config.reference_preprocessing:
+                # The CPU resize took ~0.35 s of the ~0.75 s stage; the GPU one
+                # rounds differently, so quality="exact" keeps the CPU resize. Pro
+                # keeps it at every level: its MoE routing turns that rounding into
+                # a different sample (25 dB on the Editing example, 35 dB on Mini).
+                device = get_local_torch_device()
+                src, frames = _reference_video(
+                    path,
+                    size,
+                    limit,
+                    source_size=batch.extra.get("vidu_source_size"),
+                    device=(
+                        device
+                        if device.type == "cuda"
+                        and quality_allows(batch.quality, "lossless")
+                        and (server_args.model_variant or "").endswith("-mini")
+                        else None
+                    ),
+                )
+                refs = [_reference_image(path) for path in batch.reference_images]
+            else:
+                src, frames = _video(path, size, limit)
+                refs = [_image(path) for path in batch.reference_images]
         batch.extra.update(source=src, references=refs, valid_frames=frames)
         batch.height, batch.width = src.size(-2) * 2, src.size(-1) * 2
         return batch
@@ -326,16 +330,26 @@ class ViduS3VisualEncodingStage(PipelineStage):
             )
         ]
 
-    def _encode(self, pixels, *, image):
+    def _encode(self, pixels, *, image, batch_tiles: bool = False):
         def compute():
             with self.use_declared_component(component_name="vae", module=self.vae):
-                return self.vae.encode(pixels, image=image)
+                return self.vae.encode(
+                    pixels,
+                    image=image,
+                    use_cache=False,
+                    batch_tiles=batch_tiles,
+                )
 
-        cache_inputs = (pixels, image)
+        cache_inputs = (pixels, image, batch_tiles)
         if pixels.is_contiguous(memory_format=torch.channels_last_3d):
             # Hash the interleaved RGB storage directly. Keep the encoder's
             # original strides in the key and pass its original view to the VAE.
-            cache_inputs = (pixels.permute(0, 2, 3, 4, 1), pixels.stride(), image)
+            cache_inputs = (
+                pixels.permute(0, 2, 3, 4, 1),
+                pixels.stride(),
+                image,
+                batch_tiles,
+            )
         return cached_vae_call(
             self.vae,
             "vidu_s3_encode",
@@ -348,9 +362,13 @@ class ViduS3VisualEncodingStage(PipelineStage):
         if getattr(batch, "session", None) is not None and batch.block_idx != 0:
             batch.extra["reference_latents"] = []
             return batch
-        batch.latents = self._encode(batch.extra.pop("source"), image=self.avatar)
+        batch_tiles = quality_allows(batch.quality, "lossless")
+        batch.latents = self._encode(
+            batch.extra.pop("source"), image=self.avatar, batch_tiles=batch_tiles
+        )
         batch.extra["reference_latents"] = [
-            self._encode(ref, image=True) for ref in batch.extra.pop("references")
+            self._encode(ref, image=True, batch_tiles=batch_tiles)
+            for ref in batch.extra.pop("references")
         ]
         self.finish_unused_declared_component(component_name="vae", module=self.vae)
         return batch

@@ -9,6 +9,11 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.attention.vidu_s3_rope import apply_rotary
+from sglang.kernels.ops.diffusion import (
+    VIDU_S3_FUSED_OPS,
+    vidu_qkv_qk_rmsnorm_rope,
+    vidu_refiner_residual_and_norm,
+)
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.runtime.distributed.vidu_s3 import (
     heads_to_sequence,
@@ -143,6 +148,7 @@ class RefinerAttention(nn.Module):
                 RMSNorm(self.head_dim),
                 RMSNorm(self.head_dim),
             )
+        VIDU_S3_FUSED_OPS.mark(self)
 
     def project_qkv(
         self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]
@@ -162,6 +168,74 @@ class RefinerAttention(nn.Module):
 
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
+        if (
+            self._sgl_vidu_s3_fused_ops_enabled
+            and video.is_cuda
+            and video.dtype == torch.bfloat16
+            and video.shape[0] == 1
+        ):
+            t_v = sum(video_counts)
+            if self.cp_group is None:
+                qkv_v = self.x_qkv(video).view(t_v, self.heads, 3, self.head_dim)
+            else:
+                qkv_v = self.project_qkv(video, self.x_qkv, video_counts).squeeze(2)
+            h_local = qkv_v.shape[1]
+            if audio is not None:
+                audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
+                t_a = sum(audio_counts)
+                if self.cp_group is None:
+                    qkv_a = self.a_qkv(audio).view(t_a, self.heads, 3, self.head_dim)
+                else:
+                    qkv_a = self.project_qkv(audio, self.a_qkv, audio_counts).squeeze(2)
+                t_total = t_v + t_a
+            else:
+                t_total = t_v
+            q_all = torch.empty(
+                (t_total, h_local, self.head_dim),
+                device=video.device,
+                dtype=torch.bfloat16,
+            )
+            k_all = torch.empty_like(q_all)
+            v_all = torch.empty_like(q_all)
+            vidu_qkv_qk_rmsnorm_rope(
+                qkv_v,
+                self.q_layernorm.weight,
+                self.k_layernorm.weight,
+                video_rope.cos,
+                video_rope.sin,
+                video_rope.widths,
+                round_norm_before_rope=False,
+                out_q=q_all[:t_v],
+                out_k=k_all[:t_v],
+                out_v=v_all[:t_v],
+            )
+            if audio is not None:
+                vidu_qkv_qk_rmsnorm_rope(
+                    qkv_a,
+                    self.a_q_layernorm.weight,
+                    self.a_k_layernorm.weight,
+                    audio_rope.cos,
+                    audio_rope.sin,
+                    audio_rope.widths,
+                    round_norm_before_rope=False,
+                    out_q=q_all[t_v:],
+                    out_k=k_all[t_v:],
+                    out_v=v_all[t_v:],
+                )
+            out = self.attn(q_all[None], k_all[None], v_all[None])
+            if self.cp_group is None:
+                if audio is None:
+                    return self.x_proj(out.flatten(2)), None
+                x_out, a_out = out.split((t_v, t_a), dim=1)
+                return self.x_proj(x_out.flatten(2)), self.a_proj(a_out.flatten(2))
+            out_thbd = out.permute(1, 2, 0, 3)
+            if audio is None:
+                return self.project_output(out_thbd, self.x_proj, video_counts), None
+            x_out, a_out = out_thbd.split((t_v, t_a))
+            return self.project_output(
+                x_out, self.x_proj, video_counts
+            ), self.project_output(a_out, self.a_proj, audio_counts)
+
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
@@ -250,6 +324,7 @@ class RefinerBlock(nn.Module):
                 dtype=torch.bfloat16,
                 tp_group=tp_group,
             )
+        VIDU_S3_FUSED_OPS.mark(self)
 
     def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
         # Keep tanh in BF16, then add one to the two scales in FP32, as in forward.
@@ -277,6 +352,21 @@ class RefinerBlock(nn.Module):
             audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
             audio_input = refiner_affine(audio, audio_attn_scale)
         vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
+        if (
+            self._sgl_vidu_s3_fused_ops_enabled
+            and video.is_cuda
+            and video.dtype == torch.bfloat16
+        ):
+            video, video_input = vidu_refiner_residual_and_norm(
+                vx, xg, video, xms, selector=selector
+            )
+            video_update = self.x_mlp(video_input)
+            video = refiner_affine(video_update, xmg, video, selector=selector)
+            if audio is not None:
+                audio, audio_input = vidu_refiner_residual_and_norm(ax, ag, audio, ams)
+                audio_update = self.a_mlp(audio_input)
+                audio = refiner_affine(audio_update, amg, audio)
+            return video, audio
         video = refiner_affine(vx, xg, video, selector=selector)
         video_input = refiner_affine(video, xms, selector=selector)
         video_update = self.x_mlp(video_input)

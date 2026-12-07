@@ -156,6 +156,43 @@ def test_synthetic_warmup_request_is_admitted_like_a_request(avatar):
         assert params.width > params.height
 
 
+@pytest.mark.parametrize("variant", ["editing-mini", "avatar-mini"])
+@pytest.mark.parametrize("num_gpus", [1, 2, 4])
+def test_mini_accepts_one_two_or_four_gpus(variant, num_gpus):
+    args = SimpleNamespace(
+        model_variant=variant,
+        warmup_mode="off",
+        warmup_resolutions=None,
+        nnodes=1,
+        dp_size=1,
+        pp_size=1,
+        enable_cfg_parallel=False,
+        ring_degree=1,
+        encoder_parallel=None,
+        num_gpus=num_gpus,
+        tp_size=None,
+    )
+    ViduS3PipelineConfig().validate_server_args(args)
+
+
+def test_mini_rejects_unsupported_gpu_count():
+    args = SimpleNamespace(
+        model_variant="editing-mini",
+        warmup_mode="off",
+        warmup_resolutions=None,
+        nnodes=1,
+        dp_size=1,
+        pp_size=1,
+        enable_cfg_parallel=False,
+        ring_degree=1,
+        encoder_parallel=None,
+        num_gpus=3,
+        tp_size=None,
+    )
+    with pytest.raises(ValueError, match="one, two, or four"):
+        ViduS3PipelineConfig().validate_server_args(args)
+
+
 def test_vidu_repo_requires_the_publisher_id():
     assert is_registered_diffusion_model_path("GensPI/Vidu-S3")
     assert not is_registered_diffusion_model_path("other/Vidu-S3")
@@ -528,16 +565,17 @@ def test_vae_cache_hashes_interleaved_pixels_without_copy(monkeypatch, frames, i
     monkeypatch.setattr(cache_module, "_tensor_digest", record_digest)
 
     class Encoder(torch.nn.Module):
-        def encode(self, pixels, *, image):
+        def encode(self, pixels, *, image, use_cache, batch_tiles):
+            assert use_cache is False
             calls.append((pixels.shape, pixels.stride(), image))
             return pixels.sum().reshape(1)
 
     stage = conditioning.ViduS3VisualEncodingStage(Encoder().eval(), image)
     rgb = torch.arange(frames * 4 * 8 * 3, dtype=torch.uint8).reshape(frames, 4, 8, 3)
 
-    def lookup(pixels, image=image):
+    def lookup(pixels, image=image, batch_tiles=False):
         with torch.inference_mode(), cache.scope():
-            return stage._encode(pixels, image=image)
+            return stage._encode(pixels, image=image, batch_tiles=batch_tiles)
 
     first = rgb.permute(3, 0, 1, 2)[None]
     other = rgb.clone().permute(3, 0, 1, 2)[None]
@@ -552,7 +590,8 @@ def test_vae_cache_hashes_interleaved_pixels_without_copy(monkeypatch, frames, i
     # Equal pixels can come from a view with a different singleton stride.
     strides = (first.numel(), *first.stride()[1:])
     lookup(first.as_strided(first.shape, strides))
-    assert len(calls) == 5
+    lookup(first, batch_tiles=True)
+    assert len(calls) == 6
     assert cache.hits == 2
 
 
@@ -632,3 +671,20 @@ def test_avatar_audio_cache_tracks_waveform_and_both_encoders(tmp_path, monkeypa
     run(path)
     run(path)
     assert len(calls) == 11
+
+
+def test_vidu_native_precision_defaults():
+    from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+        ViduS3PipelineConfig,
+        fold_text_encoder,
+    )
+    from sglang.multimodal_gen.configs.sample.vidu_s3 import ViduS3SamplingParams
+
+    assert ViduS3SamplingParams().quality == "exact"
+    assert ViduS3SamplingParams(quality="lossless").quality == "lossless"
+    assert not ViduS3PipelineConfig().reference_preprocessing
+    for setting, expected in [("auto", False), ("replicate", False), ("fold", True)]:
+        assert (
+            fold_text_encoder(SimpleNamespace(num_gpus=4, encoder_parallel=setting))
+            is expected
+        )

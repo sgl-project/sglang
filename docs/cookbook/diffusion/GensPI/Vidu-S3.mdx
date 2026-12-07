@@ -24,6 +24,14 @@ export ASSETS="$PWD/vidu-example"
 
 For the single-B200 Avatar Mini precision baseline, run `export OMP_NUM_THREADS=8` in the shell that launches `sglang generate` or `sglang serve` and keep the default text encoder placement. Record both settings when comparing outputs. [Text encoder measurements](#text-encoder-placement-and-precision)
 
+Vidu uses `quality="exact"` by default for compatibility with the first native release. Set `quality` to `lossless` in the video request to enable the quality-gated fused operations and VAE paths. Keep the quality setting, attention backend, GPU count, and encoder placement fixed for comparisons at a given seed.
+
+For Editing, the default preprocessing uses the native release's RGB-byte resize. To use the author's frame sampling, float bilinear resize, canvas rounding and reference image handling, create the configuration below and add `--pipeline-config-path vidu-reference.json` to the server or offline generation command.
+
+```bash
+echo '{"reference_preprocessing": true}' > vidu-reference.json
+```
+
 <Accordion title="Create example media with FFmpeg">
 
 ```bash
@@ -156,7 +164,7 @@ The B300 kernel in this comparison loads aligned tiles with TMA and computes exa
 
 The Pro backbone also uses packed W4A8 expert and dense projections. Each K128 partial dot is converted back to INT32 before accumulating across tiles. In a separate comparison on the same workloads, this reduced warm Editing Pro latency from 9.92 s to 5.49 s and Avatar Pro latency from 7.86 s to 5.05 s. All 32 responses matched their first native outputs.
 
-On H200, select FlashAttention 3 with `--attention-backend fa`. The next table lists warm HTTP medians with resident weights, the native quantized checkpoint and seed 42. Editing used a 1280×720 source, and Avatar used a portrait with a 5.0-second driving clip. Pro also runs on one or two GPUs, where each GPU holds several of the four exported weight slices; one H200 peaked at about 100 GB for Avatar Pro.
+On H200, select FlashAttention 3 with `--attention-backend fa`. [The H200 contributor](https://github.com/mickqian/sglang/pull/18) measured the next table on the reference-preprocessing path with resident weights, the native quantized checkpoint and seed 42. Editing used a 1280×720 source, and Avatar used a portrait with a 5.0-second driving clip. Pro also runs on one or two GPUs, where each GPU holds several of the four exported weight slices; one H200 peaked at about 100 GB for Avatar Pro.
 
 | Variant | Hardware | Output (W×H at 24 fps) | Warm median |
 | --- | --- | --- | ---: |
@@ -301,6 +309,8 @@ The default recipe runs the text and audio encoders on the CPU. Multiple GPUs ex
 On four GPUs, Mini also supports `--tp-size 2 --sp-degree 2 --ulysses-degree 2` to shard the feed-forward weights while exchanging attention heads across each sequence group. Add `--encoder-parallel fold` to shard T5Gemma projections across the replica. Pro uses all four exported weight slices. The default VAE follows the released tile boundaries. Use `--vae-config.parallel-decode-mode spatial_shard` to run the native Wan spatially sharded causal decoder. When comparing outputs at a fixed seed, also hold the TP/SP topology, encoder placement and VAE decode mode fixed.
 
 ### Stream Avatar in real time
+
+For the low-latency H200 encoder placement reported by the contributor, pass `--encoder-parallel fold` on multiple GPUs and, for Avatar, `--component-residency audio_vae=resident audio_encoder=resident`. Compare this placement separately from the native CPU conditioning baseline.
 
 An Avatar server also streams over `ws://HOST:PORT/v1/realtime_video/generate`. Messages are msgpack maps. The first message starts the session with the portrait and caption; after that the client sends driving speech as 24 kHz mono little-endian int16 PCM. Every 0.5 s of audio becomes one chunk of 12 frames at 24 fps, and the first chunk adds the portrait frame. A `prompt` event replaces the caption from the next chunk, and `end` renders any partial audio and closes the session. Frames return as `frame_batch` messages; the client plays its own audio against them.
 

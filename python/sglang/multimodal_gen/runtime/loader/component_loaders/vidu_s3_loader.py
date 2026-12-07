@@ -144,25 +144,21 @@ class ViduS3AudioLoader(ComponentLoader):
     expected_library = ("diffusers", "transformers")
 
     def load_customized(self, component_model_path, server_args, component_name):
-        # Without an explicit residency the small audio encoders stay on the GPU,
-        # as in the reference live engine; on the CPU they take about a second
-        # per request.
+        # CPU is the first native precision baseline. A resident placement is
+        # applied by the component loader when requested.
         self._native_load_manages_placement = (
             server_args.explicit_residency_mode(component_name) is None
-        )
-        device = (
-            get_local_torch_device() if self._native_load_manages_placement else "cpu"
         )
         if component_name == "audio_vae":
             from sglang.multimodal_gen.runtime.models.vaes.vidu_s3_audio.dac import (
                 DacAudioVAE,
             )
 
-            model = DacAudioVAE(component_model_path, device=device, dtype="fp32")
+            model = DacAudioVAE(component_model_path, device="cpu", dtype="fp32")
         else:
             from sglang.multimodal_gen.runtime.models.encoders.vidu_s3_speech import (
                 Wav2Vec2Encoder,
             )
 
-            model = Wav2Vec2Encoder(component_model_path, device=device, dtype="bf16")
+            model = Wav2Vec2Encoder(component_model_path, device="cpu", dtype="bf16")
         return model

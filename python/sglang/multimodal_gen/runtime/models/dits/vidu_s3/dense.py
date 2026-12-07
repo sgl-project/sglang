@@ -12,6 +12,12 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.attention.vidu_s3_rope import RotaryPhases, apply_rotary
+from sglang.kernels.ops.diffusion import (
+    VIDU_S3_FUSED_OPS,
+    vidu_dense_residual_and_norm,
+    vidu_dense_rms_affine,
+    vidu_qkv_qk_rmsnorm_rope,
+)
 from sglang.multimodal_gen.runtime.distributed.vidu_s3 import (
     heads_to_sequence,
     sequence_counts,
@@ -153,6 +159,7 @@ class DenseAttention(nn.Module):
             if reference_embeddings
             else None
         )
+        VIDU_S3_FUSED_OPS.mark(self)
 
     def prepare_conditions(
         self,
@@ -224,34 +231,142 @@ class DenseAttention(nn.Module):
         )
 
     def forward(
-        self, video, conditions: Conditions, history: list[KV], video_rope, history_rope
+        self,
+        video,
+        conditions: Conditions,
+        history: list[KV],
+        video_rope,
+        history_rope,
+        *,
+        step_kv: tuple[KV | None, KV] | tuple[Tensor, Tensor, int, int] | None = None,
+        return_kv: bool = True,
     ):
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
-        qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
-        q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
+        qkv = sequence_to_heads(
+            self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim)),
+            counts,
+            self.cp_group,
+        )
+        identity = None if self.r_embed is None else self.r_embed.weight[0]
+        if (
+            self._sgl_vidu_s3_fused_ops_enabled
+            and qkv.is_cuda
+            and qkv.dtype == torch.bfloat16
+        ):
+            t_cur, h_local, _, dim = qkv.shape
+            if step_kv is None or len(step_kv) != 4:
+                prefix_keys, prefix_values = [], []
+                if conditions.reference is not None:
+                    prefix_keys.append(conditions.reference.key)
+                    prefix_values.append(conditions.reference.value)
+                if history:
+                    hk, hv = (torch.cat(parts) for parts in zip(*history))
+                    hk = apply_rotary(hk, history_rope)
+                    if identity is not None:
+                        hk = hk + identity
+                    prefix_keys.append(hk)
+                    prefix_values.append(hv)
+                n_prefix = sum(t.shape[0] for t in prefix_keys)
+                n_audio = conditions.audio.key.shape[0]
+                n_cap = conditions.caption.key.shape[0]
+                total_kv = n_prefix + t_cur + n_audio + n_cap
+                all_k = torch.empty(
+                    (total_kv, h_local, dim), device=qkv.device, dtype=torch.bfloat16
+                )
+                all_v = torch.empty_like(all_k)
+                pos = 0
+                for pk, pv in zip(prefix_keys, prefix_values):
+                    sz = pk.shape[0]
+                    all_k[pos : pos + sz].copy_(pk)
+                    all_v[pos : pos + sz].copy_(pv)
+                    pos += sz
+                cur_start, cur_end = n_prefix, n_prefix + t_cur
+                all_k[cur_end : cur_end + n_audio].copy_(conditions.audio.key)
+                all_v[cur_end : cur_end + n_audio].copy_(conditions.audio.value)
+                all_k[cur_end + n_audio :].copy_(conditions.caption.key)
+                all_v[cur_end + n_audio :].copy_(conditions.caption.value)
+                step_kv = (all_k, all_v, cur_start, cur_end)
+            else:
+                all_k, all_v, cur_start, cur_end = step_kv
+            if return_kv:
+                q, _, _, k_raw = vidu_qkv_qk_rmsnorm_rope(
+                    qkv,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
+                    video_rope.cos,
+                    video_rope.sin,
+                    video_rope.widths,
+                    round_norm_before_rope=True,
+                    identity=identity,
+                    out_k=all_k[cur_start:cur_end],
+                    out_v=all_v[cur_start:cur_end],
+                    return_raw_k=True,
+                )
+                current = KV(k_raw, all_v[cur_start:cur_end].clone())
+            else:
+                q, _, _ = vidu_qkv_qk_rmsnorm_rope(
+                    qkv,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
+                    video_rope.cos,
+                    video_rope.sin,
+                    video_rope.widths,
+                    round_norm_before_rope=True,
+                    identity=identity,
+                    out_k=all_k[cur_start:cur_end],
+                    out_v=all_v[cur_start:cur_end],
+                    return_raw_k=False,
+                )
+                current = None
+            out = self.attn(q[None], all_k[None], all_v[None])[0]
+            return (
+                self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)),
+                current,
+                step_kv,
+            )
+
+        q, k, v = qkv.unbind(-2)
         q, k, v = self.q_layernorm(q), self.k_layernorm(k), v.contiguous()
         current = KV(k, v)
         q, k = apply_rotary(q, video_rope), apply_rotary(k, video_rope)
-        identity = None if self.r_embed is None else self.r_embed.weight[0]
         if identity is not None:
             q, k = q + identity, k + identity
-        keys, values = [], []
-        if conditions.reference is not None:
-            keys.append(conditions.reference.key)
-            values.append(conditions.reference.value)
-        if history:
-            hk, hv = (torch.cat(parts) for parts in zip(*history))
-            hk = apply_rotary(hk, history_rope)
-            if identity is not None:
-                hk = hk + identity
-            keys.append(hk)
-            values.append(hv)
-        keys.extend((k, conditions.audio.key, conditions.caption.key))
-        values.extend((v, conditions.audio.value, conditions.caption.value))
-        out = self.attn(q[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
-        return self.x_proj(
-            heads_to_sequence(out, counts, self.cp_group).flatten(1)
-        ), current
+        if step_kv is None:
+            prefix_keys, prefix_values = [], []
+            if conditions.reference is not None:
+                prefix_keys.append(conditions.reference.key)
+                prefix_values.append(conditions.reference.value)
+            if history:
+                hk, hv = (torch.cat(parts) for parts in zip(*history))
+                hk = apply_rotary(hk, history_rope)
+                if identity is not None:
+                    hk = hk + identity
+                prefix_keys.append(hk)
+                prefix_values.append(hv)
+            if not prefix_keys:
+                prefix_kv = None
+            elif len(prefix_keys) == 1:
+                prefix_kv = KV(prefix_keys[0], prefix_values[0])
+            else:
+                prefix_kv = KV(torch.cat(prefix_keys), torch.cat(prefix_values))
+            suffix_kv = KV(
+                torch.cat((conditions.audio.key, conditions.caption.key)),
+                torch.cat((conditions.audio.value, conditions.caption.value)),
+            )
+            step_kv = (prefix_kv, suffix_kv)
+        prefix_kv, suffix_kv = step_kv
+        if prefix_kv is not None:
+            all_k = torch.cat((prefix_kv.key, k, suffix_kv.key))
+            all_v = torch.cat((prefix_kv.value, v, suffix_kv.value))
+        else:
+            all_k = torch.cat((k, suffix_kv.key))
+            all_v = torch.cat((v, suffix_kv.value))
+        out = self.attn(q[None], all_k[None], all_v[None])[0]
+        return (
+            self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)),
+            current,
+            step_kv,
+        )
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
         shape = (self.heads, 3, self.head_dim)
@@ -292,12 +407,114 @@ class DenseAttention(nn.Module):
         *,
         cache_sink: bool,
         source_kv: KV | None,
+        prefix_kv: KV | tuple[Tensor, Tensor, int, int] | None = None,
+        return_kv: bool = True,
     ):
         shape = (self.heads, 3, self.head_dim)
         counts = sequence_counts(pos.video.cos.shape[0], self.cp_group)
         xqkv = sequence_to_heads(
             self.x_qkv(target).unflatten(-1, shape), counts, self.cp_group
         )
+        if (
+            self._sgl_vidu_s3_fused_ops_enabled
+            and xqkv.is_cuda
+            and xqkv.dtype == torch.bfloat16
+        ):
+            t_cur, h_local, _, dim = xqkv.shape
+            if source_kv is None:
+                nqkv = sequence_to_heads(
+                    self.x_qkv(source).unflatten(-1, shape), counts, self.cp_group
+                )
+                nq, nk, nv = vidu_qkv_qk_rmsnorm_rope(
+                    nqkv,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
+                    pos.video.cos,
+                    pos.video.sin,
+                    pos.video.widths,
+                    round_norm_before_rope=True,
+                )
+                # R1 uses a full-head segment rotation in the activation dtype.
+                nq = apply_rotary(nq, pos.source_segment, low_precision=True)
+                nk = apply_rotary(nk, pos.source_segment, low_precision=True)
+                source_kv = KV(nk, nv)
+                source_out = self.attn(nq[None], nk[None], nv[None])[0]
+                source_out = self.x_proj(
+                    heads_to_sequence(source_out, counts, self.cp_group).flatten(1)
+                )
+            else:
+                source_out = None
+
+            if prefix_kv is None or len(prefix_kv) != 4:
+                keys, values = history_parts(history, pos)
+                keys.extend((conditions.reference.key, conditions.caption.key))
+                values.extend((conditions.reference.value, conditions.caption.value))
+                n_prefix = sum(t.shape[0] for t in keys)
+                n_src = source_kv.key.shape[0]
+                all_k = torch.empty(
+                    (n_prefix + t_cur + n_src, h_local, dim),
+                    device=xqkv.device,
+                    dtype=torch.bfloat16,
+                )
+                all_v = torch.empty_like(all_k)
+                off = 0
+                for pk, pv in zip(keys, values):
+                    sz = pk.shape[0]
+                    all_k[off : off + sz].copy_(pk)
+                    all_v[off : off + sz].copy_(pv)
+                    off += sz
+                cur_start, cur_end = n_prefix, n_prefix + t_cur
+                all_k[cur_end:].copy_(source_kv.key)
+                all_v[cur_end:].copy_(source_kv.value)
+                prefix_kv = (all_k, all_v, cur_start, cur_end)
+            else:
+                all_k, all_v, cur_start, cur_end = prefix_kv
+                if source_out is not None:
+                    all_k[cur_end:].copy_(source_kv.key)
+                    all_v[cur_end:].copy_(source_kv.value)
+
+            need_raw_k = return_kv and not cache_sink
+            if need_raw_k:
+                xq, _, _, xk_raw = vidu_qkv_qk_rmsnorm_rope(
+                    xqkv,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
+                    pos.video.cos,
+                    pos.video.sin,
+                    pos.video.widths,
+                    round_norm_before_rope=True,
+                    out_k=all_k[cur_start:cur_end],
+                    out_v=all_v[cur_start:cur_end],
+                    return_raw_k=True,
+                )
+                current_video = KV(xk_raw, all_v[cur_start:cur_end].clone())
+            else:
+                xq, _, _ = vidu_qkv_qk_rmsnorm_rope(
+                    xqkv,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
+                    pos.video.cos,
+                    pos.video.sin,
+                    pos.video.widths,
+                    round_norm_before_rope=True,
+                    out_k=all_k[cur_start:cur_end],
+                    out_v=all_v[cur_start:cur_end],
+                    return_raw_k=False,
+                )
+                current_video = (
+                    KV(
+                        all_k[cur_start:cur_end].clone(),
+                        all_v[cur_start:cur_end].clone(),
+                    )
+                    if return_kv
+                    else None
+                )
+            out = self.attn(xq[None], all_k[None], all_v[None])[0]
+            target_out = self.x_proj(
+                heads_to_sequence(out, counts, self.cp_group).flatten(1)
+            )
+            return target_out, source_out, current_video, source_kv, prefix_kv
+
         xq, xk, xv = xqkv.unbind(-2)
         xq, xk, xv = self.q_layernorm(xq), self.k_layernorm(xk), xv.contiguous()
         raw_video = KV(xk, xv)
@@ -322,20 +539,22 @@ class DenseAttention(nn.Module):
         else:
             source_out = None
 
-        keys, values = history_parts(history, pos)
-        keys.extend(
-            (conditions.reference.key, conditions.caption.key, xk, source_kv.key)
-        )
-        values.extend(
-            (conditions.reference.value, conditions.caption.value, xv, source_kv.value)
-        )
-        out = self.attn(xq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
+        if prefix_kv is None:
+            keys, values = history_parts(history, pos)
+            keys.extend((conditions.reference.key, conditions.caption.key))
+            values.extend((conditions.reference.value, conditions.caption.value))
+            prefix_kv = KV(torch.cat(keys), torch.cat(values))
+        out = self.attn(
+            xq[None],
+            torch.cat((prefix_kv.key, xk, source_kv.key))[None],
+            torch.cat((prefix_kv.value, xv, source_kv.value))[None],
+        )[0]
         target_out = self.x_proj(
             heads_to_sequence(out, counts, self.cp_group).flatten(1)
         )
         # Sink positions stay fixed; rolling keys are re-rotated after eviction.
         current_video = KV(xk, xv) if cache_sink else raw_video
-        return target_out, source_out, current_video, source_kv
+        return target_out, source_out, current_video, source_kv, prefix_kv
 
 
 class DenseBlock(ViduS3BackboneBlock):
@@ -384,6 +603,7 @@ class DenseBlock(ViduS3BackboneBlock):
             )
         )
         self.norm = RMSNorm(hidden, affine=False)
+        VIDU_S3_FUSED_OPS.mark(self)
 
     def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
         self.register_buffer(
@@ -454,15 +674,45 @@ class DenseBlock(ViduS3BackboneBlock):
         return caption, audio, reference, conditions, raw_audio
 
     def forward_avatar(
-        self, video, step: int, conditions, history, video_rope, history_rope
+        self,
+        video,
+        step: int,
+        conditions,
+        history,
+        video_rope,
+        history_rope,
+        *,
+        step_kv=None,
+        return_kv: bool = True,
     ):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
-        attended, kv = self.self_attention(
+        if (
+            self._sgl_vidu_s3_fused_ops_enabled
+            and video.is_cuda
+            and video.dtype == torch.bfloat16
+        ):
+            attended, kv, step_kv = self.self_attention(
+                vidu_dense_rms_affine(video, scale),
+                conditions,
+                history,
+                video_rope,
+                history_rope,
+                step_kv=step_kv,
+                return_kv=return_kv,
+            )
+            video, mlp_in = vidu_dense_residual_and_norm(
+                attended, gate, video, mlp_scale
+            )
+            video = vidu_dense_rms_affine(self.x_mlp(mlp_in), mlp_gate, video)
+            return video, kv, step_kv
+        attended, kv, step_kv = self.self_attention(
             norm_scale(self.norm, video, scale),
             conditions,
             history,
             video_rope,
             history_rope,
+            step_kv=step_kv,
+            return_kv=return_kv,
         )
         video = norm_scale(self.norm, attended, gate, video)
         video = norm_scale(
@@ -471,7 +721,7 @@ class DenseBlock(ViduS3BackboneBlock):
             mlp_gate,
             video,
         )
-        return video, kv
+        return video, kv, step_kv
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
         rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
@@ -504,10 +754,41 @@ class DenseBlock(ViduS3BackboneBlock):
         *,
         cache_sink: bool,
         source_kv: KV | None,
+        prefix_kv: KV | tuple[Tensor, Tensor, int, int] | None = None,
+        return_kv: bool = True,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         ns, ng, nms, nmg = self.x_modulation[0].unbind(0)
-        vx, nx, video_kv, source_kv = self.self_attention.forward_editing(
+        if (
+            self._sgl_vidu_s3_fused_ops_enabled
+            and target.is_cuda
+            and target.dtype == torch.bfloat16
+        ):
+            vx, nx, video_kv, source_kv, prefix_kv = (
+                self.self_attention.forward_editing(
+                    vidu_dense_rms_affine(target, xs),
+                    vidu_dense_rms_affine(source, ns) if source is not None else None,
+                    conditions,
+                    history,
+                    pos,
+                    cache_sink=cache_sink,
+                    source_kv=source_kv,
+                    prefix_kv=prefix_kv,
+                    return_kv=return_kv,
+                )
+            )
+            target, target_in = vidu_dense_residual_and_norm(vx, xg, target, xms)
+            if source is None:
+                target_out = self.x_mlp(target_in)
+            else:
+                source, source_in = vidu_dense_residual_and_norm(nx, ng, source, nms)
+                target_out, source_out = self.x_mlp(
+                    torch.cat((target_in, source_in))
+                ).split((len(target), len(source)))
+                source = vidu_dense_rms_affine(source_out, nmg, source)
+            target = vidu_dense_rms_affine(target_out, xmg, target)
+            return target, source, video_kv, source_kv, prefix_kv
+        vx, nx, video_kv, source_kv, prefix_kv = self.self_attention.forward_editing(
             norm_scale(self.norm, target, xs),
             norm_scale(self.norm, source, ns) if source is not None else None,
             conditions,
@@ -515,6 +796,8 @@ class DenseBlock(ViduS3BackboneBlock):
             pos,
             cache_sink=cache_sink,
             source_kv=source_kv,
+            prefix_kv=prefix_kv,
+            return_kv=return_kv,
         )
         target = norm_scale(self.norm, vx, xg, target)
         target_in = norm_scale(self.norm, target, xms)
@@ -528,7 +811,7 @@ class DenseBlock(ViduS3BackboneBlock):
             ).split((len(target), len(source)))
             source = norm_scale(self.norm, source_out, nmg, source)
         target = norm_scale(self.norm, target_out, xmg, target)
-        return target, source, video_kv, source_kv
+        return target, source, video_kv, source_kv, prefix_kv
 
 
 class FinalLayer(nn.Module):
@@ -539,6 +822,7 @@ class FinalLayer(nn.Module):
         )
         self.linear = nn.Linear(hidden, video_channels, dtype=dtype)
         self.norm = RMSNorm(hidden, affine=False)
+        VIDU_S3_FUSED_OPS.mark(self)
 
     def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
         self.register_buffer(
