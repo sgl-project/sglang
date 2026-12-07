@@ -14,7 +14,7 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestHiddenStateGraphRecapture(CustomTestCase):
@@ -62,6 +62,7 @@ class TestHiddenStateGraphRecapture(CustomTestCase):
             return_logprob=False,
             extend_prefix_lens_cpu=None,
             input_ids=list(range(4)),
+            bidir_blocks=None,
         )
 
     def test_stronger_graph_is_reused_for_weaker_modes(self):

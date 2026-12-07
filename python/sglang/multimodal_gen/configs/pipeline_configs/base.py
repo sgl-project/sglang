@@ -183,6 +183,10 @@ class PipelineConfig:
     # Optional request-scoped override. The loader keeps the reference decode
     # dtype resident so lossless requests never consume pre-rounded weights.
     vae_decode_precision_high: str | None = None
+    # SamplingParams.step_precision for quality="high" requests that send none,
+    # once validated for this model; None keeps every step on the server's
+    # precision.
+    high_quality_step_precision: dict | None = None
     vae_tiling: bool = True
     vae_slicing: bool = False
     vae_sp: bool = True

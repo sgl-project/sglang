@@ -49,7 +49,6 @@ from sglang.srt.utils import (
     get_device_capability,
     get_device_name,
     get_device_sm,
-    get_hip_version,
     is_cuda,
     is_flashinfer_available,
     is_gfx95_supported,
@@ -60,6 +59,11 @@ from sglang.srt.utils import (
     is_npu,
     is_sail,
     is_xpu,
+)
+from sglang.srt.utils.aiter import (
+    use_aiter,
+    use_aiter_bpreshuffle_gfx95,
+    use_aiter_gfx95,
 )
 from sglang.srt.utils.common import torch_release
 from sglang.srt.utils.custom_op import register_custom_op
@@ -85,14 +89,14 @@ _is_sail = is_sail()
 # gfx1250 (RDNA4) cannot compile the AITER CK quant/GEMM kernels, and even when
 # CK builds it lacks the MFMA/WMMA instructions those kernels rely on. Force the
 # pure-triton block-fp8 path on gfx1250.
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip and not _is_gfx1250_supported
-_use_aiter_gfx95 = _use_aiter and _is_gfx95_supported
-_use_aiter_gfx942 = _use_aiter and is_gfx942_supported()
+_use_aiter_ck = use_aiter() and not _is_gfx1250_supported
+_use_aiter_gfx95 = use_aiter_gfx95()
+_use_aiter_gfx942 = _use_aiter_ck and is_gfx942_supported()
 # Conservative, not a tuned crossover: ptpc beat block-fp8 up to M=512 on
 # MiniMax-M3 TP4 gfx950 shapes, but lost past M=64 on narrow ones (K=768).
 MXFP8_DENSE_PTPC_DECODE_MAX_M = 128
 # ROCm 7.0 hipcc miscompiles gemm_a8w8_blockscale_bpreshuffle on gfx95 (#23319).
-_use_aiter_bpreshuffle_gfx95 = _use_aiter_gfx95 and get_hip_version() >= (7, 2, 0)
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 # gfx95 + ROCm < 7.2: bpreshuffle CK is disabled (above), and the non-bpreshuffle
 # fallback ck_gemm_a8w8_blockscale returns NaN above a per-shape M for some shapes
 # (measured NaN onset: (2560,4096)@M>=4096, (4096,1024)@M>=8192 at TP8; at TP4 the
@@ -347,7 +351,7 @@ def use_aiter_triton_gemm_w8a8_tuned_gfx950(n: int, k: int) -> bool:
     ]
 
 
-if _use_aiter:
+if _use_aiter_ck:
     import aiter
     from aiter import gemm_a8w8_blockscale as ck_gemm_a8w8_blockscale
     from aiter import (
@@ -368,7 +372,7 @@ if _use_aiter:
     )
 
 _use_aiter_mxfp8_gfx1250 = False
-if envs.SGLANG_USE_AITER.get() and _is_hip and _is_gfx1250_supported:
+if use_aiter() and _is_gfx1250_supported:
     try:
         from aiter import dtypes as aiter_dtypes
         from aiter.ops.gemm_op_a8w8 import (
@@ -1399,7 +1403,7 @@ def _dispatch_explicit_backend(backend: Fp8GemmRunnerBackend) -> Callable:
         return cutlass_w8a8_block_fp8_linear_with_fallback
 
     elif backend.is_aiter():
-        if not _use_aiter:
+        if not _use_aiter_ck:
             raise RuntimeError(
                 "AITER backend requested via --fp8-gemm-backend=aiter, "
                 "but AITER is not available. AITER requires AMD GPUs with "
@@ -1510,13 +1514,13 @@ def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
         return flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
     elif get_platform().is_sm120:
         return cutlass_w8a8_block_fp8_linear_with_fallback
-    elif _use_aiter and _deterministic_inference_enabled():
+    elif _use_aiter_ck and _deterministic_inference_enabled():
         # AITER switches kernels and split-K settings with the number of tokens and
         # can differ run to run; the Triton GEMM uses one tile configuration per
         # weight shape and no split-K. Other layouts (32x32 UE8M0 on the MXFP8
         # routes) keep their own dispatch.
         return triton_w8a8_block_fp8_linear
-    elif _use_aiter:
+    elif _use_aiter_ck:
         return aiter_w8a8_block_fp8_linear
     elif _use_aiter_mxfp8_gfx1250:
         return aiter_mxfp8_gfx1250_block_fp8_linear
@@ -1572,26 +1576,46 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
     input_scale: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    assert input_scale is None
-
     input_2d = input.view(-1, input.shape[-1])
     backend = _get_flashinfer_groupwise_backend()
+    # A pre-quantized input is the fp8 per-token-group q and its fp32
+    # (m, k // block_k) scales, row- or column-major, and gives bf16 like the
+    # other backends that accept one.
+    out_dtype = torch.bfloat16 if input_scale is not None else input_2d.dtype
     # Fall back to triton for non-supported formats.
     # TODO: Check if flashinfer supports other output dtypes besides bf16.
-    if backend == "trtllm" and (
-        input_2d.shape[1] < 256 or input_2d.dtype != torch.bfloat16
-    ):
+    if backend == "trtllm" and (input_2d.shape[1] < 256 or out_dtype != torch.bfloat16):
         return triton_w8a8_block_fp8_linear(
-            input, weight, block_size, weight_scale, input_scale, bias
+            input,
+            weight,
+            block_size,
+            weight_scale,
+            # Triton reads its scales row-major.
+            None if input_scale is None else input_scale.contiguous(),
+            bias,
         )
 
     output_shape = [*input.shape[:-1], weight.shape[0]]
 
     # TRTLLM uses the existing SGLang column-major scale layout.
     # CUTLASS with scale_major_mode="MN" expects (k//block_k, m), so we normalize below.
-    q_input, x_scale = sglang_per_token_group_quant_fp8(
-        input_2d, block_size[1], column_major_scales=(backend == "trtllm")
-    )
+    if input_scale is None:
+        q_input, x_scale = sglang_per_token_group_quant_fp8(
+            input_2d, block_size[1], column_major_scales=(backend == "trtllm")
+        )
+    else:
+        assert input.dtype == torch.float8_e4m3fn, (
+            f"pre-quantized input must be float8_e4m3fn, got {input.dtype}"
+        )
+        q_input = input_2d
+        expected = (input_2d.shape[0], input_2d.shape[1] // block_size[1])
+        assert input_scale.shape == expected, (
+            f"pre-quantized input scales must be {expected}, "
+            f"got {tuple(input_scale.shape)}"
+        )
+        x_scale = (
+            input_scale.t().contiguous().t() if backend == "trtllm" else input_scale
+        )
     if backend == "cutlass":
         block_n, block_k = block_size
         m, k = input_2d.shape
@@ -1630,13 +1654,13 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
         weight,
         x_scale,
         weight_scale,
-        out_dtype=input_2d.dtype,
+        out_dtype=out_dtype,
     )
 
     if bias is not None:
         output += bias
 
-    return output.to(dtype=input_2d.dtype).view(*output_shape)
+    return output.to(dtype=out_dtype).view(*output_shape)
 
 
 def flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback(
@@ -3171,7 +3195,7 @@ def use_aiter_bpreshuffle_gemm(output_size: int) -> bool:
     # is not a multiple of 64 raises "This GEMM is not supported!". Measured on
     # gfx950 for M=16384/N=32/K=4096, torch._scaled_mm rowwise runs that shape in
     # 14us against 90us for the cktile instance that does accept it.
-    return _use_aiter and output_size % 64 == 0
+    return _use_aiter_ck and output_size % 64 == 0
 
 
 def apply_fp8_linear_deterministic(
@@ -3482,7 +3506,7 @@ def apply_fp8_linear(
         and not per_tensor_activations
         and (
             (USE_ROWWISE_TORCH_SCALED_MM and rowwise_scale_layout_supported)
-            or _use_aiter
+            or _use_aiter_ck
         )
     ):
         # into this sector means use dynamic per-token-per-channel quant

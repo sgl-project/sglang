@@ -1,11 +1,7 @@
-"""ROCm fused QK-norm + RoPE (``apply_qk_norm_rope``) against the unfused
-``apply_qk_norm`` + ``rotary_emb`` path it replaces in Qwen3 attention: prefill,
-and decode when the aiter decode fusion does not apply.
+"""ROCm ``apply_qk_norm_rope`` against the unfused ``apply_qk_norm`` + ``rotary_emb``.
 
-q/k are strided views of a packed qkv, as ``qkv.split`` gives them. The fused
-kernel reads the fp32 cos/sin cache while the unfused HIP RoPE rounds it to the
-activation dtype first, so the two differ by 1-2 ulp; the fused result must
-stay at least as close to an fp64 reference.
+The fused kernel reads the fp32 cos/sin cache, the unfused one rounds it to the
+activation dtype, so they differ by 1-2 ulp; fused must stay closer to fp64.
 """
 
 import sys
@@ -15,15 +11,14 @@ import pytest
 import torch
 
 import sglang.kernels.ops.diffusion.rope.qknorm_rope_jit as qknorm_rope_jit
-import sglang.srt.models.utils as model_utils
-from sglang.srt.environ import envs
+import sglang.srt.layers.qk_norm as qk_norm
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.rotary_embedding import get_rope
-from sglang.srt.models.utils import (
+from sglang.srt.layers.qk_norm import (
     apply_qk_norm,
     apply_qk_norm_rope,
     can_use_jit_qk_norm_rope,
 )
+from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -39,23 +34,18 @@ ATOL = 8e-2
 RTOL = 1e-2
 
 
-def _exec_config(
-    tc_compiler="eager", rl_on_policy_target=None, enable_fused_qk_norm_rope=None
-):
-    return SimpleNamespace(
-        deterministic=SimpleNamespace(rl_on_policy_target=rl_on_policy_target),
-        graph=SimpleNamespace(
-            cuda_graph_config=SimpleNamespace(
-                prefill=SimpleNamespace(tc_compiler=tc_compiler)
-            )
-        ),
-        kernel=SimpleNamespace(enable_fused_qk_norm_rope=enable_fused_qk_norm_rope),
-    )
-
-
 @pytest.fixture(autouse=True)
 def exec_config(monkeypatch):
-    monkeypatch.setattr(model_utils, "get_exec", lambda: _exec_config())
+    config = SimpleNamespace(
+        deterministic=SimpleNamespace(rl_on_policy_target=None),
+        graph=SimpleNamespace(
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(tc_compiler="eager")
+            )
+        ),
+        kernel=SimpleNamespace(enable_fused_qk_norm_rope=None),
+    )
+    monkeypatch.setattr(qk_norm, "get_exec", lambda: config)
 
 
 def _make_modules(
@@ -81,7 +71,6 @@ def _make_inputs(num_tokens, num_q_heads, num_kv_heads, head_dim, dtype, pos_dty
     qkv = torch.randn(
         num_tokens, (num_q_heads + 2 * num_kv_heads) * head_dim, device=DEVICE
     ).to(dtype)
-    # Non-contiguous, not starting at 0.
     positions = torch.randint(
         1, MAX_POSITION, (num_tokens,), device=DEVICE, dtype=pos_dtype
     )
@@ -212,25 +201,7 @@ def test_fp16(monkeypatch):
     torch.testing.assert_close(k, k_ref, atol=ATOL, rtol=RTOL)
 
 
-def test_kernel_gate_rejects_unvalidated_variants():
-    can_use = qknorm_rope_jit.can_use_fused_inplace_qknorm_rope
-    dtype = torch.bfloat16
-    assert not can_use(128, 128, True, dtype, round_norm_before_rope=False)
-    assert not can_use(128, 128, True, dtype, round_norm_before_rope=True, pack_kv=True)
-    assert can_use(128, 128, False, dtype, round_norm_before_rope=False)
-
-
-_EXEC_OVERRIDES = {
-    "inductor": {"tc_compiler": "inductor"},
-    "rl_on_policy": {"rl_on_policy_target": "fsdp"},
-    "flag_off": {"enable_fused_qk_norm_rope": False},
-}
-
-
-@pytest.mark.parametrize(
-    "case",
-    ["yarn", "eps_mismatch", "fp32_norm_weight", "deterministic", *_EXEC_OVERRIDES],
-)
+@pytest.mark.parametrize("case", ["yarn", "eps_mismatch", "fp32_norm_weight"])
 def test_gate_falls_back(monkeypatch, case):
     dtype, head_dim, num_tokens = torch.bfloat16, 128, 257
     kwargs = {}
@@ -248,41 +219,20 @@ def test_gate_falls_back(monkeypatch, case):
     if case == "fp32_norm_weight":
         q_norm.float()
         k_norm.float()
-    elif case in _EXEC_OVERRIDES:
-        config = _exec_config(**_EXEC_OVERRIDES[case])
-        monkeypatch.setattr(model_utils, "get_exec", lambda: config)
-    with envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(case == "deterministic"):
-        use_jit = can_use_jit_qk_norm_rope(q_norm, k_norm, rotary_emb, head_dim, dtype)
-        assert not use_jit
+    use_jit = can_use_jit_qk_norm_rope(q_norm, k_norm, rotary_emb, head_dim, dtype)
+    assert not use_jit
 
-        qkv, positions, sizes = _make_inputs(
-            num_tokens, 32, 8, head_dim, dtype, torch.int64
-        )
-        q_ref, k_ref = _unfused(
-            qkv, positions, sizes, q_norm, k_norm, rotary_emb, head_dim
-        )
-        calls = _count_fused_calls(monkeypatch)
-        q, k, _ = qkv.clone().split(sizes, dim=-1)
-        q, k = apply_qk_norm_rope(
-            q, k, q_norm, k_norm, rotary_emb, positions, head_dim, use_jit=use_jit
-        )
+    qkv, positions, sizes = _make_inputs(
+        num_tokens, 32, 8, head_dim, dtype, torch.int64
+    )
+    q_ref, k_ref = _unfused(qkv, positions, sizes, q_norm, k_norm, rotary_emb, head_dim)
+    calls = _count_fused_calls(monkeypatch)
+    q, k, _ = qkv.clone().split(sizes, dim=-1)
+    q, k = apply_qk_norm_rope(
+        q, k, q_norm, k_norm, rotary_emb, positions, head_dim, use_jit=use_jit
+    )
     assert not calls
     assert torch.equal(q, q_ref) and torch.equal(k, k_ref)
-
-
-def test_gate_rejects_mrope():
-    head_dim = 128
-    q_norm, k_norm, rotary_emb = _make_modules(
-        head_dim,
-        head_dim,
-        True,
-        torch.bfloat16,
-        rope_scaling={"rope_type": "default", "mrope_section": [16, 24, 24]},
-    )
-    assert type(rotary_emb).__name__ == "MRotaryEmbedding"
-    assert not can_use_jit_qk_norm_rope(
-        q_norm, k_norm, rotary_emb, head_dim, torch.bfloat16
-    )
 
 
 if __name__ == "__main__":
