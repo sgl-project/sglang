@@ -175,6 +175,52 @@ def test_benchmark(config_name, tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    ("scheduler", "server_options", "expected"),
+    [
+        (
+            {"cp_size": 1},
+            ["--tp-size", "2"],
+            ("ERROR", "scheduler.cp_size", "--attn-cp-size"),
+        ),
+        ({}, ["--dp-size", "2"], ("NotImplementedError", "--dp-size=2")),
+        (
+            {},
+            ["--tp-size", "4", "--dcp-size", "2"],
+            ("NotImplementedError", "--dcp-size=2"),
+        ),
+    ],
+    ids=["legacy-scheduler-cp", "tp1-dp", "tp4-dcp"],
+)
+def test_reject_parallel_options(
+    tmp_path, monkeypatch, scheduler, server_options, expected
+):
+    monkeypatch.delenv("SGLANG_SIMULATOR_CONFIG_PATH", raising=False)
+    config = tmp_path / "sim.json"
+    config.write_text(json.dumps({"scheduler": scheduler}))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "sglang_simulator.simulation.sglang.launch_server",
+            "--model-path",
+            str(ASSETS / "qwen3-8b"),
+            *server_options,
+            "--sim-config-path",
+            str(config),
+        ],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "SGLANG_USE_CPU_ENGINE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode != 0
+    assert any(
+        all(fragment in line for fragment in expected)
+        for line in result.stderr.splitlines()
+    )
+
+
 def test_timestamp_trace(tmp_path):
     runner = SGLangServingRunner(SIM_CONFIGS["replay"], tmp_path)
     try:

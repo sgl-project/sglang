@@ -23,8 +23,10 @@ class SGLangSimulationEngine(Engine):
         from sglang.srt.server_args import ServerArgs
 
         from sglang_simulator.compat import apply_simulator_server_args
+        from sglang_simulator.simulation.manager import ConfigManager
         from sglang_simulator.simulation.sglang.parallel import simulation_server_args
 
+        ConfigManager.load_config()
         fields = asdict(kwargs["server_args"]) if "server_args" in kwargs else kwargs
         apply_simulator_server_args(fields)
         super().__init__(server_args=simulation_server_args(ServerArgs(**fields)))

@@ -9,6 +9,7 @@ from sglang_simulator.compat import (
     is_cpu_engine_enabled,
     validate_launch_runtime,
 )
+from sglang_simulator.simulation.manager import ConfigManager
 from sglang_simulator.simulation.sglang.hook_bootstrap import (
     install_simulator_hooks,
     install_simulator_runtime_hooks,
@@ -81,6 +82,8 @@ if __name__ == "__main__":
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils import kill_process_tree
 
+    from sglang_simulator.simulation.sglang.parallel import simulation_server_args
+
     parser = argparse.ArgumentParser()
 
     g = parser.add_argument_group("sglang")
@@ -96,10 +99,6 @@ if __name__ == "__main__":
         argv = ConfigArgumentMerger(parser).merge_config_with_args(argv)
     raw_args = parser.parse_args(argv)
     apply_simulator_defaults(raw_args, argv)
-    apply_simulator_server_args(raw_args)
-    from sglang_simulator.simulation.sglang.parallel import simulation_server_args
-
-    server_args = simulation_server_args(ServerArgs.from_cli_args(raw_args))
     simulation_args = SimulationArgs.from_cli_args(raw_args)
 
     config_path = os.getenv("SGLANG_SIMULATOR_CONFIG_PATH")
@@ -107,6 +106,10 @@ if __name__ == "__main__":
         logger.info(f"Using config from {config_path}")
     elif simulation_args.sim_config_path:
         os.environ["SGLANG_SIMULATOR_CONFIG_PATH"] = simulation_args.sim_config_path
+
+    ConfigManager.load_config()
+    apply_simulator_server_args(raw_args)
+    server_args = simulation_server_args(ServerArgs.from_cli_args(raw_args))
 
     try:
         launch_server(

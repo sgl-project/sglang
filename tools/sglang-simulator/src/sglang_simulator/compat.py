@@ -36,6 +36,18 @@ def _sglang_version() -> str:
     return "source-checkout"
 
 
+def resolved_server_arg(server_args, name, default=None):
+    """Read the effective value of one native field without serializing ServerArgs."""
+    if callable(getattr(server_args, "resolved_dict", None)):
+        from sglang.srt.arg_groups.overrides import resolution_result
+
+        value = resolution_result(server_args, name)
+    else:
+        # Older releases resolve configuration in place on ServerArgs.
+        value = getattr(server_args, name, None)
+    return default if value is None else value
+
+
 def is_cpu_engine_enabled() -> bool:
     """Return whether CPU simulation mode is active via env var or sglang-cpu."""
     if os.getenv("SGLANG_USE_CPU_ENGINE") == "1":

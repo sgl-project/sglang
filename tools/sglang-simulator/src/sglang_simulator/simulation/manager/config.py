@@ -22,10 +22,42 @@ class ConfigManager:
     _ignore_cpu_overhead: Optional[bool] = None
 
     @classmethod
+    def load_config(cls) -> None:
+        with open(Envs.config_path()) as f:
+            config = json.load(f)
+        scheduler = config.get("scheduler", {})
+        native_sizes = (
+            "tp_size",
+            "ep_size",
+            "dp_size",
+            "attn_dp_size",
+            "pp_size",
+            "attn_cp_size",
+            "cp_size",
+            "dcp_size",
+            "moe_dp_size",
+        )
+        legacy = [name for name in native_sizes if name in scheduler]
+        if legacy:
+            options = dict.fromkeys(
+                "--attn-cp-size" if name == "cp_size" else "--" + name.replace("_", "-")
+                for name in legacy
+            )
+            message = (
+                f"Remove {', '.join('scheduler.' + name for name in legacy)} from "
+                f"the simulator config. Use native SGLang arguments "
+                f"{', '.join(options)} or the corresponding ServerArgs fields."
+            )
+            logger.error(message)
+            raise ValueError(message)
+        if cls._raw_config is not None:
+            cls.reset_config_cache()
+        cls._raw_config = config
+
+    @classmethod
     def _get_raw_config(cls) -> dict:
         if cls._raw_config is None:
-            with open(Envs.config_path()) as f:
-                cls._raw_config = json.load(f)
+            cls.load_config()
         return cls._raw_config
 
     @classmethod
@@ -113,19 +145,10 @@ class ConfigManager:
 
     @classmethod
     def set_scheduler_config(cls, config: SchedulerConfig):
-        # Preserve predictor-only legacy topology when the engine uses defaults.
         external_config = cls._get_raw_config().get("scheduler", {})
-        topology = ("tp_size", "dp_size", "ep_size", "pp_size", "cp_size")
-        legacy_topology = all(getattr(config, field) == 1 for field in topology)
-        if legacy_topology and external_config.get("dp_size") is not None:
-            config.attention_dp_width = external_config["dp_size"]
         for field_name in [
-            *(topology if legacy_topology else ()),
-            "cp_style",
             "backend_name",
             "backend_version",
-            "kv_bytes_per_token_per_gpu",
-            "hicache_ratio",
             "moe_quant_mode_override",
             "fmha_quant_mode_override",
             "comm_quant_mode_override",
@@ -142,25 +165,6 @@ class ConfigManager:
         cls._scheduler_config = config
 
     @classmethod
-    def get_pd_kv_bytes_per_token(cls, kv_args, runtime_pp_size: int) -> float:
-        model = cls._model_info
-        scheduler_config = cls._scheduler_config
-        if model.is_dsv4():
-            bytes_per_token = sum(kv_args.kv_item_lens) / kv_args.page_size
-            # Native PP registers only its stage. A predictor-only PP setting
-            # models a stage on a runtime that registered the entire model.
-            if runtime_pp_size == 1:
-                bytes_per_token /= scheduler_config.pp_size
-            return bytes_per_token
-        layers = model.num_hidden_layers // scheduler_config.pp_size
-        if model.is_mla():
-            elements = model.kv_lora_rank + model.qk_rope_head_dim
-        else:
-            heads = max(model.num_key_value_heads // scheduler_config.tp_size, 1)
-            elements = heads * model.head_dim * 2
-        return layers * elements * scheduler_config.kv_cache_data_type.bytes
-
-    @classmethod
     def get_scheduler_config(cls):
         return cls._scheduler_config
 
@@ -173,22 +177,6 @@ class ConfigManager:
                 os.path.expandvars(os.path.expanduser(profiles))
             )
         return config
-
-    @classmethod
-    def _parse_server_args(cls, server_args: dict, backend: str) -> SchedulerConfig:
-        if backend == "sglang":
-            return SchedulerConfig(
-                tp_size=server_args.get("tp_size", 1),
-                ep_size=server_args.get("ep_size", 1),
-                dp_size=server_args.get("dp_size", 1),
-                pp_size=server_args.get("pp_size", 1),
-                cp_size=server_args.get("attn_cp_size", 1),
-                cp_style=server_args.get("cp_style", "none"),
-                mem_fraction_static=server_args.get("mem_fraction_static"),
-                backend_name="sglang",
-            )
-        else:
-            raise RuntimeError(f"Unsupported backend[{backend}] server args parser.")
 
     @staticmethod
     def select_ml_database_path(

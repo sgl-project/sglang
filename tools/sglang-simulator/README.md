@@ -244,12 +244,6 @@ A simulator configuration has three sections:
     "database_path": "/absolute/path/to/replay_table.json"
   },
   "scheduler": {
-    "tp_size": 4,
-    "ep_size": 4,
-    "dp_size": 1,
-    "pp_size": 1,
-    "cp_size": 1,
-    "cp_style": "none",
     "data_type": "BF16",
     "kv_cache_data_type": "BF16",
     "backend_name": "sglang"
@@ -259,9 +253,14 @@ A simulator configuration has three sections:
 
 - `platform` describes the simulated accelerator and storage bandwidth.
 - `predictor` selects forward-latency prediction.
-- `scheduler` supplies predictor backend metadata and legacy modeled
-  topology. A nontrivial engine topology takes precedence over the legacy
-  parallel fields. Prefer deployment arguments when sizing native pools.
+- `scheduler` supplies predictor backend metadata and simulator timing options.
+  Set TP and EP through the native SGLang options `--tp-size` and `--ep-size`.
+  The simulator rejects parallel sizes in this JSON section, including the old
+  `cp_size`. It supports single-node, single-replica TP/EP. Enabling PP, DP
+  (including attention DP, MoE DP and DWDP), context parallelism, or multi-node
+  execution raises an error at startup.
+  The ML regressor uses batch features. Select a bundle trained for the
+  deployment topology when changing these widths.
 
 ### Prefix-cache accuracy
 
@@ -269,7 +268,8 @@ The native memory planner estimates KV capacity from the target accelerator's
 HBM capacity, rank-local model storage, and MoE expert location maps. To compare
 eviction and host-cache hits with a deployment, read `max_total_num_tokens`
 from its `/server_info`, pass that value to the simulator's `--max-total-tokens`,
-and verify that the simulator reports the same capacity.
+and verify that the simulator reports the same capacity. Set the host-to-device
+cache size ratio with the native `--hicache-ratio` option.
 
 Supported predictors:
 

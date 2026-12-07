@@ -291,9 +291,7 @@ class C_SchedulerHook(BaseHook):
                 kv_args = self.disagg_prefill_bootstrap_queue.kv_manager.kv_args
                 C_SchedulerHook.KV_LAYOUT = {
                     "page_size": kv_args.page_size,
-                    "bytes_per_token": ConfigManager.get_pd_kv_bytes_per_token(
-                        kv_args, self.server_args.pp_size
-                    ),
+                    "bytes_per_token": sum(kv_args.kv_item_lens) / kv_args.page_size,
                     "chunked_prefill_size": self.chunked_prefill_size,
                 }
 
