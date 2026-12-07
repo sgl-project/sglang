@@ -73,7 +73,22 @@ sglang serve lerobot/pi05_libero_base \
 
 These registered LeRobot checkpoints dispatch to the native `multimodal_gen` Pi0.5 pipeline automatically. The `--pipeline` / `--pipeline-class-name` flag is only an advanced override for local or private checkpoints that cannot be resolved from the model registry. Pi0.5 serving does not start a second SRT LLM serving engine.
 
-### 3.1 Action Request Schema
+### 3.1 Serving Several Robots
+
+When several robots share one GPU, let concurrent requests run together:
+
+```bash Command
+sglang serve lerobot/pi05_base \
+  --model-type diffusion \
+  --batching-max-size 8 \
+  --batching-delay-ms 0 \
+  --host 127.0.0.1 \
+  --port 30000
+```
+
+Requests that arrive while the GPU is busy share one prefix pass and one action denoise. Each request keeps its own prompt length, and the denoise replays one CUDA graph per batch size. On one RTX 5090 serving four robots that each send an observation every 180 ms (3 cameras, 10 steps), the median response latency was 135-151 ms with these flags, against 211 ms when grouped batches denoised with padded prefixes. Grouped actions are not bit-identical to single-request actions; a lone request still takes the single-request path.
+
+### 3.2 Action Request Schema
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -397,7 +412,7 @@ For OpenPI websocket clients, include equivalent `enable_prefix_cache` and `enab
 
 ### 6.4 Deployment Choices
 
-- Keep batch size to one control stream unless grouped robot streams are explicitly validated. More concurrent observations increase activation and PrefixContext residency.
+- Grouping robots (section 3.1) raises throughput but adds the other requests' prefix time to each request's latency, and more concurrent observations increase activation and PrefixContext residency.
 - Keep `materialize_dtype` at the default `bf16`. `fp32` is useful only for debugging numerical issues and will increase memory and latency.
 - Use split prefix/action only when you have multiple GPUs and have validated the robot control latency on that topology. On two GPUs with `--sp-degree 2 --ulysses-degree 2`, the action horizon can be sequence-sharded while the prefix root still computes and broadcasts `PrefixContext`. A single 16GB-class GPU should try the default bf16 config first.
 - Reducing `num_inference_steps` lowers latency but is not a pure memory fix and can change policy behavior. Validate closed-loop task success before using fewer than the checkpoint default.

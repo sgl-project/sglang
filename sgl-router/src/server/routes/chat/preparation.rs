@@ -5,7 +5,7 @@
 //! chat completions, completions, the native `/generate` endpoint, embeddings,
 //! classify and rerank.
 
-use super::pd_metadata::PrefillMetadata;
+use super::pd_metadata::{Layout, PrefillMetadata};
 use crate::config::{ConflictPolicy, ModelConfig, ParamSpec, SamplingField, SamplingOverrides};
 use crate::discovery::ModelId;
 pub(super) use crate::proxy::grpc::BootstrapFields;
@@ -300,6 +300,7 @@ impl Preprocessor {
         headers: &HeaderMap,
         mut body: Bytes,
         needs_request_tokens: bool,
+        strict_lowering: bool,
     ) -> Result<PreparedRequest, ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
@@ -327,6 +328,9 @@ impl Preprocessor {
             });
         self.metrics
             .record_openai_route(&model.0, lowered.as_ref().err().copied());
+        if let (true, Err(reason)) = (strict_lowering, &lowered) {
+            return Err(ApiError::OpenAiLowering(reason));
+        }
         if let Ok((mut generate, responder)) = lowered {
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.
@@ -395,7 +399,11 @@ impl Preprocessor {
             prefill_metadata: PrefillMetadata {
                 routed_experts_start: merges_routed_experts
                     .then(|| fields.routed_experts_start_len.unwrap_or(0)),
-                openai: true,
+                layout: if path == CHAT_PATH && fields.return_meta_info {
+                    Layout::OPENAI_META_INFO
+                } else {
+                    Layout::OPENAI
+                },
                 ..PrefillMetadata::default()
             },
         })
@@ -418,7 +426,7 @@ impl Preprocessor {
             request.prefill_metadata = PrefillMetadata {
                 input_logprobs: input_logprobs && !request.fans_out,
                 routed_experts_start,
-                openai: false,
+                layout: Layout::NATIVE,
             };
         }
         Ok(request)
@@ -700,7 +708,7 @@ impl PreparedRequest {
 
     pub(super) fn engine_rid(&self) -> Option<String> {
         // Caller IDs are unsafe for prefix aborts; fan-out regenerates IDs.
-        // PD shares the minted ID, but only decode arms abort-on-drop.
+        // PD shares the minted ID; prefill and decode both arm abort-on-drop.
         if self.caller_set_rid || self.fans_out {
             return None;
         }
@@ -848,6 +856,8 @@ pub(super) struct RoutingFields {
     routed_experts_start_len: Option<i64>,
     /// The engine may still coerce a value serde cannot read as an integer.
     routed_experts_start_unusable: bool,
+    /// Chat only: the engine moves the tensor into `choices[].meta_info`.
+    return_meta_info: bool,
 }
 
 impl RoutingFields {
@@ -1003,6 +1013,7 @@ enum RequestKey {
     Messages,
     ReturnRoutedExperts,
     RoutedExpertsStartLen,
+    ReturnMetaInfo,
     Other,
 }
 
@@ -1027,6 +1038,7 @@ impl<'de> Deserialize<'de> for RequestKey {
                     "messages" => RequestKey::Messages,
                     "return_routed_experts" => RequestKey::ReturnRoutedExperts,
                     "routed_experts_start_len" => RequestKey::RoutedExpertsStartLen,
+                    "return_meta_info" => RequestKey::ReturnMetaInfo,
                     other => match SamplingField::from_wire_name(other) {
                         Some(field) => RequestKey::Sampling(field),
                         None => RequestKey::Other,
@@ -1102,6 +1114,9 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                     let start = routed_experts_start_len(&map.next_value()?);
                     fields.routed_experts_start_unusable = start.is_none();
                     fields.routed_experts_start_len = start;
+                }
+                RequestKey::ReturnMetaInfo => {
+                    fields.return_meta_info = map.next_value::<Value>()? == true;
                 }
                 RequestKey::Other => {
                     // Validate unrelated JSON without retaining its contents.
