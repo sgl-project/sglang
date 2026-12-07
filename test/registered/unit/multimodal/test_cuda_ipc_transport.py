@@ -323,7 +323,7 @@ class TestCudaIpcTransport(CustomTestCase):
                 torch.cuda._sleep(200_000_000)
                 proxy = pool.wrap_tensor(source, use_pool_handle_cache=True)
 
-            # The tokenizer copies in asyncio.to_thread; a new thread has no CUDA context.
+            # The tokenizer copies in an executor thread, which has no CUDA context.
             with ThreadPoolExecutor(max_workers=1) as executor:
                 host = executor.submit(pool.move_proxy_to_host, proxy).result()
 

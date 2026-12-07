@@ -6,6 +6,7 @@ import resource
 import sys
 import threading
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -436,6 +437,51 @@ def test_parallel_cuda_ipc_cancel_after_warmup(
             receiver.close(linger=0)
             stalled.close(linger=0)
             context.destroy(linger=0)
+
+    asyncio.run(run())
+
+
+class _RecordingExecutor(ThreadPoolExecutor):
+    def __init__(self):
+        super().__init__(max_workers=1)
+        self.submitted = asyncio.Event()
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = super().submit(fn, *args, **kwargs)
+        self.submitted.set()
+        return future
+
+
+def test_parallel_cuda_ipc_cancel_before_host_copy_starts(_cuda_ipc_pool):
+    """An n>1 request cancelled while its host copy still waits for a worker
+    thread must not keep its CUDA IPC lease: the copy runs and returns it."""
+
+    async def run():
+        pool = _cuda_ipc_pool
+        proxy = _publish_cuda_ipc_proxy(pool, torch.arange(16, dtype=torch.float32))
+        manager, obj, states = _parallel_request(pool, proxy, n=2)
+        loop = asyncio.get_running_loop()
+        executor = _RecordingExecutor()
+        loop.set_default_executor(executor)
+        release = threading.Event()
+        busy = loop.run_in_executor(None, release.wait)
+        executor.submitted.clear()
+        generator = manager._handle_batch_request(obj, None, states)
+        task = asyncio.create_task(anext(generator))
+        try:
+            await executor.submitted.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            await busy
+            # One worker runs jobs in order, so the host copy has finished.
+            await loop.run_in_executor(None, lambda: None)
+            pool._pool._recycle_ready_leases_locked()
+            assert pool.active_lease_count == 0
+        finally:
+            release.set()
+            await generator.aclose()
 
     asyncio.run(run())
 

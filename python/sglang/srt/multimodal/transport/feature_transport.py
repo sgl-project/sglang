@@ -1,6 +1,7 @@
 """How preprocessed multimodal features reach the scheduler."""
 
 import asyncio
+import functools
 from typing import Iterable, List, Optional
 
 import torch
@@ -138,7 +139,12 @@ async def move_cuda_ipc_features_to_host(
         if isinstance(value, CudaIpcTensorTransportProxy)
     ]
     if updates:
-        await asyncio.to_thread(_move_proxies_to_host, pool=pool, updates=updates)
+        # Only this job returns the leases; a cancelled caller must not drop it
+        # from the executor queue before a worker starts it.
+        future = asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(_move_proxies_to_host, pool=pool, updates=updates)
+        )
+        await asyncio.shield(future)
 
 
 def _move_proxies_to_host(*, pool: MmItemMemoryPool, updates) -> None:
