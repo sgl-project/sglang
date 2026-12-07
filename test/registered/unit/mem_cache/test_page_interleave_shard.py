@@ -892,6 +892,7 @@ class _GraftReq:
         self.output_ids = array("q", [])
         self.kv = ReqKvInfo(req_pool_idx=req_pool_idx)
         self.extra_key = None
+        self.bidir_prefix_len = -1
         self.cache_salt = None
         self.media_prefix_identity = None
         self._user_cache_salt = None

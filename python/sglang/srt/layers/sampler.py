@@ -31,6 +31,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.utils.device import (
     is_cuda,
@@ -69,7 +70,7 @@ elif is_musa() or is_xpu():
     )
 
 _is_hip = is_hip()
-_use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
+_use_aiter = use_aiter()
 if _use_aiter:
     from aiter import greedy_sample as _aiter_greedy_sample
 
