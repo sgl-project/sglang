@@ -554,6 +554,24 @@ def test_whitespace_after_a_call_streams_in_linear_time():
     assert _seconds(stream(80_000)) < 8 * _seconds(stream(20_000))
 
 
+def test_long_argument_streams_in_linear_time_with_small_chunks():
+    """A value arriving in fixed small chunks is appended and scanned once,
+    not copied and rescanned with every chunk."""
+
+    def stream(size: int):
+        def run():
+            parser = FunctionCallParser(TOOLS, "qwen4")
+            text = _call("test_fn", s="a" * size)
+            for offset in range(0, len(text), 32):
+                parser.parse_stream_chunk(text[offset : offset + 32])
+            parser.parse_stream_end()
+
+        return run
+
+    stream(16_000)()
+    assert _seconds(stream(1_048_576)) < 8 * _seconds(stream(262_144))
+
+
 @pytest.mark.parametrize(
     "text",
     [

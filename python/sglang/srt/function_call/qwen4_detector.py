@@ -502,9 +502,10 @@ class _ArgumentStreamer:
         # of its line separators are in the stream.
         self._open_key: Optional[str] = None
         self._separators = 0
-        # The line no newline has ended yet; whether it is known to be value
-        # text, and how much of it is already streamed.
-        self._line = ""
+        # The line no newline has ended yet, in the pieces it arrived in;
+        # whether it is known to be value text, and how much is streamed.
+        self._line_parts: list[str] = []
+        self._line_held = ""
         self._line_is_value = False
         self._line_sent = 0
         self._seen: set[str] = set()
@@ -514,22 +515,31 @@ class _ArgumentStreamer:
         """Read the next piece of the call's body."""
         if self._stopped or not text:
             return
-        data = self._line + text
         start = 0
         while True:
-            newline = data.find("\n", start)
+            newline = text.find("\n", start)
             if newline < 0:
-                self._line = data[start:]
-                break
-            line = data[start:newline]
+                tail = text[start:]
+                if tail:
+                    at_line_start = not self._line_parts
+                    self._line_parts.append(tail)
+                else:
+                    at_line_start = False
+                self._stream_partial_line(tail, at_line_start)
+                return
+            line = text[start:newline]
+            if self._line_parts:
+                line = "".join(self._line_parts) + line
+            self._line_parts = []
+            self._line_held = ""
             if line.endswith("\r"):
                 line = line[:-1]
             self._accept(line)
             if self._stopped:
-                self._line = ""
+                self._line_parts = []
+                self._line_held = ""
                 return
             start = newline + 1
-        self._stream_partial_line()
 
     @property
     def closed_count(self) -> int:
@@ -591,23 +601,25 @@ class _ArgumentStreamer:
         else:
             self._lines.append(line)
 
-    def _stream_partial_line(self) -> None:
+    def _stream_partial_line(self, tail: str, at_line_start: bool) -> None:
         """Stream the part of the last line that can no longer change."""
         if self._stopped or self._key is None or not self._streamable:
             return
-        line = self._line
+        segment = self._line_held + tail
         # A trailing carriage return may be the first half of a CRLF.
-        end = len(line) - 1 if line.endswith("\r") else len(line)
+        end = len(segment) - 1 if segment.endswith("\r") else len(segment)
         if self._line_is_value:
-            self._emit(line[self._line_sent : end])
-            self._line_sent = max(self._line_sent, end)
+            self._emit(segment[:end])
+            self._line_sent += end
+            self._line_held = segment[end:]
             return
-        if not line or line[0] == "<":
+        if not at_line_start or not segment or segment[0] == "<":
             return
         # A line that does not start with '<' is value text under every reading.
         self._start_value_line()
-        self._emit(line[:end])
+        self._emit(segment[:end])
         self._line_sent = end
+        self._line_held = segment[end:]
 
     def _start_value_line(self) -> None:
         """Open the value entry and its separators, so a line can stream."""
