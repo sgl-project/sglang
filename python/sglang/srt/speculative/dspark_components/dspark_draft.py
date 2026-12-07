@@ -685,13 +685,11 @@ class DraftBlockProposer:
 
         direct_bufs = verify_window.direct_draft_bufs
         if direct_bufs is not None:
-            (
-                draft_block_ids,
-                draft_positions,
-                draft_cache_loc,
-                draft_seq_lens,
-                draft_req_pool_indices,
-            ) = direct_bufs
+            draft_block_ids = direct_bufs.input_ids_2d
+            draft_positions = direct_bufs.positions
+            draft_cache_loc = direct_bufs.out_cache_loc
+            draft_seq_lens = direct_bufs.seq_lens
+            draft_req_pool_indices = direct_bufs.req_pool_indices
         else:
             draft_block_ids = self.draft_block_ids_view(
                 bs=bs, device=prefix_lens.device
@@ -742,10 +740,12 @@ class DraftBlockProposer:
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
         if direct_bufs is not None:
-            draft_forward_batch.iteration_ids = verify_window.iteration_ids
-            draft_forward_batch.iteration_cols = slice(0, query_token_num)
-            draft_forward_batch.out_cache_loc_virtual = None
-            draft_forward_batch.out_cache_loc_is_physical = True
+            verify_window.iteration_ids.bind_slots(
+                draft_forward_batch,
+                self.draft_model_runner.runner_ids,
+                cols=slice(0, query_token_num),
+                slots=direct_bufs.out_cache_loc,
+            )
         else:
             verify_window.iteration_ids.bind(
                 draft_forward_batch,

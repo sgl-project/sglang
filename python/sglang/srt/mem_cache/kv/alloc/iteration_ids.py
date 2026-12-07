@@ -164,6 +164,26 @@ class IterationIds:
         batch.out_cache_loc = slots
         batch.out_cache_loc_virtual = None
 
+    def bind_slots(
+        self,
+        batch,
+        reader: RunnerIds,
+        *,
+        cols: Optional[Cols] = None,
+        slots: torch.Tensor,
+    ):
+        """`bind` with caller-staged full-attention write ids ``slots``, without
+        re-gathering ``cols``."""
+        batch.iteration_ids = self
+        batch.iteration_cols = cols
+        batch.out_cache_loc = slots
+        batch.out_cache_loc_virtual = (
+            self.virtual_write_ids(cols=cols)
+            if self.is_translated_for(reader)
+            else None
+        )
+        batch.out_cache_loc_is_physical = slots is not None
+
     def write_ids(
         self,
         reader: RunnerIds,

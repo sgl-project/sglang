@@ -1,5 +1,6 @@
 import logging
 from contextlib import nullcontext
+from functools import cached_property
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
@@ -75,6 +76,7 @@ from sglang.srt.speculative.dspark_components.dspark_observability import (
     InfoSegment,
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import (
+    DirectDraftInputs,
     DSparkVerifyPlanner,
     alloc_verify_window,
     dp_global_verify_tier_num_tokens,
@@ -1039,6 +1041,55 @@ class DSparkWorkerV2(BaseSpecWorker):
             after=self._verify_inputs_ready,
         )
 
+    @cached_property
+    def _direct_draft_supported(self) -> bool:
+        draft_runner = self.draft_model_runner.decode_cuda_graph_runner
+        if (
+            not self._prepare_inputs_once
+            or not isinstance(draft_runner, DecodeCudaGraphRunner)
+            or self._mask_token_id < 0
+        ):
+            return False
+        draft_ids = self.draft_model_runner.runner_ids
+        target_ids = self.model_runner.runner_ids
+        draft_full = draft_ids.space(IdSpaceKind.FULL)
+        target_full = target_ids.space(IdSpaceKind.FULL)
+        return (
+            draft_full is not None
+            and draft_full.write is None
+            and target_full is not None
+            and target_full.write is None
+            and not draft_ids.reads_are_translated
+            and not target_ids.reads_are_translated
+            and not draft_ids.is_translating
+            and not target_ids.is_translating
+        )
+
+    def _direct_draft_inputs(
+        self, batch: ScheduleBatch, bs: int, prefix_lens: torch.Tensor
+    ) -> Optional[DirectDraftInputs]:
+        if not self._direct_draft_supported:
+            return None
+        draft_runner = self.draft_model_runner.decode_cuda_graph_runner
+        draft_nt = bs * self.query_token_num
+        buffers = draft_runner.buffers
+        if (
+            not (batch.can_run_decode_cuda_graph or not draft_runner.require_mlp_sync)
+            or bs > draft_runner.max_bs
+            or draft_nt > buffers.input_ids.numel()
+            or buffers.seq_lens.dtype != prefix_lens.dtype
+            or buffers.req_pool_indices.dtype != batch.req_pool_indices.dtype
+        ):
+            return None
+        return DirectDraftInputs(
+            input_ids_2d=buffers.input_ids[:draft_nt].view(bs, self.query_token_num),
+            positions=buffers.positions[:draft_nt],
+            out_cache_loc=buffers.out_cache_loc[:draft_nt],
+            seq_lens=buffers.seq_lens[:bs],
+            req_pool_indices=buffers.req_pool_indices[:bs],
+            mask_token_id=int(self._mask_token_id),
+        )
+
     def _forward_decode(
         self,
         batch: ScheduleBatch,
@@ -1094,47 +1145,16 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._observers.begin_step()
 
         target_model = self.target_worker.model_runner.model
-        draft_runner = self.draft_model_runner.decode_cuda_graph_runner
-        draft_nt = bs * self.query_token_num
-        draft_full = self.draft_model_runner.runner_ids.space(IdSpaceKind.FULL)
-        target_full = self.model_runner.runner_ids.space(IdSpaceKind.FULL)
-        direct_draft = None
-        if (
-            self._prepare_inputs_once
-            and isinstance(draft_runner, DecodeCudaGraphRunner)
-            and (batch.can_run_decode_cuda_graph or not draft_runner.require_mlp_sync)
-            and bs <= draft_runner.max_bs
-            and draft_nt <= draft_runner.buffers.input_ids.numel()
-            and self._mask_token_id >= 0
-            and draft_runner.buffers.seq_lens.dtype == prefix_lens.dtype
-            and draft_runner.buffers.req_pool_indices.dtype
-            == batch.req_pool_indices.dtype
-            and draft_full is not None
-            and draft_full.write is None
-            and target_full is not None
-            and target_full.write is None
-            and not self.draft_model_runner.runner_ids.reads_are_translated
-            and not self.model_runner.runner_ids.reads_are_translated
-            and not self.draft_model_runner.runner_ids.is_translating
-            and not self.model_runner.runner_ids.is_translating
-        ):
-            anchor_ids = draft_runner.buffers.input_ids[:draft_nt].view(
-                bs, self.query_token_num
-            )
-            direct_draft = (
-                anchor_ids,
-                draft_runner.buffers.positions[:draft_nt],
-                draft_runner.buffers.out_cache_loc[:draft_nt],
-                draft_runner.buffers.seq_lens[:bs],
-                draft_runner.buffers.req_pool_indices[:bs],
-                int(self._mask_token_id),
-            )
-        else:
-            anchor_ids = (
+        direct_draft = self._direct_draft_inputs(batch, bs, prefix_lens)
+        anchor_ids = (
+            direct_draft.input_ids_2d
+            if direct_draft is not None
+            else (
                 self._proposer.draft_block_ids_view(bs=bs, device=prefix_lens.device)
                 if self._prepare_inputs_once
                 else None
             )
+        )
         window_seq_lens_cpu = (
             batch.seq_lens_cpu
             if batch.seq_lens_cpu is not None

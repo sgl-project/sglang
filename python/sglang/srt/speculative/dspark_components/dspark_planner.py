@@ -57,6 +57,15 @@ logger = logging.getLogger(__name__)
 _VERIFY_LEN_BUDGET = Invariant("dspark.verify_len_budget", Bucket.GUARD, IsTrue())
 
 
+class DirectDraftInputs(msgspec.Struct, frozen=True):
+    input_ids_2d: torch.Tensor
+    positions: torch.Tensor
+    out_cache_loc: torch.Tensor
+    seq_lens: torch.Tensor
+    req_pool_indices: torch.Tensor
+    mask_token_id: int
+
+
 class VerifyWindow(msgspec.Struct, frozen=True):
     positions_2d: torch.Tensor
     verify_cache_loc: torch.Tensor
@@ -64,9 +73,8 @@ class VerifyWindow(msgspec.Struct, frozen=True):
     # The iteration's plan of `verify_cache_loc`: the draft block, the verify
     # and the target-hidden KV writes all take their ids from it.
     iteration_ids: IterationIds
-    # Optional (input_ids_2d, positions, out_cache_loc, seq_lens, req_pool_indices)
-    # written directly into draft_runner's static graph buffers.
-    direct_draft_bufs: Optional[tuple] = None
+    # Optional draft inputs written directly into draft_runner's static graph buffers.
+    direct_draft_bufs: Optional[DirectDraftInputs] = None
 
 
 class VerifyTierResolution(msgspec.Struct, frozen=True):
@@ -889,7 +897,7 @@ def alloc_verify_window(
     seq_lens_cpu: Optional[torch.Tensor],
     bonus: Optional[torch.Tensor] = None,
     anchor_ids: Optional[torch.Tensor] = None,
-    direct_draft: Optional[tuple] = None,
+    direct_draft: Optional[DirectDraftInputs] = None,
 ) -> VerifyWindow:
     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
     plan's read table. ``anchor_ids``, when given, gets ``bonus`` in column 0
@@ -903,12 +911,12 @@ def alloc_verify_window(
         )
     direct_kw = (
         {
-            "draft_q_len": direct_draft[0].shape[1],
-            "draft_positions_out": direct_draft[1],
-            "draft_cache_loc_out": direct_draft[2],
-            "draft_seq_lens_out": direct_draft[3],
-            "draft_req_pool_out": direct_draft[4],
-            "draft_mask_token_id": direct_draft[5],
+            "draft_q_len": direct_draft.input_ids_2d.shape[1],
+            "draft_positions_out": direct_draft.positions,
+            "draft_cache_loc_out": direct_draft.out_cache_loc,
+            "draft_seq_lens_out": direct_draft.seq_lens,
+            "draft_req_pool_out": direct_draft.req_pool_indices,
+            "draft_mask_token_id": direct_draft.mask_token_id,
         }
         if direct_draft is not None
         else {}
@@ -931,7 +939,7 @@ def alloc_verify_window(
         verify_cache_loc=verify_cache_loc,
         verify_cache_loc_2d=verify_cache_loc.view(bs, verify_w),
         iteration_ids=plan,
-        direct_draft_bufs=direct_draft[:5] if direct_draft is not None else None,
+        direct_draft_bufs=direct_draft,
     )
 
 
