@@ -2581,6 +2581,15 @@ class TestContextParallelServerArgs(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "--cp-strategy"):
             handle_context_parallelism(server_args)
 
+    def test_ep_size_must_fit_tp_size_without_moe_dp(self):
+        # With the default moe_dp_size=1 these used to pass validation and
+        # then crash rank derivation with ZeroDivisionError.
+        for ep_size in (0, 2):
+            with self.subTest(ep_size=ep_size):
+                server_args = self._new_cp_args(tp_size=1, ep_size=ep_size)
+                with self.assertRaisesRegex(AssertionError, "ep_size"):
+                    handle_context_parallelism(server_args)
+
     @override_platform(is_hip=False, is_npu=False)
     def test_deepseek_v32_prefill_cp_rejects_zigzag(self):
         server_args = self._new_cp_args(
