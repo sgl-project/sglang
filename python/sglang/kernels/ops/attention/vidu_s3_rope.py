@@ -272,11 +272,13 @@ def apply_rotary(
     fused: bool = False,
     low_precision: bool = False,
     output_dtype: torch.dtype | None = None,
+    out: Tensor | None = None,
 ) -> Tensor:
     """Rotate [T,H,D] or [B,H,T,D], retaining arbitrary input strides and tail channels.
 
     Segment rotations set low_precision=True: both products and their sum round
-    to the input dtype. Fused spatial rotations use FP32 fma instead.
+    to the input dtype. Fused spatial rotations use FP32 fma instead. ``out``
+    must be a contiguous tensor shaped like ``x``.
     """
     if not x.is_cuda or x.ndim not in (3, 4):
         raise ValueError("RoPE requires a CUDA tensor shaped [T,H,D] or [B,H,T,D]")
@@ -294,7 +296,18 @@ def apply_rotary(
         )
     if cosine.device != x.device or sine.device != x.device:
         raise ValueError("RoPE tables and input must share a device")
-    output = torch.empty(x.shape, device=x.device, dtype=output_dtype or x.dtype)
+    dtype = output_dtype or x.dtype
+    if out is None:
+        output = torch.empty(x.shape, device=x.device, dtype=dtype)
+    elif (
+        out.shape != x.shape
+        or out.dtype != dtype
+        or out.device != x.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("RoPE output must be contiguous and match the input shape")
+    else:
+        output = out
     if x.numel():
         with torch.cuda.device(x.device):
             rotate[(triton.cdiv(x.numel(), 256),)](

@@ -8,26 +8,44 @@ import torch
 from torch import Tensor, nn
 
 
-def hold_int8_weights_in_bf16(model: nn.Module, device: torch.device) -> None:
-    """On SM103, keep every Int8Linear weight's INT8 values in BF16.
+def prepare_int8_weights(model: nn.Module, device: torch.device) -> None:
+    """Store every Int8Linear in the layout this GPU's kernel reads fastest.
 
-    BF16 represents -127..127 exactly, and the BF16 kernel returns the same
-    bits as the INT8 kernel. It costs one extra byte per weight.
+    On SM103 the weights' INT8 values are held in BF16, which represents
+    -127..127 exactly; the BF16 kernel returns the same bits as the INT8 kernel
+    and costs one extra byte per weight. On SM12x the weight scales are stored
+    group-major, with the same values and shape, and each single-GPU gated MLP
+    fuses FC1, SwiGLU and FC2's activation quantization (``interleave_fc1``).
     """
-    from sglang.kernels.ops.gemm.vidu_s3_int8 import exact_bf16_supported
+    from sglang.kernels.ops.gemm.vidu_s3_int8 import (
+        exact_bf16_supported,
+        scales_by_group_supported,
+    )
 
-    if not exact_bf16_supported(device):
-        return
+    bf16 = exact_bf16_supported(device)
+    by_group = scales_by_group_supported(device)
     for module in model.modules():
-        if isinstance(module, Int8Linear) and module.weight.dtype == torch.int8:
+        if not isinstance(module, Int8Linear):
+            continue
+        if bf16 and module.weight.dtype == torch.int8:
             module.weight = module.weight.to(torch.bfloat16)
+        if by_group:
+            module.weight_scale = module.weight_scale.T.contiguous().T
+    if by_group:
+        from .layers import GatedMLP
+
+        for module in model.modules():
+            if isinstance(module, GatedMLP) and isinstance(
+                module.linear_fc1, Int8Linear
+            ):
+                module.interleave_fc1()
 
 
 class Int8Linear(nn.Module):
     """Groupwise W8A8 with [out_features, in_features / group_size] FP32 scales.
 
     ``weight`` holds INT8 values, stored as INT8 or, after
-    ``hold_int8_weights_in_bf16``, as BF16.
+    ``prepare_int8_weights``, as BF16.
     """
 
     def __init__(

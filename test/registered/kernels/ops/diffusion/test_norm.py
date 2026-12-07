@@ -1125,5 +1125,71 @@ def test_moss_image_norm_epilogue_guards(epilogue):
     )
 
 
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+@pytest.mark.parametrize("rows", [1, 27, 4113])
+def test_rms_norm_scale_bitexact(rows):
+    from sglang.kernels.ops.diffusion.norm.rms_norm_scale_bitexact import (
+        rms_norm_scale_bitexact,
+    )
+
+    # Wide exponents, a zero row and overflowing squares stress the sum order.
+    x = torch.randn(rows, 4096, device=DEVICE, dtype=torch.bfloat16)
+    powers = torch.randint(-24, 25, x.shape, device=DEVICE)
+    x.copy_(torch.ldexp(x.float(), powers))
+    x[0, :3] = torch.tensor([1e30, -1e-30, 0.0])
+    if rows > 1:
+        x[-1] = 0
+    scale = (1 + torch.randn(4096, device=DEVICE)).bfloat16()
+    residual = torch.randn_like(x)
+    delta = F.rms_norm(x.float(), (4096,), None, eps=1e-6).to(x.dtype) * scale
+    for skip in (None, residual):
+        expected = delta if skip is None else skip + delta
+        actual = rms_norm_scale_bitexact(x, scale, skip)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+def test_rms_norm_scale_rejects_unsupported_layouts():
+    from sglang.kernels.ops.diffusion.norm.rms_norm_scale_bitexact import (
+        can_use_rms_norm_scale,
+    )
+
+    x = torch.zeros(17, 4096, dtype=torch.bfloat16, device=DEVICE)
+    scale = torch.ones(4096, dtype=torch.bfloat16, device=DEVICE)
+    assert can_use_rms_norm_scale(x, scale, x)
+    for inputs in (
+        (x[:, ::2], scale[::2]),
+        (x, scale.float()),
+        (x, scale.expand(2, 4096)),
+        (x.t().contiguous().t(), scale),
+        (x, scale, x.float()),
+    ):
+        assert not can_use_rms_norm_scale(*inputs)
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+@pytest.mark.parametrize("tokens", [1, 7, 4113])
+def test_qkv_head_rmsnorm_bitexact(tokens):
+    from sglang.kernels.ops.diffusion.norm.qkv_head_rmsnorm_bitexact import (
+        qkv_head_rmsnorm_bitexact,
+    )
+
+    qkv = torch.randn(tokens, 32, 3, 128, device=DEVICE, dtype=torch.bfloat16)
+    powers = torch.randint(-20, 21, qkv.shape, device=DEVICE)
+    qkv.copy_(torch.ldexp(qkv.float(), powers))
+    qkv[0, 0, :2] = 0
+    q_weight, k_weight = (1 + 0.3 * torch.randn(2, 128, device=DEVICE)).bfloat16()
+    q, k, v = qkv.unbind(-2)
+    expected = (
+        F.rms_norm(q.float(), (128,), q_weight.float(), eps=1e-6).bfloat16(),
+        F.rms_norm(k.float(), (128,), k_weight.float(), eps=1e-6).bfloat16(),
+        v,
+    )
+    actual = qkv_head_rmsnorm_bitexact(qkv, q_weight, k_weight)
+    for a, b in zip(actual, expected):
+        assert a.is_contiguous()
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
