@@ -2855,7 +2855,6 @@ class ServingChatTestCase(CustomTestCase):
             stream=True,
         )
         call = "<tool_call>get_date</tool_call>"
-        wire = f"A \n{call}B{call}尾文 <tool_"
 
         async def read_stream(chunks):
             parsers, has_calls = {}, {}
@@ -2883,16 +2882,26 @@ class ServingChatTestCase(CustomTestCase):
                         arguments[index] = arguments.get(index, "") + fn["arguments"]
             return order, arguments
 
-        for chunks in ([wire], list(wire)):
-            with self.subTest(chunks=chunks):
-                order, arguments = get_or_create_event_loop().run_until_complete(
-                    read_stream(chunks)
-                )
-                self.assertEqual(
-                    order,
-                    ["A", (0, "get_date"), "B", (1, "get_date"), *"尾文 <tool_"],
-                )
-                self.assertEqual(arguments, {0: "{}", 1: "{}"})
+        cases = [
+            (
+                f"A \n{call}B{call}尾文 <tool_",
+                ["A", (0, "get_date"), "B", (1, "get_date"), *"尾文 <tool_"],
+                {0: "{}", 1: "{}"},
+            ),
+            (
+                f"{call}Done.\n",
+                [(0, "get_date"), *"Done.\n"],
+                {0: "{}"},
+            ),
+        ]
+        for wire, expected_order, expected_args in cases:
+            for chunks in ([wire], list(wire)):
+                with self.subTest(wire=wire, chunks=chunks):
+                    order, arguments = get_or_create_event_loop().run_until_complete(
+                        read_stream(chunks)
+                    )
+                    self.assertEqual(order, expected_order)
+                    self.assertEqual(arguments, expected_args)
 
     def test_template_messages_thinking_replay(self):
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest

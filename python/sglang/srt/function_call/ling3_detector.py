@@ -26,7 +26,7 @@ class Ling3Detector(Glm4MoeDetector):
     def __init__(self):
         super().__init__()
         self._pending_whitespace = ""
-        self._seen_tool_call = False
+        self._after_tool_call = False
         self.func_detail_regex = re.compile(
             r"\A<tool_call>\s*(.*?)(?:(?:\\n|\n)\s*|(?=<arg_key>)|(?=</tool_call>))"
             r"(<arg_key>.*?)?</tool_call>",
@@ -39,7 +39,7 @@ class Ling3Detector(Glm4MoeDetector):
         self._buffer += new_text
         start = self._buffer.find(self.bot_token)
         if start != -1:
-            self._seen_tool_call = True
+            self._after_tool_call = True
             prefix = ""
             if start > 0:
                 prefix, self._buffer = self._buffer[:start], self._buffer[start:]
@@ -59,6 +59,8 @@ class Ling3Detector(Glm4MoeDetector):
         text = self._pending_whitespace + result.normal_text
         result.normal_text = text.rstrip()
         self._pending_whitespace = text[len(result.normal_text) :]
+        if result.normal_text:
+            self._after_tool_call = False
         return result
 
     def finish(self, tools: list[Tool]) -> StreamingParseResult:
@@ -66,7 +68,8 @@ class Ling3Detector(Glm4MoeDetector):
         # starts a call, whose unfinished payload must stay out of content.
         tail = self._buffer.partition(self.bot_token)[0].replace(self.eot_token, "")
         text = self._pending_whitespace + tail
-        if self._seen_tool_call:
+        if self._after_tool_call and not tail.strip():
             text = text.rstrip()
         self._buffer = self._pending_whitespace = ""
+        self._after_tool_call = False
         return StreamingParseResult(normal_text=text)
