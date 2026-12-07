@@ -9,8 +9,8 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import (
-    ReqKvInfo,
     ScheduleBatch,
     branch_checkpoint,
     prefill_checkpoint_boundary,
@@ -29,7 +29,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 PAGE = 128
 WINDOW = 4096
@@ -147,7 +147,6 @@ def _retired_peak(
         req_to_token_pool=cache.req_to_token_pool,
         token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
         forward_mode=ForwardMode.EXTEND,
-        enable_overlap=overlap,
     )
     allocated = peak = 0
     with (
@@ -155,7 +154,9 @@ def _retired_peak(
         envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
         patch(
             "sglang.srt.managers.schedule_batch.get_schedule",
-            return_value=SimpleNamespace(chunked_prefill_size=chunk),
+            return_value=SimpleNamespace(
+                chunked_prefill_size=chunk, launches_before_result=overlap
+            ),
         ),
     ):
         branching = (
@@ -689,6 +690,27 @@ class TestWindowDemandUnderCheckpointRetention(CustomTestCase):
         ).window_tokens["swa"]
         self.assertEqual(live // page, 128)
         self.assertGreaterEqual(demand // page, live // page)
+
+    def test_a_publication_without_a_state_slot_keeps_the_last_lock(self):
+        """REGRESSION: a publication no free state slot can take moves no tree
+        lock, so what the last published checkpoint locks, up to two retained
+        windows less a page, stays beside the request's window while the next
+        chunk is written."""
+        page, window, chunk, grid = 128, 511, 384, 128
+        retained = 512
+        # The request's window, the last lock, and the next chunk.
+        live = retained + (2 * retained - page) + chunk
+        demand = request_demand(
+            8192,
+            1,
+            windows={"swa": window},
+            page_size=page,
+            prefill_retire_lag=0,
+            eviction_interval=1,
+            checkpoint_interval=grid,
+            chunk_size=chunk,
+        ).window_tokens["swa"]
+        self.assertGreaterEqual(demand, live)
 
 
 if __name__ == "__main__":
