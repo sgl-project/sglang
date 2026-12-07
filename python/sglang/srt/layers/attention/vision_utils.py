@@ -151,7 +151,8 @@ def sdpa_packed_segments(
     on them. Without batching, this runs the loop SRT or Kimi-K3 had. The
     result may be a non-contiguous ``[tokens, heads, head_dim]`` view.
     """
-    if len(lengths) != 1 and not dropout_p and can_batch_packed_segments(query):
+    num_segments = len(lengths)
+    if num_segments != 1 and not dropout_p and can_batch_packed_segments(query):
         plan = _segment_plan(
             tuple(lengths), _flash_key_block(query.shape[-1]), from_lengths=True
         )
@@ -173,7 +174,7 @@ def sdpa_packed_segments(
     # segment is long enough for the GPU, not the host, to set the pace: from
     # 512 tokens with 8 or more heads per rank, from 768 with fewer.
     long_segment = 512 if query.shape[1] >= 8 else 768
-    if len(lengths) <= 4 or min(lengths) >= long_segment:
+    if num_segments <= 4 or min(lengths) >= long_segment:
         outs = [
             F.scaled_dot_product_attention(qi, ki, vi, dropout_p=dropout_p, scale=scale)
             .squeeze(0)
