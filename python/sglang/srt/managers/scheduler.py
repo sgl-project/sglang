@@ -4467,7 +4467,10 @@ class Scheduler(
 
     def requeue_preempted(self, adder: PrefillAdder) -> None:
         """Requeue the requests a prefill pass preempted, and abort the ones it
-        could not resume."""
+        could not resume. A pass that admitted a batch calls this once the
+        batch holds its memory (`prepare_for_extend`): queueing a request may
+        start a prefetch that takes device memory, and what the victims gave
+        back is promised to that batch."""
         for req in adder.preempt_list:
             self._add_request_to_queue(req)
         # 503: nothing resumes the request (no KV backup, no recompute).
@@ -5188,6 +5191,7 @@ class Scheduler(
         can_run_list: List[Req],
         running_batch: ScheduleBatch,
         adder: PrefillAdder,
+        num_rejoining: int = 0,
     ) -> None:
         if not self.log_schedule_decisions:
             return
@@ -5196,7 +5200,7 @@ class Scheduler(
         # KV budget this pass saw: free now plus what eviction could reclaim.
         pool_stats = self.pool_stats_observer.get_pool_stats()
         counters = (
-            len(self.waiting_queue),
+            len(self.waiting_queue) + num_rejoining,
             len(running_batch.reqs),
             len(adder.preempt_list),
             pool_stats.full_available_size,
@@ -5690,11 +5694,14 @@ class Scheduler(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
         )
-        self.requeue_preempted(adder)
 
-        # After the re-queue, so #left-in-queue is what the next pass sees.
+        # The preempted requests rejoin the queue below, so count them in
+        # #left-in-queue, which is what the next pass sees.
         self._maybe_log_schedule_decision(
-            can_run_list=can_run_list, running_batch=running_batch, adder=adder
+            can_run_list=can_run_list,
+            running_batch=running_batch,
+            adder=adder,
+            num_rejoining=len(adder.preempt_list),
         )
 
         set_time_batch(can_run_list, "set_forward_entry_time")
@@ -5724,6 +5731,9 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
+        # Only now that the batch holds the memory preemption freed for it:
+        # queueing a request may start a prefetch that takes device memory.
+        self.requeue_preempted(adder)
         self.sampling_params_pool.admit(new_batch.reqs)
 
         if self.tp_worker.model_runner.prefill_aware_swa:

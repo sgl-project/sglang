@@ -829,6 +829,83 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertEqual(seen, [("preempt", False, {}), ("add", True)])
         self.assertEqual(list(s.waiting_queue), [waiting, victim])
 
+    def test_victims_rejoin_the_queue_once_the_batch_holds_its_memory(self):
+        """Queueing a request may start a prefetch that takes device memory,
+        and what a release freed is promised to the request it was made for:
+        the pass queues the victims after the admitted batch took its memory."""
+        s = _scheduler()
+        victim = _req("v")
+        running_batch = ScheduleBatch(reqs=[victim])
+        move(running_batch.reqs, s.running_reqs)
+
+        class _Admitted(SimpleNamespace):
+            # The pass keeps the requests of its batch in a set.
+            __hash__ = object.__hash__
+
+        waiting = _Admitted(**vars(_waiting_req()), time_stats=Mock())
+        free_slots = [0]
+        events = []
+
+        class _Adder(PrefillAdder):
+            preempts_by_demand = True
+            new_chunked_req = None
+
+            def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
+                self.running_batch = batch
+                self.can_run_list = []
+                self.preempt_list = []
+                self.preempt_aborted = []
+
+            def budget_state(self):
+                return AddReqResult.CONTINUE
+
+            def preempt_before_matching(self, req, request_retirer):
+                return True
+
+            def preempt_after_matching(self, req, request_retirer, **_):
+                self.preempt_list.append(self.running_batch.reqs.pop(0))
+                free_slots[0] += 2
+                return True
+
+            def add_one_req(self, req, **_):
+                self.can_run_list.append(req)
+                return AddReqResult.OTHER
+
+        def take(count):
+            taken = free_slots[0] >= count
+            free_slots[0] -= count * taken
+            return taken
+
+        def prepare_for_extend():
+            events.append(("batch", take(2), list(s.waiting_queue)))
+
+        _prepare_preempting_pass(s, _Adder, [waiting])
+        s.get_num_allocatable_reqs = lambda *args, **kwargs: 0
+        s.tree_cache = SimpleNamespace(
+            buffer_pipeline=None, storage_prefetch_retries=None
+        )
+        s.invariant_checker = MagicMock()
+        s.log_schedule_decisions = False
+        s.req_to_token_pool = s.model_config = None
+        s.spec_algorithm = SpeculativeAlgorithm.NONE
+        s.enable_hierarchical_cache = False
+        # A prefetch that hits takes a slot when it is submitted.
+        s._prefetch_kvcache = lambda req: events.append(("prefetch", req, take(1)))
+        s.sampling_params_pool = SimpleNamespace(admit=Mock(side_effect=_PassSeen))
+        new_batch = SimpleNamespace(
+            reqs=[waiting], prepare_for_extend=prepare_for_extend
+        )
+
+        with (
+            patch.object(ScheduleBatch, "init_new", return_value=new_batch),
+            self.assertRaises(_PassSeen),
+        ):
+            s._get_new_batch_prefill_raw(None, running_batch)
+
+        self.assertEqual(events, [("batch", True, []), ("prefetch", victim, False)])
+        self.assertEqual(list(s.waiting_queue), [victim])
+        self.assertEqual(list(s.prefill_launched_reqs), [waiting])
+
     def test_a_request_no_release_admits_ends_the_pass(self):
         """With the batch full and no release that admits the matched request,
         the pass drops what its match staged and offers no later candidate."""
@@ -1063,6 +1140,23 @@ class TestRequeuePreempted(CustomTestCase):
         batch = SchedulerDllmMixin.get_new_batch_dllm(s, ScheduleBatch(reqs=[]), [])
 
         self.assertIsNone(batch)
+        s._update_state_for_batch.assert_called_once_with(adder)
+
+    def test_a_dllm_pass_requeues_once_its_batch_holds_its_memory(self):
+        """As the causal pass: queueing a preempted request may start a
+        prefetch, so it follows the batch's own allocation."""
+        adder = SimpleNamespace(can_run_list=[SimpleNamespace(time_stats=Mock())])
+        s = MagicMock(enable_priority_preemption=True)
+        s._should_skip_prefill.return_value = False
+        s._create_dllm_prefill_adder.return_value = adder
+
+        batch = SchedulerDllmMixin.get_new_batch_dllm(s, ScheduleBatch(reqs=[]), [])
+
+        self.assertIs(batch, s._create_dllm_batch.return_value)
+        calls = [name for name, _, _ in s.mock_calls]
+        self.assertLess(
+            calls.index("_create_dllm_batch"), calls.index("_update_state_for_batch")
+        )
         s._update_state_for_batch.assert_called_once_with(adder)
 
 

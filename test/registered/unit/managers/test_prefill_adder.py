@@ -49,6 +49,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import empty_request_lists
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import storage_tree_slots
 from sglang.test.unified_allocator_fixtures import (
@@ -1533,6 +1534,58 @@ class TestPrefillAdder(CustomTestCase):
         adder._release_victims(list(batch.reqs), retirer)
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
         self.assertEqual(adder.can_run_list, [req])
+
+    def test_a_requeued_victims_prefetch_takes_nothing_promised_to_the_request(self):
+        """Queueing a request may start a prefetch, which takes device memory
+        at once and keeps it while it runs: here the pages of the victim's own
+        prefix and a state slot. The pool cannot serve that and the request
+        the release was for, whose memory the batch takes after admission. So
+        the victims are queued once the batch holds its memory
+        (`Scheduler.requeue_preempted`), and it is the prefetch that goes
+        short."""
+        held = 24
+        adder, batch, retirer = self._really_running(
+            [held], total_bytes=28672, max_num_reqs=2, state_slots=8
+        )
+        allocator = adder.token_to_kv_pool_allocator
+        slots = allocator.state_slots
+        (victim,) = batch.reqs
+        # Other state holds every slot the pool can still serve.
+        while slots.alloc(1) is not None:
+            pass
+        req = self._real_req(adder.tree_cache, 12)
+        plan_args = dict(has_chunked_req=False, truncation_align_size=None)
+        self.assertTrue(
+            adder.preempt_after_matching(req, retirer, min_victims=0, **plan_args)
+        )
+        self.assertEqual(adder.preempt_list, [victim])
+        adder.add_one_req(req, **plan_args)
+        self.assertEqual(adder.can_run_list, [req])
+
+        prefetched = []
+        s = Scheduler.__new__(Scheduler)
+        empty_request_lists(s)
+        s._flush_linker_ingress_batch = MagicMock()
+        s._uses_pp_linker_boundary = lambda: False
+        s.invariant_checker = MagicMock()
+        s._set_or_validate_priority = lambda queued: True
+        s._abort_on_queued_limit = lambda queued: False
+        s._prefetch_kvcache = lambda queued: prefetched.append(
+            (allocator.alloc(held), slots.alloc(1))
+        )
+        s.processed_tokens_counter = 0
+        s.metrics_reporter = SimpleNamespace(enable_metrics=False)
+
+        # The batch takes its memory (`ScheduleBatch.prepare_for_extend`), then
+        # the pass queues the victims.
+        storage = kv_storage_of(adder.tree_cache.req_to_token_pool, allocator)
+        self.assertIsNotNone(storage.acquire([req]))
+        self.assertIsNotNone(allocator.alloc(req.extend_end - req.prefix_len))
+        s.requeue_preempted(adder)
+
+        self.assertEqual(list(s.waiting_queue), [victim])
+        ((pages, slot),) = prefetched
+        self.assertTrue(pages is None or slot is None)
 
     def test_preemption_releases_the_rows_the_batch_is_short_of(self):
         """With the batch full, releasing one request for memory is not enough
