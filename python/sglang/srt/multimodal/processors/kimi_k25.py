@@ -227,6 +227,8 @@ class KimiGPUProcessorWrapper:
         fixed_output_tokens,
         image_mean,
         image_std,
+        *,
+        gpu_preprocessing: bool,
     ):
         self._hf_processor = hf_processor
         self._image_token = image_token
@@ -238,6 +240,9 @@ class KimiGPUProcessorWrapper:
         self._fixed_output_tokens = fixed_output_tokens
         self._image_mean = image_mean
         self._image_std = image_std
+        # False with --image-processor-backend pil, which keeps image
+        # preprocessing on the CPU as it does for the fast processors.
+        self.gpu_preprocessing = gpu_preprocessing
 
         # Explicitly expose attributes that base class process_mm_data needs:
         # - image_processor: checked via isinstance(..., BaseImageProcessor)
@@ -269,7 +274,7 @@ class KimiGPUProcessorWrapper:
         # device="cpu" is the base processor's retry after a GPU OOM.
         if (
             images
-            and not _FORCE_CPU_IMAGE_PREPROCESSING
+            and self.gpu_preprocessing
             and is_cuda()
             and kwargs.get("device") != "cpu"
         ):
@@ -416,6 +421,10 @@ class KimiK2_5VLImageProcessor(KimiGridMMDataMixin, SGLangBaseProcessor):
             fixed_output_tokens=media_proc_cfg.get("fixed_output_tokens"),
             image_mean=media_proc_cfg["image_mean"],
             image_std=media_proc_cfg["image_std"],
+            gpu_preprocessing=(
+                not _FORCE_CPU_IMAGE_PREPROCESSING
+                and get_mm().image_processor_backend != "pil"
+            ),
         )
         # Initialize the executor from the final GPU wrapper. Cloning the raw
         # HF processor here would silently bypass Kimi's GPU preprocessing.

@@ -10,6 +10,7 @@ at load time.
 
 import asyncio
 import functools
+import logging
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from sglang.srt import platforms
 from sglang.srt.entrypoints.openai.serving_kimi_k3 import KIMI_K3_VIDEO_SLOT
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
@@ -65,12 +67,18 @@ from sglang.srt.multimodal.processors.kimi_k25 import (
     navit_resize_config,
     normalization_lut,
 )
-from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
+from sglang.srt.multimodal.serving_preprocessing import (
+    is_cuda_out_of_memory,
+    retry_on_cpu_after_gpu_oom,
+)
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
+from sglang.srt.runtime_context import get_mm
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
+
+logger = logging.getLogger(__name__)
 
 # Pillow releases the GIL while resizing; one worker per frame of a temporal chunk.
 _FRAME_RESIZE_POOL = ThreadPoolExecutor(
@@ -318,7 +326,9 @@ def _splice_k3_media(
 
 
 class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
-    def __init__(self, hf_processor, image_token, image_token_id, config):
+    def __init__(
+        self, hf_processor, image_token, image_token_id, config, *, gpu_preprocessing
+    ):
         self.preprocess_config = config
         super().__init__(
             hf_processor,
@@ -331,6 +341,7 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             fixed_output_tokens=config.fixed_output_tokens,
             image_mean=config.image_mean,
             image_std=config.image_std,
+            gpu_preprocessing=gpu_preprocessing,
         )
         self._transparent_bg_config = config.transparent_bg_config
 
@@ -357,7 +368,12 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
         # device="cpu" is the base processor's retry after a GPU OOM.
-        if images and is_cuda() and kwargs.get("device") != "cpu":
+        if (
+            images
+            and self.gpu_preprocessing
+            and is_cuda()
+            and kwargs.get("device") != "cpu"
+        ):
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -450,12 +466,11 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         return out, image_token_counts, image_sizes
 
     def _checkpoint_preprocess(self, images):
-        # The checkpoint processor takes a prompt with the images; the features
-        # do not depend on it, and its tokens are discarded.
-        out, _, _ = self._run_checkpoint_processor(
-            self._image_token * len(images), images
-        )
-        return out["pixel_values"], out["image_grid_thw"]
+        # The checkpoint processor's own image step, without the tokenizer, so
+        # an off-loop redo shares nothing stateful with the event loop.
+        medias = [{"type": "image", "image": to_pil_image(image)} for image in images]
+        out = self._hf_processor.media_processor.preprocess(medias, return_tensors="pt")
+        return out["pixel_values"], out["grid_thws"]
 
     def prepare_deferred(self, text, images, original_input_ids=None):
         input_text = text[0] if isinstance(text, list) else text
@@ -486,7 +501,7 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         )
         return input_ids, resize_configs, deferred_preprocessing
 
-    def prepare_image_features(self, images):
+    def prepare_image_features(self, images, *, allow_gpu=True, retry_on_cpu=True):
         """Prepare prompt-independent, per-image features in one processor call."""
         image_sizes = [_get_image_dimensions(image) for image in images]
         resize_configs = [
@@ -502,11 +517,12 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             for width, height in image_sizes
         ]
 
-        if images and is_cuda():
+        if images and allow_gpu and self.gpu_preprocessing and is_cuda():
             pixel_values, grid_thws = retry_on_cpu_after_gpu_oom(
                 lambda: self._gpu_preprocess(images, resize_configs),
                 lambda: self._checkpoint_preprocess(images),
-                device="cuda",
+                # Inline callers let the OOM through and redo off the event loop.
+                device="cuda" if retry_on_cpu else None,
                 what=f"Kimi-K3 preprocessing of {len(images)} image(s)",
             )
         else:
@@ -569,6 +585,7 @@ class KimiK3ImageProcessor(
             image_token=mm_tokens.image_token,
             image_token_id=mm_tokens.image_token_id,
             config=preprocess_config,
+            gpu_preprocessing=get_mm().image_processor_backend != "pil",
         )
         super().__init__(hf_config, server_args, processor, *args, **kwargs)
         self.mm_tokens = mm_tokens
@@ -704,6 +721,8 @@ class KimiK3ImageProcessor(
         entries: list[MediaArtifactInput],
         *,
         processor=None,
+        allow_gpu=True,
+        retry_on_cpu=True,
     ) -> list[KimiK3ImagePreprocessArtifact]:
         """Preprocess raw cache misses into reusable per-image cache items.
 
@@ -755,7 +774,7 @@ class KimiK3ImageProcessor(
         # 2. preprocess CPU eager inputs as one batch
         if eager_images:
             features, sizes, configs, grids = processor.prepare_image_features(
-                eager_images
+                eager_images, allow_gpu=allow_gpu, retry_on_cpu=retry_on_cpu
             )
             for index, feature, size, resize_config, grid in zip(
                 eager_entry_indices, features, sizes, configs, grids
@@ -935,7 +954,9 @@ class KimiK3ImageProcessor(
             if not base_output.images:
                 image_features = ([], [], [], [])
             elif self.mm_processor_executor is None:
-                image_features = self._prepare_image_features(base_output.images)
+                image_features = await self._preprocess_inline(
+                    self._prepare_image_features, base_output.images
+                )
             else:
                 image_features = await self.mm_processor_executor.run(
                     self._prepare_image_features, base_output.images
@@ -1006,9 +1027,32 @@ class KimiK3ImageProcessor(
             im_token_id=pad_id,
         )
 
-    def _prepare_image_features(self, images, *, processor=None):
+    def _prepare_image_features(
+        self, images, *, processor=None, allow_gpu=True, retry_on_cpu=True
+    ):
         processor = processor or self._processor
-        return processor.prepare_image_features(unwrap_kimi_images(images))
+        return processor.prepare_image_features(
+            unwrap_kimi_images(images), allow_gpu=allow_gpu, retry_on_cpu=retry_on_cpu
+        )
+
+    async def _run_preprocess_and_build_artifact_batch(self, entries):
+        if self.mm_processor_executor is not None:
+            return await super()._run_preprocess_and_build_artifact_batch(entries)
+        return await self._preprocess_inline(self.prepare_artifact_batch, entries)
+
+    async def _preprocess_inline(self, function, *args):
+        try:
+            return function(*args, retry_on_cpu=False)
+        except RuntimeError as error:
+            if not is_cuda_out_of_memory(error):
+                raise
+        # Outside the except block, whose traceback pins the failed attempt's tensors.
+        logger.warning("Kimi-K3 preprocessing ran out of GPU memory; retrying on CPU")
+        platforms.current_platform.empty_cache()
+        # The CPU redo takes seconds; on the event loop it would stall every stream.
+        return await asyncio.get_running_loop().run_in_executor(
+            self.io_executor, functools.partial(function, *args, allow_gpu=False)
+        )
 
     async def process_mm_data_async(
         self,
