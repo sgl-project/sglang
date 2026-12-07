@@ -315,30 +315,26 @@ int inline adjust_num_threads(int m) {
   return std::max(1, (actual_nth >> 1) * 2);
 }
 
+// 2D thread partition preferring square tiles; falls back to 1D split over N when m <= 1.
+// n_scale weights the N dimension for paired-N kernels (e.g., gate+up = 2) so tile aspect ratio stays square.
 template <typename func_t>
-inline void parallel_2d(int m, int n, const func_t& f) {
-  // make sure we have even num_threads
+inline void parallel_2d(int m, int n, const func_t& f, int n_scale = 1) {
   int nth = adjust_num_threads(m);
+  int nth_m = 1;
+  int nth_n = nth;
 
-  // [NOTE] thread blocking:
-  //
-  //   1) prefer square block per thread
-  //   2) use even number of CPU cores
-  //   3) use all `num_threads` cores
-  //
-  //   we have:
-  //     TM * TN = T
-  //     BM / TM = BN / TN
-  //   then:
-  //     TM = ((BM / BN) * T) ^ 0.5
-  //
-  float r = float(m) / n;
-  int nth_m = std::ceil(std::sqrt(r * nth));
-  int nth_n = 1;
-  for (; nth_m > 0; --nth_m) {
-    nth_n = nth / nth_m;
-    if (nth_m * nth_n == nth) {
-      break;
+  if (m > 1) {
+    // [NOTE] thread blocking:
+    //   1) prefer square block per thread: TM * TN = T, BM / TM = (BN * n_scale) / TN
+    //   2) use even number of CPU cores
+    //   3) use all `num_threads` cores
+    float r = float(m) / (n * n_scale);
+    nth_m = std::min(m, static_cast<int>(std::ceil(std::sqrt(r * nth))));
+    for (; nth_m > 0; --nth_m) {
+      nth_n = nth / nth_m;
+      if (nth_m * nth_n == nth) {
+        break;
+      }
     }
   }
 
@@ -349,14 +345,16 @@ inline void parallel_2d(int m, int n, const func_t& f) {
     int ith_m = ith / nth_n;
     int ith_n = ith % nth_n;
 
-    int thread_block_m = div_up(m, nth_m);
-    int thread_block_n = div_up(n, nth_n);
+    auto split = [](int total, int parts, int idx, int& begin, int& end) {
+      int q = total / parts;
+      int r = total % parts;
+      begin = idx * q + std::min(idx, r);
+      end = begin + q + (idx < r ? 1 : 0);
+    };
 
-    int begin_m = ith_m * thread_block_m;
-    int end_m = std::min(m, begin_m + thread_block_m);
-    int begin_n = ith_n * thread_block_n;
-    int end_n = std::min(n, begin_n + thread_block_n);
-
+    int begin_m, end_m, begin_n, end_n;
+    split(m, nth_m, ith_m, begin_m, end_m);
+    split(n, nth_n, ith_n, begin_n, end_n);
     f(begin_m, end_m, begin_n, end_n);
   }
 #else

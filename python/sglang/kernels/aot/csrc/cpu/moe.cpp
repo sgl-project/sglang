@@ -446,22 +446,9 @@ void fused_experts_kernel_impl(
           add_bias_stub(C1 + m * BLOCK_N, B1_bias, n_size);
         }
       }
-      // 1.d activation and mul
-      const int64_t offset = offsets[mb];
-      if (act_func == CPUActMethod::silu_and_mul && use_brgemm) {
-        for (int64_t m = 0; m < m_size; ++m) {
-          silu_and_mul_stub(ic1 + (offset + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N);
-        }
-      } else if (act_func == CPUActMethod::gelu_and_mul) {
-        for (int64_t m = 0; m < m_size; ++m) {
-          gelu_and_mul_stub(ic1 + (offset + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N);
-        }
-      } else if (act_func == CPUActMethod::swiglu) {
-        for (int64_t m = 0; m < m_size; ++m) {
-          scalar_t* __restrict__ ic1_row = ic1 + (offset + m) * N;
-          clamp_sigmoid_and_mul_stub(ic1_row + nb * BLOCK_N / 2, C0 + m * BLOCK_N, BLOCK_N / 2, alpha, limit);
-          clamp_sigmoid_and_mul_stub(ic1_row + N / 2 + nb * BLOCK_N / 2, C1 + m * BLOCK_N, BLOCK_N / 2, alpha, limit);
-        }
+      // 1.d activation and mul (BF16 tinygemm already fuses silu_and_mul when !use_brgemm)
+      if (use_brgemm || act_func != CPUActMethod::silu_and_mul) {
+        apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
       }
     });
 
@@ -721,18 +708,17 @@ void shared_expert_kernel_impl(
   });
 }
 
-int64_t get_moe_btmp_bytes_per_thread(CPUQuantMethod quant, int64_t N, int64_t K) {
+int64_t btmp_size_per_thread(CPUQuantMethod quant, int64_t N, int64_t K) {
   constexpr int64_t BLOCK_N = block_size_n();
   switch (quant) {
     case CPUQuantMethod::FP8_W8A16:
+      return moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K) * static_cast<int64_t>(sizeof(uint16_t));
     case CPUQuantMethod::MXFP4_W4A16:
-      return MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N) * static_cast<int64_t>(sizeof(uint16_t));
+      return moe_btmp_elems_per_thread<uint8_t>(N, K) * static_cast<int64_t>(sizeof(uint16_t));
     case CPUQuantMethod::MXFP4_W4A8_INT8:
       return MAX_CACHE_BLOCK_SIZE * 2 * BLOCK_N * std::max(K, N);
     case CPUQuantMethod::INT4_W4A8:
-      return std::max(
-          int64_t(get_cache_blocks<int8_t>(2 * BLOCK_N * K)) * 2 * BLOCK_N * K,
-          int64_t(get_cache_blocks<int8_t>(BLOCK_N * N)) * BLOCK_N * N);
+      return moe_btmp_elems_per_thread<int8_t>(N, K);
     default:
       return 0;
   }
@@ -743,7 +729,6 @@ struct MoeScratch {
   void* A_tmp = nullptr;
   void* C_tmp = nullptr;
   int32_t* align = nullptr;
-  void* ic0 = nullptr;
   void* ic1 = nullptr;
   void* ic2 = nullptr;
   uint8_t* Aq_tmp = nullptr;
@@ -764,21 +749,20 @@ MoeScratch alloc_moe_scratch(
   static_assert(sizeof(int32_t) == sizeof(float));
 
   // M-invariant per-thread scratch first so thread slice addresses stay fixed across dynamic M.
-  const int64_t b_bytes = num_threads * get_moe_btmp_bytes_per_thread(quant, N, K);
+  const int64_t b_bytes = num_threads * btmp_size_per_thread(quant, N, K);
+  const bool need_ctmp =
+      quant == CPUQuantMethod::BF16 || quant == CPUQuantMethod::INT8_W8A8 || quant == CPUQuantMethod::MXFP4_W4A8_INT8;
   const size_t off_B = b_bytes > 0 ? ws.reserve_bytes(static_cast<size_t>(b_bytes)) : 0;
   const size_t off_A = ws.reserve_bytes(static_cast<size_t>(num_threads * BLOCK_M * K * get_act_elem_size(quant)));
-  const size_t off_C = ws.reserve<float>(num_threads * 2 * BLOCK_M * BLOCK_N);
+  const size_t off_C = need_ctmp ? ws.reserve<float>(num_threads * 2 * BLOCK_M * BLOCK_N) : 0;
 
   // M-dependent scratch second.
-  const bool need_ic0 =
-      quant == CPUQuantMethod::FP8_W8A16 || quant == CPUQuantMethod::MXFP4_W4A16 || quant == CPUQuantMethod::INT4_W4A8;
   const bool need_act_quant = quant == CPUQuantMethod::INT8_W8A8 || quant == CPUQuantMethod::MXFP4_W4A8_INT8 ||
                               quant == CPUQuantMethod::INT4_W4A8;
 
   const size_t off_align = ws.reserve<int32_t>(align_elems);
   const size_t off_ic1 = ws.reserve<uint16_t>(M * topk * N);
   const size_t off_ic2 = ws.reserve<uint16_t>(M * topk * K);
-  const size_t off_ic0 = need_ic0 ? ws.reserve<uint16_t>(M * topk * 2 * N) : 0;
   const size_t off_Aq = need_act_quant ? ws.reserve<uint8_t>(std::max(M * K, M * topk * N)) : 0;
   const size_t off_As = need_act_quant ? ws.reserve<float>(M * topk) : 0;
 
@@ -787,9 +771,8 @@ MoeScratch alloc_moe_scratch(
   return {
       b_bytes > 0 ? ws.ptr<void>(off_B) : nullptr,
       ws.ptr<void>(off_A),
-      ws.ptr<void>(off_C),
+      need_ctmp ? ws.ptr<void>(off_C) : nullptr,
       ws.ptr<int32_t>(off_align),
-      need_ic0 ? ws.ptr<void>(off_ic0) : nullptr,
       ws.ptr<void>(off_ic1),
       ws.ptr<void>(off_ic2),
       need_act_quant ? ws.ptr<uint8_t>(off_Aq) : nullptr,
@@ -1021,12 +1004,10 @@ at::Tensor fused_experts_cpu(
       CHECK_MOE_SCALES_FP8(1, 2);
       fused_experts_fp8_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
-          static_cast<scalar_t*>(buf.ic0),
           intermediate_cache1,
           intermediate_cache2,
           static_cast<scalar_t*>(buf.A_tmp),
           static_cast<scalar_t*>(buf.B_tmp),
-          static_cast<float*>(buf.C_tmp),
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<at::Float8_e4m3fn>(),
           packed_w2.data_ptr<at::Float8_e4m3fn>(),
@@ -1061,12 +1042,10 @@ at::Tensor fused_experts_cpu(
       TORCH_CHECK(w2s.numel() == (E * K * N >> 5), "mxfp4 w2_scale must hold one scale per 32 weights.");
       fused_experts_fp4_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
-          static_cast<scalar_t*>(buf.ic0),
           intermediate_cache1,
           intermediate_cache2,
           static_cast<scalar_t*>(buf.A_tmp),
           static_cast<scalar_t*>(buf.B_tmp),
-          static_cast<float*>(buf.C_tmp),
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<uint8_t>(),
           packed_w2.data_ptr<uint8_t>(),
@@ -1144,13 +1123,11 @@ at::Tensor fused_experts_cpu(
       // TODO: check scales and zeros
       fused_experts_int4_w4a8_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
-          static_cast<scalar_t*>(buf.ic0),
           intermediate_cache1,
           intermediate_cache2,
           static_cast<uint8_t*>(buf.A_tmp),
           buf.Aq_tmp,
           buf.As_tmp,
-          static_cast<float*>(buf.C_tmp),
           static_cast<int8_t*>(buf.B_tmp),
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<uint8_t>(),
@@ -1272,18 +1249,16 @@ at::Tensor shared_expert_cpu(
   int num_threads = at::get_num_threads();
   cpu::Workspace ws;
   const size_t off_B =
-      use_fp8_w8a16 ? ws.reserve<uint16_t>(num_threads * MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N)) : 0;
-  const size_t off_C = ws.reserve<float>(num_threads * 2 * BLOCK_M * BLOCK_N);
-  const size_t off_ic1 = ws.reserve<uint16_t>(M * N);
-  const size_t off_ic0 = use_fp8_w8a16 ? ws.reserve<uint16_t>(M * 2 * N) : 0;
+      use_fp8_w8a16 ? ws.reserve<uint16_t>(num_threads * moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K)) : 0;
+  const size_t off_C = !use_fp8_w8a16 ? ws.reserve<float>(num_threads * 2 * BLOCK_M * BLOCK_N) : 0;
+  const size_t off_ic = ws.reserve<uint16_t>(M * N);
   const size_t off_Aq = use_int8_w8a8 ? ws.reserve<uint8_t>(std::max(M * K, M * N)) : 0;
   const size_t off_As = use_int8_w8a8 ? ws.reserve<float>(M) : 0;
   ws.allocate();
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "share_experts_kernel_impl", [&] {
     static_assert(sizeof(scalar_t) == sizeof(uint16_t));
-    scalar_t* __restrict__ intermediate_cache1 = ws.ptr<scalar_t>(off_ic1);
-    float* __restrict__ C_tmp = ws.ptr<float>(off_C);
+    scalar_t* __restrict__ ic = ws.ptr<scalar_t>(off_ic);
 
     if (use_int8_w8a8) {
       auto w1s = w1_scale.value();
@@ -1293,8 +1268,8 @@ at::Tensor shared_expert_cpu(
 
       shared_expert_int8_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
-          intermediate_cache1,
-          C_tmp,
+          ic,
+          ws.ptr<float>(off_C),
           ws.ptr<uint8_t>(off_Aq),
           ws.ptr<float>(off_As),
           hidden_states.data_ptr<scalar_t>(),
@@ -1311,10 +1286,8 @@ at::Tensor shared_expert_cpu(
       CHECK_MOE_SCALES_FP8(0, 1);
       shared_expert_fp8_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
-          ws.ptr<scalar_t>(off_ic0),
-          intermediate_cache1,
+          ic,
           ws.ptr<scalar_t>(off_B),
-          C_tmp,
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<at::Float8_e4m3fn>(),
           packed_w2.data_ptr<at::Float8_e4m3fn>(),
@@ -1330,8 +1303,8 @@ at::Tensor shared_expert_cpu(
     } else {
       shared_expert_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
-          intermediate_cache1,
-          C_tmp,
+          ic,
+          ws.ptr<float>(off_C),
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<scalar_t>(),
           packed_w2.data_ptr<scalar_t>(),

@@ -5,13 +5,11 @@
 template <typename scalar_t>
 void fused_experts_int4_w4a8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     uint8_t* __restrict__ A_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
-    float* __restrict__ C_tmp,
     int8_t* __restrict__ dqB_tmp,
     const scalar_t* __restrict__ input,
     const uint8_t* __restrict__ packed_w1,
@@ -35,6 +33,8 @@ void fused_experts_int4_w4a8_kernel_impl(
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
 
+  TORCH_CHECK(N % BLOCK_N == 0, "fused_experts_int4_w4a8_kernel_impl: N must be a multiple of ", BLOCK_N);
+
   // stage 0: quantize input to uint8, [M, K]
   at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
     for (int64_t m = begin; m < end; ++m) {
@@ -42,9 +42,9 @@ void fused_experts_int4_w4a8_kernel_impl(
     }
   });
   int64_t _block_k = get_4bit_block_k_size(group_size);
-  // stage 1: intermediate_cache0 = hidden_states @ w1
+  // stage 1: fused intermediate_cache1 = activation(hidden_states @ w1)
   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
-  const int64_t NB = div_up(N, BLOCK_N);
+  const int64_t NB = N / BLOCK_N;
 
   int64_t block_per_group = group_size / _block_k;
   int64_t Kc = K / _block_k;
@@ -52,9 +52,7 @@ void fused_experts_int4_w4a8_kernel_impl(
 
   const int64_t block_stride = BLOCK_N * (_block_k / 2 + sizeof(int32_t));
   const int64_t stride_e = 2 * NB * Kc * block_stride;
-  const int64_t cache_size_per_thread = std::max(
-      int64_t(get_cache_blocks<int8_t>(2 * BLOCK_N * K)) * 2 * BLOCK_N * K,
-      int64_t(get_cache_blocks<int8_t>(BLOCK_N * N)) * BLOCK_N * N);
+  const int64_t cache_size_per_thread = moe_btmp_elems_per_thread<int8_t>(N, K);
   // weight + compensation shape = [E, Nc, Kc, block_n * _block_k / 2 + block_n*sizeof(int32_t)]
   // scales/qzeros shape = [E, Nc, G, block_n]
 
@@ -64,9 +62,9 @@ void fused_experts_int4_w4a8_kernel_impl(
     int tid = get_thread_num();
     int8_t* thread_weight_cache = dqB_tmp + tid * cache_size_per_thread;
     alignas(64) float As[BLOCK_M];
+    alignas(64) float C0[BLOCK_M * BLOCK_N];
+    alignas(64) float C1[BLOCK_M * BLOCK_N];
     uint8_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
-    float* __restrict__ C0 = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
-    float* __restrict__ C1 = C0 + BLOCK_M * BLOCK_N;
     bool is_brgemm_used = false;
     loop_2d<int8_t>(mb0, mb_end, nb0, nb_end, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t nb1 = nb + NB;
@@ -92,7 +90,6 @@ void fused_experts_int4_w4a8_kernel_impl(
           As[m] = As_tmp[index];
         }
       }
-      const int64_t offset = offsets[mb];
       fill_stub(C0, 0.f, m_size * BLOCK_N);
       fill_stub(C1, 0.f, m_size * BLOCK_N);
       for (int kci = 0; kci < Kc; ++kci) {
@@ -100,7 +97,7 @@ void fused_experts_int4_w4a8_kernel_impl(
             (int32_t*)(void*)(B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
                               _block_k * BLOCK_N / 2) /*Bcomp*/;
         tinygemm_kernel<scalar_t>(
-            ic0 + offset * 2 * N + nb * BLOCK_N,
+            nullptr,
             C0,
             A + kci * _block_k,
             As,
@@ -113,8 +110,8 @@ void fused_experts_int4_w4a8_kernel_impl(
             _block_k,
             K,
             BLOCK_N,
-            2 * N,
-            kci == Kc - 1,
+            BLOCK_N,
+            false,
             use_brgemm,
             do_dequant);
       }
@@ -124,7 +121,7 @@ void fused_experts_int4_w4a8_kernel_impl(
             (int32_t*)(void*)(B + (nb1 * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
                               _block_k * BLOCK_N / 2) /*Bcomp*/;
         tinygemm_kernel<scalar_t>(
-            ic0 + offset * 2 * N + nb1 * BLOCK_N,
+            nullptr,
             C1,
             A + kci * _block_k,
             As,
@@ -137,26 +134,17 @@ void fused_experts_int4_w4a8_kernel_impl(
             _block_k,
             K,
             BLOCK_N,
-            2 * N,
-            kci == Kc - 1,
+            BLOCK_N,
+            false,
             use_brgemm,
             do_dequant);
       }
+
+      apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, activation);
     });
 
     if (is_brgemm_used) {
       at::native::cpublas::brgemm_release();
-    }
-  });
-
-  // stage 1.5: intermediate_cache1 = activation(gate) * up
-  at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
-    for (int64_t m = begin; m < end; ++m) {
-      if (activation == CPUActMethod::silu_and_mul) {
-        silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
-      } else {
-        gelu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
-      }
     }
   });
 
@@ -179,7 +167,7 @@ void fused_experts_int4_w4a8_kernel_impl(
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
     int tid = get_thread_num();
     int8_t* thread_weight_cache = dqB_tmp + tid * cache_size_per_thread;
-    float* __restrict__ C2 = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
+    alignas(64) float C2[BLOCK_M * BLOCK_N];
     bool is_brgemm_used = false;
     loop_2d<int8_t>(mb0, mb_end, nb0, nb_end, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = offsets[mb + 1] - offsets[mb];
@@ -253,13 +241,11 @@ void fused_experts_int4_w4a8_kernel_impl(
 #define INSTANTIATE_MOE_INT4_W4A8_TEMPLATE(TYPE)           \
   template void fused_experts_int4_w4a8_kernel_impl<TYPE>( \
       TYPE* __restrict__ output,                           \
-      TYPE* __restrict__ ic0,                              \
       TYPE* __restrict__ ic1,                              \
       TYPE* __restrict__ ic2,                              \
       uint8_t* __restrict__ A_tmp,                         \
       uint8_t* __restrict__ Aq_tmp,                        \
       float* __restrict__ As_tmp,                          \
-      float* __restrict__ C_tmp,                           \
       int8_t* __restrict__ dqB_tmp,                        \
       const TYPE* __restrict__ input,                      \
       const uint8_t* __restrict__ packed_w1,               \

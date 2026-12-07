@@ -203,6 +203,23 @@ inline void copy_add_stub(
   }
 }
 
+// input = input + input2
+inline void add_bias_stub(float* __restrict__ input, const float* __restrict__ input2, int64_t size) {
+  using fVec = at::vec::Vectorized<float>;
+  constexpr int kVecSize = fVec::size();
+  int64_t d;
+#pragma GCC unroll 4
+  for (d = 0; d <= size - kVecSize; d += kVecSize) {
+    fVec x_fvec = fVec::loadu(input + d);
+    fVec y_fvec = fVec::loadu(input2 + d);
+    x_fvec = x_fvec + y_fvec;
+    x_fvec.store(input + d);
+  }
+  for (; d < size; ++d) {
+    input[d] = input[d] + input2[d];
+  }
+}
+
 // pack weight to vnni format
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
@@ -249,12 +266,10 @@ void fused_experts_int8_kernel_impl(
 template <typename scalar_t>
 void fused_experts_fp8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     scalar_t* __restrict__ A_tmp,
     scalar_t* __restrict__ B_tmp,
-    float* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const at::Float8_e4m3fn* __restrict__ packed_w1,
     const at::Float8_e4m3fn* __restrict__ packed_w2,
@@ -283,12 +298,10 @@ void fused_experts_fp8_kernel_impl(
 template <typename scalar_t>
 void fused_experts_fp4_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     scalar_t* __restrict__ A_tmp,
     scalar_t* __restrict__ B_tmp,
-    float* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const uint8_t* __restrict__ packed_w1,
     const uint8_t* __restrict__ packed_w2,
@@ -351,7 +364,7 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
 template <typename scalar_t>
 void shared_expert_int8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic1,
+    scalar_t* __restrict__ ic,
     float* __restrict__ C_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
@@ -369,13 +382,11 @@ void shared_expert_int8_kernel_impl(
 template <typename scalar_t>
 void fused_experts_int4_w4a8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     uint8_t* __restrict__ A_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
-    float* __restrict__ C_tmp,
     int8_t* __restrict__ dqB_tmp,
     const scalar_t* __restrict__ input,
     const uint8_t* __restrict__ packed_w1,
@@ -400,10 +411,8 @@ void fused_experts_int4_w4a8_kernel_impl(
 template <typename scalar_t>
 void shared_expert_fp8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
-    scalar_t* __restrict__ ic1,
+    scalar_t* __restrict__ ic,
     scalar_t* __restrict__ B_tmp,
-    float* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const at::Float8_e4m3fn* __restrict__ packed_w1,
     const at::Float8_e4m3fn* __restrict__ packed_w2,
@@ -449,11 +458,11 @@ void tinygemm_kernel(
     bool brg);
 
 // block quantization
-template <typename scalar_t>
+template <typename scalar_t, typename out_t = scalar_t>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const at::Float8_e4m3fn* __restrict__ B,
-    scalar_t* __restrict__ C,
+    out_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
     const float* __restrict__ Bbias,
@@ -488,11 +497,11 @@ void tinygemm_kernel(
     bool do_unpack = true);
 
 // mxfp4
-template <typename scalar_t>
+template <typename scalar_t, typename out_t = scalar_t>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const uint8_t* __restrict__ B,
-    scalar_t* __restrict__ C,
+    out_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
     const float* __restrict__ Bbias,

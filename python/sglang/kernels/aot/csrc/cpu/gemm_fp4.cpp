@@ -56,10 +56,11 @@ inline void unpack_B(
 
 template <typename scalar_t, bool has_bias, int BLOCK_M, int BLOCK_N>
 struct tinygemm_kernel_nn {
+  template <typename out_t>
   static inline void apply(
       const scalar_t* __restrict__ A,
       const uint8_t* __restrict__ B,
-      scalar_t* __restrict__ C,
+      out_t* __restrict__ C,
       const float* __restrict__ bias,
       const uint8_t* __restrict__ scale,
       int64_t K,
@@ -74,10 +75,11 @@ struct tinygemm_kernel_nn {
 #if defined(CPU_CAPABILITY_AVX512)
 template <bool has_bias, int BLOCK_M, int BLOCK_N>
 struct tinygemm_kernel_nn<at::BFloat16, has_bias, BLOCK_M, BLOCK_N> {
+  template <typename out_t>
   static inline void apply(
       const at::BFloat16* __restrict__ A,
       const uint8_t* __restrict__ B,
-      at::BFloat16* __restrict__ C,
+      out_t* __restrict__ C,
       const float* __restrict__ bias,
       const uint8_t* __restrict__ scale,
       int K,
@@ -160,11 +162,15 @@ struct tinygemm_kernel_nn<at::BFloat16, has_bias, BLOCK_M, BLOCK_N> {
     auto storec = [&](auto i) {
       constexpr int row = i / COLS;
       constexpr int col = i % COLS;
-      // for COLS = 2,4 use 512bit store
-      if constexpr (col % 2 == 0) {
-        _mm512_storeu_si512(
-            reinterpret_cast<__m512i*>((C + row * ldc + col * 16)),
-            (__m512i)(_mm512_cvtne2ps_pbh(vc[row * COLS + col + 1], vc[row * COLS + col])));
+      if constexpr (std::is_same_v<out_t, float>) {
+        _mm512_storeu_ps(C + row * ldc + col * 16, vc[row * COLS + col]);
+      } else {
+        // for COLS = 2,4 use 512bit store
+        if constexpr (col % 2 == 0) {
+          _mm512_storeu_si512(
+              reinterpret_cast<__m512i*>((C + row * ldc + col * 16)),
+              (__m512i)(_mm512_cvtne2ps_pbh(vc[row * COLS + col + 1], vc[row * COLS + col])));
+        }
       }
     };
     Unroll<ROWS * COLS>{}(storec);
@@ -187,10 +193,11 @@ struct tinygemm_kernel_nn<at::BFloat16, has_bias, BLOCK_M, BLOCK_N> {
 
 template <typename scalar_t, bool has_bias>
 struct brgemm {
+  template <typename out_t>
   static inline void apply(
       const scalar_t* __restrict__ A,
       const uint8_t* __restrict__ B,
-      scalar_t* __restrict__ C,
+      out_t* __restrict__ C,
       scalar_t* __restrict__ Btmp,
       float* __restrict__ Ctmp,
       const float* __restrict__ bias,
@@ -208,10 +215,11 @@ struct brgemm {
 
 template <bool has_bias>
 struct brgemm<at::BFloat16, has_bias> {
+  template <typename out_t>
   static inline void apply(
       const at::BFloat16* __restrict__ A,
       const uint8_t* __restrict__ B,
-      at::BFloat16* __restrict__ C,
+      out_t* __restrict__ C,
       at::BFloat16* __restrict__ Btmp,
       float* __restrict__ Ctmp,
       const float* __restrict__ bias,
@@ -235,24 +243,33 @@ struct brgemm<at::BFloat16, has_bias> {
       }
     }
 
-    at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
-
-    // copy from Ctmp to C
-    for (int m = 0; m < M; ++m) {
+    if constexpr (std::is_same_v<out_t, float>) {
+      at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, ldc, /* add_C */ false, A, Btmp, C);
       if constexpr (has_bias) {
-        copy_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N);
-      } else {
-        copy_stub(C + m * ldc, Ctmp + m * BLOCK_N, N);
+        for (int m = 0; m < M; ++m) {
+          add_bias_stub(C + m * ldc, bias, N);
+        }
+      }
+    } else {
+      at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
+
+      // copy from Ctmp to C
+      for (int m = 0; m < M; ++m) {
+        if constexpr (has_bias) {
+          copy_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N);
+        } else {
+          copy_stub(C + m * ldc, Ctmp + m * BLOCK_N, N);
+        }
       }
     }
   }
 };
 
-template <typename scalar_t, bool has_bias>
+template <typename scalar_t, bool has_bias, typename out_t>
 void tinygemm_kernel_impl(
     const scalar_t* __restrict__ A,
     const uint8_t* __restrict__ B,
-    scalar_t* __restrict__ C,
+    out_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
     const uint8_t* __restrict__ scale,
@@ -375,11 +392,11 @@ void mxfp4_scaled_mm_kernel_impl(
 }  // anonymous namespace
 
 // tinygemm interface for mxfp4
-template <typename scalar_t>
+template <typename scalar_t, typename out_t>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const uint8_t* __restrict__ B,
-    scalar_t* __restrict__ C,
+    out_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
     const float* __restrict__ Bbias,
@@ -402,27 +419,29 @@ void tinygemm_kernel(
       A, B, C, Btmp, Ctmp, scale, nullptr, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack);
 }
 
-#define INSTANTIATE_TINYGEMM_MXFP4_TEMPLATE(TYPE) \
-  template void tinygemm_kernel<TYPE>(            \
-      const TYPE* __restrict__ A,                 \
-      const uint8_t* __restrict__ B,              \
-      TYPE* __restrict__ C,                       \
-      TYPE* __restrict__ Btmp,                    \
-      float* __restrict__ Ctmp,                   \
-      const float* __restrict__ Bbias,            \
-      const uint8_t* __restrict__ scale,          \
-      int64_t M,                                  \
-      int64_t N,                                  \
-      int64_t K,                                  \
-      int64_t lda,                                \
-      int64_t ldb,                                \
-      int64_t ldc,                                \
-      bool brg,                                   \
-      int64_t block_size_K,                       \
+#define INSTANTIATE_TINYGEMM_MXFP4_TEMPLATE(TYPE, OUT_TYPE) \
+  template void tinygemm_kernel<TYPE, OUT_TYPE>(            \
+      const TYPE* __restrict__ A,                           \
+      const uint8_t* __restrict__ B,                        \
+      OUT_TYPE* __restrict__ C,                             \
+      TYPE* __restrict__ Btmp,                              \
+      float* __restrict__ Ctmp,                             \
+      const float* __restrict__ Bbias,                      \
+      const uint8_t* __restrict__ scale,                    \
+      int64_t M,                                            \
+      int64_t N,                                            \
+      int64_t K,                                            \
+      int64_t lda,                                          \
+      int64_t ldb,                                          \
+      int64_t ldc,                                          \
+      bool brg,                                             \
+      int64_t block_size_K,                                 \
       bool do_unpack)
 
-INSTANTIATE_TINYGEMM_MXFP4_TEMPLATE(at::BFloat16);
-INSTANTIATE_TINYGEMM_MXFP4_TEMPLATE(at::Half);
+INSTANTIATE_TINYGEMM_MXFP4_TEMPLATE(at::BFloat16, at::BFloat16);
+INSTANTIATE_TINYGEMM_MXFP4_TEMPLATE(at::BFloat16, float);
+INSTANTIATE_TINYGEMM_MXFP4_TEMPLATE(at::Half, at::Half);
+INSTANTIATE_TINYGEMM_MXFP4_TEMPLATE(at::Half, float);
 
 // mat1 : [M, K] bfloat16
 // mat2 : [N, K / 2] uint8, actual layout: [N / BLOCK_N, K / 2, BLOCK_N, 2]
