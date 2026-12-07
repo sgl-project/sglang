@@ -135,6 +135,8 @@ class ExpertDistributionMetrics:
 class ExpertDistributionRecorder(ABC):
     """Global expert distribution recording"""
 
+    needs_minus_one_expert_ids_for_padding = True
+
     @staticmethod
     def init_new(
         expert_location_metadata: ExpertLocationMetadata,
@@ -214,7 +216,7 @@ class ExpertDistributionRecorder(ABC):
 
 
 class _ExpertDistributionRecorderNoop(ExpertDistributionRecorder):
-    pass
+    needs_minus_one_expert_ids_for_padding = False
 
 
 class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
