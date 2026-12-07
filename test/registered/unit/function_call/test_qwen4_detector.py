@@ -387,6 +387,23 @@ def test_dropped_call_is_reported_to_serving():
     assert "junk" not in str(parser.detector.parse_error)
 
 
+def test_a_dropped_call_does_not_mark_the_next_call_incomplete():
+    """A response marks a call incomplete by its index; the index of a call that
+    was dropped must not land on the call that took its place."""
+    malformed = (
+        "<tool_call>\n<function=write_file>\n<parameter=path>\nabc\n</parameter>\n"
+        "junk\n</function>\n</tool_call>"
+    )
+    parser = FunctionCallParser(TOOLS, "qwen4")
+    _, calls = parser.parse_non_stream(malformed + _call("ping"))
+    indices = {call.tool_index for call in calls}
+
+    assert [(call.tool_index, call.name) for call in calls] == [(0, "ping")]
+    assert parser.detector.incomplete_tool_call_indices.isdisjoint(indices)
+    assert parser.detector.incomplete_tool_call_indices
+    assert _dropped(parser) == MALFORMED
+
+
 @pytest.mark.parametrize(
     "finish_reason, raises",
     [
@@ -980,6 +997,24 @@ def test_partial_parameter_close_is_not_streamed_as_string_content():
         seen.extend(calls)
 
     assert json.loads("".join(call.parameters for call in seen)) == {"path": "src/"}
+
+
+def test_a_length_cut_after_a_parameter_close_keeps_the_call_name():
+    """A parameter that closed when the output hit its limit is announced:
+    the client keeps the call's name and the start of its arguments."""
+    parser = FunctionCallParser(TOOLS, "qwen4")
+    text = _call("write_file", path="src/")
+    cut = text.index("</parameter>\n") + len("</parameter>\n")
+    _, calls = parser.parse_stream_chunk(text[:cut])
+    _, tail = parser.parse_stream_end()
+    seen = [*calls, *tail]
+
+    assert [(call.tool_index, call.name, call.parameters) for call in seen] == [
+        (0, "write_file", ""),
+        (0, None, '{"path": "src/"'),
+    ]
+    assert parser.detector.incomplete_tool_call_indices == {0}
+    assert _dropped(parser) == INCOMPLETE
 
 
 def test_repaired_parameter_boundary_is_not_streamed_as_string_content():

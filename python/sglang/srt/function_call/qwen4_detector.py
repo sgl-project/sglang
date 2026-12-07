@@ -51,10 +51,16 @@ _MAX_HEADER_LEN = max(len(header) for header in _FUNCTION_HEADERS)
 _CALL_END_RE = re.compile(
     rf"{re.escape(_FUNCTION_CLOSE)}\r?\n{re.escape(TOOL_CALL_CLOSE)}"
 )
-# Characters of the body kept so closing lines split across chunks are found.
-_CALL_END_OVERLAP = len("</function>\r\n") + len(TOOL_CALL_CLOSE) - 1
 _PARAMETER_OPEN = "<parameter="
 _PARAMETER_CLOSE = "</parameter>"
+# Lines that end a parameter or a call: a chunk may end inside one of them,
+# and those trailing bytes are held back until the line is complete.
+_CALL_MARKERS = (
+    _PARAMETER_CLOSE,
+    f"{_FUNCTION_CLOSE}\n{TOOL_CALL_CLOSE}",
+    f"{_FUNCTION_CLOSE}\r\n{TOOL_CALL_CLOSE}",
+)
+_MAX_MARKER_LEN = max(len(marker) for marker in _CALL_MARKERS)
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 # Where a parameter schema's reference to the whole parameters schema ("#")
@@ -1085,6 +1091,16 @@ class _CallScanner:
                 return size
         return 0
 
+    @staticmethod
+    def _partial_marker_len(data: str, start: int) -> int:
+        """Length of the trailing bytes that may still become a line marker."""
+        limit = min(len(data) - start, _MAX_MARKER_LEN)
+        for size in range(limit, 0, -1):
+            suffix = data[-size:]
+            if any(marker.startswith(suffix) for marker in _CALL_MARKERS):
+                return size
+        return 0
+
     def feed(self, text: str) -> list[Union[str, _Block, _BlockProgress]]:
         events: list[Union[str, _Block, _BlockProgress]] = []
         data = self._held + text
@@ -1127,13 +1143,14 @@ class _CallScanner:
                 pos = newline + 1
             call_end = _CALL_END_RE.search(data, pos)
             if call_end is None:
-                # The end of the body may be the start of the closing lines:
-                # those bytes are held back from the block and the client.
-                settled = max(pos, len(data) - _CALL_END_OVERLAP)
+                # A line marker split across chunks is held back from the
+                # block and the client until the line is complete.
+                settled = len(data) - self._partial_marker_len(data, pos)
                 if settled > pos:
-                    events.append(_BlockProgress(self._name_line, data[pos:settled]))
-                    self._parts.append(data[pos:settled])
-                    self._reported += settled - pos
+                    chunk = data[pos:settled]
+                    events.append(_BlockProgress(self._name_line, chunk))
+                    self._parts.append(chunk)
+                    self._reported += len(chunk)
                 self._held = data[settled:]
                 return events
             body = "".join(self._parts) + data[pos : call_end.start()]
@@ -1202,8 +1219,14 @@ class Qwen4Detector(BaseFormatDetector):
         stream = type(self)()
         results = [*stream.parse_streaming_segments(text, tools), stream.finish(tools)]
         self.parse_error = stream.parse_error
-        self.incomplete_tool_call_indices = stream.incomplete_tool_call_indices
         self.repaired_tool_call_count = stream.repaired_tool_call_count
+        calls = [call for call in stream.prev_tool_call_arr if call]
+        # The calls are renumbered here; an index no returned call has is
+        # reported past the last one, where marking an item cannot hit a call.
+        self.incomplete_tool_call_indices = {
+            len(calls) + rank
+            for rank, _ in enumerate(sorted(stream.incomplete_tool_call_indices))
+        }
         return StreamingParseResult(
             normal_text="".join(result.normal_text for result in results),
             calls=[
@@ -1212,9 +1235,7 @@ class Qwen4Detector(BaseFormatDetector):
                     name=call["name"],
                     parameters=json.dumps(call["arguments"], ensure_ascii=False),
                 )
-                for index, call in enumerate(
-                    call for call in stream.prev_tool_call_arr if call
-                )
+                for index, call in enumerate(calls)
             ],
         )
 
