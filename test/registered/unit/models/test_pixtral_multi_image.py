@@ -5,6 +5,8 @@ only over its own patches, on every CUDA vision attention backend, so encoding
 images together gives the same features as encoding them one at a time.
 """
 
+import itertools
+
 import pytest
 import torch
 from transformers import PixtralVisionConfig
@@ -84,16 +86,33 @@ def _batch(images):
 
 
 @pytest.mark.parametrize("tower", BACKENDS, indirect=True)
-def test_images_encoded_together_match_one_at_a_time(tower):
+def test_images_encoded_together_match_one_at_a_time(tower, monkeypatch):
     images = _images()
+    attn_kwargs = []
+    for layer in tower.transformer.layers:
+
+        def spy(*args, _forward=layer.attention.forward, **kwargs):
+            attn_kwargs.append(kwargs)
+            return _forward(*args, **kwargs)
+
+        monkeypatch.setattr(layer.attention, "forward", spy)
+
     with torch.inference_mode():
         together = tower(_batch(images), image_sizes=IMAGE_SIZES)[0]
+        together_attn_kwargs = list(attn_kwargs)
         alone = [
             tower(img[None], image_sizes=[size])[0]
             for img, size in zip(images, IMAGE_SIZES)
         ]
 
     counts = [(h // PATCH) * (w // PATCH) for h, w in IMAGE_SIZES]
+    # Every attention layer must take the varlen path with one segment per image.
+    cu_seqlens = [0, *itertools.accumulate(counts)]
+    assert len(together_attn_kwargs) == len(tower.transformer.layers)
+    for kwargs in together_attn_kwargs:
+        assert kwargs.get("attention_mask") is None
+        assert kwargs["cu_seqlens"].tolist() == cu_seqlens
+        assert kwargs["forward_metadata"].cu_seqlens.tolist() == cu_seqlens
     assert together.shape[0] == sum(counts)
     for got, want in zip(together.split(counts), alone):
         torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
