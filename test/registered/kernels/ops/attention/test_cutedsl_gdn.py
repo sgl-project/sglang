@@ -289,7 +289,9 @@ def test_cutedsl_gdn_strided_pool_and_split_ab(B: int, state_dtype: torch.dtype)
         rtol=2e-2 if is_bf16 else 1e-2,
     )
     state_tol = 2e-2 if is_bf16 else 1e-4
-    torch.testing.assert_close(state_cutedsl, state_triton, atol=state_tol, rtol=state_tol)
+    torch.testing.assert_close(
+        state_cutedsl, state_triton, atol=state_tol, rtol=state_tol
+    )
 
 
 @pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
@@ -446,6 +448,47 @@ def test_cutedsl_gdn_output_store_precision(B: int, varlen: bool, dtype: torch.d
     assert out.shape == (*lead, HV, V)
     # Allow FP32 math error, but not the 0.001953125 BF16 rounding error.
     torch.testing.assert_close(out, torch.full_like(out, value), atol=1e-5, rtol=0)
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+def test_cutedsl_gdn_unaligned_contiguous_qk_views():
+    """Contiguous Q/K views with a 2-byte offset must match aligned copies."""
+    torch.manual_seed(2029)
+    B, H, K, V, HV = 4, 16, 128, 128, 32
+    fp16 = dict(dtype=torch.float16, device="cuda")
+
+    q_buf = torch.randn(B * H * K + 1, **fp16)
+    k_buf = torch.randn(B * H * K + 1, **fp16)
+    q_unaligned = q_buf[1:].view(B, 1, H, K)
+    k_unaligned = k_buf[1:].view(B, 1, H, K)
+    assert q_unaligned.is_contiguous() and q_unaligned.data_ptr() % 16 != 0
+    assert k_unaligned.is_contiguous() and k_unaligned.data_ptr() % 16 != 0
+
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
+    v = torch.randn(B, 1, HV, V, **fp16)
+    a = torch.randn(B, 1, HV, **fp16)
+    b = torch.randn(B, 1, HV, **fp16)
+    indices = torch.arange(B, dtype=torch.int32, device="cuda")
+    state_aligned = torch.randn(B, HV, V, K, **fp16)
+    state_unaligned = state_aligned.clone()
+
+    out_aligned = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        A_log,
+        dt_bias,
+        q_unaligned.clone(),
+        k_unaligned.clone(),
+        v,
+        a,
+        b,
+        state_aligned,
+        indices,
+    )
+    out_unaligned = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        A_log, dt_bias, q_unaligned, k_unaligned, v, a, b, state_unaligned, indices
+    )
+    torch.testing.assert_close(out_unaligned, out_aligned, atol=0, rtol=0)
+    torch.testing.assert_close(state_unaligned, state_aligned, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")

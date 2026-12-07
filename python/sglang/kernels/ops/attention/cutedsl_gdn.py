@@ -477,7 +477,11 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
         )
 
     q_flat = q.contiguous().reshape(N, H, K)
+    if q_flat.data_ptr() % 16 != 0:
+        q_flat = q_flat.clone()
     k_flat = k.contiguous().reshape(N, H, K)
+    if k_flat.data_ptr() % 16 != 0:
+        k_flat = k_flat.clone()
     v_flat = v.contiguous().reshape(N, HV, V)
     a_flat = a.contiguous().reshape(N, HV)
     b_flat = b.contiguous().reshape(N, HV)
