@@ -2,6 +2,7 @@ import importlib
 import importlib.util
 import subprocess
 import sys
+import textwrap
 import types
 import unittest
 from pathlib import Path
@@ -61,7 +62,16 @@ def _install_cache_dit_stub():
     cache_dit.disable_cache = disable_cache
     cache_dit.refresh_context = refresh_context
     cache_dit.steps_mask = steps_mask
-    cache_dit.BlockAdapter = types.SimpleNamespace
+
+    class _FakePipe:
+        pass
+
+    class _FakeBlockAdapter(types.SimpleNamespace):
+        def __init__(self, **kwargs):
+            kwargs.setdefault("pipe", _FakePipe())
+            super().__init__(**kwargs)
+
+    cache_dit.BlockAdapter = _FakeBlockAdapter
     cache_dit.DBCacheConfig = _FakeDBCacheConfig
     cache_dit.ForwardPattern = _FakeForwardPattern
     cache_dit.ParamsModifier = object
@@ -78,6 +88,10 @@ def _install_cache_dit_stub():
         @classmethod
         def is_supported(cls, _transformer):
             return cls.supported
+
+        @classmethod
+        def get_adapter(cls, pipe_or_module, **_kwargs):
+            return _FakeBlockAdapter(transformer=pipe_or_module)
 
     block_adapters.BlockAdapterRegister = _FakeBlockAdapterRegister
     cache_dit.BlockAdapterRegister = _FakeBlockAdapterRegister
@@ -635,14 +649,14 @@ class TestCacheDitLegacyFallback(unittest.TestCase):
         )
 
 
+@unittest.skipIf(
+    importlib.util.find_spec("cache_dit") is None, "cache_dit is not installed"
+)
 class TestCacheDitRealPackageBoundary(unittest.TestCase):
     """Real installed cache-dit, no stubs: catches stub/package drift — the
     CI base jobs import this chain with cache-dit 1.3.0 while the diffusion
     unit lane installs 1.5.1."""
 
-    @unittest.skipIf(
-        importlib.util.find_spec("cache_dit") is None, "cache_dit is not installed"
-    )
     def test_import_chain_matches_installed_package(self):
         script = (
             "import cache_dit\n"
@@ -667,6 +681,80 @@ class TestCacheDitRealPackageBoundary(unittest.TestCase):
             "DMDCalibratorConfig binding mismatch vs installed package",
         )
         self.assertEqual(reexport_ok, "True")
+
+    def test_mounts_do_not_block_each_other(self):
+        """Each mount replaces any earlier mount of its transformers, a release
+        restores the native forward, and no mount or failed mount blocks another."""
+        script = textwrap.dedent(
+            """
+            from unittest import TestCase, mock
+
+            import torch
+
+            from sglang.multimodal_gen.runtime.cache import cache_dit_integration as cdi
+
+            class ZImageTransformer2DModel(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.layers = torch.nn.ModuleList(
+                        torch.nn.Linear(8, 8) for _ in range(3)
+                    )
+
+                def forward(self, x):
+                    for layer in self.layers:
+                        x = layer(x)
+                    return x
+
+            config = cdi.CacheDitConfig(enabled=True, num_inference_steps=4)
+            x = torch.randn(1, 4, 8)
+            a, b = ZImageTransformer2DModel(), ZImageTransformer2DModel()
+
+            def assert_live(t, *rest):
+                live = t._sglang_cache_dit_adapter.pipe._context_manager
+                for module in (t, *rest):
+                    assert module._context_manager is live, module
+                    module(x)
+
+            def mount(t):
+                cdi.enable_cache_on_transformer(t, config)
+                assert_live(t)
+
+            def mount_pair(t, t2):
+                # Dual spec whose blocks attribute ("layers") matches ZImageTransformer2DModel
+                cdi.enable_cache_on_dual_transformer(
+                    t, t2, config, config, model_name="ideogram4"
+                )
+                assert_live(t, t2)
+
+            def release(*ts):
+                for t in ts:
+                    cdi.disable_cache_on_transformer(t)
+                    assert not hasattr(t, "_is_cached"), t
+
+            mount(a)
+            mount(b)
+            mount(a)
+            release(a, b)
+
+            with mock.patch.object(
+                cdi.cache_dit, "enable_cache", side_effect=RuntimeError("injected")
+            ):
+                with TestCase().assertRaisesRegex(RuntimeError, "^injected$"):
+                    mount(a)
+            mount(a)
+            release(a)
+
+            mount(b)
+            mount_pair(a, b)
+            mount_pair(a, b)
+            release(a)
+            assert not hasattr(b, "_is_cached"), b
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
 
 
 if __name__ == "__main__":
