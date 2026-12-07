@@ -322,6 +322,7 @@ def takes_rel_extend(backend, rel_bias, sinks, layer):
     return (
         rel_bias is not None
         and backend.forward_metadata.custom_mask is None
+        and backend.forward_metadata.block_boundaries is None
         and sinks is None
         and backend.dllm_attention is None
         and layer.k_scale is None
@@ -511,6 +512,7 @@ def takes_draft_block(
         and sinks is None
         and not logits_soft_cap
         and backend.forward_metadata.custom_mask is None
+        and backend.forward_metadata.block_boundaries is None
         and backend.dllm_attention is None
         and layer.k_scale is None
         and sliding_window_size < 0
