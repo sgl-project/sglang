@@ -29,17 +29,7 @@ MEGAKERNEL_API_VERSION = 5
 EAGLE_DRAFT_CAPTURE_CHECK = True
 
 
-class _RequirementsMeta(type(msgspec.Struct)):
-    def __call__(cls, *args, **kwargs):
-        # Providers may still construct Requirements with isas=.
-        if "isas" in kwargs:
-            targets = kwargs.pop("isas")
-            if kwargs.setdefault("device_targets", targets) != targets:
-                raise ValueError("device_targets and isas must agree")
-        return super().__call__(*args, **kwargs)
-
-
-class Requirements(msgspec.Struct, frozen=True, metaclass=_RequirementsMeta):
+class Requirements(msgspec.Struct, frozen=True):
     """Configuration a spec needs, checked on the resolved settings at startup; an
     empty field accepts any value."""
 
@@ -58,11 +48,6 @@ class Requirements(msgspec.Struct, frozen=True, metaclass=_RequirementsMeta):
     env: Mapping[str, Any] = {}
     # Verify modes allowed when speculative decoding is enabled.
     ragged_verify_modes: frozenset[str] = frozenset({"static"})
-
-    @property
-    def isas(self) -> frozenset[str]:
-        """Compatibility attribute for providers using the older name."""
-        return self.device_targets
 
 
 class NumericsKind(enum.Enum):
