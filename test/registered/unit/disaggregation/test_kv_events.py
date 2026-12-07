@@ -503,6 +503,24 @@ class TestTokenIdSuppression(unittest.TestCase):
         self.assertEqual(stored.block_size, 4)
         self.assertEqual(stored.cache_salt, "synthetic-salt")
         self.assertEqual(stored.session_id, "synthetic-session")
+
+    def test_lora_config_rejected_at_startup_when_token_ids_disabled(self):
+        with self.assertRaises(ValueError):
+            KVEventsConfig(
+                publisher="zmq", lora_name="my-lora", include_token_ids=False
+            )
+
+    def test_lora_config_allowed_when_token_ids_enabled(self):
+        config = KVEventsConfig(
+            publisher="zmq", lora_name="my-lora", include_token_ids=True
+        )
+        self.assertEqual(config.lora_name, "my-lora")
+        self.assertTrue(config.include_token_ids)
+
+    def test_base_model_config_allowed_when_token_ids_disabled(self):
+        config = KVEventsConfig(publisher="zmq", include_token_ids=False)
+        self.assertIsNone(config.lora_name)
+        self.assertFalse(config.include_token_ids)
         self.assertEqual(stored.medium, StorageMedium.CPU)
 
     def test_empty_lora_name_is_base(self):
