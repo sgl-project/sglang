@@ -99,10 +99,10 @@ async def wait_for_all(futures: Sequence[Future]) -> None:
     even when it has already finished. Read results with ``worker_result``.
     Cancelling the wait cancels futures that have not started.
     """
-    if any(_failed(future) for future in futures):
-        return
+    # Snapshot before the failure check: a future that fails in between is in
+    # ``pending`` and wakes the caller through its callback.
     pending = [future for future in futures if not future.done()]
-    if not pending:
+    if not pending or any(_failed(future) for future in futures):
         return
     loop = asyncio.get_running_loop()
     all_done = loop.create_future()
@@ -137,14 +137,20 @@ async def wait_for_all(futures: Sequence[Future]) -> None:
         raise
 
 
-async def worker_result(future: Future) -> Any:
+async def worker_result(future: Future, group: Sequence[Future] = ()) -> Any:
     """A worker future's result, suspending only while it still runs.
 
     After ``wait_for_all`` that happens only when another input failed first.
+    Cancelling the read cancels the futures in ``group`` that have not started.
     """
     if future.done():
         return future.result()
-    return await asyncio.wrap_future(future)
+    try:
+        return await asyncio.wrap_future(future)
+    except asyncio.CancelledError:
+        for sibling in group:
+            sibling.cancel()
+        raise
 
 
 def clear_inherited_media_budget():

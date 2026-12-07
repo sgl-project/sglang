@@ -121,6 +121,30 @@ def test_wait_for_all_resumes_once_an_input_fails():
         assert asyncio.run(resumed_before_the_slow_input(fail_first))
 
 
+class _FailsRightAfterFirstCheck(Future):
+    def __init__(self):
+        super().__init__()
+        self._checked = False
+
+    def done(self):
+        done = super().done()
+        if not self._checked:
+            self._checked = True
+            self.set_exception(ValueError("bad image"))
+        return done
+
+
+def test_wait_for_all_resumes_when_an_input_fails_between_its_checks():
+    """An input that fails right after the wait first sees it unfinished still wakes it."""
+
+    async def wait():
+        failing, slow = _FailsRightAfterFirstCheck(), Future()
+        await asyncio.wait_for(wait_for_all([failing, slow]), timeout=5)
+        return failing.exception() is not None and not slow.done()
+
+    assert asyncio.run(wait())
+
+
 def test_cancelled_wait_cancels_media_work_that_has_not_started():
     async def cancel_while_queued(pool, release):
         running = pool.submit(release.wait)
