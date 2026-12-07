@@ -281,7 +281,7 @@ class SchedulerDllmMixin:
         if (
             self.get_num_allocatable_reqs(running_bs) <= 0
             and self.dllm_manager.is_empty()
-            and not self.enable_priority_preemption
+            and not self.full_table_may_admit(running_batch)
         ):
             running_batch.batch_is_full = True
             return True

@@ -75,8 +75,9 @@ def _batch(reqs, mode, chunked_req=None):
     return batch
 
 
-def _waiting_req():
+def _waiting_req(priority=0):
     return SimpleNamespace(
+        priority=priority,
         owner_list=None,
         beam_group=None,
         token_indices_to_pool=None,
@@ -542,6 +543,148 @@ class TestRunningReqsHooks(CustomTestCase):
                     s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[running]))
 
                 self.assertEqual(asked, [int(not parked)])
+
+    def _full_shared_table(self, waiting, running, *, threshold=0):
+        """A scheduler on a shared memory with no request row free, and what
+        its pass did before it ended or reached preemption."""
+        s = _scheduler()
+        did = []
+
+        class _Adder(PrefillAdder):
+            preempts_by_demand = True
+
+            def __init__(self, *_, **__):
+                did.append("adder")
+                self.can_run_list = []
+                self.preempt_list = []
+                self.preempt_aborted = []
+
+            def budget_state(self):
+                return AddReqResult.CONTINUE
+
+            def preempt_before_matching(self, req, request_retirer):
+                raise _PassSeen
+
+            def should_defer(self, req):
+                raise _PassSeen
+
+        _prepare_preempting_pass(s, _Adder, waiting)
+        s.token_to_kv_pool_allocator.pools_share_memory = True
+        s.priority_scheduling_preemption_threshold = threshold
+        s.policy.calc_priority = lambda waiting, *args, **kwargs: (
+            did.append("rank") or list(waiting)
+        )
+        s._ack_waiting_health_checks = lambda: did.append("ack")
+        s.get_num_allocatable_reqs = lambda *_, num_held_rows=0, **__: num_held_rows
+        move(running, s.running_reqs)
+        return s, ScheduleBatch(reqs=list(running)), did
+
+    def test_a_full_shared_table_no_request_can_preempt_ends_the_pass_early(self):
+        """With no row free and no waiting request that outranks a running
+        one past the threshold, the pass ranks no queue and builds no adder,
+        whose construction prices every running request."""
+        for waiting_priority, threshold in ((0, 0), (2, 2), (-1, 0)):
+            with self.subTest(priority=waiting_priority, threshold=threshold):
+                s, running_batch, did = self._full_shared_table(
+                    [_waiting_req(waiting_priority)],
+                    [_queued_req("r", 0), _queued_req("q", 0)],
+                    threshold=threshold,
+                )
+
+                new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
+
+                self.assertIsNone(new_batch)
+                self.assertEqual(did, [])
+                self.assertTrue(running_batch.batch_is_full)
+
+    def test_a_full_shared_table_goes_on_for_a_request_that_outranks(self):
+        for waiting_priority, threshold in ((1, 0), (3, 2)):
+            with self.subTest(priority=waiting_priority, threshold=threshold):
+                s, running_batch, did = self._full_shared_table(
+                    [_waiting_req(0), _waiting_req(waiting_priority)],
+                    [_queued_req("r", 5), _queued_req("q", 0)],
+                    threshold=threshold,
+                )
+
+                with self.assertRaises(_PassSeen):
+                    s._get_new_batch_prefill_raw(None, running_batch)
+
+                self.assertEqual(did, ["ack", "rank", "adder"])
+
+    def test_a_running_request_preemption_cannot_take_keeps_no_pass_alive(self):
+        """Only running requests preemption may take count: not a session
+        turn, one that cannot resume, or one already finished."""
+
+        def session_turn(req):
+            req.session = SimpleNamespace(streaming=True)
+
+        def sent_embeds_output(req):
+            req.input_embeds = [[0.0]]
+            req.send_token_offset = 1
+
+        for mark in (session_turn, sent_embeds_output, _finish):
+            with self.subTest(running=mark.__name__):
+                running = _queued_req("r", 0)
+                mark(running)
+                s, running_batch, did = self._full_shared_table(
+                    [_waiting_req(9)], [running]
+                )
+
+                new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
+
+                self.assertIsNone(new_batch)
+                self.assertEqual(did, [])
+
+    def test_a_full_shared_table_goes_on_for_a_parked_session_turn(self):
+        """A session turn runs on the row its session parked, so the pass goes
+        on for it though it outranks no one."""
+        for parked in (True, False):
+            with self.subTest(parked=parked):
+                turn = _waiting_req(0)
+                turn.session = SimpleNamespace(streaming=True, session_id="s")
+                turn.to_finish = None
+                s, running_batch, did = self._full_shared_table(
+                    [turn], [_queued_req("r", 0)]
+                )
+                session = StreamingSession(cache=None)
+                if parked:
+                    session.slots["s"] = SessionSlot(kv=SimpleNamespace(holds_kv=True))
+                s.tree_cache = SimpleNamespace(buffer_pipeline=None, session=session)
+
+                with patch(
+                    "sglang.srt.managers.scheduler.UnifiedRadixCache", SimpleNamespace
+                ):
+                    try:
+                        s._get_new_batch_prefill_raw(None, running_batch)
+                    except _PassSeen:
+                        pass
+
+                self.assertEqual(did, ["ack", "rank", "adder"] if parked else [])
+
+    def test_a_full_fixed_pool_goes_on_as_before(self):
+        s, running_batch, did = self._full_shared_table(
+            [_waiting_req(0)], [_queued_req("r", 0)]
+        )
+        s.token_to_kv_pool_allocator.pools_share_memory = False
+
+        with self.assertRaises(_PassSeen):
+            s._get_new_batch_prefill_raw(None, running_batch)
+
+        self.assertEqual(did, ["ack", "rank", "adder"])
+
+    def test_a_full_dllm_pass_no_request_can_preempt_is_skipped(self):
+        for waiting_priority, skipped in ((0, True), (1, False)):
+            with self.subTest(priority=waiting_priority):
+                s, running_batch, _ = self._full_shared_table(
+                    [_waiting_req(waiting_priority)], [_queued_req("r", 0)]
+                )
+                s.get_num_allocatable_reqs = lambda *args, **kwargs: 0
+                s.dllm_manager = SimpleNamespace(is_empty=lambda: True)
+                running_batch.batch_is_full = False
+
+                self.assertEqual(
+                    s._should_skip_prefill(running_batch=running_batch), skipped
+                )
 
     def test_a_fixed_pool_preempts_for_a_full_batch_before_matching(self):
         """A fixed pool's adder preempts by token counts as soon as the batch

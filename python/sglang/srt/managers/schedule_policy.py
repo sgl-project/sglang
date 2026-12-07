@@ -1193,6 +1193,41 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
     )
 
 
+def preemptible(running_req: Req) -> bool:
+    """Whether preemption may take ``running_req`` from the running batch."""
+    # NOTE: A request finishes in two phases:
+    #   1. In process_batch_result_decode, it is marked finished_reason
+    #      but stays in the running batch for one more step.
+    #   2. In update_running_batch (next step), it is removed from the batch.
+    # A phase-1 request is still listed in the batch, but its KV is already
+    # freed: releasing it again would free it twice, so skip it.
+    return (
+        not running_req.finished()
+        and running_req.beam_group is None
+        # The session keeps a preempted turn's row and KV, so it frees no row.
+        and not (running_req.session is not None and running_req.session.streaming)
+        # Releasing one that cannot resume would abort it.
+        and running_req.resumable_by_reprefill
+    )
+
+
+def _priority_rank(req: Req) -> int:
+    """``req``'s priority, higher for the request scheduled first."""
+    priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
+    return req.priority * (-priority_sign)
+
+
+def may_preempt(waiting: Iterable[Req], running: Iterable[Req], threshold: int) -> bool:
+    """Whether some ``waiting`` request outranks, by more than ``threshold``, a
+    ``running`` request preemption may take. It compares priorities only, so a
+    pass can ask before it builds an adder."""
+    ranks = [_priority_rank(r) for r in running if preemptible(r)]
+    if not ranks:
+        return False
+    lowest = min(ranks)
+    return any(_priority_rank(req) - lowest > threshold for req in waiting)
+
+
 class PrefillAdder:
     def __init__(
         self,
@@ -2830,30 +2865,16 @@ class PrefillAdder:
 
     def _preemption_candidates(self, req: Req) -> List[Req]:
         """The running requests ``req`` outranks, the first to preempt first."""
-        priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
-
-        # NOTE: A request finishes in two phases:
-        #   1. In process_batch_result_decode, it is marked finished_reason
-        #      but stays in the running batch for one more step.
-        #   2. In update_running_batch (next step), it is removed from the batch.
-        # A phase-1 request is still listed here, but its KV is already
-        # freed: releasing it again would free it twice, so skip it.
         valid_running_reqs = (
             r
             for r in self.running_batch.reqs
-            if r not in self.preempt_list
-            and not r.finished()
-            and r.beam_group is None
-            # The session keeps a preempted turn's row and KV, so it frees no row.
-            and not (r.session is not None and r.session.streaming)
-            # Releasing one that cannot resume would abort it.
-            and r.resumable_by_reprefill
+            if r not in self.preempt_list and preemptible(r)
         )
 
         sorted_valid_running_reqs = sorted(
             valid_running_reqs,
             key=lambda x: (
-                x.priority * (-priority_sign),
+                _priority_rank(x),
                 -x.time_stats.wait_queue_entry_time,
             ),
         )
@@ -2861,7 +2882,7 @@ class PrefillAdder:
         candidates = []
         for running_req in sorted_valid_running_reqs:
             # Priority difference needs to meet the threshold to be preemptible.
-            priority_diff = (req.priority - running_req.priority) * (-priority_sign)
+            priority_diff = _priority_rank(req) - _priority_rank(running_req)
             if priority_diff <= self.priority_scheduling_preemption_threshold:
                 break
             candidates.append(running_req)

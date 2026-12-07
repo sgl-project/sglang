@@ -274,6 +274,7 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
+    may_preempt,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
@@ -5117,6 +5118,27 @@ class Scheduler(
                 return leaving
         return running_bs + 1
 
+    def full_table_may_admit(self, running_batch: ScheduleBatch) -> bool:
+        """Whether a pass with no request row free may still admit a waiting
+        request. On a shared memory it may for one that outranks a running
+        request preemption may take, or for a session turn, which runs on the
+        row its session parked; otherwise the pass ends before it ranks the
+        queue or builds an adder, as it does without preemption. A fixed pool
+        always goes on with preemption enabled."""
+        if not self.enable_priority_preemption:
+            return False
+        if not shares_memory(self.token_to_kv_pool_allocator):
+            return True
+        if may_preempt(
+            self.waiting_queue,
+            running_batch.reqs,
+            self.priority_scheduling_preemption_threshold,
+        ):
+            return True
+        return isinstance(self.tree_cache, UnifiedRadixCache) and any(
+            map(self.tree_cache.session.will_lend_record, self.waiting_queue)
+        )
+
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
@@ -5291,7 +5313,7 @@ class Scheduler(
         if (
             num_allocatable_reqs <= 0
             and self.chunked_req is None
-            and not self.enable_priority_preemption
+            and not self.full_table_may_admit(running_batch)
         ):
             running_batch.batch_is_full = True
             return None, running_batch
