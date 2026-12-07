@@ -32,6 +32,9 @@ COMPONENTS = (
     ("ucx", "openucx/ucx", "/sgl-workspace/ucx"),
     ("nixl", "ai-dynamo/nixl", "/sgl-workspace/nixl"),
 )
+NOT_INSTALLED = "not installed"
+# Images before ROCm 10 install ROCm from system packages, not from pip.
+ROCM_VERSION_FILE = Path("/opt/rocm/.info/version")
 
 
 def git_commit(path: Path) -> str:
@@ -48,9 +51,10 @@ def git_commit(path: Path) -> str:
 
 def component_version(source: str) -> str:
     """Of a git checkout (a path), its commit; of a pip distribution, the
-    commit it was installed from, else its version. Empty when unknown."""
+    commit it was installed from, else its version. NOT_INSTALLED when the
+    image does not have it, empty when it could not be read."""
     if source.startswith("/"):
-        return git_commit(Path(source))
+        return git_commit(Path(source)) if Path(source).exists() else NOT_INSTALLED
     # Any failure is "unknown": a version must not stop a run.
     try:
         dist = importlib.metadata.distribution(source)
@@ -62,6 +66,10 @@ def component_version(source: str) -> str:
             checkout = Path(direct_url["url"].removeprefix("file://"))
             return git_commit(checkout) or dist.version
         return dist.version
+    except importlib.metadata.PackageNotFoundError:
+        if source == "rocm-sdk-core" and ROCM_VERSION_FILE.exists():
+            return ROCM_VERSION_FILE.read_text().strip()
+        return NOT_INSTALLED
     except Exception:
         return ""
 
