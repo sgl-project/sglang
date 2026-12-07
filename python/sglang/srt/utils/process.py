@@ -20,6 +20,7 @@ import itertools
 import logging
 import math
 import os
+import re
 import resource
 import shutil
 import signal
@@ -208,30 +209,82 @@ def available_cpu_count() -> int:
 
 
 def _cgroup_cpu_quota(
-    *, proc_cgroup: str = "/proc/self/cgroup", root: str = "/sys/fs/cgroup"
+    *,
+    proc_cgroup: str = "/proc/self/cgroup",
+    mountinfo: str = "/proc/self/mountinfo",
 ) -> Optional[float]:
-    """The tightest CPU quota, in CPUs, on this process's cgroup path; None if unlimited."""
+    """The tightest CPU quota, in CPUs, on this process's visible cgroup path.
+
+    None if unlimited. A cgroup mount can expose a subtree of the hierarchy, so
+    the process's path is taken relative to the mounted root.
+    """
     try:
         with open(proc_cgroup) as f:
             entries = f.read().splitlines()
-    except OSError:
+        with open(mountinfo) as f:
+            mounts = [_parse_mountinfo_line(line) for line in f.read().splitlines()]
+    except (OSError, ValueError, IndexError):
         return None
     quotas = []
     for entry in entries:
         _, controllers, path = entry.split(":", 2)
         if controllers == "":
-            base, read = root, _read_cgroup2_quota
+            fstype, controller, read = "cgroup2", None, _read_cgroup2_quota
         elif "cpu" in controllers.split(","):
-            base, read = os.path.join(root, "cpu"), _read_cgroup1_quota
+            fstype, controller, read = "cgroup", "cpu", _read_cgroup1_quota
         else:
             continue
-        # A container's own view starts at "/"; on the host, every ancestor may limit it.
-        parts = [part for part in path.split("/") if part]
+        directory = _cgroup_directory(
+            mounts, path=path, fstype=fstype, controller=controller
+        )
+        if directory is None:
+            continue
+        mount_point, parts = directory
+        # Every visible ancestor may also limit the process.
         for depth in range(len(parts), -1, -1):
-            quota = read(os.path.join(base, *parts[:depth]))
+            quota = read(os.path.join(mount_point, *parts[:depth]))
             if quota is not None:
                 quotas.append(quota)
     return min(quotas, default=None)
+
+
+def _parse_mountinfo_line(line: str) -> tuple[str, str, str, set[str]]:
+    """(root, mount point, fstype, super options) of one /proc/self/mountinfo line."""
+    fields, _, tail = line.partition(" - ")
+    fields, tail = fields.split(), tail.split()
+    return (
+        _unescape_mount_path(fields[3]),
+        _unescape_mount_path(fields[4]),
+        tail[0],
+        set(tail[2].split(",")),
+    )
+
+
+def _unescape_mount_path(value: str) -> str:
+    # mountinfo writes space, tab, newline and backslash as octal escapes.
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
+
+
+def _cgroup_directory(
+    mounts: list[tuple[str, str, str, set[str]]],
+    *,
+    path: str,
+    fstype: str,
+    controller: Optional[str],
+) -> Optional[tuple[str, list[str]]]:
+    """The mount point showing `path`, and `path`'s parts below the mounted root."""
+    best = None
+    for root, mount_point, mount_fstype, options in mounts:
+        if mount_fstype != fstype or (controller and controller not in options):
+            continue
+        relative = os.path.relpath(path, root)
+        if relative == ".." or relative.startswith("../"):
+            continue
+        if best is None or len(root) > len(best[0]):
+            best = (root, mount_point, relative)
+    if best is None:
+        return None
+    return best[1], [part for part in best[2].split("/") if part not in ("", ".")]
 
 
 def _read_cgroup2_quota(directory: str) -> Optional[float]:

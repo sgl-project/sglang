@@ -24,11 +24,19 @@ class TestAvailableCpuCount(CustomTestCase):
         with open(path, "w") as f:
             f.write(content)
 
-    def _quota(self, proc_cgroup: str):
+    def _quota(self, proc_cgroup: str, *, v2_root: str = "/", v1_root: str = "/"):
+        """Mount the v2 hierarchy's `v2_root` at fs and the v1 cpu one's at fs/cpu."""
+        fs = os.path.join(self.root, "fs")
         self._write("proc_self_cgroup", proc_cgroup)
+        self._write(
+            "proc_self_mountinfo",
+            f"30 25 0:26 {v2_root} {fs} rw,nosuid shared:4 - cgroup2 cgroup2 rw\n"
+            f"31 25 0:27 {v1_root} {fs}/cpu rw,nosuid shared:5 - cgroup cgroup rw,cpu,cpuacct\n"
+            "32 25 0:28 / /proc rw - proc proc rw\n",
+        )
         return process._cgroup_cpu_quota(
             proc_cgroup=os.path.join(self.root, "proc_self_cgroup"),
-            root=os.path.join(self.root, "fs"),
+            mountinfo=os.path.join(self.root, "proc_self_mountinfo"),
         )
 
     def test_cgroup2_takes_the_tightest_quota_on_the_path(self):
@@ -42,6 +50,16 @@ class TestAvailableCpuCount(CustomTestCase):
         """Inside a cgroup namespace the process sits at "/" and its limit is at the root."""
         self._write("fs/cpu.max", "250000 100000\n")
         self.assertEqual(self._quota("0::/\n"), 2.5)
+
+    def test_mounted_subtree_reads_the_limit_below_its_root(self):
+        """A container that mounts its pod's cgroup subtree still finds its own limit.
+
+        With /host/pod mounted at the cgroup root and the process in
+        /host/pod/worker, the limit lives in <mount>/worker, not <mount>/host/pod/worker.
+        """
+        self._write("fs/cpu.max", "max 100000\n")
+        self._write("fs/worker/cpu.max", "100000 100000\n")
+        self.assertEqual(self._quota("0::/host/pod/worker\n", v2_root="/host/pod"), 1.0)
 
     def test_unlimited_cgroups_have_no_quota(self):
         self._write("fs/cpu.max", "max 100000\n")
