@@ -460,10 +460,10 @@ Hybrid window attention constraints:
 - Ulysses sequence parallelism is supported (QK-norm + RoPE run after the
   all-to-all on the head shard); `--ring-degree` greater than 1,
   `torch.compile`, and breakable CUDA graph execution are rejected.
-- On ROCm the window softmax, the full-cover dense leg, and the text
-  encoder's dense attention run on AITER Triton varlen
-  (`aiter.ops.triton.attention.mha`), falling back to per-segment PyTorch SDPA
-  if AITER is unavailable. Validated on MI355X (gfx950).
+- On ROCm the window softmax runs on AITER Triton varlen
+  (`aiter.ops.triton.attention.mha`), and the full-cover dense leg and the
+  text encoder's dense attention run on the `aiter` backend. AITER with the
+  Triton MHA module is required. Validated on MI355X (gfx950).
 
 **V-MoBA (`vmoba_attn`)**
 

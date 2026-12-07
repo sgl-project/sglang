@@ -20,8 +20,8 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import VDNH3Layout
 
-# ROCm admits the same backend and runs the window through AITER Triton varlen,
-# falling back to SDPA. HIP reports torch.cuda.is_available().
+# ROCm admits the same backend and runs the window through AITER Triton varlen.
+# HIP reports torch.cuda.is_available().
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="hybrid_window_attn_h3 kernels need a GPU",
@@ -289,9 +289,6 @@ def test_empty_cu_seqlens_host_falls_back_to_device_bounds(monkeypatch) -> None:
     must fall back to cu_seqlens instead of raising IndexError on bounds[1]."""
     from unittest.mock import Mock
 
-    # ROCm's dense_varlen calls _fa_varlen directly; BCG and the dense fallback are CUDA-only.
-    monkeypatch.setattr(torch.version, "hip", None)
-
     layout = _layout()
     q = torch.zeros(layout.seq_len, HEADS, HEAD_DIM)
     cu = torch.tensor([0, layout.used, layout.seq_len], dtype=torch.int32)
@@ -381,7 +378,6 @@ def test_hybrid_attention_core_restores_bcg_live_bounds(monkeypatch) -> None:
         minimax_h3_vdn_attention as vdn_attn,
     )
 
-    monkeypatch.setattr(torch.version, "hip", None)
     layout = _layout()
     full_meta = HybridWindowAttentionH3MetadataBuilder().build(
         layout=layout, hybrid=_hybrid(radius=NUM_FRAMES), device=torch.device("cpu")
@@ -498,42 +494,25 @@ def test_hybrid_attention_core_restores_bcg_live_bounds(monkeypatch) -> None:
     assert dense_mock.call_args.kwargs["cu_seqlens"].tolist() == list(aligned_bounds)
 
 
-def test_rocm_varlen_falls_back_when_aiter_lacks_the_symbol(monkeypatch) -> None:
-    """An AITER build whose Triton mha module has no flash_attn_varlen_func must
-    switch the process to SDPA instead of raising AttributeError."""
-    import importlib
+def test_rocm_resolver_requires_aiter_triton_varlen(monkeypatch) -> None:
+    """An AITER build without Triton flash_attn_varlen_func is rejected when the
+    backend is selected, not at the first window forward."""
     import types
 
-    from sglang.multimodal_gen.runtime.layers.attention.backends import (
-        hybrid_window_attn_h3 as backend,
+    from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+    from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
+
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.ops.triton.attention.mha",
+        types.ModuleType("aiter.ops.triton.attention.mha"),
     )
-
-    real_import = importlib.import_module
-
-    def import_without_symbol(name, *args, **kwargs):
-        if name == "aiter.ops.triton.attention.mha":
-            return types.SimpleNamespace()
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(backend, "_ROCM_SOFTMAX", "aiter")
-    monkeypatch.setattr(backend.importlib, "import_module", import_without_symbol)
-    backend._aiter_triton_varlen_func.cache_clear()
-    torch.manual_seed(0)
-    q, k, v = (torch.randn(10, HEADS, 64) for _ in range(3))
-    cu = torch.tensor([0, 4, 10], dtype=torch.int32)
-    try:
-        out = backend._rocm_varlen(
-            q, k, v, cu_q=cu, cu_k=cu, max_q=6, max_k=6, scale=64**-0.5
+    with pytest.raises(ImportError, match="flash_attn_varlen_func"):
+        RocmPlatform.get_attn_backend_cls_str(
+            AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3,
+            head_size=HEAD_DIM,
+            dtype=torch.bfloat16,
         )
-    finally:
-        backend._aiter_triton_varlen_func.cache_clear()
-
-    assert backend._ROCM_SOFTMAX == "sdpa"
-    for start, end in ((0, 4), (4, 10)):
-        expected = torch.nn.functional.scaled_dot_product_attention(
-            *(t[start:end].transpose(0, 1) for t in (q, k, v)), scale=64**-0.5
-        ).transpose(0, 1)
-        torch.testing.assert_close(out[start:end], expected)
 
 
 if __name__ == "__main__":
