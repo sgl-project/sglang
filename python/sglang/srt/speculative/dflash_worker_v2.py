@@ -37,6 +37,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -583,6 +584,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _hosts_draft: bool = True
     _runtime = None  # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
     _verify_planner: Optional[DSparkVerifyPlanner] = None
+    _verify_row_shard: bool = False
     _aux_pending: bool = False
 
     @property
@@ -937,15 +939,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             or self._verify_planner is not None
             or self.lilicorr is not None
             or self._runtime is not None
-            or not hasattr(target_lp, "enable_verify_row_shard")
         ):
             return False
         lm_head = unwrap_lora_layer(self.target_worker.model_runner.model.lm_head)
-        shard_width = getattr(lm_head, "num_embeddings_per_partition", None)
-        if shard_width is None:
+        if not isinstance(lm_head, VocabParallelEmbedding):
             return False
+        shard_width = int(lm_head.num_embeddings_per_partition)
         enabled = target_lp.enable_verify_row_shard(
-            block_size=int(self.block_size), shard_width=int(shard_width)
+            block_size=int(self.block_size), shard_width=shard_width
         )
         if enabled and self._target_tp_rank == 0:
             logger.info(
@@ -953,9 +954,21 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "logits row all-to-all (shard width %d, block %d) replaces the vocab "
                 "all-gather; each rank samples its own requests",
                 get_parallel().attn_tp_size,
-                int(shard_width),
+                shard_width,
                 int(self.block_size),
             )
+            # `_row_shard_sampling_ok`: a sampled batch shards only on staged
+            # selector candidates (the stock sampling kernel reads full rows).
+            stages_samples = (
+                self.selector is not None and self._selector_sampling_enabled
+            ) or self._corrector_sampling_enabled
+            if not stages_samples and is_dflash_sampling_verify_available():
+                logger.warning(
+                    "DFLASH verify row shard: no candidate selector or corrector "
+                    "samples the draft, so only all-greedy verify batches shard; a "
+                    "sampled batch all-gathers full FP32 logits after the row "
+                    "all-to-all, about twice the bytes of the stock bf16 vocab gather"
+                )
         return enabled
 
     def _row_shard_sampling_ok(self, verify: VerifyStep, layout) -> bool:
@@ -4111,7 +4124,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             kv_weight_version_record = target_out.kv_weight_version_record
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
-        row_shard = getattr(logits_output, "next_token_logits_row_shard", None)
+        row_shard = (
+            logits_output.next_token_logits_row_shard
+            if self._verify_row_shard
+            else None
+        )
         sharded = False
         if row_shard is not None:
             logits_output.next_token_logits_row_shard = None

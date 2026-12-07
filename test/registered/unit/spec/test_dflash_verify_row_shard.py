@@ -1,6 +1,7 @@
 """Row-sharded DFLASH target-verify sampling (SGLANG_OPT_DFLASH_VERIFY_ROW_SHARD):
 the plan, who opts in, and which verify batches sample on row-sharded logits."""
 
+import dataclasses
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,10 +10,13 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor as lp
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.speculative import dflash_worker_v2
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.srt.speculative.verify_row_shard import (
     VerifyRowShard,
+    _slice_sampling_info,
     plan_row_shard,
     row_shard_enabled,
 )
@@ -182,15 +186,24 @@ def test_batches_that_read_full_rows_gather(sampling_kernel):
         assert ok(worker, _verify(all_greedy=False), None)
 
 
-def _worker(**overrides):
+def _lm_head(shard_width=1024):
+    head = Mock(spec=VocabParallelEmbedding)
+    head.num_embeddings_per_partition = shard_width
+    return head
+
+
+def _worker(lm_head=None, **overrides):
     target_lp = Mock()
     target_lp.enable_verify_row_shard.return_value = True
-    lm_head = SimpleNamespace(num_embeddings_per_partition=1024)
+    lm_head = _lm_head() if lm_head is None else lm_head
     attrs = dict(
         _target_logits_processor=target_lp,
         _verify_planner=None,
         lilicorr=None,
         _runtime=None,
+        selector=None,
+        _selector_sampling_enabled=True,
+        _corrector_sampling_enabled=True,
         block_size=8,
         _target_tp_rank=1,
         target_worker=SimpleNamespace(
@@ -223,6 +236,80 @@ def test_worker_opts_in_only_when_enabled():
             worker, target_lp = _worker()
             target_lp.enable_verify_row_shard.return_value = False
             assert not enable(worker)
+            # Only a vocab-parallel LM head has vocab shards to exchange.
+            head = SimpleNamespace(num_embeddings_per_partition=1024)
+            worker, target_lp = _worker(lm_head=head)
+            assert not enable(worker)
+            target_lp.enable_verify_row_shard.assert_not_called()
+
+
+@pytest.mark.parametrize("sampling_kernel", [True, False])
+def test_worker_warns_when_sampled_batches_cannot_shard(sampling_kernel):
+    """Without a selector or corrector staging sampled candidates, a sampled batch
+    always rebuilds the full logits; the opt-in still shards all-greedy batches."""
+    enable = DFlashWorkerV2._maybe_enable_verify_row_shard
+    stagers = {
+        "corrector": dict(_corrector_sampling_enabled=True),
+        "selector": dict(selector=object(), _corrector_sampling_enabled=False),
+        "none": dict(_corrector_sampling_enabled=False),
+        "selector, no sampling": dict(
+            selector=object(),
+            _selector_sampling_enabled=False,
+            _corrector_sampling_enabled=False,
+        ),
+    }
+    with (
+        patch.object(dflash_worker_v2, "unwrap_lora_layer", side_effect=lambda m: m),
+        patch.object(
+            dflash_worker_v2,
+            "is_dflash_sampling_verify_available",
+            return_value=sampling_kernel,
+        ),
+        patch.object(
+            dflash_worker_v2,
+            "get_parallel",
+            return_value=SimpleNamespace(attn_tp_size=8),
+        ),
+        envs.SGLANG_OPT_DFLASH_VERIFY_ROW_SHARD.override(True),
+    ):
+        for name, attrs in stagers.items():
+            worker, _ = _worker(_target_tp_rank=0, **attrs)
+            with patch.object(dflash_worker_v2, "logger") as logger:
+                assert enable(worker), name
+            expect = sampling_kernel and name not in ("corrector", "selector")
+            assert logger.warning.call_count == int(expect), name
+            logger.info.assert_called_once()
+
+
+def test_slice_sampling_info_keeps_a_sampling_batch_info():
+    bs = 6
+    info = SamplingBatchInfo(
+        vocab_size=32,
+        device="cpu",
+        temperatures=torch.arange(bs, dtype=torch.float32).view(bs, 1),
+        top_ps=torch.linspace(0.5, 1.0, bs),
+        top_ks=torch.arange(bs, dtype=torch.int32),
+        min_ps=torch.linspace(0.0, 0.1, bs),
+        sampling_seeds=torch.arange(100, 100 + bs),
+        facts=SamplingFacts(need_top_p=True),
+    )
+    got = _slice_sampling_info(info, 2, 5)
+    assert type(got) is SamplingBatchInfo
+    for name in ("temperatures", "top_ps", "top_ks", "min_ps", "sampling_seeds"):
+        assert torch.equal(getattr(got, name), getattr(info, name)[2:5]), name
+    for field in dataclasses.fields(SamplingBatchInfo):
+        if field.name not in (
+            "temperatures",
+            "top_ps",
+            "top_ks",
+            "min_ps",
+            "sampling_seeds",
+        ):
+            assert getattr(got, field.name) is getattr(info, field.name), field.name
+    unseeded = _slice_sampling_info(
+        dataclasses.replace(info, sampling_seeds=None), 0, 3
+    )
+    assert unseeded.sampling_seeds is None
 
 
 if __name__ == "__main__":

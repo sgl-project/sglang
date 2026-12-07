@@ -27,15 +27,18 @@ gather. A row-sharded batch does not take the deferred vocab-shard paths
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from functools import partial
-from types import SimpleNamespace
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import msgspec
 import torch
 
 from sglang.srt.environ import envs
+
+if TYPE_CHECKING:
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 logger = logging.getLogger(__name__)
 
@@ -182,19 +185,21 @@ def local_greedy_predict(
     return gather_request_values(local, shard, bs)[0]
 
 
-def _slice_sampling_info(sampling_info, lo: int, hi: int):
+def _slice_sampling_info(
+    sampling_info: SamplingBatchInfo, lo: int, hi: int
+) -> SamplingBatchInfo:
     def _rows(t):
         return None if t is None else t[lo:hi]
 
-    # The batch's facts stay valid for a row subset: a truncation some row of the
-    # subset needs is one the batch needs.
-    return SimpleNamespace(
+    # The batch's facts hold for any row subset, and the stage inputs are None on
+    # this path (`DFlashWorkerV2._row_shard_sampling_ok`): slice the params only.
+    return dataclasses.replace(
+        sampling_info,
         temperatures=sampling_info.temperatures[lo:hi],
         top_ps=_rows(sampling_info.top_ps),
         top_ks=_rows(sampling_info.top_ks),
         min_ps=_rows(sampling_info.min_ps),
-        sampling_seeds=_rows(getattr(sampling_info, "sampling_seeds", None)),
-        facts=sampling_info.facts,
+        sampling_seeds=_rows(sampling_info.sampling_seeds),
     )
 
 
@@ -205,7 +210,7 @@ def selector_sampling_accept_local(
     candidates: torch.Tensor,
     candidate_ids: torch.Tensor,
     q_rows: torch.Tensor,
-    sampling_info,
+    sampling_info: SamplingBatchInfo,
     draft_input,
     draft_probs_buf: Optional[torch.Tensor],
     block_verification: bool,

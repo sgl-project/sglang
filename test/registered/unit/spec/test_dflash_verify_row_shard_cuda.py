@@ -16,7 +16,7 @@ import torch.distributed as dist
 from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
 from sglang.kernels.ops.speculative.dspark.dspark_accept import accept_sampling
 from sglang.srt.layers import sampling_renorm
-from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative import verify_row_shard as vrs
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -184,7 +184,8 @@ def _sampling_inputs(bs, vocab, mode, seed):
     root = torch.randint(0, vocab, (bs, 1), generator=gen, device="cuda")
     candidates = torch.cat([root, candidate_ids[:, :, 0]], dim=1)
     top_k = 20 if mode in ("top_k", "top_k_top_p") else TOP_K_ALL
-    info = SimpleNamespace(
+    info = SamplingBatchInfo(
+        vocab_size=vocab,
         temperatures=torch.rand(bs, 1, generator=gen, device="cuda") + 0.5,
         top_ps=torch.full((bs,), 0.9 if "top_p" in mode else 1.0, device="cuda"),
         top_ks=torch.full((bs,), top_k, dtype=torch.int32, device="cuda"),
