@@ -152,11 +152,12 @@ class TestRequestEndCheckpoints(CustomTestCase):
         end, so a running request whose tracking reached the prompt end publishes
         that state, on an aggregated worker as on a PD prefill worker."""
         for mode in ("null", "prefill"):
+            # Building the cache publishes the runtime config the override needs.
+            cache, allocator, pool = _build(2)
             with (
                 self.subTest(mode=mode),
                 get_disagg().override(disaggregation_mode=mode),
             ):
-                cache, allocator, pool = _build(2)
                 partial = _running_req(cache, allocator, pool, up_to=8)
                 cache.checkpoint(partial, up_to=8)
                 self.assertEqual(_cached_len(cache, PROMPT), 0)
