@@ -62,8 +62,8 @@ class LoopMessageBank:
         elif supports_fa4():
             from sglang.kernels.ops.attention.inkling2_attn_res import attn_res
         else:
-            from sglang.kernels.ops.attention.inkling2_attn_res_ref import (
-                attn_res_ref as attn_res,
+            from sglang.kernels.ops.attention.inkling2_attn_res_triton import (
+                attn_res_fused as attn_res,
             )
 
         rows = _SIDE_ROWS[side]
