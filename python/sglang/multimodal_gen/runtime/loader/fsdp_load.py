@@ -345,6 +345,12 @@ def maybe_load_fsdp_model(
     if getattr(model, "_pp_layers", None) is not None:
         prune_pipeline_stage(model)
 
+    quant_config = init_params.get("quant_config")
+    if quant_config is not None and hasattr(
+        quant_config, "validate_has_quantized_layers"
+    ):
+        quant_config.validate_has_quantized_layers(model_cls.__name__)
+
     # Check if we should use FSDP
     use_fsdp = fsdp_inference
 

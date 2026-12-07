@@ -122,6 +122,14 @@ backend.
       <td>MXFP4 requires ROCm and MI350+ (gfx95x). Weights quantized at load time, activations quantized to <code>fp8</code> / <code>mxfp4</code> dynamically.</td>
     </tr>
     <tr>
+      <td><code>int8_wo</code> / <code>int4_wo</code> (weight-only online quantization)</td>
+      <td>Unquantized BF16/FP16 checkpoint</td>
+      <td><code>--quantization &#123;int8_wo,int4_wo&#125;</code> or <code>--component-quantizations.&lt;component&gt; &#123;int8_wo,int4_wo&#125;</code></td>
+      <td>Native DiTs and native TextEncoders; pass <code>--quantization-group-size &#123;32,64,128,256&#125;</code> (default <code>128</code>)</td>
+      <td>None (pure PyTorch)</td>
+      <td>Apple MPS, CUDA, and CPU. Weights stream-quantize per completed logical parameter on load to group-wise symmetric <code>int8</code> or packed <code>uint8</code> (4-bit), reducing resident weight footprint while dequantizing to activation dtype (BF16/FP16) on each linear call. <code>fp32</code> precision, FSDP, and <code>--direct-gpu-weight-loading</code> are not supported; edge layers whose global <code>input_size</code> is not divisible by <code>group_size</code> stay unquantized.</td>
+    </tr>
+    <tr>
       <td><code>convrot_int8</code> (online quantization)</td>
       <td>Unquantized BF16/FP16 checkpoint</td>
       <td><code>--component-quantizations.&lt;component&gt; convrot_int8</code></td>
@@ -1533,3 +1541,33 @@ The offline MXFP4 checkpoint stores weights in an FP8 container and includes dua
 scales (`weight_scale`, `weight_dual_scale`). If exported with smooth quantization,
 `mul_scale` is loaded and applied before activation quantization to keep activations
 aligned with the calibrated weights.
+
+## Weight-Only INT8 / INT4 Online Quantization (`int8_wo` / `int4_wo`)
+
+For standard BF16/FP16 checkpoints on Apple MPS, CUDA, or CPU, `--quantization int8_wo`
+and `--quantization int4_wo` perform pure-PyTorch group-wise symmetric weight-only
+quantization during streaming model load (default `--quantization-group-size 128`,
+valid choices `32`, `64`, `128`, `256`).
+
+- **DiT checkpoints**: quantize incrementally per completed logical parameter as shards
+  load, storing `int8` weights (`int8_wo`) or nibble-packed `uint8` weights (`int4_wo`)
+  with per-group `float32` scales (`weight_scale`).
+- **Native TextEncoders**: use `--component-quantizations.text_encoder int4_wo` (with a
+  BF16/FP16 encoder precision).
+- **Exclusions and alignment**: `--quantization-ignored-layers` and
+  `--quantization-overrides` work with both formats; small edge layers whose global
+  `input_size` is not divisible by `group_size` stay unquantized automatically while
+  row-parallel shard misalignment fails fast.
+- **Runtime contract**: requires BF16 or FP16 compute precision (no `fp32`), FSDP
+  disabled, and no `--direct-gpu-weight-loading`. Weight-only layers reduce memory
+  footprint by ~2x (`int8_wo`) or ~4x (`int4_wo`) and dequantize to BF16/FP16 on each
+  linear call rather than executing native INT8/INT4 GEMM kernels.
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
+  --quantization int4_wo \
+  --quantization-group-size 128 \
+  --prompt "ocean waves crashing against dark volcanic rocks" \
+  --save-output
+```

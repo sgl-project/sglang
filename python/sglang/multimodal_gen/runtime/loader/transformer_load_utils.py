@@ -42,6 +42,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     parse_precision_rules,
     quant_sub_configs,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.weight_only_int import (
+    WEIGHT_ONLY_ONLINE_METHODS,
+)
 from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     GGUFRuntimeLayout,
     build_gguf_runtime_layout,
@@ -1121,6 +1124,7 @@ def _build_mixed_precision_config(*, server_args: ServerArgs) -> QuantizationCon
         base_format=server_args.quantization,
         rules=rules,
         ignored_layers=server_args.quantization_ignored_layers,
+        group_size=getattr(server_args, "quantization_group_size", None),
     )
 
 
@@ -1185,21 +1189,41 @@ def _resolve_quant_config(
                 "such as owner/repo:Q4_K_M)."
             )
 
+        if server_args.quantization in WEIGHT_ONLY_ONLINE_METHODS:
+            existing_ckpt_quant = get_quant_config(
+                hf_config,
+                component_model_path,
+                reverse_param_names_mapping=reverse_param_names_mapping_dict,
+                quant_ignore_remap=quant_ignore_remap_dict,
+            )
+            if existing_ckpt_quant is not None or any(
+                get_quant_config_from_safetensors_metadata(path) is not None
+                for path in safetensors_list
+            ):
+                raise ValueError(
+                    f"Checkpoint {component_model_path!r} is already quantized; "
+                    f"do not also set --quantization {server_args.quantization}"
+                )
+
         if (
             server_args.quantization in MIXED_PRECISION_FORMATS
             and server_args.quantization_overrides
         ):
             return _build_mixed_precision_config(server_args=server_args)
-        # Online-quant convention: for `fp8`, `mxfp4`, `convrot_int8` and
-        # `nvfp4`, a no-arg QuantizationConfig() selects the post-load path --
-        # weights load in source dtype and are quantized in
+        # Online-quant convention: for `fp8`, `mxfp4`, `convrot_int8`, `nvfp4`,
+        # `int8_wo` and `int4_wo`, a no-arg QuantizationConfig() selects the
+        # post-load path -- weights load in source dtype and are quantized in
         # process_weights_after_loading. Only those configs take
-        # --quantization-ignored-layers.
+        # --quantization-ignored-layers (and group_size for weight-only int).
         quant_cls = get_quantization_config(server_args.quantization)
         quant_kwargs = {}
         if server_args.quantization in ONLINE_QUANTIZATIONS:
             quant_kwargs["ignored_layers"] = getattr(
                 server_args, "quantization_ignored_layers", None
+            )
+        if server_args.quantization in WEIGHT_ONLY_ONLINE_METHODS:
+            quant_kwargs["group_size"] = getattr(
+                server_args, "quantization_group_size", None
             )
         return quant_cls(**quant_kwargs)
 

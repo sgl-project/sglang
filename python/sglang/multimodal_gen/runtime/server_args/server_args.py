@@ -407,6 +407,9 @@ class ServerArgs(DisaggServerArgsMixin):
     # Ordered "<layer-pattern>=<format>" rules routing named layers to a format
     # other than --quantization. See runtime/layers/quantization/mixed_precision.
     quantization_overrides: list[str] | None = None
+    # Group size along the input feature axis for weight-only quantization
+    # ('int8_wo' / 'int4_wo'). Supported values: 32, 64, 128, 256.
+    quantization_group_size: int | None = None
 
     # can restrict layers to adapt, e.g. ["q_proj"]
     # Will adapt only q, k, v, o by default.
@@ -715,6 +718,7 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_pipeline()
         self._validate_offload()
         self._validate_direct_gpu_weight_loading()
+        self._validate_quantization()
         if self.lora_alpha is not None and self.lora_alpha <= 0:
             raise ValueError("lora_alpha must be a positive integer")
         self._validate_request_lora()
@@ -3127,9 +3131,11 @@ class ServerArgs(DisaggServerArgsMixin):
                 "is supported for 'fp8', 'mxfp4', 'convrot_int8' (ConvRot INT8 "
                 "W8A8; runs on SGLang's JIT-compiled fused ops on CC 9.0, 10.0, "
                 "12.0 and 12.1, else on comfy_kitchen; see "
-                "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND) and 'nvfp4' (NVFP4 W4A4, "
+                "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND), 'nvfp4' (NVFP4 W4A4, "
                 "CC 10.0+; layers outside the transformer blocks, AdaLN "
-                "modulation and the first and last block stay in BF16). "
+                "modulation and the first and last block stay in BF16), and "
+                "pure-PyTorch group-wise weight-only 'int8_wo' / 'int4_wo' "
+                "(MPS, CUDA, and CPU). "
                 "Other methods "
                 "('modelopt', 'modelopt_fp8', 'modelopt_fp4', 'mxfp8', "
                 "'mxfp4_npu', 'modelslim') require a pre-quantized checkpoint. "
@@ -3144,8 +3150,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.quantization_ignored_layers,
             help=(
                 "Layer name patterns to keep unquantized during online quantization "
-                "(fp8/mxfp4/convrot_int8/nvfp4). Each pattern is matched against the "
-                "layer prefix. "
+                "(fp8/mxfp4/convrot_int8/nvfp4/int8_wo/int4_wo). Each pattern is "
+                "matched against the layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
             ),
         )
@@ -3163,9 +3169,19 @@ class ServerArgs(DisaggServerArgsMixin):
                 "prefix. Entries are tried in order and the first match wins, "
                 "so a specific rule placed before a broader one overrides it. "
                 "Both sides must be online formats "
-                "(fp8/mxfp4/convrot_int8), since a pre-quantized checkpoint "
-                "fixes each tensor's format on disk. "
+                "(fp8/mxfp4/convrot_int8/int8_wo/int4_wo), since a pre-quantized "
+                "checkpoint fixes each tensor's format on disk. "
                 "Example: --quantization-overrides blocks.0=fp8 '*.ffn.fc_out=fp8'"
+            ),
+        )
+        parser.add_argument(
+            "--quantization-group-size",
+            type=int,
+            default=ServerArgs.quantization_group_size,
+            help=(
+                "Group size along the input feature dimension for weight-only "
+                "online quantization ('int8_wo' / 'int4_wo'). Supported values: "
+                "32, 64, 128, 256 (default: 128)."
             ),
         )
 
@@ -4355,6 +4371,120 @@ class ServerArgs(DisaggServerArgsMixin):
                 raise ValueError(
                     "--component-direct-gpu-weight-loading requires "
                     f"{component_name!r} to be resident"
+                )
+
+    def _validate_quantization(self) -> None:
+        from sglang.multimodal_gen.runtime.layers.quantization import (
+            MIXED_PRECISION_FORMATS,
+            QUANTIZATION_METHODS,
+        )
+        from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+            parse_precision_rules,
+        )
+        from sglang.multimodal_gen.runtime.layers.quantization.weight_only_int import (
+            WEIGHT_ONLY_ONLINE_METHODS,
+            validate_weight_only_group_size,
+            validate_weight_only_platform,
+        )
+        from sglang.multimodal_gen.runtime.utils.precision import (
+            resolve_component_precision,
+            resolve_precision,
+        )
+
+        if (
+            self.quantization is not None
+            and self.quantization != "gguf"
+            and self.quantization not in QUANTIZATION_METHODS
+        ):
+            raise ValueError(
+                f"Invalid --quantization method: {self.quantization!r}; "
+                f"supported methods: {', '.join(sorted(QUANTIZATION_METHODS))}"
+            )
+
+        override_formats: set[str] = set()
+        if self.quantization_overrides:
+            override_formats.update(
+                rule.format
+                for rule in parse_precision_rules(
+                    self.quantization_overrides,
+                    supported_formats=MIXED_PRECISION_FORMATS,
+                )
+            )
+
+        methods: set[str] = set(override_formats)
+        if self.quantization is not None:
+            methods.add(self.quantization)
+        methods.update(self.component_quantizations.values())
+        weight_only_methods = sorted(methods & WEIGHT_ONLY_ONLINE_METHODS)
+
+        if self.quantization_group_size is not None:
+            validate_weight_only_group_size(self.quantization_group_size)
+            if not weight_only_methods:
+                raise ValueError(
+                    "--quantization-group-size is only supported with weight-only "
+                    "online quantization methods ('int8_wo', 'int4_wo')"
+                )
+
+        if not weight_only_methods:
+            return
+
+        import torch
+
+        validate_weight_only_platform(weight_only_methods[0])
+
+        dit_uses_weight_only = self.quantization in WEIGHT_ONLY_ONLINE_METHODS or bool(
+            override_formats & WEIGHT_ONLY_ONLINE_METHODS
+        )
+        if dit_uses_weight_only:
+            dit_dtype = resolve_precision(self, "dit", precision_attr="dit_precision")
+            if dit_dtype not in (torch.bfloat16, torch.float16):
+                raise ValueError(
+                    "Weight-only online quantization (int8_wo/int4_wo) does not "
+                    f"support dit precision {dit_dtype}; use bf16 or fp16"
+                )
+            if self.use_fsdp_inference:
+                raise ValueError(
+                    "Weight-only online quantization (int8_wo/int4_wo) does not "
+                    "support FSDP inference; disable --use-fsdp-inference"
+                )
+            if self.direct_gpu_weight_loading:
+                raise ValueError(
+                    "--direct-gpu-weight-loading is incompatible with weight-only "
+                    "online quantization (int8_wo/int4_wo)"
+                )
+
+        transformer_components = {
+            "transformer",
+            "transformer_2",
+            "unconditional_transformer",
+            "audio_dit",
+            "video_dit",
+        }
+        for component_name, method in self.component_quantizations.items():
+            if method not in WEIGHT_ONLY_ONLINE_METHODS:
+                continue
+            try:
+                comp_dtype = resolve_component_precision(self, component_name)
+            except ValueError:
+                comp_dtype = None
+            if comp_dtype == torch.float32 or (
+                self.component_precisions.get(component_name) == "fp32"
+            ):
+                raise ValueError(
+                    f"Weight-only online quantization ({method}) for "
+                    f"{component_name!r} does not support fp32 precision; "
+                    "use bf16 or fp16"
+                )
+            if component_name in transformer_components and self.use_fsdp_inference:
+                raise ValueError(
+                    f"Weight-only online quantization ({method}) for "
+                    f"{component_name!r} does not support FSDP inference; "
+                    "disable --use-fsdp-inference"
+                )
+            if self.should_direct_gpu_weight_load_component(component_name):
+                raise ValueError(
+                    "--component-direct-gpu-weight-loading is incompatible with "
+                    f"weight-only online quantization ({method}) for {component_name!r}"
                 )
 
     def should_direct_gpu_weight_load_component(self, component_name: str) -> bool:
