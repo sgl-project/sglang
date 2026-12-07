@@ -42,7 +42,7 @@ def decide_needs_cpu_seq_lens(
     )
 
     if ngram_precompute:
-        if get_exec().overlap.disable_overlap_schedule:
+        if get_schedule().disable_overlap_schedule:
             raise ValueError(
                 "SGLANG_ENABLE_NGRAM_PRECOMPUTE requires overlap scheduling; "
                 "remove --disable-overlap-schedule."

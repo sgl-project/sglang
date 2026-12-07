@@ -1,8 +1,8 @@
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
 
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -19,7 +19,8 @@ class _Backend:
 
 
 def _server_args(*, disable_overlap=False, enable_tbo=False):
-    return SimpleNamespace(
+    return ServerArgs(
+        model_path="dummy",
         speculative_algorithm="NGRAM",
         disable_overlap_schedule=disable_overlap,
         enable_two_batch_overlap=enable_tbo,
@@ -27,17 +28,16 @@ def _server_args(*, disable_overlap=False, enable_tbo=False):
 
 
 def _policy(server_args, backends):
-    with (
-        patch(
-            "sglang.srt.managers.overlap_utils.get_exec",
-            return_value=SimpleNamespace(overlap=server_args),
-        ),
-        patch("sglang.srt.managers.overlap_utils.get_spec", return_value=server_args),
-    ):
-        return decide_needs_cpu_seq_lens(backends)
+    # Real namespace projection catches fields read from the wrong config bag.
+    publish(server_args, role="test")
+    return decide_needs_cpu_seq_lens(backends)
 
 
 class TestOverlapSeqLensPolicy(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
     def test_ngram_without_precompute_keeps_cpu_lengths(self):
         backend = _Backend(needs_cpu_seq_lens=False)
         with envs.SGLANG_ENABLE_NGRAM_PRECOMPUTE.override(False):

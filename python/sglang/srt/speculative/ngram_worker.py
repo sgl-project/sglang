@@ -22,7 +22,6 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import (
     get_device,
-    get_exec,
     get_schedule,
     get_spec,
 )
@@ -119,7 +118,7 @@ class NGRAMWorker(BaseSpecWorker):
         self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.enable_precompute = envs.SGLANG_ENABLE_NGRAM_PRECOMPUTE.get()
-        if self.enable_precompute and get_exec().overlap.disable_overlap_schedule:
+        if self.enable_precompute and get_schedule().disable_overlap_schedule:
             raise ValueError(
                 "SGLANG_ENABLE_NGRAM_PRECOMPUTE requires overlap scheduling."
             )
