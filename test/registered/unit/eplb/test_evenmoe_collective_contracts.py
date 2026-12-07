@@ -494,3 +494,7 @@ def test_recorded_counts_survive_a_slot_changing_occupant():
     ):
         output = accumulator.dump("object")
     assert output["logical_count"].sum(dim=0).tolist() == [[7, 5]]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
