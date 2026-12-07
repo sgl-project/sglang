@@ -399,6 +399,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             os.getenv("SGLANG_ENABLE_QSA_SM90_DIRECT_DECODE") == "1"
         )
         self._sm90_direct_scratch = {}
+        self._sm90_eager_partials = None
         self._trtllm_sparse_tables = {}
         self._mtp_shared_sparse_indices = None
         self._trtllm_workspace = None
@@ -2336,10 +2337,42 @@ class QwenSparseAttnBackend(AttentionBackend):
             if req is None:
                 req = forward_batch.req_pool_indices
             if req.shape == (batch,) and req.is_contiguous():
-                # Captured graphs retain the addresses for their split geometry.
-                key = (q.device, batch, (topk + 63) // 64)
-                if key not in self._sm90_direct_scratch:
-                    self._sm90_direct_scratch[key] = scratch(q, topk, (64, 1, 2))
+                if metadata.is_cuda_graph:
+                    # Only graph buckets need stable scratch addresses across calls.
+                    key = (q.device, batch, (topk + 63) // 64)
+                    buf = self._sm90_direct_scratch.get(key)
+                    if buf is None:
+                        buf = scratch(q, topk, (64, 1, 2))
+                        self._sm90_direct_scratch[key] = buf
+                else:
+                    ns = (topk + 63) // 64
+                    from triton.runtime import driver
+
+                    device = q.device
+                    # Read the actual launch stream, not the runner's configured stream.
+                    stream = driver.active.get_current_stream(device.index)
+                    entry = self._sm90_eager_partials
+                    if (
+                        entry is None
+                        or entry[0] != (device, stream)
+                        or entry[1] != ns
+                        or batch > entry[2]
+                    ):
+                        capacity = 1 << (batch - 1).bit_length()
+                        p = torch.empty(
+                            (capacity, 3, ns, 256), device=q.device, dtype=torch.float32
+                        )
+                        s = p.new_empty((capacity, 3, ns, 2))
+                        self._sm90_eager_partials = ((device, stream), ns, capacity, p, s)
+                    else:
+                        p, s = entry[3], entry[4]
+                    # Both kernels launch only active rows. The returned output may
+                    # outlive this call and must not alias reusable partials.
+                    buf = (
+                        p,
+                        s,
+                        torch.empty_like(q, memory_format=torch.contiguous_format),
+                    )
                 return skip(
                     q.contiguous(),
                     k_buffer,
@@ -2348,7 +2381,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     req,
                     topk_indices,
                     sequence_lens,
-                    self._sm90_direct_scratch[key],
+                    buf,
                 ).reshape(batch, -1)
         if metadata.is_cuda_graph:
             valid_counts = metadata.fa2_valid_counts
