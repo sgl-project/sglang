@@ -430,3 +430,35 @@ sgl-eval run gsm8k \
 
 The venv must be activated again in each new shell (`source .venv-sgl-eval/bin/activate`); run `deactivate` to leave
 it. To remove the venv, delete the `.venv-sgl-eval` directory.
+
+## 11. How to determine `<network-interface>` for `HCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME`
+
+In multi-node and PD-disaggregated deployments, `<network-interface>` is the actual name of the host NIC used for
+inter-node communication (for example, `bond0`), not an IP address. The name depends on the host — use the method
+below to find it; on a homogeneous cluster it is usually the same on every node. For single-node deployments, these
+variables can be left unset.
+
+The simplest way is to find the NIC that owns the node IP you set in `P_IP` / `D_IP`:
+
+```bash Command
+# Replace with the node IP used in P_IP / D_IP
+ip -o -4 addr show | grep <your node ip>/ | awk '{print $2}'
+```
+
+This prints the interface name, for example `bond0`. Set it for both variables:
+
+```bash Command
+export GLOO_SOCKET_IFNAME=bond0
+export HCCL_SOCKET_IFNAME=bond0
+```
+
+If you know the peer node IP, you can also ask the routing table which NIC reaches it. This prints only the interface
+name as well:
+
+```bash Command
+ip route get <your peer ip> | grep -o "dev [^ ]*" | awk '{print $2}'
+```
+
+<Note>
+`hostname -I` lists this node's IP addresses. Use the one that you set in `P_IP` / `D_IP`.
+</Note>

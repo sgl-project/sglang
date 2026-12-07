@@ -14,6 +14,10 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.messages import (
+    StagingReq,
+    StagingRsp,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -27,6 +31,7 @@ from sglang.srt.disaggregation.common.staging_handler import (
 from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
+    contiguous_runs,
     group_concurrent_contiguous,
 )
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
@@ -34,12 +39,12 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
-    KVArgsRegisterInfo,
     MooncakeKVManager,
     PeerBuffers,
-    TransferInfo,
 )
+from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
@@ -77,7 +82,7 @@ from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=23, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
 class TestRequestWindowRetention(CustomTestCase):
@@ -121,7 +126,7 @@ class TestDisaggregationWire(unittest.TestCase):
         strategy.full_chunk_pages = 1
         strategy.kv_manager = object.__new__(NixlKVManager)
         strategy.kv_manager._staging_ctx = PrefillStagingContext()
-        replies = [(b"64", b"0", b"96"), (b"128", b"1", b"160")]
+        replies = [(64, 0, 96), (128, 1, 160)]
         observed = set()
 
         # Let the worker check after each bootstrap-handler line. This exercises
@@ -134,9 +139,17 @@ class TestDisaggregationWire(unittest.TestCase):
         previous_trace = sys.gettrace()
         try:
             sys.settrace(observe)
-            for reply in (*replies, replies[-1]):
+            for offset, round_, end in (*replies, replies[-1]):
                 handle_staging_rsp(
-                    [b"STAGING_RSP", b"7", b"2", *reply, b"peer"], {7: {"peer": peer}}
+                    StagingRsp(
+                        room=7,
+                        chunk_idx=2,
+                        offset=offset,
+                        round=round_,
+                        end=end,
+                        session_id="peer",
+                    ),
+                    {7: {"peer": peer}},
                 )
         finally:
             sys.settrace(previous_trace)
@@ -242,6 +255,7 @@ class TestDisaggregationWire(unittest.TestCase):
                                 ],
                                 dst_state_dim_per_tensor=[[], []],
                                 dst_state_layer_ids=[layer_ids, layer_ids],
+                                dst_tp_rank=0,
                                 dst_attn_tp_size=1,
                                 dst_aux_ptrs=[0x6000],
                                 dst_aux_item_lens=None,
@@ -1055,6 +1069,8 @@ class TestDisaggregationWire(unittest.TestCase):
                 dst_aux_ptrs=[0x3000] * 8,
                 dst_aux_item_lens=[64] * 6 + [2048 if room == 21 else 4096, 64],
                 requires_dcp_relayout=False,
+                dst_tp_rank=0,
+                dst_attn_tp_size=1,
             )
             for room in (21, 22)
         }
@@ -1242,10 +1258,20 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
                     self.assertFalse(fully_checked)
                     self.assertIn(f"prefill=4 decode={dst_attn_tp_size}", mismatch)
 
-    def _run_room(self, prefill, dst_ranks, required_dst_info_num):
+    @staticmethod
+    def _run_room(
+        prefill,
+        dst_ranks,
+        required_dst_info_num,
+        *,
+        dst_attn_tp_size=None,
+        cp_tp_group_sharing=True,
+    ):
         """One last chunk with state through ``transfer_worker`` to the given
         decode attention-TP ranks; returns the engine write mock, which
         sees the aux writes (the state send is mocked)."""
+        if dst_attn_tp_size is None:
+            dst_attn_tp_size = prefill.state_tp_size
         prefill.kv_args.kv_data_ptrs = []
         prefill.kv_args.aux_data_ptrs = [0x5000]
         prefill.kv_args.aux_item_lens = [8]
@@ -1285,7 +1311,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
             prefill.decode_kv_args_table[session] = SimpleNamespace(
                 requires_dcp_relayout=False,
                 dst_tp_rank=dst_rank,
-                dst_attn_tp_size=prefill.state_tp_size,
+                dst_attn_tp_size=dst_attn_tp_size,
                 dst_aux_ptrs=[0x6000],
                 dst_aux_item_lens=None,
             )
@@ -1315,7 +1341,8 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         prefill.maybe_send_extra = Mock(return_value=0)
         with (
             get_context().override_server_args(
-                enable_cp_tp_group_sharing=True, enable_unified_memory=False
+                enable_cp_tp_group_sharing=cp_tp_group_sharing,
+                enable_unified_memory=False,
             ),
             patch.object(envs.SGLANG_MOONCAKE_SEND_AUX_TCP, "get", return_value=False),
         ):
@@ -1354,6 +1381,167 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         self.assertIn("1 of 4 decode ranks", prefill.failure_records[42])
         prefill.maybe_send_extra.assert_not_called()
         transfer_data.assert_not_called()
+
+
+class TestAuxRowSingleWriter(unittest.TestCase):
+    """A decode rank can pull one request from several prefill ranks. Exactly
+    one of them writes the request's aux row into the decode slot."""
+
+    @staticmethod
+    def _real_senders(
+        *, prefill_tp, prefill_cp, decode_tp, dst_rank, mla, sharded, all_cp
+    ):
+        """The registered prefill ``(tp_rank, cp_rank)``s that send real data
+        to decode global TP rank ``dst_rank``."""
+        decode = object.__new__(CommonKVManager)
+        decode.attn_tp_size = decode_tp
+        decode.kv_args = SimpleNamespace(engine_rank=dst_rank)
+        decode.is_mla_backend = mla
+        decode.is_hybrid_mla_backend = False
+        decode.attn_cp_size, decode.attn_cp_rank = 1, 0
+        decode.pp_size, decode.pp_rank = 1, 0
+        decode.enable_all_cp_ranks_for_transfer = all_cp
+        info = SimpleNamespace(
+            attn_tp_size=prefill_tp,
+            attn_cp_size=prefill_cp,
+            pp_size=1,
+            enable_kv_cache_sharding=sharded,
+            enable_dsa_cache_layer_split=False,
+        )
+        decode._resolve_rank_mapping(info)
+        # CommonKVReceiver._setup_bootstrap_infos: an MLA decode marks every
+        # TP rank but target_tp_rank as a dummy, which sends no data.
+        return [
+            (tp_rank, cp_rank)
+            for cp_rank in info.target_cp_ranks
+            for tp_rank in info.target_tp_ranks
+            if not mla or info.target_tp_rank in (None, tp_rank)
+        ]
+
+    @staticmethod
+    def _prefill(tp_rank, cp_rank, *, tp_size, cp_size, group_sharing):
+        """The prefill rank that registers as ``(tp_rank, cp_rank)``."""
+        prefill = object.__new__(CommonKVManager)
+        if group_sharing:
+            # register_to_bootstrap advertises CP rank r as TP rank r of a
+            # CP-1 prefill.
+            prefill.attn_tp_size, prefill.attn_tp_rank = 1, 0
+            prefill.attn_cp_size, prefill.attn_cp_rank = tp_size, tp_rank
+        else:
+            prefill.attn_tp_size, prefill.attn_tp_rank = tp_size, tp_rank
+            prefill.attn_cp_size, prefill.attn_cp_rank = cp_size, cp_rank
+        prefill.aux_writer_tp = prefill._resolve_aux_writer_tp()
+        return prefill
+
+    def test_one_of_the_ranks_a_decode_rank_pulls_from_writes_its_aux_row(self):
+        # (registered prefill TP, CP), decode attention TP, topology flags, and
+        # the writer for decode global TP ranks 0, 1, ... (two attention-DP
+        # groups). Decode attention-TP rank 0 always reads prefill rank (0, 0).
+        cases = [
+            # Equal TP: one sender per decode rank.
+            ((4, 1), 4, {}, [(0, 0), (1, 0), (2, 0), (3, 0)] * 2),
+            # Wider decode: one sender, shared by several decode ranks.
+            ((2, 1), 4, {}, [(0, 0), (0, 0), (1, 0), (1, 0)] * 2),
+            # Narrower non-MLA decode: P // D senders each, the first writes.
+            ((2, 1), 1, {}, [(0, 0)] * 2),
+            ((4, 1), 2, {}, [(0, 0), (2, 0)] * 2),
+            ((4, 1), 1, {}, [(0, 0)] * 2),
+            # Narrower MLA decode: the others are dummies.
+            ((4, 1), 2, {"mla": True}, [(0, 0), (2, 0)] * 2),
+            # CP prefill: CP rank 0 alone, or every CP rank.
+            ((1, 4), 1, {}, [(0, 0)] * 2),
+            ((1, 4), 1, {"all_cp": True}, [(0, 0)] * 2),
+            ((2, 2), 1, {"all_cp": True}, [(0, 0)] * 2),
+            ((2, 2), 2, {"all_cp": True}, [(0, 0), (1, 0)] * 2),
+            # KV sharding: every TP rank sends pages, the matched one the row.
+            ((4, 1), 4, {"sharded": True}, [(0, 0), (1, 0), (2, 0), (3, 0)] * 2),
+            (
+                (4, 1),
+                4,
+                {"sharded": True, "mla": True},
+                [(0, 0), (1, 0), (2, 0), (3, 0)] * 2,
+            ),
+            # KV sharding over a CP group: every CP rank sends pages.
+            ((2, 2), 2, {"sharded": True}, [(0, 0), (1, 0)] * 2),
+            # CP-TP group sharing: the CP ranks register as TP ranks.
+            ((4, 1), 4, {"group_sharing": True}, [(0, 0), (1, 0), (2, 0), (3, 0)] * 2),
+            ((4, 1), 2, {"group_sharing": True}, [(0, 0), (2, 0)] * 2),
+            (
+                (4, 1),
+                4,
+                {"group_sharing": True, "sharded": True},
+                [(0, 0), (1, 0), (2, 0), (3, 0)] * 2,
+            ),
+        ]
+        for (prefill_tp, prefill_cp), decode_tp, flags, expected in cases:
+            mla = flags.get("mla", False)
+            sharded = flags.get("sharded", False)
+            group_sharing = flags.get("group_sharing", False)
+            self.assertEqual(len(expected), 2 * decode_tp)
+            for dst_rank, writer in enumerate(expected):
+                with self.subTest(
+                    prefill=(prefill_tp, prefill_cp),
+                    decode_tp=decode_tp,
+                    dst_rank=dst_rank,
+                    **flags,
+                ):
+                    senders = self._real_senders(
+                        prefill_tp=prefill_tp,
+                        prefill_cp=prefill_cp,
+                        decode_tp=decode_tp,
+                        dst_rank=dst_rank,
+                        mla=mla,
+                        sharded=sharded,
+                        all_cp=flags.get("all_cp", False),
+                    )
+                    with get_context().override_server_args(
+                        enable_cp_tp_group_sharing=group_sharing
+                    ):
+                        writers = [
+                            rank
+                            for rank in senders
+                            if self._prefill(
+                                *rank,
+                                tp_size=prefill_tp,
+                                cp_size=prefill_cp,
+                                group_sharing=group_sharing,
+                            )._is_aux_writer(
+                                dst_tp_rank=dst_rank, dst_attn_tp_size=decode_tp
+                            )
+                        ]
+                    self.assertEqual(writers, [writer])
+
+    def test_mooncake_tp2_prefill_writes_a_tp1_decode_aux_row_from_rank_0(self):
+        """A non-MLA TP-1 decode pulls KV heads from both ranks of a TP-2
+        prefill. Both finish the room; only rank 0 writes the aux row."""
+        aux_write = call("decode:0", [(0x5000 + 2 * 8, 0x6000 + 5 * 8, 8)])
+        for rank, expected_writes in ((0, [aux_write]), (1, [])):
+            with self.subTest(rank=rank):
+                prefill = object.__new__(MooncakeKVManager)
+                prefill.attn_tp_size, prefill.attn_tp_rank = 2, rank
+                prefill.attn_cp_size, prefill.attn_cp_rank = 1, 0
+                prefill.kv_shard_size, prefill.kv_shard_rank = 1, 0
+                prefill.state_tp_size = 2
+                prefill.customized_info_enabled = False
+                prefill.exchange_aux_item_lens = False
+                prefill.is_mla_backend = prefill.is_hybrid_mla_backend = False
+                prefill.kv_args = SimpleNamespace(engine_rank=rank)
+                with get_context().override_server_args(
+                    enable_cp_tp_group_sharing=False
+                ):
+                    prefill.aux_writer_tp = prefill._resolve_aux_writer_tp()
+                transfer_data = TestKvShardedCpTpPrefillPairing._run_room(
+                    prefill,
+                    dst_ranks=[0],
+                    required_dst_info_num=1,
+                    dst_attn_tp_size=1,
+                    cp_tp_group_sharing=False,
+                )
+                self.assertEqual(prefill.request_status[42], KVPoll.Success)
+                prefill._send_multipart_locked.assert_called_once()
+                # Each rank still sends its own share of the state.
+                prefill.maybe_send_extra.assert_called_once()
+                self.assertEqual(transfer_data.call_args_list, expected_writes)
 
 
 class TestQwen4StateWire(unittest.TestCase):
@@ -1621,29 +1809,34 @@ class TestQwen4StateWire(unittest.TestCase):
         self.assertEqual(len(manager.sent), 1)
         self.assertEqual(manager.sent[0]["item_lens"], [16])
 
-    def test_draft_ring_sent_once_under_mixed_tp_on_non_mla(self):
+    def test_draft_ring_and_corrector_window_sent_once_under_mixed_tp(self):
+        state_types = [
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+        ]
         req = SimpleNamespace(
-            room=42, mooncake_session_id="session", dst_state_indices=[[5, 6], [3]]
+            room=42,
+            mooncake_session_id="session",
+            dst_state_indices=[[8, 9], [4], [5, 6], [3]],
         )
         decode_info = SimpleNamespace(
             dst_attn_tp_size=1,
-            dst_state_data_ptrs=[[2000], [3000]],
-            dst_state_item_lens=[[576], [4]],
-            dst_state_dim_per_tensor=[[], []],
-            dst_state_layer_ids=[[], []],
+            dst_state_data_ptrs=[[1500], [1600], [2000], [3000]],
+            dst_state_item_lens=[[512], [4], [576], [4]],
+            dst_state_dim_per_tensor=[[], [], [], []],
+            dst_state_layer_ids=[[], [], [], []],
         )
-        for engine_rank, expected in (
-            (0, [StateType.DRAFT_RING, StateType.REQUEST_ROW]),
-            (1, []),
-        ):
+        for engine_rank, expected in ((0, state_types), (1, [])):
             manager = self._qsa_compressed_manager(src_item_len=576)
             manager.kv_args = SimpleNamespace(
                 engine_rank=engine_rank,
-                state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
-                state_data_ptrs=[[1000], [1100]],
-                state_item_lens=[[576], [4]],
-                state_dim_per_tensor=[[], []],
-                state_layer_ids=[[], []],
+                state_types=state_types,
+                state_data_ptrs=[[900], [950], [1000], [1100]],
+                state_item_lens=[[512], [4], [576], [4]],
+                state_dim_per_tensor=[[], [], [], []],
+                state_layer_ids=[[], [], [], []],
             )
             attach_mooncake_transport(
                 manager,
@@ -1654,7 +1847,7 @@ class TestQwen4StateWire(unittest.TestCase):
             rc = MooncakeKVManager.maybe_send_extra(
                 manager,
                 req,
-                [[1, 2], [7]],
+                [[10, 11], [2], [1, 2], [7]],
                 None,
                 target_rank_registration_info=decode_info,
             )
@@ -1995,7 +2188,7 @@ class TestMooncakeTransferInfoIsDummy(unittest.TestCase):
         ]
 
     def test_dummy_parses_dummy_and_clears_payload_fields(self):
-        info = TransferInfo.from_zmq(self._frames(b"", b"", b"", b"0"))
+        info = mooncake_legacy.parse_transfer(self._frames(b"", b"", b"", b"0"))
 
         self.assertTrue(info.is_dummy)
         self.assertEqual(info.dst_kv_indices.size, 0)
@@ -2011,6 +2204,37 @@ class TestGroupConcurrentContiguous(unittest.TestCase):
     def test_mismatched_nonempty_lengths_raise(self):
         with self.assertRaises(ValueError):
             group_concurrent_contiguous(self._arr([1, 2, 3]), self._arr([1, 2]))
+        with self.assertRaises(ValueError):
+            contiguous_runs(self._arr([1, 2, 3]), self._arr([1, 2]))
+
+    def test_array_runs_are_the_list_groups(self):
+        rng = np.random.default_rng(0)
+        cases = [
+            ([], []),
+            ([], [1, 2]),
+            ([3, 4], []),
+            ([4], [9]),
+            ([4, 5, 6], [9, 10, 11]),
+            ([4, 5, 6], [9, 3, 4]),
+            ([7, 3, 4, 5], [1, 2, 3, 4]),
+        ]
+        for _ in range(200):
+            n = int(rng.integers(1, 64))
+            src = np.sort(rng.choice(512, n, replace=False))
+            dst = np.arange(n) + int(rng.integers(0, 64))
+            if rng.random() < 0.5:
+                dst = rng.permutation(512)[:n]
+            cases.append((src.tolist(), dst.tolist()))
+        for src, dst in cases:
+            src_starts, dst_starts, lengths = contiguous_runs(
+                self._arr(src), self._arr(dst)
+            )
+            src_groups, dst_groups = group_concurrent_contiguous(
+                self._arr(src), self._arr(dst)
+            )
+            self.assertEqual(src_starts.tolist(), [g[0] for g in src_groups])
+            self.assertEqual(dst_starts.tolist(), [g[0] for g in dst_groups])
+            self.assertEqual(lengths.tolist(), [len(g) for g in src_groups])
 
 
 class TestStagingWatermark(unittest.TestCase):
@@ -2073,7 +2297,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
             page_size=64, kv_item_lens=[4096, 4096], total_kv_head_num=4, engine_rank=0
         )
         handle_staging_req(
-            [b"STAGING_REQ", str(room).encode(), b"0", b"3", b"peer"],
+            StagingReq(room=room, chunk_idx=0, num_pages=3, session_id="peer"),
             allocator,
             kv_args,
             attn_tp_size=2,
@@ -2390,7 +2614,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
     def test_registration_carries_draft_entry_count(self):
         msg = self._manager(2).build_receiver_registration_message()
 
-        info = KVArgsRegisterInfo.from_zmq(msg)
+        info = mooncake_legacy.parse_register(msg)
 
         self.assertEqual(info.num_draft_entries, 2)
         self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
