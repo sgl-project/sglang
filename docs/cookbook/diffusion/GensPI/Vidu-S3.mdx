@@ -210,6 +210,8 @@ On a 32 GB RTX 5090 with memory pressure, `PYTORCH_ALLOC_CONF=expandable_segment
 
 ### Optional SageAttention2 refiner on RTX PRO 6000
 
-With SageAttention 2.2.0 built for SM120, adding `"quality": "high"` to a video request enables INT8 Q/K and FP8 P/V attention in the refiner. The backbone keeps its configured attention backend. The default `exact` and explicit `lossless` tiers keep their existing attention paths. Without the optional FP8 CUDA extension, the refiner uses its configured attention backend.
+Select **Request → Inference quality → High** to generate the JSON or multipart command. With [SageAttention 2.2.0](https://github.com/thu-ml/SageAttention/tree/v2.2.0) built for SM120, the request enables INT8 Q/K and FP8 P/V attention in the refiner. The backbone keeps its configured attention backend. The default `exact` and explicit `lossless` tiers keep their existing attention paths. Without the optional FP8 CUDA extension, the refiner uses its configured attention backend.
+
+On one RTX PRO 6000, the median of three warm two-second requests at the same seed with `high` before and after enabling the extension was 6.48 → 6.17 s for Editing Mini and 5.36 → 4.94 s for Avatar Mini. On one six-second clip per model, full-clip RGB PSNR against `exact` was 36.32 dB for Editing and 26.62 dB for Avatar. The lowest per-frame values were 34.19 and 21.11 dB, respectively. Decoded Avatar audio was identical. Choose `exact` when matching the first native output matters.
 
 See the [CLI reference](/docs/sglang-diffusion/api/cli) for additional server and generation options.

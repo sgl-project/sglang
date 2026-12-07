@@ -670,7 +670,29 @@ test("Vidu S3 request transport preserves prompt files and switches media form f
     assert.ok(request.includes("num_frames=" + (avatar ? 49 : 48)));
     assert.equal(spawnSync("bash", ["-n"], { input: request }).status, 0);
     assert.equal(upload.verifiedWhen(options), weights.endsWith("-mini"));
+    assert.equal(upload.verifiedWhen({ ...options, hw: "rtxpro6000" }), weights.endsWith("-mini"));
+    assert.equal(upload.verifiedWhen({ ...options, hw: "rtxpro6000", gpus_per_node: 2 }), false);
     assert.match(curl(config, { ...options, media: "paths" }), /--rawfile prompt/);
     assert.equal(curl(config, options), curl(config, { ...options, saving: "background" }));
+  }
+});
+
+test("Vidu S3 request quality is selectable for JSON and multipart", () => {
+  const config = get("GensPI/Vidu-S3.mdx");
+  const dim = config.overlayDims.find((item) => item.id === "quality");
+  assert.equal(dim.scope, "request");
+  assert.equal(dim.default, "exact");
+  const high = dim.options.find((item) => item.id === "high");
+  const opts = { hw: "rtxpro6000", weights: "editing-pro", gpus_per_node: 1 };
+  assert.ok(high.verifiedWhen(opts));
+  assert.equal(high.verifiedWhen({ ...opts, weights: "avatar-pro" }), false);
+  for (const quality of ["exact", "lossless", "high"]) {
+    const json = curl(config, { ...opts, quality });
+    const form = curl(config, { ...opts, quality, media: "upload" });
+    assert.equal(json.includes(`quality: "${quality}"`), quality !== "exact");
+    assert.equal(form.includes(`-F quality=${quality}`), quality !== "exact");
+    for (const command of [json, form]) {
+      assert.equal(spawnSync("bash", ["-n"], { input: command }).status, 0);
+    }
   }
 });

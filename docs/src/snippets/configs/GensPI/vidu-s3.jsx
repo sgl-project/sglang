@@ -42,11 +42,22 @@ export const config = {
           (s.hw === "b300" && Number(s.gpus_per_node) === 4 && s.weights.startsWith("avatar-")) },
     ],
   }, {
+    id: "quality", title: "Inference quality", scope: "request", default: "exact",
+    description: "Exact reproduces the native recipe. High enables approximate kernels, including SageAttention2 in the refiner when its SM120 extension is installed.",
+    options: [
+      { id: "exact", label: "Exact" },
+      { id: "lossless", label: "Lossless", verifiedWhen: (s) =>
+        (s.hw === "rtxpro6000" || s.hw === "b300") && Number(s.gpus_per_node) === 1 && s.weights.endsWith("-mini") },
+      { id: "high", label: "High", verifiedWhen: (s) =>
+        s.hw === "rtxpro6000" && Number(s.gpus_per_node) === 1 && s.weights !== "avatar-pro" },
+    ],
+  }, {
     id: "media", title: "Input files", scope: "request", default: "paths",
     description: "Use server paths when the GPU host can read your files. Upload files to send them from the client machine.",
     options: [
       { id: "paths", label: "Server paths" },
-      { id: "upload", label: "Upload files", verifiedWhen: single5090Mini },
+      { id: "upload", label: "Upload files", verifiedWhen: (s) => single5090Mini(s) ||
+        (s.hw === "rtxpro6000" && Number(s.gpus_per_node) === 1 && s.weights.endsWith("-mini")) },
     ],
   }],
   commandBuilder: {
@@ -115,6 +126,7 @@ export const config = {
     const file = avatar ? "avatar_example_prompt.json" : "editing_example_prompt.txt";
     const endpoint = "http://{{CURL_HOST}}:{{CURL_PORT}}/v1/videos";
     const frames = avatar ? 49 : 48;
+    const quality = ["lossless", "high"].includes(s.quality) ? s.quality : null;
     if (s.media === "upload") {
       const files = avatar ? [
         '-F "input_reference=@$ASSETS/avatar_example_image.png"',
@@ -127,13 +139,15 @@ export const config = {
         "curl -fsS " + endpoint,
         `-F "prompt=<$ASSETS/${file}"`,
         ...files,
+        ...(quality ? ["-F quality=" + quality] : []),
         `-F num_frames=${frames} -F seed=42`,
       ].join(" \\\n  ");
     }
     const media = avatar
       ? '{input_reference: ($assets + "/avatar_example_image.png"), audio_path: ($assets + "/avatar_example_audio.wav")}'
       : '{video_path: ($assets + "/editing_example_source.mp4"), reference_images: [($assets + "/editing_example_ref_img.png")]}';
-    return `jq -n --rawfile prompt "$ASSETS/${file}" --arg assets "$ASSETS" '${media} + {prompt: $prompt, num_frames: ${frames}, seed: 42}' | curl -fsS ${endpoint} -H 'Content-Type: application/json' --data-binary @-`;
+    const qualityField = quality ? `, quality: "${quality}"` : "";
+    return `jq -n --rawfile prompt "$ASSETS/${file}" --arg assets "$ASSETS" '${media} + {prompt: $prompt, num_frames: ${frames}, seed: 42${qualityField}}' | curl -fsS ${endpoint} -H 'Content-Type: application/json' --data-binary @-`;
   },
   cells: [],
 };
