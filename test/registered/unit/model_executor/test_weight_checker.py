@@ -625,7 +625,7 @@ class TestResetTensors(_WeightCheckerTestBase):
         so a reset must refuse before writing any of them."""
         before = self.model.w.clone()
         with patch(
-            "sglang.srt.model_executor.weight_checker.get_model",
+            "sglang.srt.weight_cache.utils.get_model",
             return_value=SimpleNamespace(weight_cache_mode="client"),
         ):
             with self.assertRaisesRegex(RuntimeError, "weight cache is active"):
