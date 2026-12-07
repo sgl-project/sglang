@@ -1803,6 +1803,45 @@ def test_flash_attn_hd256_paged_decode_cuda_graph(window):
         _assert_matches_paged_reference(out, inputs, window=window)
 
 
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(), reason="SM100/SM110 head_dim 256 route"
+)
+@pytest.mark.parametrize("shape", list(_PAGED_SHAPES))
+@pytest.mark.parametrize("window", [-1, 1023])
+@pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_flash_attn_hd256_paged_fp8_kvcache(shape, window, fp8_dtype):
+    """Head_dim 256 on an FP8 KV cache (--kv-cache-dtype fp8_*): FP8 Q/K/V with
+    SGLang's per-layer k/v descales expanded to (batch, kv_heads) and no
+    q_descale, as prepare_paged_mha_query passes them. Matches fp32 attention
+    on the dequantized inputs; a dropped or swapped descale is off by ~100%."""
+    inputs = _paged_inputs(*_PAGED_SHAPES[shape], 8, 256, 64, seed=3)
+    for name in ("q", "k_cache", "v_cache"):
+        inputs[name] = inputs[name].to(fp8_dtype)
+    batch = inputs["cache_seqlens"].shape[0]
+    k_scale, v_scale = (
+        torch.tensor([s], dtype=torch.float32, device="cuda") for s in (0.5, 0.25)
+    )
+    out = flash_attn_with_kvcache_v4(
+        **inputs,
+        causal=True,
+        window_size=(window, 0) if window >= 0 else (-1, -1),
+        softmax_scale=256**-0.5,
+        k_descale=k_scale.expand(batch, 8),
+        v_descale=v_scale.expand(batch, 8),
+    )
+    assert out.dtype == torch.bfloat16
+    ref_inputs = dict(
+        inputs,
+        q=inputs["q"].float(),
+        k_cache=inputs["k_cache"].float() * k_scale,
+        v_cache=inputs["v_cache"].float() * v_scale,
+    )
+    ref = _paged_reference(ref_inputs, window=window)
+    # FP8 P (e4m3/e5m2) bounds the accuracy at a few percent relative L2.
+    rel = ((out.float() - ref).norm() / ref.norm()).item()
+    assert rel < 0.05, rel
+
+
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
     "Requires Hopper",

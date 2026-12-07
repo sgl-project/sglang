@@ -205,6 +205,9 @@ def _paged_gqa_512_fwd(
     return (out, lse.t().contiguous()) if return_softmax_lse else out
 
 
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
 def _routes_to_upstream_hd256(
     *,
     q,
@@ -217,17 +220,26 @@ def _routes_to_upstream_hd256(
     window_size,
     softcap,
     mask_mod,
+    descales,
+    out,
     unsupported,
 ) -> bool:
     # The vendored dedicated hd256 kernel rejects per-request lengths (paged KV),
     # sliding windows, softcap and mask_mod; the upstream snapshot under
     # flash_attn/cute/hd256 serves those. Calls it already runs stay on it.
+    # An FP8 KV cache gives FP8 Q/K/V (one dtype) with optional per-(sequence,
+    # kv head) descales; the snapshot takes those as TensorwiseScales and writes
+    # a bf16 output. Mixed Q and KV dtypes keep the old path and its error.
+    is_fp8 = q.dtype in _FP8_DTYPES
     if (
         qv is not None
         or q.shape[-1] != 256
         or k.shape[-1] != 256
         or v.shape[-1] != 256
-        or q.dtype not in (torch.bfloat16, torch.float16)
+        or q.dtype not in (torch.bfloat16, torch.float16, *_FP8_DTYPES)
+        or not (k.dtype == v.dtype == q.dtype)
+        or (is_fp8 and out is not None and out.dtype != torch.bfloat16)
+        or (not is_fp8 and any(t is not None for t in descales))
         or any(t is not None for t in unsupported)
         or not _uses_dedicated_hd256_kernel()
     ):
@@ -262,10 +274,12 @@ def _upstream_hd256_fwd(
     pack_gqa,
     mask_mod,
     aux_tensors,
+    descales,
     return_softmax_lse,
     out,
 ):
     from sglang.kernels.ops.attention.flash_attn.cute.hd256.interface import (
+        TensorwiseScales,
         _flash_attn_fwd,
     )
 
@@ -289,6 +303,13 @@ def _upstream_hd256_fwd(
         pack_gqa=pack_gqa,
         mask_mod=mask_mod,
         aux_tensors=aux_tensors,
+        # SGLang's q/k/v_descale are fp32 (batch, num_kv_heads), the layout of
+        # upstream's TensorwiseScales; a missing member means 1.
+        scales=(
+            TensorwiseScales(*descales)
+            if any(t is not None for t in descales)
+            else None
+        ),
         return_lse=return_softmax_lse,
         out=out,
     )
@@ -453,13 +474,12 @@ def flash_attn_varlen_func(
         window_size=window_size,
         softcap=softcap,
         mask_mod=mask_mod,
+        descales=(q_descale, k_descale, v_descale),
+        out=out,
         unsupported=(
             learnable_sink,
             sinks,
             score_mod,
-            q_descale,
-            k_descale,
-            v_descale,
             sfq,
             sfk,
             sfv,
@@ -485,6 +505,7 @@ def flash_attn_varlen_func(
             pack_gqa=pack_gqa,
             mask_mod=mask_mod,
             aux_tensors=aux_tensors,
+            descales=(q_descale, k_descale, v_descale),
             return_softmax_lse=return_softmax_lse,
             out=out,
         )
