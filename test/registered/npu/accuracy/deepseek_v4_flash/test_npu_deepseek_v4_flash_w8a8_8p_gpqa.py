@@ -23,12 +23,6 @@ register_npu_ci(
     nightly=True,
 )
 
-register_npu_ci(
-    est_time=5400,
-    suite="nightly-acc-test-16-npu-a3",
-    nightly=True,
-)
-
 # The PR pipeline (pr-test-npu.yml) runs on both `pull_request` and a daily
 # `schedule`, so match the workflow file instead of the event name. Every other
 # caller (nightly, full test) still gets the full run.
@@ -58,9 +52,11 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_ENVS = {
     "SGLANG_RAGGED_VERIFY_MODE": "static",
     # mtp
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
-    # ascend_ops
+    # deepep
+    "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     "DEEPEP_HCCL_BUFFSIZE": "2500",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "96",
+    "DEEPEP_HYBRID_DEPLOYMENT": "1",
     # war barrier
     "SGLANG_ENABLE_WAR_BARRIER": "1",
     "SGLANG_FORCE_COARSE_WAR_BARRIER": "1",
