@@ -42,7 +42,7 @@ export const Qwen35Deployment = () => {
 
 unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING
 
-source /usr/local/Ascend/cann/set_env.sh
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -89,9 +89,102 @@ python3 -m sglang.launch_server \
     --speculative-num-steps 3 \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
-    --speculative-draft-model-quantization unquant \
-    --reasoning-parser qwen3 \
-    --tool-call-parser qwen3_coder`;
+    --speculative-draft-model-quantization unquant`;
+
+  // Atlas A3 single-node PD mixed recipe for Qwen3.5-122B-A10B (BF16, text-only, 4 cards / 8 dies).
+  const ascendA3Command122b = String.raw`# ============================================================
+# Before running, update the following variable:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+MODEL_PATH=/path/to/model-weights
+
+unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING
+
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+export ASCEND_USE_FIA=1
+export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=8192
+export DEEPEP_NORMAL_LONG_SEQ_ROUND=8
+export GDN_ATTN_BACKEND_TRITON=1
+export GLOO_SOCKET_IFNAME=lo
+export HCCL_BUFFSIZE=2400
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_SOCKET_IFNAME=lo
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
+export SGLANG_NPU_USE_MULTI_STREAM=0
+export SGLANG_SET_CPU_AFFINITY=1
+export STREAMS_PER_DEVICE=32
+
+python3 -m sglang.launch_server \
+    --model-path $MODEL_PATH \
+    --host 127.0.0.1 --port 6688 \
+    --attention-backend ascend \
+    --device npu \
+    --tp-size 8 \
+    --dtype bfloat16 \
+    --mamba-ssm-dtype bfloat16 \
+    --chunked-prefill-size 32768 \
+    --disable-radix-cache \
+    --trust-remote-code \
+    --mem-fraction-static 0.878 \
+    --max-running-requests 128 \
+    --cuda-graph-bs-decode 16 \
+    --attn-dp-size 8 \
+    --enable-dp-lm-head \
+    --moe-a2a-backend deepep \
+    --ep-size 8 \
+    --stream-interval 128 \
+    --schedule-conservativeness 0.21`;
+
+  // Atlas A3 single-node PD mixed recipe for Qwen3.5-35B-A3B (BF16, multimodal, 4 cards / 8 dies).
+  const ascendA3Command35b = String.raw`# ============================================================
+# Before running, update the following variable:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+MODEL_PATH=/path/to/model-weights
+
+unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING
+
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=8192
+export DEEPEP_NORMAL_LONG_SEQ_ROUND=8
+export GDN_ATTN_BACKEND_TRITON=1
+export GLOO_SOCKET_IFNAME=lo
+export HCCL_BUFFSIZE=2400
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_SOCKET_IFNAME=lo
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
+export SGLANG_SET_CPU_AFFINITY=1
+export STREAMS_PER_DEVICE=32
+
+python3 -m sglang.launch_server \
+    --model-path $MODEL_PATH \
+    --host 127.0.0.1 --port 6688 \
+    --attention-backend ascend \
+    --device npu \
+    --tp-size 8 \
+    --dtype bfloat16 \
+    --mamba-ssm-dtype bfloat16 \
+    --chunked-prefill-size 65536 \
+    --trust-remote-code \
+    --mem-fraction-static 0.7 \
+    --max-running-requests 256 \
+    --cuda-graph-bs-decode 1 2 3 4 8 16 32 \
+    --mm-attention-backend ascend_attn \
+    --attn-dp-size 8 \
+    --enable-dp-lm-head \
+    --enable-multimodal \
+    --moe-a2a-backend deepep \
+    --ep-size 8 \
+    --stream-interval 64 \
+    --disable-radix-cache`;
 
   const options = {
     model: {
@@ -125,9 +218,12 @@ python3 -m sglang.launch_server \
           { id: 'mi355x', label: 'MI355X', default: false,     disabled: false },
           { id: 'xeon',   label: 'XEON',   default: false,     disabled: isNvfp4 },
           { id: 'arc_b',  label: 'BMG',    default: false,     disabled: isNvfp4 },
-          { id: 'ascend-a3', label: 'Atlas A3', subtitle: '8 cards / 16 dies',
-            default: false, disabled: values.model !== '397b',
-            disabledReason: 'The Ascend recipe supports Qwen3.5-397B-A17B' }
+          { id: 'ascend-a3', label: 'Atlas A3',
+            subtitle: values.model === '397b'
+              ? '8 cards / 16 dies'
+              : MOE_MODELS.has(values.model) ? '4 cards / 8 dies' : '397B/122B/35B only',
+            default: false, disabled: !MOE_MODELS.has(values.model),
+            disabledReason: 'The Ascend recipe supports Qwen3.5-397B/122B/35B' }
         ];
       }
     },
@@ -136,7 +232,9 @@ python3 -m sglang.launch_server \
       title: 'Quantization',
       getDynamicItems: (values) => {
         if (values.hardware === 'ascend-a3') {
-          return [{ id: 'w4a8', label: 'W4A8 INT8', default: true }];
+          return values.model === '397b'
+            ? [{ id: 'w4a8', label: 'W4A8 INT8', default: true }]
+            : [{ id: 'bf16', label: 'BF16', default: true }];
         }
         const hasFp8 = FP8_MODELS.has(values.model);
         const hasFp4 = values.model === '397b';
@@ -154,7 +252,6 @@ python3 -m sglang.launch_server \
     reasoning: {
       name: 'reasoning',
       title: 'Reasoning Parser',
-      condition: (values) => values.hardware !== 'ascend-a3',
       items: [
         { id: 'disabled', label: 'Disabled', default: false },
         { id: 'enabled',  label: 'Enabled',  default: true  }
@@ -163,7 +260,6 @@ python3 -m sglang.launch_server \
     toolcall: {
       name: 'toolcall',
       title: 'Tool Call Parser',
-      condition: (values) => values.hardware !== 'ascend-a3',
       items: [
         { id: 'disabled', label: 'Disabled', default: false },
         { id: 'enabled',  label: 'Enabled',  default: true  }
@@ -371,6 +467,10 @@ python3 -m sglang.launch_server \
           if (fallback) next[key] = fallback.id;
         }
       }
+      if (values.hardware === 'ascend-a3' && next.hardware !== 'ascend-a3') {
+        next.quantization = resolveItems(options.quantization, next)
+          .find(item => item.default && !item.disabled).id;
+      }
       return next;
     });
   }, [values.hardware, values.model]);
@@ -385,11 +485,11 @@ python3 -m sglang.launch_server \
       if (optionName === 'hardware' && value === 'arc_b' && !['35b', '9b', '4b'].includes(next.model)) {
         next.model = '35b';
       }
-      if (next.hardware === 'ascend-a3' && next.model !== '397b') {
+      if (optionName === 'model' && prev.hardware === 'ascend-a3' && !MOE_MODELS.has(value)) {
         next.hardware = 'h100';
       }
       if (next.hardware === 'ascend-a3') {
-        next.quantization = 'w4a8';
+        next.quantization = next.model === '397b' ? 'w4a8' : 'bf16';
       } else if (prev.hardware === 'ascend-a3') {
         next.quantization = resolveItems(options.quantization, next)
           .find(item => item.default && !item.disabled).id;
@@ -415,10 +515,17 @@ python3 -m sglang.launch_server \
 
   // Keep existing GPU and CPU commands aligned with sgl-cookbook.
   const generateCommand = () => {
-    const { model, hardware, quantization, speculative, mambaCache, kvOffload } = values;
+    const { model, hardware, quantization, speculative, mambaCache, kvOffload, reasoning, toolcall } = values;
 
     if (hardware === 'ascend-a3') {
-      return ascendA3Command;
+      let cmd;
+      if (model === '122b') cmd = ascendA3Command122b;
+      else if (model === '35b') cmd = ascendA3Command35b;
+      else if (model === '397b') cmd = ascendA3Command;
+      else return '# Ascend A3 supports Qwen3.5-397B/122B/35B only';
+      if (reasoning === 'enabled') cmd += ` \\\n    --reasoning-parser qwen3`;
+      if (toolcall === 'enabled') cmd += ` \\\n    --tool-call-parser qwen3_coder`;
+      return cmd;
     }
 
     let hwConfig = modelConfigs[model]?.[hardware]?.[quantization];
@@ -760,7 +867,7 @@ python3 -m sglang.launch_server \
                   <label
                     key={item.id}
                     style={{ ...labelBaseStyle, ...(isChecked ? checkedStyle : {}), ...(isDisabled ? disabledStyle : {}) }}
-                    title={item.disabledReason || ''}
+                    title={isDisabled ? item.disabledReason || '' : ''}
                   >
                     <input
                       type="radio"
