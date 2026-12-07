@@ -64,7 +64,8 @@ def _define_kernels():
         i_hv = batch_idx % HV
         i_h = i_hv // (HV // H)
 
-        pool_idx = h0_indices[i_n]
+        # Widen before stride multiplication for pools beyond 2^31 elements.
+        pool_idx = cutlass.Int64(h0_indices[i_n])
         if pool_idx >= 0:
             state_dtype = h0_source.element_type
             elems = 128 // state_dtype.width
