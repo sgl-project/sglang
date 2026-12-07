@@ -15,6 +15,10 @@ from torch import nn
 from torch.nn.attention.flex_attention import BlockMask, create_mask, flex_attention
 
 from sglang.kernels.ops.diffusion.activation.magi2_swiglu7_jit import try_magi2_swiglu7
+from sglang.kernels.ops.diffusion.common.magi2_cuda import can_use_magi2_refiner_cuda
+from sglang.kernels.ops.diffusion.norm.magi2_residual_rmsnorm_jit import (
+    try_magi2_residual_rmsnorm,
+)
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerArchConfig,
     Magi2RefinerConfig,
@@ -42,6 +46,21 @@ from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 MAGI2_REFINER_FORWARD_KWARGS = frozenset(
     {"video_latents", "audio_latents", "text_embeds", "layout", "coords", "timestep"}
 )
+
+
+def _add_and_norm(
+    x: torch.Tensor,
+    delta: torch.Tensor,
+    norm: Magi2ModalityRMSNorm,
+    modality_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    fused = try_magi2_residual_rmsnorm(
+        x, delta, norm.weight, modality_ids if norm.num_modality > 1 else None, norm.eps
+    )
+    if fused is not None:
+        return fused
+    residual = x + delta
+    return residual, norm(residual, modality_ids)
 
 
 class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -132,8 +151,28 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             num_pad_tokens=num_bucket_pad + plan.num_pad,
         )
 
-        for block in self.blocks:
-            rows = block(rows, rope=rope, layout=local_layout, grid=grid)
+        if (
+            can_use_magi2_refiner_cuda(rows)
+            and rows.shape[0] >= 16
+            and rows.shape[-1] == 4096
+            and self.blocks[0]._compiled_call_impl is None
+        ):
+            # Defer the MLP residual to the next block, where its pre-norm weights
+            # are available after that block's layerwise offload hook.
+            delta = None
+            for block in self.blocks:
+                rows, delta = block(
+                    rows,
+                    rope=rope,
+                    layout=local_layout,
+                    grid=grid,
+                    residual_delta=delta,
+                    defer_mlp_residual=True,
+                )
+            rows = rows + delta
+        else:
+            for block in self.blocks:
+                rows = block(rows, rope=rope, layout=local_layout, grid=grid)
 
         projected = gather_packed_rows(self.post_adapter.project(rows), plan=plan)
         return self.post_adapter(
@@ -180,9 +219,10 @@ class Magi2RefinerAttention(nn.Module):
         rope: torch.Tensor,
         layout: Magi2SegmentLayout,
         grid: Magi2BlockGrid,
+        normalized: torch.Tensor | None = None,
     ) -> torch.Tensor:
         modality_ids = layout.modality_ids
-        normed = self.pre_norm(x, modality_ids)
+        normed = self.pre_norm(x, modality_ids) if normalized is None else normalized
         qkv = self.linear_qkv(normed, modality_ids)
         gate = self.linear_g(normed, modality_ids)
 
@@ -221,8 +261,14 @@ class Magi2RefinerMLP(nn.Module):
         )
         self.down_proj = Magi2ModalityLinear(inter, hidden, num_modality=num_modality)
 
-    def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
-        h = self.pre_norm(x, modality_ids)
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        modality_ids: torch.Tensor,
+        normalized: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        h = self.pre_norm(x, modality_ids) if normalized is None else normalized
         up_gate = self.up_gate_proj(h, modality_ids)
         h = try_magi2_swiglu7(up_gate)
         if h is None:
@@ -255,9 +301,27 @@ class Magi2RefinerBlock(nn.Module):
         rope: torch.Tensor,
         layout: Magi2SegmentLayout,
         grid: Magi2BlockGrid,
-    ) -> torch.Tensor:
-        x = x + self.attention(x, rope=rope, layout=layout, grid=grid)
-        return x + self.mlp(x, modality_ids=layout.modality_ids)
+        residual_delta: torch.Tensor | None = None,
+        defer_mlp_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        modalities = layout.modality_ids
+        normalized = None
+        if residual_delta is not None:
+            x, normalized = _add_and_norm(
+                x, residual_delta, self.attention.pre_norm, modalities
+            )
+        delta = self.attention(
+            x, rope=rope, layout=layout, grid=grid, normalized=normalized
+        )
+        del normalized
+
+        if defer_mlp_residual:
+            x, normalized = _add_and_norm(x, delta, self.mlp.pre_norm, modalities)
+            del delta
+            return x, self.mlp(x, modality_ids=modalities, normalized=normalized)
+        x = x + delta
+        del delta
+        return x + self.mlp(x, modality_ids=modalities)
 
 
 _TILE = 128
