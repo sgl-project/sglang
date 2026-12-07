@@ -172,7 +172,11 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             self.soft_watchdog.feed()
 
     def trim_matched_stop(
-        self, output: Union[str, List[int]], finished_reason: Dict, no_stop_trim: bool
+        self,
+        output: Union[str, List[int]],
+        finished_reason: Dict,
+        no_stop_trim: bool,
+        answer_start: int = 0,
     ):
         if not finished_reason:
             return output
@@ -183,10 +187,14 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
         # TODO(lmzheng): handle the case where multiple stop strs are hit
 
-        # Trim stop str. rfind: the text may quote the stop string inside the
-        # reasoning section; the real hit is the last occurrence.
+        # Trim stop str at its first occurrence in the answer: the reasoning
+        # section may quote it, and the hit's own token may hold it twice
+        # (".\n\n" for stop "\n"). No hit past answer_start means the stop
+        # fired inside reasoning (self-opened reasoning has no stop exemption).
         if isinstance(matched, str) and isinstance(output, str):
-            pos = output.rfind(matched)
+            pos = output.find(matched, answer_start)
+            if pos == -1:
+                pos = output.find(matched)
             if pos == -1:
                 return output
             end = pos + len(matched)
@@ -356,14 +364,21 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 output_strs.append("")
                 continue
             finished_reason = recv_obj.finished_reasons[i]
+            answer_start = 0
             if finished_reason is not None:
                 self.detokenize_state_table.release(recv_obj.rids[i])
+                num_reasoning_ids = recv_obj.reasoning_tokens[i]
+                if num_reasoning_ids and isinstance(
+                    finished_reason.get("matched"), str
+                ):
+                    answer_start = s.output_text_len(self.tokenizer, num_reasoning_ids)
             output_strs.append(
                 s.step(
                     read_text=read_texts[i],
                     surr_text=surr_texts[i],
                     finished_reason=finished_reason,
                     trim_matched_stop=self.trim_matched_stop,
+                    answer_start=answer_start,
                 )
             )
 

@@ -180,6 +180,18 @@ class TestDetokenizeState(CustomTestCase):
         self.assertEqual(texts, ["3.", f"<{SPECIAL}>4.", "5."])
         self.assertIsNone(detok.detokenize_state_table.get("r"))
 
+    def test_stop_str_quoted_in_reasoning_trims_at_the_answer_hit(self):
+        # Ids 5, 6 are reasoning (reasoning_tokens=2); stop "5." fired on the
+        # answer's 5, so the reasoning's 5 must not cut the output to "".
+        detok = _detokenizer()
+        out = _output({}, [("r", [5, 6, 7, 5], _header([1]), True)])
+        out.finished_reasons = [{"type": "stop", "matched": "5."}]
+        out.reasoning_tokens = [2]
+
+        texts = detok.handle_batch_token_id_out(out).output_strs
+
+        self.assertEqual(texts, ["5.6.7."])
+
     def test_new_header_replaces_the_state_of_a_reused_rid(self):
         detok = _detokenizer()
         sent = {}
