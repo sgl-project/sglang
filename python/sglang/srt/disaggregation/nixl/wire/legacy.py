@@ -76,9 +76,9 @@ def _unpack_kv_mem_kinds(buf: bytes, expected_len: int) -> List[str]:
 # ======== REGISTER ========
 
 
-def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
-    """The decode rank's own registration, as REGISTER frames."""
-    staging = info.staging_base_ptr != 0 or info.staging_total_size != 0
+def encode_register(info: KVArgsRegisterInfo, *, has_staging: bool) -> List[bytes]:
+    """The decode rank's own registration, as REGISTER frames. The staging
+    frames go out whenever the decode has a staging allocator, even an empty one."""
     frames = [
         GUARD,
         _REGISTER_ROOM,
@@ -97,8 +97,8 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         _ascii(info.dst_kv_item_len),
         pack_int_lists(info.dst_state_item_lens, "I"),
         pack_int_lists(info.dst_state_dim_per_tensor, "I"),
-        struct.pack("Q", info.staging_base_ptr) if staging else b"",
-        _ascii(info.staging_total_size) if staging else b"",
+        struct.pack("Q", info.staging_base_ptr) if has_staging else b"",
+        _ascii(info.staging_total_size) if has_staging else b"",
         _ascii(info.dst_num_slots),
         _pack_kv_mem_kinds(info.dst_kv_mem_kinds),
         _pack_u64s(info.dst_kv_item_lens),

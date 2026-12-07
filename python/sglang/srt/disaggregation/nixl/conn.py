@@ -3662,10 +3662,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         threading.Thread(target=bootstrap_thread_guarded).start()
 
+    def _has_staging_allocator(self) -> bool:
+        return self.enable_staging and self._staging_ctx.allocator is not None
+
     def _registration(self) -> KVArgsRegisterInfo:
         """This decode rank's own REGISTER contents."""
         kv_args = self.kv_args
-        if self.enable_staging and self._staging_ctx.allocator is not None:
+        if self._has_staging_allocator():
             allocator = self._staging_ctx.allocator
             staging_base_ptr = allocator.get_base_ptr()
             staging_total_size = allocator.get_total_size()
@@ -3711,7 +3714,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
 
     def build_receiver_registration_message(self) -> List[bytes]:
-        return nixl_legacy.encode_register(self._registration())
+        return nixl_legacy.encode_register(
+            self._registration(), has_staging=self._has_staging_allocator()
+        )
 
     def build_receiver_metadata_message(
         self,
