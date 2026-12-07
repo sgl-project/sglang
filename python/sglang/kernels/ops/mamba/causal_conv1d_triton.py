@@ -468,19 +468,19 @@ def _token_major_conv_operands(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return x_tokens, torch.empty_like(x_tokens)
 
 
-def _conv_state_storage(conv_state: torch.Tensor) -> torch.Tensor:
-    """The tensor to launch a kernel on, given ``conv_state``'s strides.
+def _launch_storage(t: torch.Tensor) -> torch.Tensor:
+    """The contiguous tensor that ``t``'s strides describe, or ``t`` if there is none.
 
-    The KDA pool stores conv states as ``(slots, state_len, dim)`` and passes their
-    ``(slots, dim, state_len)`` transpose. A compiled graph may copy that view into a
-    contiguous buffer its strides do not describe; the pool's own storage is what
-    they describe.
+    A compiled graph may copy a view operand into a contiguous buffer that the strides
+    read at trace time do not describe. KDA passes conv states and conv windows, and
+    GDN and Mamba pass verify inputs, as views that swap the last two dims of a
+    contiguous tensor; the kernels launch on that tensor instead.
     """
-    if torch.compiler.is_compiling() and not conv_state.is_contiguous():
-        storage = conv_state.transpose(-1, -2)
+    if not t.is_contiguous():
+        storage = t.transpose(-1, -2)
         if storage.is_contiguous():
             return storage
-    return conv_state
+    return t
 
 
 def _causal_conv1d_fn_triton(
@@ -549,8 +549,9 @@ def _causal_conv1d_fn_triton(
     if isinstance(activation, bool) and activation:
         activation = "silu"
 
+    compiling = torch.compiler.is_compiling()
     o_ptr = None
-    if x.stride(0) == 1 and torch.compiler.is_compiling():
+    if compiling and x.stride(0) == 1:
         x_ptr, o_ptr = _token_major_conv_operands(x)
         x = x_ptr.t()
     else:
@@ -651,7 +652,11 @@ def _causal_conv1d_fn_triton(
         x_ptr,
         weight,
         bias,
-        None if conv_states is None else _conv_state_storage(conv_states),
+        (
+            _launch_storage(conv_states)
+            if compiling and conv_states is not None
+            else conv_states
+        ),
         cache_indices,
         has_initial_state,
         query_start_loc,
@@ -1407,8 +1412,12 @@ def causal_conv1d_update(
     if unsqueeze:
         # make it (batch, dim, seqlen) with seqlen == 1
         x = x.unsqueeze(-1)
-    if torch.compiler.is_compiling():
-        x = x.contiguous()
+    compiling = torch.compiler.is_compiling()
+    x_storage = x
+    if compiling:
+        x_storage = _launch_storage(x)
+        if not x_storage.is_contiguous():
+            x = x_storage = x.contiguous()
     batch, dim, seqlen = x.shape
     _, width = weight.shape
     # conv_state: (..., dim, state_len), where state_len >= width - 1
@@ -1515,21 +1524,32 @@ def causal_conv1d_update(
 
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
 
+    conv_state_storage, window_storage, out_storage = (
+        conv_state,
+        intermediate_conv_window,
+        out,
+    )
+    if compiling:
+        conv_state_storage = _launch_storage(conv_state)
+        out_storage = _launch_storage(out)
+        if intermediate_conv_window is not None:
+            window_storage = _launch_storage(intermediate_conv_window)
+
     _causal_conv1d_update_kernel[grid](
         # Pointers to matrices
-        x,
+        x_storage,
         weight,
         bias,
-        _conv_state_storage(conv_state),
+        conv_state_storage,
         cache_seqlens,
         conv_state_indices,
         num_accept_tokens,
-        intermediate_conv_window if intermediate_conv_window is not None else x,
+        window_storage if window_storage is not None else x_storage,
         intermediate_state_indices,
         retrieve_next_token,
         retrieve_next_sibling,
         retrieve_parent_token,
-        out,
+        out_storage,
         # Matrix dimensions
         batch,
         dim,
