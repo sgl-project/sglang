@@ -1,6 +1,9 @@
 const single5090Mini = (s) =>
   s.hw === "rtx5090" && Number(s.gpus_per_node) === 1 && s.weights.endsWith("-mini");
 
+const rtxPro6000Mini = (s) =>
+  s.hw === "rtxpro6000" && [1, 2].includes(Number(s.gpus_per_node)) && s.weights.endsWith("-mini");
+
 export const config = {
   github: { cookbookModel: "GensPI/Vidu-S3" },
   modelName: "Vidu S3",
@@ -47,9 +50,9 @@ export const config = {
     options: [
       { id: "exact", label: "Exact" },
       { id: "lossless", label: "Lossless", verifiedWhen: (s) =>
-        (s.hw === "rtxpro6000" || s.hw === "b300") && Number(s.gpus_per_node) === 1 && s.weights.endsWith("-mini") },
+        rtxPro6000Mini(s) || (s.hw === "b300" && Number(s.gpus_per_node) === 1 && s.weights.endsWith("-mini")) },
       { id: "high", label: "High", verifiedWhen: (s) =>
-        s.hw === "rtxpro6000" && Number(s.gpus_per_node) === 1 && s.weights !== "avatar-pro" },
+        rtxPro6000Mini(s) || (s.hw === "rtxpro6000" && Number(s.gpus_per_node) === 1 && s.weights === "editing-pro") },
     ],
   }, {
     id: "media", title: "Input files", scope: "request", default: "paths",
@@ -67,10 +70,10 @@ export const config = {
         nodes: { min: 1, max: 1 },
         gpus_per_node: {
           min: 1, max: 4,
-          disabledWhen: (s) => s.hw === "rtxpro6000",
+          disabledWhen: (s) => s.hw === "rtxpro6000" && s.weights?.endsWith("-pro"),
           disabledValue: 1,
           allowedValues: (s) => {
-            if (s.hw === "rtxpro6000") return [1];
+            if (s.hw === "rtxpro6000") return s.weights?.endsWith("-mini") ? [1, 2] : [1];
             if (s.hw === "rtx5090") return s.weights?.endsWith("-pro") ? [4] : [1, 4];
             return [1, 2, 4];
           },
@@ -80,6 +83,7 @@ export const config = {
         { id: "b300-mini", default: true, hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "b200-mini", default: true, hw: "b200", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "rtxpro6000-mini", default: true, hw: "rtxpro6000", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
+        { id: "rtxpro6000-mini-two", hw: "rtxpro6000", weights: "editing-mini", nodes: 1, gpus_per_node: 2, tp_size: 1, ulysses_degree: 2, ring_degree: 1 },
         { id: "rtx5090-mini", default: true, hw: "rtx5090", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "b300-pro", hw: "b300", weights: "editing-pro", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
         { id: "b300-mini-four", hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
@@ -113,7 +117,7 @@ export const config = {
       const verified = errors.length === 0 && (
         s.hw === "h200" || (s.hw === "b300" && (mini || gpus === 1 || gpus === 4)) ||
         (["b200", "rtx5090"].includes(s.hw) && mini && gpus === 1) ||
-        (s.hw === "rtxpro6000" && gpus === 1 && (mini || s.weights === "editing-pro"))
+        (s.hw === "rtxpro6000" && (mini || (gpus === 1 && s.weights === "editing-pro")))
       );
       const status = errors.length ? "error" : verified ? "verified" : "unverified";
       return { match: { hw: s.hw }, nnodes: 1, verified, flags,

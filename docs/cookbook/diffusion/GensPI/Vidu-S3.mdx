@@ -202,6 +202,8 @@ The table gives median warm HTTP times for the Mini checkpoints with the CPU tex
 | RTX PRO 6000 Blackwell Server Edition | Editing Mini · 832×1248 · 48 frames | 5.68 s | 6.87 s |
 | RTX PRO 6000 Blackwell Server Edition | Avatar Mini · 768×1376 · 49 frames with audio | 5.41 s | 5.65 s |
 
+On two RTX PRO 6000 cards, select **Editing Mini** or **Avatar Mini** and set **GPUs / node** to **2** for Ulysses sequence parallelism. Across 20 two-card requests, all ten candidate MP4s matched their same-topology controls, including six-second outputs for both variants.
+
 On one RTX PRO 6000, select **Editing Pro** to enable DiT CPU offload. With Triton 3.8, the packed W4A8 kernels reduced warm round-trip time for 48 frames from 39.96 to 13.55 s at a repeated seed (four requests across two servers per build), and from 40.13 to 14.71 s when changing the seed (two requests per build). All 16 timed MP4s matched their same-seed pre-optimization controls.
 
 Keep quality, GPU topology, attention backend and encoder placement fixed when reproducing an output. The default `exact` recipe reproduced the first native MP4s on these examples. Switching to `lossless` changed the decoded pixels for both examples. Keep both the text and Avatar audio encoders in their default placement to reproduce the first native output. Moving the audio encoders to the GPU changed all 49 video frames on one two-second Avatar example while preserving the decoded audio.

@@ -2179,6 +2179,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const renderStepper = (key, label, detail) => {
       const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
       const disabled = typeof bounds.disabledWhen === "function" && bounds.disabledWhen(sel);
+      const values = typeof bounds.allowedValues === "function"
+        ? bounds.allowedValues(sel)
+        : bounds.allowedValues;
+      const min = values?.length ? Math.min(...values) : bounds.min;
+      const max = values?.length ? Math.max(...values) : bounds.max;
       return (
         <div className="sgd-builder-stepper-field">
           <div>
@@ -2189,14 +2194,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             <button
               type="button"
               aria-label={`Decrease ${label}`}
-              disabled={disabled || Number(sel[key]) <= bounds.min}
+              disabled={disabled || Number(sel[key]) <= min}
               onClick={() => updateBuilderResource(key, -1)}
             >−</button>
             {renderBuilderNumberInput({
               identity: `${key}-${sel[key]}`,
               value: sel[key],
-              min: bounds.min,
-              max: bounds.max,
+              min,
+              max,
               label,
               disabled,
               onCommit: (value) => setBuilderResource(key, value),
@@ -2204,7 +2209,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             <button
               type="button"
               aria-label={`Increase ${label}`}
-              disabled={disabled || Number(sel[key]) >= bounds.max}
+              disabled={disabled || Number(sel[key]) >= max}
               onClick={() => updateBuilderResource(key, 1)}
             >+</button>
           </div>

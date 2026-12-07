@@ -624,21 +624,25 @@ test("Vidu S3 verification follows the measured GPU and variant", () => {
     h200: { mini: [1, 2, 4], pro: [1, 2, 4] },
     b300: { mini: [1, 2, 4], pro: [1, 4] },
     b200: { mini: [1], pro: [] },
-    rtxpro6000: { mini: [1], pro: [] },
+    rtxpro6000: { mini: [1, 2], pro: [] },
     rtx5090: { mini: [1], pro: [] },
   };
   for (const [hw, variants] of Object.entries(measured)) {
     for (const weights of ["editing-mini", "avatar-mini", "editing-pro", "avatar-pro"]) {
       const variant = weights.split("-")[1];
       const gpuLimits = config.commandBuilder.resource.limits.gpus_per_node;
-      assert.equal(gpuLimits.disabledWhen({ hw, weights }), hw === "rtxpro6000");
+      assert.equal(gpuLimits.disabledWhen({ hw, weights }), hw === "rtxpro6000" && variant === "pro");
       if (gpuLimits.disabledWhen({ hw, weights })) {
         assert.deepEqual(gpuLimits.allowedValues({ hw, weights }), [gpuLimits.disabledValue]);
       }
       for (const gpus of [1, 2, 4]) {
         const cell = resolve(config, { hw, weights, gpus_per_node: gpus });
-        const valid = (hw !== "rtxpro6000" || gpus === 1) &&
+        const valid = (hw !== "rtxpro6000" || gpus === 1 || (variant === "mini" && gpus === 2)) &&
           (hw !== "rtx5090" || gpus === 4 || (variant === "mini" && gpus === 1));
+        if (hw === "rtxpro6000" && variant === "mini" && gpus === 2) {
+          assert.ok(cell.flags.includes("--num-gpus 2"));
+          assert.equal(cell.builder.topology.ulysses_degree, 2);
+        }
         const measuredHere = variants[variant].includes(gpus) || (hw === "rtxpro6000" && weights === "editing-pro" && gpus === 1);
         const expected = !valid ? "error" : measuredHere ? "verified" : "unverified";
         assert.deepEqual(cell.builder.verification, { serve: expected, request: expected });
@@ -686,6 +690,11 @@ test("Vidu S3 request quality is selectable for JSON and multipart", () => {
   const opts = { hw: "rtxpro6000", weights: "editing-pro", gpus_per_node: 1 };
   assert.ok(high.verifiedWhen(opts));
   assert.equal(high.verifiedWhen({ ...opts, weights: "avatar-pro" }), false);
+  const lossless = dim.options.find((item) => item.id === "lossless");
+  for (const tier of [lossless, high]) {
+    assert.ok(tier.verifiedWhen({ ...opts, weights: "avatar-mini", gpus_per_node: 2 }));
+    assert.equal(tier.verifiedWhen({ ...opts, weights: "avatar-mini", gpus_per_node: 4 }), false);
+  }
   for (const quality of ["exact", "lossless", "high"]) {
     const json = curl(config, { ...opts, quality });
     const form = curl(config, { ...opts, quality, media: "upload" });
