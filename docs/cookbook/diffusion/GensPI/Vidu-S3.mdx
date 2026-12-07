@@ -24,7 +24,7 @@ export ASSETS="$PWD/vidu-example"
 
 For the single-B200 Avatar Mini precision baseline, run `export OMP_NUM_THREADS=8` in the shell that launches `sglang generate` or `sglang serve` and keep the default text encoder placement. Record both settings when comparing outputs. [Text encoder measurements](#text-encoder-placement-and-precision)
 
-Vidu uses `quality="exact"` by default for compatibility with the first native release. Set `quality` to `lossless` in the video request to enable the quality-gated fused operations and VAE paths. Keep the quality setting, attention backend, GPU count, and encoder placement fixed for comparisons at a given seed.
+Vidu uses `quality="exact"` by default for compatibility with the first native release. Set `quality` to `lossless` in the video request to enable the quality-gated fused operations and VAE paths. Keep the quality setting, attention backend, GPU count, and encoder placement fixed for comparisons at a given seed. On one B300 with PyTorch SDPA and the CPU text encoder, the default and explicit `exact` each reproduced the first native MP4 twice for Editing Mini (48 frames) and Avatar Mini (49 frames). Switching to `lossless` on those inputs gave 36.37 dB RGB PSNR for Editing and 18.98 dB for Avatar against that baseline. The decoded Avatar audio stayed byte-identical.
 
 For Editing, the default preprocessing uses the native release's RGB-byte resize. To use the author's frame sampling, float bilinear resize, canvas rounding and reference image handling, create the configuration below and add `--pipeline-config-path vidu-reference.json` to the server or offline generation command.
 
