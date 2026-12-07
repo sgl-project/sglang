@@ -13,7 +13,7 @@ from msgspec.structs import replace
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.kernel_plugins.nvidia import binding, kimi_k31_dflash_binding
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
-from sglang.srt.runtime_context import get_parallel, publish, reset_context
+from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -31,7 +31,7 @@ from _fakes import (  # noqa: E402
     server_args,
 )
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 class OtherBinding:
@@ -175,6 +175,20 @@ class TestMegakernelRuntime(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "persistent grids need 161"):
             self._install_spec(small_gpu)
 
+    def test_worker_residency_checks_the_assigned_gpu(self):
+        publish(
+            server_args(enable_nvidia_megakernel=True),
+            role="test",
+            ranks=SpawnRanks(world_rank=0, gpu_id=3),
+        )
+        spec = replace(SPEC, requires=replace(SPEC.requires, resident_blocks=161))
+        gpu = SimpleNamespace(multi_processor_count=160)
+        with patch.object(
+            torch.cuda, "get_device_properties", return_value=gpu
+        ) as props:
+            self.assertIn("160 SMs", binding._residency_reasons(spec)[0])
+        props.assert_called_once_with(3)
+
     def test_each_architecture_gets_its_registered_binding(self):
         with patch.dict(binding._BINDINGS, {ARCH: OtherBinding}):
             lm = install(tokens=1)
@@ -304,6 +318,7 @@ class _DFlashWorker:
 
     block_size = 8
     _selector_sampling_enabled = True
+    corrector = None
 
     def __getattr__(self, name):
         return f"target worker's {name}"
@@ -378,6 +393,34 @@ class TestDFlashBinding(CustomTestCase):
             self.assertNoLogs(kimi_k31_dflash_binding.logger, "WARNING"),
         ):
             self.assertIsNone(self._bind(names, _selector_sampling_enabled=False))
+
+    def test_a_corrector_draft_binds_only_a_runtime_that_serves_one(self):
+        """The runtime's own round proposes without the corrector, so a runtime
+        that does not name the guard runs stock for such a draft."""
+        names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")
+        with self.assertLogs(kimi_k31_dflash_binding.logger, "WARNING") as logs:
+            self.assertIsNone(self._bind(names, corrector=object()))
+        self.assertIn("corrector is True, expected False", "".join(logs.output))
+        serves = type(
+            "Runtime",
+            (FakeDFlashRuntime,),
+            {
+                "guards": {**FakeDFlashRuntime.guards, "corrector": True},
+                "bindings": frozenset({"corrector", "corrector_context"}),
+            },
+        )
+        self.assertIsNone(self._bind(names, runtime=serves))
+        corrector = kimi_k31_dflash_binding.TransformerCorrector(
+            4,
+            {"d_model": 4, "heads": 2, "layers": 1, "context_window": 2},
+            1e-5,
+        )
+        runtime = self._bind(
+            names, runtime=serves, corrector=corrector, corrector_context=None
+        )
+        self.assertIsInstance(runtime, serves)
+        self.assertIs(runtime.binding.pull("corrector"), corrector)
+        self.assertIsNone(runtime.binding.pull("corrector_context"))
 
     def test_names_sglang_lacks_and_disagreeing_ranks_raise(self):
         names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")

@@ -32,7 +32,6 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     GRAPH_VARIANT_RUNNERS,
     BuildContext,
     BuiltMegakernel,
-    Feature,
     MegakernelSpec,
     SpeculativeRuntimeHooks,
     Step,
@@ -49,6 +48,7 @@ from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
 from sglang.srt.layers.attention.linear.utils import (
+    pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -438,9 +438,11 @@ class MegakernelBinding:
         # a sealed source assert_live does not re-read itself -> its re-read
         self._sources: dict[str, Callable[[], Any]] = {}
         self._dsa_backends: list[AttentionBackend] = []
-        # The target verify's auxiliary hidden-state width and dtype (0: none)
-        self._aux_width = 0
-        self._aux_dtype: Optional[torch.dtype] = None
+        self._verify_backend = None
+        self._verify_aux_width = 0
+        self._verify_dtype = None
+        self._verify_scratch_identity: Optional[tuple] = None
+        self._verify_captures: dict[str, tuple[torch.Tensor, Callable]] = {}
 
     def forward_view(
         self, forward_batch: Any = None
@@ -456,7 +458,14 @@ class MegakernelBinding:
         backend = get_attn_backend()
         self._seal("kv_pool", backend.token_to_kv_pool)
         if forward_batch is not None and isinstance(backend, HybridLinearAttnBackend):
-            full = backend.full_attn_backend.forward_metadata
+            from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend
+
+            full_backend = backend.full_attn_backend
+            full = (
+                full_backend.forward_decode_metadata
+                if isinstance(full_backend, TRTLLMMLABackend)
+                else full_backend.forward_metadata
+            )
             linear = backend.linear_attn_backend.forward_metadata
             if isinstance(full, DSAMetadata):
                 block_table = full.real_page_table
@@ -464,24 +473,22 @@ class MegakernelBinding:
             else:
                 block_table = full.block_kv_indices
                 lengths = full.seq_lens_k
-            verify = (
-                self._verify_step(backend, forward_batch)
-                if forward_batch.forward_mode.is_target_verify()
-                else {}
-            )
+            q, scratch, aux = 1, None, None
+            if forward_batch.forward_mode.is_target_verify():
+                q, scratch, aux = self._verify_step(backend, forward_batch, full)
             return HybridForwardView(
                 hybrid=HybridStepView(
                     mla=MlaStepView(
                         block_table=block_table,
                         sequence_lengths=lengths,
                         write_slots=forward_batch.out_cache_loc,
-                        tokens_per_request=verify.get("tokens_per_request", 1),
+                        tokens_per_request=q,
                     ),
                     kda=KdaStepView(
                         state_indices=linear.mamba_cache_indices,
-                        verify_scratch_indices=verify.get("verify_scratch_indices"),
+                        verify_scratch_indices=scratch,
                     ),
-                    aux_hidden_states=verify.get("aux_hidden_states"),
+                    aux_hidden_states=aux,
                 )
             )
         view = ForwardView(backend, self._seal_cache)
@@ -494,50 +501,132 @@ class MegakernelBinding:
         """The view for an eager prefill step, without graph-static decode metadata."""
         return self.forward_view(forward_batch=None)
 
-    def _verify_step(self, backend: Any, forward_batch: Any) -> dict:
-        """A hybrid target verify's rows per request, each request's verify scratch
-        row and the auxiliary hidden-state rows the draft reads."""
-        linear = backend.linear_attn_backend
-        num_requests = int(forward_batch.batch_size)
-        tokens_per_request = int(forward_batch.spec_info.draft_token_num)
-        scratch = None
-        if linear.verify_intermediate_state_indices is not None:
-            cache_indices = linear.forward_metadata.mamba_cache_indices
-            scratch = select_verify_intermediate_state_indices(
-                linear.verify_intermediate_state_indices,
-                forward_batch.req_pool_indices,
-                lambda: cache_indices[:num_requests] >= 0,
-                linear.req_to_token_pool.size,
-            )[:num_requests]
-        aux = forward_batch.aux_hidden_states_buffer
-        if aux is None and self._aux_width > 0:
-            # A captured verify reads the graph runner's buffer; an eager one gets its own.
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "megakernel binding: a captured target verify needs the graph "
-                    "runner's auxiliary hidden-state buffer"
-                )
-            aux = torch.empty(
-                (num_requests * tokens_per_request, self._aux_width),
-                dtype=self._aux_dtype,
-                device=forward_batch.input_ids.device,
-            )
-            forward_batch.aux_hidden_states_buffer = aux
-        return {
-            "tokens_per_request": tokens_per_request,
-            "verify_scratch_indices": scratch,
-            "aux_hidden_states": aux,
-        }
-
     def preparation_view(self, model_runner: ModelRunner) -> PreparationView:
-        self._aux_width = model_runner.get_aux_hidden_states_width()
-        self._aux_dtype = model_runner.dtype
-        return self.pool_view(
+        view = self.pool_view(
             model_runner.token_to_kv_pool, model_runner.req_to_token_pool
         )
+        if view.hybrid is not None and any(
+            state.intermediate_ssm is not None
+            for state in view.hybrid.kda.states.values()
+        ):
+            if any(
+                state.intermediate_ssm is None
+                for state in view.hybrid.kda.states.values()
+            ):
+                raise ValueError("megakernel verify state is incomplete")
+            self._verify_backend = model_runner.attn_backend.linear_attn_backend
+            self._check_verify_ownership()
+            self._verify_aux_width = int(model_runner.get_aux_hidden_states_width())
+            self._verify_dtype = model_runner.dtype
+            indices = self._verify_backend.verify_intermediate_state_indices
+            if (
+                self._verify_aux_width <= 0
+                or indices.dtype != torch.int32
+                or indices.ndim != 1
+            ):
+                raise ValueError(
+                    "megakernel verify needs auxiliary storage and int32 scratch rows"
+                )
+            self._verify_scratch_identity = _identity(indices)
+        return view
+
+    def _check_verify_ownership(self) -> None:
+        if (
+            pp_spec_stable_rows_enabled()
+            or self._verify_backend.accept_lens_pool is not None
+        ):
+            raise ValueError(
+                "megakernel hybrid verify does not support PP-stable rows or fused acceptance"
+            )
+
+    def _verify_step(self, backend, batch, full):
+        linear = backend.linear_attn_backend
+        if linear is not self._verify_backend or self._verify_aux_width <= 0:
+            raise RuntimeError(
+                "megakernel hybrid verify was not prepared for this backend"
+            )
+        self._check_verify_ownership()
+        spec, metadata = batch.spec_info, linear.forward_metadata
+        if (
+            spec is None
+            or spec.draft_token_num not in (4, 5, 6, 7, 8)
+            or batch.ragged_verify_layout is not None
+            or metadata.retrieve_parent_token is not None
+        ):
+            raise ValueError("megakernel hybrid verify requires uniform q4-8 metadata")
+        q, requests = int(spec.draft_token_num), int(batch.batch_size)
+        rows = requests * q
+        if (
+            batch.input_ids.shape != (rows,)
+            or batch.out_cache_loc.shape != (rows,)
+            or metadata.mamba_cache_indices.shape != (requests,)
+            or full.seq_lens_k.shape != (requests,)
+            or full.block_kv_indices.shape[0] != requests
+            or metadata.query_start_loc is None
+            or metadata.query_start_loc.shape != (requests + 1,)
+        ):
+            raise ValueError("megakernel hybrid verify request/token metadata differs")
+        scratch = select_verify_intermediate_state_indices(
+            linear.verify_intermediate_state_indices,
+            batch.req_pool_indices,
+            None,
+            linear.req_to_token_pool.size,
+        )[:requests]
+        if scratch.shape != (requests,):
+            raise ValueError("megakernel verify scratch table is too small")
+        aux = batch.aux_hidden_states_buffer
+        shape = (rows, self._verify_aux_width)
+        capturing = torch.cuda.is_current_stream_capturing()
+        if aux is None:
+            if capturing:
+                raise RuntimeError(
+                    "megakernel capture requires the runner auxiliary buffer"
+                )
+            aux = torch.empty(
+                shape, dtype=self._verify_dtype, device=batch.input_ids.device
+            )
+            batch.aux_hidden_states_buffer = aux
+        if (
+            aux.shape != shape
+            or aux.dtype != self._verify_dtype
+            or aux.device != batch.input_ids.device
+            or not aux.is_contiguous()
+        ):
+            raise ValueError("megakernel verify auxiliary buffer layout differs")
+        if capturing:
+            # Retain each bucket's owners; switching metadata for another bucket
+            # must not conceal replacement of a captured tensor.
+            for name, tensor, current in (
+                ("block_table", full.block_kv_indices, lambda: full.block_kv_indices),
+                ("lengths", full.seq_lens_k, lambda: full.seq_lens_k),
+                ("write_slots", batch.out_cache_loc, lambda: batch.out_cache_loc),
+                (
+                    "state_indices",
+                    metadata.mamba_cache_indices,
+                    lambda: metadata.mamba_cache_indices,
+                ),
+                ("aux", aux, lambda: batch.aux_hidden_states_buffer),
+            ):
+                key = f"q{q}/b{requests}/{name}"
+                previous = self._verify_captures.get(key)
+                if previous is not None and _identity(previous[0]) != _identity(tensor):
+                    raise RuntimeError(f"megakernel captured verify {key} changed")
+                self._verify_captures[key] = tensor, current
+        return q, scratch, aux
+
+    def check_capture_aux(self, runner) -> None:
+        for name, (tensor, _) in self._verify_captures.items():
+            if name.endswith("/aux"):
+                owner = runner.buffers.aux_hidden_states
+                if owner is None or _identity(owner[: tensor.shape[0]]) != _identity(
+                    tensor
+                ):
+                    raise RuntimeError(
+                        "megakernel captured auxiliary buffer differs from runner"
+                    )
 
     def pool_view(self, pool: Any, req_pool: Any) -> PreparationView:
-        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MambaPool
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 
         if not (isinstance(pool, HybridLinearKVPool) and pool.use_mla):
             return PreparationView()
@@ -550,19 +639,7 @@ class MegakernelBinding:
         }
         states = {}
         for layer in mamba_mapping:
-            state = req_pool.mamba_pool.mamba2_layer_cache(req_pool.mamba_map[layer])
-            verifies = (
-                isinstance(state, MambaPool.SpeculativeState)
-                and state.intermediate_ssm is not None
-            )
-            states[layer] = KdaStateView(
-                conv=tuple(state.conv),
-                temporal=state.temporal,
-                intermediate_conv_window=(
-                    tuple(state.intermediate_conv_window) if verifies else ()
-                ),
-                intermediate_ssm=state.intermediate_ssm if verifies else None,
-            )
+            states[layer] = _hybrid_kda_state(pool, layer)
         indexer = None
         if pool.use_dsa:
             indexer = IndexerPoolView(
@@ -602,22 +679,16 @@ class MegakernelBinding:
 
     @staticmethod
     def _pool_identity(pool: Any, req_pool: Any) -> tuple:
-        from sglang.srt.mem_cache.memory_pool import MambaPool
-
         full = pool.full_kv_pool
         tensors = list(full.kv_buffer)
         if pool.use_dsa:
             tensors.extend(full.index_k_with_scale_buffer)
         for layer in req_pool.mamba_map:
-            state = req_pool.mamba_pool.mamba2_layer_cache(req_pool.mamba_map[layer])
+            state = _hybrid_kda_state(pool, layer)
             tensors.extend((*state.conv, state.temporal))
-            if (
-                isinstance(state, MambaPool.SpeculativeState)
-                and state.intermediate_ssm is not None
-            ):
-                tensors.extend(
-                    (*state.intermediate_conv_window, state.intermediate_ssm)
-                )
+            tensors.extend(state.intermediate_conv_window)
+            if state.intermediate_ssm is not None:
+                tensors.append(state.intermediate_ssm)
         return tuple(_identity(tensor) for tensor in tensors)
 
     def finish_step(self, forward_batch: Any) -> None:
@@ -659,6 +730,18 @@ class MegakernelBinding:
             and self._pool_identity(*self._hybrid_sources) != self._hybrid_identity
         ):
             raise RuntimeError("megakernel hybrid buffers changed after preparation")
+        if self._verify_backend is not None:
+            self._check_verify_ownership()
+            if (
+                _identity(self._verify_backend.verify_intermediate_state_indices)
+                != self._verify_scratch_identity
+            ):
+                raise RuntimeError(
+                    "megakernel verify scratch indices changed after preparation"
+                )
+        for name, (tensor, current) in self._verify_captures.items():
+            if _identity(current()) != _identity(tensor):
+                raise RuntimeError(f"megakernel captured verify {name} changed")
         current = {
             "kv_pool": self._current_pool,
             "engram_history": self._history,
@@ -734,6 +817,23 @@ def _dsa_buffers(dsa: DsaView) -> dict[str, Optional[torch.Tensor]]:
     }
 
 
+def _hybrid_kda_state(pool: Any, layer: int) -> KdaStateView:
+    from sglang.srt.mem_cache.kv.decl import STATE_PART
+    from sglang.srt.mem_cache.memory_pool import MambaPool
+
+    route = pool.layer_router.read(layer, STATE_PART)
+    state = route.view.mamba2_layer_cache(route.view_layer_id)
+    if not pool.use_dsa and (
+        state.replayssm_d is not None or state.replayssm_rawv is not None
+    ):
+        raise ValueError("megakernel MLA/KDA state view does not support ReplaySSM")
+    windows, checkpoints = (), None
+    if isinstance(state, MambaPool.SpeculativeState):
+        windows = tuple(state.intermediate_conv_window)
+        checkpoints = state.intermediate_ssm
+    return KdaStateView(tuple(state.conv), state.temporal, windows, checkpoints)
+
+
 def _identity(value: Any) -> tuple:
     if isinstance(value, torch.Tensor):
         return (value.data_ptr(), tuple(value.shape), value.dtype, value.stride())
@@ -746,11 +846,11 @@ PLUGIN_URL = "https://github.com/sgl-project/sgl-nvidia-mega"
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
 
 
-def device_isa() -> Optional[str]:
-    """This process's GPU as "sm_<major><minor>", or None without a visible GPU."""
+def device_isa(gpu_id: Optional[int] = None) -> Optional[str]:
+    """Return the supplied CUDA device target, defaulting to the current device."""
     if not torch.cuda.is_available():
         return None
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(gpu_id)
     return f"sm_{props.major}{props.minor}"
 
 
@@ -761,53 +861,56 @@ def deadline_s(watchdog_timeout: Optional[float]) -> float:
     return min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
 
 
-def _ragged_verify(cfg: Any) -> bool:
-    mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
-    return cfg.speculative_algorithm is not None and mode != "static"
-
-
-# One probe a feature, on the resolved settings; a spec accepts features by listing
-# them. PARTITIONED_GPU needs the loaded device, so the runtime checks it.
-FEATURE_PROBES = {
-    Feature.PIPELINE_PARALLEL: lambda c: c.pp_size > 1,
-    Feature.MULTI_NODE_TP: lambda c: c.nnodes > 1,
-    Feature.DP_ATTENTION: lambda c: (c.attn_dp_size or 1) > 1,
-    Feature.EXPERT_PARALLEL: lambda c: (c.ep_size or 1) > 1,
-    Feature.EPLB: lambda c: bool(c.enable_eplb),
-    Feature.CONTEXT_PARALLEL: lambda c: (
-        (c.attn_cp_size or 1) > 1 or (c.dcp_size or 1) > 1 or bool(c.enable_prefill_cp)
-    ),
-    Feature.SPECULATIVE_DECODING: lambda c: c.speculative_algorithm is not None,
-    Feature.RAGGED_VERIFY: _ragged_verify,
-    Feature.TWO_BATCH_OVERLAP: lambda c: bool(
-        c.enable_two_batch_overlap or c.enable_single_batch_overlap
-    ),
-    Feature.LORA: lambda c: bool(c.enable_lora or c.lora_paths),
-    Feature.PD_DISAGGREGATION: lambda c: (c.disaggregation_mode or "null") != "null",
-    Feature.RETURN_ROUTED_EXPERTS: lambda c: bool(c.enable_return_routed_experts),
-    Feature.RETURN_INDEXER_TOPK: lambda c: bool(c.enable_return_indexer_topk),
-    Feature.KV_OFFLOAD: lambda c: bool(
-        c.enable_hierarchical_cache
-        or c.disaggregation_decode_enable_offload_kvcache
-        or c.enable_lmcache
-        or c.enable_flexkv
-    ),
-    Feature.HISPARSE: lambda c: bool(c.enable_hisparse),
-    Feature.MEMORY_RELEASE: lambda c: bool(
-        c.enable_memory_saver or c.enable_weights_cpu_backup
-    ),
-    Feature.CPU_OFFLOAD: lambda c: (
-        (c.cpu_offload_gb or 0) > 0 or (c.offload_group_size or 0) > 0
-    ),
-    Feature.TORCH_COMPILE: lambda c: bool(c.enable_torch_compile),
-    Feature.DETERMINISTIC_INFERENCE: lambda c: bool(
-        c.enable_deterministic_inference or c.rl_on_policy_target
-    ),
+# Reject active launch options unless the provider overrides that argument.
+# Predicates preserve the launcher's unset and disabled values.
+_DEFAULT_LAUNCH_REJECTIONS = {
+    "pp_size": lambda value: value > 1,
+    "nnodes": lambda value: value > 1,
+    "attn_dp_size": lambda value: (value or 1) > 1,
+    "ep_size": lambda value: (value or 1) > 1,
+    "enable_eplb": bool,
+    "attn_cp_size": lambda value: (value or 1) > 1,
+    "dcp_size": lambda value: (value or 1) > 1,
+    "enable_prefill_cp": bool,
+    "speculative_algorithm": lambda value: value is not None,
+    "enable_two_batch_overlap": bool,
+    "enable_single_batch_overlap": bool,
+    "enable_lora": bool,
+    "lora_paths": bool,
+    "disaggregation_mode": lambda value: (value or "null") != "null",
+    "enable_return_routed_experts": bool,
+    "enable_return_indexer_topk": bool,
+    "enable_hierarchical_cache": bool,
+    "disaggregation_decode_enable_offload_kvcache": bool,
+    "enable_lmcache": bool,
+    "enable_flexkv": bool,
+    "enable_hisparse": bool,
+    "enable_memory_saver": bool,
+    "enable_weights_cpu_backup": bool,
+    "cpu_offload_gb": lambda value: (value or 0) > 0,
+    "offload_group_size": lambda value: (value or 0) > 0,
+    "enable_torch_compile": bool,
+    "enable_deterministic_inference": bool,
+    "rl_on_policy_target": bool,
 }
 
 
-def features_in_use(cfg: Any) -> set[Feature]:
-    return {feature for feature, probe in FEATURE_PROBES.items() if probe(cfg)}
+def megakernel_launch_disable_reasons(cfg: Any, spec: MegakernelSpec) -> list[str]:
+    """Check shared megakernel admission against the resolving config."""
+    requires = spec.requires
+    reasons = [
+        f"{arg}={value!r} is in use and {spec.name} does not accept it"
+        for arg, rejects in _DEFAULT_LAUNCH_REJECTIONS.items()
+        if arg not in requires.server_args and rejects(value := getattr(cfg, arg))
+    ]
+    if cfg.speculative_algorithm is not None and requires.ragged_verify_modes:
+        mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
+        if mode not in requires.ragged_verify_modes:
+            reasons.append(
+                f"SGLANG_RAGGED_VERIFY_MODE={mode!r} is not one of "
+                f"{sorted(requires.ragged_verify_modes)}"
+            )
+    return reasons
 
 
 def plugin_reasons() -> list[str]:
@@ -848,10 +951,7 @@ def megakernel_config_disable_reasons(
 ) -> list[str]:
     """Validate a resolved provider configuration without querying the device."""
     req = spec.requires
-    reasons = [
-        f"{f.value} is in use and {spec.name} does not accept it"
-        for f in sorted(features_in_use(cfg) - spec.features, key=lambda f: f.name)
-    ]
+    reasons = megakernel_launch_disable_reasons(cfg, spec)
     one_of = [
         ("tp_size", cfg.tp_size, req.tp_sizes),
         (
@@ -1022,8 +1122,8 @@ def install_megakernel(
     spec = _find_spec_on_every_rank(hf_config=hf_config, is_draft=is_draft)
     if spec is None:
         return
-    # Resolution checked the target's spec on the server arguments; a draft's spec
-    # is checked only here, on what the runner reads (no server-argument checks).
+    # Argument resolution checks the target against launch settings. Installation
+    # checks the selected provider against this worker and its loaded model.
     tokens = _tokens_per_request()
     tensor_verify = tokens > 1 and spec.tensor_verify_build is not None
     reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
@@ -1318,7 +1418,7 @@ def _find_spec_on_every_rank(
     """The spec every rank found; for a draft model, None when no rank has one
     registered; else raise on every rank."""
     archs = hf_config.architectures
-    isa = device_isa()
+    isa = device_isa(get_device().gpu_id)
     spec, why = find_spec(architectures=archs, isa=isa)
     # Ranks branch together; one skipping the collectives below would hang its peers.
     lookups = _gather_tp(
@@ -1417,12 +1517,10 @@ def _model_disable_reasons(
 
 def _residency_reasons(spec: MegakernelSpec) -> list[str]:
     """This rank's GPU cannot keep the spec's persistent grids resident."""
-    sms = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
+    sms = torch.cuda.get_device_properties(get_device().gpu_id).multi_processor_count
     if sms < spec.requires.resident_blocks:
         return [
-            f"{Feature.PARTITIONED_GPU.value}: {sms} SMs, the persistent grids need "
+            f"partitioned GPUs: {sms} SMs, the persistent grids need "
             f"{spec.requires.resident_blocks}"
         ]
     return []
@@ -1547,6 +1645,8 @@ class _CaptureCheck:
         if self.is_done or not set(runner.capture_bs) <= set(captured):
             return
         self.is_done = True
+        if isinstance(self.dispatch.binding, MegakernelBinding):
+            self.dispatch.binding.check_capture_aux(runner)
         self.dispatch.binding.assert_live()
         routed = sorted(bs for bs, step in captured.items() if step is not None)
         if not routed:
