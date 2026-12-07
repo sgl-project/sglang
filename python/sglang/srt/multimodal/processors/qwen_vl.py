@@ -298,6 +298,16 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
+        # Without the legacy sentinel, for prompts that use native placeholders.
+        self.native_mm_tokens = MultimodalSpecialTokens(
+            image_token="<|vision_start|><|image_pad|><|vision_end|>",
+            image_token_id=hf_config.image_token_id,
+            image_token_regex=re.compile(
+                r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>"
+            ),
+            video_token_id=self.VIDEO_TOKEN_ID,
+            audio_token_id=self.audio_token_id,
+        ).build(_processor)
 
     @property
     def spatial_merge_size(self):
@@ -982,13 +992,27 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         super().finalize_cache_identities(output)
         output.causal_media_prefix &= derived_positions
 
+    def _special_tokens_for(self, prompt) -> MultimodalSpecialTokens:
+        """The legacy `<image>` sentinel marks an image only in prompts without
+        native placeholders; next to them it is user text."""
+        if not self.mm_tokens.image_token_regex.fullmatch("<image>"):
+            return self.mm_tokens  # a subclass's own tokens, without the sentinel
+        if isinstance(prompt, str):
+            native = self.native_mm_tokens.get_combined_regex().search(prompt)
+        else:
+            tokens = self.mm_tokens
+            pads = {tokens.image_token_id, tokens.video_token_id, tokens.audio_token_id}
+            native = any(token in pads for token in prompt)
+        return self.native_mm_tokens if native else self.mm_tokens
+
     def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
         # Non-string input (list of ints) is already in the pre-tokenized shape
         # build_input_ids expects; only string prompts need placeholder rewriting.
         if not isinstance(input_text, str):
             return input_text
-        native = self.mm_tokens.image_token
-        normalized, count = self.mm_tokens.image_token_regex.subn(native, input_text)
+        tokens = self._special_tokens_for(input_text)
+        native = tokens.image_token
+        normalized, count = tokens.image_token_regex.subn(native, input_text)
         if count != expected_image_count:
             logger.debug(
                 "Qwen-VL fast path skipped: %d image placeholder(s) in prompt "
@@ -1064,12 +1088,13 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         **kwargs,
     ):
         entry_time = time.perf_counter()
+        mm_tokens = self._special_tokens_for(input_text)
         base_output = await self.load_mm_data(
             prompt=input_text,
             image_data=image_data,
             video_data=request_obj.video_data,
             audio_data=request_obj.audio_data,
-            multimodal_tokens=self.mm_tokens,
+            multimodal_tokens=mm_tokens,
         )
         load_time = time.perf_counter()
         rid = getattr(request_obj, "rid", "anonymous_rid")
@@ -1115,7 +1140,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
 
         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
-            base_output, self.mm_tokens, **processor_kwargs
+            base_output, mm_tokens, **processor_kwargs
         )
 
         self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)
