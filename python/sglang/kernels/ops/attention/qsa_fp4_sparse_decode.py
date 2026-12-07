@@ -149,7 +149,7 @@ def _qsa_fp4_split_kernel(
         m_i = m_new
 
     head = kvh * GROUP + g
-    base = (row * heads_q + head) * num_splits + split
+    base = (row * heads_q + head).to(tl.int64) * num_splits + split
     keep = g < GROUP
     tl.store(M_OUT + base, m_i, mask=keep)
     tl.store(L_OUT + base, l_i, mask=keep)
@@ -168,7 +168,7 @@ def _qsa_fp4_merge_kernel(
     D: tl.constexpr,
     SPLITS_PAD: tl.constexpr,
 ):
-    rh = tl.program_id(0)
+    rh = tl.program_id(0).to(tl.int64)
     s = tl.arange(0, SPLITS_PAD)
     dims = tl.arange(0, D)
     smask = s < num_splits
