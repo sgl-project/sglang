@@ -349,6 +349,7 @@ class TestUpdateHicacheGaugesProduction(MetricTestCase):
         # Set up attributes needed by reset()
         cache.linker = None
         cache._pending_restore_backups = []
+        cache._backup_copy_events = []
         cache.session_refs = mock.MagicMock()
         cache.session = mock.MagicMock()
 
