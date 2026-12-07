@@ -11,6 +11,9 @@ from sglang.kernels.ops.attention.npu_copy_sfa import (
     fused_scatter_copy_sparse_flash_attention,
     load_copy_sfa_operator,
 )
+from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
+    LIMDecodeAdapter,
+)
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.prefill_kv_plan import (
     make_fused_prefill_plan,
     prepare_prefill_gather_rows,
@@ -34,6 +37,7 @@ if TYPE_CHECKING:
 class FusedSparseKVCacheManager:
     host_pool: HostKVPool
     uses_fp8_kv = False
+    _decode_adapter_cls = LIMDecodeAdapter
 
     def __init__(
         self,
@@ -72,7 +76,12 @@ class FusedSparseKVCacheManager:
             self._raise_buffer_allocation_error(name, e)
 
         self._init_host_pool()
-        self.lim_adapter = self._make_decode_adapter()
+        self.lim_adapter = self._decode_adapter_cls(
+            self.budget,
+            device=self.device,
+            last_prefix=self.resident_pool.last_prefix,
+            request_to_resident=self.resident_pool.request_to_resident,
+        )
 
         if self.resident_pool.request_to_resident is None:
             self._install_req_alloc_hook(req_to_token_pool)
@@ -104,18 +113,6 @@ class FusedSparseKVCacheManager:
             [x.data_ptr() for x in component] for component in self.host_pool.buffers
         )
         self.host_k_buffer, self.host_v_buffer = self.host_pool.buffers
-
-    def _make_decode_adapter(self):
-        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
-            LIMDecodeAdapter,
-        )
-
-        return LIMDecodeAdapter(
-            self.budget,
-            device=self.device,
-            last_prefix=self.resident_pool.last_prefix,
-            request_to_resident=self.resident_pool.request_to_resident,
-        )
 
     def _raise_buffer_allocation_error(
         self,

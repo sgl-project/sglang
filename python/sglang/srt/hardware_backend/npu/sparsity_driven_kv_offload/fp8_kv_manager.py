@@ -95,6 +95,7 @@ class FP8DecodeAdapter(LIMDecodeAdapter):
 
 class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
     uses_fp8_kv = True
+    _decode_adapter_cls = FP8DecodeAdapter
 
     @staticmethod
     def _load_copy_sfa_operator():
@@ -114,14 +115,6 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
                 "FP8 KV offload on arch35 requires the paired native-LIM source-gather CopySFA wheel."
             ) from error
         return operator
-
-    def _make_decode_adapter(self):
-        return FP8DecodeAdapter(
-            self.budget,
-            device=self.device,
-            last_prefix=self.resident_pool.last_prefix,
-            request_to_resident=self.resident_pool.request_to_resident,
-        )
 
     def _init_host_pool(self) -> None:
         self.host_pool = FP8MemFabricKVPool(
