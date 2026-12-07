@@ -418,17 +418,22 @@ def _segmented_matmul_launch_cuda(M: int, N: int, K: int) -> tuple | None:
     Measured on A100-80GB (SM80) over the bf16 linear shapes of Qwen3-8B and
     Qwen3-30B-A3B (qkv / o_proj / gate_up / down / lm_head / MoE expert), M = 1-2048,
     after sweeping 48 tile/warp/stage/split combinations per shape. Every bucket below
-    is at least as fast as the persistent kernel (1.2x-4.5x); buckets that would lose
-    (K < 1024) return None.
+    is at least as fast as the persistent kernel (1.07x-4.5x).
+
+    K < 1024 only gets small-M (decode) buckets: the persistent kernel already fills
+    the SMs once M grows, so those cells stay on it. For K = 512 the win only shows up
+    with a wide N, hence the N >= 4096 guard.
 
     Unlike the AMD table the split is only used for long K with a narrow N: on SM80
     most of the win comes from the smaller tiles alone, and the split's fp32 partial
     buffer plus the reduce pass costs more than the extra parallelism it buys. This
-    keeps num_stages > 1 on the un-split path, which is safe here: the run-to-run and
-    batch-invariance checks pass for K = 1024-12289 (including non-multiples of the
+    keeps num_stages > 1 on the unsplit path, which is safe here: the run-to-run and
+    batch-invariance checks pass for K = 512-12289 (including non-multiples of the
     block size) on SM80.
     """
     if K < 1024:
+        if M <= 64 and (K >= 640 or N >= 4096):
+            return 32, 64, 4, 2 if M <= 4 else 3, False
         return None
     if K < 4096:
         if M <= 64:

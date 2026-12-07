@@ -26,12 +26,18 @@ SHAPES = [
     (7, 4096, 1100),
     (16, 2048, 2048),
     (64, 1536, 2048),
+    # K < 1024: the MoE expert down_proj of Qwen3-30B-A3B and friends.
+    (1, 2048, 768),
+    (16, 1024, 768),
+    (64, 4096, 768),
 ]
 
 # (BLOCK_M, BLOCK_N, num_warps, num_stages, split) handed to the same kernel.
 LAUNCHES = [
     (32, 128, 4, 3, False),
     (32, 128, 4, 3, True),
+    (32, 64, 4, 2, False),
+    (32, 64, 4, 3, False),
     (64, 128, 4, 3, False),
     (128, 128, 8, 3, False),
 ]
