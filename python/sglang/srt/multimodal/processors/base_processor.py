@@ -47,6 +47,7 @@ from sglang.srt.multimodal.processors.processor_config import MultimodalProcesso
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,
+    is_cuda_out_of_memory,
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
     resolve_hf_image_token_counts,
@@ -737,19 +738,25 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
         try:
             return self._call_processor(processor, input_text, processor_device, kwargs)
-        except torch.cuda.OutOfMemoryError:
-            if not self.retry_on_cpu_after_gpu_oom or kwargs.get("device") in (
-                None,
-                "cpu",
+        except RuntimeError as e:
+            failed_device = kwargs.get("device")
+            if (
+                not self.retry_on_cpu_after_gpu_oom
+                or failed_device in (None, "cpu")
+                or not is_cuda_out_of_memory(e)
             ):
                 raise
-            logger.warning(
-                "Multimodal preprocessing ran out of GPU memory on %s; retrying on CPU",
-                kwargs["device"],
-            )
-            torch.cuda.empty_cache()
-            kwargs["device"] = "cpu"
-            return self._call_processor(processor, input_text, "cpu", kwargs)
+        # Retried outside the except block: its traceback keeps the failed
+        # attempt's GPU tensors alive, which empty_cache could not release.
+        logger.warning(
+            "Multimodal preprocessing of %d image(s) ran out of GPU memory on %s; "
+            "retrying on CPU",
+            len(images) if images else 0,
+            failed_device,
+        )
+        torch.cuda.empty_cache()
+        kwargs["device"] = "cpu"
+        return self._call_processor(processor, input_text, "cpu", kwargs)
 
     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
         with self._temporary_fast_processor_cuda_pool(processor_device):
