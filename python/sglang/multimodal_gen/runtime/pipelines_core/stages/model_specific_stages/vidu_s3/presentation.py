@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 @lru_cache(maxsize=16)
-def _watermark_alpha_cpu(size: int) -> torch.Tensor:
+def _watermark_mask(size: int) -> torch.Tensor:
     try:
         font = ImageFont.truetype("DejaVuSans.ttf", size=size)
     except OSError:
@@ -17,13 +17,13 @@ def _watermark_alpha_cpu(size: int) -> torch.Tensor:
     mask = Image.new("L", (right - left + 1, bottom - top + 1))
     draw = ImageDraw.Draw(mask)
     draw.text((-left, -top), text, font=font, fill=255)
-    return torch.from_numpy(np.array(mask, copy=True)).to(dtype=torch.float32).div_(255)
+    return torch.from_numpy(np.array(mask, copy=True))
 
 
 @lru_cache(maxsize=16)
 def _watermark_alpha(size: int, device_str: str) -> torch.Tensor:
-    alpha = _watermark_alpha_cpu(size)
-    return alpha if device_str == "cpu" else alpha.to(device=device_str)
+    # Normalize on the output device to preserve the original uint8 rounding.
+    return _watermark_mask(size).to(device=device_str, dtype=torch.float32).div_(255)
 
 
 def marked_video(frames: torch.Tensor) -> torch.Tensor:

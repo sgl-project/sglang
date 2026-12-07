@@ -783,3 +783,22 @@ def test_avatar_renoise_uses_a_separate_token_ordered_rng():
         renoise_avatar_head(tokens, 0.1, seed), 0.9 * tokens + 0.1 * expected_noise
     )
     assert torch.equal(state, torch.get_rng_state())
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_watermark_preserves_device_alpha_and_caches_it(device, monkeypatch):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3 import (
+        presentation,
+    )
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    mask = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
+    monkeypatch.setattr(presentation, "_watermark_mask", lambda size: mask)
+    presentation._watermark_alpha.cache_clear()
+    try:
+        alpha = presentation._watermark_alpha(16, device)
+        assert torch.equal(alpha, mask.to(device=device, dtype=torch.float32).div_(255))
+        assert presentation._watermark_alpha(16, device) is alpha
+    finally:
+        presentation._watermark_alpha.cache_clear()
