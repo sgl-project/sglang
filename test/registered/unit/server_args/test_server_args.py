@@ -4265,7 +4265,20 @@ class TestPrefillTokenBudget(CustomTestCase):
                 self.assertEqual(
                     resolution_result(args, "max_prefill_tokens"), expected
                 )
-                self.assertEqual(args.max_prefill_tokens, cap or 16384)
+                self.assertEqual(args.max_prefill_tokens, cap)
+
+    def test_model_default_survives_chunk_expansion_and_shrink(self):
+        bare = ServerArgs(model_path="dummy", chunked_prefill_size=-1)
+        finalize_prefill_token_budget(bare)
+        self.assertEqual(resolution_result(bare, "max_prefill_tokens"), 16384)
+        args = ServerArgs(model_path="dummy", chunked_prefill_size=262144)
+        declare_resolution(args, "model_default", max_prefill_tokens=131072)
+        finalize_prefill_token_budget(args)
+        self.assertEqual(resolution_result(args, "max_prefill_tokens"), 262144)
+        declare_resolution(args, "disable_chunking", chunked_prefill_size=-1)
+        finalize_prefill_token_budget(args)
+        self.assertEqual(resolution_result(args, "max_prefill_tokens"), 131072)
+        self.assertIsNone(args.max_prefill_tokens)
 
     def test_rerun_after_a_chunk_shrink_refits_to_the_raw_cap(self):
         args = ServerArgs(model_path="dummy", chunked_prefill_size=128000)
@@ -4278,7 +4291,7 @@ class TestPrefillTokenBudget(CustomTestCase):
         declare_resolution(args, "shrink", chunked_prefill_size=8192)
         finalize_prefill_token_budget(args)
         self.assertEqual(resolution_result(args, "max_prefill_tokens"), 16384)
-        self.assertEqual(args.max_prefill_tokens, 16384)
+        self.assertIsNone(args.max_prefill_tokens)
         decisions = len(args._resolved_overrides)
         finalize_prefill_token_budget(args)
         self.assertEqual(len(args._resolved_overrides), decisions)
