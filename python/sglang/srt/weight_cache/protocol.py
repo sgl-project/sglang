@@ -183,6 +183,14 @@ def check_ipc_quant_support(
     `where` is a short tag (e.g. "daemon"/"client") used only in the error
     message. Raises UnsupportedQuantForIPCError with an actionable message.
     """
+    # The checkpoint's quant config does not cover the KDA projections;
+    # they are quantized to padded per-channel FP8 at load, which the client cannot rebuild.
+    if envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get():
+        raise UnsupportedQuantForIPCError(
+            f"[weight_cache:{where}] SGLANG_OPT_GLM53_KDA_PTPC_MODULES quantizes "
+            f"BF16 KDA projections at load, which CUDA IPC weight sharing does not "
+            f"support. Unset it or disable the weight cache (--weight-cache-mode off)."
+        )
     if is_ipc_quant_supported(quant_method, quant_config):
         return
     verified = ", ".join(
@@ -225,7 +233,7 @@ def check_protocol_version(version: Any) -> None:
     )
 
 
-def handshake_with_daemon(sock) -> None:
+def handshake_with_daemon(sock) -> Optional[str]:
     """Check the daemon's protocol before any config or weight request."""
     send_msg(sock, {"type": "handshake", "protocol_version": PROTOCOL_VERSION})
     response = recv_msg(sock)
@@ -236,6 +244,10 @@ def handshake_with_daemon(sock) -> None:
         raise RuntimeError(
             f"Weight cache handshake failed: {response.get('message', response)}"
         )
+    transport = response.get("transport_backend")
+    if transport is not None and not isinstance(transport, str):
+        raise RuntimeError("Invalid weight cache handshake transport.")
+    return transport
 
 
 def send_msg(sock, obj: Any) -> None:
