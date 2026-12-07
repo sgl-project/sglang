@@ -455,7 +455,15 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
         sp = _policy("peek-lpm", self.cache)
         order = [r.rid for r in sp.calc_priority(list(q))]
         self.assertFalse(sp.pending_tree.walkable())
-        self.assertEqual(order, [r.rid for r in q])  # lpm above 128: FCFS
+        # lpm's own order above 128 (FCFS, or its bounded window).
+        lpm_q = []
+        for r in q:
+            c = self._req(r.rid, list(r.origin_input_ids))
+            c.cache_salt = r.cache_salt
+            lpm_q.append(c)
+        self.assertEqual(
+            order, [r.rid for r in _policy("lpm", self.cache).calc_priority(lpm_q)]
+        )
         self.assertEqual(
             sp._determine_active_policy(q, False), spm.CacheAgnosticPolicy.FCFS
         )
@@ -1042,6 +1050,131 @@ class TestPeekLpmOutsideTheTree(CustomTestCase):
         self.assertFalse(peek.pending_tree.walkable())
 
 
+class TestPeekLpmQueueAndKeys(CustomTestCase):
+    """Request identity, lpm's bounded window, and media-prefix keys."""
+
+    def setUp(self):
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+        from sglang.test.kits.unified_radix_cache.mixins import (
+            UnifiedRadixCacheFixtures,
+        )
+
+        self.kit = UnifiedRadixCacheFixtures()
+        self.kit.cfg = CacheConfig(page_size=1, kv_size=4096, max_context_len=1024)
+        self.cache, self.allocator, self.pool = build_fixture(
+            self.kit.cfg, tree_core_backend="python"
+        )
+
+    def _insert(self, tokens):
+        self.kit._insert(self.cache, self.allocator, self.pool, tokens)
+
+    def test_reused_rid_is_reread(self):
+        # "x" is ranked and admitted; the queue empties, so no pass sees it
+        # leave. A new request reuses rid "x" with other tokens of the same
+        # length: it is ranked by its own tokens.
+        warm = list(range(100, 160))
+        self._insert(warm)
+        peek, lpm = _policy("peek-lpm", self.cache), _policy("lpm", self.cache)
+        walks = _count_walks(peek)
+        peek.calc_priority(
+            [_make_req("x", warm + [1]), _make_req("y", [7, 8] + [9] * 59)]
+        )
+
+        def reqs():
+            return [
+                _make_req("x", [5000 + i for i in range(61)]),
+                _make_req("z", warm[:30] + [3] * 31),
+            ]
+
+        po = [(r.rid, r.num_matched_prefix_tokens) for r in peek.calc_priority(reqs())]
+        lo = [(r.rid, r.num_matched_prefix_tokens) for r in lpm.calc_priority(reqs())]
+        self.assertEqual(po, lo)
+        self.assertEqual(len(walks), 2)
+
+    def test_unwalkable_pass_uses_lpm_bounded_window(self):
+        # Above 128 waiting, lpm may rank a bounded window instead of FCFS; an
+        # unwalkable peek-lpm pass does the same.
+        cap = self.cache.token_to_kv_pool_allocator.size
+        shared = [10 + (i % 1000) for i in range(4100)]
+
+        def build():
+            q = []
+            for i in range(140):
+                if i in (0, 2, 4):
+                    ids = shared + [200000 + i]
+                elif i in (1, 3):
+                    ids = [300000 + i * 10000 + j for j in range(cap + 1000)]
+                else:
+                    ids = [400000 + i * 10 + j for j in range(5)]
+                q.append(_make_req(f"r{i}", ids))
+            q[60].cache_salt = "tenant"
+            return q
+
+        self._insert(shared[:3000])
+        peek, lpm = _policy("peek-lpm", self.cache), _policy("lpm", self.cache)
+        po = [r.rid for r in peek.calc_priority(build())]
+        lo = [r.rid for r in lpm.calc_priority(build())]
+        self.assertTrue(lpm._bounded_active)
+        self.assertEqual(po, lo)
+
+    def test_walkable_pass_drops_the_bounded_window(self):
+        peek = _policy("peek-lpm", self.cache)
+        self.assertIsNotNone(peek.pending_tree)
+        a = _make_req("a", [1, 2, 3])
+        peek._bounded_active, peek._bounded_members = True, [a]
+        walks = _count_walks(peek)
+        peek.calc_priority([a, _make_req("b", [4, 5, 6])])
+        self.assertEqual(len(walks), 1)
+        self.assertFalse(peek._bounded_active)
+        self.assertEqual(peek._bounded_members, [])
+
+    def test_media_prefix_request_is_lpm(self):
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+        from sglang.srt.multimodal.cache.prefix_identity import (
+            MediaCacheSpan,
+            MediaPrefixIdentity,
+        )
+
+        toks = [11, 12, 13] + [777] * 10 + [21, 22, 23]
+        ida = MediaPrefixIdentity.from_spans([MediaCacheSpan(3, 13, b"a" * 32)])
+        idb = MediaPrefixIdentity.from_spans([MediaCacheSpan(3, 13, b"b" * 32)])
+        key = RadixKey(array("q", toks), media_identity=ida)
+        value = self.kit._alloc(self.allocator, len(toks))
+        self.cache.insert(InsertParams(key=key, value=value[: len(key)]))
+        peek, lpm = _policy("peek-lpm", self.cache), _policy("lpm", self.cache)
+        walks = _count_walks(peek)
+
+        def reqs():
+            r = _make_req("m", toks + [99])
+            r.media_prefix_identity = idb
+            return [_make_req("p", [5, 6, 7]), r]
+
+        po = [(r.rid, r.num_matched_prefix_tokens) for r in peek.calc_priority(reqs())]
+        lo = [(r.rid, r.num_matched_prefix_tokens) for r in lpm.calc_priority(reqs())]
+        self.assertEqual(po, lo)
+        self.assertEqual(walks, [])
+
+    def test_media_prefix_cache_is_out_of_scope(self):
+        self.cache._enable_media_prefix = True
+        why = pending_tree_mod.PendingQueueTree().attach_cache(self.cache)
+        self.assertIn("media", why or "")
+
+    def test_mirror_recovery_is_logged(self):
+        peek = _policy("peek-lpm", self.cache)
+        tree = peek.pending_tree
+        broken = ["bad split"]
+        tree._mirror.broken = lambda: broken[0]
+        with self.assertLogs(pending_tree_mod.logger, "INFO") as logs:
+            self.assertFalse(tree.walkable())
+            broken[0] = None
+            self.assertTrue(tree.walkable())
+            broken[0] = "bad split"
+            self.assertFalse(tree.walkable())
+        self.assertEqual(sum("out of sync" in m for m in logs.output), 2)
+        self.assertEqual(sum("back in sync" in m for m in logs.output), 1)
+
+
 class TestPeekLpmWithL3Storage(UnifiedRadixCacheStorageFixtures, CustomTestCase):
     """A HiCache storage backend (L3, the file backend) is in scope: a prefetch
     from L3 lands as host nodes the mirror sees, so peek-lpm equals lpm."""
@@ -1142,7 +1275,9 @@ class TestPeekLpmTreeCoreSelection(CustomTestCase):
         self.assertEqual(
             self._select(linker=True, config={"load_mode": "prefetch"}), "python"
         )
-        self.assertEqual(self._select(linker=True, mode="decode"), "python")
+        # PD decode never ranks a prefill queue.
+        self.assertIsNone(self._select(linker=True, mode="decode"))
+        self.assertIsNone(self._select(mode="decode"))
 
     def test_probing_linker_keeps_default_core(self):
         self.assertIsNone(self._select(linker=True))

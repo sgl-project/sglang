@@ -54,8 +54,9 @@ class PendingQueueTree:
         self.tree = _PendingTree()
         self._rid_to_int: Dict[str, int] = {}
         self._next_int = 0
-        # rid -> (len(origin_input_ids), len(output_ids)) at insert (see sync).
-        self._held: Dict[str, Tuple[int, int]] = {}
+        # rid -> (req, len(origin_input_ids), len(output_ids)) at insert (see
+        # sync).
+        self._held: Dict[str, Tuple[Req, int, int]] = {}
         # Held requests the walk cannot rank (see Scope).
         self._unwalkable: Set[str] = set()
         self._tree_cache: Optional[BasePrefixCache] = None
@@ -64,13 +65,15 @@ class PendingQueueTree:
         self._logged_break: Optional[str] = None
 
     def sync(self, waiting_queue: List[Req]) -> None:
-        # Keyed by (rid, prompt length, output length): a retracted request can
-        # return with more output before any pass saw it leave (the scheduler
-        # skips an empty queue), and an abort shrinks a queued request's prompt
-        # in place. A same-length in-place prompt rewrite would go undetected;
-        # no caller makes one.
+        # Keyed by (rid, request object, prompt length, output length): a
+        # retracted request can return with more output before any pass saw it
+        # leave (the scheduler skips an empty queue), an abort shrinks a queued
+        # request's prompt in place, and a finished request's rid can be reused
+        # by a new request. Req compares by identity. A same-length in-place
+        # prompt rewrite would go undetected; no caller makes one.
         current = {
-            r.rid: (len(r.origin_input_ids), len(r.output_ids)) for r in waiting_queue
+            r.rid: (r, len(r.origin_input_ids), len(r.output_ids))
+            for r in waiting_queue
         }
         held = self._held
         if current == held:
@@ -97,6 +100,9 @@ class PendingQueueTree:
             or req.is_dllm()
             # A streaming-session turn matches its slot's KV, outside the tree.
             or (req.session is not None and req.session.streaming)
+            # Media-prefix keys match up to the first differing media item,
+            # which token ids alone do not show.
+            or req.media_prefix_identity.boundaries
         ):
             self._unwalkable.add(req.rid)
         origin, output = req.origin_input_ids, req.output_ids
@@ -168,6 +174,9 @@ class PendingQueueTree:
         # walkable makes such passes lpm's.
         if tree_cache.enable_session_radix_cache:
             return "session radix cache"
+        if getattr(tree_cache, "_enable_media_prefix", False):
+            # Keys carry media identities that token ids alone do not show.
+            return "media-prefix cache keys"
         if core.structure_observer is not None:
             # One observer per tree: replacing it would leave the first stale.
             return "the cache tree already has a structure observer"
@@ -182,14 +191,17 @@ class PendingQueueTree:
         if mirror is None:
             return False
         broken = mirror.broken()
-        if broken is not None:
-            if broken != self._logged_break:
-                self._logged_break = broken
+        if broken != self._logged_break:
+            if broken is not None:
                 logger.warning(
                     "peek-lpm: cache mirror out of sync (%s); ranking as lpm "
                     "until the cache is reset",
                     broken,
                 )
+            else:
+                logger.info("peek-lpm: cache mirror back in sync; walking again")
+            self._logged_break = broken
+        if broken is not None:
             return False
         return not (
             self._unwalkable
