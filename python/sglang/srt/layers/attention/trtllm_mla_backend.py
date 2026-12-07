@@ -228,12 +228,14 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         kv_indptr_buf: Optional[torch.Tensor] = None,
         q_indptr_decode_buf: Optional[torch.Tensor] = None,
         backend: str = "trtllm-gen",
+        speculative_step_id: Optional[int] = None,
     ):
         super().__init__(
             model_runner,
             skip_prefill,
             kv_indptr_buf,
             q_indptr_decode_buf,
+            speculative_step_id=speculative_step_id,
         )
 
         config = model_runner.model_config
@@ -694,6 +696,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             metadata.sum_seq_lens_q = num_tokens_per_req * bs
             seq_lens = seq_lens[:bs]
             metadata.seq_lens_k.copy_(seq_lens)
+        elif step_tokens := self._draft_step_tokens(forward_mode):
+            # Intentional int64 -> int32 same-kind out= downcast.
+            torch.add(seq_lens[:bs], step_tokens, out=metadata.seq_lens_k)
+            seq_lens = metadata.seq_lens_k
         elif metadata.seq_lens_k is not None:
             # Plain decode: int64 -> int32 downcast copy into the static
             # buffer (once per step, replacing the per-layer conversion).
@@ -756,6 +762,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             local_seq_lens = metadata.seq_lens_k
         else:
             seq_lens = seq_lens[:bs]
+            if step_tokens := self._draft_step_tokens(forward_mode):
+                seq_lens = seq_lens + step_tokens
             metadata.global_seq_lens_k.copy_(seq_lens)
             metadata.seq_lens_k.copy_(self._get_dcp_local_seq_lens(seq_lens))
             local_seq_lens = metadata.seq_lens_k
@@ -899,6 +907,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                     self.forward_decode_metadata.seq_lens_k
                 )
             elif forward_batch.forward_mode.is_decode_or_idle():
+                step_tokens = self._draft_step_tokens(forward_batch.forward_mode)
+                if step_tokens:
+                    max_seq = max_seq + step_tokens
+                    seq_lens = seq_lens + step_tokens
                 # One int32 conversion per step; forward_decode reads it back
                 # so the per-layer .to(int32) in _run_decode_kernel stays a
                 # no-op (24 elementwise copies/step otherwise).
@@ -1276,6 +1288,16 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         )
         return output, lse
 
+    def _decode_metadata(self, forward_batch: ForwardBatch) -> TRTLLMMLADecodeMetadata:
+        # A multi-step draft plans all its steps on one batch before any step
+        # decodes, so that batch holds only the last step's metadata.
+        if self.speculative_step_id is not None:
+            return self.forward_decode_metadata
+        return (
+            getattr(forward_batch, "decode_trtllm_mla_metadata", None)
+            or self.forward_decode_metadata
+        )
+
     def forward_decode(
         self,
         q: torch.Tensor,  # q_nope
@@ -1386,10 +1408,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         kv_cache = paged_row_view(k_cache, self.page_size).unsqueeze(1)
 
         # Get metadata
-        metadata = (
-            getattr(forward_batch, "decode_trtllm_mla_metadata", None)
-            or self.forward_decode_metadata
-        )
+        metadata = self._decode_metadata(forward_batch)
 
         # Backstop: metadata was built pre-pad (marked) and DP padding then
         # grew the batch. The marker path deliberately does not re-plan
@@ -1976,6 +1995,7 @@ class TRTLLMMLAMultiStepDraftBackend(FlashInferMLAMultiStepDraftBackend):
                 kv_indptr_buf=self.kv_indptr[i],
                 q_indptr_decode_buf=self.q_indptr_decode,
                 backend=backend,
+                speculative_step_id=i,
             )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

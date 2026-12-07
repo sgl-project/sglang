@@ -52,6 +52,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_spec,
     max_prefill_buffer_tokens,
@@ -335,6 +336,7 @@ class EagerRunner(BaseRunner):
         )
         with (
             device_timer_ctx(model_runner.device_timer, category),
+            get_forward().scoped(forward_batch=forward_batch),
             forward_context(get_forward_context(), forward_batch=forward_batch),
         ):
             if cp_active and (
