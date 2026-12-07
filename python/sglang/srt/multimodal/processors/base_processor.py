@@ -234,6 +234,10 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
     configure_media_url_security(*media_url_policy)
 
 
+class _PoolThreadState(threading.local):
+    gpu_selected = False
+
+
 class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     causal_media_prefix_models = ()
     causal_media_prefix_modalities = (Modality.IMAGE,)
@@ -423,7 +427,15 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     def _worker_task_setup(self):
         if not is_cuda_alike():
             return None
-        return self._select_base_gpu
+        thread = _PoolThreadState()
+
+        def select_base_gpu_once():
+            # Pool tasks restore any device they enter, so a thread keeps its first selection.
+            if not thread.gpu_selected:
+                self._select_base_gpu()
+                thread.gpu_selected = True
+
+        return select_base_gpu_once
 
     def _select_base_gpu(self):
         # nvJPEG, GPU video decode and preprocessing use bare "cuda", cuda:0 on a

@@ -154,6 +154,16 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
         self._decode_jpeg()
         self.assertEqual(set(self.cuda.used), {1})
 
+    def test_a_warm_io_worker_selects_the_gpu_once(self):
+        """Each image is its own task; a worker that already selected the base GPU
+        must not select it again for every later image."""
+        with patch.object(_StubProcessor, "auto_mm_io_worker_num", 1):
+            self.processor = self._make_processor(image_processor=object())
+        self.assertEqual(self.processor.mm_io_worker_num, 1)
+        for _ in range(3):
+            self._decode_jpeg()
+        self.assertEqual((self.cuda.set_calls, set(self.cuda.used)), ([1], {1}))
+
     def test_processor_declaring_only_media_tokens_decodes_on_base_gpu(self):
         """A processor with no HF image processor (MiMo-V2) still decodes JPEGs
         through the shared loader, which must use the base GPU too."""
