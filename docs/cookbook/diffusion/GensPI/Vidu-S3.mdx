@@ -164,6 +164,8 @@ Editing keeps FFmpeg’s decoded RGB bytes through the CPU broadcast. Each VAE r
 
 For a 721-frame Editing source at 416×624, reading whole-frame blocks reduced the sampled increase in peak RSS of the Python decoder process from 1,070 to 541 MiB. Median time to decode and assemble the source tensor was 2.74 s before and 1.31 s after the change (four fresh processes per version, Linux x86-64). Linux uses a 1 MiB FFmpeg output pipe when permitted. On one B200, the 721-frame HTTP request spent 2.35 s versus 1.08 s in the media stage and took 110.50 s versus 112.01 s through download (one request per version). The end-to-end ranges overlapped at 144 and 145 frames. All 22 HTTP downloads matched the first native MP4 for 48, 144, 145 and 721 frames.
 
+For the same 721-frame interleaved RGB tensor, hashing the existing storage for a VAE conditioning cache hit took 86 ms versus 213 ms and added less than 0.1 MiB versus 535 MiB peak process RSS (six hits per version). The already-planar input took 76 ms on both versions. On one B200, two complete 721-frame Editing requests per version took 108.6 and 114.9 s before, and 108.0 and 113.6 s after. All 24 Editing downloads across four lengths matched their first native output. [VAE input cache change](https://github.com/mickqian/sglang/commit/11ca8518d0b9ed10280ca8b4d90510f056508419)
+
 On one B200, Vidu S3 uses TMA to load INT8 tiles for native integer Tensor Core projections. Warm HTTP latency including MP4 download fell from 7.78 to 6.78 s for Editing Mini (832×1248, 48 frames) and from 7.21 to 6.45 s for Avatar Mini (768×1376, 49 frames). Each median covers six warm requests across two independent server starts. With the shared disk compilation cache, the first requests on the two TMA servers took 19.68 and 11.26 s for Editing, and 12.07 and 8.82 s for Avatar. All 32 responses matched the first native B200 output for their workload.
 
 With a separate empty Triton cache on each of four Editing server starts, the first request took 21.12 and 21.21 s on the previous runtime and 19.12 and 18.94 s with TMA. The model files and the host and driver caches were already in place. [Kernel and dispatch](https://github.com/mickqian/sglang/commit/66568f215eb1f47677b1acb1f575962cae533177)
@@ -290,7 +292,7 @@ Click **Run**. The video appears under `ComfyUI/output/video/`. ComfyUI sends th
 
 ## 5. Develop without model weights
 
-The Vidu model, loader and request tests generate their own fixtures. On x86-64 Linux with uv, Python 3.12, a Rust/Cargo and C/C++ toolchain, and FFmpeg, run the following from the public SGLang checkout. The PyPI install supplies the CUDA build of PyTorch. The model suite passed all 111 tests with an empty model cache and all GPUs hidden.
+The Vidu model, loader and request tests generate their own fixtures. On x86-64 Linux with uv, Python 3.12, a Rust/Cargo and C/C++ toolchain, and FFmpeg, run the following from the public SGLang checkout. The PyPI install supplies the CUDA build of PyTorch. The model suite passed all 113 tests with an empty model cache and all GPUs hidden.
 
 ```bash
 uv venv --python 3.12
