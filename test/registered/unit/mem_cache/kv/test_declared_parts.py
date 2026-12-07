@@ -3639,6 +3639,5 @@ class TestDeclaredParts(CustomTestCase):
         self.assertTrue(torch.all(entries[unit] == 97))
 
 
-
 if __name__ == "__main__":
     unittest.main()
