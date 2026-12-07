@@ -71,7 +71,6 @@ from sglang.srt.parser.response_template import (
 )
 from sglang.srt.parser.template_detection import (
     ReasoningToggleConfig,
-    detect_reasoning_parser,
     detect_reasoning_pattern,
 )
 from sglang.srt.runtime_context import get_context, publish, reset_context
@@ -4492,30 +4491,6 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertEqual(
                     message.reasoning_content or "", "Let me think." if enabled else ""
                 )
-
-    def test_json_tool_instructions_stream_plain_content(self):
-        template = (
-            '<tool_call>\n{"name":"lookup","arguments":{}}\n</tool_call>'
-            "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
-        )
-        force, config = detect_reasoning_pattern(template)
-        self.template_manager.force_reasoning = force
-        self.template_manager.reasoning_config = config
-        self.chat.reasoning_parser = detect_reasoning_parser(
-            template, None, config, force
-        )
-        self.assertIsNone(self.chat.reasoning_parser)
-        self.assertFalse(self.chat._get_reasoning_from_request(self.stream_req))
-        content = _spec_result(0)
-        content["text"] = "The answer is 42."
-        chunks = get_or_create_event_loop().run_until_complete(
-            self._collect_stream_content(content, None, self.stream_req)
-        )
-        deltas = [chunk["choices"][0]["delta"] for chunk in self._parse_chunks(chunks)]
-        self.assertEqual(
-            "".join(delta.get("content") or "" for delta in deltas), "The answer is 42."
-        )
-        self.assertFalse(any(delta.get("reasoning_content") for delta in deltas))
 
     # --- fallback path tests (config=None, uses reasoning_default) ---
 

@@ -1,4 +1,3 @@
-import json
 import sys
 import tempfile
 import unittest
@@ -9,8 +8,6 @@ import jinja2
 import msgspec
 import pytest
 
-from sglang.srt.entrypoints.openai.protocol import Tool
-from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.parser.template_detection import (
     REASONING_PARSER_RULES,
     TOOL_CALL_PARSER_RULES,
@@ -58,7 +55,7 @@ _XML_TOOL_CALL_BLOCK = (
 _GRANITE_42_TEMPLATE = (
     _GRANITE_THINKING_TOGGLES + _GRANITE_DEFERRED_TOOL_LOADING + _XML_TOOL_CALL_BLOCK
 )
-_MIMO_TOOL_TEMPLATE = "You are MiMo, a helpful assistant.\n" + _XML_TOOL_CALL_BLOCK
+_MIMO_TEMPLATE = "You are MiMo, a helpful assistant."
 
 
 @pytest.mark.parametrize(
@@ -253,35 +250,6 @@ def test_guard_rejects_overwriting_conditional():
 
 
 @pytest.mark.parametrize(
-    "guard",
-    [
-        "",
-        "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}",
-    ],
-)
-def test_non_json_tool_tags_do_not_select_qwen(guard):
-    template = (
-        guard
-        + "<tool_call>lookup<param_key>q</param_key><param_value>x</param_value></tool_call>"
-    )
-    force, config = detect_reasoning_pattern(template)
-    assert detect_tool_call_parser(template, _DummyTokenizer([]), config, force) is None
-
-
-def test_json_tool_example_does_not_imply_reasoning():
-    """An instruct template's tool instructions do not open a reasoning channel."""
-    template = (
-        '<tool_call>\n{"name":"lookup","arguments":{}}\n</tool_call>'
-        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
-    )
-    force, config = detect_reasoning_pattern(template)
-    assert config is None
-    tokenizer = _DummyTokenizer([])
-    assert detect_reasoning_parser(template, tokenizer, config, force) is None
-    assert detect_tool_call_parser(template, tokenizer, config, force) == "qwen"
-
-
-@pytest.mark.parametrize(
     "local_scope",
     [
         "{% macro history() %}SET{% endmacro %}{{ history() }}",
@@ -359,134 +327,25 @@ def test_guarded_default_rejects_ambiguous_elif(template):
 
 
 @pytest.mark.parametrize(
-    "call_template,identity,reasoning_parser,tool_parser,expected_text",
-    [
-        (
-            '<tool_call>\n{"name":"lookup","arguments":{"text":"&lt;div&gt;"}}\n</tool_call>',
-            "",
-            "qwen3",
-            "qwen",
-            "&lt;div&gt;",
-        ),
-        (
-            "<tool_call>{{ tool_call.function | tojson }}</tool_call>",
-            "",
-            "qwen3",
-            "qwen",
-            "&lt;div&gt;",
-        ),
-        (
-            "<tool_call><function=lookup><parameter=text>&lt;div&gt;</parameter></function></tool_call>",
-            "",
-            "qwen3",
-            "qwen3_coder",
-            "&lt;div&gt;",
-        ),
-        (
-            "<tool_call><function=lookup><parameter=text>&lt;div&gt;</parameter></function></tool_call>",
-            "You are MiMo, a helpful assistant.",
-            "mimo",
-            "mimo",
-            "<div>",
-        ),
-    ],
-)
-def test_default_off_tool_format_parses_complete_call(
-    call_template, identity, reasoning_parser, tool_parser, expected_text
-):
-    """Thinking defaults must not change call formats or XML string decoding."""
-    template = (
-        "{%- if enable_thinking is not defined %}"
-        "{%- set enable_thinking = false %}{%- endif %}"
-        + identity
-        + call_template
-        + "{% if enable_thinking is defined and enable_thinking is false %}"
-        "<think></think>{% endif %}"
-    )
-    force, config = detect_reasoning_pattern(template)
-    assert config == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=False
-    )
-    tokenizer = _DummyTokenizer([])
-    assert (
-        detect_reasoning_parser(template, tokenizer, config, force) == reasoning_parser
-    )
-    selected = detect_tool_call_parser(template, tokenizer, config, force)
-    assert selected == tool_parser
-    tools = [
-        Tool(
-            type="function",
-            function={
-                "name": "lookup",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"text": {"type": "string"}},
-                },
-            },
-        )
-    ]
-    call = jinja2.Template(call_template).render(
-        tool_call={"function": {"name": "lookup", "arguments": {"text": "&lt;div&gt;"}}}
-    )
-    parser = FunctionCallParser(tools, selected)
-    assert parser.has_tool_call(call)
-    normal, calls = parser.parse_non_stream(call)
-    assert not normal
-    assert len(calls) == 1
-    assert calls[0].name == "lookup"
-    assert json.loads(calls[0].parameters) == {"text": expected_text}
-
-
-@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
-def test_compact_json_tool_call_streaming(chunk_size):
-    template = "<tool_call>{{ tool_call.function | tojson }}</tool_call>"
-    tokenizer = _DummyTokenizer([])
-    selected = detect_tool_call_parser(template, tokenizer, None, False)
-    assert selected == "qwen"
-    tools = [
-        Tool(
-            type="function",
-            function={
-                "name": "lookup",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"text": {"type": "string"}},
-                },
-            },
-        )
-    ]
-    call = jinja2.Template(template).render(
-        tool_call={"function": {"name": "lookup", "arguments": {"text": "&lt;div&gt;"}}}
-    )
-    parser = FunctionCallParser(tools, selected)
-    text, calls = [], []
-    for offset in range(0, len(call), chunk_size):
-        normal, updates = parser.parse_stream_chunk(call[offset : offset + chunk_size])
-        text.append(normal)
-        calls.extend(updates)
-    normal, updates = parser.parse_stream_end()
-    text.append(normal)
-    calls.extend(updates)
-    assert "".join(text) == ""
-    assert [call.name for call in calls if call.name] == ["lookup"]
-    assert json.loads("".join(call.parameters for call in calls)) == {
-        "text": "&lt;div&gt;"
-    }
-
-
-@pytest.mark.parametrize(
-    "markers,expected_parser",
+    "markers,reasoning_parser,tool_parser",
     [
         (
             "<role>SYSTEM</role><|role_end|><role>ASSISTANT</role>"
             "<arg_key>name</arg_key><arg_value>value</arg_value>",
             "ling3",
+            "ling3",
         ),
-        ("<arg_key>name</arg_key><arg_value>value</arg_value>", "poolside_v1"),
-        (_MIMO_TOOL_TEMPLATE, "mimo"),
+        (
+            "<arg_key>name</arg_key><arg_value>value</arg_value>",
+            "poolside_v1",
+            "poolside_v1",
+        ),
+        (_MIMO_TEMPLATE, "mimo", "mimo"),
+        ("<think></think>", "qwen3", "qwen"),
+        (_XML_TOOL_CALL_BLOCK, "qwen3", "qwen3_coder"),
     ],
 )
-def test_guarded_default_off_parser_selection(markers, expected_parser):
+def test_guarded_default_off_parser_selection(markers, reasoning_parser, tool_parser):
     """A default-off toggle must not override a distinctive parser format."""
     template = (
         "{%- if enable_thinking is not defined %}"
@@ -498,11 +357,9 @@ def test_guarded_default_off_parser_selection(markers, expected_parser):
     )
     tokenizer = _DummyTokenizer([])
     assert (
-        detect_reasoning_parser(template, tokenizer, config, force) == expected_parser
+        detect_reasoning_parser(template, tokenizer, config, force) == reasoning_parser
     )
-    assert (
-        detect_tool_call_parser(template, tokenizer, config, force) == expected_parser
-    )
+    assert detect_tool_call_parser(template, tokenizer, config, force) == tool_parser
 
 
 class TestTemplateManagerReasoningDetection(CustomTestCase):
@@ -807,7 +664,7 @@ class TestTemplateDetectionRuleMatrix(unittest.TestCase):
         (
             "mimo_enable_thinking_false",
             "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}\n"
-            + _MIMO_TOOL_TEMPLATE,
+            + _MIMO_TEMPLATE,
             [],
             "mimo",
             "enable_thinking",

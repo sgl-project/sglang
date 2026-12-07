@@ -579,8 +579,12 @@ def _is_poolside_v1(ctx):
 
 
 def _is_mimo(ctx):
-    # MiMo and Qwen Coder share XML tags but decode string parameters differently.
-    return ctx.has_text("You are MiMo") and _is_qwen3_coder(ctx)
+    # A newly detected default-off toggle alone does not identify MiMo.
+    return ctx.has_text(
+        "You are MiMo"
+    ) and ctx.reasoning_config == ReasoningToggleConfig(
+        toggle_param="enable_thinking", default_enabled=False
+    )
 
 
 def _is_minimax(ctx):
@@ -632,20 +636,6 @@ def _is_qwen3(ctx):
         ctx.reasoning_config is not None
         and ctx.reasoning_config.toggle_param == "enable_thinking"
         and ctx.reasoning_config.default_enabled is not None
-    )
-
-
-def _is_qwen_tool_call(ctx):
-    if any(
-        ctx.has_text(marker) for marker in ("<param_key>", "<arg_key>", "<parameter=")
-    ):
-        return False
-    return (
-        _is_qwen3(ctx)
-        or ctx.has_pattern(
-            r"<tool_call>(?:\s|\\n)*(?:\{[\s\\]*[\"']|\[\s*\{|\{\{-?\s*[^}]*\|\s*tojson\b)"
-        )
-        and ctx.has_text("</tool_call>")
     )
 
 
@@ -768,11 +758,7 @@ TOOL_CALL_PARSER_RULES = (
         predicate=lambda ctx: _is_granite_thinking_parser(ctx) and _is_qwen3_coder(ctx),
     ),
     DetectionRule(name="qwen3_coder", value="qwen3_coder", predicate=_is_qwen3_coder),
-    DetectionRule(
-        name="qwen",
-        value="qwen",
-        predicate=_is_qwen_tool_call,
-    ),
+    DetectionRule(name="qwen", value="qwen", predicate=_is_qwen3),
     DetectionRule(name="deepseek_v3", value="deepseekv3", predicate=_is_deepseek_v3),
     DetectionRule(name="deepseek_r1", value="deepseekv3", predicate=_is_deepseek_r1),
 )
