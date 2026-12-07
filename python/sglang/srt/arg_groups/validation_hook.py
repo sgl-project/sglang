@@ -288,6 +288,11 @@ def validate_training_free_loop(server_args: Any) -> None:
             ),
             ("--enable-eplb", cfg.enable_eplb),
             ("--enable-torch-compile", cfg.enable_torch_compile),
+            # Only the SGLang implementations build their stack with make_layers.
+            (
+                f"--model-impl {cfg.model_impl}",
+                cfg.model_impl not in ("auto", "sglang"),
+            ),
         ),
         layernorm_sp=cfg.enable_layernorm_sp,
     )

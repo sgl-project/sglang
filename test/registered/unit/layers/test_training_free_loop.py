@@ -932,6 +932,8 @@ class TestStartupValidation(CustomTestCase):
             ),
             (dict(enable_eplb=True), "--enable-eplb"),
             (dict(enable_torch_compile=True), "--enable-torch-compile"),
+            (dict(model_impl="transformers"), "--model-impl transformers"),
+            (dict(model_impl="mindspore"), "--model-impl mindspore"),
         ):
             with (
                 self.subTest(message=message),
