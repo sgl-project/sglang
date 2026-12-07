@@ -31,6 +31,10 @@ import transformers
 from torch import Tensor, nn
 from transformers.models.vitdet.modeling_vitdet import get_rel_pos
 
+from sglang.kernels.ops.attention.sam_rel_pos_attention import (
+    can_use_sam_rel_pos_attention,
+    sam_rel_pos_attention,
+)
 from sglang.kernels.ops.elementwise.sam_rel_pos_bias import (
     can_use_sam_rel_pos_bias,
     sam_rel_pos_bias,
@@ -464,6 +468,7 @@ class Attention(nn.Module):
         use_rel_pos: bool = False,
         rel_pos_zero_init: bool = True,
         input_size: Optional[Tuple[int, int]] = None,
+        use_fused_rel_pos: bool = False,
     ) -> None:
         """
         Args:
@@ -473,6 +478,8 @@ class Attention(nn.Module):
             rel_pos_zero_init (bool): If True, zero initialize relative positional parameters.
             input_size (tuple(int, int) or None): Input resolution for calculating the relative
                 positional parameter size.
+            use_fused_rel_pos (bool): If True, use the fused relative-position attention
+                kernel when it supports the inputs.
         """
         super().__init__()
         self.num_heads = num_heads
@@ -483,6 +490,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
         self.use_rel_pos = use_rel_pos
+        self.use_fused_rel_pos = use_fused_rel_pos
         if self.use_rel_pos:
             assert input_size is not None, (
                 "Input size must be provided if using relative positional encoding."
@@ -517,7 +525,12 @@ class Attention(nn.Module):
             rel_w = rel_w.view(
                 B, self.num_heads, rel_w.size(1), rel_w.size(2), rel_w.size(3)
             )
-            x = self._attend_with_rel_pos_bias(q, k, v, rel_h, rel_w)
+            if self.use_fused_rel_pos and can_use_sam_rel_pos_attention(
+                q, k, v, rel_h, rel_w
+            ):
+                x = sam_rel_pos_attention(q, k, v, rel_h, rel_w, self.scale)
+            else:
+                x = self._attend_with_rel_pos_bias(q, k, v, rel_h, rel_w)
         else:
             x = torch.nn.functional.scaled_dot_product_attention(q, k, v)
 
@@ -662,6 +675,7 @@ class Block(nn.Module):
             use_rel_pos=use_rel_pos,
             rel_pos_zero_init=rel_pos_zero_init,
             input_size=input_size if window_size == 0 else (window_size, window_size),
+            use_fused_rel_pos=window_size == 0,
         )
 
         self.norm2 = norm_layer(dim)

@@ -605,6 +605,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.sam_rel_pos_attention",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.sam_rel_pos_attention:sam_rel_pos_attention",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.mtp_verify_attn_fwd_asm",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.vattn_asm_gfx950:mtp_verify_attn_fwd_asm",
