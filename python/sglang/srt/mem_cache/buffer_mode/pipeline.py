@@ -529,6 +529,12 @@ class BufferModePipeline:
     def has_active_stream(self, request: CacheRequestHandle) -> bool:
         return self._stream.has_active(request)
 
+    def active_stream_requests(self) -> tuple[CacheRequestHandle, ...]:
+        return self._stream.active_requests()
+
+    def stream_requested_tokens(self, request: CacheRequestHandle) -> int:
+        return self._stream.requested_tokens(request)
+
     def has_pending_stream_loads(self) -> bool:
         return self._stream.has_pending_loads()
 

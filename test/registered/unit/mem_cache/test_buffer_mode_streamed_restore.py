@@ -954,15 +954,22 @@ class TestBufferModeStreamedRestore(
                 lambda: cons.buffer_pipeline.has_pending_stream_loads(),
                 "timeout stream chunk did not park",
             )
-            # Before deadline expires, check_prefetch_progress keeps waiting.
-            self.assertFalse(cons.check_prefetch_progress(req_to))
-            self.assertTrue(cons.buffer_pipeline.has_active_stream(req_to))
-            # Simulate expired wait record -> cancels cleanly and returns True.
-            from types import SimpleNamespace
+            # First admission poll after the storage ACK: the stream alone
+            # gates admission, and must start and join the normal deadline vote.
+            from sglang.srt.utils import poll_timer
 
-            cons._storage_prefetch_wait[req_to] = SimpleNamespace(expired=True)
-            self.assertTrue(cons.check_prefetch_progress(req_to))
-            self.assertFalse(cons.buffer_pipeline.has_active_stream(req_to))
+            self.assertNotIn(req_to, cons.ongoing_prefetch)
+            self.assertNotIn(req_to, cons._storage_prefetch_wait)
+            with mock.patch.object(poll_timer, "time") as timer_clock:
+                timer_clock.perf_counter.return_value = 10.0
+                self.assertFalse(cons.check_prefetch_progress(req_to))
+                wait = cons._storage_prefetch_wait[req_to]
+                cons._vote_prefetch_deadlines()
+                self.assertTrue(cons.buffer_pipeline.has_active_stream(req_to))
+                timer_clock.perf_counter.return_value = 11.0 + wait.timeout_s
+                cons._vote_prefetch_deadlines()
+                self.assertTrue(cons.check_prefetch_progress(req_to))
+                self.assertFalse(cons.buffer_pipeline.has_active_stream(req_to))
         self._pump_hicache_until(
             cons,
             lambda: cons.buffer_pipeline.is_idle(),

@@ -58,6 +58,7 @@ class StreamPrefetchState(msgspec.Struct):
     request: CacheRequestHandle
     stream_storage_start: int
     total_hit_tokens: int
+    requested_tokens: int
     materialized_tokens: int
     all_hashes: list[str]
     remaining_hashes: list[str]
@@ -98,6 +99,7 @@ class InFlightStreamMeta(msgspec.Struct):
     chunk becomes visible in the radix tree only after its rows are populated.
     """
 
+    stream: StreamPrefetchState
     key_tokens: array
     extra_key: Optional[str]
     cache_salt: Optional[str]
@@ -123,6 +125,12 @@ class BufferStreamRestore:
 
     def has_active(self, request: CacheRequestHandle) -> bool:
         return request in self._states
+
+    def active_requests(self) -> tuple[CacheRequestHandle, ...]:
+        return tuple(self._states)
+
+    def requested_tokens(self, request: CacheRequestHandle) -> int:
+        return self._states[request].requested_tokens
 
     def has_pending_loads(self) -> bool:
         return bool(self._pending_loads)
@@ -442,6 +450,7 @@ class BufferStreamRestore:
             request=request,
             stream_storage_start=operation.storage_start,
             total_hit_tokens=hit_tokens,
+            requested_tokens=operation.stats_requested_tokens,
             materialized_tokens=0,
             all_hashes=list(operation.sidecar_hash_values or operation.hash_value),
             remaining_hashes=remaining_hashes,
@@ -642,7 +651,8 @@ class BufferStreamRestore:
         cache = pipeline._cache
         cc = cache.cache_controller
         request = pending.request
-        if request not in self._states:
+        stream = self._states.get(request)
+        if stream is None:
             self._release_pending_bounce(pending)
             return True
 
@@ -699,6 +709,7 @@ class BufferStreamRestore:
             load_transfers=load_xfers,
             load_contexts=[],
             stream_meta=InFlightStreamMeta(
+                stream=stream,
                 key_tokens=pending.key_tokens,
                 extra_key=pending.extra_key,
                 cache_salt=pending.cache_salt,
@@ -749,9 +760,8 @@ class BufferStreamRestore:
         assert meta is not None
 
         stream = self._states.get(f.request)
-        if stream is None:
+        if stream is not meta.stream:
             self._free_device_indices(f.device_indices)
-            pipeline.release_anchor_lock(f.request)
             return
 
         chunk_key = self._build_chunk_key(
@@ -899,7 +909,7 @@ class BufferStreamRestore:
         )
         next_op.storage_start = len(chunk_prefix_tokens)
         next_op.storage_hit_count = stream.remaining_tokens
-        next_op.stats_requested_tokens = stream.total_hit_tokens
+        next_op.stats_requested_tokens = stream.requested_tokens
         next_op.hash_value = list(stream.remaining_hashes)
 
         max_trailing_pages = max(
