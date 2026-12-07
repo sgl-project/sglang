@@ -359,33 +359,36 @@ class Session:
         count = sum(start < kept for start in starts)
         if not count:
             return None
-        # The legacy processor emits one feature per image. Preserve all feature
-        # slots for prepacked inputs, where multiple images can share an item.
-        if len(inputs.mm_items) != len(starts):
-            return replace(
-                inputs,
-                image_offsets=[min(start, kept) for start in starts],
-                image_pad_len=[
-                    max(0, min(length, kept - start))
-                    for start, length in zip(starts, lengths)
-                ],
+        # Packed features must keep all slots for the legacy encoder, including
+        # zero-length slots after the branch point.
+        packed = len(inputs.mm_items) != len(starts)
+        if not packed:
+            starts, lengths = starts[:count], lengths[:count]
+        items = list(inputs.mm_items if packed else inputs.mm_items[:count])
+        for idx, item in enumerate(items):
+            spans = item.offsets
+            if not spans or all(end < kept for _, end in spans):
+                continue
+            child = copy(item)
+            child.model_specific_data = item.model_specific_data.copy()
+            # Vision still encodes the full feature. Preserve its original
+            # size across successive branches for splitting and cache lookup.
+            child.model_specific_data.setdefault(
+                "session_full_embedding_tokens",
+                sum(end - start + 1 for start, end in spans),
             )
-        items = inputs.mm_items[:count]
-        kept_lengths = lengths[:count]
-        if starts[count - 1] + kept_lengths[-1] > kept:
-            kept_lengths[-1] = kept - starts[count - 1]
-            item = copy(items[-1])
-            item.offsets = [
-                (start, min(end, kept - 1))
-                for start, end in (item.offsets or [])
-                if start < kept
+            child.offsets = [
+                (start, min(end, kept - 1)) for start, end in spans if start < kept
             ]
-            items[-1] = item
+            items[idx] = child
         return replace(
             inputs,
             mm_items=items,
-            image_offsets=starts[:count],
-            image_pad_len=kept_lengths,
+            image_offsets=[min(start, kept) for start in starts],
+            image_pad_len=[
+                max(0, min(length, kept - start))
+                for start, length in zip(starts, lengths)
+            ],
         )
 
     def finish_req(self, req):

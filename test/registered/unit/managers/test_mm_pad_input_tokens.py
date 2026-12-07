@@ -89,6 +89,24 @@ class TestMultimodalTokensPadding(CustomTestCase):
         self.assertEqual(parent.image_offsets, [3, 1000])
         self.assertEqual(parent.mm_items[0].offsets, [(3, 7)])
 
+    def test_packed_branch_keeps_encoder_rows_and_counts_only_retained_tokens(self):
+        from sglang.srt.managers.mm_schedule import _item_overlap
+
+        item = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(3, 7), (10, 14)])
+        parent = MultimodalInputs(
+            mm_items=[item], image_offsets=[3, 10], image_pad_len=[5, 5]
+        )
+        branch = Session._trim_llava_inputs(parent, 12)
+        child = branch.mm_items[0]
+        self.assertEqual(branch.compute_mm_token_counts(), (7, 0, 0))
+        self.assertEqual(child.offsets, [(3, 7), (10, 11)])
+        self.assertEqual(_item_overlap(child, 10, 12), 10)
+        shorter = Session._trim_llava_inputs(branch, 5)
+        self.assertEqual(shorter.compute_mm_token_counts(), (2, 0, 0))
+        self.assertEqual(_item_overlap(shorter.mm_items[0], 3, 5), 10)
+        self.assertEqual(parent.mm_items[0].offsets, [(3, 7), (10, 14)])
+        self.assertNotIn("session_full_embedding_tokens", item.model_specific_data)
+
     def test_appended_turn_preserves_saved_image_keys(self):
         # Branch twice from A, first with B and then with A. The tokens and
         # feature positions must agree with one-shot padding on both branches.

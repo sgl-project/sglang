@@ -4081,6 +4081,24 @@ class Scheduler(
                     self.pad_input_ids_func,
                     prefix_len=prefix_len,
                 )
+            if prefix_len and image_inputs.num_image_tokens:
+                if (
+                    req.multimodal_inputs is not None
+                    and req.multimodal_inputs.num_image_tokens
+                ):
+                    req.set_finish_with_abort(
+                        "Appending another encoder block to an encoder-decoder session "
+                        "is not supported. Include the media together in a new request.",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
+                    return
+                if req.session is not None and req.session.streaming:
+                    # New encoder slots precede the saved text, invalidating both
+                    # its parked KV and the token array saved for incremental fill.
+                    self.tree_cache.release_session(req.session.session_id)
+                    req.full_untruncated_fill_ids = array("q")
             if prefix_len:
                 SessionController.adjust_mm_offsets(
                     prefix_len, image_inputs, req.origin_input_ids

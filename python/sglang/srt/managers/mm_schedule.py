@@ -292,9 +292,15 @@ def _item_overlap(
     """Token count of an item with several runs, or None if none intersects the chunk."""
     if len(item.offsets) == 1:
         start, end = item.offsets[0]
-        return end - start + 1 if end >= chunk_start and start < chunk_end else None
+        if end < chunk_start or start >= chunk_end:
+            return None
+        return item.model_specific_data.get(
+            "session_full_embedding_tokens", end - start + 1
+        )
     if any(end >= chunk_start and start < chunk_end for start, end in item.offsets):
-        return sum(end - start + 1 for start, end in item.offsets)
+        return item.model_specific_data.get("session_full_embedding_tokens") or sum(
+            end - start + 1 for start, end in item.offsets
+        )
     return None
 
 
@@ -649,6 +655,9 @@ def _get_chunked_prefill_embedding(
         # Audio items may span several runs (interleaved with transcript text).
         is_per_image = all(
             len(item.offsets) == 1 or item.is_audio()
+            for item in embedding_items_per_req
+        ) or any(
+            "session_full_embedding_tokens" in item.model_specific_data
             for item in embedding_items_per_req
         )
         if is_per_image:
