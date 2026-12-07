@@ -163,36 +163,23 @@ def vp_group_verify_plan(
     can_vp_sharded: bool,
     need_draft_fallback: bool,
 ) -> tuple[bool, bool]:
-    """Coordinate VP verify routing on CPU without a GPU-to-host sync fence.
-
-    Returns ``(use_vp_sharded, gather_draft_fallback)``:
-    - ``use_vp_sharded`` is True iff every rank reports ``can_vp_sharded=True``.
-    - ``gather_draft_fallback`` is True iff ``not use_vp_sharded`` and at least
-      one rank reports ``need_draft_fallback=True``.
-    """
+    """Agree across VP ranks on ``(use_vp_sharded, gather_draft_fallback)`` on CPU."""
     if group.world_size <= 1:
         use_sharded = bool(can_vp_sharded)
         return use_sharded, (not use_sharded and bool(need_draft_fallback))
-    cpu_group = group.cpu_group
-    if cpu_group is not None:
-        buf = torch.tensor(
-            [0 if can_vp_sharded else 1, 1 if need_draft_fallback else 0],
-            dtype=torch.int32,
-        )
-        torch.distributed.all_reduce(
-            buf, op=torch.distributed.ReduceOp.SUM, group=cpu_group
-        )
-        use_sharded = int(buf[0].item()) == 0
-        gather_draft = (not use_sharded) and int(buf[1].item()) > 0
-        return use_sharded, gather_draft
-    flags = torch.tensor(
-        [[1 if can_vp_sharded else 0, 1 if need_draft_fallback else 0]],
+    buf = torch.tensor(
+        [0 if can_vp_sharded else 1, 1 if need_draft_fallback else 0],
         dtype=torch.int32,
     )
-    gathered = group.all_gather(flags, dim=0)
-    use_sharded = bool(gathered[:, 0].min().item() != 0)
-    gather_draft = (not use_sharded) and bool(gathered[:, 1].max().item() != 0)
-    return use_sharded, gather_draft
+    if group.cpu_group is not None:
+        torch.distributed.all_reduce(
+            buf, op=torch.distributed.ReduceOp.SUM, group=group.cpu_group
+        )
+        use_sharded = int(buf[0].item()) == 0
+        return use_sharded, (not use_sharded and int(buf[1].item()) > 0)
+    gathered = group.all_gather(buf.unsqueeze(0), dim=0)
+    use_sharded = int(gathered[:, 0].sum().item()) == 0
+    return use_sharded, (not use_sharded and int(gathered[:, 1].sum().item()) > 0)
 
 
 def pack_and_gather_verify_meta(

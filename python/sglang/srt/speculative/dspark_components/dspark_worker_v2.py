@@ -454,15 +454,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             and self._lm_head_vp_group.world_size > parallel.attn_tp_size
         )
         if self._vp_spans_dp:
-            if parallel.attn_tp_size != 1:
+            if (
+                parallel.attn_tp_size != 1
+                or not self._draft_is_moe
+                or not self._decode_graph_allowed
+                or not envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get()
+                or self._acceptance_estimator is not None
+                or markov_head is None
+                or markov_head.vocab_shard is None
+            ):
                 raise ValueError(
-                    "SGLANG_LM_HEAD_VP_SIZE spanning DP replicas with DSpark "
-                    f"requires attn_tp_size == 1, got attn_tp_size={parallel.attn_tp_size}."
-                )
-            if not self._draft_is_moe:
-                raise ValueError(
-                    "SGLANG_LM_HEAD_VP_SIZE spanning DP replicas with DSpark "
-                    "requires an MoE draft model for DP idle participation."
+                    "SGLANG_LM_HEAD_VP_SIZE spanning DP replicas with DSpark requires "
+                    "attn_tp_size == 1, an MoE draft model with vocab-sharded markov_head, "
+                    "decode CUDA graphs, SGLANG_DSPARK_FOLDED_PROPOSAL=1, and no online "
+                    "acceptance estimator."
                 )
         self._sharded_accept = (
             (is_hip() or self._lm_head_vp_group is not None)
@@ -814,6 +819,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
+            if self._vp_spans_dp and (
+                self._draft_sampler is None or self._draft_sampler.vp_size <= 1
+            ):
+                raise RuntimeError(
+                    "DP-spanning LM-head VP with DSpark requires folded CUDA-graph "
+                    "DsparkDraftSampler (ensure decode CUDA graph capture succeeds)."
+                )
             deferred_draft_kv = self._deferred_draft_kv
             if deferred_draft_kv is not None:
                 deferred_draft_kv.attach_draft(self.draft_model_runner, self._proposer)

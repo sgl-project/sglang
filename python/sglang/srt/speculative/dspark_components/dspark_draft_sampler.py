@@ -113,28 +113,21 @@ class DsparkDraftSampler:
         vp_group = get_lm_head_vp_group()
         parallel = get_parallel()
         lm_head = self.model.lm_head
-        vp_spans_dp = (
-            vp_group is not None
-            and parallel.attn_dp_size > 1
-            and vp_group.world_size > parallel.attn_tp_size
-        )
-        if vp_spans_dp and (
-            isinstance(lm_head, VocabParallelEmbedding) and lm_head.tp_group is vp_group
-        ):
-            if parallel.attn_tp_size != 1 or not (
-                self.markov_head is not None
+        self._vp_group = (
+            vp_group
+            if (
+                vp_group is not None
+                and parallel.attn_dp_size > 1
+                and vp_group.world_size > parallel.attn_tp_size
+                and isinstance(lm_head, VocabParallelEmbedding)
+                and lm_head.tp_group is vp_group
+                and self.markov_head is not None
                 and self.markov_head.vocab_shard is not None
                 and (self.sharded_accept or self.greedy_draft)
                 and acceptance_estimator is None
-            ):
-                raise ValueError(
-                    "Folded DsparkDraftSampler with DP-spanning LM-head VP requires "
-                    "attn_tp_size == 1, vocab-sharded markov_head, no online "
-                    "acceptance estimator, and sharded_accept or greedy_draft."
-                )
-            self._vp_group = vp_group
-        else:
-            self._vp_group = None
+            )
+            else None
+        )
         self.vp_size: int = (
             self._vp_group.world_size if self._vp_group is not None else 1
         )
@@ -371,22 +364,6 @@ def maybe_build_draft_sampler(
         return _eager("gamma<=0")
     if draft_model.markov_head is None:
         return _eager("no markov head")
-    vp_group = get_lm_head_vp_group()
-    parallel = get_parallel()
-    lm_head = draft_model.lm_head
-    if (
-        vp_group is not None
-        and parallel.attn_dp_size > 1
-        and vp_group.world_size > parallel.attn_tp_size
-        and isinstance(lm_head, VocabParallelEmbedding)
-        and lm_head.tp_group is vp_group
-        and (
-            acceptance_estimator is not None
-            or not (sharded_accept or greedy_draft)
-            or draft_model.markov_head.vocab_shard is None
-        )
-    ):
-        return _eager("dp-spanning lm_head VP requires unfused proposal")
     markov_walker = None
     if envs.SGLANG_DSPARK_OPT_INT8_MARKOV_WALK.get():
         markov_walker = _build_int8_markov_walker(
