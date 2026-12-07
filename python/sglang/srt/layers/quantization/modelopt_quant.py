@@ -70,7 +70,7 @@ from sglang.srt.layers.quantization.utils import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_platform
 from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.device import get_cuda_version, get_device_capability, is_cuda
@@ -2475,8 +2475,8 @@ def _sm90_humming_method(
     16-bit. An explicit --fp4-gemm-backend or --moe-runner-backend keeps its
     runner, as does anything Humming does not implement: AWQ's pre-quant
     scale, the MoE options in _HUMMING_MOE_IGNORED_DEFAULTS, non-gated or
-    other activations, fused shared experts, paged and KT CPU experts, and
-    deterministic inference."""
+    other activations, fused shared experts, paged and KT CPU experts,
+    deterministic inference, LoRA and pipeline parallelism."""
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
     from sglang.srt.layers.quantization.humming import (
@@ -2488,13 +2488,18 @@ def _sm90_humming_method(
     if (
         not is_cuda()
         or _worker_device_capability() != (9, 0)
-        # Measured at TP 1 only. Under TP, Humming pads sharded experts and
+        # Measured on one GPU only. Under TP, Humming pads sharded experts and
         # replicated heads need bitwise-identical output across ranks.
         or get_parallel().tp_size != 1
+        or get_parallel().pp_size != 1
         or quant_config.is_awq
         # Humming picks its tiles and stream-K split from the batch size, so
         # batch-invariant mode keeps Marlin.
         or get_exec().deterministic.enable_deterministic_inference
+        # FusedMoEWithLoRA builds its runner from the ModelOpt method's Marlin
+        # quant info, which Humming does not provide, and LoRA on Humming's
+        # linear layers is unmeasured.
+        or get_lora().enable_lora
     ):
         return None
     if isinstance(layer, LinearBase):

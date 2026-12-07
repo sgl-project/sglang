@@ -7,6 +7,7 @@ all-to-all MoE backend, an excluded layer and every other GPU keep the ModelOpt
 methods. The device and server flags are stubbed so the tests stay on CPU.
 """
 
+import itertools
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -52,11 +53,14 @@ def _gpu(
     paged_experts=False,
     kt_weight_path=None,
     tp_size=1,
+    pp_size=1,
     deterministic=False,
+    lora_target_modules=None,
 ):
     """A worker on a GPU of ``capability`` with the given GEMM, MoE runner and
     all-to-all backends. The ModelOpt methods are replaced by mocks, so a test
-    sees which class the config picked without building it."""
+    sees which class the config picked without building it. LoRA is on when
+    ``lora_target_modules`` is given."""
     exec_flags = SimpleNamespace(
         kernel=SimpleNamespace(fp4_gemm_runner_backend=fp4_gemm),
         moe=SimpleNamespace(
@@ -73,7 +77,15 @@ def _gpu(
         mock.patch.object(
             modelopt_quant,
             "get_parallel",
-            return_value=SimpleNamespace(tp_size=tp_size),
+            return_value=SimpleNamespace(tp_size=tp_size, pp_size=pp_size),
+        ),
+        mock.patch.object(
+            modelopt_quant,
+            "get_lora",
+            return_value=SimpleNamespace(
+                enable_lora=lora_target_modules is not None,
+                lora_target_modules=lora_target_modules,
+            ),
         ),
         mock.patch.object(modelopt_quant, "get_moe_runner_backend", return_value=moe),
         mock.patch.object(
@@ -256,6 +268,89 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
             moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
         self.assertIs(linear, modelopt.linear.return_value)
         self.assertIs(moe, modelopt.moe.return_value)
+
+    def test_pipeline_parallel_keeps_the_modelopt_methods(self):
+        with _gpu(pp_size=2) as modelopt:
+            config = _fp4_config()
+            linear = config.get_quant_method(_linear(), "model.layers.0.mlp")
+            moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
+        self.assertIs(linear, modelopt.linear.return_value)
+        self.assertIs(moe, modelopt.moe.return_value)
+
+    def test_lora_keeps_the_modelopt_methods(self):
+        """FusedMoEWithLoRA reads the ModelOpt method's Marlin quant info, so
+        any LoRA, on the experts or on the dense layers only, keeps every layer
+        on ModelOpt."""
+        for targets in ({"q_proj", "o_proj"}, {"gate_up_proj", "down_proj"}, {"all"}):
+            for is_w4a16 in (False, True):
+                with (
+                    self.subTest(targets=sorted(targets), w4a16=is_w4a16),
+                    _gpu(lora_target_modules=targets) as modelopt,
+                ):
+                    config = _fp4_config(is_w4a16)
+                    linear = config.get_quant_method(_linear(), "model.layers.0.mlp")
+                    moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
+                    dense = modelopt.linear_a16 if is_w4a16 else modelopt.linear
+                    self.assertIs(linear, dense.return_value)
+                    self.assertIs(moe, modelopt.moe.return_value)
+
+    def test_selection_matrix(self):
+        """Every combination of GPU, layout, LoRA, deterministic mode and
+        backend flags, for each config that routes NVFP4 layers here. Humming
+        runs exactly where one SM90 GPU serves the model with auto backends,
+        without LoRA or deterministic inference."""
+        layers = (
+            ("nvfp4", _fp4_config, "model.layers.0.mlp", "model.layers.0.mlp.experts"),
+            (
+                "w4a16",
+                lambda: _fp4_config(is_w4a16=True),
+                "model.layers.0.mlp",
+                "model.layers.0.mlp.experts",
+            ),
+            (
+                "mixed nvfp4",
+                _mixed_config,
+                "model.layers.1.self_attn.o_proj",
+                "model.layers.1.mlp.experts",
+            ),
+            ("mixed w4a16", _mixed_config, None, "model.layers.0.mlp.experts"),
+        )
+        for capability, tp, pp, lora, det, a2a, fp4, moe_backend in itertools.product(
+            ((9, 0), (8, 0), (10, 0)),
+            (1, 2),
+            (1, 2),
+            (False, True),
+            (False, True),
+            ("none", "deepep"),
+            ("auto", "marlin"),
+            (MoeRunnerBackend.AUTO, MoeRunnerBackend.MARLIN),
+        ):
+            on = capability == (9, 0) and tp == 1 and pp == 1 and not lora and not det
+            expect_linear = on and fp4 == "auto"
+            expect_moe = on and moe_backend.is_auto() and a2a == "none"
+            flags = dict(
+                capability=capability,
+                tp_size=tp,
+                pp_size=pp,
+                lora_target_modules={"all"} if lora else None,
+                deterministic=det,
+                a2a=a2a,
+                fp4_gemm=fp4,
+                moe=moe_backend,
+            )
+            for name, make, linear_prefix, moe_prefix in layers:
+                with self.subTest(name, **{k: str(v) for k, v in flags.items()}):
+                    with _gpu(**flags):
+                        config = make()
+                        moe = config.get_quant_method(_moe(), moe_prefix)
+                        linear = linear_prefix and config.get_quant_method(
+                            _linear(), linear_prefix
+                        )
+                    self.assertEqual(isinstance(moe, HummingMoEMethod), expect_moe)
+                    if linear_prefix:
+                        self.assertEqual(
+                            isinstance(linear, HummingLinearMethod), expect_linear
+                        )
 
     def test_other_gpus_keep_the_modelopt_methods(self):
         for capability in ((8, 0), (8, 9), (10, 0), (12, 0)):
