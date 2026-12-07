@@ -63,6 +63,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import is_kimi_k31, is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -177,6 +178,7 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_memory,
     get_parallel,
+    get_platform,
     get_schedule,
 )
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
@@ -432,6 +434,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 f"backend; got '{backend}'."
             )
         super().__init__(model_runner)
+        # Conversion loses the decode phase before ForwardBatch saves its mode.
+        # Captured phase policies are fixed for this runner's lifetime; keep the
+        # environment/platform reads out of the per-step DP graph vote.
+        self.allow_decode_to_extend = not (
+            get_platform().is_sm90
+            and envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_PREFILL.get()
+            != envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_DECODE.get()
+        )
         self.dllm_attention = model_runner.attn_backend.dllm_attention
         self._backend_can_run_prefill_cuda_graph = (
             self.dllm_attention.can_run_prefill_cuda_graph

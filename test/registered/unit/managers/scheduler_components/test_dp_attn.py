@@ -19,6 +19,7 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_module  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
 from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
@@ -332,13 +333,36 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         )
         return vote, runner
 
-    def test_decode_conversion_respects_sm90_mega_mhc_phase_switches(self):
-        runner = Mock(spec=dp_attn.PrefillCudaGraphRunner)
+    def _runner_with_decode_policy(self):
+        class StopSetup(Exception):
+            pass
+
+        class ModelRunner:
+            @property
+            def attn_backend(self):
+                raise StopSetup
+
+        runner = dp_attn.PrefillCudaGraphRunner.__new__(dp_attn.PrefillCudaGraphRunner)
+        # Execute the real constructor policy, stopping before GPU/backend setup.
+        with (
+            patch.object(
+                runner_module.BaseCudaGraphRunner, "__init__", return_value=None
+            ),
+            patch.object(
+                runner_module,
+                "get_schedule",
+                return_value=SimpleNamespace(enable_mixed_chunk=False),
+            ),
+            self.assertRaises(StopSetup),
+        ):
+            dp_attn.PrefillCudaGraphRunner.__init__(runner, ModelRunner())
         runner.enable_lora = False
         runner.max_context_size = None
         runner.max_seq_len = None
-        runner._backend_vote_prefill_cuda_graph = None
-        runner.can_replay_locally.return_value = True
+        runner.can_replay_locally = Mock(return_value=True)
+        return runner
+
+    def test_decode_conversion_respects_sm90_mega_mhc_phase_switches(self):
         for sm90 in (False, True):
             for prefill, decode in (
                 (False, False),
@@ -369,7 +393,7 @@ class TestPrefillCudaGraphVote(CustomTestCase):
                         envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_DECODE.override(decode),
                         envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.override(False),
                         patch.object(
-                            dp_attn,
+                            runner_module,
                             "get_platform",
                             return_value=SimpleNamespace(is_sm90=sm90),
                         ),
@@ -393,26 +417,58 @@ class TestPrefillCudaGraphVote(CustomTestCase):
                             ),
                         ),
                     ):
-                        vote = dp_attn._local_prefill_cuda_graph_vote(
-                            local_batch=batch,
-                            num_tokens=2,
-                            prefill_graph_runner=runner,
-                            coordinated_prefill=True,
-                            breakable_prefill=True,
-                            spec_algorithm=SpeculativeAlgorithm.NONE,
-                            model_config=object(),
+                        runner = self._runner_with_decode_policy()
+                        self.assertEqual(
+                            runner.allow_decode_to_extend,
+                            not (sm90 and prefill != decode),
                         )
                         expected = not (sm90 and prefill != decode and mode.is_decode())
-                        self.assertEqual(vote, expected)
-                        # Simulate the DP2 min vote with an eligible prefill peer.
-                        batch.can_run_dp_prefill_cuda_graph = vote and True
-                        dp_attn.SchedulerDPAttnAdapter.maybe_convert_decode_to_extend(
-                            None, batch
-                        )
-                        self.assertEqual(
-                            batch.convert_decode_to_extend.called,
-                            expected and mode.is_decode(),
-                        )
+                        with (
+                            patch.object(
+                                envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_PREFILL,
+                                "get",
+                                side_effect=AssertionError(
+                                    "prefill flag read in DP vote"
+                                ),
+                            ),
+                            patch.object(
+                                envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_DECODE,
+                                "get",
+                                side_effect=AssertionError(
+                                    "decode flag read in DP vote"
+                                ),
+                            ),
+                            patch.object(
+                                runner_module,
+                                "get_platform",
+                                side_effect=AssertionError("platform read in DP vote"),
+                            ),
+                        ):
+                            for peer_prefilling in (False, True):
+                                for _ in range(3):
+                                    batch.is_extend_in_batch = peer_prefilling
+                                    batch.convert_decode_to_extend.reset_mock()
+                                    vote = dp_attn._local_prefill_cuda_graph_vote(
+                                        local_batch=batch,
+                                        num_tokens=2,
+                                        prefill_graph_runner=runner,
+                                        coordinated_prefill=True,
+                                        breakable_prefill=True,
+                                        spec_algorithm=SpeculativeAlgorithm.NONE,
+                                        model_config=object(),
+                                    )
+                                    self.assertEqual(vote, expected)
+                                    # Simulate the DP2 minimum with an eligible peer.
+                                    batch.can_run_dp_prefill_cuda_graph = vote
+                                    dp_attn.SchedulerDPAttnAdapter.maybe_convert_decode_to_extend(
+                                        None, batch
+                                    )
+                                    self.assertEqual(
+                                        batch.convert_decode_to_extend.called,
+                                        expected
+                                        and mode.is_decode()
+                                        and peer_prefilling,
+                                    )
 
     def test_batch_over_captured_metadata_bound_votes_eager(self):
         """An extend or mixed batch over the captured attention metadata's
