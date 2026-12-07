@@ -1514,6 +1514,7 @@ def accept_draft_tokens_tp_split(
                 cutoff_layout, verify_lens=cutoff_layout.verify_lens[rows]
             )
         ),
+        uniform_rows=(bs, rows),
         **accept_kwargs,
     )
     # [3, half] per rank: correct_len, bonus, cap_trim_lens; rank 1 pads an odd batch.
@@ -1542,6 +1543,7 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    uniform_rows: Optional[tuple[int, slice]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
@@ -1598,6 +1600,7 @@ def accept_draft_tokens(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            uniform_rows=uniform_rows,
         )
     if not sampling_info.facts.any_greedy:
         return sampled
