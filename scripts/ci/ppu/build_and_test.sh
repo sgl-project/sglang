@@ -111,15 +111,22 @@ if [[ "$(<"$wheel_dir/source-sha.txt")" != "$PPU_CI_SOURCE_SHA" ]]; then
     printf 'Wheel source revision does not match PPU_CI_SOURCE_SHA\n' >&2
     exit 2
 fi
-: "${PPU_CI_TARGET_MODEL_PATH:?}"
-: "${PPU_CI_EAGLE3_MODEL_PATH:?}"
-: "${PPU_CI_DFLASH_MODEL_PATH:?}"
-: "${PPU_CI_MLA_MODEL_PATH:?}"
-: "${PPU_CI_SMALL_MODEL_PATH:?}"
+if [[ -z "${PPU_CI_MODEL_MAP_JSON:-}" ]]; then
+    : "${PPU_CI_TARGET_MODEL_PATH:?}" "${PPU_CI_EAGLE3_MODEL_PATH:?}" "${PPU_CI_DFLASH_MODEL_PATH:?}"
+    : "${PPU_CI_MLA_MODEL_PATH:?}" "${PPU_CI_SMALL_MODEL_PATH:?}"
+fi
 : "${PPU_CI_EVAL_CACHE:?}"
 export HOME
 HOME=$(mktemp -d)
 export HF_HOME="$HOME/hf-cache" HF_HUB_CACHE="$HOME/hf-cache/hub" HF_HUB_OFFLINE=1
+export HF_MODULES_CACHE="$HOME/hf-cache/modules" TRANSFORMERS_OFFLINE=1
+if [[ -n "${PPU_CI_JIT_CACHE_CONTAINER_DIR:-}" ]]; then
+    export SGLANG_DG_CACHE_DIR="$PPU_CI_JIT_CACHE_CONTAINER_DIR/sglang"
+    export DG_JIT_CACHE_DIR="$PPU_CI_JIT_CACHE_CONTAINER_DIR/deepgemm"
+    export DG_CACHE_DIR="$DG_JIT_CACHE_DIR"
+    export TRITON_CACHE_DIR="$PPU_CI_JIT_CACHE_CONTAINER_DIR/triton"
+    mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR" "$TRITON_CACHE_DIR"
+fi
 export UMD_ENABLE_COREDUMP_ON_EXCEPTION=1 UMD_ENABLE_LIGHTWEIGHT_COREDUMP=1
 mkdir -p "$artifacts/eval-results"
 ln -s "$artifacts/eval-results" "$HOME/.sgl_eval"
@@ -131,12 +138,12 @@ finalize() {
     trap - EXIT
     set +e
     if ! python3 "$checker" snapshot "$artifacts/dependencies-after.json"; then
-        code=1
+        (( code )) || code=1
     elif ! python3 "$checker" check "$artifacts/dependencies-before.json" "$artifacts/dependencies-after.json" --protected-only --additions "$additions"; then
-        code=1
+        (( code )) || code=1
     fi
     if ! verify_wheels; then
-        code=1
+        (( code )) || code=1
     fi
     printf '%s\n' "$code" > "$artifacts/exit-code.txt"
     exit "$code"
@@ -152,7 +159,8 @@ python3 -m pip install --no-deps --no-index --force-reinstall "$wheel_dir/"*.whl
 # Plan required dev_sail dependency changes while preserving PPU platform packages.
 missing_wheels=$(python3 "$checker" missing-dev-sail "$wheel_dir" "$additions" --upgrade-all)
 if [[ -n "$missing_wheels" ]]; then
-    mapfile -t runtime_wheels <<< "$missing_wheels"
+    runtime_wheels=()
+    while IFS= read -r wheel; do runtime_wheels+=("$wheel"); done <<< "$missing_wheels"
     # Install only planned offline wheels; do not let pip replace platform packages.
     python3 -m pip install --upgrade --no-deps --no-index "${runtime_wheels[@]}"
 fi
@@ -190,7 +198,39 @@ print("FlashInfer sampling/topk JIT modules pre-warmed")
 PY
 
 cd "$artifacts"
-python3 "$repo/test/run_suite.py" --hw ppu --suite extra-test-1-gpu-ppu --timeout-per-file 1200 \
-    2>&1 | tee "$artifacts/sanity.log"
+default_suite=extra-test-1-gpu-ppu
+suite=${PPU_CI_SUITE:-$default_suite}
+timeout=${PPU_CI_TIMEOUT_PER_FILE:-1200}
+invalid() { printf 'Invalid %s\n' "$1" >&2; exit 2; }
+[[ "$suite" =~ [^[:space:]] ]] || invalid PPU_CI_SUITE
+[[ "$timeout" =~ ^0*[1-9][0-9]*$ ]] || invalid PPU_CI_TIMEOUT_PER_FILE
+suite_args=(--hw ppu --suite "$suite" --timeout-per-file "$timeout")
+id=${PPU_CI_PARTITION_ID:-}
+size=${PPU_CI_PARTITION_SIZE:-}
+if [[ -n "$id$size" ]]; then
+    [[ "$id" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]] && \
+        python3 -c 'import sys; i,n = map(int, sys.argv[1:]); sys.exit(not 0 <= i < n)' "$id" "$size" || invalid PPU_CI_PARTITION_ID/SIZE
+    if [[ ! "$size" =~ ^0*1$ ]]; then
+        suite_args+=(--auto-partition-id "$id" --auto-partition-size "$size")
+    fi
+fi
+case ${PPU_CI_NIGHTLY:-0} in 0) ;; 1) suite_args+=(--nightly);; *) invalid PPU_CI_NIGHTLY;; esac
+case ${PPU_CI_CONTINUE_ON_ERROR:-0} in 0) ;; 1) suite_args+=(--continue-on-error);; *) invalid PPU_CI_CONTINUE_ON_ERROR;; esac
+suite_exit=0
+python3 "$repo/test/run_suite.py" "${suite_args[@]}" 2>&1 | tee "$artifacts/sanity.log" || suite_exit=$?
+if (( suite_exit != 0 )); then exit "$suite_exit"; fi
 # Require a non-empty suite and every registered PPU file to pass.
-grep -Exq 'Test Summary: ([1-9][0-9]*)/\1 passed' "$artifacts/sanity.log"
+python3 - "$artifacts" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+summaries = re.findall(rb"^Test Summary: (\d+)/(\d+) passed$", (root / "sanity.log").read_bytes(), re.MULTILINE)
+if len(summaries) != 1:
+    sys.exit("Expected exactly one Test Summary")
+passed, total = map(int, summaries[0])
+if not 0 < total == passed:
+    sys.exit("Expected every registered PPU file to pass")
+(root / "summary-counts.txt").write_text(f"{passed}/{total}\n")
+PY

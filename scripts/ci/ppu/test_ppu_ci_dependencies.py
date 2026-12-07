@@ -14,8 +14,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.test.test_utils import CustomTestCase
-
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ci/ppu/check_dependencies.py"
 ADDITIONS = {
     "sailify": "1.0.0",
@@ -37,7 +35,7 @@ WHEELS = {
 }
 
 
-class TestPPUCIDependencies(CustomTestCase):
+class TestPPUCIDependencies(unittest.TestCase):
     def check_snapshots(self, before, after):
         with tempfile.TemporaryDirectory() as directory:
             paths = [Path(directory) / name for name in ("before.json", "after.json")]
@@ -248,7 +246,7 @@ class TestPPUCIDependencies(CustomTestCase):
                     )
 
 
-class TestPPUCIDevSailDependencies(CustomTestCase):
+class TestPPUCIDevSailDependencies(unittest.TestCase):
     def setUp(self):
         super().setUp()
         spec = importlib.util.spec_from_file_location("ppu_dependencies", SCRIPT)
@@ -849,7 +847,7 @@ class TestPPUCIDevSailDependencies(CustomTestCase):
                 )
         target = self.wheels / "isolated environment"
         result = subprocess.run(
-            [sys.executable, "-m", "venv", "--without-pip", str(target)],
+            [sys.executable, "-m", "venv", str(target)],
             capture_output=True,
             text=True,
         )
@@ -861,11 +859,9 @@ class TestPPUCIDevSailDependencies(CustomTestCase):
         def install(paths):
             result = subprocess.run(
                 [
-                    sys.executable,
+                    str(python),
                     "-m",
                     "pip",
-                    "--python",
-                    str(python),
                     "install",
                     "--disable-pip-version-check",
                     "--upgrade",
@@ -1033,7 +1029,7 @@ class TestPPUCIDevSailDependencies(CustomTestCase):
         if bash is None:
             self.skipTest("bash is required for the runtime summary test")
         source = SCRIPT.with_name("build_and_test.sh").read_text()
-        command = source.split("# Require a non-empty suite", 1)[1].splitlines()[1]
+        command = source.split("# Require a non-empty suite", 1)[1].split("\n", 1)[1]
         log = self.wheels / "sanity.log"
         for summary, accepted in (
             ("Test Summary: 5/5 passed", True),
@@ -1041,10 +1037,11 @@ class TestPPUCIDevSailDependencies(CustomTestCase):
             ("Test Summary: 12/13 passed", False),
             ("Test Summary: 0/0 passed", False),
             ("Test Summary: 13/130 passed", False),
+            ("Test Summary: 1/1 passed\nTest Summary: 1/1 passed", False),
             ("", False),
         ):
             with self.subTest(summary=summary):
-                log.write_text(summary + "\n")
+                log.write_bytes(b"\xff\n" + summary.encode() + b"\n")
                 result = subprocess.run(
                     [bash, "-c", command],
                     env={**os.environ, "artifacts": str(self.wheels)},

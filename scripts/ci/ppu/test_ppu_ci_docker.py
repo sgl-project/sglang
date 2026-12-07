@@ -16,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-from sglang.test.test_utils import CustomTestCase
+from prepare_runtime import PUBLIC_HF_MODELS
 
 if sys.platform == "linux":
     import fcntl
@@ -66,17 +66,21 @@ from pathlib import Path
 
 args = sys.argv[1:]
 root = Path(os.environ["FIXTURE_ROOT"])
-lock = Path(os.environ["FIXTURE_LOCK"])
-held = False
-if lock.exists():
-    with lock.open("a") as handle:
+locks = os.environ["FIXTURE_LOCK"].split(",")
+def held(path):
+    with open(path, "a") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            held = True
+            return True
+    return False
+assert not any(os.path.realpath(fd) in locks for fd in Path("/proc/self/fd").iterdir())
 with (root / "docker.jsonl").open("a") as log:
-    log.write(json.dumps({"args": args, "lock_held": held}) + "\n")
-state = root / "container.json"
+    log.write(json.dumps({"args": args, "lock_held": all(map(held, locks))}) + "\n")
+states = root / "containers"
+states.mkdir(exist_ok=True)
+name = args[args.index("--name") + 1] if "--name" in args else args[-1]
+state = states / (name + ".json")
 if args[:2] == ["image", "inspect"]:
     print("Inspecting " + args[2], file=sys.stderr)
     if os.environ.get("MISSING_IMAGE") and not (root / "pulled").exists():
@@ -98,9 +102,10 @@ elif args[0] == "pull":
         signal.pause()
     (root / "pulled").touch()
 elif args[0] == "create":
-    name = args[args.index("--name") + 1]
     assert not state.exists(), "another container was overwritten"
-    state.write_text(json.dumps({"name": name}))
+    mount = next(arg for arg in args if arg.endswith(",target=/artifacts"))
+    shard = next((arg.split("=")[1] for arg in args if arg.startswith("PPU_CI_PARTITION_ID=")), "0")
+    state.write_text(json.dumps({"name": name, "shard": int(shard), "dir": mount.split("source=")[1].split(",")[0]}))
     print("fixture-container-id")
 elif args[0] == "start":
     data = json.loads(state.read_text())
@@ -116,7 +121,12 @@ elif args[0] == "start":
         with (root / "ready.fifo").open("w") as ready:
             ready.write("started\n")
         signal.pause()
-    sys.exit(int(os.environ.get("TEST_EXIT", "0")))
+    if "FIXTURE_COUNTS" in os.environ:
+        counts = os.environ["FIXTURE_COUNTS"].split(",")[data["shard"]]
+        if counts:
+            (Path(data["dir"]) / "summary-counts.txt").write_text(counts + "\n")
+    codes = os.environ.get("SHARD_EXITS")
+    sys.exit(int(codes.split(",")[data["shard"]] if codes else os.environ.get("TEST_EXIT", "0")))
 elif args[0] == "stop":
     data = json.loads(state.read_text())
     assert args[-1] == data["name"], "stopped someone else's container"
@@ -134,8 +144,8 @@ elif args[0] == "stop":
                 started = time.monotonic()
                 time.sleep(grace)
                 os.kill(data["pid"], signal.SIGKILL)
-                (root / "stop-delay.json").write_text(json.dumps({
-                    "grace": grace, "elapsed": time.monotonic() - started,
+                (root / f"stop-delay-{data['shard']}.json").write_text(json.dumps({
+                    "grace": grace, "started": started, "elapsed": time.monotonic() - started,
                 }))
         except ProcessLookupError:
             pass
@@ -143,14 +153,15 @@ elif args[0] == "rm":
     assert args[-1] == json.loads(state.read_text())["name"]
     state.unlink()
 elif args[0] == "run":
-    assert not state.exists(), "ownership recovery ran before container removal"
+    assert not any(states.iterdir()), "ownership recovery ran before container removal"
     assert "chown" in args, args
     mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
-    assert len(mounts) == 1, "ownership helper exposed shared inputs"
-    mount = dict(item.split("=", 1) for item in mounts[0].split(","))
-    assert mount["target"] == "/artifacts"
-    private = Path(mount["source"])
-    (private / "ownership-recovered").touch()
+    mounts = [dict(item.split("=", 1) for item in mount.split(",")) for mount in mounts]
+    targets = ["/artifacts", "/jit-cache"] if os.environ.get("PPU_CI_JIT_CACHE_ROOT") else ["/artifacts"]
+    assert [m["target"] for m in mounts] == args[args.index("--") + 2:] == targets
+    assert args[args.index("--") + 1] == f"{os.getuid()}:{os.getgid()}"
+    for mount in mounts:
+        (Path(mount["source"]) / "ownership-recovered").touch()
 else:
     raise AssertionError(args)
 """
@@ -160,7 +171,7 @@ else:
     sys.platform == "linux" and shutil.which("flock"),
     "The Docker host launcher requires Linux and util-linux flock",
 )
-class TestPPUCIDocker(CustomTestCase):
+class TestPPUCIDocker(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ppu-docker-test-")
         self.addCleanup(self.temp.cleanup)
@@ -169,8 +180,8 @@ class TestPPUCIDocker(CustomTestCase):
         script_dir = self.source / "scripts/ci/ppu"
         script_dir.mkdir(parents=True)
         self.launcher = script_dir / "run_test.sh"
-        if SCRIPT.exists():
-            shutil.copyfile(SCRIPT, self.launcher)
+        for name in ("run_test.sh", "prepare_runtime.py", "host_runtime.py"):
+            shutil.copyfile(SCRIPT.with_name(name), script_dir / name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for name, body in (("docker", DOCKER), ("git", GIT)):
@@ -251,7 +262,7 @@ class TestPPUCIDocker(CustomTestCase):
         )
 
     def run_launcher(self, **updates):
-        return subprocess.run(
+        result = subprocess.run(
             ["bash", str(self.launcher)],
             cwd=self.root,
             env={**self.env, **updates},
@@ -259,6 +270,8 @@ class TestPPUCIDocker(CustomTestCase):
             text=True,
             timeout=15,
         )
+        self.assert_image_reference_is_private(result)
+        return result
 
     def events(self):
         path = self.root / "docker.jsonl"
@@ -329,7 +342,8 @@ class TestPPUCIDocker(CustomTestCase):
             if line.startswith(prefix)
         ]
         self.assertEqual(len(paths), 1, output)
-        path = Path(paths[0])
+        self.assertTrue(paths[0].startswith("~/"))
+        path = self.home / paths[0][2:]
         self.assertTrue(path.is_relative_to(self.home))
         self.assertFalse(path.is_relative_to(self.runner_temp))
         self.assertFalse(path.is_relative_to(self.artifacts))
@@ -341,11 +355,21 @@ class TestPPUCIDocker(CustomTestCase):
         return path
 
     def assert_image_reference_is_private(self, result):
-        registry = self.env["PPU_CI_RUNTIME_IMAGE"].split("/")[0]
-        self.assertNotIn(registry, result.stdout + result.stderr)
-        for path in self.artifacts.rglob("*"):
-            if path.is_file():
-                self.assertNotIn(registry, path.read_text(), str(path))
+        privates = [
+            str(self.root),
+            str(self.home),
+            str(self.artifacts),
+            str(self.models[0]),
+            str(self.cache),
+        ]
+        image = self.env.get("PPU_CI_RUNTIME_IMAGE")
+        if image:
+            privates.insert(0, image.split("/")[0])
+        for private in privates:
+            self.assertNotIn(private, result.stdout + result.stderr)
+            for path in self.artifacts.rglob("*"):
+                if path.is_file():
+                    self.assertNotIn(private.encode(), path.read_bytes(), path.name)
 
     def test_device_is_explicit_and_single_numeric(self):
         """Never turn absent, invalid or multi-card runner assignments into card 0."""
@@ -456,7 +480,7 @@ class TestPPUCIDocker(CustomTestCase):
         self.assertIn("--runtime=runc", ownership)
         self.assertIn("NVIDIA_VISIBLE_DEVICES=void", ownership)
         self.assertIn(IMAGE_ID, ownership)
-        self.assertFalse((self.root / "container.json").exists())
+        self.assertFalse(list((self.root / "containers").iterdir()))
         self.assertEqual(len(list(self.artifacts.glob("*/ownership-recovered"))), 1)
         with self.lock.open("a") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -527,7 +551,7 @@ class TestPPUCIDocker(CustomTestCase):
         self.assertFalse(any(event["args"][0] == "pull" for event in self.events()))
         self.assertEqual(list(self.home.iterdir()), [])
 
-    def start_blocked(self, **updates):
+    def start_blocked(self, count=1, **updates):
         workflow = yaml.safe_load(WORKFLOW.read_text())
         step = next(
             step
@@ -573,12 +597,13 @@ class TestPPUCIDocker(CustomTestCase):
             process.communicate(timeout=5)
 
         self.addCleanup(cleanup)
-        readable, _, _ = select.select([self.ready], [], [], 10)
-        if not readable and process.poll() is not None:
-            output, errors = process.communicate(timeout=1)
-            self.fail(f"workflow exited before container start: {output}{errors}")
-        self.assertTrue(readable, "launcher did not reach attached container start")
-        self.assertEqual(os.read(self.ready, 100), b"started\n")
+        for _ in range(count):
+            readable, _, _ = select.select([self.ready], [], [], 10)
+            if not readable and process.poll() is not None:
+                output, errors = process.communicate(timeout=1)
+                self.fail(f"workflow exited before container start: {output}{errors}")
+            self.assertTrue(readable, "launcher did not reach attached container start")
+            self.assertEqual(os.read(self.ready, 8), b"started\n")
         return process
 
     def test_contention_does_not_touch_other_container(self):
@@ -645,10 +670,198 @@ class TestPPUCIDocker(CustomTestCase):
         elapsed = self.assert_workflow_cancellation(
             signal.SIGINT, 130, DELAY_CONTAINER_TERM="1"
         )
-        delay = json.loads((self.root / "stop-delay.json").read_text())
+        delay = json.loads((self.root / "stop-delay-0.json").read_text())
         self.assertGreater(delay["grace"], 0)
         self.assertGreaterEqual(delay["elapsed"], delay["grace"])
         self.assertGreaterEqual(elapsed, delay["elapsed"])
+
+    def configure_pool(self):
+        other = str(int(self.device) + 1)
+        lock = Path(f"/tmp/sglang-ppu-ci-device-{other}.lock")
+        self.addCleanup(lock.unlink, missing_ok=True)
+        self.env.update(
+            PPU_CI_DEVICES=f"{other},0{self.device}", FIXTURE_LOCK=f"{self.lock},{lock}"
+        )
+        return other, lock
+
+    def test_invalid_pool_or_shard_count(self):
+        for pool in (",1", "1,,2", "1,", "-1", "1,01", "1, 2"):
+            self.rejected("device", PPU_CI_DEVICES=pool)
+        for pool, count in (("", "2"), ("1,2", "0"), ("1,2", "3"), ("1,2", "NaN")):
+            self.rejected(
+                "PPU_CI_NUM_SHARDS", PPU_CI_DEVICES=pool, PPU_CI_NUM_SHARDS=count
+            )
+        self.rejected("PPU_CI_LOCK_TIMEOUT_SEC", PPU_CI_LOCK_TIMEOUT_SEC="-1")
+
+    def test_two_shards_and_summary(self):
+        other, _ = self.configure_pool()
+        result = self.run_launcher(FIXTURE_COUNTS="3/3,4/4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = self.events()
+        self.assertTrue(all(e["lock_held"] for e in events))
+        creates = [e["args"] for e in events if e["args"][0] == "create"]
+        self.assertEqual(len(creates), 2)
+        private = next(self.artifacts.iterdir())
+        for i, (args, device) in enumerate(zip(creates, [self.device, other])):
+            self.assertIn(f"--device=/dev/alixpu_ppu{device}", args)
+            self.assertIn(f"PPU_CI_PARTITION_ID={i}", args)
+            self.assertIn("PPU_CI_PARTITION_SIZE=2", args)
+            self.assertIn(
+                f"type=bind,source={private}/shard-{i},target=/artifacts", args
+            )
+            for name in ("container-id.txt", "docker.log"):
+                self.assertTrue((private / f"shard-{i}" / name).exists())
+        summary = json.loads((private / "shards-summary.json").read_text())
+        self.assertEqual(summary["passed"], 7)
+        for counts in ("1/1,", "0/0,1/1", "2/3,1/1"):
+            self.assertNotEqual(self.run_launcher(FIXTURE_COUNTS=counts).returncode, 0)
+        for exits, expected in (("31,0", 31), ("0,32", 32), ("31,32", 31)):
+            self.assertEqual(self.run_launcher(SHARD_EXITS=exits).returncode, expected)
+
+    def test_two_shard_cancellation_stops_in_parallel(self):
+        self.configure_pool()
+        for sig, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            process = self.start_blocked(count=2, DELAY_CONTAINER_TERM="1")
+            process.send_signal(sig)
+            output, errors = process.communicate(timeout=CANCELLATION_BUDGET)
+            self.assertEqual(process.returncode, code, output + errors)
+            delays = [
+                json.loads(p.read_text()) for p in self.root.glob("stop-delay-*.json")
+            ]
+            self.assertEqual(len(delays), 2)
+            self.assertLess(
+                max(d["started"] for d in delays),
+                min(d["started"] + d["elapsed"] for d in delays),
+            )
+            self.assertFalse(list((self.root / "containers").iterdir()))
+            self.assertTrue(all(e["lock_held"] for e in self.events()))
+            self.assertEqual(self.events()[-1]["args"][0], "run")
+
+    def test_bounded_queue_releases_partial_sweep(self):
+        _, other = self.configure_pool()
+        # Observe the retry sleep rather than racing the launcher's first open.
+        sleeper = self.bin / "sleep"
+        sleeper.write_text(
+            '#!/bin/sh\n: > "$FIXTURE_ROOT/queued"\nexec /bin/sleep "$@"\n'
+        )
+        sleeper.chmod(0o700)
+        with other.open("a") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            with subprocess.Popen(
+                ["bash", str(self.launcher)],
+                env={**self.env, "PPU_CI_LOCK_TIMEOUT_SEC": "5"},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as job:
+                deadline = time.monotonic() + 3
+                queued = self.root / "queued"
+                while not queued.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(queued.exists())
+                with self.lock.open("a") as free:
+                    while True:
+                        try:
+                            fcntl.flock(free, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            self.assertLess(
+                                time.monotonic(),
+                                deadline,
+                                "held partial allocation while queued",
+                            )
+                            time.sleep(0.02)
+                fcntl.flock(busy, fcntl.LOCK_UN)
+                out, err = job.communicate(timeout=10)
+                self.assertEqual(job.returncode, 0, out + err)
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            completed = self.events()
+            result = self.run_launcher(PPU_CI_LOCK_TIMEOUT_SEC="1")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("busy", result.stderr)
+            self.assertEqual(self.events(), completed)
+        self.assertTrue(all(e["lock_held"] for e in self.events()))
+
+    def test_hub_mounts_exclude_sibling_checkpoints(self):
+        hub = self.root / "hub"
+        sibling = self.root / "not-allowlisted"
+        sibling.mkdir()
+        for model, checkpoint in zip(PUBLIC_HF_MODELS, self.models):
+            repo = hub / ("models--" + model.replace("/", "--"))
+            (repo / "refs").mkdir(parents=True)
+            (repo / "refs/main").write_text("current")
+            snaps = repo / "snapshots"
+            snaps.mkdir()
+            (snaps / "current").symlink_to(os.path.relpath(checkpoint, snaps))
+        result = self.run_launcher(PPU_CI_HF_HUB_DIR=str(hub))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = self.assert_lifecycle()
+        model_mounts = [arg for arg in create if ",target=/models/" in arg]
+        self.assertCountEqual(
+            model_mounts,
+            [
+                f"type=bind,source={path},target=/models/{model.replace('/', '--')},readonly"
+                for model, path in zip(PUBLIC_HF_MODELS, self.models)
+            ],
+        )
+        self.assertNotIn(f"source={self.root},", " ".join(create))
+        self.assertNotIn(str(sibling), " ".join(create))
+        self.assertNotIn(f"source={hub},", " ".join(create))
+
+    def test_jit_cache_key_ownership_and_pruning(self):
+        root = self.root / "jit"
+
+        def run():
+            result = self.run_launcher(PPU_CI_JIT_CACHE_ROOT=str(root))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = self.events()[-1]["args"]
+            mount = next(v for v in args if v.endswith(",target=/jit-cache"))
+            path = Path(mount.split("source=")[1].split(",")[0])
+            self.assertEqual(path.parent, root)
+            self.assertRegex(path.name, r"^[0-9a-f]{32}$")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            self.assertTrue((path / "ownership-recovered").exists())
+            create = next(
+                e["args"] for e in reversed(self.events()) if e["args"][0] == "create"
+            )
+            self.assertIn(mount, create)
+            self.assertIn("PPU_CI_JIT_CACHE_CONTAINER_DIR=/jit-cache", create)
+            return path
+
+        for overlap in (
+            self.source,
+            self.wheels,
+            self.artifacts,
+            self.models[0],
+            self.root,
+            self.cache,
+            self.runner_temp / "new",
+        ):
+            self.rejected("overlaps", PPU_CI_JIT_CACHE_ROOT=str(overlap))
+        initial = run()
+        (self.source / "unrelated").touch()
+        self.assertEqual(run(), initial)
+        previous = initial
+        for directory in ("hardware_backend/sail", "layers/deep_gemm_wrapper"):
+            file = self.source / "python/sglang/srt" / directory / "fixture.py"
+            file.parent.mkdir(parents=True)
+            file.write_text("changed")
+            current = run()
+            self.assertNotEqual(current, previous)
+            previous = current
+        expired, active = [root / (char * 32) for char in "ef"]
+        for path in (expired, active):
+            path.mkdir()
+            marker = path / ".last_used"
+            marker.touch()
+            os.utime(marker, (1, 1))
+        with (active / ".in_use").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            run()
+            self.assertTrue(active.is_dir())
+            self.assertFalse(expired.exists())
+        self.env["PPU_CI_JIT_CACHE_MAX_ENTRIES"] = "1"
+        run()
+        self.assertEqual([d for d in root.iterdir() if d.is_dir()], [current])
 
 
 if __name__ == "__main__":

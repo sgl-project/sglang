@@ -1,8 +1,6 @@
 name: PR Test (PPU)
 
 on:
-  push:
-    branches: [ main ]
   pull_request:
     branches: [ main ]
     types: [opened, synchronize, reopened]
@@ -45,13 +43,15 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      ppu: ${{ steps.filter.outputs.ppu == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
+      ppu: ${{ steps.filter.outputs.ppu == 'true' || steps.ppu-tests.outputs.ppu == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
       source-sha: ${{ steps.source.outputs.sha }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+          # Keep the PR merge commit's parents for the three-dot diff below.
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Pin the source revision for every job
@@ -81,6 +81,9 @@ jobs:
               - "python/pyproject_other.toml"
               - "python/sglang/srt/platforms/sail.py"
               - "python/sglang/srt/hardware_backend/sail/**"
+              - "python/sglang/srt/layers/deep_gemm_wrapper/**"
+              - "python/sglang/srt/layers/quantization/*sail*"
+              - "python/sglang/kernels/ops/quantization/*sail*"
               - "python/sglang/srt/layers/attention/flashmla_backend.py"
               - "python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py"
               - "python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py"
@@ -91,11 +94,21 @@ jobs:
               - "python/sglang/kernels/aot/pyproject_sail.toml"
               - "python/sglang/kernels/aot/csrc/common_extension_sail.cc"
               - "python/sglang/kernels/jit/utils/compile/sailify.py"
-              - "test/registered/core/test_basic_sanity_eagle3.py"
-              - "test/registered/core/test_basic_sanity_dflash.py"
-              - "test/registered/core/test_basic_sanity.py"
-              - "test/registered/radix_cache/test_radix_attention.py"
+              - "python/sglang/kernels/jit/utils/sail_flags.py"
+              - "python/sglang/kernels/jit/utils/compile/sail_flags.py"
+              - "python/sglang/kernels/jit/csrc/sail/**"
               - "test/registered/ppu/**"
+
+      - name: Detect registered PPU test changes
+        id: ppu-tests
+        if: steps.run-mode.outputs.run_all_tests != 'true' && github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+          python3 scripts/ci/ppu/prepare_runtime.py detect-ppu-tests \
+            --repo . \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head HEAD \
+            --github-output "$GITHUB_OUTPUT"
 
   pr-gate:
     name: pr-gate
@@ -213,6 +226,9 @@ jobs:
       - name: Run the PPU model sanity suite in isolated Docker
         env:
           CONFIG_PPU_CI_DEVICE: ${{ vars.PPU_CI_DEVICE }}
+          CONFIG_PPU_CI_DEVICES: ${{ vars.PPU_CI_DEVICES }}
+          CONFIG_PPU_CI_HF_HUB_DIR: ${{ vars.PPU_CI_HF_HUB_DIR }}
+          CONFIG_PPU_CI_JIT_CACHE_ROOT: ${{ vars.PPU_CI_JIT_CACHE_ROOT }}
           CONFIG_PPU_CI_TARGET_MODEL_PATH: ${{ vars.PPU_CI_TARGET_MODEL_PATH }}
           CONFIG_PPU_CI_EAGLE3_MODEL_PATH: ${{ vars.PPU_CI_EAGLE3_MODEL_PATH }}
           CONFIG_PPU_CI_DFLASH_MODEL_PATH: ${{ vars.PPU_CI_DFLASH_MODEL_PATH }}
@@ -220,7 +236,7 @@ jobs:
           CONFIG_PPU_CI_SMALL_MODEL_PATH: ${{ vars.PPU_CI_SMALL_MODEL_PATH }}
           CONFIG_PPU_CI_EVAL_CACHE: ${{ vars.PPU_CI_EVAL_CACHE }}
         run: |
-          for key in PPU_CI_DEVICE PPU_CI_TARGET_MODEL_PATH PPU_CI_EAGLE3_MODEL_PATH PPU_CI_DFLASH_MODEL_PATH PPU_CI_MLA_MODEL_PATH PPU_CI_SMALL_MODEL_PATH PPU_CI_EVAL_CACHE; do
+          for key in PPU_CI_DEVICE PPU_CI_DEVICES PPU_CI_HF_HUB_DIR PPU_CI_JIT_CACHE_ROOT PPU_CI_TARGET_MODEL_PATH PPU_CI_EAGLE3_MODEL_PATH PPU_CI_DFLASH_MODEL_PATH PPU_CI_MLA_MODEL_PATH PPU_CI_SMALL_MODEL_PATH PPU_CI_EVAL_CACHE; do
             override="CONFIG_$key"
             if [[ -n "${!override}" ]]; then
               export "$key=${!override}"

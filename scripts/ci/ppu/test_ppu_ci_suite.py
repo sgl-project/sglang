@@ -6,20 +6,76 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import yaml
 
-from sglang.test.ci.ci_register import HWBackend, collect_tests, ut_parse_one_file
-from sglang.test.test_utils import CustomTestCase
+import prepare_runtime as prepare
 
 RUNNER = Path(__file__).resolve().parents[3] / "test/run_suite.py"
+registry = prepare.load_ci_register()
+SUITE = "extra-test-1-gpu-ppu"
+REQUIRED_CORE_SMOKE = {
+    "core/test_basic_sanity.py",
+    "core/test_basic_sanity_eagle3.py",
+    "core/test_basic_sanity_dflash.py",
+    "ppu/test_sail_attention_backends.py",
+}
 
 
-class TestPPUCISuite(CustomTestCase):
+class GitFixture:
+    """Build real, local revision pairs without hooks or user Git state."""
+
+    def __init__(self, repo):
+        self.repo = repo
+        self.env = dict(
+            os.environ,
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_AUTHOR_NAME="Fixture",
+            GIT_AUTHOR_EMAIL="fixture@example.invalid",
+            GIT_COMMITTER_NAME="Fixture",
+            GIT_COMMITTER_EMAIL="fixture@example.invalid",
+        )
+        self.git("init", "-q")
+        self.head = None
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(self.repo), *args], env=self.env, text=True
+        ).strip()
+
+    def snapshot(self):
+        self.git("add", "-A")
+        parent = ["-p", self.head] if self.head else []
+        self.head = self.git(
+            "commit-tree", self.git("write-tree"), *parent, "-m", "fixture"
+        )
+        self.git("update-ref", "HEAD", self.head)
+        return self.head
+
+
+class TestPPUCISuite(unittest.TestCase):
+    @staticmethod
+    def load_runner(path=RUNNER):
+        spec = importlib.util.spec_from_file_location("runner", path)
+        runner = importlib.util.module_from_spec(spec)
+        modules = {
+            "tabulate": SimpleNamespace(),
+            "sglang.test.ci.ci_register": registry,
+            "sglang.test.ci.ci_utils": SimpleNamespace(
+                run_unittest_files=Mock(return_value=0)
+            ),
+        }
+        with patch.dict(sys.modules, modules):
+            spec.loader.exec_module(runner)
+        return runner
+
     def test_manual_checks_are_not_ci_registered(self):
         files = list(Path(__file__).parent.glob("test_ppu_ci_*.py"))
         self.assertCountEqual(
@@ -32,47 +88,135 @@ class TestPPUCISuite(CustomTestCase):
         )
         for path in files:
             with self.subTest(path=path.name):
-                self.assertEqual(ut_parse_one_file(str(path)), ([], True))
+                self.assertEqual(registry.ut_parse_one_file(str(path)), ([], True))
         self.assertEqual(
             list((RUNNER.parent / "registered").rglob("test_ppu_ci_*.py")), []
         )
 
-    def test_ppu_suite_contains_speculative_and_attention_model_sanity_files(self):
-        registered = RUNNER.parent / "registered"
-        files = [
-            str(path)
-            for path in registered.rglob("*.py")
-            if path.name not in ("conftest.py", "__init__.py")
-        ]
-        tests = collect_tests(files)
-        ppu_tests = [
-            test
-            for test in tests
-            if test.backend == HWBackend.PPU
-            and test.effective_suite == "extra-test-1-gpu-ppu"
-            and not test.disabled
-        ]
-        self.assertCountEqual(
-            [
-                Path(test.filename).relative_to(registered).as_posix()
-                for test in ppu_tests
-            ],
-            [
-                "core/test_basic_sanity_eagle3.py",
-                "core/test_basic_sanity_dflash.py",
-                "core/test_basic_sanity.py",
-                "radix_cache/test_radix_attention.py",
-                "ppu/test_sail_attention_backends.py",
-                "e2e/moe/test_sail_deepgemm_fused_moe.py",
-                "kernels/ops/activation/test_silu_and_mul_masked_post_per_token_quant_fp8.py",
-                "kernels/ops/activation/test_silu_and_mul_masked_post_quant_mxfp4.py",
-                "kernels/ops/activation/test_silu_and_mul_post_per_token_quant_fp8.py",
-                "kernels/ops/activation/test_silu_and_mul_post_quant_mxfp4.py",
-                "kernels/ops/activation/test_situ_and_mul.py",
-                "kernels/ops/moe/test_mask_topk_ids_to_int64.py",
-                "kernels/ops/quantization/test_sail_mxfp4.py",
-            ],
-        )
+    def assert_core_smoke(self, repo):
+        files = registry.registered_test_files(str(repo))
+        registrations = registry.collect_tests(files)
+        runner = self.load_runner()
+        ppu = registry.HWBackend.PPU
+        runner.validate_all_suites([r for r in registrations if r.backend == ppu])
+        self.assertIn(SUITE, runner.PER_COMMIT_SUITES[ppu])
+        enabled, _ = runner.filter_tests(registrations, ppu, [SUITE])
+        paths = {
+            Path(test.filename).relative_to(repo / "test/registered").as_posix()
+            for test in enabled
+        }
+        self.assertFalse(REQUIRED_CORE_SMOKE - paths, "Required PPU core smoke missing")
+
+    def test_ppu_suite_has_runnable_registrations(self):
+        self.assert_core_smoke(RUNNER.parent.parent)
+
+    def test_core_smoke_deregistration_or_filtering_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for name in REQUIRED_CORE_SMOKE:
+                path = repo / "test/registered" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(RUNNER.parent / "registered" / name, path)
+            self.assert_core_smoke(repo)
+            for name in REQUIRED_CORE_SMOKE:
+                path = repo / "test/registered" / name
+                source = path.read_text()
+                reg = next(
+                    line
+                    for line in source.splitlines()
+                    if line.startswith("register_ppu_ci(")
+                )
+                for replacement in (
+                    reg.replace("ppu_ci", "cpu_ci"),
+                    reg[:-1] + ', disabled="fixture")',
+                    reg[:-1] + ", nightly=True)",
+                ):
+                    with self.subTest(name=name, replacement=replacement):
+                        path.write_text(source.replace(reg, replacement))
+                        with self.assertRaisesRegex(AssertionError, "core smoke"):
+                            self.assert_core_smoke(repo)
+                path.write_text(source)
+
+    def test_new_ppu_registration_is_discovered_without_a_file_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner_file = Path(tmp) / "test/run_suite.py"
+            directory = runner_file.parent / "registered/nested"
+            directory.mkdir(parents=True)
+            shutil.copyfile(RUNNER, runner_file)
+            runner = self.load_runner(runner_file)
+            expected = set()
+            for name in ("existing", "new_kernel"):
+                path = directory / f"test_{name}.py"
+                path.write_text(
+                    f'register_ppu_ci(est_time=1, suite="{SUITE}")\n'
+                    'raise AssertionError("must not import")\n'
+                    'if __name__ == "__main__":\n    unittest.main()\n'
+                )
+                expected.add(str(path))
+                args = [str(runner_file), "--hw", "ppu", "--suite", SUITE]
+                with (
+                    patch.object(runner, "pretty_print_tests"),
+                    patch.object(sys, "argv", args),
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    runner.main()
+                self.assertEqual(result.exception.code, 0)
+                executed = runner.run_unittest_files.call_args.args[0]
+                self.assertEqual({t.filename for t in executed}, expected)
+
+    def test_suite_arguments_and_invalid_partitions(self):
+        source = Path(__file__).with_name("build_and_test.sh").read_text()
+        marker = 'cd "$artifacts"\n'
+        script = "set -euo pipefail\n" + marker + source.split(marker, 1)[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "test").mkdir()
+            (root / "test/run_suite.py").write_text(
+                "import json, sys\nfrom pathlib import Path\n"
+                "Path('args').write_text(json.dumps(sys.argv[1:]))\n"
+                "print('Test Summary: 1/1 passed')\n"
+            )
+
+            def run(**opts):
+                env = {
+                    k: v for k, v in os.environ.items() if not k.startswith("PPU_CI_")
+                }
+                env.update({"PPU_CI_" + k: v for k, v in opts.items()})
+                return subprocess.run(
+                    ["bash", "-c", script],
+                    env=dict(env, repo=tmp, artifacts=tmp),
+                    capture_output=True,
+                ).returncode
+
+            for options in (
+                {"PARTITION_SIZE": "2"},
+                {"PARTITION_ID": "0"},
+                {"PARTITION_ID": "1", "PARTITION_SIZE": "1"},
+                {"PARTITION_ID": "0", "PARTITION_SIZE": "0"},
+                {"TIMEOUT_PER_FILE": "0"},
+                {"TIMEOUT_PER_FILE": "x"},
+                {"CONTINUE_ON_ERROR": "9"},
+                {"NIGHTLY": "true"},
+            ):
+                self.assertEqual(run(**options), 2, options)
+            self.assertEqual(run(PARTITION_ID="0", PARTITION_SIZE="1"), 0)
+            args = root / "args"
+            self.assertNotIn("--auto-partition-id", json.loads(args.read_text()))
+            status = run(
+                SUITE="fixture",
+                TIMEOUT_PER_FILE="22",
+                PARTITION_ID="1",
+                PARTITION_SIZE="2",
+                NIGHTLY="1",
+                CONTINUE_ON_ERROR="1",
+            )
+            self.assertEqual(status, 0)
+            expected = (
+                "--hw ppu --suite fixture --timeout-per-file 22 "
+                "--auto-partition-id 1 --auto-partition-size 2 "
+                "--nightly --continue-on-error"
+            )
+            self.assertEqual(json.loads(args.read_text()), expected.split())
 
     def test_runtime_requires_every_sanity_file_to_pass(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()
@@ -91,6 +235,7 @@ class TestPPUCISuite(CustomTestCase):
             artifacts.mkdir()
             (root / "test/run_suite.py").write_text(
                 "import os, sys\n"
+                "sys.stderr.buffer.write(b'\\xff\\n'); sys.stderr.flush()\n"
                 "print(os.environ['FIXTURE_SUMMARY'], file=sys.stderr)\n"
                 "sys.exit(int(os.environ['FIXTURE_EXIT']))\n"
             )
@@ -105,9 +250,13 @@ class TestPPUCISuite(CustomTestCase):
                 ("Test Summary: 13/14 passed", 0, 1),
                 ("Test Summary: 5/5 passed", 7, 7),
                 ("Test Summary: 5/5 passed (incomplete)", 0, 1),
+                ("Test Summary: 5/5 passed\nTest Summary: 5/5 passed", 0, 1),
+                ("Test Summary: 1/2 passed", 255, 255),
                 ("", 0, 1),
             ):
                 with self.subTest(summary=summary, exit_code=exit_code):
+                    counts = artifacts / "summary-counts.txt"
+                    counts.unlink(missing_ok=True)
                     result = subprocess.run(
                         ["bash", "-c", script],
                         env=dict(
@@ -118,15 +267,18 @@ class TestPPUCISuite(CustomTestCase):
                             FIXTURE_EXIT=str(exit_code),
                         ),
                         capture_output=True,
-                        text=True,
                         timeout=10,
                     )
                     self.assertEqual(
                         result.returncode, expected, result.stdout + result.stderr
                     )
+                    if expected == 0:
+                        self.assertEqual(counts.read_text(), summary.split()[2] + "\n")
+                    else:
+                        self.assertFalse(counts.exists())
 
 
-class TestPPUCIWorkflow(CustomTestCase):
+class TestPPUCIWorkflow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"
@@ -135,6 +287,7 @@ class TestPPUCIWorkflow(CustomTestCase):
     def test_runtime_image_is_only_configured_by_runner_environment(self):
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"
         workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        self.assertNotIn("push", workflow["on"])
         for event in ("workflow_dispatch", "workflow_call"):
             self.assertNotIn("runtime_image", workflow["on"][event]["inputs"])
         self.assertNotIn("PPU_CI_RUNTIME_IMAGE", path.read_text())
@@ -155,14 +308,55 @@ class TestPPUCIWorkflow(CustomTestCase):
             ("scripts/ci/ppu/run_test.sh", True),
             ("python/sglang/srt/platforms/sail.py", True),
             ("scripts/ci/ppu/test_ppu_ci_suite.py", True),
-            ("test/registered/core/test_basic_sanity.py", True),
-            ("test/registered/radix_cache/test_radix_attention.py", True),
+            ("test/registered/core/test_basic_sanity_eagle3.py", False),
+            *(
+                (str(p.relative_to(RUNNER.parents[1])), True)
+                for p in (RUNNER.parents[1] / "python/sglang").rglob("*sail*")
+                if p.is_file() and "__pycache__" not in p.parts
+            ),
         ):
             with self.subTest(path=path):
                 self.assertEqual(
                     any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns),
                     expected,
                 )
+
+        self.assertIn(
+            "steps.ppu-tests.outputs.ppu == 'true'",
+            self.jobs["check-changes"]["outputs"]["ppu"],
+        )
+
+    def test_detects_ppu_registrations_in_either_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = GitFixture(repo)
+            base = git.snapshot()
+            path = repo / "test/registered/e2e/moe/test_sail_deepgemm_fused_moe.py"
+            path.parent.mkdir(parents=True)
+            ppu = f'register_ppu_ci(est_time=1, suite="{SUITE}")\n'
+            cuda = 'register_cuda_ci(est_time=1, suite="base-b-test-1-gpu-small")\n'
+            for content, expected in (
+                (ppu, True),
+                (ppu + "# changed", True),
+                (cuda, True),
+                (cuda + "# changed", False),
+                (ppu, True),
+                (None, True),
+            ):
+                with self.subTest(content=content):
+                    if content is None:
+                        path.unlink()
+                    else:
+                        path.write_text(content)
+                    self.assertEqual(
+                        prepare.detect_ppu_test_changes(repo, base, "WORKTREE"),
+                        expected,
+                    )
+                    head = git.snapshot()
+                    self.assertEqual(
+                        prepare.detect_ppu_test_changes(repo, base, head), expected
+                    )
+                    base = head
 
     def test_device_jobs_require_build_but_not_manual_checks(self):
         self.assertNotIn("ppu-ci-selftest", self.jobs)
@@ -265,7 +459,10 @@ class TestPPUCIWorkflow(CustomTestCase):
             self.assertEqual(finish["env"][variable], "${{ needs." + job + ".result }}")
 
 
-class TestPPUManualSelftests(CustomTestCase):
+@unittest.skipUnless(
+    sys.platform == "linux" and shutil.which("flock"), "Linux and flock required"
+)
+class TestPPUManualSelftests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -380,20 +577,205 @@ class TestPPUManualSelftests(CustomTestCase):
                     (tools / missing).symlink_to(shutil.which(missing))
 
 
-class TestPPURuntimeCache(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        path = RUNNER.parent.parent / "scripts/ci/ppu/prepare_runtime.py"
-        spec = importlib.util.spec_from_file_location("ppu_prepare_runtime", path)
-        cls.prepare = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.prepare)
+class TestPPURuntimeCache(unittest.TestCase):
+    prepare = prepare
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        env = patch.dict(
+            os.environ,
+            {
+                "PPU_CI_HF_HUB_DIR": "",
+                "PPU_CI_EXTRA_HF_MODELS": "",
+                "PPU_CI_SOURCE_SHA": "a" * 40,
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        for name in ("WHEEL_DIR", "ARTIFACT_DIR", "EVAL_CACHE"):
+            path = self.root / name
+            path.mkdir()
+            os.environ["PPU_CI_" + name] = str(path)
+        wheels = self.root / "WHEEL_DIR"
+        (wheels / "runtime-deps").mkdir()
+        names = ["source-sha.txt", "./main.whl", "./runtime-deps/dep.whl"]
+        for name in names:
+            (wheels / name).write_text("a" * 40 + "\n")
+        (wheels / "SHA256SUMS").write_text(
+            "".join(f"{prepare.sha256(wheels / name)}  {name}\n" for name in names)
+        )
+        mmlu = self.root / "EVAL_CACHE/mmlu"
+        mmlu.mkdir()
+        for name in ("test.jsonl", "test.jsonl.sha256"):
+            (mmlu / name).touch()
+
+    def assert_offline(self, plan, configs):
+        from huggingface_hub import hf_hub_download
+
+        # Translate just the selected binds back onto this host; never point the
+        # offline client at the original hub. Include the nested snapshots path.
+        checkpoints = {}
+        for mount, (model, checkpoint) in zip(
+            plan["mounts"], plan["model_map"].items()
+        ):
+            relative = Path(checkpoint).relative_to(mount["target"])
+            checkpoints[model] = Path(mount["source"]) / relative
+        hub = self.root / "offline-hub"
+        prepare.prepare_model_cache(hub, checkpoints)
+        self.assertEqual(configs.keys(), checkpoints.keys())
+        for model, config in configs.items():
+            resolved = hf_hub_download(
+                model, "config.json", cache_dir=hub, local_files_only=True
+            )
+            self.assertTrue(config.samefile(resolved))
+            self.assertEqual(config.read_text(), model)
+            self.assertEqual(
+                plan["provenance"][model]["config_sha256"],
+                hashlib.sha256(model.encode()).hexdigest(),
+            )
+
+    def test_legacy_mounts_prepare_every_model(self):
+        configs = {}
+        for model, key in prepare.LEGACY_MODEL_PATH_ENVS.items():
+            path = self.root / key
+            path.mkdir()
+            configs[model] = path / "config.json"
+            configs[model].write_text(model)
+            os.environ[key] = str(path)
+        plan = prepare.resolve_host_mounts(self.repo)
+        self.assertEqual(
+            plan["model_map"]["deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct"],
+            "/models/mla",
+        )
+        self.assertEqual(len(plan["mounts"]), 5)
+        self.assert_offline(plan, configs)
+        os.environ["PPU_CI_EXTRA_HF_MODELS"] = "test/extra"
+        with self.assertRaisesRegex(ValueError, "PPU_CI_HF_HUB_DIR"):
+            prepare.resolve_host_mounts(self.repo)
+
+    def test_container_prepares_and_checks_every_config_in_both_modes(self):
+        from huggingface_hub import hf_hub_download
+
+        def load_eval(name, splits, sample_seed):
+            self.assertEqual((name, splits, sample_seed), ("mmlu", ("test",), 0))
+            return lambda n: list(range(n))
+
+        modules = {
+            "sgl_eval.evals._loader": SimpleNamespace(load_via_prepare=load_eval),
+            "sgl_eval.registry": SimpleNamespace(
+                get=lambda name: SimpleNamespace(name=name)
+            ),
+        }
+        mmlu = self.root / "EVAL_CACHE/mmlu"
+        digest = prepare.sha256(mmlu / "test.jsonl")
+        (mmlu / "test.jsonl.sha256").write_text(digest + "\n")
+        models = {}
+        for model, key in prepare.LEGACY_MODEL_PATH_ENVS.items():
+            path = self.root / key
+            path.mkdir()
+            (path / "config.json").write_text("{}")
+            os.environ[key] = models[model] = str(path)
+        for mode in ("legacy", "json"):
+            home = self.root / mode
+            hub = home / "hub"
+            if mode == "json":
+                models["test/extra"] = next(iter(models.values()))
+                for key in prepare.LEGACY_MODEL_PATH_ENVS.values():
+                    del os.environ[key]
+            os.environ.update(
+                HOME=str(home),
+                HF_HUB_CACHE=str(hub),
+                PPU_CI_MODEL_MAP_JSON=json.dumps(models) if mode == "json" else "",
+            )
+            with (
+                patch.dict(sys.modules, modules),
+                patch.object(prepare, "MMLU_SHA256", digest),
+                patch(
+                    "huggingface_hub.hf_hub_download", wraps=hf_hub_download
+                ) as download,
+            ):
+                prepare.main()
+            self.assertEqual(
+                [call.args for call in download.call_args_list],
+                [(m, "config.json") for m in models],
+            )
+            for call in download.call_args_list:
+                self.assertEqual(
+                    call.kwargs, dict(cache_dir=hub, local_files_only=True)
+                )
+
+    def test_external_checkpoints_and_internal_blobs(self):
+        hub = self.root / "hub"
+        os.environ.update(
+            PPU_CI_HF_HUB_DIR=str(hub), PPU_CI_EXTRA_HF_MODELS="test/extra"
+        )
+        configs = {}
+        expected = []
+        for i, model in enumerate((*prepare.PUBLIC_HF_MODELS, "test/extra")):
+            slug = model.replace("/", "--")
+            repo = hub / ("models--" + slug)
+            (repo / "refs").mkdir(parents=True)
+            (repo / "refs/main").write_text("revision\n")
+            snapshot = repo / "snapshots/revision"
+            snapshot.parent.mkdir()
+            if i % 2:
+                snapshot.mkdir()
+                (repo / "blobs").mkdir()
+                config = repo / "blobs/config"
+                (snapshot / "config.json").symlink_to("../../blobs/config")
+                expected.append(repo)
+            else:
+                external = self.root / "checkpoints" / slug
+                external.mkdir(parents=True)
+                snapshot.symlink_to(os.path.relpath(external, snapshot.parent))
+                config = external / "config.json"
+                expected.append(external)
+            config.write_text(model)
+            configs[model] = config
+        plan = prepare.resolve_host_mounts(self.repo)
+        self.assertEqual([Path(m["source"]) for m in plan["mounts"]], expected)
+        self.assertTrue(
+            all(p["ref"] == "revision" for p in plan["provenance"].values())
+        )
+        self.assert_offline(plan, configs)
+        for path in expected[:2]:
+            for target in (self.root, "..", "dangling"):
+                with self.subTest(layout=path.name, target=str(target)):
+                    bad = path / "bad"
+                    bad.symlink_to(target)
+                    with self.assertRaisesRegex(prepare.InvalidInput, "symlink") as ctx:
+                        prepare.resolve_host_mounts(self.repo)
+                    self.assertNotIn(str(self.root), str(ctx.exception))
+                    bad.unlink()
+
+    def test_invalid_extra_ids(self):
+        os.environ["PPU_CI_HF_HUB_DIR"] = "configured"
+        for invalid in (
+            "a/b,a/b",
+            prepare.PUBLIC_HF_MODELS[0],
+            "a/../b",
+            "a/.",
+            "../b",
+            "a/b,",
+            "a/b b",
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                patch.dict(os.environ, {"PPU_CI_EXTRA_HF_MODELS": invalid}),
+                self.assertRaisesRegex(ValueError, "PPU_CI_EXTRA_HF_MODELS"),
+            ):
+                prepare.requested_models()
 
     def test_hub_ref_resolves_offline_without_writing_checkpoint(self):
         """A newline in refs/main makes offline hub lookups miss the snapshot."""
         from huggingface_hub import hf_hub_download
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             checkpoint = root / "checkpoint"
             checkpoint.mkdir()
             (checkpoint / "config.json").write_text('{"model_type": "llama"}')
@@ -438,17 +820,30 @@ class TestPPURuntimeCache(CustomTestCase):
                     self.prepare.prepare_mmlu_cache(source, root / "missing")
 
 
-class TestPPUBuildProvenance(CustomTestCase):
+class TestPPUBuildProvenance(unittest.TestCase):
+    @staticmethod
+    def fixture_script(repo):
+        source = RUNNER.parent.parent / "scripts/ci/ppu/build_and_test.sh"
+        script = repo / "scripts/ci/ppu/build_and_test.sh"
+        script.parent.mkdir(parents=True)
+        text = source.read_text()
+        if sys.platform == "darwin":
+            # These negative tests capture stdout/stderr directly. Sandboxed
+            # macOS bash cannot open /dev/fd for the container's tee logger.
+            # Keep the actual build, inventory and revision checks unchanged.
+            text = text.replace(
+                'exec > >(tee "$artifacts/$phase.log") 2>&1', "exec 2>&1"
+            )
+        script.write_text(text)
+        return script
+
     def test_build_rejects_wrong_revision_and_uncommitted_inputs(self):
         """HEAD alone cannot identify a build that also consumes uncommitted files."""
-        source = RUNNER.parent.parent / "scripts/ci/ppu/build_and_test.sh"
         for state in ("revision", "tracked", "untracked", "ignored"):
             with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 repo = root / "repo"
-                script = repo / "scripts/ci/ppu/build_and_test.sh"
-                script.parent.mkdir(parents=True)
-                script.write_bytes(source.read_bytes())
+                script = self.fixture_script(repo)
                 (repo / ".gitignore").write_text("ignored\n")
                 (repo / "tracked").write_text("committed")
                 wheels = root / "wheels"
@@ -457,23 +852,11 @@ class TestPPUBuildProvenance(CustomTestCase):
                     os.environ,
                     GIT_CONFIG_GLOBAL=os.devnull,
                     GIT_CONFIG_NOSYSTEM="1",
-                    GIT_AUTHOR_NAME="Fixture",
-                    GIT_AUTHOR_EMAIL="fixture@example.invalid",
-                    GIT_COMMITTER_NAME="Fixture",
-                    GIT_COMMITTER_EMAIL="fixture@example.invalid",
                     PPU_CI_ARTIFACT_DIR=str(root / "artifacts"),
                     PPU_CI_WHEEL_DIR=str(wheels),
                     PPU_SDK=str(root / "missing-sdk"),
                 )
-                for args in (
-                    ("init", "-q"),
-                    ("add", "."),
-                    ("commit", "-qm", "fixture"),
-                ):
-                    subprocess.run(["git", "-C", str(repo), *args], env=env, check=True)
-                sha = subprocess.check_output(
-                    ["git", "-C", str(repo), "rev-parse", "HEAD"], env=env, text=True
-                ).strip()
+                sha = GitFixture(repo).snapshot()
                 env["PPU_CI_SOURCE_SHA"] = "0" * 40 if state == "revision" else sha
                 if state != "revision":
                     (repo / state).write_text("uncommitted")
@@ -489,9 +872,9 @@ class TestPPUBuildProvenance(CustomTestCase):
 
     def test_runtime_rejects_unlisted_wheel_before_installation(self):
         """A valid manifest must not leave additional installable wheels unchecked."""
-        script = RUNNER.parent.parent / "scripts/ci/ppu/build_and_test.sh"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            script = self.fixture_script(root / "repo")
             wheels = root / "wheels"
             (wheels / "runtime-deps").mkdir(parents=True)
             files = ("source-sha.txt", "./sglang.whl", "./runtime-deps/sailify.whl")
