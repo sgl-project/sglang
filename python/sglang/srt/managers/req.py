@@ -146,6 +146,10 @@ class ReqKvInfo:
     # sub-pool)) are freed; every window keeps its own cursor, by sub-pool name.
     window_evict_floor: int = 0  # [0, here) never window-evicted (prefill-aware SWA)
     window_evicted_seqlens: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Each window that does not gate prefix matches, by sub-pool: the first
+    # position of the matched prefix whose window rows are live. Set by the
+    # match, overwritten when the prefix is locked, dropped on release.
+    window_floors: dict[str, int] = dataclasses.field(default_factory=dict)
 
     # Host-side KV backup the request holds across a retraction (unified cache).
     retraction_backup: Optional[RetractionBackup] = None
@@ -213,6 +217,13 @@ class ReqKvInfo:
     def mark_kv_released(self) -> None:
         self.kv_allocated_len = 0
         self.window_evicted_seqlens.clear()
+        self.window_floors.clear()
+
+    def set_window_floors(self, prefix_len: int, live_lengths) -> None:
+        """Each window's floor from its live tokens in the run ending at the
+        ``prefix_len``-token prefix."""
+        for sub_pool, live in live_lengths.items():
+            self.window_floors[sub_pool] = prefix_len - live
 
     def set_row_len(self, end: int) -> None:
         """The row holds exactly [0, end), all of it committed."""

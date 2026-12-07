@@ -2116,6 +2116,9 @@ class KVCache(abc.ABC):
     # A draft pool whose rows are the target's sliding-window ids
     # (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV), not its full-attention ids.
     follows_target_swa_ids: bool = False
+    # A draft pool whose rows are a target window band's ids, by the band's
+    # name (--draft-window-band-tokens); None when it follows no band.
+    follows_target_window: Optional[str] = None
 
     @abc.abstractmethod
     def __init__(
@@ -3204,6 +3207,27 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 loc,
                 k_scale=k_scale,
                 v_scale=v_scale,
+            )
+            return
+
+        if (
+            cache_k.dtype != self.dtype
+            and k_scale is None
+            and v_scale is None
+            and dcp_kv_mask is None
+            and self.kv_cache_layout == "nhd"
+            and self.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        ):
+            # cast and store in one launch instead of a cast per tensor and a store
+            from sglang.kernels.ops.kvcache.store_cast import store_kv_cast
+
+            layer_idx = layer_id - self.start_layer
+            store_kv_cast(
+                cache_k,
+                cache_v,
+                self.k_buffer[layer_idx].view(self.dtype),
+                self.v_buffer[layer_idx].view(self.dtype),
+                loc,
             )
             return
 

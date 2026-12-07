@@ -1110,6 +1110,144 @@ class DFlashGroupedConv(nn.Module):
         return norm(self.finish(hidden_states, coefficients), residual)
 
 
+_DRAFT_LAUNCH_STATES = {}
+# The deadline of every guarded wait in a draft layer launch (and of a step's first wait). Its all-reduces make some
+# waits wait for the slowest rank: a stalled rank only delays the step, while a deadlock still stops the launch with
+# its wait's site in the guard word.
+_DRAFT_LAUNCH_DEADLINE_S = 60.0
+_DRAFT_LAUNCH_AR = {}
+
+
+def _draft_launch_ar(device):
+    """The launches' all-reduce buffers over the TP group (built on every rank together, at the first launch), or
+    None when the group's ranks are one process (the single-GPU tier: its collectives pass a rank's partial
+    through, and so do the launches)."""
+    import torch.distributed as dist
+    from sgl_amd_mono.ergo.gfx950 import draft_layer as DL
+
+    group = get_parallel().tp_group
+    if not (dist.is_initialized() and dist.get_world_size() >= group.world_size):
+        return None
+    key = str(device)
+    if key not in _DRAFT_LAUNCH_AR:
+        _DRAFT_LAUNCH_AR[key] = DL.DraftAr(group.cpu_group, group.rank_in_group, device)
+    return _DRAFT_LAUNCH_AR[key]
+
+
+def _draft_launch_module_ok(layer) -> bool:
+    """Whether ``layer`` has the shapes ``sgl_amd_mono.ergo.gfx950.draft_layer`` is built for (cached on the layer):
+    gfx950; a plain Qwen3-style layer (no convolutions, extra norms, V scale or sinks; plain bf16 RMSNorms of one eps;
+    the table q/k norm with neox RoPE on an fp32 table; SiLU MLP); 16 q and 2 K/V heads of 128, hidden 8192 and MLP
+    4096 at this TP shard in unquantized bf16 without biases; a causal window of 8191 keys; a TP group of 4."""
+    ok = getattr(layer, "_draft_launch_ok", None)
+    if ok is not None:
+        return ok
+    ok = False
+    if _is_gfx95 and getattr(layer, "draft_launch_place", None) is not None:
+        from sgl_amd_mono.ergo.gfx950 import draft_layer as DL
+
+        attn, mlp = layer.self_attn, layer.mlp
+        group = get_parallel().tp_group
+        rope = attn.rotary_emb
+        linears = (attn.qkv_proj, attn.o_proj, mlp.gate_up_proj, mlp.down_proj)
+        shapes = [(DL.N_QKV, DL.HID), (DL.HID, DL.O_K), (DL.N_GU, DL.HID), (DL.HID, DL.INTER)]
+        eps = layer.input_layernorm.variance_epsilon
+        ok = (
+            type(attn) is DFlashAttention
+            and layer.attention_conv is None
+            and layer.mlp_conv is None
+            and layer.post_self_attn_layernorm is None
+            and layer.post_feedforward_layernorm is None
+            and _is_plain_rmsnorm(layer.input_layernorm)
+            and _is_plain_rmsnorm(layer.post_attention_layernorm)
+            and layer.post_attention_layernorm.variance_epsilon == eps
+            and attn.q_norm.variance_epsilon == eps
+            and attn.k_norm.variance_epsilon == eps
+            and attn.v_scale is None
+            and attn.attention_sink_bias is None
+            and attn.use_table_qk_norm_rope
+            and not attn.use_gemma_norm
+            and (attn.num_heads, attn.num_kv_heads, attn.head_dim) == (DL.NQ, DL.NKV, DL.HEAD)
+            and attn.attn.sliding_window_size == DL.WINDOW
+            and attn.attn_type == AttentionType.DECODER
+            and attn.scaling == DL.HEAD**-0.5
+            and rope.cos_sin_cache.dtype == torch.float32
+            and rope.rotary_dim == DL.HEAD
+            and rope.is_neox_style
+            and isinstance(mlp.act_fn, SiluAndMul)
+            and all(isinstance(m.quant_method, UnquantizedLinearMethod) for m in linears)
+            and all(getattr(m, "bias", None) is None for m in linears)
+            and [tuple(m.weight.shape) for m in linears] == shapes
+            and all(m.weight.dtype == torch.bfloat16 for m in linears)
+            and group.world_size == 4
+        )
+    layer._draft_launch_ok = ok
+    return ok
+
+
+def _draft_launch(layer, positions, hidden_states, forward_batch, residual):
+    """The layer as one launch (``forward``'s outputs: the MLP rows and the residual after the attention), or None
+    when the batch is not one it takes: a draft block (target verify) of 1 to 4 requests of 6 rows on the HIP
+    DSpark draft backend's bf16 pool with a window rail."""
+    from sgl_amd_mono.ergo.gfx950 import draft_layer as DL
+
+    from sglang.srt.layers.attention import triton_backend_hip as hip
+
+    bs = forward_batch.batch_size
+    rows = hidden_states.shape[0]
+    if not (
+        forward_batch.forward_mode.is_target_verify()
+        and DL.applies(rows, bs)
+        and hidden_states.dtype == torch.bfloat16
+    ):
+        return None
+    backend = get_attn_backend()
+    attn = layer.self_attn
+    if not getattr(backend, "is_hip_dspark_draft", False) or backend.dcp_size > 1:
+        return None
+    kv = hip.fused_kv_write_buffers(backend, attn.attn, forward_batch)
+    kv_indptr, kv_indices, _ = backend._window_rail(attn.attn)
+    if kv is None or kv_indices is None or kv[0].dtype != torch.bfloat16:
+        return None
+    k_cache, v_cache, cache_loc = kv
+    place, count = layer.draft_launch_place
+    key = (rows, str(hidden_states.device))
+    if key not in _DRAFT_LAUNCH_STATES:
+        _DRAFT_LAUNCH_STATES[key] = DL.DraftState(
+            hidden_states.device,
+            launches_per_step=count,
+            deadline_s=_DRAFT_LAUNCH_DEADLINE_S,
+            entry_deadline_s=_DRAFT_LAUNCH_DEADLINE_S,
+        )
+        logger.info("DSpark draft layers as one launch each: %d rows, %d layers a step", rows, count)
+    rope = attn.rotary_emb
+    h_out, res_out = DL.ergo_draft_layer(
+        hidden_states.contiguous(),
+        None if residual is None else residual.contiguous(),
+        layer.input_layernorm.weight,
+        attn.qkv_proj.weight,
+        attn.q_norm.weight,
+        attn.k_norm.weight,
+        rope.cos_sin_cache,
+        positions,
+        k_cache=k_cache.view(k_cache.shape[0], -1),
+        v_cache=v_cache.view(v_cache.shape[0], -1),
+        cache_loc=cache_loc,
+        kv_indptr=kv_indptr[: bs + 1],
+        kv_indices=kv_indices,
+        wo=attn.o_proj.weight,
+        w_post=layer.post_attention_layernorm.weight,
+        w_gate_up=layer.mlp.gate_up_proj.weight,
+        w_down=layer.mlp.down_proj.weight,
+        eps=layer.input_layernorm.variance_epsilon,
+        sm_scale=attn.scaling,
+        state=_DRAFT_LAUNCH_STATES[key],
+        layer=place,
+        ar=_draft_launch_ar(hidden_states.device),
+    )
+    return h_out, res_out
+
+
 class DFlashDecoderLayer(nn.Module):
     attention_cls = DFlashAttention
 
@@ -1146,6 +1284,8 @@ class DFlashDecoderLayer(nn.Module):
 
         self.attention_conv = attention_conv
         self.mlp_conv = mlp_conv
+        # (place, layers) in the draft model's step when the model runs its layers as launches in order
+        self.draft_launch_place: Optional[Tuple[int, int]] = None
 
     def forward(
         self,
@@ -1170,6 +1310,10 @@ class DFlashDecoderLayer(nn.Module):
             if residual is None:
                 residual = hidden_states
             return hidden_states, residual, None
+        if input_conv is None and not attn_kwargs and _draft_launch_module_ok(self):
+            launched = _draft_launch(self, positions, hidden_states, forward_batch, residual)
+            if launched is not None:
+                return launched[0], launched[1], None
 
         # Pre-norm attention with fused residual+norm when possible (Qwen3-style).
         if residual is None:
@@ -1315,6 +1459,9 @@ class DFlashDraftModel(nn.Module):
                 for i in range(num_layers)
             ]
         )
+        for i, layer in enumerate(self.layers):
+            if isinstance(layer, DFlashDecoderLayer):
+                layer.draft_launch_place = (i, num_layers)
         self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # Project per-token target context features:

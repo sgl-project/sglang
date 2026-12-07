@@ -117,8 +117,10 @@ def handle_mps_backends(server_args: Any):
 
 def handle_amd_specifics(server_args: Any):
     if get_platform().is_hip:
+        # Long-context decode needs more than 16 splits to fill 256 CUs: at 80k keys
+        # 16 splits x 2 head tiles is 32 workgroups (~0.3 TB/s at one request).
         declare_resolution(
-            server_args, "_handle_amd_specifics", triton_attention_num_kv_splits=16
+            server_args, "_handle_amd_specifics", triton_attention_num_kv_splits=64
         )
         # Above this the HIP runtime registers a pageable H2D source with the
         # GPU rather than staging it, and the MMU notifier on that registration

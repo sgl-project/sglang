@@ -56,9 +56,13 @@ def _gpu_case(*, bs, graph_bs, vocab, seed):
         out_cache_loc=torch.zeros(graph_bs * STRIDE, dtype=torch.int64, device=dev),
         positions=torch.zeros(graph_bs * STRIDE, dtype=torch.int64, device=dev),
     )
+    # the block's step logits come from step_logits_rows (the Markov chain launch's
+    # buffer where it drafted the block); the sampler's own buffer holds stale rows
+    stale = torch.zeros_like(step_logits)
     sampler = SimpleNamespace(
         greedy_draft=False,
-        step_logits=step_logits,
+        step_logits=stale,
+        step_logits_rows=lambda n: step_logits[:n],
         params=SimpleNamespace(
             temperatures=temps, greedy_mask=torch.zeros(8, dtype=torch.bool, device=dev)
         ),
@@ -77,7 +81,7 @@ def _eager_reference(io, sampler, bs, rejection_noise=None):
     params = sampler.params
     block = DraftBlockResult(
         draft_tokens=cand[:, 1:],
-        corrected_logits=sampler.step_logits[:bs],
+        corrected_logits=sampler.step_logits_rows(bs),
         greedy_mask=params.greedy_mask[:bs],
         temperatures=params.temperatures[:bs],
         greedy_draft=False,

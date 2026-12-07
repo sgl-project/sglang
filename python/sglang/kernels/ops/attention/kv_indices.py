@@ -53,7 +53,17 @@ def spec_kv_index_token_blocks(
     return kv_indices_num_token_blocks(width, programs)
 
 
-@triton.jit
+# Every index is read at a runtime offset; the row stride and the per-request
+# index vectors (often views) are not specialized on, so their values never
+# select another build.
+@triton.jit(
+    do_not_specialize=["req_to_token_ptr_stride"],
+    do_not_specialize_on_alignment=[
+        "req_pool_indices_ptr",
+        "page_kernel_lens_ptr",
+        "kv_indptr",
+    ],
+)
 def create_flashinfer_kv_indices_triton(
     req_to_token_ptr,  # [max_batch, max_context_len] token table; at
     # ENTRY_PAGE_SIZE > 1 a PAGE-granular table (the unified pool's read table)

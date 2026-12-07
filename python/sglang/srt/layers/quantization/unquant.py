@@ -107,12 +107,19 @@ if _use_aiter:
 
     from sglang.srt.layers.quantization.unquant_hip import (
         a16w16_into,
+        a16w16_sums_out_of_order,
         prefer_hipblaslt,
     )
 
 _use_tlx_gemm = _is_gfx95 and envs.SGLANG_USE_TLX_GEMM.get()
 if _use_tlx_gemm:
     from sglang.kernels.ops.gemm import tlx as tlx_gemm
+
+if _is_gfx95:
+    from sglang.kernels.ops.gemm.splitk_bf16_gemm import (
+        splitk_gemm,
+        splitk_gemm_applies,
+    )
 
 if _rowmajor_ok:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
@@ -239,6 +246,19 @@ _run_direct_dense = None
 _warp_splitk_tactic = None
 _run_warp_splitk_dense = None
 _enable_bf16_splitk_gemm = False
+
+
+def _takes_splitk_gemm(
+    layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor]
+) -> bool:
+    """A model marks layers (splitk_gemm = True) whose few-row GEMMs take the split-K
+    kernel tuned for their weight shapes on gfx950."""
+    return (
+        _is_gfx95
+        and getattr(layer, "splitk_gemm", False)
+        and bias is None
+        and splitk_gemm_applies(x, layer.weight)
+    )
 _mm_bf16 = None
 _flashinfer_autotuner = None
 # CuTe DSL tactics lose to the hand tables and TGV/cuBLAS at M = 24/32.
@@ -822,6 +842,59 @@ def warmup_bf16_gemms(model: torch.nn.Module, max_m: int) -> None:
     )
 
 
+def warm_aiter_bf16_linears(model: torch.nn.Module, max_m: int) -> None:
+    """Build, at load, every kernel variant the bf16 linears of ``model`` dispatch to
+    through ``apply`` with AITER on gfx950 at 1..max_m rows, so none builds while
+    serving: each distinct layer's ``apply`` on zeros at every row count up to 512
+    (where the split-K, Triton, hipBLASLt and tuned-table choices interleave) and
+    above that at the first row count of each tuned-table kernel. Weights are only
+    read."""
+    if not (_use_aiter and _is_gfx95) or max_m <= 0:
+        return
+    from sglang.srt.layers.linear import LinearBase
+
+    layers = {}
+    for module in model.modules():
+        if not isinstance(module, LinearBase) or not isinstance(
+            module.quant_method, UnquantizedLinearMethod
+        ):
+            continue
+        w = module.weight
+        if w.dim() != 2 or w.dtype != torch.bfloat16 or type(w.data) is not torch.Tensor:
+            continue
+        key = (
+            tuple(w.shape),
+            w.stride(),
+            bool(getattr(module, "splitk_gemm", False)),
+            bool(getattr(module, "small_m_rowmajor", False)),
+            getattr(module, "small_m_tiled_weight", None) is not None,
+        )
+        layers.setdefault(key, module)
+    for layer in layers.values():
+        _warm_aiter_bf16_layer(layer, max_m)
+    torch.cuda.synchronize()
+
+
+def _warm_aiter_bf16_layer(layer: torch.nn.Module, max_m: int) -> None:
+    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+    n, k = layer.weight.shape
+    bf16 = str(torch.bfloat16)
+    seen = set()
+    with torch.inference_mode():
+        x = torch.zeros((max_m, k), dtype=torch.bfloat16, device=layer.weight.device)
+        for m in range(1, max_m + 1):
+            if m > 512:
+                cfg = get_GEMM_A16W16_tuned_config(m, n, k, False, bf16, bf16)
+                choice = cfg and tuple(
+                    str(cfg.get(f)) for f in ("libtype", "kernelName", "solidx", "splitK")
+                )
+                if choice in seen:
+                    continue
+                seen.add(choice)
+            layer.quant_method.apply(layer, x[:m])
+
+
 def _can_accumulate_into_addend(
     *,
     weight: torch.Tensor,
@@ -1110,6 +1183,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if _takes_splitk_gemm(layer, x, bias):
+            return splitk_gemm(x, layer.weight)
         # _skip_aiter_unquant marks deterministic mode; the TLX plan also varies with M.
         if (
             _use_tlx_gemm
@@ -1150,7 +1225,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
             # AITER GEMMs only take GPU tensors; CPU inputs use F.linear below.
             and x.is_cuda
         ):
-            if x.dim() == 2 and prefer_hipblaslt(x.shape[0], *layer.weight.shape):
+            if x.dim() == 2 and (
+                prefer_hipblaslt(x.shape[0], *layer.weight.shape)
+                # hipBLASLt reduces its K splits in a fixed order
+                or a16w16_sums_out_of_order(
+                    x.shape[0], *layer.weight.shape, bias is not None
+                )
+            ):
                 return F.linear(x, layer.weight, bias)
             if (
                 _rowmajor_ok
@@ -1223,6 +1304,14 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        # The split-K kernel `apply` takes for these layers, so the output's bits match.
+        if (
+            _takes_splitk_gemm(layer, x, bias)
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and output.shape == (x.shape[0], layer.weight.shape[0])
+        ):
+            return splitk_gemm(x, layer.weight, out=output)
         if (
             x.ndim == 2
             and output.dtype == torch.bfloat16

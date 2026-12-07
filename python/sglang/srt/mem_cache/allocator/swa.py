@@ -1,5 +1,7 @@
+import functools
 import logging
-from typing import Dict, Optional, Tuple
+from types import MappingProxyType
+from typing import Dict, Mapping, Optional, Tuple
 
 import torch
 
@@ -40,6 +42,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     # Per-request SWA ring (BaseSWAKVPool.swa_req_ring_size). Class default so
     # subclasses that bypass this __init__ read False.
     _swa_req_ring = False
+    # Further window pools beside the sliding-window one, by name: each band's
+    # allocator, and its full -> band row mapping (trailing -1, as
+    # full_to_swa_index_mapping). Class defaults for subclasses that bypass
+    # this __init__.
+    window_allocators: Mapping[str, TokenToKVPoolAllocator] = MappingProxyType({})
+    full_to_window_index_mapping: Mapping[str, torch.Tensor] = MappingProxyType({})
 
     @property
     def has_window_pool(self) -> bool:
@@ -55,7 +63,11 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         kvcache: BaseSWAKVPool,
         need_sort: bool,
         req_to_token_pool=None,
+        window_bands: Optional[Dict[str, int]] = None,
     ):
+        """``window_bands`` names further window pools beside the
+        sliding-window one, each with its size in tokens: every token taken
+        here takes a row in each of them too."""
         assert isinstance(kvcache, BaseSWAKVPool)
         self._size_full = size
         self._size_swa = size_swa
@@ -149,14 +161,38 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         else:
             self._swa_ring_cost = 0
 
+        bands = dict(window_bands or {})
+        if bands:
+            assert page_size == 1, "window bands need page size 1"
+            assert not self._swa_req_ring, "window bands need a paged window pool"
+            assert BaseSWAKVPool.WINDOW_SUB_POOL not in bands, (
+                f"a window band cannot be named {BaseSWAKVPool.WINDOW_SUB_POOL!r}"
+            )
+        self.window_allocators = {
+            name: TokenToKVPoolAllocator(band_size, dtype, device, None, need_sort)
+            for name, band_size in bands.items()
+        }
+        self.full_to_window_index_mapping = {
+            name: torch.cat(
+                [
+                    torch.zeros(size + page_size, dtype=torch.int64, device=device),
+                    torch.tensor([-1], dtype=torch.int64, device=device),
+                ]
+            )
+            for name in bands
+        }
+
         self.clear()
         self._kvcache.register_mapping(self.full_to_swa_index_mapping)
+        for name, mapping in self.full_to_window_index_mapping.items():
+            self._kvcache.register_window_mapping(name, mapping)
 
         from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
         self.supports_fused_decode_write = (
             type(self) is SWATokenToKVPoolAllocator
             and not self._swa_req_ring
+            and not self.window_allocators
             and self.full_attn_allocator.supports_fused_decode_write
             and self.swa_attn_allocator.supports_fused_decode_write
             and getattr(type(kvcache), "translate_loc_from_full_to_swa", None)
@@ -179,6 +215,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return min(
             self.full_attn_allocator.available_size(),
             self.swa_attn_allocator.available_size(),
+            *(band.available_size() for band in self.window_allocators.values()),
         )
 
     def create_prefill_budget(self, tree_cache, *, num_mixed_decode_tokens=0):
@@ -191,32 +228,46 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def window_pool_names(self):
         from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 
-        return (BaseSWAKVPool.WINDOW_SUB_POOL,)
+        return (BaseSWAKVPool.WINDOW_SUB_POOL, *self.window_allocators)
+
+    def window_available_size(self, sub_pool: str) -> int:
+        """What a take from window pool ``sub_pool`` can serve now: a band's
+        own rows, else the sliding-window pool's."""
+        if sub_pool in self.window_allocators:
+            return self.window_allocators[sub_pool].available_size()
+        return self.swa_available_size()
+
+    def window_capacity_and_available(self, sub_pool: str) -> Tuple[int, int]:
+        if sub_pool in self.window_allocators:
+            band = self.window_allocators[sub_pool]
+            return band.size, band.available_size()
+        return super().window_capacity_and_available(sub_pool)
 
     def reclaim_for_prealloc(self, tree_cache, demand) -> str | None:
         """Free room for a decode-node preallocation; None means it is ready.
 
         Returns a description of the shortfall when it cannot be met, for the
         caller to attach to whichever request it was admitting. Separate
-        buffers make the sliding-window side the only one that needs
-        reclaiming here, since the full side is priced by the caller's budget
-        and state slots (in a pool of their own) by the caller's state check.
+        buffers make the window pools the only ones that need reclaiming
+        here, since the full side is priced by the caller's budget and state
+        slots (in a pool of their own) by the caller's state check.
         """
         from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
-        (swa_tokens,) = demand.checked(self.window_pool_names()).window_tokens.values()
-        available = self.swa_available_size()
-        if available < swa_tokens:
-            tree_cache.evict_for_alloc(
-                KVDemand(
-                    window_tokens=dict.fromkeys(self.window_pool_names(), swa_tokens)
+        window_tokens = demand.checked(self.window_pool_names()).window_tokens
+        if any(
+            self.window_available_size(name) < tokens
+            for name, tokens in window_tokens.items()
+        ):
+            tree_cache.evict_for_alloc(KVDemand(window_tokens=dict(window_tokens)))
+        for name, tokens in window_tokens.items():
+            available = self.window_available_size(name)
+            if available < tokens:
+                label = "SWA" if name == BaseSWAKVPool.WINDOW_SUB_POOL else name
+                return (
+                    f"{label} eviction insufficient: needed={tokens}, "
+                    f"available={available}"
                 )
-            )
-            available = self.swa_available_size()
-        if available < swa_tokens:
-            return (
-                f"SWA eviction insufficient: needed={swa_tokens}, available={available}"
-            )
         return None
 
     def swa_capacity_and_available(self, *, full_capacity, swa_capacity):
@@ -233,6 +284,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if (
             self.full_available_size() < num_tokens
             or self.swa_available_size() < num_tokens
+            or any(
+                band.available_size() < num_tokens
+                for band in self.window_allocators.values()
+            )
         ):
             tree_cache.evict_for_alloc(KVDemand.same_tokens(self, num_tokens))
 
@@ -276,15 +331,31 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert self._kvcache.full_to_swa_index_mapping is not None
         return self._kvcache.translate_loc_from_full_to_swa(kv_indices)
 
+    def translate_loc_from_full_to_window(self, name: str, kv_indices: torch.Tensor):
+        """Band ``name``'s rows for full ids ``kv_indices`` (0: none)."""
+        return self._kvcache.translate_loc_from_full_to_window(name, kv_indices)
+
+    def window_id_space(self, name: str) -> IdSpace:
+        """How a pool whose rows are band ``name``'s names a slot: the KV
+        pool's id space for the band, so every runner reading it shares one
+        key."""
+        return self._kvcache.id_spaces()[name]
+
     def id_spaces(self) -> Dict[str, IdSpace]:
-        """Full ids index the full sub-pool as they are; the window maps them."""
-        return {
+        """Full ids index the full sub-pool as they are; each window maps them."""
+        spaces = {
             IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, id(self))),
             IdSpaceKind.SLIDING_WINDOW: IdSpace(
                 key=(IdSpaceKind.SLIDING_WINDOW, id(self)),
                 write=self.translate_loc_from_full_to_swa,
             ),
         }
+        for name in self.window_allocators:
+            spaces[name] = IdSpace(
+                key=(name, id(self)),
+                write=functools.partial(self.translate_loc_from_full_to_window, name),
+            )
+        return spaces
 
     def translate_swa_indices_for_transfer(
         self, kv_indices: torch.Tensor
@@ -298,6 +369,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return None
         if need_size > self.swa_attn_allocator.available_size():
             return None
+        for band in self.window_allocators.values():
+            if need_size > band.available_size():
+                return None
 
         alloc_full_indices = self.full_attn_allocator.alloc(need_size)
         alloc_swa_indices = self.swa_attn_allocator.alloc(need_size)
@@ -305,6 +379,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert alloc_swa_indices is not None
 
         self.set_full_to_swa_mapping(alloc_full_indices, alloc_swa_indices)
+        for name, band in self.window_allocators.items():
+            band_indices = band.alloc(need_size)
+            assert band_indices is not None
+            self.set_full_to_window_mapping(name, alloc_full_indices, band_indices)
         return alloc_full_indices
 
     def new_pages_available(self, num_full_pages: int, num_swa_pages: int) -> bool:
@@ -500,9 +578,11 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
 
         # NOTE: the API is not idempotent.
-        # SWA first: it reads the mapping, and a cache action later in this group
-        # can re-point free_index at a different SWA slot.
+        # Windows first: they read their mappings, and a cache action later in
+        # this group can re-point free_index at a different window slot.
         self.free_swa(free_index)
+        for name in self.window_allocators:
+            self.free_window_segment(name, free_index, start_pos=0)
         self.free_full(free_index)
 
     def set_full_to_swa_mapping(
@@ -526,6 +606,53 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             # CUDA: index_fill_ passes the 0 as a kernel argument; mapping[idx] = 0
             # copies a host-resident scalar and blocks until the stream drains.
             self.full_to_swa_index_mapping.index_fill_(0, full_indices, 0)
+
+    def set_full_to_window_mapping(
+        self, name: str, full_indices: torch.Tensor, window_indices: torch.Tensor
+    ) -> None:
+        """Point full ids ``full_indices`` at band ``name``'s rows."""
+        if full_indices.numel() == 0:
+            return
+        assert full_indices.numel() == window_indices.numel()
+        self.full_to_window_index_mapping[name][full_indices.to(torch.int64)] = (
+            window_indices.to(torch.int64)
+        )
+
+    def clear_full_to_window_mapping(
+        self, name: str, full_indices: torch.Tensor
+    ) -> None:
+        """Unmap full ids ``full_indices`` from band ``name``."""
+        if full_indices.numel() == 0:
+            return
+        self.full_to_window_index_mapping[name].index_fill_(
+            0, full_indices.to(torch.int64), 0
+        )
+
+    def free_window_segment(
+        self, name: str, free_index: torch.Tensor, *, start_pos: int
+    ) -> None:
+        """Release window pool ``name``'s rows of a kv-row segment and unmap
+        them: the sliding-window pool's through free_swa_segment(), a band's
+        under the same contract (page size 1, so any start)."""
+        if name == BaseSWAKVPool.WINDOW_SUB_POOL:
+            self.free_swa_segment(free_index, start_pos=start_pos)
+            return
+        if free_index.numel() == 0:
+            return
+        window_indices = self.full_to_window_index_mapping[name][free_index]
+        expect(_SWA_PEER_MAPPED, window_indices > 0, msg="caller wants free_full")
+        self.clear_full_to_window_mapping(name, free_index)
+        # The band allocator's own free group defers the release.
+        self.window_allocators[name].free(window_indices)
+
+    def free_mapped_window_rows(self, name: str, free_index: torch.Tensor) -> None:
+        """Release band ``name``'s rows that ``free_index`` still maps to and
+        unmap every id: some may have moved to other ids already."""
+        if free_index.numel() == 0:
+            return
+        window_indices = self.full_to_window_index_mapping[name][free_index]
+        self.clear_full_to_window_mapping(name, free_index)
+        self.window_allocators[name].free(window_indices[window_indices > 0])
 
     def free_swa(self, free_index: torch.Tensor):
         """Release the SWA peers of an arbitrary slot set and clear their mapping.
@@ -648,6 +775,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.full_to_swa_index_mapping[free_index] == 0,
             msg="caller wants free",
         )
+        self._expect_window_peers_released(free_index, msg="caller wants free")
         self.full_attn_allocator.free(free_index)
         assert (
             self.full_attn_allocator.available_size() <= self.full_attn_allocator.size
@@ -656,9 +784,11 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def free_segment(self, free_index: torch.Tensor, *, start_pos: int):
         if free_index.numel() == 0:
             return
-        # SWA first, as in free(): it reads the mapping that a later cache
-        # action in this group may re-point.
+        # Windows first, as in free(): they read the mappings that a later
+        # cache action in this group may re-point.
         self.free_swa_segment(free_index, start_pos=start_pos)
+        for name in self.window_allocators:
+            self.free_window_segment(name, free_index, start_pos=start_pos)
         self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
 
     def free_full_segment(self, free_index: torch.Tensor, *, start_pos: int):
@@ -669,14 +799,22 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.full_to_swa_index_mapping[free_index] == 0,
             msg="caller wants free_segment",
         )
+        self._expect_window_peers_released(free_index, msg="caller wants free_segment")
         self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
+
+    def _expect_window_peers_released(self, free_index: torch.Tensor, *, msg: str):
+        # Checked at enqueue, as the SWA peer is.
+        for mapping in self.full_to_window_index_mapping.values():
+            expect(_SWA_PEER_RELEASED, mapping[free_index] == 0, msg=msg)
 
     def free_group_begin(self):
         super().free_group_begin()
         self.swa_free_group = []
         self.swa_page_ids_group = []
-        # No full-side pile here: the full allocator's own group defers those.
+        # No full-side or band pile here: their allocators' own groups defer those.
         self.full_attn_allocator.free_group_begin()
+        for band in self.window_allocators.values():
+            band.free_group_begin()
 
     def free_group_end(self):
         super().free_group_end()
@@ -689,6 +827,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             swa_free_group = self.swa_free_group
             self.swa_free_group = []
             self._release_swa(torch.cat(swa_free_group))
+        for band in self.window_allocators.values():
+            band.free_group_end()
         self.full_attn_allocator.free_group_end()
         assert (
             self.full_attn_allocator.available_size() <= self.full_attn_allocator.size
@@ -733,6 +873,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.full_attn_allocator.clear()
         # Note: the last item is -1, we don't clear it, see the comment in __init__
         self.full_to_swa_index_mapping[:-1].fill_(0)
+        for name, band in self.window_allocators.items():
+            band.clear()
+            self.full_to_window_index_mapping[name][:-1].fill_(0)
         self.free_group = None
         self.swa_free_group = []
         self.swa_page_ids_group = []

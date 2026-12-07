@@ -19,6 +19,11 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     SelectMixedAccept,
     SoftmaxTemp,
 )
+from sglang.kernels.ops.speculative.dspark.fused_sampling_accept import (
+    VocabSplit,
+    fused_sampling_accept,
+    warm_fused_sampling_accept,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
     BuildOutTokens,
@@ -65,12 +70,13 @@ from sglang.srt.speculative.spec_utils import (
     sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_hip, is_npu
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_is_hip = is_hip()
 
 # Draft proposal probs feeding rejection sampling; the data layer is the
 # in-kernel NaN-q guard in reject_sampling.py, so this is signal-only.
@@ -135,6 +141,7 @@ def candidate_request_length_bound(
 
 class TargetVerifyExecutor:
     _rejection_noise = None
+    num_fused_accepts = 0
 
     def __init__(
         self,
@@ -174,6 +181,11 @@ class TargetVerifyExecutor:
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
+        # The target model's fused sampling accept of small verifies on its vocabulary
+        # columns (one launch a rank, no exchanges between launches), or None. Built on
+        # every rank together, before the target's graphs are captured.
+        make = getattr(target_worker.model_runner.model, "make_shard_accept", None)
+        self.shard_accept = make() if make is not None else None
         # SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: side stream, its done event, and the
         # (k_all, v_all) it computed for the step's commit_hidden.
         self._commit_proj_stream: Optional[torch.cuda.Stream] = None
@@ -259,6 +271,77 @@ class TargetVerifyExecutor:
                 "accept (first step)."
             )
 
+    def warm_accept_kernels(
+        self,
+        *,
+        vocab: int,
+        draft_vocab: int,
+        draft_dtype: torch.dtype,
+        fused: bool,
+        vocab_split: Optional[VocabSplit] = None,
+        draft_on_split: bool = False,
+    ) -> None:
+        """At load, build every Triton variant of the eager accept's launches that
+        this server can take, so no step builds one once it serves: the accept
+        lengths, the out-token build and, with ``fused`` (the draft keeps whole step
+        logits), the fused sampling accept under fuses_sampling_accept's static
+        conditions, on ``vocab_split`` too (every TP rank calls this together), and
+        with ``draft_on_split`` for draft step logits on the split's columns."""
+        device = self.model_runner.device
+        FinalizeAcceptLens.execute(
+            correct_len=torch.zeros((1,), dtype=torch.int32, device=device),
+            cap_trim_lens=torch.zeros((1,), dtype=torch.int32, device=device),
+            prefix_lens=torch.zeros((1,), dtype=torch.int64, device=device),
+        )
+        BuildOutTokens.execute(
+            draft_tokens=torch.zeros((1, self.gamma), dtype=torch.int64, device=device),
+            correct_len=torch.zeros((1,), dtype=torch.int32, device=device),
+            bonus=torch.zeros((1,), dtype=torch.int64, device=device),
+            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            gamma=self.gamma,
+        )
+        if (
+            fused
+            and _is_hip
+            and not self._block_verification
+            and self._rejection_noise is None
+        ):
+            warm_fused_sampling_accept(
+                device=device,
+                vocab=vocab,
+                slots=self.gamma + 1,
+                draft_vocab=draft_vocab,
+                draft_dtype=draft_dtype,
+                simulated_correct_len=self._simulated_correct_len,
+                vocab_split=vocab_split,
+                draft_on_split=draft_on_split,
+            )
+            if vocab_split is not None and self.shard_accept is not None:
+                self.shard_accept.warm(
+                    slots=self.gamma + 1,
+                    draft_vocab=draft_vocab,
+                    draft_dtype=draft_dtype,
+                    simulated_correct_len=self._simulated_correct_len,
+                )
+
+    def fuses_sampling_accept(
+        self, *, draft_block: DraftBlockResult, sampling_info, layout
+    ) -> bool:
+        """On HIP, an all-sampled static step without top-k / min-p accepts with
+        fused_sampling_accept (its simulated bonus too); chosen by step facts only."""
+        facts = sampling_info.facts
+        return (
+            _is_hip
+            and layout is None
+            and not self._block_verification
+            and self._rejection_noise is None
+            and not draft_block.greedy_draft
+            and draft_block.vocab_shard is None
+            and not facts.any_greedy
+            and not facts.need_top_k
+            and not facts.need_min_p
+        )
+
     def accept_and_finalize(
         self,
         *,
@@ -273,16 +356,67 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        grammar_mask: Optional[torch.Tensor] = None,
+        vocab_split: Optional[VocabSplit] = None,
     ) -> ChainAccept:
         """Produce the per-request accept outcome after target verify.
 
         Folded path: the accept/finalize/out-token kernels already ran inside
         the target-verify cuda graph (DsparkVerifyEpilogue); read its buffers.
         Eager path: run them here. Both apply the SGLANG_SIMULATE_ACC_LEN
-        override drawn by begin_simulated_step.
+        override drawn by begin_simulated_step. ``grammar_mask``: the step's
+        verify bitmask, not yet applied; only a fused accept takes one.
+        ``vocab_split``: target_logits are this rank's vocabulary columns; only a
+        fused accept takes them (the target model's ``shard_accept`` up to its rows).
         """
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
+
+        if self.fuses_sampling_accept(
+            draft_block=draft_block, sampling_info=sampling_info, layout=layout
+        ):
+            simulated = simulate_bonus_sampling_info is not None
+            kw = dict(
+                candidates=verify_ids_2d,
+                target_logits=target_logits,
+                temperatures=sampling_info.temperatures,
+                top_ps=(
+                    sampling_info.top_ps if sampling_info.facts.need_top_p else None
+                ),
+                draft_logits=draft_block.corrected_logits,
+                draft_temperatures=draft_block.temperatures,
+                grammar_mask=grammar_mask,
+                simulated_correct_len=(
+                    self._simulated_correct_len if simulated else None
+                ),
+            )
+            if (
+                vocab_split is not None
+                and self.shard_accept is not None
+                and target_logits.shape[0] <= self.shard_accept.ROWS
+            ):
+                correct_len, bonus, cap_trim_lens = self.shard_accept(**kw)
+            else:
+                correct_len, bonus, cap_trim_lens = fused_sampling_accept(
+                    **kw, vocab_split=vocab_split
+                )
+            self.num_fused_accepts += 1
+            if self.num_fused_accepts == 1:
+                logger.info("DSpark sampling accept fused (first step).")
+            # The bonus is final (the simulated row's with a simulated length).
+            return build_chain_accept(
+                correct_len=correct_len,
+                bonus=bonus,
+                cap_trim_lens=cap_trim_lens,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                gamma=self.gamma,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                tp_sync=self._tp_sync,
+                sync_site=SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
+                simulated_correct_len=self._simulated_correct_len,
+            )
+        assert grammar_mask is None and vocab_split is None
 
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,

@@ -981,7 +981,8 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
     return batch_next_token_ids, filtered_probs
 
 
-@torch.compile(dynamic=True, disable=is_npu())
+# Eager on ROCm: compiled, the user Triton hash kernel's output never reaches the noise (it samples argmax).
+@torch.compile(dynamic=True, disable=is_npu() or is_hip())
 def multinomial_with_seed(
     logprobs: torch.Tensor, seed: torch.Tensor, positions: torch.Tensor
 ) -> torch.Tensor:
@@ -1053,6 +1054,38 @@ def sampling_from_probs_torch(
         )
     batch_next_token_ids = sampled_index.view(-1).to(torch.int32)
     return batch_next_token_ids
+
+
+def warm_torch_sampling(vocab_size: int, device: torch.device) -> None:
+    """Load the device code of the torch sampling path before serving: its sort or
+    top-k, cumulative sums and multinomial load their kernels lazily on first use
+    (ROCm unpacks them through comgr), at one row and again at two or more. Runs
+    them at 1 and 2 rows, with and without a top-k bound, on uniform probabilities;
+    the random number state is restored, so serving draws as without this."""
+    cpu_state = torch.get_rng_state()
+    device_state = torch.cuda.get_rng_state(device)
+    try:
+        for rows in (1, 2):
+            probs = torch.full((rows, vocab_size), 1.0 / vocab_size, device=device)
+            top_ps = torch.full((rows,), 0.99, device=device)
+            min_ps = torch.zeros(rows, device=device)
+            positions = torch.zeros(rows, dtype=torch.int64, device=device)
+            for k in (vocab_size, 20):
+                top_k_top_p_min_p_sampling_from_probs_torch(
+                    probs,
+                    torch.full((rows,), k, dtype=torch.int32, device=device),
+                    top_ps,
+                    min_ps,
+                    False,
+                    None,
+                    positions,
+                    max_top_k=None if k == vocab_size else k,
+                )
+            sampling_from_probs_torch(probs)
+        torch.cuda.synchronize(device)
+    finally:
+        torch.set_rng_state(cpu_state)
+        torch.cuda.set_rng_state(device_state, device)
 
 
 def top_p_normalize_probs_torch(

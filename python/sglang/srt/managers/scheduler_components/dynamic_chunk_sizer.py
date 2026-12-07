@@ -17,7 +17,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.common import lock_matched_prefix, release_kv_cache
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -181,7 +181,7 @@ class DynamicChunkSizer:
             # Walk the same match -> lock -> alloc lifecycle as a scheduled
             # request so release_kv_cache can release it symmetrically.
             req.init_next_round_input(self.tree_cache)
-            req.lock = self.tree_cache.lock(req.last_node)
+            lock_matched_prefix(req, self.tree_cache)
             req.extend_end = len(req.full_untruncated_fill_ids)
 
             # Prepare batch

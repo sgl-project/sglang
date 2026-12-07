@@ -51,6 +51,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertResult,
     MatchPrefixParams,
     MatchResult,
+    TailKind,
     TreeLock,
     evictable_by_sub_pool,
 )
@@ -622,7 +623,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.tree_core.set_host_memory_buffer_only()
             swa = self.component_of(TREE_WINDOW)
             further_windows = tuple(
-                self.components[ct] for ct in self.window_slots()[1:]
+                self.components[ct] for ct in self.host_window_slots()[1:]
             )
             validate_buffer_only_stack(
                 sidecar_pool_specs=self.sidecar_pool_specs,
@@ -1544,7 +1545,14 @@ class UnifiedRadixCache(BasePrefixCache):
         if is_virtual_node(node_id):
             return None
         result = self.inc_lock_ref(node_id, skip_lock_components)
-        return TreeLock(node_id, result.to_dec_params())
+        return TreeLock(
+            node_id,
+            result.to_dec_params(),
+            window_live_lengths={
+                self.window_sub_pool_of_slot(slot): live
+                for slot, live in result.window_live_lengths.items()
+            },
+        )
 
     def unlock(self, lock: Optional[TreeLock]) -> None:
         if lock is None:
@@ -1690,7 +1698,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if is_finished:
             self._release_request_mamba(req)
 
-    def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
+    def _checkpoint_into_tree(
+        self, req: Req, *, up_to: int, chunk_end: bool = False
+    ) -> None:
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
@@ -1713,6 +1723,13 @@ class UnifiedRadixCache(BasePrefixCache):
             priority=req.priority or 0,
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
+            tail_kind=(
+                TailKind.REQUEST_END
+                if is_finished
+                else TailKind.CHUNK_END
+                if chunk_end
+                else TailKind.ORDINARY
+            ),
         )
         effective_cache_len = len(token_ids)
         for comp in self._components_tuple:
@@ -1855,6 +1872,9 @@ class UnifiedRadixCache(BasePrefixCache):
             ),
         )
 
+        if req.lock is not None and req.lock.window_live_lengths:
+            req.kv.set_window_floors(len(new_indices), req.lock.window_live_lengths)
+
         # Update req fields
         req.kv.protect_prefix(len(new_indices))
         req.last_node = new_last_node
@@ -1874,7 +1894,7 @@ class UnifiedRadixCache(BasePrefixCache):
             and effective_cache_len < len(token_ids)
         ):
             # No later checkpoint picks up what the branch cut off a finished request.
-            self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
+            self._checkpoint_into_tree(req, up_to=up_to, chunk_end=chunk_end)
             return
 
         if self.enable_session_radix_cache and is_finished:
@@ -1893,7 +1913,7 @@ class UnifiedRadixCache(BasePrefixCache):
             and effective_cache_len < len(token_ids)
             and up_to >= len(req.origin_input_ids)
         ):
-            self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+            self.checkpoint_into_tree(req, up_to=up_to, chunk_end=chunk_end)
 
     @rank_consensus(same_params=["req.rid"])
     def advance_unpublished_req(self, req: Req) -> None:
@@ -2029,7 +2049,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.supports_swa()
                 and {
                     PoolName.KV,
-                    *(self.components[ct].pool_name for ct in self.window_slots()),
+                    *(self.components[ct].pool_name for ct in self.host_window_slots()),
                 }
                 <= self.host_pool_group.entry_map.keys()
             )
@@ -2082,7 +2102,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         component_transfers: dict[ComponentType, list[PoolTransfer]] = {}
         for component in self._components_tuple:
-            if component.slot.family != TREE_WINDOW:
+            if component.slot.family != TREE_WINDOW or component.pool_name is None:
                 continue
             window_start = max(0, num_tokens - component.slot.window)
             window_start = window_start // self.page_size * self.page_size
@@ -2603,7 +2623,7 @@ class UnifiedRadixCache(BasePrefixCache):
         windows = {
             component.pool_name: component
             for component in self._components_tuple
-            if component.slot.family == TREE_WINDOW
+            if component.slot.family == TREE_WINDOW and component.pool_name is not None
         }
         for transfer in transfers or ():
             component = windows.get(transfer.name)
@@ -4964,6 +4984,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def window_slots(self) -> tuple[ComponentType, ...]:
         return self._window_slots
+
+    def host_window_slots(self) -> tuple[ComponentType, ...]:
+        """The window slots HiCache keeps host copies of, the first first."""
+        return tuple(
+            ct for ct in self._window_slots if self.components[ct].pool_name is not None
+        )
 
     def _window_sub_pools_by_slot(self) -> dict[ComponentType, str]:
         """Each window slot's sub-pool, as the storage names it."""

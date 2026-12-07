@@ -15,7 +15,10 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
     recommended_max_tokens,
 )
-from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
+from sglang.srt.distributed.device_communicators.vocab_gather import (
+    NcclVocabGather,
+    make_vocab_gather,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
@@ -33,7 +36,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_hip, is_npu
 from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
 
 if TYPE_CHECKING:
@@ -208,6 +211,10 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
 class VanillaMarkov(BaseDSparkMarkovHead):
     # This rank's lm_head vocab rows of markov_w2; None biases the whole vocab.
     _w2_rows: Optional[slice] = None
+    # This rank's lm_head vocab slice for the walk of batches above
+    # SHARDED_WALK_MIN_BS - 1 requests, whose steps exchange per-block candidates;
+    # None walks the whole vocab at every batch size.
+    batch_shard: Optional[VocabShard] = None
 
     def __init__(self, *, vocab_size: int, markov_rank: int) -> None:
         super().__init__()
@@ -256,6 +263,35 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         if group.rank_in_group == 0:
             logger.info(f"DSpark markov_w2 vocab gather: {type(gather).__name__}")
         self.vocab_shard = VocabShard(start=start, width=end - start, gather=gather)
+
+    def configure_batch_shard(self, *, lm_head: nn.Module) -> None:
+        """The vocab slice the walk of larger batches runs on: lm_head's TP shard,
+        when its shards split the markov vocab evenly with no padding."""
+        tp_size = int(lm_head.tp_size)
+        width = int(lm_head.num_embeddings_per_partition)
+        if (
+            tp_size <= 1
+            or getattr(lm_head, "use_attn_tp_group", False)
+            or int(lm_head.org_vocab_size) != self.vocab_size
+            or width * tp_size != self.vocab_size
+            or width % 1024 != 0
+        ):
+            return
+        group = get_parallel().tp_group
+        if group.world_size != tp_size:
+            return
+        start = int(lm_head.shard_indices.org_vocab_start_index)
+        self.batch_shard = VocabShard(
+            start=start, width=width, gather=NcclVocabGather(group)
+        )
+
+    def batch_shard_bias(self, prev_tokens: torch.Tensor) -> torch.Tensor:
+        """The step bias on ``batch_shard``'s columns: those columns of the
+        whole-vocab bias, which a GEMV of this rank's markov_w2 rows alone does not
+        reproduce bit for bit at every batch size."""
+        shard = self.batch_shard
+        latent = self.get_prev_embeddings(prev_tokens)
+        return self.project_bias(latent)[:, shard.start : shard.start + shard.width]
 
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
@@ -618,6 +654,12 @@ class DSparkDraftMixin:
             self.embed_tokens = embed_tokens
         self.lm_head = lm_head
         if (
+            is_hip()
+            and type(self.markov_head) is VanillaMarkov
+            and not self.supports_vocab_parallel_draft_logits
+        ):
+            self.markov_head.configure_batch_shard(lm_head=lm_head)
+        if (
             not self.supports_vocab_parallel_draft_logits
             or int(getattr(lm_head, "tp_size", 1)) <= 1
         ):
@@ -673,6 +715,16 @@ class DSparkDraftMixin:
             )
         base_logits = gather_and_crop_vocab(local_logits, self.lm_head)
         return base_logits, confidence_features
+
+    def compute_base_logits_on_shard(
+        self, hidden: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``compute_base_logits`` left on this rank's lm_head vocab shard (the
+        markov head's ``batch_shard``), not gathered."""
+        confidence_features = hidden
+        if self.logits_mup_width_multiplier:
+            hidden = hidden / self.logits_mup_width_multiplier
+        return project_through_lm_head(hidden, self.lm_head), confidence_features
 
     def compute_confidence(
         self,

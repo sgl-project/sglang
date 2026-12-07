@@ -88,7 +88,9 @@ def _fused_experts_mxfp4_w4a16(
     topk_ids: torch.Tensor,
     quant_info: TritonMoeQuantInfo,
     config: MoeRunnerConfig,
-) -> torch.Tensor:
+    *,
+    no_combine_rows: bool = False,
+):
     from sglang.kernels.ops.moe.mxfp4_w4a16_moe_rocm import fused_experts_mxfp4_w4a16
 
     if quant_info.b13 is not None or quant_info.b2 is not None:
@@ -108,6 +110,7 @@ def _fused_experts_mxfp4_w4a16(
         activation=config.activation,
         is_gated=config.is_gated,
         no_combine=config.no_combine,
+        no_combine_rows=no_combine_rows,
     )
 
 
@@ -270,7 +273,11 @@ def fused_experts_none_to_triton(
             topk_ids,
             quant_info,
             runner_config,
+            no_combine_rows=runner_config.no_combine_rows,
         )
+        if runner_config.no_combine_rows:
+            rows, route_index = output
+            return StandardCombineInput(hidden_states=rows, route_index=route_index)
     else:
         if quant_info.use_mxfp8 and is_cuda():
             raise NotImplementedError(

@@ -8,6 +8,7 @@ windows."""
 from __future__ import annotations
 
 import functools
+from typing import NamedTuple
 
 import torch
 import triton
@@ -44,20 +45,42 @@ def is_minimax_m31_dspark_draft(hf_config) -> bool:
     )
 
 
+class FusedKVWriteTarget(NamedTuple):
+    """`TritonAttnBackend.fused_kv_write_target`: FP8 [num_slots, kv_dim] K/V views, the
+    write ids, the float32 [1] scales K/V are divided by, whether Q goes in as FP8, and
+    whether the attention call also takes the step's K/V."""
+
+    k_cache: torch.Tensor
+    v_cache: torch.Tensor
+    cache_loc: torch.Tensor
+    k_scale: torch.Tensor
+    v_scale: torch.Tensor
+    quantize_q: bool
+    needs_kv: bool
+
+
 def init_m31_draft(backend, hf_config) -> None:
     """The ROCm state of TritonAttnBackend.__init__; reads backend.sliding_window_size."""
     from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
 
     m31_draft = is_minimax_m31_dspark_draft(hf_config)
-    # The sliding-window path is validated only on the M3.1 draft (window 4095).
+    # The non-causal sliding-window path is validated only on the M3.1 draft
+    # (window 4095); the causal one on Ergo's target verify (window 511).
     backend.verify_shared_kv_fwd = torch.compiler.disable(
-        functools.partial(verify_shared_kv_fwd, allow_sliding_window=m31_draft)
+        functools.partial(
+            verify_shared_kv_fwd,
+            allow_sliding_window=m31_draft,
+            allow_causal_window=hf_config.architectures[0] == "ErgoForCausalLM",
+        )
     )
     backend.is_gfx950_m31_draft = is_gfx95_supported() and m31_draft
-    # The M3.1 draft windows every layer and reads only window_kv_indices; its
+    # A DSpark draft that windows every layer reads only window_kv_indices; its
     # target-verify steps skip packing the full-context index stream.
     backend.verify_reads_window_kv_only = (
-        backend.is_gfx950_m31_draft
+        (
+            backend.is_gfx950_m31_draft
+            or (is_dspark_draft(hf_config) and not m31_draft)
+        )
         and backend.sliding_window_size is not None
         and backend.sliding_window_size > 0
         and _windows_every_layer(hf_config)
@@ -512,7 +535,7 @@ def takes_draft_block(
     backend, layer, rel_bias, score_mod, sinks, logits_soft_cap, sliding_window_size
 ):
     """Whether forward_extend runs this DSpark draft block (at most
-    REL_VERIFY_MAX_EXTEND tokens, full or block-anchored windows) on the split-KV
+    REL_VERIFY_MAX_EXTEND tokens, full or sliding-window layers) on the split-KV
     verify kernel instead of the extend kernel's serial walk over the prefix."""
     return (
         backend.is_hip_dspark_draft
@@ -523,15 +546,56 @@ def takes_draft_block(
         and backend.forward_metadata.custom_mask is None
         and backend.dllm_attention is None
         and layer.k_scale is None
-        and sliding_window_size < 0
         and not (layer.xai_temperature_len and layer.xai_temperature_len > 0)
         and layer.qk_head_dim == layer.v_head_dim
         and backend.forward_metadata.max_extend_len <= rel_verify_max_extend()
     )
 
 
-def forward_draft_block(backend, q, k, v, o, lse, layer, kv_indptr, kv_indices, causal):
-    """A DSpark draft block on the split-KV verify kernel, with a zero-extent bias."""
+# Above this many requests a causal sliding-window draft block runs on the
+# grouped-head verify kernel; up to it, on the split-KV verify kernel.
+_DRAFT_GROUPED_MIN_REQS = 9
+
+
+def forward_draft_block(
+    backend, q, k, v, o, lse, layer, kv_indptr, kv_indices, window, causal
+):
+    """A DSpark draft block: from _DRAFT_GROUPED_MIN_REQS requests a causal
+    sliding-window block runs on the grouped-head verify kernel (all query heads of
+    a KV head stream the window once); any other block on the split-KV verify
+    kernel with a zero-extent bias."""
+    qo_indptr = backend.forward_metadata.qo_indptr
+    if (
+        causal
+        and window > 0
+        and lse is None
+        and qo_indptr.shape[0] - 1 >= _DRAFT_GROUPED_MIN_REQS
+    ):
+        from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
+
+        ran = verify_shared_kv_fwd(
+            q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+            k.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+            v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+            o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+            backend.kv_layers.read(layer.layer_id).key(),
+            backend.kv_layers.read(layer.layer_id).value(),
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            None,
+            True,
+            None,
+            backend.forward_metadata.max_extend_len,
+            None,
+            None,
+            layer.scaling,
+            sliding_window_size=window,
+            max_bs=backend.req_to_token_pool.size,
+            allow_causal_window=True,
+        )
+        assert ran, "grouped-head kernel refused a causal window draft block"
+        return
     forward_rel_extend(
         backend,
         q,
@@ -543,7 +607,7 @@ def forward_draft_block(backend, q, k, v, o, lse, layer, kv_indptr, kv_indices, 
         layer,
         kv_indptr,
         kv_indices,
-        -1,
+        window,
         causal,
     )
 

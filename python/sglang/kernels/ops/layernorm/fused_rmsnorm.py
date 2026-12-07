@@ -325,6 +325,7 @@ def _to_fp8_e4m3_satfinite(x):
 )
 def _fused_qk_rmsnorm_rope_kv_kernel(
     q_out_ptr,
+    k_out_ptr,
     k_cache_ptr,
     v_cache_ptr,
     qkv_ptr,
@@ -347,7 +348,9 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
     head_dim: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     APPLY_ROPE: tl.constexpr,
+    ROPE_IN_BF16: tl.constexpr,
     QUANTIZE_Q: tl.constexpr,
+    STORE_K: tl.constexpr,
 ):
     pid = tl.program_id(axis=0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_SIZE)
@@ -390,6 +393,7 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
     inv_k = tl.div_rn(1.0, tl.load(k_scale_ptr))
     loc = tl.load(cache_loc_ptr + token).to(tl.int64)
     q_dst = q_out_ptr + row * head_dim
+    k_out_dst = k_out_ptr + row * head_dim
     k_dst = k_cache_ptr + loc * k_cache_row_stride + head * head_dim
     if APPLY_ROPE:
         HALF: tl.constexpr = BLOCK_SIZE // 2
@@ -410,8 +414,20 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
         pos = tl.load(positions_ptr + token).to(tl.int64)
         cos = tl.load(cos_sin_ptr + pos * head_dim + pair)
         sin = tl.load(cos_sin_ptr + pos * head_dim + HALF + pair)
-        rx = tl.fma(x, cos, -mul_rn_f32(y, sin)).to(tl.bfloat16)
-        ry = tl.fma(y, cos, mul_rn_f32(x, sin)).to(tl.bfloat16)
+        if ROPE_IN_BF16:
+            # sgl_kernel's rotary_embedding (ROCm): a bf16 table, and every product
+            # and sum rounded to bf16.
+            cos = cos.to(tl.bfloat16).to(tl.float32)
+            sin = sin.to(tl.bfloat16).to(tl.float32)
+            xc = (x * cos).to(tl.bfloat16).to(tl.float32)
+            xs = (x * sin).to(tl.bfloat16).to(tl.float32)
+            yc = (y * cos).to(tl.bfloat16).to(tl.float32)
+            ys = (y * sin).to(tl.bfloat16).to(tl.float32)
+            rx = (xc - ys).to(tl.bfloat16)
+            ry = (yc + xs).to(tl.bfloat16)
+        else:
+            rx = tl.fma(x, cos, -mul_rn_f32(y, sin)).to(tl.bfloat16)
+            ry = tl.fma(y, cos, mul_rn_f32(x, sin)).to(tl.bfloat16)
         if QUANTIZE_Q:
             qx = _to_fp8_e4m3_satfinite(rx.to(tl.float32))
             qy = _to_fp8_e4m3_satfinite(ry.to(tl.float32))
@@ -424,6 +440,9 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
         ky = _to_fp8_e4m3_satfinite(ry.to(tl.float32) * inv_k)
         tl.store(k_dst + 2 * pair, kx, mask=is_k)
         tl.store(k_dst + 2 * pair + 1, ky, mask=is_k)
+        if STORE_K:
+            tl.store(k_out_dst + 2 * pair, rx, mask=is_k)
+            tl.store(k_out_dst + 2 * pair + 1, ry, mask=is_k)
     else:
         qw_ = tl.load(q_weight_ptr + offsets, mask=mask, other=0.0)
         kw_ = tl.load(k_weight_ptr + offsets, mask=mask, other=0.0)
@@ -436,6 +455,8 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
         tl.store(q_dst + offsets, q_val, mask=mask & is_q)
         k_val = _to_fp8_e4m3_satfinite(normed.to(tl.float32) * inv_k)
         tl.store(k_dst + offsets, k_val, mask=mask & is_k)
+        if STORE_K:
+            tl.store(k_out_dst + offsets, normed, mask=mask & is_k)
 
 
 def fused_qk_rmsnorm_rope_kv_from_qkv(
@@ -455,17 +476,21 @@ def fused_qk_rmsnorm_rope_kv_from_qkv(
     positions=None,
     cos_sin_cache=None,
     quantize_q=True,
+    return_k=False,
 ):
     """`fused_qk_rmsnorm_from_qkv`, then (when `cos_sin_cache` is given) the
     interleaved (GPT-J) RoPE of `apply_rope_with_cos_sin_cache_inplace(...,
-    is_neox=False)` with rotary_dim == head_dim, then `fused_fp8_qkv_kv_cache`,
+    is_neox=False)` (on ROCm, sgl_kernel's `rotary_embedding` over the table cast
+    to bf16) with rotary_dim == head_dim, then `fused_fp8_qkv_kv_cache`,
     in one launch, with bit-identical results.
 
     `qkv` is [num_tokens, q_size + 2 * k_size] (q, then k, then v columns; unit
     column stride). K and V are stored as FP8 E4M3 at `k_cache[cache_loc[t]]` /
     `v_cache[cache_loc[t]]` ([num_slots, k_size] views, unit column stride),
     divided by the float32 [1] `k_scale` / `v_scale`. Returns q [num_tokens,
-    q_size]: FP8 E4M3 (scale 1) when `quantize_q`, else in `qkv`'s dtype."""
+    q_size]: FP8 E4M3 (scale 1) when `quantize_q`, else in `qkv`'s dtype; with
+    `return_k`, (q, k) where k [num_tokens, k_size] is the normed (and rotated) K
+    in `qkv`'s dtype, as stored before the FP8 cast."""
     assert qkv.dim() == 2 and qkv.stride(1) == 1
     assert qkv.dtype in (torch.bfloat16, torch.float16)
     assert q_size % head_dim == 0 and k_size % head_dim == 0
@@ -494,8 +519,13 @@ def fused_qk_rmsnorm_rope_kv_from_qkv(
         dtype=torch.float8_e4m3fn if quantize_q else qkv.dtype,
         device=qkv.device,
     )
+    k_out = (
+        torch.empty((num_tokens, k_size), dtype=qkv.dtype, device=qkv.device)
+        if return_k
+        else q_out
+    )
     if num_tokens == 0:
-        return q_out
+        return (q_out, k_out) if return_k else q_out
     num_q_heads = q_size // head_dim
     num_k_heads = k_size // head_dim
     max_warps = 16 if _is_hip else 32
@@ -510,6 +540,7 @@ def fused_qk_rmsnorm_rope_kv_from_qkv(
     num_kv_rows = num_tokens * num_k_heads
     _fused_qk_rmsnorm_rope_kv_kernel[(num_q_rows + 2 * num_kv_rows,)](
         q_out,
+        k_out,
         k_cache,
         v_cache,
         qkv,
@@ -531,7 +562,9 @@ def fused_qk_rmsnorm_rope_kv_from_qkv(
         eps=eps,
         head_dim=head_dim,
         APPLY_ROPE=apply_rope,
+        ROPE_IN_BF16=_is_hip,
         QUANTIZE_Q=quantize_q,
+        STORE_K=return_k,
         **config,
     )
-    return q_out
+    return (q_out, k_out) if return_k else q_out

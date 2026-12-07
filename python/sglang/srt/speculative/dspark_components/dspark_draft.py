@@ -56,6 +56,9 @@ class DraftBlockResult(msgspec.Struct, frozen=True):
     vocab_shard: Optional[VocabShard] = None
     # The noise the block was drafted with; the sharded accept draws from it too.
     noise: Optional[DraftNoise] = None
+    # Set when corrected_logits hold this rank's lm_head vocab columns for the split
+    # sampling accept; any other accept reads them gathered whole.
+    logits_shard: Optional[VocabShard] = None
 
 
 class DraftForwardResult(msgspec.Struct, frozen=True):
@@ -349,6 +352,85 @@ def draft_markov_block(
     return torch.stack(draft_tokens, dim=1), logits_out
 
 
+# Batches of this many requests or more walk on the markov head's batch_shard;
+# smaller ones walk the whole vocab.
+SHARDED_WALK_MIN_BS = 9
+
+
+def draft_markov_block_on_shard(
+    *,
+    markov_head,
+    local_logits: torch.Tensor,
+    anchor_tokens: torch.Tensor,
+    step_temperatures: torch.Tensor,
+    noise: DraftNoise,
+    tp_sync: SpecTpSync,
+    logits_out: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """``draft_markov_block`` on the markov head's ``batch_shard``: ``local_logits``
+    [bs, gamma, shard width] are this rank's base logits; each step biases and
+    samples the rank's columns and exchanges per-block candidates, which picks the
+    whole-vocab walk's token. The step logits are then gathered whole into
+    ``logits_out`` [bs, gamma, vocab], or kept on the shard in a ``logits_out``
+    [bs, gamma, shard width]; None (a greedy draft) keeps none."""
+    shard = markov_head.batch_shard
+    bs, gamma, width = local_logits.shape
+    step_dtype = markov_head.step_logits_dtype(local_logits.dtype)
+    if logits_out is None or logits_out.shape[-1] == width:
+        local_out = logits_out
+    else:
+        local_out = torch.empty(
+            (bs, gamma, width), dtype=step_dtype, device=local_logits.device
+        )
+    prev_tokens = anchor_tokens.long()
+    draft_tokens = []
+    for step in range(gamma):
+        prev_tokens = MarkovSampleStep.execute(
+            base_logits=local_logits[:, step],
+            bias=markov_head.batch_shard_bias(prev_tokens),
+            temperatures=step_temperatures,
+            key=noise.key,
+            offset=noise.offset,
+            step=step,
+            step_dtype=step_dtype,
+            logits_out=None if local_out is None else local_out[:, step],
+            has_sampled_rows=None if local_out is not None else False,
+            vocab_start=shard.start,
+            gather=shard.gather.gather_stacked,
+        )
+        prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
+        draft_tokens.append(prev_tokens)
+    if local_out is None:
+        return torch.stack(draft_tokens, dim=1)
+    if local_out is not logits_out:
+        gather_shard_columns(shard, local_out, logits_out)
+    noise.offset.add_(1)
+    return torch.stack(draft_tokens, dim=1)
+
+
+def gather_shard_columns(
+    shard: VocabShard, local: torch.Tensor, out: torch.Tensor
+) -> None:
+    """``out`` [..., world x width] = every rank's ``local`` [..., width] side by
+    side, in rank order."""
+    group = shard.gather.group
+    world, width = group.world_size, local.shape[-1]
+    rows = local.numel() // width
+    stacked = torch.empty((world * rows, width), dtype=local.dtype, device=local.device)
+    group.all_gather_into_tensor(stacked, local.reshape(rows, width))
+    out.view(rows, world, width).copy_(stacked.view(world, rows, width).transpose(0, 1))
+
+
+def gather_draft_logits_whole(draft_block: DraftBlockResult) -> DraftBlockResult:
+    """``draft_block`` with step logits kept on the vocab shard gathered whole."""
+    local = draft_block.corrected_logits
+    bs, gamma, width = local.shape
+    shard = draft_block.logits_shard
+    whole = local.new_empty((bs, gamma, width * shard.gather.group.world_size))
+    gather_shard_columns(shard, local, whole)
+    return msgspec.structs.replace(draft_block, corrected_logits=whole, logits_shard=None)
+
+
 def sample_draft_block(
     *,
     base_logits: torch.Tensor,
@@ -505,10 +587,19 @@ class DraftBlockProposer:
             and fwd.can_run_graph
         ):
             folded = True
+            # The graph of the padded batch size ran the proposal.
+            capture_bs = self.draft_model_runner.decode_cuda_graph_runner.capture_bs
+            logits_shard = draft_sampler.logits_shard_for(
+                capture_bs[bisect.bisect_left(capture_bs, bs)]
+            )
             draft_block = DraftBlockResult(
                 draft_tokens=draft_sampler.out[: bs * self.gamma].view(bs, self.gamma),
                 corrected_logits=(
-                    None if self._greedy_draft else draft_sampler.step_logits[:bs]
+                    None
+                    if self._greedy_draft
+                    else draft_sampler.step_logits_shard[:bs]
+                    if logits_shard is not None
+                    else draft_sampler.step_logits_rows(bs)
                 ),
                 greedy_mask=draft_sampler.params.greedy_mask[:bs],
                 temperatures=draft_sampler.params.temperatures[:bs],
@@ -519,6 +610,7 @@ class DraftBlockProposer:
                     else None
                 ),
                 noise=self._noise if self._sharded_accept else None,
+                logits_shard=logits_shard,
             )
             if draft_sampler.acceptance_features_out is not None:
                 confidence = draft_sampler.confidence_out[:bs]
@@ -636,6 +728,16 @@ class DraftBlockProposer:
             draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
         draft_positions = positions_2d[:, :query_token_num].reshape(-1)
         draft_cache_loc = verify_cache_loc_2d[:, :query_token_num].reshape(-1)
+        # The target window band the draft pool follows (None: a full-length
+        # pool); the pool exists only once the worker has allocated it.
+        band = self.draft_model_runner.token_to_kv_pool.follows_target_window
+        if band is not None:
+            # Each request's first position with draft KV in the band, from its
+            # prefix match; the draft window starts no earlier.
+            self._draft_block_spec_info.window_floors = torch.tensor(
+                [req.kv.window_floors[band] for req in batch.reqs],
+                dtype=prefix_lens.dtype,
+            ).to(prefix_lens.device, non_blocking=True)
 
         draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(
             self.draft_model, "forward_embed"

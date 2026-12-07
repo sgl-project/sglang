@@ -901,6 +901,13 @@ def _decode_grouped_att_m_fwd(
         # https://github.com/triton-lang/triton/blob/main/third_party/amd/backend/compiler.py
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
         num_stages = 1
+        if not has_mla and Lk == 128 and Lv == 128:
+            # Long-context GQA decode is bound by the bytes in flight: one 32-key
+            # tile per block without pipelining reaches ~1.8 TB/s on MI355X. A
+            # 64-key tile, two stages and two waves per EU reach ~4.7 TB/s.
+            BLOCK = 64
+            num_stages = 2
+            extra_kargs["waves_per_eu"] = 2
 
     if tune_mla:
         # num_warps reorders the fp32 accumulation, so whoever declined the batch-wide
@@ -1199,9 +1206,7 @@ def _decode_softmax_reducev_fwd(
         GateSink=gate_sinks,
         stride_gate_b=gate.stride(0) if gate is not None else 0,
         stride_sink_b=gate_sinks.stride(0) if gate_sinks is not None else 0,
-        TREE_MERGE=_is_hip
-        and (lse_out is not None or gate is not None)
-        and splits_p2 * BLOCK_DV <= STAGE2_TREE_MAX_ELEMENTS,
+        TREE_MERGE=_is_hip and splits_p2 * BLOCK_DV <= STAGE2_TREE_MAX_ELEMENTS,
         SPLITS_P2=splits_p2,
         num_warps=4,
         num_stages=2,

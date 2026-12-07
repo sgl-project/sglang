@@ -56,6 +56,10 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`IterationIds.write_ids`).
     iteration_ids: Optional[IterationIds] = None
     iteration_cols: Optional[Cols] = None
+    # A draft runner whose KV follows a target window band: each request's
+    # first position with draft KV in the band (a prefix hit may keep less
+    # than the window); its window rail starts no earlier.
+    window_floors: Optional[torch.Tensor] = None
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)

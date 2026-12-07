@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     EvictResult,
     MatchPrefixParams,
     MatchResult,
+    window_sub_pool_of,
     zero_match_result,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
@@ -84,15 +85,56 @@ def page_align_floor(length: int, page_size: int) -> int:
     return (length // page_size) * page_size
 
 
+def free_kv_row(
+    allocator: BaseTokenToKVPoolAllocator,
+    row: torch.Tensor,
+    kv: Any,
+    ranges: list[tuple[int, int]],
+    *,
+    page_size: int,
+) -> None:
+    """Give back ascending, disjoint, half-open position ranges of the ``kv``
+    record's ``row``: each window by its own cursor, the full side once."""
+    from sglang.srt.mem_cache.kv.advance import coalesce_ranges
+
+    window = window_sub_pool_of(allocator)
+    free_kv_row_segments(
+        allocator,
+        [(row[start:end], start) for start, end in coalesce_ranges(ranges)],
+        window_evicted_seqlen=kv.get_evicted_seqlen(window),
+        window_dead_lo=kv.window_dead_lo(page_size),
+        band_evicted_seqlens={
+            name: kv.get_evicted_seqlen(name)
+            for name in allocator.window_pool_names()
+            if name != window
+        },
+    )
+
+
 def free_kv_row_segments(
     allocator: BaseTokenToKVPoolAllocator,
     segments: list[tuple[torch.Tensor, int]],
     *,
     window_evicted_seqlen: int,
     window_dead_lo: int = 0,
+    band_evicted_seqlens: Optional[dict[str, int]] = None,
 ) -> None:
     """Free ascending disjoint ``(kv_indices, start_pos)`` segments of one
-    request's kv row; ``[window_dead_lo, window_evicted_seqlen)`` goes back full-side only."""
+    request's kv row; ``[window_dead_lo, window_evicted_seqlen)`` goes back full-side only.
+    With window bands (``band_evicted_seqlens``, each band's cursor), every
+    window frees its rows outside ``[window_dead_lo, its cursor)`` and the
+    full side frees every segment once."""
+    if band_evicted_seqlens:
+        _free_kv_row_segments_by_window(
+            allocator,
+            segments,
+            cursors={
+                window_sub_pool_of(allocator): window_evicted_seqlen,
+                **band_evicted_seqlens,
+            },
+            dead_lo=window_dead_lo,
+        )
+        return
     dead_lo, dead_hi = window_dead_lo, max(window_evicted_seqlen, window_dead_lo)
     swa_dead: list[tuple[torch.Tensor, int]] = []
     swa_alive: list[tuple[torch.Tensor, int]] = []
@@ -127,6 +169,31 @@ def free_kv_row_segments(
         if is_cp_sharded_padded():
             swa_alive = get_cp_sharded_padded_kv_segments(swa_alive)
         allocator.free_segments(swa_alive)
+
+
+def _free_kv_row_segments_by_window(
+    allocator: BaseTokenToKVPoolAllocator,
+    segments: list[tuple[torch.Tensor, int]],
+    *,
+    cursors: dict[str, int],
+    dead_lo: int,
+) -> None:
+    # Window bands need page size 1, so no window piece shares a page with
+    # another.
+    for name, cursor in cursors.items():
+        dead_hi = max(dead_lo, cursor)
+        for kv_indices, start_pos in segments:
+            end_pos = start_pos + kv_indices.numel()
+            lo = min(max(dead_lo, start_pos), end_pos)
+            hi = min(max(dead_hi, start_pos), end_pos)
+            for left, right in ((start_pos, lo), (hi, end_pos)):
+                if left < right:
+                    allocator.free_window_segment(
+                        name,
+                        kv_indices[left - start_pos : right - start_pos],
+                        start_pos=left,
+                    )
+    allocator.free_full_segments(segments)
 
 
 def _req_radix_key(
@@ -232,6 +299,7 @@ def match_kv_cache(
         match_result.mamba_host_hit_length,
     )
     req.matched_window_host_hit_lengths = dict(match_result.window_host_hit_lengths)
+    req.kv.window_floors = dict(match_result.window_floors)
     max_len = req._compute_max_prefix_len(len(token_ids))
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
@@ -243,14 +311,27 @@ def match_kv_cache(
     return match_result
 
 
+def lock_matched_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
+    """Lock ``req``'s matched prefix for its run. A window that does not gate
+    matches takes its floor from what the lock found live."""
+    req.lock = tree_cache.lock(req.last_node)
+    if req.lock is not None and req.lock.window_live_lengths:
+        req.kv.set_window_floors(req.prefix_len, req.lock.window_live_lengths)
+
+
 def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     """Publish what the running request has computed so far, unless it is
-    barred from the tree."""
+    barred from the tree. A checkpoint short of the prompt's end is a prefill
+    chunk's end, whose window tail no later chunk reads."""
     # The tree reads req.finished() to tell a checkpoint from the final
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     if not req.skip_radix_cache_insert:
-        tree_cache.checkpoint(req, up_to=req.extend_end)
+        tree_cache.checkpoint(
+            req,
+            up_to=req.extend_end,
+            chunk_end=req.extend_end < len(req.origin_input_ids),
+        )
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
 

@@ -5,7 +5,8 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+# out_cache_loc is often a view at any offset: not specialized on its alignment.
+@triton.jit(do_not_specialize_on_alignment=["out_cache_loc"])
 def write_req_to_token_pool_triton(
     req_to_token_ptr,  # [max_batch, max_context_len]
     req_pool_indices,

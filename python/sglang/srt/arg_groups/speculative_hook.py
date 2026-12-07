@@ -244,6 +244,18 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 cfg.speculative_algorithm,
             )
 
+    if cfg.speculative_dspark_draft_window is not None:
+        if cfg.speculative_algorithm != "DSPARK":
+            raise ValueError(
+                "--speculative-dspark-draft-window applies to DSPARK drafts only; "
+                f"speculative_algorithm={cfg.speculative_algorithm}."
+            )
+        if int(cfg.speculative_dspark_draft_window) <= 0:
+            raise ValueError(
+                "--speculative-dspark-draft-window must be positive, got "
+                f"{cfg.speculative_dspark_draft_window}."
+            )
+
     if cfg.speculative_draft_sink_size is not None:
         sink_size = int(cfg.speculative_draft_sink_size)
         if sink_size < 0:
@@ -259,6 +271,9 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             "handle_speculative_decoding",
             speculative_draft_sink_size=sink_size,
         )
+
+    if cfg.draft_window_band_tokens is not None:
+        _check_draft_window_band(cfg)
 
     algo = None
     if cfg.speculative_algorithm is not None:
@@ -308,6 +323,34 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+
+def _check_draft_window_band(cfg) -> None:
+    """--draft-window-band-tokens runs a DSpark draft over the static KV pools
+    at page size 1, with the radix cache (a request's band floor comes from
+    its prefix match) and no PD transfer of the band. Its size against the
+    draft's reach is checked once the draft config is read
+    (pool_configurator.draft_window_band)."""
+    refusals = {
+        "needs --speculative-algorithm DSPARK": cfg.speculative_algorithm != "DSPARK",
+        "needs --page-size 1": cfg.page_size not in (None, 1),
+        "needs the static KV pools (no --enable-unified-memory)": (
+            cfg.enable_unified_memory
+        ),
+        "is refused with --disable-radix-cache": cfg.disable_radix_cache,
+        "is refused with PD disaggregation": cfg.disaggregation_mode != "null",
+        "is refused with a decode retraction backup": (
+            cfg.disaggregation_decode_retraction_backup not in (None, "none")
+        ),
+    }
+    reasons = [reason for reason, refused in refusals.items() if refused]
+    if reasons:
+        raise ValueError("--draft-window-band-tokens " + "; ".join(reasons))
+    if cfg.draft_window_band_tokens <= 0:
+        raise ValueError(
+            "--draft-window-band-tokens must be positive, got "
+            f"{cfg.draft_window_band_tokens}"
+        )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:

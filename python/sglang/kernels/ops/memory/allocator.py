@@ -83,6 +83,9 @@ def get_and_clear_swa_pages(
             (full_page_representatives >= 0)
             & (full_page_representatives < mapping.numel() // page_size * page_size)
         ), "FULL page representative out of bounds"
+    # Callers hold int32 or int64, strided or not: one dtype and stride keep the
+    # kernel to one build.
+    full_page_representatives = full_page_representatives.to(torch.int64).contiguous()
     num_pages = full_page_representatives.numel()
     swa_pages = torch.empty(num_pages, dtype=mapping.dtype, device=mapping.device)
     peers_mapped = torch.empty(num_pages, dtype=torch.bool, device=mapping.device)

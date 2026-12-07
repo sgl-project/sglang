@@ -565,13 +565,16 @@ class LogitsProcessor(nn.Module):
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
-        self._sharded_verify_eligible = (
-            _runtime_optimized_vocab_shards_enabled()
-            and self.do_tensor_parallel_all_gather
+        # Whether the LM head's output is this rank's TP vocabulary slice.
+        self._sharded_verify_layout = (
+            self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
             and not return_full_logits
+        )
+        self._sharded_verify_eligible = (
+            _runtime_optimized_vocab_shards_enabled() and self._sharded_verify_layout
         )
         # A speculative worker must explicitly opt in after establishing that
         # its verify consumer understands ``next_token_logits_vocab_shard``.
@@ -579,6 +582,9 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        # Set by enable_verify_shards_above: target verifies of more rows than this
+        # keep their logits on the vocabulary shards, the others gather them.
+        self.verify_shard_min_rows: Optional[int] = None
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -634,6 +640,21 @@ class LogitsProcessor(nn.Module):
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
 
+    def enable_verify_shards_above(self, min_rows: int) -> bool:
+        """Opt in a verify consumer that reads vocab-shard outputs of target verifies
+        with more than ``min_rows`` rows, whatever their sampling parameters (it
+        gathers the shards itself for a step that needs the whole vocabulary); the
+        smaller verifies keep the gathered logits. True when the LM head's output is
+        this rank's vocabulary slice, so the band applies."""
+        self.sharded_verify = self._sharded_verify_layout
+        self.verify_shard_min_rows = min_rows if self.sharded_verify else None
+        return self.sharded_verify
+
+    def verify_rows_use_vocab_shards(self, rows: int) -> bool:
+        """With a row band (enable_verify_shards_above): whether a target verify of
+        ``rows`` rows keeps its logits on the vocabulary shards."""
+        return rows > self.verify_shard_min_rows
+
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
 
@@ -642,6 +663,8 @@ class LogitsProcessor(nn.Module):
         """
         if not (self.sharded_verify and forward_batch.forward_mode.is_target_verify()):
             return False
+        if self.verify_shard_min_rows is not None:
+            return self.verify_rows_use_vocab_shards(forward_batch.input_ids.shape[0])
         info = forward_batch.sampling_info
         if info is None:
             return False

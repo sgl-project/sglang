@@ -1128,6 +1128,14 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
+        model_override_args = cfg.json_model_override_args
+        if is_draft_model and cfg.speculative_dspark_draft_window is not None:
+            model_override_args = json.dumps(
+                {
+                    **json.loads(model_override_args),
+                    "sliding_window": int(cfg.speculative_dspark_draft_window),
+                }
+            )
         return ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
@@ -1135,7 +1143,7 @@ class ModelConfig:
             context_length=(
                 context_length if context_length is not None else cfg.context_length
             ),
-            model_override_args=cfg.json_model_override_args,
+            model_override_args=model_override_args,
             is_embedding=cfg.is_embedding,
             enable_multimodal=(
                 False if cfg.disable_multimodal else cfg.enable_multimodal

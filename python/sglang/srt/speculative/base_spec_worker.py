@@ -312,6 +312,13 @@ class BaseSpecWorker(ABC):
         if not draft_runners:
             return HiCacheDraftPlan()
         draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
+        if any(
+            getattr(pool, "follows_target_window", None) is not None
+            for pool in draft_pools
+        ):
+            # A draft pool holding a target window band's rows: HiCache keeps
+            # no host copies of the band.
+            return HiCacheDraftPlan()
         if any(runner.runner_ids.is_fused_draft for runner in draft_runners):
             from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
                 validate_fused_hicache_draft,

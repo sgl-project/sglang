@@ -84,6 +84,13 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DSPARK only. Draft block size gamma (number of proposed draft tokens). The verify window is gamma + 1, so this sets --speculative-num-draft-tokens = gamma + 1. Omit to auto-infer gamma from the draft checkpoint block_size.",
     ] = None
+    speculative_dspark_draft_window: A[
+        Optional[int],
+        "DSPARK only. Sliding window of the draft's sliding_attention layers, in "
+        "tokens including the current one (the draft config's sliding_window), "
+        "replacing the checkpoint's. Only acceptance depends on it. Omit to keep "
+        "the checkpoint's window.",
+    ] = None
     speculative_dspark_sps_table_path: A[
         Optional[str],
         "DSPARK only. Path to a pre-profiled SPS cost table (JSON) built offline with "
@@ -198,6 +205,18 @@ class Spec(msgspec.Struct):
             resolvable=True,
         ),
     ] = False
+    draft_window_band_tokens: A[
+        Optional[int],
+        "DSpark only: keep the draft's KV in a band of this many rows beside the "
+        "target's sliding-window pool, tracked by the prefix tree, instead of a "
+        "pool as long as the target's. At least the draft window's reach + "
+        "--chunked-prefill-size + --speculative-num-draft-tokens + the page size. "
+        "Needs ROCm, a draft whose every layer is a sliding-window layer, the "
+        "triton draft attention backend, page size 1, the static KV pools and "
+        "the radix cache; refused with a DeepSeek-V4.1 target, PD "
+        "disaggregation and a decode retraction backup. HiCache keeps no host "
+        "copies of the band.",
+    ] = None
     speculative_draft_sink_size: A[
         Optional[int],
         "Number of leading 'attention sink' tokens the draft always attends to, in addition to the --speculative-draft-window-size recent window (StreamingLLM-style). Honored only by the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; the Llama EAGLE-3 and DFLASH windows ignore it. 0/unset => pure recent window. Requires --speculative-draft-window-size.",

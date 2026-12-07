@@ -244,8 +244,10 @@ def partial_checkpoint() -> Optional[Checkpoint]:
 
 def load_into(block: torch.nn.Module, weights: dict, *, prefix: str = "") -> None:
     """Load checkpoint-format `weights` (names relative to `block`, `prefix`
-    stripped) through the Ergo loader's own helpers, then run the quant
-    methods' post-load processing and derive the residual blend coefficients."""
+    stripped) through the Ergo loader's own helpers, then, in the model
+    loader's order, run the model's per-module post-load step (residual blend
+    coefficients, routed-expert kernels) and the quant methods' post-load
+    processing."""
     for name, weight in weights.items():
         if not name.startswith(prefix):
             continue
@@ -262,10 +264,9 @@ def load_into(block: torch.nn.Module, weights: dict, *, prefix: str = "") -> Non
             ergo._load_checkpoint_weight(
                 module, leaf_name=leaf_name, weight=weight.cuda()
             )
-    DefaultModelLoader.postprocess_weights(block, torch.device("cuda"))
     for module in block.modules():
-        if isinstance(module, ergo.ErgoResidual):
-            module.refresh_coefficients()
+        ergo.post_load_module(module)
+    DefaultModelLoader.postprocess_weights(block, torch.device("cuda"))
 
 
 # --------------------------------------------------------------------------- #
@@ -383,9 +384,16 @@ def naive_attention(config, state, layer_id, x, freqs_cis=None) -> torch.Tensor:
 class HybridAttentionRig:
     """A unified pool with Ergo's split (global layers full, the others in one
     window sub-pool of `local_attention_window - 1`), the Triton backend over
-    it, and requests whose ids it allocates."""
+    it, and requests whose ids it allocates. The cache holds `kv_cache_dtype`."""
 
-    def __init__(self, config: dict, *, max_context: int, num_rows: int = 4):
+    def __init__(
+        self,
+        config: dict,
+        *,
+        max_context: int,
+        num_rows: int = 4,
+        kv_cache_dtype: torch.dtype = torch.bfloat16,
+    ):
         from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
         from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
         from sglang.srt.mem_cache.kv.decl import (
@@ -415,7 +423,7 @@ class HybridAttentionRig:
             head_num=kv_heads,
             head_dim=head_dim,
             v_head_dim=head_dim,
-            kv_cache_dtype=torch.bfloat16,
+            kv_cache_dtype=kv_cache_dtype,
         )
         decls = kv_layer_decls(
             full_layer_ids=tuple(i for i in range(num_layers) if (i + 1) % every == 0),
@@ -488,6 +496,7 @@ class HybridAttentionRig:
         runner.token_to_kv_pool = self.allocator.get_kvcache()
         runner.token_to_kv_pool_allocator = self.allocator
         runner.sliding_window_size = window
+        runner.kv_cache_dtype = kv_cache_dtype
         runner.init_runner_ids()
         self.runner = runner
         self.backend = TritonAttnBackend(runner)

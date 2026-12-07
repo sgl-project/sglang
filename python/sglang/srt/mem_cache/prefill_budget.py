@@ -324,12 +324,53 @@ class SWAPrefillBudget(PrefillBudget):
         super().__init__(*args, **kwargs)
         self.all_swa = all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+        # The window bands beside the sliding-window pool, each with the tail
+        # a running request keeps of it; each is admitted on its own.
+        self.bands = tuple(
+            (name, self.tree_cache.window_retain_size(name))
+            for name in self.allocator.window_pool_names()
+            if name != BaseSWAKVPool.WINDOW_SUB_POOL
+        )
+        self.band_offsets = {name: 0 for name, _ in self.bands}
 
     def _window_evictable(self) -> int:
-        """Evictable tokens of the static pools' one window."""
+        """Evictable tokens of the static pools' sliding-window pool."""
         from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 
         return self.tree_cache.window_evictable_size(BaseSWAKVPool.WINDOW_SUB_POOL)
+
+    def _band_remaining(self, name: str) -> int:
+        return (
+            self.allocator.window_available_size(name)
+            + self.tree_cache.window_evictable_size(name)
+            - self.band_offsets[name]
+        )
+
+    def _band_tokens(self, window, extend_input_len, max_new_tokens, chunk_limit):
+        # A band has no host pool, so a host hit takes none of its rows.
+        return estimate_swa_kv_tokens(
+            extend_input_len,
+            max_new_tokens,
+            sliding_window_size=window,
+            page_size=self.page_size,
+            allocation_limit=chunk_limit,
+        )
+
+    def _bands_fit(self, extend_input_len, max_new_tokens, chunk_limit) -> bool:
+        return all(
+            self._band_tokens(window, extend_input_len, max_new_tokens, chunk_limit)
+            < self._band_remaining(name)
+            for name, window in self.bands
+        )
+
+    def _bands_never_fit(self, extend_input_len, max_new_tokens, chunk_limit) -> bool:
+        return any(
+            self._band_tokens(window, extend_input_len, max_new_tokens, chunk_limit)
+            >= self.allocator.window_capacity_and_available(name)[0]
+            for name, window in self.bands
+        )
 
     def _available_and_evictable(self):
         if self.all_swa:
@@ -344,6 +385,14 @@ class SWAPrefillBudget(PrefillBudget):
 
     @property
     def remaining_window_tokens(self):
+        """What the tightest window pool can still take."""
+        return min(
+            [self._swa_remaining]
+            + [self._band_remaining(name) for name, _ in self.bands]
+        )
+
+    @property
+    def _swa_remaining(self):
         evictable = 0 if self.req_ring else self._window_evictable()
         global_swa_available_size = self.allocator.swa_available_size()
         if is_cp_sharded_padded():
@@ -374,7 +423,11 @@ class SWAPrefillBudget(PrefillBudget):
         size_swa = self.allocator.size_swa
         if is_cp_sharded_padded():
             size_swa = from_cp_sharded(size_swa)
-        return needed > size_swa if self.req_ring else needed >= size_swa
+        return (
+            needed > size_swa if self.req_ring else needed >= size_swa
+        ) or self._bands_never_fit(
+            extend_input_len, max_new_tokens, kwargs.get("chunk_limit")
+        )
 
     def _chunk_cap(
         self,
@@ -388,7 +441,14 @@ class SWAPrefillBudget(PrefillBudget):
         headroom = self.swa_tokens(
             0, max_new_tokens, window_host_hit_lengths=window_host_hit_lengths
         )
-        cap = int(self.remaining_window_tokens) - headroom
+        cap = min(
+            [int(self._swa_remaining) - headroom]
+            + [
+                self._band_remaining(name)
+                - self._band_tokens(window, 0, max_new_tokens, None)
+                for name, window in self.bands
+            ]
+        )
         cap = max(0, cap // self.page_size * self.page_size)
         if is_cp_sharded_padded() and cap > 0:
             # Keep SWA availability at the caller; the helper only aligns tokens.
@@ -428,10 +488,10 @@ class SWAPrefillBudget(PrefillBudget):
             window_host_hit_lengths=window_host_hit_lengths,
         )
         fits = (
-            needed <= self.remaining_window_tokens
+            needed <= self._swa_remaining
             if self.req_ring
-            else needed < self.remaining_window_tokens
-        )
+            else needed < self._swa_remaining
+        ) and self._bands_fit(extend_input_len, max_new_tokens, chunk_limit)
         if fits:
             return True, chunk_limit
         # Only permanent shortfalls may shrink a chunk. Transient pressure waits
@@ -512,7 +572,12 @@ class SWAPrefillBudget(PrefillBudget):
                 chunk_limit=chunk_limit,
                 window_host_hit_lengths=window_host_hit_lengths,
             )
-            <= self.remaining_window_tokens
+            <= self._swa_remaining
+            and all(
+                self._band_tokens(window, extend_input_len, max_new_tokens, chunk_limit)
+                <= self._band_remaining(name)
+                for name, window in self.bands
+            )
         )
 
     def reserve(
@@ -560,6 +625,20 @@ class SWAPrefillBudget(PrefillBudget):
             self.swa_offset += window_rest
             if self.all_swa:
                 self.total_offset += window_rest
+        for name, window in self.bands:
+            self.band_offsets[name] += self._band_tokens(
+                window,
+                self.ceil_paged_tokens(extend_input_len),
+                max_new_tokens,
+                chunk_limit,
+            )
+            if commit_unfinished:
+                self.band_offsets[name] += self._band_tokens(
+                    window,
+                    self.ceil_paged_tokens(unfinished_input_len),
+                    deferred_max_new_tokens,
+                    chunk_limit,
+                )
 
 
 class ChainPrefillBudget(PrefillBudget):

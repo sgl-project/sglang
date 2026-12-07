@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertResult,
     MatchPrefixParams,
     MatchResult,
+    TailKind,
 )
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -60,6 +61,12 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 
+def _accepts_unless_dead(node: UnifiedTreeNode) -> bool:
+    """A non-gating window's validator: any node but a dead one (evicted with
+    no host copy) matches."""
+    return node.backuped or not node.evicted
+
+
 class SWAComponent(TreeComponent):
     """Sliding window attention component.
 
@@ -96,14 +103,38 @@ class SWAComponent(TreeComponent):
 
         super().__init__(cache, params, slot)
         # The host pool of the slot's HiCache copies: the window sub-pool's
-        # own under unified memory, else the window host pool.
-        self.pool_name = PoolName.SWA if slot.host_pool is None else slot.host_pool
+        # own under unified memory, else the window host pool; none for a
+        # slot HiCache keeps no host copies of.
+        self.pool_name = (
+            None
+            if not slot.host_backed
+            else PoolName.SWA
+            if slot.host_pool is None
+            else slot.host_pool
+        )
         self._independent = windows_stand_alone(params.tree_slots)
         self._session_leaf_covered_len: dict[str, dict[UnifiedTreeNode, int]] = {}
         # The history a prefix keeps, which every reader of the window needs
         # (a fused draft's reads included); not the model's attention window.
         self.sliding_window_size = slot.window
-        self.gates_prefix_match = params.swa_gates_prefix_match
+        # The slot's own setting wins over the cache's.
+        self.gates_prefix_match = (
+            params.swa_gates_prefix_match
+            if slot.gates_prefix_match is None
+            else slot.gates_prefix_match
+        )
+        # A slot that never gates a match reports, instead, where its live
+        # rows of a matched prefix begin (its floor).
+        self.reports_floor = slot.gates_prefix_match is False
+        # Nothing reads a non-gating window to match a prefix, so its own
+        # eviction strips only its value: it never collapses a leaf (the
+        # token slot and the gating window keep it) and never cascades.
+        self.evicts_alone = self.reports_floor
+        # The tail kinds device eviction takes before the ordinary walk, in
+        # order (`TreeSlot.chunk_tails`).
+        self.ranked_tail_kinds = (
+            () if slot.chunk_tails else (TailKind.REQUEST_END, TailKind.CHUNK_END)
+        )
         self.full_window_pages = (
             self.sliding_window_size + params.page_size - 1
         ) // params.page_size
@@ -115,6 +146,12 @@ class SWAComponent(TreeComponent):
     component_type = ComponentType.SWA
     pool_name = PoolName.SWA
     _independent = False
+    # Class defaults for components built without __init__.
+    reports_floor = False
+    ranked_tail_kinds: tuple[TailKind, ...] = ()
+    # The ranked tail kind the device-eviction walk takes now; None for the
+    # ordinary walk.
+    _evict_kind: Optional[TailKind] = None
 
     def restore_buffer_mapping(self, full_indices, window_indices):
         self.cache._apply_cache_action(
@@ -131,7 +168,7 @@ class SWAComponent(TreeComponent):
         Buffer mode stages one node per FIFO backup intent; cache mode backs
         up every device-only node within one sliding window of ``node``.
         """
-        if not self.tree_core.has_swa_host_pool:
+        if not self.keeps_host_copies:
             return []
         if self.tree_core.is_host_memory_buffer_only:
             cd = node.component_data[self.component_type]
@@ -290,6 +327,9 @@ class SWAComponent(TreeComponent):
                 # MATCH_END / INSERT_END instead.
                 return
             case LRURefreshPhase.MATCH_END | LRURefreshPhase.INSERT_END:
+                if phase is LRURefreshPhase.MATCH_END:
+                    # A match that reads a ranked tail makes it ordinary.
+                    self._make_tail_ordinary(node)
                 joint_lru = self.tree_core.joint_lru
                 self.tree_core.lru_lists[
                     self.component_type
@@ -312,6 +352,8 @@ class SWAComponent(TreeComponent):
     def create_match_validator(
         self, match_device_only: bool = False
     ) -> Callable[[UnifiedTreeNode], bool]:
+        if self.reports_floor:
+            return _accepts_unless_dead
         sliding_window_size = self.sliding_window_size
         ct = self.component_type
         state = {"len": float("inf")}
@@ -371,12 +413,40 @@ class SWAComponent(TreeComponent):
             node = node.parent
 
         window_host_hit_lengths = {**result.window_host_hit_lengths, ct: swa_host_hit}
+        if self.reports_floor:
+            result = result._replace(
+                window_floors={
+                    **result.window_floors,
+                    ct: result.device_prefix_len
+                    - self.live_window_len(result.last_device_node),
+                }
+            )
         # The branch point reads only the match's joint lengths, which no
         # window's finalizer changes, so every window gives the same one.
         return result._replace(
             window_host_hit_lengths=window_host_hit_lengths,
             swa_branching_seqlen=branching_seqlen,
         )
+
+    @property
+    def keeps_host_copies(self) -> bool:
+        """Whether HiCache keeps host copies of this slot's rows: the tree
+        keeps a window host pool and the slot is one it backs."""
+        return self.pool_name is not None and self.tree_core.has_swa_host_pool
+
+    def live_window_len(self, node: UnifiedTreeNode) -> int:
+        """Tokens of this slot's window live on the device in the run ending
+        at ``node``, counted up to the window."""
+        ct = self.component_type
+        root = self.tree_core.root_node
+        live = 0
+        while node is not root and live < self.sliding_window_size:
+            value = node.component_data[ct].value
+            if value is None:
+                break
+            live += len(value)
+            node = node.parent
+        return live
 
     @staticmethod
     def _segments(*, node, start, end):
@@ -404,7 +474,36 @@ class SWAComponent(TreeComponent):
                 cache_actions.append(action)
         return live_start
 
-    def _publish_window(self, *, node, cache_actions):
+    def on_insert_tail(self, node: UnifiedTreeNode, params: InsertParams) -> None:
+        """An insert ending at a prompt end makes the tail it ends on ordinary."""
+        if params.tail_kind is TailKind.ORDINARY:
+            self._make_tail_ordinary(node)
+
+    def _make_tail_ordinary(self, node: UnifiedTreeNode) -> None:
+        if not self.ranked_tail_kinds:
+            return
+        ct = self.component_type
+        root = self.tree_core.root_node
+        covered = 0
+        while node is not root and covered < self.sliding_window_size:
+            node.component_data[ct].metadata.pop("tail_kind", None)
+            covered += len(node.key)
+            node = node.parent
+
+    def tail_kind(self, node: UnifiedTreeNode) -> TailKind:
+        """How the insert that left ``node``'s window value ended, as far as
+        eviction ranks it."""
+        return node.component_data[self.component_type].metadata.get(
+            "tail_kind", TailKind.ORDINARY
+        )
+
+    def _publish_window(self, *, node, cache_actions, tail_kind: TailKind):
+        if self.ranked_tail_kinds:
+            metadata = node.component_data[self.component_type].metadata
+            if tail_kind in self.ranked_tail_kinds:
+                metadata["tail_kind"] = tail_kind
+            else:
+                metadata.pop("tail_kind", None)
         cache_actions.append(
             SWARebuild(
                 node.id,
@@ -414,7 +513,7 @@ class SWAComponent(TreeComponent):
         )
 
     def _recover_from_incoming(
-        self, *, node, incoming_full, start, end, result, cache_actions
+        self, *, node, incoming_full, start, end, result, cache_actions, tail_kind
     ):
         full_cd = node.component_data[BASE_COMPONENT_TYPE]
         old_full = full_cd.value
@@ -426,7 +525,9 @@ class SWAComponent(TreeComponent):
                     incoming_full=incoming_full,
                 )
             )
-            self._publish_window(node=node, cache_actions=cache_actions)
+            self._publish_window(
+                node=node, cache_actions=cache_actions, tail_kind=tail_kind
+            )
             return
         # A locked SWA tombstone also has Full locked, so only an unlocked
         # Full value can be replaced by the incoming ids.
@@ -440,7 +541,9 @@ class SWAComponent(TreeComponent):
         result.record_adopted_range(BASE_COMPONENT_TYPE, start, end)
         full_cd.value = incoming_full.clone()
         cache_actions.append(FreeDeviceKVFullOnly([old_full], tree_owned=True))
-        self._publish_window(node=node, cache_actions=cache_actions)
+        self._publish_window(
+            node=node, cache_actions=cache_actions, tail_kind=tail_kind
+        )
 
     def update_component_on_insert_overlap(
         self,
@@ -492,6 +595,7 @@ class SWAComponent(TreeComponent):
                 end=end,
                 result=result,
                 cache_actions=cache_actions,
+                tail_kind=params.tail_kind,
             )
             if not self._independent:
                 consumed_from = min(consumed_from, live_start - total_prefix_len)
@@ -523,8 +627,12 @@ class SWAComponent(TreeComponent):
             )
             # Older fragments publish first so the tail remains more-MRU.
             if parent is not None:
-                self._publish_window(node=parent, cache_actions=cache_actions)
-            self._publish_window(node=fragment, cache_actions=cache_actions)
+                self._publish_window(
+                    node=parent, cache_actions=cache_actions, tail_kind=params.tail_kind
+                )
+            self._publish_window(
+                node=fragment, cache_actions=cache_actions, tail_kind=params.tail_kind
+            )
             result.record_adopted_range(self.component_type, live_start, end)
 
     def recover_after_unevict(
@@ -681,6 +789,11 @@ class SWAComponent(TreeComponent):
             child.component_data[self.component_type].metadata.get("host_uuid")
         )
         child.component_data[self.component_type].metadata.pop("host_uuid", None)
+        # Both halves of a ranked tail keep its kind.
+        if "tail_kind" in child.component_data[self.component_type].metadata:
+            new_parent.component_data[self.component_type].metadata["tail_kind"] = (
+                self.tail_kind(child)
+            )
 
     def evict_component(
         self,
@@ -706,6 +819,7 @@ class SWAComponent(TreeComponent):
             freed = self.reclaimable_value_len(node)
             self.tree_core.component_evictable_size_[ct] -= freed
             cd.value = None
+            cd.metadata.pop("tail_kind", None)
 
         # Host layer
         host_lru = self.tree_core.host_lru_lists[ct]
@@ -739,19 +853,39 @@ class SWAComponent(TreeComponent):
         self._evict_device_collapse_leaves = collapse_leaves
 
     def collapses_leaves(self) -> bool:
-        return self._evict_device_collapse_leaves
+        return self._evict_device_collapse_leaves and not self.evicts_alone
 
     def _evict_device_start(self, request_cnt: int) -> None:
-        """Begin the device-eviction walk from this component's LRU cursor."""
+        """Begin the device-eviction walk from this component's LRU cursor.
+        A slot ranking its tails walks each ranked kind first, least recent
+        first, then every tail."""
         self._evict_device_request_cnt = request_cnt
+        lru = self.tree_core.lru_lists[self.component_type]
         if self.tree_core.enable_session_radix_cache:
-            lru = self.tree_core.lru_lists[self.component_type]
             lru.cursor_begin()
-            self._evict_device_cursor = lru.cursor_next()
-        else:
-            self._evict_device_cursor = self.tree_core.lru_lists[
-                self.component_type
-            ].get_lru_no_lock()
+        self._evict_kind = None
+        self._evict_device_cursor = self._first_victim(
+            lru, kinds=self.ranked_tail_kinds
+        )
+
+    def _first_victim(self, lru, *, kinds):
+        """The least recent unlocked tail of the first of ``kinds`` that has
+        one, setting the walk's kind; else the ordinary walk's first."""
+        for kind in kinds:
+            victim = lru.get_prev_no_lock_where(
+                None, lambda node: self.tail_kind(node) is kind
+            )
+            if victim is not None:
+                self._evict_kind = kind
+                return victim
+        self._evict_kind = None
+        if self.tree_core.enable_session_radix_cache:
+            return lru.cursor_next()
+        return lru.get_lru_no_lock()
+
+    def _kinds_from(self, kind: TailKind, *, after: bool) -> tuple[TailKind, ...]:
+        start = self.ranked_tail_kinds.index(kind) + (1 if after else 0)
+        return self.ranked_tail_kinds[start:]
 
     def _evict_device_next_node(
         self,
@@ -771,7 +905,17 @@ class SWAComponent(TreeComponent):
         ct = self.component_type
         lru = self.tree_core.lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
-        if self._evict_device_cursor is not None and not lru.in_list(
+        kind = self._evict_kind
+        if kind is not None:
+            cursor = self._evict_device_cursor
+            if cursor is None or not lru.in_list(cursor):
+                # A walk that lost its place restarts at this kind's least
+                # recent tail; one past this kind's last, at the next kind's.
+                self._evict_device_cursor = self._first_victim(
+                    lru, kinds=self._kinds_from(kind, after=cursor is None)
+                )
+                kind = self._evict_kind
+        elif self._evict_device_cursor is not None and not lru.in_list(
             self._evict_device_cursor
         ):
             self._evict_device_cursor = (
@@ -786,22 +930,28 @@ class SWAComponent(TreeComponent):
 
         x = self._evict_device_cursor
         assert x.component_data[ct].value is not None
+        ranked = kind is not None
+        if ranked:
+            self._evict_device_cursor = lru.get_prev_no_lock_where(
+                x, lambda node: self.tail_kind(node) is kind
+            )
         if (
-            self._evict_device_collapse_leaves
+            self.collapses_leaves()
             and x in self.tree_core.evictable_device_leaves
             and (not enabled or self._can_evict_leaf_atomically(x))
         ):
-            self._evict_device_cursor = (
-                lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
-            )
+            if not ranked:
+                self._evict_device_cursor = (
+                    lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
+                )
             return x.id
-        if not enabled:
+        if not enabled and not ranked:
             self._evict_device_cursor = lru.get_prev_no_lock(x)
         cd = x.component_data[ct]
         if (
             self.tree_core.enable_hicache
             and self.tree_core.is_write_back
-            and self.tree_core.has_swa_host_pool
+            and self.keeps_host_copies
             and cd.host_value is None
             and not x.backuped
             and x.component_data[BASE_COMPONENT_TYPE].value is not None
@@ -842,7 +992,7 @@ class SWAComponent(TreeComponent):
             host_frees=host_frees,
             cache_actions=cache_actions,
         )
-        if enabled:
+        if enabled and not ranked:
             self._evict_device_cursor = lru.cursor_next()
         return None
 
@@ -851,6 +1001,7 @@ class SWAComponent(TreeComponent):
         if self.tree_core.enable_session_radix_cache:
             self.tree_core.lru_lists[self.component_type].cursor_end()
         self._evict_device_cursor = None
+        self._evict_kind = None
         self._evict_device_collapse_leaves = True
 
     def acquire_component_lock(
@@ -875,6 +1026,9 @@ class SWAComponent(TreeComponent):
         covered = 0
         swa_uuid = None
         uuid_key = "host_uuid" if lock_host else "uuid"
+        if self.reports_floor and not lock_host:
+            # Read before the walk below: the locked run is what a floor counts.
+            result.window_live_lengths[ct] = self.live_window_len(node)
         lru = (
             self.tree_core.host_lru_lists[ct]
             if lock_host
@@ -1101,10 +1255,10 @@ class SWAComponent(TreeComponent):
     ) -> dict[PoolName, list[str]]:
         # Buffer mode stages the node's own SWA rows, one key per page from
         # the chain's tail, so admission needs no transfer (and no device op).
-        if not self.tree_core.is_host_memory_buffer_only:
+        if not self.tree_core.is_host_memory_buffer_only or self.pool_name is None:
             return {}
         cd = node.component_data[self.component_type]
-        if not self.tree_core.has_swa_host_pool or cd.value is None:
+        if not self.keeps_host_copies or cd.value is None:
             return {self.pool_name: []}
         rows = (
             node.component_data[BASE_COMPONENT_TYPE].value
@@ -1130,8 +1284,11 @@ class SWAComponent(TreeComponent):
     ) -> Optional[list[PoolTransfer]]:
         ct = self.component_type
 
-        # unified_kv keeps SWA as a device-only ring.
-        if not self.tree_core.has_swa_host_pool and self.tree_core.enable_hicache:
+        # unified_kv keeps SWA as a device-only ring; a slot without host
+        # copies (no host pool name) moves nothing.
+        if (
+            self.pool_name is None or not self.tree_core.has_swa_host_pool
+        ) and self.tree_core.enable_hicache:
             return None
 
         if phase == CacheTransferPhase.BACKUP_HOST:

@@ -83,6 +83,7 @@ def _make_backend(batch_size, capture_width=7):
     backend.runner_ids = _RunnerIds()
     backend.sliding_window_size = None
     backend.verify_reads_window_kv_only = False
+    backend.reads_window_floors = False
     backend.use_sliding_window_kv_pool = False
     backend._verify_mask = None
     return backend

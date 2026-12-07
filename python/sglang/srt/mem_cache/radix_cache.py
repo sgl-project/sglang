@@ -512,7 +512,8 @@ class RadixCache(BasePrefixCache):
         )
         return radix_key, kv_indices, result.prefix_len
 
-    def checkpoint(self, req: Req, *, up_to: int):
+    def checkpoint(self, req: Req, *, up_to: int, chunk_end: bool = False):
+        """``chunk_end`` ranks window tails; this cache keeps none."""
         if self.disable:
             return
         token_ids = req.full_untruncated_fill_ids[:up_to]

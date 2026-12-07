@@ -12,6 +12,7 @@ entries each static pool family registers. All of it goes when those pools do.
 from __future__ import annotations
 
 from contextlib import nullcontext
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import msgspec
@@ -60,10 +61,12 @@ class StaticPoolShape(msgspec.Struct, frozen=True, kw_only=True):
     token_capacity: int
     full_tokens_per_layer: Optional[int] = None
     swa_tokens_per_layer: Optional[int] = None
-    # The prefix tree's numbers: the window layers' attention window, and the
-    # token interval a cached recurrent state is valid at.
+    # The prefix tree's numbers: the window layers' attention window, the
+    # token interval a cached recurrent state is valid at, and the prefill
+    # chunk (None without chunked prefill).
     window: Optional[int] = None
     checkpoint_interval: Optional[int] = None
+    chunk_tokens: Optional[int] = None
 
 
 def kv_storage_of(
@@ -203,6 +206,11 @@ class StaticKVStorage:
         token_start: int,
         token_boundary: int,
     ) -> ResumeUnits:
+        if self._is_band(sub_pool):
+            raise NotImplementedError(
+                f"window band {sub_pool!r} has no transfer units: its rows "
+                "live in another pool"
+            )
         if not 0 <= token_start <= token_boundary:
             raise ValueError("invalid continuation token span")
         allocator = self._allocator
@@ -436,6 +444,7 @@ class StaticKVStorage:
         if frontier is None:
             raise ValueError("window retirement needs a token frontier")
 
+        sub_pool = window_sub_pool or _WINDOW
         retire_window_rows(
             req,
             frontier,
@@ -446,7 +455,12 @@ class StaticKVStorage:
             supports_prefix_sharing=shares_prefixes,
             retain_floor=retain_floor,
             eviction_interval=eviction_interval,
-            window_sub_pool=window_sub_pool or _WINDOW,
+            window_sub_pool=sub_pool,
+            free_segment=(
+                partial(self._allocator.free_window_segment, sub_pool)
+                if self._is_band(sub_pool)
+                else None
+            ),
         )
 
     def record_forward(
@@ -522,20 +536,31 @@ class StaticKVStorage:
         "MAMBA": "mamba",
     }
 
+    @property
+    def _window_bands(self) -> Tuple[str, ...]:
+        """The window bands: the window pools beside the sliding-window one
+        that the retention was bound for, in the allocator's order."""
+        return tuple(name for name in self._window_retention or () if name != _WINDOW)
+
+    def _is_band(self, sub_pool: str) -> bool:
+        return sub_pool != _WINDOW and sub_pool in (self._window_retention or ())
+
     def tree_sub_pool(self, slot: str, *, family: Optional[str] = None) -> str:
-        """The sub-pool the tree's slot named ``slot`` holds values of. A window
-        slot under another name (``family`` window) holds the one window's
-        rows."""
+        """The sub-pool the tree's slot named ``slot`` holds values of. A
+        window band's slot is named by its band; any other window slot
+        (``family`` window) holds the sliding-window pool's rows."""
         name = slot
         if name in self._TREE_SUB_POOLS:
             return self._TREE_SUB_POOLS[name]
-        if family == "window":
-            return _WINDOW
+        if family == TREE_WINDOW:
+            return name if self._is_band(name) else _WINDOW
         raise KeyError(f"static storage keeps no sub-pool for tree component {name!r}")
 
     def _band(self, sub_pool: str):
         if sub_pool == _WINDOW:
             return self._allocator.swa_attn_allocator
+        if self._is_band(sub_pool):
+            return self._allocator.window_allocators[sub_pool]
         if self._allocator.has_window_pool:
             return self._allocator.full_attn_allocator
         return self._allocator
@@ -556,6 +581,8 @@ class StaticKVStorage:
     def free_units(self, sub_pool: str, ids: torch.Tensor) -> None:
         if sub_pool == _WINDOW:
             self._allocator.free_swa_segment(ids, start_pos=0)
+        elif self._is_band(sub_pool):
+            self._allocator.free_window_segment(sub_pool, ids, start_pos=0)
         else:
             self._band(sub_pool).free_segment(ids, start_pos=0)
 
@@ -566,6 +593,10 @@ class StaticKVStorage:
         self._allocator.free_full_segment(ids, start_pos=0)
 
     def window_ids(self, sub_pool: str, owner_ids: torch.Tensor) -> torch.Tensor:
+        if self._is_band(sub_pool):
+            return self._allocator.translate_loc_from_full_to_window(
+                sub_pool, owner_ids
+            ).to(torch.int64)
         return self._allocator.translate_swa_indices_for_transfer(owner_ids).to(
             torch.int64
         )
@@ -573,20 +604,54 @@ class StaticKVStorage:
     def bind_window(
         self, sub_pool: str, owner_ids: torch.Tensor, window_ids: torch.Tensor
     ) -> None:
-        self._allocator.set_full_to_swa_mapping(owner_ids, window_ids)
+        if self._is_band(sub_pool):
+            self._allocator.set_full_to_window_mapping(sub_pool, owner_ids, window_ids)
+        else:
+            self._allocator.set_full_to_swa_mapping(owner_ids, window_ids)
 
     def rehome_window(
         self, sub_pool: str, kept_ids: torch.Tensor, incoming_ids: torch.Tensor
     ) -> torch.Tensor:
         # The static window is reached through a token -> window row mapping:
         # point the kept ids at the incoming rows and clear the incoming ids.
+        if self._is_band(sub_pool):
+            return self._rehome_band(sub_pool, kept_ids, incoming_ids)
         window_ids = self.window_ids(sub_pool, incoming_ids)
         self._allocator.clear_full_to_swa_mapping(incoming_ids)
         self._allocator.set_full_to_swa_mapping(kept_ids, window_ids)
         return window_ids
 
+    def _rehome_band(
+        self, sub_pool: str, kept_ids: torch.Tensor, incoming_ids: torch.Tensor
+    ) -> torch.Tensor:
+        window_ids = self.window_ids(sub_pool, incoming_ids)
+        if torch.equal(kept_ids, incoming_ids):
+            # The kept ids already name these rows.
+            return window_ids
+        self._allocator.clear_full_to_window_mapping(sub_pool, incoming_ids)
+        self._allocator.set_full_to_window_mapping(sub_pool, kept_ids, window_ids)
+        return window_ids
+
     def release_rehomed_owner_rows(self, ids: torch.Tensor) -> None:
+        # Only the sliding-window rows moved; each band gives back what the
+        # ids still map to.
+        for name in self._window_bands:
+            self._allocator.free_mapped_window_rows(name, ids)
         self._allocator.free_full_segment(ids, start_pos=0)
+
+    def free_row(self, kv, ranges: List[Tuple[int, int]]) -> None:
+        """Give back ascending, disjoint, half-open position ranges of the
+        ``kv`` record's row: each window by its own cursor, the full side
+        once."""
+        from sglang.srt.mem_cache.common import free_kv_row
+
+        free_kv_row(
+            self._allocator,
+            self.requests.req_to_token[kv.req_pool_idx],
+            kv,
+            ranges,
+            page_size=self._allocator.page_size,
+        )
 
     # -- a running request's state tracking: the scheduler decides when a
     # request crosses a tracking boundary; the storage hands out and takes back
@@ -715,6 +780,17 @@ class StaticKVStorage:
                     available=swa_available,
                 ),
             ]
+            for name in self._window_bands:
+                capacity, available = allocator.window_capacity_and_available(name)
+                usage.append(
+                    SubPoolUsage(
+                        name=name,
+                        metrics="window",
+                        label=name,
+                        capacity=capacity,
+                        available=available,
+                    )
+                )
         else:
             # A state model's token capacity is what its requests can schedule.
             capacity = (
@@ -788,9 +864,14 @@ class StaticKVStorage:
 
     def host_pool_name(self, sub_pool: str) -> str:
         """See `KVStorage.host_pool_name`: a window entry backs up to the
-        window host pool."""
+        window host pool; a window band has no host pool."""
         from sglang.srt.mem_cache.hicache_storage import PoolName
 
+        if self._is_band(sub_pool):
+            raise NotImplementedError(
+                f"window band {sub_pool!r} has no host pool: its rows live in "
+                "another pool"
+            )
         return PoolName.SWA if sub_pool == _WINDOW else PoolName.KV
 
     def bind_window_retention(
@@ -842,7 +923,15 @@ class StaticKVStorage:
         return (
             (TreeSlot(component="FULL", family=TREE_TOKEN),)
             + (
-                (TreeSlot(component="SWA", family=TREE_WINDOW, window=window),)
+                (
+                    TreeSlot(
+                        component="SWA",
+                        family=TREE_WINDOW,
+                        window=window,
+                        chunk_tails=self._keeps_chunk_tails(window),
+                    ),
+                )
+                + self._band_tree_slots()
                 if shape.has_window
                 else ()
             )
@@ -857,6 +946,30 @@ class StaticKVStorage:
                 if shape.has_state
                 else ()
             )
+        )
+
+    def _keeps_chunk_tails(self, window: Optional[int]) -> bool:
+        """A window shorter than the prefill chunk evicts its chunk-end tails
+        first: no later chunk reads them."""
+        chunk = self._shape.chunk_tokens
+        return window is None or chunk is None or chunk <= 0 or window >= chunk
+
+    def _band_tree_slots(self) -> Tuple[TreeSlot, ...]:
+        """Each window band's tree slot, named by its band: kept back by its
+        retention, never limiting a matched prefix, and with no host copies."""
+        if not self._window_bands:
+            return ()
+        retention = self.retained_window_lengths()
+        return tuple(
+            TreeSlot(
+                component=name,
+                family=TREE_WINDOW,
+                window=retention[name],
+                gates_prefix_match=False,
+                chunk_tails=self._keeps_chunk_tails(retention[name]),
+                host_backed=False,
+            )
+            for name in self._window_bands
         )
 
     def _states(self) -> _StaticStateEntries:

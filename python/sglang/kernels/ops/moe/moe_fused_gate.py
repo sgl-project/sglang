@@ -20,7 +20,10 @@ _SCORING_FUNC_MAP = {
 }
 
 
-@triton.jit
+# The padding count is one scalar wherever it lives (a split pass's second
+# micro-batch reads element 1 of a two-count tensor), so its pointer's alignment
+# makes no variant.
+@triton.jit(do_not_specialize_on_alignment=["num_token_non_padded_ptr"])
 def _router_triton_kernel(
     scores_ptr,  # [M, N] raw logits, fp32/fp16/bf16 (upcast to fp32 on load)
     bias_ptr,  # [N]    fp32/fp16/bf16 (upcast to fp32 on load)
@@ -35,6 +38,8 @@ def _router_triton_kernel(
     dp_rows_per_rank,
     routed_scaling_factor,
     moe_softcapping,
+    first_local,  # LOCAL_IDS: this rank's first expert id
+    num_local,  # LOCAL_IDS: this rank's expert count
     N: tl.constexpr,
     K: tl.constexpr,  # total topk (includes fused shared experts)
     K_ROUTED: tl.constexpr,  # K - num_fused_shared_experts
@@ -56,6 +61,7 @@ def _router_triton_kernel(
     HAS_PADDING: tl.constexpr,
     HAS_DP_ROWS: tl.constexpr,  # rows form a MAX_LEN DP gather, real rows first
     HAS_PACKED: tl.constexpr,
+    LOCAL_IDS: tl.constexpr,  # ids as local expert ids, num_local for no local expert
     RENORMALIZE_EPSILON: tl.constexpr,
     USE_PDL: tl.constexpr,
     stride_bias,
@@ -239,6 +245,12 @@ def _router_triton_kernel(
     if HAS_PADDING or HAS_DP_ROWS:
         selected_vals = tl.where(live_m[:, None], selected_vals, 0.0)
         selected_idx = tl.where(live_m[:, None], selected_idx, -1)
+    if LOCAL_IDS:
+        # Another rank's expert and a padding row's -1 become num_local.
+        local_idx = selected_idx - first_local
+        selected_idx = tl.where(
+            (local_idx >= 0) & (local_idx < num_local), local_idx, num_local
+        )
 
     out_w_ptr = (
         out_weights_ptr + offs_m[:, None] * stride_wm + offs_k[None, :] * stride_wk
@@ -303,6 +315,7 @@ def moe_fused_gate(
     renormalize_epsilon: float = 0.0,
     packed_out: Optional[torch.Tensor] = None,
     sqrtsoftplus_log1p: bool = False,
+    local_experts: Optional[Tuple[int, int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Triton fused router: scoring + bias + topk + (optional) renorm/scale.
 
@@ -318,6 +331,9 @@ def moe_fused_gate(
     (DeepSeek-V4.1); off, the DeepSeek-V4 formula and NaN order are kept.
     ``packed_out`` ([M, topk] int32, optional) receives the FlashInfer routed-MoE form
     ``(id << 16) | bf16_bits(weight)``, bitwise identical to ``fused_pack_topk``.
+    ``local_experts`` ``(first, count)`` (expert parallelism) returns the ids as this
+    rank's local expert ids, ``id - first``, and ``count`` for another rank's expert
+    and for a padding row; the weights are unchanged.
     """
     scoring_func = scoring_func.lower()
     scoring_func_int = _SCORING_FUNC_MAP.get(scoring_func)
@@ -358,6 +374,11 @@ def moe_fused_gate(
         ), "packed_out must be [M, topk]"
     if routed_scaling_factor is None:
         routed_scaling_factor = 1.0
+    if local_experts is not None:
+        assert num_fused_shared_experts == 0 and packed_out is None, (
+            "local expert ids exclude fused shared experts and packed ids"
+        )
+    first_local, num_local = local_experts if local_experts is not None else (0, 0)
 
     cuda = current_arch().cuda
 
@@ -377,6 +398,7 @@ def moe_fused_gate(
         and num_token_non_padded is None
         and renormalize_epsilon == 0.0
         and packed_out is None
+        and local_experts is None
         and bias.stride(0) == 1
     ):
         radix_args = (
@@ -396,6 +418,7 @@ def moe_fused_gate(
     # (num_token_non_padded and DP rows) as the Triton kernel below.
     if (
         moe_softcapping == 0.0
+        and local_experts is None
         and moe_route_warp.covered(
             scores.dtype,
             scores.shape[1],
@@ -479,6 +502,8 @@ def moe_fused_gate(
         M // dp_real_rows.numel() if dp_real_rows is not None else 1,
         float(routed_scaling_factor),
         float(moe_softcapping),
+        first_local,
+        num_local,
         N=N,
         K=K,
         K_ROUTED=K_routed,
@@ -500,6 +525,7 @@ def moe_fused_gate(
         HAS_PADDING=num_token_non_padded is not None,
         HAS_DP_ROWS=dp_real_rows is not None,
         HAS_PACKED=packed_out is not None,
+        LOCAL_IDS=local_experts is not None,
         RENORMALIZE_EPSILON=renormalize_epsilon,
         USE_PDL=use_pdl,
         stride_bias=bias.stride(0) if bias is not None else 0,

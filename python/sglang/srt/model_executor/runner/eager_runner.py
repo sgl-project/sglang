@@ -24,6 +24,10 @@ import torch
 from sglang.kernels.ops.attention.kv_indices import (
     create_chunked_prefix_cache_kv_indices,
 )
+from sglang.srt.batch_overlap.prefill_micro_batches import (
+    split_extend_batch,
+    splits_into_micro_batches,
+)
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
@@ -327,6 +331,19 @@ class EagerRunner(BaseRunner):
 
         if not cp_active:
             forward_batch.attn_cp_metadata = None
+
+        micro_batch_backends = model_runner.prefill_micro_batch_attn_backends
+        if (
+            micro_batch_backends is not None
+            and not cp_active
+            and splits_into_micro_batches(forward_batch)
+        ):
+            micro_batches = list(
+                zip(split_extend_batch(forward_batch), micro_batch_backends)
+            )
+            for micro_batch, attn_backend in micro_batches:
+                attn_backend.init_forward_metadata(micro_batch)
+            kwargs["micro_batches"] = micro_batches
 
         category = (
             "target_verify"

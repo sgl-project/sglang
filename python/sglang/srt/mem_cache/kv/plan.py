@@ -174,11 +174,23 @@ class TreeSlot(msgspec.Struct, frozen=True, kw_only=True):
     # reader of the window needs (its layers' attention window, widened by a
     # reader that reaches further back, such as a fused draft).
     window: Optional[int] = None
+    # Window family: whether the slot's live tail limits how long a matched
+    # prefix is; None means the prefix cache's own setting.
+    gates_prefix_match: Optional[bool] = None
+    # Window family: False marks the tails an insert at a prefill chunk's end
+    # leaves as transient: device eviction takes them, least recent first,
+    # before every other tail, until a later tail at a prompt end, a request
+    # end or a match reading them makes them ordinary.
+    chunk_tails: bool = True
     # State family: a cached state is valid after a multiple of this many tokens.
     checkpoint_interval: Optional[int] = None
     # The host pool keeping the slot's HiCache copies, by name; None means the
     # family's own (the window host pool for a window).
     host_pool: Optional[str] = None
+    # Whether HiCache keeps host copies of the slot at all. A slot without
+    # them is skipped by backup, load-back and host eviction; a host hit
+    # restores none of its rows.
+    host_backed: bool = True
 
 
 class WireEntry(msgspec.Struct, frozen=True, kw_only=True):

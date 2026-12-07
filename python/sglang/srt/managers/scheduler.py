@@ -6674,7 +6674,7 @@ class Scheduler(
             window_trailing_pages = {
                 str(window.pool_name): window.full_window_pages
                 for window in (
-                    tree_cache.components[ct] for ct in tree_cache.window_slots()
+                    tree_cache.components[ct] for ct in tree_cache.host_window_slots()
                 )
             }
         return storage_backend.describe_l3_object_layout(
@@ -6720,7 +6720,7 @@ class Scheduler(
         window_trailing_pages = {
             str(window.pool_name): window.full_window_pages
             for window in (
-                tree_cache.components[ct] for ct in tree_cache.window_slots()
+                tree_cache.components[ct] for ct in tree_cache.host_window_slots()
             )
         }
         # The linker never fills tree_cache.sidecar_pool_specs; resolve_transfers

@@ -1,11 +1,13 @@
+import functools
 import logging
-from typing import Dict, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Dict, List, Mapping, Optional, Tuple
 
 import torch
 
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
-from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -57,6 +59,10 @@ class SWAKVPool(BaseSWAKVPool):
     ``swa_kv_pool_class`` enables other KV cache families, including MLA/DSA,
     without adding model-specific behavior to the pool selector.
     """
+
+    # Each window band's full -> band row mapping, by band name. A band's rows
+    # live in another pool (a draft's); this pool names them only.
+    full_to_window_index_mapping: Mapping[str, torch.Tensor] = MappingProxyType({})
 
     def __init__(
         self,
@@ -193,6 +199,25 @@ class SWAKVPool(BaseSWAKVPool):
     def register_mapping(self, full_to_swa_index_mapping: torch.Tensor):
         self.full_to_swa_index_mapping = full_to_swa_index_mapping
 
+    def register_window_mapping(self, name: str, mapping: torch.Tensor) -> None:
+        """Register window band ``name``'s full -> band row mapping."""
+        self.full_to_window_index_mapping = {
+            **self.full_to_window_index_mapping,
+            name: mapping,
+        }
+
+    def id_spaces(self) -> Dict[str, IdSpace]:
+        spaces = super().id_spaces()
+        for name, mapping in self.full_to_window_index_mapping.items():
+            # The mapping is a page-size-1 virtual -> physical table: row 0 the
+            # sink, a trailing -1, so reads translate through it as writes do.
+            spaces[name] = IdSpace(
+                key=(name, id(self)),
+                write=functools.partial(self.translate_loc_from_full_to_window, name),
+                read_v2p=mapping,
+            )
+        return spaces
+
     def register_layer_transfer_counter(self, layer_transfer_counter):
         # Wait happens at this wrapper. Inner pools must not wait again.
         self.layer_transfer_counter = layer_transfer_counter
@@ -301,6 +326,13 @@ class SWAKVPool(BaseSWAKVPool):
         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.
         return self.full_to_swa_index_mapping[kv_indices]
 
+    def translate_loc_from_full_to_window(
+        self, name: str, kv_indices: torch.Tensor
+    ) -> torch.Tensor:
+        """Band ``name``'s rows for full ids ``kv_indices``; -1 maps to -1
+        through the mapping's trailing sentinel, an unmapped id to row 0."""
+        return self.full_to_window_index_mapping[name][kv_indices]
+
     def _window_loc(self, window_locs):
         assert window_locs is not None and self.WINDOW_SUB_POOL in window_locs, (
             f"a sliding-window layer's write loc carries no ids for "
@@ -394,6 +426,8 @@ class SWAKVPool(BaseSWAKVPool):
         self.swa_kv_pool.move_kv_cache(tgt_loc_swa, src_loc_swa)
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        """Copy the full and sliding-window rows of ``indices`` to the host.
+        Window bands are not copied: their rows live in another pool."""
         # For SWA, we need to copy KV cache from both full and SWA pools
         # The indices are for the full pool, and we use mapping to get SWA indices
         full_kv_cpu = self.full_kv_pool.get_cpu_copy(
@@ -420,6 +454,8 @@ class SWAKVPool(BaseSWAKVPool):
     def load_cpu_copy(
         self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
+        """Load a `get_cpu_copy` back into the full and sliding-window rows
+        of ``indices``; window bands get nothing back."""
         # Load KV cache back from CPU to both full and SWA pools
         # Note: indices here are NEW indices (newly allocated), different from get_cpu_copy indices
         full_kv_cpu = kv_cache_cpu["full"]

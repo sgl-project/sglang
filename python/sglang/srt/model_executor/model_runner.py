@@ -165,6 +165,7 @@ from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     build_attention_backends,
+    build_micro_batch_attention_backends,
     configure_aux_hidden_state_capture,
     get_attention_backend,
     resolve_attention_backend_strs,
@@ -1257,7 +1258,16 @@ class ModelRunner:
         self.decode_attention_backend_str = resolved.decode
         backends = build_attention_backends(model_runner=self)
         self.attn_backend = backends.attn_backend
-        self.runner_ids.bind_and_verify_backends([self.attn_backend])
+        # The two micro-batches' backends of split extend passes, for a model
+        # that built their exchange; else None.
+        self.prefill_micro_batch_attn_backends = (
+            build_micro_batch_attention_backends(model_runner=self)
+            if getattr(self.model, "micro_batch_exchange", None) is not None
+            else None
+        )
+        self.runner_ids.bind_and_verify_backends(
+            [self.attn_backend, *(self.prefill_micro_batch_attn_backends or ())]
+        )
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()

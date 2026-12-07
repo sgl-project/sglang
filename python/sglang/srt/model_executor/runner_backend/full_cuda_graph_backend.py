@@ -132,7 +132,16 @@ class FullCudaGraphBackend(BaseGraphBackend):
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
         if self._pool is None:
-            self._pool = get_or_create_global_graph_memory_pool(self._device_module)
+            # A draft model's graphs take their own pool. Shared with the target's,
+            # a draft all-reduce output can land on an address the target capture
+            # already registered with the custom all-reduce on some ranks but not
+            # others; the ranks' registration lists then differ and the IPC handle
+            # exchange at the end of the capture pairs the wrong buffers.
+            self._pool = (
+                self._device_module.graph_pool_handle()
+                if self._cuda_graph_runner.model_runner.is_draft_worker
+                else get_or_create_global_graph_memory_pool(self._device_module)
+            )
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
         try:

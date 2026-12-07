@@ -96,6 +96,10 @@ class MemoryPoolConfig:
     # The target priced a compact DFLASH draft pool per sliding-window token: the
     # draft pool holds swa_max_total_num_tokens rows indexed by the target's SWA ids.
     dflash_draft_follows_swa: bool = False
+    # The target window band a DSpark draft pool follows, by name: the draft
+    # pool holds the band's rows (--draft-window-band-tokens) and indexes them
+    # by the target's band ids. None without a band.
+    draft_window_band: Optional[str] = None
     # Live owner-token ceiling (user or PP), distinct from the arena's share.
     # None allows token KV to borrow unused state/window capacity.
     unified_full_cap_tokens: Optional[int] = None
@@ -115,15 +119,87 @@ logger = logging.getLogger(__name__)
 
 
 def _charges_dflash_draft_kv_per_token(kvc: KVCacheConfigurator) -> bool:
-    """A DFLASH draft KV ring is charged as a fixed pool instead
-    (KVCacheConfigurator._dflash_draft_kv_ring_bytes)."""
+    """A DFLASH draft KV ring and a draft window band are charged as fixed
+    pools instead (KVCacheConfigurator._dflash_draft_kv_ring_bytes,
+    KVCacheConfigurator._draft_window_band_bytes)."""
     return (
         not kvc.is_draft_worker
         and kvc.spec_algorithm.is_dflash_family()
         # DFLASH and DSPARK only build the draft on the final PP stage.
         and (kvc.pp_size == 1 or kvc.pp_group.is_last_rank)
         and not get_spec().speculative_dflash_draft_kv_ring
+        and get_spec().draft_window_band_tokens is None
     )
+
+
+def draft_window_band(kvc: KVCacheConfigurator) -> Optional[str]:
+    """The target window band a DSpark draft's KV follows, named by the
+    tokens the draft reads per step: its window's reach before the committed
+    length plus the verify block. None without --draft-window-band-tokens.
+    The band must hold the reach, a whole prefill chunk and the verify block
+    of every running request's tail."""
+    band_tokens = get_spec().draft_window_band_tokens
+    if band_tokens is None or kvc.is_draft_worker:
+        return None
+    from sglang.srt.mem_cache.kv.decl import window_sub_pool_name
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
+    )
+
+    check_draft_window_band_readers(kvc)
+    reach = get_dflash_attention_sliding_window_size(
+        kvc.spec_aux_config.draft_model_config.hf_config
+    )
+    num_draft_tokens = int(get_spec().speculative_num_draft_tokens)
+    chunk = get_schedule().chunked_prefill_size
+    if chunk is None or chunk <= 0:
+        raise ValueError("--draft-window-band-tokens needs chunked prefill")
+    least = reach + chunk + num_draft_tokens + get_schedule().page_size
+    if band_tokens < least:
+        raise ValueError(
+            f"--draft-window-band-tokens {band_tokens} is below the draft's reach "
+            f"{reach} + chunked prefill {chunk} + draft tokens {num_draft_tokens} "
+            f"+ page {get_schedule().page_size} = {least}"
+        )
+    return window_sub_pool_name(reach + num_draft_tokens)
+
+
+def check_draft_window_band_readers(kvc: KVCacheConfigurator) -> None:
+    """A draft following a window band reads and writes its KV only where the
+    band's ids are translated: the Triton backend's window rails and the
+    draft's own write ids. Refuse a setup that reads or writes it elsewhere."""
+    from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+    from sglang.srt.speculative.draft_worker_common import (
+        resolve_draft_worker_attention_backend,
+    )
+
+    draft_backend = resolve_draft_worker_attention_backend(algo_label="DSPARK")
+    if draft_backend != "triton":
+        raise ValueError(
+            "--draft-window-band-tokens needs the triton draft attention backend "
+            f"(--speculative-draft-attention-backend triton), got {draft_backend!r}: "
+            "other backends read the draft's KV by full-pool ids"
+        )
+    layer_types = get_dflash_layer_types(
+        kvc.spec_aux_config.draft_model_config.hf_config
+    )
+    if not layer_types or any(t != "sliding_attention" for t in layer_types):
+        raise ValueError(
+            "--draft-window-band-tokens needs a draft whose every layer is a "
+            f"sliding-window layer, got layer_types={layer_types!r}: a "
+            "full-attention draft layer reads the draft's KV by full-pool ids"
+        )
+    if not _is_hip:
+        raise ValueError(
+            "--draft-window-band-tokens needs ROCm: on CUDA and NPU the DSpark "
+            "verify epilogue writes the draft's KV at full-pool ids"
+        )
+    target_type = getattr(kvc.model_config.hf_text_config, "model_type", None)
+    if target_type == "deepseek_v41":
+        raise ValueError(
+            "--draft-window-band-tokens is refused with a DeepSeek-V4.1 target: "
+            "its DSpark verify epilogue writes the draft's KV at full-pool ids"
+        )
 
 
 def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
@@ -980,6 +1056,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        self._draft_window_band = draft_window_band(kvc)
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         window = kvc.target_window_sub_pool()
         self._fused_swa_entry = (
@@ -1142,6 +1219,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 else None
             ),
             dflash_draft_follows_swa=self._draft_follows_swa,
+            draft_window_band=self._draft_window_band,
         )
 
     def calculate_pool_sizes(

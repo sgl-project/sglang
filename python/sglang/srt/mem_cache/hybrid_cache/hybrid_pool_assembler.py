@@ -2516,6 +2516,14 @@ def register_stack_strategy(strategy: StackStrategy) -> None:
     _STRATEGIES.insert(0, strategy)
 
 
+def host_backed_components(cache: UnifiedRadixCache) -> set[ComponentType]:
+    """The tree components HiCache keeps host copies of: a slot without them
+    gets no host pool."""
+    return {
+        ct for ct, component in cache.components.items() if component.slot.host_backed
+    }
+
+
 def _select_strategy(kvcache: Any, components: set[ComponentType]) -> StackStrategy:
     for strategy in _STRATEGIES:
         if strategy.matches(kvcache, components):
@@ -2620,8 +2628,7 @@ def attach_hybrid_pool_to_unified_cache(
                 f"match the tree components {sorted(cache.components)}"
             )
         else:
-            components = set(cache.components.keys())
-            strategy = _select_strategy(kvcache, components)
+            strategy = _select_strategy(kvcache, host_backed_components(cache))
             result = strategy.build(
                 cache=cache,
                 kvcache=kvcache,
