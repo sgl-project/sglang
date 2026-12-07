@@ -4,6 +4,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_fused_mhc
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -14,13 +15,13 @@ class TestAmdFusedMhcCrossLayerGating(unittest.TestCase):
     """Gating and dispatch-preference tests (CPU, no kernels required)."""
 
     @mock.patch.object(deepseek_v4_fused_mhc, "is_gfx95_supported", return_value=True)
-    @mock.patch.object(deepseek_v4_fused_mhc, "_is_hip", True)
     def test_aiter_switch_accepts_every_declared_boolean_spelling(self, _mock_gfx95):
         """SGLANG_USE_AITER is a declared boolean: "yes" must enable the aiter
         mHC path here as it does in the readers that go through envs."""
         for value, expected in (("yes", True), ("1", True), ("no", False)):
             with (
                 self.subTest(value=value),
+                override_platform(is_hip=True),
                 mock.patch.dict("os.environ", {"SGLANG_USE_AITER": value}),
             ):
                 self.assertEqual(

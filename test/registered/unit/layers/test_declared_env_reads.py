@@ -19,6 +19,7 @@ import sglang
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import fp8, fp8_activation
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.runtime_context import override_platform
 from sglang.test.test_utils import CustomTestCase
 
 _LAYERS = Path(next(iter(sglang.__path__))) / "srt" / "layers"
@@ -56,7 +57,7 @@ class TestDeclaredEnvReads(CustomTestCase):
         down_proj = SimpleNamespace(quant_method=None)
         with (
             envs.SGLANG_USE_AITER.override("yes"),
-            patch.object(fp8_activation, "is_hip", return_value=True),
+            override_platform(is_hip=True),
             # gfx950 and SM100 hosts go on to probe down_proj unless tp_size != 1.
             patch.object(
                 fp8_activation, "get_parallel", return_value=SimpleNamespace(tp_size=2)

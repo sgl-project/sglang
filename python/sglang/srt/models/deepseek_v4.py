@@ -228,12 +228,12 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     LazyValue,
     ceil_align,
-    get_bool_env_var,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
     log_info_on_rank0,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 if _is_npu:
@@ -397,7 +397,7 @@ def _flashinfer_hc_pre(
     return layer_input, post.squeeze(-1), comb
 
 
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()

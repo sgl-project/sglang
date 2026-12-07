@@ -36,6 +36,7 @@ from sglang.srt.utils import (
     is_sail,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
@@ -44,7 +45,7 @@ _is_npu = is_npu()
 _is_musa = is_musa()
 _is_sail = is_sail()
 _is_fp8_fnuz = is_fp8_fnuz()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()

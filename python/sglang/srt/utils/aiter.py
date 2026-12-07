@@ -18,9 +18,16 @@ import os
 import sys
 
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import is_hip
 
 logger = logging.getLogger(__name__)
+
+
+def use_aiter() -> bool:
+    """Whether AITER kernels are on: a ROCm build with SGLANG_USE_AITER set."""
+    return get_platform().is_hip and envs.SGLANG_USE_AITER.get()
+
 
 _aiter_chip_info_cached = False
 
@@ -31,7 +38,7 @@ def maybe_pre_warm_aiter_chip_info() -> None:
     AITER chip info probes can shell out to rocminfo. During graph capture the
     GPU context is locked, so pre-caching CU_NUM/GPU_ARCHS avoids a hang.
     """
-    if not (envs.SGLANG_USE_AITER.get() and is_hip()):
+    if not use_aiter():
         return
 
     global _aiter_chip_info_cached

@@ -160,6 +160,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sail
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
 
@@ -995,7 +996,7 @@ class KimiK3MoE(nn.Module):
         bf16 in _forward_fused, which is bit-identical to the bf16 front."""
         return (
             # gfx950 AITER: a bf16 front would also round the fp32 correction bias
-            (not _is_hip or (_is_gfx95 and get_bool_env_var("SGLANG_USE_AITER")))
+            (not _is_hip or (_is_gfx95 and use_aiter()))
             and self._eligible_for_fused_front
             and self._front_w.dtype == torch.bfloat16
         )

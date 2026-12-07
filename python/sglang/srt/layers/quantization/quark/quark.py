@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.base_config import (  # noqa: E501
@@ -45,6 +44,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -1190,7 +1190,7 @@ class QuarkConfig(QuantizationConfig):
         # naming it would point the user at the wrong fix.
         if not is_hip():
             return self._warn_online_mxfp4_unavailable("this is not a ROCm build")
-        if not envs.SGLANG_USE_AITER.get():
+        if not use_aiter():
             return self._warn_online_mxfp4_unavailable("SGLANG_USE_AITER is not set")
         if not is_gfx95_supported():
             return self._warn_online_mxfp4_unavailable(

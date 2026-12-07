@@ -61,6 +61,7 @@ from sglang.srt.utils import (
     is_sail,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import torch_release
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.log_utils import print_warning_once
@@ -85,9 +86,9 @@ _is_sail = is_sail()
 # gfx1250 (RDNA4) cannot compile the AITER CK quant/GEMM kernels, and even when
 # CK builds it lacks the MFMA/WMMA instructions those kernels rely on. Force the
 # pure-triton block-fp8 path on gfx1250.
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip and not _is_gfx1250_supported
-_use_aiter_gfx95 = _use_aiter and _is_gfx95_supported
-_use_aiter_gfx942 = _use_aiter and is_gfx942_supported()
+_use_aiter_ck = use_aiter() and not _is_gfx1250_supported
+_use_aiter_gfx95 = _use_aiter_ck and _is_gfx95_supported
+_use_aiter_gfx942 = _use_aiter_ck and is_gfx942_supported()
 # Conservative, not a tuned crossover: ptpc beat block-fp8 up to M=512 on
 # MiniMax-M3 TP4 gfx950 shapes, but lost past M=64 on narrow ones (K=768).
 MXFP8_DENSE_PTPC_DECODE_MAX_M = 128
@@ -347,7 +348,7 @@ def use_aiter_triton_gemm_w8a8_tuned_gfx950(n: int, k: int) -> bool:
     ]
 
 
-if _use_aiter:
+if _use_aiter_ck:
     import aiter
     from aiter import gemm_a8w8_blockscale as ck_gemm_a8w8_blockscale
     from aiter import (
@@ -368,7 +369,7 @@ if _use_aiter:
     )
 
 _use_aiter_mxfp8_gfx1250 = False
-if envs.SGLANG_USE_AITER.get() and _is_hip and _is_gfx1250_supported:
+if use_aiter() and _is_gfx1250_supported:
     try:
         from aiter import dtypes as aiter_dtypes
         from aiter.ops.gemm_op_a8w8 import (
@@ -1399,7 +1400,7 @@ def _dispatch_explicit_backend(backend: Fp8GemmRunnerBackend) -> Callable:
         return cutlass_w8a8_block_fp8_linear_with_fallback
 
     elif backend.is_aiter():
-        if not _use_aiter:
+        if not _use_aiter_ck:
             raise RuntimeError(
                 "AITER backend requested via --fp8-gemm-backend=aiter, "
                 "but AITER is not available. AITER requires AMD GPUs with "
@@ -1510,13 +1511,13 @@ def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
         return flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
     elif get_platform().is_sm120:
         return cutlass_w8a8_block_fp8_linear_with_fallback
-    elif _use_aiter and _deterministic_inference_enabled():
+    elif _use_aiter_ck and _deterministic_inference_enabled():
         # AITER switches kernels and split-K settings with the number of tokens and
         # can differ run to run; the Triton GEMM uses one tile configuration per
         # weight shape and no split-K. Other layouts (32x32 UE8M0 on the MXFP8
         # routes) keep their own dispatch.
         return triton_w8a8_block_fp8_linear
-    elif _use_aiter:
+    elif _use_aiter_ck:
         return aiter_w8a8_block_fp8_linear
     elif _use_aiter_mxfp8_gfx1250:
         return aiter_mxfp8_gfx1250_block_fp8_linear
@@ -3171,7 +3172,7 @@ def use_aiter_bpreshuffle_gemm(output_size: int) -> bool:
     # is not a multiple of 64 raises "This GEMM is not supported!". Measured on
     # gfx950 for M=16384/N=32/K=4096, torch._scaled_mm rowwise runs that shape in
     # 14us against 90us for the cktile instance that does accept it.
-    return _use_aiter and output_size % 64 == 0
+    return _use_aiter_ck and output_size % 64 == 0
 
 
 def apply_fp8_linear_deterministic(
@@ -3482,7 +3483,7 @@ def apply_fp8_linear(
         and not per_tensor_activations
         and (
             (USE_ROWWISE_TORCH_SCALED_MM and rowwise_scale_layout_supported)
-            or _use_aiter
+            or _use_aiter_ck
         )
     ):
         # into this sector means use dynamic per-token-per-channel quant
