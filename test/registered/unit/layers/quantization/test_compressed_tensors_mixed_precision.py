@@ -622,7 +622,7 @@ class TestUntargetedLayers(CustomTestCase):
         self.assertIn("built unquantized: 1.", captured.output[-1])
 
     def test_fully_targeted_model_logs_no_summary(self):
-        config = _single_group_config(NVFP4_GROUP)
+        config = _single_group_config({**NVFP4_GROUP, "input_activations": None})
         config.get_moe_scheme(torch.nn.Module(), layer_name=EXPERTS_LAYER)
 
         with self.assertNoLogs(compressed_tensors.logger, level="WARNING"):
