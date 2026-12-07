@@ -112,6 +112,15 @@ def try_add_to_buffer(tensor: torch.Tensor) -> Optional[torch.Tensor]:
         return tensor
 
 
+def join_padded_mm_turn(
+    prefix: array, padded_turn: array, mm_inputs: MultimodalInputs
+) -> array:
+    encoder_len = mm_inputs.num_image_tokens
+    if encoder_len:
+        return padded_turn[:encoder_len] + prefix + padded_turn[encoder_len:]
+    return prefix + padded_turn
+
+
 def duplicate_pad_mm_input_ids(
     input_ids: array,
     mm_inputs: MultimodalInputs,
@@ -126,7 +135,7 @@ def duplicate_pad_mm_input_ids(
     padded_ids = pad_input_ids_func(turn_ids, mm_inputs)
     assert_int64_array(padded_ids, "pad_input_ids result")
     if prefix_len:
-        return input_ids[:prefix_len] + padded_ids
+        return join_padded_mm_turn(input_ids[:prefix_len], padded_ids, mm_inputs)
     # Preserve scheduler ownership: no-op models return the unpadded input,
     # and other models can retain the result in multimodal metadata.
     return padded_ids[:]

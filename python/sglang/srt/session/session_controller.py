@@ -17,6 +17,8 @@ import time
 import uuid
 from array import array
 from collections.abc import Callable
+from copy import copy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -316,7 +318,15 @@ class Session:
                 abort_message = dllm_error
 
         if last_req is not None:
-            new_req.multimodal_inputs = last_req.multimodal_inputs
+            inherited = last_req.multimodal_inputs
+            if (
+                session_params.offset
+                and inherited is not None
+                and inherited.image_pad_len
+            ):
+                kept = len(input_ids) - len(req.input_ids)
+                inherited = self._trim_llava_inputs(inherited, kept)
+            new_req.multimodal_inputs = inherited
             new_req.media_prefix_enabled = last_req.media_prefix_enabled
             new_req.bind_multimodal_cache_namespace()
             # An offset can truncate inherited media.
@@ -339,6 +349,44 @@ class Session:
             self.turns[req.rid] = new_req
 
         return new_req
+
+    @staticmethod
+    def _trim_llava_inputs(inputs, kept: int):
+        starts = inputs.image_offsets
+        lengths = inputs.image_pad_len
+        if not starts or starts[-1] + lengths[-1] <= kept:
+            return inputs
+        count = sum(start < kept for start in starts)
+        if not count:
+            return None
+        # The legacy processor emits one feature per image. Preserve all feature
+        # slots for prepacked inputs, where multiple images can share an item.
+        if len(inputs.mm_items) != len(starts):
+            return replace(
+                inputs,
+                image_offsets=[min(start, kept) for start in starts],
+                image_pad_len=[
+                    max(0, min(length, kept - start))
+                    for start, length in zip(starts, lengths)
+                ],
+            )
+        items = inputs.mm_items[:count]
+        kept_lengths = lengths[:count]
+        if starts[count - 1] + kept_lengths[-1] > kept:
+            kept_lengths[-1] = kept - starts[count - 1]
+            item = copy(items[-1])
+            item.offsets = [
+                (start, min(end, kept - 1))
+                for start, end in (item.offsets or [])
+                if start < kept
+            ]
+            items[-1] = item
+        return replace(
+            inputs,
+            mm_items=items,
+            image_offsets=starts[:count],
+            image_pad_len=kept_lengths,
+        )
 
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
@@ -476,7 +524,7 @@ class SessionController:
         )
 
     @staticmethod
-    def adjust_mm_offsets(prefix_len: int, image_inputs):
+    def adjust_mm_offsets(prefix_len: int, image_inputs, padded_prompt: array):
         # Padding runs in turn-local coordinates. Publish absolute positions
         # only after it finishes, including starts recorded by token-pair models.
         if image_inputs.image_offsets:
@@ -488,6 +536,12 @@ class SessionController:
                 x + prefix_len for x in image_inputs.data_offsets
             ]
         for mm_item in image_inputs.mm_items:
+            if (
+                mm_item.is_video()
+                and "pre_chunked_input_ids" in mm_item.model_specific_data
+            ):
+                # EVS indexes this snapshot with the absolute frame offsets below.
+                mm_item.set("pre_chunked_input_ids", padded_prompt[:])
             if mm_item.offsets:
                 mm_item.offsets = [
                     (start + prefix_len, end + prefix_len)

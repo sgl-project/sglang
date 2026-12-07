@@ -243,7 +243,7 @@ from sglang.srt.managers.min_free_slots_delayer import (
     resolve_min_free_slots,
 )
 from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
-from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
+from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
     RelayPayload,
@@ -3642,7 +3642,9 @@ class Scheduler(
         if prefix_len == 0:
             req.origin_input_ids = padded_input_ids
         else:
-            req.origin_input_ids = req.origin_input_ids[:prefix_len] + padded_input_ids
+            req.origin_input_ids = join_padded_mm_turn(
+                req.origin_input_ids[:prefix_len], padded_input_ids, image_inputs
+            )
         return True
 
     def _maybe_compute_mrope_positions(self, req) -> None:
@@ -4080,7 +4082,9 @@ class Scheduler(
                     prefix_len=prefix_len,
                 )
             if prefix_len:
-                SessionController.adjust_mm_offsets(prefix_len, image_inputs)
+                SessionController.adjust_mm_offsets(
+                    prefix_len, image_inputs, req.origin_input_ids
+                )
             req.extend_image_inputs(
                 image_inputs,
                 cache_page_size=(

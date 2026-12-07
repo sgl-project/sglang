@@ -407,10 +407,8 @@ class LlavaBaseForCausalLM(nn.Module):
                     for j in range(n_images):
                         image_offset = image_inputs[i].image_offsets[j]
 
-                        if (
-                            image_offset + image_inputs[i].image_pad_len[j]
-                            <= prefix_len
-                        ):
+                        span_len = image_inputs[i].image_pad_len[j]
+                        if span_len == 0 or (image_offset + span_len <= prefix_len):
                             pt += 1
                             continue
                         if image_offset >= prefix_len + seq_len:
@@ -421,6 +419,7 @@ class LlavaBaseForCausalLM(nn.Module):
                         # Squeeze batch dim from per-image features [1, feat, hidden]
                         if tmp_image_feature.ndim == 3:
                             tmp_image_feature = tmp_image_feature[0]
+                        tmp_image_feature = tmp_image_feature[:span_len]
                         pad_len = tmp_image_feature.shape[0]
 
                         input_offset = image_offset - prefix_len

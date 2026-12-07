@@ -28,17 +28,66 @@ class TestMultimodalTokensPadding(CustomTestCase):
         # LLaVA records the position of each padded image in the current turn.
         parent = MultimodalInputs(mm_items=[], image_pad_len=[4])
         parent.image_offsets = [3]
-        SessionController.adjust_mm_offsets(60, parent)
+        SessionController.adjust_mm_offsets(60, parent, array("q"))
         self.assertEqual(parent.image_offsets, [63])
 
         appended = MultimodalInputs(mm_items=[], image_pad_len=[2, 4])
         appended.image_offsets = [0, 3]
-        SessionController.adjust_mm_offsets(70, appended)
+        SessionController.adjust_mm_offsets(70, appended, array("q"))
         branch = replace(parent)
         branch.merge(appended)
         self.assertEqual(branch.image_offsets, [63, 70, 73])
         self.assertEqual(branch.image_pad_len, [4, 2, 4])
         self.assertEqual(parent.image_offsets, [63])
+
+    def test_encoder_slots_precede_retained_decoder_history(self):
+        inputs = MultimodalInputs(mm_items=[])
+
+        def pad(turn, mm):
+            mm.num_image_tokens = 2
+            return array("q", [51, 51]) + turn
+
+        self.assertEqual(
+            duplicate_pad_mm_input_ids(
+                array("q", [10, 11, 12]), inputs, pad, prefix_len=2
+            ),
+            array("q", [51, 51, 10, 11, 12]),
+        )
+
+    def test_evs_rebased_offsets_index_the_saved_prompt(self):
+        item = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            offsets=[(1, 2)],
+            model_specific_data={"pre_chunked_input_ids": [0, 1, 2]},
+        )
+        prompt = array("q", [42, 43, 0, 1, 2])
+        SessionController.adjust_mm_offsets(
+            2, MultimodalInputs(mm_items=[item]), prompt
+        )
+        self.assertEqual(item.offsets, [(3, 4)])
+        self.assertEqual(item.pre_chunked_input_ids, prompt)
+        self.assertIsNot(item.pre_chunked_input_ids, prompt)
+
+    def test_offset_branch_drops_future_images_and_clips_the_boundary(self):
+        items = [
+            MultimodalDataItem(modality=Modality.IMAGE, offsets=[(a, a + 4)])
+            for a in (3, 1000)
+        ]
+        parent = MultimodalInputs(
+            mm_items=items, image_offsets=[3, 1000], image_pad_len=[5, 5]
+        )
+        self.assertIsNone(Session._trim_llava_inputs(parent, 3))
+        partial = Session._trim_llava_inputs(parent, 5)
+        self.assertEqual(partial.image_pad_len, [2])
+        self.assertEqual(partial.mm_items[0].offsets, [(3, 4)])
+        branch = Session._trim_llava_inputs(parent, 10)
+        addition = MultimodalInputs(
+            mm_items=[items[1]], image_offsets=[12], image_pad_len=[5]
+        )
+        branch.merge(addition)
+        self.assertEqual(branch.image_offsets, [3, 12])
+        self.assertEqual(parent.image_offsets, [3, 1000])
+        self.assertEqual(parent.mm_items[0].offsets, [(3, 7)])
 
     def test_appended_turn_preserves_saved_image_keys(self):
         # Branch twice from A, first with B and then with A. The tokens and
@@ -75,7 +124,7 @@ class TestMultimodalTokensPadding(CustomTestCase):
                     result = duplicate_pad_mm_input_ids(
                         parent + incoming.input_ids, turn, pad, prefix_len=len(parent)
                     )
-                    SessionController.adjust_mm_offsets(len(parent), turn)
+                    SessionController.adjust_mm_offsets(len(parent), turn, result)
                     full = MultimodalInputs(
                         mm_items=[media(23, 1), media(key, len(parent) + 1)],
                         im_token_id=IMAGE_TOKEN_ID,
