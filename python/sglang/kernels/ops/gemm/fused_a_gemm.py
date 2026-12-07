@@ -42,7 +42,8 @@ _K_ALIGNMENT = {
 }
 
 _IS_CUDA = is_cuda()
-_DEVICE_SM = get_device_sm()
+# Read only on CUDA: off it (NPU through torch.cuda) the capability query fails at import.
+_DEVICE_SM = get_device_sm() if _IS_CUDA else 0
 # The kernel's limit: two 8-token MMA tiles.
 _FP8_MAX_TOKENS = 16
 # (N, K) of the block-FP8 self_attn projections served by the W8A16 kernel (GLM-5.2 TP4 and TP8 shards, incl. indexer wq_b).
