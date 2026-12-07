@@ -38,7 +38,10 @@ class GptOssDetector(BaseFormatDetector):
 
     def has_tool_call(self, text: str) -> bool:
         """Check if text contains TypeScript-style function call markers."""
-        return self.bot_token in text or "<|channel|>commentary to=" in text
+        return self.bot_token in text or (
+            text.startswith("<|channel|>commentary to=")
+            and text.endswith(self.eot_token)
+        )
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """Parse TypeScript-style function calls from complete text."""
