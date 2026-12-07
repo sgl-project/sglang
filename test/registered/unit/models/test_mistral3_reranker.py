@@ -47,6 +47,7 @@ class TestMistral3Reranker(CustomTestCase):
             extend_seq_lens=torch.tensor([64, 2]),
             dimensions=None,
             return_pooled_hidden_states=True,
+            token_indices_to_pool=None,
         )
         result = model(None, None, batch)
         torch.testing.assert_close(result.embeddings, torch.tensor([[-750.0], [1.0]]))
