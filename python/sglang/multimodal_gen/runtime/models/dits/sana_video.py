@@ -431,6 +431,7 @@ class SanaVideoTransformerBlock(nn.Module):
         height: int,
         width: int,
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        cfg_prefix: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
         batch_size = hidden_states.shape[0]
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
@@ -438,14 +439,19 @@ class SanaVideoTransformerBlock(nn.Module):
             + timestep.reshape(batch_size, timestep.shape[1], 6, -1)
         ).unbind(dim=2)
 
-        norm_hidden_states = sana_ln_modulate(
-            self.norm1, hidden_states, scale_msa, shift_msa, allow_eager=True
-        )
-        hidden_states = sana_residual_gate_add(
-            hidden_states,
-            self.attn1(norm_hidden_states.to(hidden_states.dtype), rotary_emb),
-            gate_msa,
-        )
+        if cfg_prefix:
+            hidden_states = cfg_prefix.pop()
+        else:
+            norm_hidden_states = sana_ln_modulate(
+                self.norm1, hidden_states, scale_msa, shift_msa, allow_eager=True
+            )
+            hidden_states = sana_residual_gate_add(
+                hidden_states,
+                self.attn1(norm_hidden_states.to(hidden_states.dtype), rotary_emb),
+                gate_msa,
+            )
+            if cfg_prefix is not None:
+                cfg_prefix.append(hidden_states)
         hidden_states = hidden_states + self.attn2(
             hidden_states, encoder_hidden_states, encoder_attention_mask
         )
@@ -553,6 +559,7 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         timestep: torch.Tensor,
         guidance: torch.Tensor | None = None,
         encoder_attention_mask: torch.Tensor | None = None,
+        first_block_cfg_prefix: list[torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         del guidance, kwargs
@@ -596,7 +603,13 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 post_patch_height,
                 post_patch_width,
                 rotary_emb,
+                **(
+                    {"cfg_prefix": first_block_cfg_prefix}
+                    if first_block_cfg_prefix is not None
+                    else {}
+                ),
             )
+            first_block_cfg_prefix = None
 
         hidden_states = self.norm_out(
             hidden_states, embedded_timestep, self.scale_shift_table

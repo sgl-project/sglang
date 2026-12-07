@@ -81,7 +81,7 @@ from sglang.srt.server_args import (
 )
 from sglang.srt.utils import numa_utils
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import maybe_reindex_device_id
+from sglang.srt.utils.device import local_worker_gpu_id, maybe_reindex_device_id
 from sglang.srt.utils.log_utils import configure_logger
 from sglang.srt.utils.network import (
     NetworkAddress,
@@ -248,6 +248,7 @@ class DataParallelController:
         # Launch data parallel workers
         self.scheduler_procs = []
         self.local_kv_hint_sources = []
+        self.local_kv_event_sources = []
         self.workers: list[zmq.Socket | None] = [None] * self.max_dp_size
         self.status: list[bool] = list(self.dp_active)
         self._active_workers: list[int] = list(range(self.launch_dp_size))
@@ -803,11 +804,14 @@ class DataParallelController:
                     rank_port_args.nccl_port = port_args.nccl_port
                     rank_port_args.instance_id = port_args.instance_id
 
-                gpu_id = (
-                    get_device().base_gpu_id
-                    + base_gpu_id
-                    + ((pp_rank % pp_size_per_node) * tp_size_per_node)
-                    + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
+                gpu_id = local_worker_gpu_id(
+                    get_device().base_gpu_id,
+                    get_device().gpu_id_step,
+                    tp_size_per_node,
+                    tp_rank,
+                    pp_rank,
+                    pp_size_per_node,
+                    dp_gpu_offset=base_gpu_id,
                 )
                 # Derive the child's EP rank for its display label.
                 moe_ep_rank = (
@@ -870,9 +874,15 @@ class DataParallelController:
             for info in scheduler_info
             for source in info.get("kv_hint_sources", [])
         ]
+        event_sources = [
+            source
+            for info in scheduler_info
+            for source in info.get("kv_event_sources", [])
+        ]
         with self.env_lock:
             # Only a storage backend owning a router source reports any.
             self.local_kv_hint_sources.extend(hint_sources)
+            self.local_kv_event_sources.extend(event_sources)
 
         self._record_scheduler_init_infos(scheduler_info)
 
@@ -1014,7 +1024,18 @@ class DataParallelController:
             logger.exception("[DPC] could not report rid=%s back to the tokenizer", rid)
 
     def event_loop(self):
+        poller = zmq.Poller()
+        poller.register(self.recv_from_tokenizer, zmq.POLLIN)
+        watchdog_timeout = get_device().soft_watchdog_timeout
+        poll_timeout_ms = 100
+        if watchdog_timeout is not None:
+            # Wake to feed the watchdog even when requests stop arriving.
+            poll_timeout_ms = max(1, min(poll_timeout_ms, int(watchdog_timeout * 500)))
+
         while True:
+            self.soft_watchdog.feed()
+            if not poller.poll(poll_timeout_ms):
+                continue
             while True:
                 self.soft_watchdog.feed()
                 try:
@@ -1085,6 +1106,12 @@ def run_data_parallel_controller_process(
         if controller.local_kv_hint_sources:
             init_info["kv_hint_sources"] = sorted(
                 controller.local_kv_hint_sources, key=lambda source: source["dp_rank"]
+            )
+        # Schedulers report raw event sources only for a storage backend that
+        # publishes its own residency.
+        if controller.local_kv_event_sources:
+            init_info["kv_event_sources"] = sorted(
+                controller.local_kv_event_sources, key=lambda source: source["dp_rank"]
             )
         pipe_writer.send(init_info)
         # The primary owns routing for the expanded scheduler set.
