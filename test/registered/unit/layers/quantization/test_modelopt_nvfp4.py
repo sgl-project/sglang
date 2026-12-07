@@ -145,6 +145,13 @@ class TestModelOptNvfp4(CustomTestCase):
             ),
             ("shared_expert", (), [], False),
             ("shared_expert", projections, [], True),
+            # A BF16 MTP layer listed module by module does not veto the table's layers.
+            (
+                "shared_experts",
+                projections,
+                [f"model.layers.61.mlp.shared_experts.{proj}" for proj in projections],
+                True,
+            ),
         ):
             with self.subTest(
                 name=shared_name, shared=shared_projections, excluded=excluded

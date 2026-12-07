@@ -320,6 +320,17 @@ def _routed_expert_quant_algos(quantized_layers: Dict[str, Any]) -> set[str]:
     }
 
 
+_BARE_LAYER_EXPERTS = re.compile(r"(?:^|\.)layers\.\d+\.experts\b")
+
+
+def _has_bare_layer_expert_names(quantized_layers: Dict[str, Any]) -> bool:
+    # Mistral Large 4's checkpoint names (layers.N.experts, no .mlp. module), which
+    # the per-layer walk in can_fuse_shared_expert cannot parse.
+    return not any(".mlp." in name for name in quantized_layers) and any(
+        _BARE_LAYER_EXPERTS.search(name) for name in quantized_layers
+    )
+
+
 def _shared_expert_algos_match_routed(quantized_layers: Dict[str, Any]) -> bool:
     shared_algos = {
         str(info["quant_algo"]).upper()
@@ -1096,13 +1107,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     def can_fuse_shared_expert(self) -> bool:
         # Fusion puts shared and routed experts in the same packed buffers.
         # MIXED_PRECISION can leave shared experts in BF16 beside NVFP4 experts.
-        # The fusion gate runs before the model renames checkpoint modules, so the
-        # name-agnostic check also covers tables the per-layer walk below cannot
-        # parse (Mistral Large 4's layers.N.experts / layers.N.shared_experts.w1).
-        if _excludes_shared_expert_body(
-            self.exclude_modules
-        ) or not _shared_expert_algos_match_routed(self.quantized_layers):
-            return False
+        if _has_bare_layer_expert_names(self.quantized_layers):
+            # The fusion gate runs before the model renames these checkpoint modules.
+            return not _excludes_shared_expert_body(
+                self.exclude_modules
+            ) and _shared_expert_algos_match_routed(self.quantized_layers)
 
         def algo(prefix: str, *, linear: bool = False) -> Optional[str]:
             if self.is_layer_excluded(prefix) or (
