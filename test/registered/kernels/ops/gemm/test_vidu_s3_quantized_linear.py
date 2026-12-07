@@ -14,6 +14,11 @@ from sglang.kernels.ops.gemm.vidu_s3_w4a8 import (
     unpack_w4a8_weight,
     w4a8_linear,
 )
+from sglang.kernels.ops.moe.vidu_s3_moe import dispatch
+from sglang.multimodal_gen.runtime.models.dits.vidu_s3.quantized import (
+    GroupedW4A8Linear,
+    W4A8Linear,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -21,6 +26,39 @@ register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-la
 
 
 class TestViduS3QuantizedLinear(CustomTestCase):
+    def test_w4a8_reloads_with_inference_buffers(self):
+        x = torch.ones(2, 128, dtype=torch.bfloat16, device="cuda")
+        routing = dispatch(torch.tensor([[0], [1]], device="cuda"), 2)
+        for grouped in (False, True):
+            for unversioned in ("weight", "group_scale", "both"):
+                with self.subTest(grouped=grouped, unversioned=unversioned):
+                    layer = (
+                        GroupedW4A8Linear(2, 128, 64)
+                        if grouped
+                        else W4A8Linear(128, 64)
+                    ).cuda()
+                    with torch.inference_mode():
+                        for field in ("weight", "group_scale"):
+                            if unversioned in (field, "both"):
+                                setattr(layer, field, getattr(layer, field).clone())
+                        layer.inv_smooth.fill_(1)
+                        layer.channel_scale.fill_(1)
+                        for packed, scale, expected in (
+                            (0x11, 1, 128),
+                            (0x22, 1, 256),
+                            (0x22, 2, 512),
+                        ):
+                            layer.weight.fill_(packed)
+                            layer.group_scale.fill_(scale)
+                            if grouped:
+                                out = layer(x, routing, gather=True)
+                                out = out[routing.reverse_indices[:, 0].long()]
+                            else:
+                                out = layer(x)
+                            torch.testing.assert_close(
+                                out, torch.full_like(out, expected), rtol=0, atol=0
+                            )
+
     def test_w4a8_planar_sign_magnitude_and_zero_padding(self):
         # Include partial edge tiles on both the small and large projection paths.
         for m, n, k in ((5, 19, 128), (5, 19, 193), (129, 1025, 193)):

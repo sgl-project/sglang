@@ -23,8 +23,15 @@ def _can_cache_derived_weight(weight: Tensor, extra_bytes: int) -> bool:
     return free_bytes - extra_bytes >= _DERIVED_CACHE_MIN_FREE_BYTES
 
 
-def _weight_cache_key(tensor: Tensor) -> tuple[int, int, torch.device]:
-    return (tensor.data_ptr(), tensor._version, tensor.device)
+def _weight_cache_key(weight: Tensor, group_scale: Tensor):
+    # Inference tensors do not track in-place modifications. Read their packed
+    # data on every call so a checkpoint reload cannot reuse stale weights.
+    if weight.is_inference() or group_scale.is_inference():
+        return None
+    return (
+        (weight.data_ptr(), weight._version, weight.device),
+        (group_scale.data_ptr(), group_scale._version, group_scale.device),
+    )
 
 
 def hold_int8_weights_in_bf16(model: nn.Module, device: torch.device) -> None:
@@ -187,7 +194,7 @@ class W4A8Linear(nn.Module):
         cap = torch.cuda.get_device_capability(self.weight.device)
         if cap < (9, 0):
             return None
-        key = (_weight_cache_key(self.weight), _weight_cache_key(self.group_scale))
+        key = _weight_cache_key(self.weight, self.group_scale)
         if self._unpacked_key != key:
             from sglang.kernels.ops.gemm.vidu_s3_w4a8 import unpack_w4a8_weight
 
@@ -199,7 +206,7 @@ class W4A8Linear(nn.Module):
                 * padded_k
                 * (2 if target_dtype == torch.bfloat16 else 1)
             )
-            if _can_cache_derived_weight(self.weight, extra_bytes):
+            if key is not None and _can_cache_derived_weight(self.weight, extra_bytes):
                 self._unpacked_weight = unpack_w4a8_weight(
                     self.weight, self.group_scale, dtype=target_dtype
                 )
@@ -290,14 +297,14 @@ class GroupedW4A8Linear(nn.Module):
         cap = torch.cuda.get_device_capability(self.weight.device)
         if cap < (9, 0):
             return None
-        key = (_weight_cache_key(self.weight), _weight_cache_key(self.group_scale))
+        key = _weight_cache_key(self.weight, self.group_scale)
         if self._unpacked_key != key:
             from sglang.kernels.ops.gemm.vidu_s3_w4a8 import unpack_w4a8_weight
 
             # Keep grouped expert weights in INT8 (1 byte/weight) for HBM efficiency;
             # SM90/SM100 run native INT8 TMA dots and SM103 widens to BF16 in registers.
             extra_bytes = self.weight.numel() * 2
-            if _can_cache_derived_weight(self.weight, extra_bytes):
+            if key is not None and _can_cache_derived_weight(self.weight, extra_bytes):
                 self._unpacked_weight = unpack_w4a8_weight(
                     self.weight, self.group_scale, dtype=torch.int8
                 )
