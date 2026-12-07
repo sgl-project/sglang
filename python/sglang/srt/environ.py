@@ -1917,6 +1917,10 @@ class Envs:
     # cos/sin, fp16/bf16/fp32 Q/K and neox layout; a no-op on every other arch.
     # False forces the per-token kernel.
     SGLANG_FUSED_ROPE_KV_TILED = EnvBool(True)
+    # gfx1250: the tiled kernel with small tiles (4 tokens x 4 q heads a program, 4 warps) for any eligible call
+    # from this many tokens up to the large-T threshold (256). Default 256 = off. Kernel time -34 % at T=168,
+    # -14 % at T=84; at T <= 44 the per-token kernel stays faster.
+    SGLANG_FUSED_ROPE_KV_TILED_DECODE_MIN_T = EnvInt(256)
     SGLANG_ROPE_CACHE_FP32 = EnvBool(False)
     SGLANG_ROPE_CACHE_SAFETY_MARGIN = EnvInt(256)
     SGLANG_ROPE_CACHE_ALIGN = EnvInt(128)

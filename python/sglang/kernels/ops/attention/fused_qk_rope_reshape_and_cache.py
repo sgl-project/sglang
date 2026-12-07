@@ -13,6 +13,16 @@ _TILED_MIN_T = 256
 _TILED_BLOCK_T = 16
 _TILED_HB = 8
 _TILED_WARPS = 4
+# Decode sizes (SGLANG_FUSED_ROPE_KV_TILED_DECODE_MIN_T <= T < _TILED_MIN_T): smaller tiles fill the GPU.
+_TILED_DECODE_BLOCK_T = 4
+_TILED_DECODE_HB = 4
+_TILED_DECODE_WARPS = 4
+
+
+def _tiled_min_t() -> int:
+    return min(_TILED_MIN_T, envs.SGLANG_FUSED_ROPE_KV_TILED_DECODE_MIN_T.get())
+
+
 _TILED_QK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
@@ -39,7 +49,7 @@ def _use_tiled(
     if not (
         envs.SGLANG_FUSED_ROPE_KV_TILED.get()
         and is_gfx1250_supported()
-        and t >= _TILED_MIN_T
+        and t >= _tiled_min_t()
         and t_slot == t
         and cos_sin.dtype == torch.float32
         and q.dtype in _TILED_QK_DTYPES
@@ -894,8 +904,12 @@ def fused_qk_rope_reshape_and_cache(
         value_cache,
         cos_sin,
     ):
-        hb = _TILED_HB if qh % _TILED_HB == 0 else kh
-        grid = (triton.cdiv(t, _TILED_BLOCK_T), qh // hb + 1)
+        if t >= _TILED_MIN_T:
+            block_t, hb, warps = _TILED_BLOCK_T, _TILED_HB, _TILED_WARPS
+        else:
+            block_t, hb, warps = _TILED_DECODE_BLOCK_T, _TILED_DECODE_HB, _TILED_DECODE_WARPS
+        hb = hb if qh % hb == 0 else kh
+        grid = (triton.cdiv(t, block_t), qh // hb + 1)
         _fused_qk_rope_cache_tiled_kernel[grid](
             q,
             k,
@@ -932,14 +946,14 @@ def fused_qk_rope_reshape_and_cache(
             QH=qh,
             KH=kh,
             HB=hb,
-            BLOCK_T=_TILED_BLOCK_T,
+            BLOCK_T=block_t,
             D=d,
             BLOCK_SIZE=block_size,
             HAVE_POS=(offs is not None),
             HAVE_K_SCALE=(k_scale is not None and apply_scale),
             HAVE_V_SCALE=(v_scale is not None and apply_scale),
             HAS_SWA=(swa_slot_mapping is not None),
-            num_warps=_TILED_WARPS,
+            num_warps=warps,
         )
         return q_out.view(-1, qh * d), k_out, key_cache, value_cache
 
