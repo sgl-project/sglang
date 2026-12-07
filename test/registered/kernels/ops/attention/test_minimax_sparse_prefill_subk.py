@@ -76,3 +76,9 @@ def test_subk_tiled_prefill_matches_untiled(monkeypatch, fp8_kv):
     monkeypatch.setattr(topk_sparse, "_sparse_subk", lambda block_size_k: 0)
     untiled = _run(q, k, v, meta)
     torch.testing.assert_close(tiled.float(), untiled.float(), atol=2e-2, rtol=2e-2)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v", "-s"]))
