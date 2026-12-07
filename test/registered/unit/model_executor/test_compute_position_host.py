@@ -40,3 +40,9 @@ def test_matches_compute_position_torch(prefix_lens, seq_lens):
     assert start_loc.dtype == expected_start_loc.dtype == torch.int32
     assert torch.equal(positions, expected_positions)
     assert torch.equal(start_loc, expected_start_loc)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))
