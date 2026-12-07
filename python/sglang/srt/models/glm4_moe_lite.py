@@ -67,7 +67,6 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     filter_moe_weight_param_global_expert,
     get_num_fused_shared_experts,
-    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import PPMissingLayer
@@ -726,7 +725,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None. Asked by
         the loader before any layer is built."""
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "
