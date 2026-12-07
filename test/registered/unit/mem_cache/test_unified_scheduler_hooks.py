@@ -21,13 +21,12 @@ maybe_stub_sgl_kernel()
 
 from test_unified_page_writability import _Bands, _chain  # noqa: E402
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.utils import EmbeddingBatchResult
 from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _Event:
@@ -124,9 +123,7 @@ class TestEmbeddingForwardRecords(_Bands):
         scheduler.scheduler_stage_metrics = None
         scheduler._on_step_launch = mock.Mock()
         scheduler.forward_sleep_time = None
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.is_generation = False
-        scheduler.enable_overlap = True
         scheduler.enable_unified_memory = True
         scheduler.enable_unified_cache_external_linker = False
         scheduler.record_batch_in_overlap = mock.Mock()
