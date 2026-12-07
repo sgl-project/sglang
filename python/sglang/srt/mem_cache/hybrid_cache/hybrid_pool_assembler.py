@@ -957,6 +957,7 @@ def build_deepseek_v4_hicache_stack(
     )
     if drops_late_swa:
         # Storage keys must not mix SWA pages with and without the late layers.
+        # TODO(vincentzed): allow PD prefill to reuse decode's full-layer L3 pages.
         logical_host_pool.storage_format_tag = "early-swa"
     entries = [
         build_pool_entry(
