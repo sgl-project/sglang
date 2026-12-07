@@ -30,6 +30,7 @@ from .scoring import (
     dense_prefill_topk,
     get_deep_gemm_prefill_data,
     prefill_requests,
+    prefill_topk_indices,
     score_tiles,
     select_decode,
     write_decode,
@@ -326,8 +327,14 @@ class DenseBlocksBackend:
                         ),
                     )
                 )
-                _, idx = self.selector.dense(chunk.scores, request.k)
-                write_prefill(inputs, request, chunk, idx)
+                # The fused selection writes into the same score buffer the block ids
+                # above were read from, so those have to be taken first.
+                write_prefill(
+                    inputs,
+                    request,
+                    chunk,
+                    prefill_topk_indices(request, chunk, selector=self.selector),
+                )
         width = max((ids.shape[1] for _, ids in picked), default=0)
         blocks = torch.full(
             (inputs.positions.shape[0], width),

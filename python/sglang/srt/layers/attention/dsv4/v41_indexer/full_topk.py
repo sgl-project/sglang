@@ -22,6 +22,7 @@ from .scoring import (
     get_deep_gemm_decode_data,
     get_deep_gemm_prefill_data,
     prefill_requests,
+    prefill_topk_indices,
     select_decode,
     sharded_dense_prefill_topk,
     write_prefill,
@@ -150,8 +151,12 @@ class FullTopKIndexer:
         )
         for request, chunks in requests:
             for chunk in chunks:
-                _, idx = self.selector.dense(chunk.scores, request.k)
-                write_prefill(inputs, request, chunk, idx)
+                write_prefill(
+                    inputs,
+                    request,
+                    chunk,
+                    prefill_topk_indices(request, chunk, selector=self.selector),
+                )
 
     def _deep_gemm_decode(self, inputs: DecodeInputs) -> None:
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
