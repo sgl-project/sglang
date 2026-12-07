@@ -81,6 +81,9 @@ from sglang.srt.weight_cache.vmm_layout import (
     plan_vmm_pack,
     plan_vmm_pack_pinned,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 CPU = torch.device("cpu")
 
@@ -1036,8 +1039,8 @@ class TestThreePhaseHotswapAndSchedulerIntegration(unittest.TestCase):
             self.assertEqual(flushed[0], 3)
 
 
-class TestAuditR1Regressions(unittest.TestCase):
-    """Targeted regression tests for every P0/P1 finding from GPT-6.2 R1 audit."""
+class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
+    """Regression tests for VMM hot-swap edge cases, failure paths, and protocol compatibility."""
 
     def test_streaming_mandatory_clone_deferred_dict_and_daemon_expected_keys(
         self,
@@ -1174,8 +1177,8 @@ class TestAuditR1Regressions(unittest.TestCase):
             )
 
     def test_selector_fd_reuse_after_status_reap_and_legacy_v5_fetch(self):
-        """Reproduces GPT P1-1 (status reap + immediate consecutive fetch reusing
-        the closed fd number) and P1-2 (legacy v5 fetch without lease=True)."""
+        """Verifies selector unregister-before-close on status reap + immediate
+        consecutive fetch reusing the closed fd, and legacy v5 fetch without lease=True."""
         before_fds = _open_fd_count()
         with tempfile.TemporaryDirectory() as tmpdir:
             sock_path = os.path.join(tmpdir, "daemon.sock")
@@ -1624,8 +1627,8 @@ class TestAuditR1Regressions(unittest.TestCase):
     def test_mode_a_evict_preserves_last_committed_and_tp2_backend_init_fail_no_hang(
         self,
     ):
-        """Covers GPT R3 P0-2 (evict preserves last_committed_version for parent_version)
-        and P0-3 (single-rank create_daemon_transport_backend failure still votes)."""
+        """Verifies evict preserves last_committed_version for parent_version
+        and single-rank create_daemon_transport_backend failure still votes."""
         from sglang.srt.configs.device_config import DeviceConfig
         from sglang.srt.configs.load_config import LoadConfig
         from sglang.srt.model_loader.utils import notify_model_constructed
@@ -1767,7 +1770,7 @@ class TestAuditR1Regressions(unittest.TestCase):
         _ = CacheDaemonLoader
 
     def test_per_path_validation_catches_swapped_params_and_detached_plain_attr(self):
-        """Covers GPT R3 P1-1: swapped parameters and detached MLA plain attrs (w_kc)."""
+        """Verifies swapped parameters and detached MLA plain attrs (w_kc) are caught."""
         class _MlaLikeModel(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -1841,7 +1844,7 @@ class TestAuditR1Regressions(unittest.TestCase):
         self.assertIn("HiCache", topo_err)
 
     def test_ingest_stream_rpc_over_unix_socket_publishes_with_bucket_ack(self):
-        """Covers GPT R3 P0-1: live daemon ingest_stream RPC + BUCKET_ACK + expected_keys."""
+        """Verifies live daemon ingest_stream RPC + BUCKET_ACK + expected_keys."""
         with tempfile.TemporaryDirectory() as tmpdir:
             sock_path = os.path.join(tmpdir, "daemon.sock")
             ready_path = os.path.join(tmpdir, "daemon.ready")

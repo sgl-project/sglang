@@ -514,4 +514,3 @@ def plan_vmm_pack_pinned(
         slots=slots,
         entries=entries_out,
     )
-
