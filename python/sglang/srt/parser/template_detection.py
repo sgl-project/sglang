@@ -150,6 +150,35 @@ def _get_toggle_default_filter(node: jinja2.nodes.Node, param: str) -> Optional[
     return None if boolean_mode and default_value else default_value
 
 
+def _is_missing_test(test, param):
+    negated = isinstance(test, jinja2.nodes.Not)
+    if negated:
+        test = test.node
+    if (
+        isinstance(test, jinja2.nodes.Test)
+        and test.name in ("defined", "undefined")
+        and isinstance(test.node, jinja2.nodes.Name)
+        and test.node.name == param
+    ):
+        return (test.name == "undefined") != negated
+    return None
+
+
+def _is_preserving_conditional(node, param):
+    if not isinstance(node, jinja2.nodes.CondExpr):
+        return False
+    missing = _is_missing_test(node.test, param)
+    if missing is None:
+        return False
+    default, defined = (node.expr1, node.expr2) if missing else (node.expr2, node.expr1)
+    return (
+        isinstance(defined, jinja2.nodes.Name)
+        and defined.name == param
+        and isinstance(default, jinja2.nodes.Const)
+        and isinstance(default.value, bool)
+    )
+
+
 def _generation_statements(statements):
     for node in statements:
         if (
@@ -206,20 +235,10 @@ def _get_guarded_toggle_default(
         )
     # Unrelated conditional branches cannot establish a default for every request.
     for node in guards:
-        test = node.test
-        negated = isinstance(test, jinja2.nodes.Not)
-        if negated:
-            test = test.node
-        if not (
-            isinstance(test, jinja2.nodes.Test)
-            and test.name in ("defined", "undefined")
-            and isinstance(test.node, jinja2.nodes.Name)
-            and test.node.name == param
-        ):
+        missing = _is_missing_test(node.test, param)
+        if missing is None:
             continue
-        missing_branch = (
-            node.body if (test.name == "undefined") != negated else node.else_
-        )
+        missing_branch = node.body if missing else node.else_
         if missing_branch is node.else_ and node.elif_:
             # An intervening condition may intercept an undefined value.
             continue
@@ -256,7 +275,10 @@ def _get_guarded_toggle_default(
                     )
                     or (
                         i > assignment_index
-                        and _get_toggle_default_filter(other.node, param) is not None
+                        and (
+                            _get_toggle_default_filter(other.node, param) is not None
+                            or _is_preserving_conditional(other.node, param)
+                        )
                     )
                 )
             )
@@ -613,6 +635,20 @@ def _is_qwen3(ctx):
     )
 
 
+def _is_qwen_tool_call(ctx):
+    if any(
+        ctx.has_text(marker) for marker in ("<param_key>", "<arg_key>", "<parameter=")
+    ):
+        return False
+    return (
+        _is_qwen3(ctx)
+        or ctx.has_pattern(
+            r"<tool_call>(?:\s|\\n)*(?:\{[\s\\]*[\"']|\[\s*\{|\{\{-?\s*[^}]*\|\s*tojson\b)"
+        )
+        and ctx.has_text("</tool_call>")
+    )
+
+
 def _is_ling3(ctx):
     return (
         ctx.has_text("<role>SYSTEM</role>")
@@ -735,12 +771,7 @@ TOOL_CALL_PARSER_RULES = (
     DetectionRule(
         name="qwen",
         value="qwen",
-        # More specific XML formats match above; this also covers JSON emitted
-        # by a tojson expression rather than written literally in the template.
-        predicate=lambda ctx: (
-            _is_qwen3(ctx)
-            or (ctx.has_text("<tool_call>") and ctx.has_text("</tool_call>"))
-        ),
+        predicate=_is_qwen_tool_call,
     ),
     DetectionRule(name="deepseek_v3", value="deepseekv3", predicate=_is_deepseek_v3),
     DetectionRule(name="deepseek_r1", value="deepseekv3", predicate=_is_deepseek_r1),

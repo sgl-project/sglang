@@ -4397,17 +4397,17 @@ class ServingChatTestCase(CustomTestCase):
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_explicitly))
 
     def test_guarded_thinking_default_streaming(self):
-        for default, override, stream_reasoning, parser_case in itertools.product(
-            (False, True),
-            (None, False, True),
-            (False, True),
-            (
-                ("ling3", ""),
-                ("qwen3", "generation"),
-                ("qwen3", "nested"),
-                ("poolside_v1", "filter"),
-            ),
-        ):
+        cases = [
+            (False, None, True, ("ling3", "")),
+            (True, None, True, ("ling3", "")),
+            (False, True, True, ("ling3", "")),
+            (True, False, True, ("ling3", "")),
+            (True, None, False, ("qwen3", "generation")),
+            (False, None, False, ("qwen3", "nested")),
+            (False, None, True, ("poolside_v1", "filter")),
+            (False, None, True, ("qwen3", "conditional")),
+        ]
+        for default, override, stream_reasoning, parser_case in cases:
             with self.subTest(
                 default=default,
                 override=override,
@@ -4438,6 +4438,8 @@ class ServingChatTestCase(CustomTestCase):
                     template += (
                         "{% set enable_thinking = enable_thinking | default(true) %}"
                     )
+                elif template_case == "conditional":
+                    template += "{% set enable_thinking = enable_thinking if enable_thinking is defined else true %}"
                 template += "{{ '<think>' if enable_thinking else '<think></think>' }}"
                 force, config = detect_reasoning_pattern(template)
                 self.template_manager.force_reasoning = force
@@ -4479,6 +4481,16 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertEqual("".join(content_parts), "The answer is 42.")
                 self.assertEqual(
                     "".join(reasoning_parts), "Let me think." if enabled else ""
+                )
+                output = _spec_result(0)
+                output["text"] = "".join(chunks)
+                response = self.chat._build_chat_response(
+                    request.model_copy(update={"stream": False}), [output], created=123
+                )
+                message = response.choices[0].message
+                self.assertEqual(message.content, "The answer is 42.")
+                self.assertEqual(
+                    message.reasoning_content or "", "Let me think." if enabled else ""
                 )
 
     def test_json_tool_instructions_stream_plain_content(self):

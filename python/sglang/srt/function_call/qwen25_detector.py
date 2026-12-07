@@ -1,5 +1,4 @@
 import json
-import logging
 import re
 from typing import List
 
@@ -10,8 +9,6 @@ from sglang.srt.function_call.core_types import (
     StructureInfo,
     _GetInfoFunc,
 )
-
-logger = logging.getLogger(__name__)
 
 
 class Qwen25Detector(BaseFormatDetector):
@@ -38,86 +35,113 @@ class Qwen25Detector(BaseFormatDetector):
         self.bot_token = "<tool_call>"
         self.eot_token = "\n</tool_call>"
         self.tool_call_separator = "\n"
-        self._normal_text_buffer = ""  # Buffer for handling partial end tokens
+        self._pending_end = ""
+        self._decoder = json.JSONDecoder()
 
     def has_tool_call(self, text: str) -> bool:
-        """Check if the text contains a Qwen 2.5 format tool call."""
-        return self.bot_token in text
+        return re.search(r"<tool_call>\s*[\[{]", text) is not None
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        """
-        One-time parsing: Detects and parses tool calls in the provided text.
-
-        :param text: The complete text to parse.
-        :param tools: List of available tools.
-        :return: StreamingParseResult with normal text and parsed tool calls.
-        """
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
-        if self.bot_token not in text:
-            return StreamingParseResult(normal_text=normal_text, calls=[])
-
-        # JSON whitespace inside the tags is optional.
-        pattern = (
-            rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token.lstrip())}"
-        )
-        match_result_list = re.findall(pattern, text, re.DOTALL)
-        calls = []
-        for match_result in match_result_list:
-            try:
-                parsed_call = json.loads(match_result.strip())
-                calls.extend(self.parse_base_json(parsed_call, tools))
-            except json.JSONDecodeError as e:
-                logger.warning(
-                    f"Failed to parse JSON part: {match_result}, JSON parse error: {str(e)}"
-                )
+        calls, normal = [], []
+        consumed = 0
+        for match in re.finditer(r"<tool_call>\s*(?=[\[{])", text):
+            if match.start() < consumed:
                 continue
-        return StreamingParseResult(normal_text=normal_text, calls=calls)
+            try:
+                payload, end = self._decoder.raw_decode(text, match.end())
+            except json.JSONDecodeError:
+                continue
+            items = payload if isinstance(payload, list) else [payload]
+            if not all(
+                isinstance(item, dict) and isinstance(item.get("name"), str)
+                for item in items
+            ):
+                continue
+            closing = re.match(r"\s*</tool_call>", text[end:])
+            if closing is None:
+                continue
+            normal.append(text[consumed : match.start()])
+            calls.extend(self.parse_base_json(payload, tools))
+            consumed = end + closing.end()
+        normal.append(text[consumed:])
+        return StreamingParseResult(normal_text="".join(normal), calls=calls)
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
-        """
-        Streaming incremental parsing for Qwen 2.5 tool calls.
-        Uses base class implementation with buffering to handle partial end tokens.
-        """
-        result = super().parse_streaming_increment(new_text, tools)
-
-        # Handle partial end tokens that are streamed character by character
-        if result.normal_text:
-            self._normal_text_buffer += result.normal_text
-
-            # Check if buffer contains complete end token (without leading newline)
-            end_token_without_newline = self.eot_token[1:]  # "</tool_call>"
-            if end_token_without_newline in self._normal_text_buffer:
-                cleaned_text = self._normal_text_buffer.replace(
-                    end_token_without_newline, ""
-                )
-                self._normal_text_buffer = ""
-                result.normal_text = cleaned_text
+        self._buffer += new_text
+        if self._pending_end:
+            closing = self._buffer.lstrip()
+            end_token = self.eot_token.lstrip()
+            if closing.startswith(end_token):
+                self._buffer = closing[len(end_token) :]
+                self._pending_end = ""
+            elif not end_token.startswith(closing):
+                text = self._pending_end + self._buffer
+                self._pending_end = self._buffer = ""
+                return StreamingParseResult(normal_text=text)
             else:
-                # Check if buffer might contain partial end token at the end
-                partial_match_len = self._ends_with_partial_token(
-                    self._normal_text_buffer, end_token_without_newline
+                return StreamingParseResult()
+
+        start = self._buffer.find(self.bot_token)
+        if start == -1:
+            held = self._ends_with_partial_token(self._buffer, self.bot_token)
+            end = len(self._buffer) - held
+            text, self._buffer = self._buffer[:end], self._buffer[end:]
+            return StreamingParseResult(normal_text=text)
+        if start:
+            text, self._buffer = self._buffer[:start], self._buffer[start:]
+            result = self.parse_streaming_increment("", tools)
+            result.normal_text = text + result.normal_text
+            return result
+        payload = self._buffer[len(self.bot_token) :].lstrip()
+        if not payload:
+            return StreamingParseResult()
+        if payload[0] not in "{[":
+            self._buffer = self._buffer[len(self.bot_token) :]
+            return StreamingParseResult(normal_text=self.bot_token)
+
+        if payload[0] == "[":
+            try:
+                items, end = self._decoder.raw_decode(payload)
+            except json.JSONDecodeError:
+                return StreamingParseResult()
+            if not all(
+                isinstance(item, dict) and isinstance(item.get("name"), str)
+                for item in items
+            ):
+                return StreamingParseResult()
+            calls = self.parse_base_json(items, tools)
+            for call in calls:
+                call.tool_index = len(self.prev_tool_call_arr)
+                self.prev_tool_call_arr.append(
+                    {"name": call.name, "arguments": json.loads(call.parameters)}
                 )
+                self.streamed_args_for_tool.append(call.parameters)
+            self.current_tool_id = len(self.prev_tool_call_arr)
+            consumed = len(self._buffer) - len(payload) + end
+            self._pending_end, self._buffer = (
+                self._buffer[:consumed],
+                self._buffer[consumed:],
+            )
+            return StreamingParseResult(calls=calls)
 
-                if partial_match_len:
-                    # Keep potential partial match in buffer, return the rest
-                    result.normal_text = self._normal_text_buffer[:-partial_match_len]
-                    self._normal_text_buffer = self._normal_text_buffer[
-                        -partial_match_len:
-                    ]
-                else:
-                    # No partial match, return all buffered text
-                    result.normal_text = self._normal_text_buffer
-                    self._normal_text_buffer = ""
-
+        # The base parser decodes JSON incrementally; quoted closing tags are
+        # argument data. Retain consumed input until the real closing tag arrives.
+        before = self._buffer
+        result = super().parse_streaming_increment("", tools)
+        if self._buffer != before:
+            self._pending_end = before[: len(before) - len(self._buffer)]
         return result
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
-        # The stream is over, so a held-back prefix of the end token is plain text.
-        normal_text, self._normal_text_buffer = self._normal_text_buffer, ""
-        return StreamingParseResult(normal_text=normal_text)
+        result = StreamingParseResult()
+        for part in self.parse_streaming_segments("", tools):
+            result.normal_text += part.normal_text
+            result.calls.extend(part.calls)
+        result.normal_text += self._pending_end + self._buffer
+        self._pending_end = self._buffer = ""
+        return result
 
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(

@@ -221,6 +221,53 @@ def test_guard_and_filter_default_precedence(initializer, guard_first):
         assert rendered.render(enable_thinking=override) == str(override)
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "enable_thinking if enable_thinking is defined else true",
+        "true if enable_thinking is not defined else enable_thinking",
+        "true if enable_thinking is undefined else enable_thinking",
+        "true if not (enable_thinking is defined) else enable_thinking",
+    ],
+)
+def test_guard_precedes_preserving_conditional(expression):
+    template = (
+        "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}"
+        "{% set enable_thinking = " + expression + " %}{{ enable_thinking }}"
+    )
+    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
+        toggle_param="enable_thinking", default_enabled=False
+    )
+    rendered = jinja2.Template(template)
+    assert rendered.render() == "False"
+    for override in (False, True):
+        assert rendered.render(enable_thinking=override) == str(override)
+
+
+def test_guard_rejects_overwriting_conditional():
+    template = (
+        "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}"
+        "{% set enable_thinking = true if enable_thinking is defined else false %}"
+    )
+    assert detect_reasoning_pattern(template) == (False, None)
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "",
+        "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}",
+    ],
+)
+def test_non_json_tool_tags_do_not_select_qwen(guard):
+    template = (
+        guard
+        + "<tool_call>lookup<param_key>q</param_key><param_value>x</param_value></tool_call>"
+    )
+    force, config = detect_reasoning_pattern(template)
+    assert detect_tool_call_parser(template, _DummyTokenizer([]), config, force) is None
+
+
 def test_json_tool_example_does_not_imply_reasoning():
     """An instruct template's tool instructions do not open a reasoning channel."""
     template = (
