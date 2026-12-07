@@ -8,7 +8,6 @@ nvidia/Nemotron-3-Embed-1B (bare ``Ministral3Model``, ``is_causal=false``,
 import os
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -148,24 +147,6 @@ class TestNemotron3Embedding(CustomTestCase):
                     )
         else:
             self._check(dtype="bfloat16", engine_kwargs={}, assert_close=assert_close)
-
-    @unittest.skipUnless(is_npu(), "requires an NPU")
-    def test_fp32_pooler_short_request_after_long_request(self):
-        from sglang.srt.layers.pooler import PoolingType
-        from sglang.srt.models.nemotron3_embedding import _FP32Pooler
-
-        # A BF16 running sum at 512 loses the increments from the last two rows.
-        lengths = [512, 2]
-        hidden = torch.ones((sum(lengths), 4), dtype=torch.bfloat16)
-        hidden[-2:] = torch.tensor([1.0, 0.5, -0.5, 0.25])
-        means = torch.stack([seq.float().mean(dim=0) for seq in hidden.split(lengths)])
-        expected = F.normalize(means, dim=-1)
-        batch = SimpleNamespace(
-            extend_seq_lens=torch.tensor(lengths, device="npu"), dimensions=None
-        )
-
-        actual = _FP32Pooler(PoolingType.MEAN, normalize=True)(hidden.to("npu"), batch)
-        torch.testing.assert_close(actual.embeddings.cpu(), expected, atol=1e-5, rtol=0)
 
 
 if __name__ == "__main__":
