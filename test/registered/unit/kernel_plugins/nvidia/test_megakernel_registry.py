@@ -7,7 +7,6 @@ from unittest.mock import patch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
-from sglang.kernels.plugin_kernels.nvidia import spec as legacy_spec
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -40,29 +39,11 @@ class TestMegakernelRegistry(unittest.TestCase):
         registry.register(architecture=ARCH, path="default_provider:SPEC")
         registry.register(architecture=ARCH, target=OOT, path="target_provider:SPEC")
 
-    def test_legacy_imports_share_the_contract_and_registry(self):
-        self.assertIs(legacy_spec.MegakernelSpec, registry.MegakernelSpec)
-        self.assertIs(legacy_spec.BuiltMegakernel, registry.BuiltMegakernel)
-        self.assertIs(legacy_spec.Step, registry.Step)
-        self.assertEqual(
-            legacy_spec.MEGAKERNEL_API_VERSION, registry.MEGAKERNEL_API_VERSION
-        )
-        legacy_spec.register(architecture=OTHER_ARCH, path="legacy_provider:SPEC")
-        spec = make_spec(CUDA, CUDA)
-        with patch.object(
-            registry.importlib, "import_module", return_value=SimpleNamespace(SPEC=spec)
-        ):
-            self.assertEqual(
-                registry.find_spec(architectures=[OTHER_ARCH], isa=CUDA), (spec, "")
-            )
-        self.assertTrue(legacy_spec.spec_registered([ARCH], target=OOT))
-
     def test_requirements_expose_device_targets(self):
         targets = frozenset({CUDA})
         tp_sizes = frozenset({4})
         requirements = registry.Requirements(device_targets=targets, tp_sizes=tp_sizes)
         self.assertEqual(requirements.device_targets, targets)
-        self.assertIs(legacy_spec.Requirements, registry.Requirements)
         self.assertEqual(
             replace(requirements, device_targets=frozenset({OOT})).device_targets,
             frozenset({OOT}),
@@ -139,7 +120,9 @@ class TestMegakernelRegistry(unittest.TestCase):
         config = SimpleNamespace(architectures=[OTHER_ARCH])
         with (
             patch.object(binding, "get_device", return_value=SimpleNamespace(gpu_id=3)),
-            patch.object(binding, "get_device_target", return_value=CUDA) as get_device_target,
+            patch.object(
+                binding, "get_device_target", return_value=CUDA
+            ) as get_device_target,
             patch.object(binding, "_gather_tp", side_effect=lambda result: [result]),
             patch.object(
                 registry.importlib,
