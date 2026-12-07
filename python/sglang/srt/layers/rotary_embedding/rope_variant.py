@@ -11,7 +11,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.npu_ops import optional_npu_ops
-from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding, _use_aiter
+from sglang.srt.layers.rotary_embedding.base import (
+    RotaryEmbedding,
+)
 from sglang.srt.layers.rotary_embedding.utils import (
     apply_rotary_pos_emb_native,
     rotary_embedding_cpu,
@@ -32,7 +34,9 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
+_use_aiter = use_aiter()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
