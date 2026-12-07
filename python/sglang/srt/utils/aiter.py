@@ -30,12 +30,10 @@ def use_aiter() -> bool:
 
 
 def use_aiter_gfx95() -> bool:
-    """Whether AITER is on and the GPU is gfx95."""
     return use_aiter() and get_platform().is_gfx95
 
 
 def use_aiter_bpreshuffle_gfx95() -> bool:
-    """Whether AITER's bpreshuffle GEMMs can run: gfx95 with ROCm 7.2 or newer."""
     return use_aiter_gfx95() and get_hip_version() >= (7, 2, 0)
 
 

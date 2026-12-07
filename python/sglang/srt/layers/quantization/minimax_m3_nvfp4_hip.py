@@ -22,7 +22,6 @@ class AiterTunedLmHeadMethod(UnquantizedEmbeddingMethod):
 
     def __init__(self):
         super().__init__()
-        # bound here: the module-level tgemm import in logits_processor is gfx1250-only
         from aiter.tuned_gemm import tgemm
 
         self._tgemm = tgemm
