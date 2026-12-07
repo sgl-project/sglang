@@ -715,10 +715,13 @@ class TestExpertTransferPlan(CustomTestCase):
         weights = _weights(list(range(10)), 0, 5, "domain_strided")
         before = [t.clone() for t in weights]
         missing = []
-        with patch.object(
-            ElasticEPStateManager,
-            "instance",
-            return_value=SimpleNamespace(active_ranks_cpu=[True, False]),
+        with (
+            patch.object(
+                ElasticEPStateManager,
+                "instance",
+                return_value=SimpleNamespace(active_ranks_cpu=[True, False]),
+            ),
+            patch.object(elu, "P2POp", SimpleNamespace),
         ):
             elu.update_expert_weights_single_layer(
                 weights,
@@ -823,32 +826,37 @@ class TestExpertTransferPlan(CustomTestCase):
 
     def test_empty_idle_rank_participates_in_count_agreement(self):
         """An empty idle rank must not skip the collective while peers enter it."""
-        calls = []
+        for backend in ("gloo", "nccl"):
+            with self.subTest(backend=backend):
+                calls = []
 
-        def fake_all_reduce(tensor, op=None, group=None):
-            calls.append(tensor.tolist())
-            # Simulate peer rank reporting 2 tensors while this idle rank has 0.
-            tensor[0] = max(int(tensor[0].item()), 2)
+                def fake_all_reduce(tensor, op=None, group=None):
+                    calls.append((str(tensor.device), tensor.tolist()))
+                    # Simulate peer rank reporting 2 tensors while this idle rank has 0.
+                    tensor[0] = max(int(tensor[0].item()), 2)
 
-        with (
-            patch.object(dist, "is_initialized", return_value=True),
-            patch.object(dist, "get_world_size", return_value=3),
-            patch.object(dist, "get_backend", return_value="gloo"),
-            patch.object(dist, "all_reduce", side_effect=fake_all_reduce),
-        ):
-            with self.assertRaisesRegex(ValueError, "same number"):
-                elu.update_expert_weights_single_layer(
-                    [],
-                    None,
-                    [0, 1, 2],
-                    [1, 0, 2],
-                    1,
-                    3,
-                    2,
-                    world_size=3,
-                    workspace=elu._MigrationWorkspace(80),
-                )
-        self.assertEqual(calls, [[0, 0]])
+                with (
+                    patch.object(dist, "is_initialized", return_value=True),
+                    patch.object(dist, "get_world_size", return_value=3),
+                    patch.object(dist, "get_backend", return_value=backend),
+                    patch.object(
+                        elu, "get_device", return_value=SimpleNamespace(device="cpu")
+                    ),
+                    patch.object(dist, "all_reduce", side_effect=fake_all_reduce),
+                ):
+                    with self.assertRaisesRegex(ValueError, "same number"):
+                        elu.update_expert_weights_single_layer(
+                            [],
+                            None,
+                            [0, 1, 2],
+                            [1, 0, 2],
+                            1,
+                            3,
+                            2,
+                            world_size=3,
+                            workspace=elu._MigrationWorkspace(80),
+                        )
+                self.assertEqual(calls, [("cpu", [0, 0])])
 
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "requires Gloo"

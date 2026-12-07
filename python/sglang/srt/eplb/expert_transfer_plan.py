@@ -14,37 +14,34 @@
 """Deterministic EPLB transfer planning, without tensors or collectives."""
 
 from collections import defaultdict
-from dataclasses import dataclass, field
 from itertools import groupby
 from typing import Iterator
 
+import msgspec
 
-@dataclass
-class ExpertCopy:
+
+class ExpertCopy(msgspec.Struct):
     logical_id: int
     src_slot: int
     dst_slots: list[int]
 
 
-@dataclass
-class ExpertRecv:
+class ExpertRecv(msgspec.Struct):
     logical_id: int
     src_rank: int
     dst_slots: list[int]
 
 
-@dataclass
-class ExpertSend:
+class ExpertSend(msgspec.Struct):
     logical_id: int
     src_slot: int
     dst_rank: int
 
 
-@dataclass
-class RankTransferPlan:
-    local_copies: list[ExpertCopy] = field(default_factory=list)
-    remote_recvs: list[ExpertRecv] = field(default_factory=list)
-    remote_sends: list[ExpertSend] = field(default_factory=list)
+class RankTransferPlan(msgspec.Struct):
+    local_copies: list[ExpertCopy] = msgspec.field(default_factory=list)
+    remote_recvs: list[ExpertRecv] = msgspec.field(default_factory=list)
+    remote_sends: list[ExpertSend] = msgspec.field(default_factory=list)
 
     @property
     def num_inputs(self) -> int:
@@ -89,8 +86,7 @@ class RankTransferPlan:
         )
 
 
-@dataclass
-class ExpertTransferPlan:
+class ExpertTransferPlan(msgspec.Struct):
     ranks: list[RankTransferPlan]
 
     @property

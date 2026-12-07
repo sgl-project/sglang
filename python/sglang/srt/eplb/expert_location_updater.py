@@ -13,11 +13,11 @@
 # ==============================================================================
 import logging
 from collections import defaultdict
-from dataclasses import dataclass, field
 from math import prod
 from typing import Dict, Iterator, List, Literal, Optional, Tuple
 
 import einops
+import msgspec
 import torch
 import torch.distributed
 from torch.distributed import P2POp
@@ -398,18 +398,16 @@ def _has_internal_overlap(tensor: torch.Tensor) -> bool:
     return False
 
 
-@dataclass
-class _PeerBufferSpan:
+class _PeerBufferSpan(msgspec.Struct):
     kind: Literal["local", "recv", "send"]
     peer: int
     entries: list[ExpertCopy] | list[ExpertRecv] | list[ExpertSend]
     gather: torch.Tensor | None = None
     scatter: torch.Tensor | None = None
-    fanout: list[tuple[int, int]] = field(default_factory=list)
+    fanout: list[tuple[int, int]] = msgspec.field(default_factory=list)
 
 
-@dataclass
-class _TensorMigrationSpec:
+class _TensorMigrationSpec(msgspec.Struct):
     weight: torch.Tensor
     internal_overlap: bool
     atomic: bool = False
@@ -423,8 +421,7 @@ class _TensorMigrationSpec:
         return prod(self.weight.shape[2:])
 
 
-@dataclass
-class _PreparedLayerPlan:
+class _PreparedLayerPlan(msgspec.Struct):
     local: RankTransferPlan
     tensors: list[_TensorMigrationSpec]
     writeback_order: list[int]
@@ -436,7 +433,7 @@ class _PreparedLayerPlan:
     world_size: int
     batch_chunk_size: int
     group: torch.distributed.ProcessGroup | None
-    nbytes_by_direction: dict[str, list[int]] = field(default_factory=dict)
+    nbytes_by_direction: dict[str, list[int]] = msgspec.field(default_factory=dict)
 
 
 def _dense_storage_permutation(tensor: torch.Tensor) -> tuple[int, ...] | None:
@@ -476,7 +473,7 @@ def _prepare_tensor_specs(
         device = (
             "cpu"
             if torch.distributed.get_backend(group) == "gloo"
-            else (weights[0].device if weights else torch.device(get_device()))
+            else (weights[0].device if weights else torch.device(get_device().device))
         )
         counts = torch.tensor([count, -count], dtype=torch.int64, device=device)
         torch.distributed.all_reduce(
