@@ -253,7 +253,6 @@ class TestEmbeddingBatchResultCopy(CustomTestCase):
             forward_sleep_time=None,
             disaggregation_mode=DisaggregationMode.NULL,
             is_generation=False,
-            enable_overlap=True,
             record_batch_in_overlap=lambda batch: None,
             forward_stream_ctx=nullcontext(),
             forward_stream=_Stream(),
@@ -273,7 +272,11 @@ class TestEmbeddingBatchResultCopy(CustomTestCase):
         )
         batch = ScheduleBatch(reqs=[], forward_mode=ForwardMode.EXTEND)
 
-        result = Scheduler.run_batch(scheduler, batch)
+        with patch(
+            "sglang.srt.managers.scheduler.get_schedule",
+            return_value=SimpleNamespace(launches_before_result=True),
+        ):
+            result = Scheduler.run_batch(scheduler, batch)
         self.assertIsInstance(result.copy_done, HostCopyDone)
         self.assertFalse(result.copy_done.query())
         graph_output.fill_(9.0)
@@ -307,12 +310,15 @@ class TestEmbeddingBatchResultCopy(CustomTestCase):
                 ),
                 envs.SGLANG_FORCE_CONFIDENTIAL_COMPUTE.override(cc),
                 envs.SGLANG_USE_MLX.override(False),
+                patch(
+                    "sglang.srt.managers.scheduler.get_schedule",
+                    return_value=SimpleNamespace(launches_before_result=overlap),
+                ),
             ):
                 is_confidential_compute.cache_clear()
                 scheduler = SimpleNamespace(
                     device=device,
                     is_generation=generation,
-                    enable_overlap=overlap,
                     draft_worker=None,
                     tp_worker=SimpleNamespace(
                         model_runner=SimpleNamespace(
