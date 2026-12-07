@@ -437,11 +437,14 @@ def _build_action_model_sampling_params(
         "enable_cuda_graph": _runtime_bool(cuda_graph, True),
     }
     # Optional per-request overrides; absent keys keep the model defaults.
-    for name in ("seed", "guidance_scale", "guidance_scale_action"):
+    for name in ("seed", "guidance_scale", "guidance_scale_action", "rtc_guidance"):
         value = parameters.get(name, observation.get(name))
         if value is not None:
             sampling_kwargs[name] = value
     supported_fields = _sampling_params_field_names(sampling_params_cls)
+    if "rtc_guidance" in sampling_kwargs and "rtc_guidance" not in supported_fields:
+        # Refuse rather than drop: the client would otherwise get unguided actions.
+        raise ValueError("This policy does not support rtc_guidance")
     sp = sampling_params_cls(
         **{
             name: value
@@ -465,9 +468,14 @@ def build_action_sampling_params(
             sampling_params_cls,
         )
     if issubclass(sampling_params_cls, Cosmos3SamplingParams):
+        observation = _action_request_to_observation(payload)
+        if (payload.get("parameters") or {}).get("rtc_guidance") is not None or (
+            observation.get("rtc_guidance") is not None
+        ):
+            raise ValueError("This policy does not support rtc_guidance")
         return build_cosmos3_action_sampling_params(
             payload,
-            _action_request_to_observation(payload),
+            observation,
             server_args,
             sampling_params_cls,
         )

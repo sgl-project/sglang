@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_tensor_from_rank,
     get_vla_split_group,
 )
+from sglang.multimodal_gen.runtime.vla.pi05_rtc import Pi05RTCGuidance
 from sglang.multimodal_gen.runtime.vla.pi05_segment import (
     Pi05FlowState,
     advance_pi05_segment,
@@ -41,6 +42,16 @@ def vla_state(batch: Req) -> dict[str, Any]:
     """Per-request scratchpad shared by the VLA pipeline stages."""
 
     return batch.extra["vla"]
+
+
+def rtc_guidance(batch: Req) -> Pi05RTCGuidance | None:
+    """The request's real-time chunking guidance, or None for ordinary requests."""
+    rtc = vla_state(batch).get("rtc_guidance")
+    if rtc is None or batch.is_warmup:
+        return None
+    return Pi05RTCGuidance(
+        torch.from_numpy(rtc["actions"])[None], rtc["inference_delay"]
+    )
 
 
 def vla_timings(batch: Req) -> dict[str, float]:
@@ -396,6 +407,8 @@ class VLAActionDenoisingStage(PipelineStage):
                 for index, batch in group:
                     results[index] = self(batch, server_args)
                 continue
+            if any(rtc_guidance(batch) is not None for batch in group_batches):
+                raise ValueError("pi0.5 RTC guidance does not support grouped requests")
 
             start = time.perf_counter()
             options = vla_options(group_batches[0])
@@ -437,6 +450,8 @@ class VLAActionDenoisingStage(PipelineStage):
     def _run_segmented_requests(
         self, batches: list[Req], server_args: ServerArgs
     ) -> list[Req]:
+        if any(rtc_guidance(batch) is not None for batch in batches):
+            raise ValueError("pi0.5 RTC guidance does not support segmented actions")
         config = server_args.pipeline_config
         if (
             not isinstance(config, Pi05PipelineConfig)
@@ -523,6 +538,10 @@ class VLAActionDenoisingStage(PipelineStage):
         observation = state.get("observation_batch")
         split = get_vla_split_group()
         prefix_context = state.get("prefix_context")
+        guidance = rtc_guidance(batch)
+        if guidance is not None and split is not None:
+            # Every rank raises here, before any rank waits on a broadcast.
+            raise ValueError("pi0.5 RTC guidance does not support split VLA stages")
         should_run_action = (
             split is None or self.policy_model.should_run_action_denoise(prefix_context)
         )
@@ -536,6 +555,8 @@ class VLAActionDenoisingStage(PipelineStage):
         elif should_run_action:
             # broadcast PrefixContext from action root rank to action ranks
             noise = observation.noise if observation is not None else None
+            # Only guided requests pass the keyword, so other calls stay unchanged.
+            rtc_kwargs = {} if guidance is None else {"rtc_guidance": guidance}
             actions = self.policy_model.sample_actions(
                 observation,
                 prefix_context,
@@ -543,6 +564,7 @@ class VLAActionDenoisingStage(PipelineStage):
                 num_steps=batch.num_inference_steps,
                 use_cuda_graph=_cuda_graph_enabled(batch),
                 generator=batch.generator,
+                **rtc_kwargs,
             )
             synchronize_vla_action_tensor(actions)
         else:
