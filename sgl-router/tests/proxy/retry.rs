@@ -239,9 +239,9 @@ async fn retry_backs_off_before_the_next_attempt() {
     );
 }
 
-/// Client errors and the default single attempt are never retried.
+/// Client errors and a single attempt are never retried.
 #[tokio::test]
-async fn client_errors_and_the_default_are_not_retried() {
+async fn client_errors_and_a_single_attempt_are_not_retried() {
     for reorg in [false, true] {
         for (status, max_attempts) in [
             (StatusCode::BAD_REQUEST, 3),
@@ -463,5 +463,48 @@ async fn retried_completions_keep_the_openai_response_format() {
         }
         assert!(hit(&unavailable));
         assert!(retries(&ctx) > 0);
+    }
+}
+
+/// A lone failing worker leaves a retry nowhere to go: the failure returns at
+/// once. In PD mode the same holds when the failed role has no other worker.
+#[tokio::test]
+async fn a_retry_with_no_untried_worker_skips_the_backoff() {
+    for reorg in [false, true] {
+        let failing =
+            MockWorker::start_returning_error(StatusCode::SERVICE_UNAVAILABLE, rejected()).await;
+        let ok = MockWorker::start(vec![]).await;
+        // Decode waits for KV, as an engine would, so the prefill's failure lands first.
+        let waiting = MockWorker::start_hanging(Duration::from_millis(100)).await;
+        let pools = [
+            vec![("a", failing.url.as_str(), WorkerMode::Plain)],
+            vec![
+                ("p", failing.url.as_str(), WorkerMode::Prefill),
+                ("d", waiting.url.as_str(), WorkerMode::Decode),
+            ],
+            vec![
+                ("p", ok.url.as_str(), WorkerMode::Prefill),
+                ("d", failing.url.as_str(), WorkerMode::Decode),
+            ],
+        ];
+        for workers in &pools {
+            let mut ctx = router_ctx(workers, 2, reorg);
+            let proxy = &mut Arc::get_mut(&mut ctx).unwrap().config.proxy;
+            proxy.initial_backoff_ms = 10_000;
+            proxy.max_backoff_ms = 10_000;
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                build_router(ctx.clone()).oneshot(chat(false)),
+            )
+            .await
+            .expect("no backoff with nowhere to retry")
+            .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "reorg={reorg} workers={workers:?}"
+            );
+            assert_eq!(retries(&ctx), 0, "reorg={reorg} workers={workers:?}");
+        }
     }
 }

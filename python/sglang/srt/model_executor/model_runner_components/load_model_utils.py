@@ -121,8 +121,16 @@ class LoadedModel(msgspec.Struct, frozen=True, kw_only=True):
     startup_weight_load: Any | None = None
 
 
+def legacy_gpu_dtype(device: str) -> torch.dtype | None:
+    """float16 on a CUDA device below sm80, which lacks bfloat16; None where the
+    model keeps its configured dtype."""
+    if device == "cuda" and torch.cuda.get_device_capability()[0] < 8:
+        return torch.float16
+    return None
+
+
 def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
-    if torch.cuda.get_device_capability()[0] < 8:
+    if legacy_gpu_dtype("cuda") is not None:
         logger.info(
             "Compute capability below sm80. Use float16 due to lack of bfloat16 support."
         )
@@ -288,6 +296,33 @@ def maybe_register_debug_tensor_dump_hook(
         )
 
 
+def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
+    """The load settings that decide which loader builds a model and the quant
+    config it builds it with; every LoadConfig a model is built from starts
+    from these."""
+    from sglang.srt.configs.modelopt_config import ModelOptConfig
+
+    return dict(
+        load_format=load_format or get_model().load_format,
+        download_dir=get_model().download_dir,
+        model_loader_extra_config=get_model().model_loader_extra_config,
+        remote_instance_weight_loader_backend=get_model().remote_instance_weight_loader_backend,
+        modelopt_config=ModelOptConfig(
+            quant=get_model().modelopt_quant,
+            checkpoint_restore_path=get_model().modelopt_checkpoint_restore_path,
+            checkpoint_save_path=get_model().modelopt_checkpoint_save_path,
+            export_path=get_model().modelopt_export_path,
+            quantize_and_serve=get_model().quantize_and_serve,
+        ),
+    )
+
+
+def build_model_selection_load_config(load_format: str | None) -> LoadConfig:
+    """The load settings that decide which loader builds a model and the quant
+    config it builds it with, available before any runner exists."""
+    return LoadConfig(**_model_selection_load_fields(load_format))
+
+
 def build_load_config(
     *,
     server_args: ServerArgs,
@@ -301,30 +336,16 @@ def build_load_config(
     weight_cache_transport: str = "auto",
     load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
 ) -> LoadConfig:
-    from sglang.srt.configs.modelopt_config import ModelOptConfig
-
-    modelopt_config = ModelOptConfig(
-        quant=get_model().modelopt_quant,
-        checkpoint_restore_path=get_model().modelopt_checkpoint_restore_path,
-        checkpoint_save_path=get_model().modelopt_checkpoint_save_path,
-        export_path=get_model().modelopt_export_path,
-        quantize_and_serve=get_model().quantize_and_serve,
-    )
-
     return LoadConfig(
-        load_format=load_format or get_model().load_format,
-        download_dir=get_model().download_dir,
-        model_loader_extra_config=get_model().model_loader_extra_config,
+        **_model_selection_load_fields(load_format),
         tp_rank=tp_rank,
         remote_instance_weight_loader_seed_instance_ip=get_model().remote_instance_weight_loader_seed_instance_ip,
         remote_instance_weight_loader_seed_instance_service_port=get_model().remote_instance_weight_loader_seed_instance_service_port,
         remote_instance_weight_loader_send_weights_group_ports=get_model().remote_instance_weight_loader_send_weights_group_ports,
-        remote_instance_weight_loader_backend=get_model().remote_instance_weight_loader_backend,
         remote_instance_weight_loader_transfer_engine=remote_instance_weight_transporter_engine,
         remote_instance_weight_loader_transfer_engine_session_id=remote_instance_weight_transporter_session_id,
         modelexpress_url=modelexpress_url_of(server_args),
         modelexpress_transport=modelexpress_transport_of(server_args),
-        modelopt_config=modelopt_config,
         rl_quant_profile=get_model().rl_quant_profile,
         draft_model_idx=draft_model_idx,
         weight_cache_mode=weight_cache_mode,

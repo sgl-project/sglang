@@ -42,14 +42,12 @@ def _config(arch: str):
     return SimpleNamespace(architectures=[arch], index_topk=2048)
 
 
-def _backend(*, shards_index_k: bool, page_table_1_flattened=None):
+def _backend(*, shards_index_k: bool):
     backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
     backend.dsa_shards_index_k = shards_index_k
     backend.device = torch.device("cpu")
     backend._arange_buf = torch.arange(0, dtype=torch.int32)
-    backend.forward_metadata = SimpleNamespace(
-        page_table_1_flattened=page_table_1_flattened
-    )
+    backend.forward_metadata = SimpleNamespace(page_table_1_flattened=None)
     return backend
 
 
@@ -228,8 +226,10 @@ def test_prefix_rows_index_the_ragged_gathered_kv_under_split_index_k():
     slot ids page_table_1_flattened holds."""
     widened_slots = torch.tensor([8, 9, 10, 40, 41], dtype=torch.int32)
     gathered = torch.arange(len(widened_slots)) * 10
-    backend = _backend(shards_index_k=True, page_table_1_flattened=widened_slots)
-    assert torch.equal(gathered[backend._ragged_prefix_kv_rows()], gathered)
+    backend = _backend(shards_index_k=True)
+    assert torch.equal(
+        gathered[backend._ragged_prefix_kv_rows(widened_slots)], gathered
+    )
 
 
 @pytest.mark.parametrize("mode", EXTEND_MODES, ids=lambda m: m.name)

@@ -8,6 +8,7 @@ from sglang.srt.arg_groups.model_override_base import (
     is_attention_backend_not_set,
     model_config_of,
     reject_dp_size_under_context_parallel,
+    require_static_dspark_ragged_verify,
     resolving_view,
     use_mla_backend,
 )
@@ -29,6 +30,7 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
         raise ValueError("DSA DCP does not support PD disaggregation.")
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
+    require_static_dspark_ragged_verify(cfg, "DSA DCP with DSPARK")
     # NPU has its own DSA DCP attention path; these split backends are CUDA/ROCm.
     overrides = {}
     if not platform.is_npu:
@@ -129,6 +131,25 @@ def cap_glm_split_index_k_dcp_context_length(server_args: Any) -> None:
         )
 
 
+def _dsa_only_attention_overrides(cfg: Any) -> dict:
+    unsupported = {
+        name: backend
+        for name in (
+            "attention_backend",
+            "prefill_attention_backend",
+            "decode_attention_backend",
+        )
+        if (backend := getattr(cfg, name)) not in (None, "dsa", "nsa")
+    }
+    if unsupported:
+        raise ValueError(
+            "This model's NoPE, SSMax or KV-sharing attention is implemented only "
+            f"by the dsa attention backend; got {unsupported}."
+        )
+    # A split field alone leaves the other phase to the generic dense default.
+    return {"attention_backend": "dsa"} if cfg.attention_backend is None else {}
+
+
 def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
     unsupported = {
         "speculative decoding other than DFLY": cfg.speculative_algorithm
@@ -151,6 +172,7 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
     "DeepseekV32ForCausalLM",
     "KimiK25ForConditionalGeneration",
     "MistralLarge3ForCausalLM",
+    "MistralLarge4ForCausalLM",
     "PixtralForConditionalGeneration",
     "GlmMoeDsaForCausalLM",
     "Glm5NextForConditionalGeneration",
@@ -169,6 +191,7 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
     """Declare DeepSeek/DSA defaults; ordered CP, KV-cache, and MoE passes run in model_hook."""
     cfg = resolving_view(server_args)
     from sglang.srt.configs.model_config import (
+        dsa_supports_dense_attention,
         get_dsa_index_kpool,
         glm_dsa_shards_index_k,
         is_deepseek_dsa,
@@ -222,6 +245,8 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                     )
 
     if is_deepseek_dsa(hf_config):  # DeepSeek 3.2/GLM 5
+        if not dsa_supports_dense_attention(hf_config):
+            overrides.update(_dsa_only_attention_overrides(cfg))
         if not is_kimi_k31(hf_config):
             overrides.update(_dsa_dcp_overrides(cfg))
         if glm_dsa_shards_index_k(hf_config, cfg.dcp_size):
