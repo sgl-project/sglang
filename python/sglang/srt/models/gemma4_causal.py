@@ -34,6 +34,9 @@ from sglang.kernels.ops.moe.gemma4_routing import (
     gemma_routing_post_topk,
 )
 from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.layers.attention.fused_set_kv_buffer import (
+    create_fused_set_kv_buffer_arg,
+)
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.communication import gemma4_ar_fusion
 from sglang.srt.layers.layer_boundary import (
@@ -76,9 +79,6 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.gemma3_causal import Gemma3MLP, Gemma3TextScaledWordEmbedding
-from sglang.srt.models.utils import (
-    create_fused_set_kv_buffer_arg,
-)
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
