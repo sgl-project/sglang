@@ -769,7 +769,6 @@ RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
     ffmpeg \
     git \
     # Runtime libraries
-    libopenmpi3 \
     libnuma1 \
     numactl \
     libibverbs1 \
@@ -788,7 +787,6 @@ RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
     libhiredis1.1.0 \
     libcurl4 \
     libczmq4 \
-    libfabric1 \
     libssl-dev \
     # RDMA runtime
     rdma-core \
@@ -872,6 +870,9 @@ RUN ln -sf /usr/lib/$(uname -m)-linux-gnu/libmlx5.so.1 /usr/lib/$(uname -m)-linu
 
 # Install the AWS EFA userspace, as in the framework image. Runs after the
 # site-packages copy because the script checks NIXL's LIBFABRIC plugin.
+# Don't apt-install the distro libfabric1 (or libopenmpi3, which depends on it)
+# in this stage: on arm64 it lists ahead of EFA's in the ldconfig cache, so
+# libfabric.so.1 resolves to 1.17, which lacks the FABRIC_1.7 NIXL needs.
 ARG EFA_INSTALLER_VERSION
 ARG EFA_INSTALLER_SHA256
 RUN --mount=type=bind,source=scripts/install_efa.sh,target=/tmp/install_efa.sh \
