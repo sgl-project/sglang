@@ -152,7 +152,7 @@ def _resolve_trtllm_sparse_decode():
 @lru_cache(maxsize=1)
 def _sm120_fp4_sparse_decode():
     """SM120 reads the selected KV (FP4 or BF16 pool) in place instead of gathering a copy."""
-    return is_sm120() and not envs.SGLANG_DISABLE_SM120_QSA_SPARSE_DECODE.get()
+    return is_sm120()
 
 
 @lru_cache(maxsize=1)
