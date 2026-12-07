@@ -1218,7 +1218,25 @@ class Qwen3MoeForCausalLM(nn.Module):
 
                 param = params_dict[target_name]
                 is_scale = "_scale" in expert_name
-                if (
+                is_gate_up = expert_name.startswith("gate_up_proj")
+                if not is_scale and self.quant_config is None:
+                    if is_gate_up:
+                        expected_shape = (
+                            self.config.num_experts,
+                            2 * self.config.moe_intermediate_size,
+                            self.config.hidden_size,
+                        )
+                    else:
+                        expected_shape = (
+                            self.config.num_experts,
+                            self.config.hidden_size,
+                            self.config.moe_intermediate_size,
+                        )
+                    if tuple(loaded_weight.shape) != expected_shape:
+                        raise ValueError(
+                            f"{name} must have shape {expected_shape}, got {tuple(loaded_weight.shape)}"
+                        )
+                elif (
                     loaded_weight.ndim < 1
                     or (not is_scale and loaded_weight.ndim != 3)
                     or loaded_weight.shape[0] != self.config.num_experts
@@ -1229,7 +1247,6 @@ class Qwen3MoeForCausalLM(nn.Module):
                         f"{self.config.num_experts} experts, got {tuple(loaded_weight.shape)}"
                     )
 
-                is_gate_up = expert_name.startswith("gate_up_proj")
                 is_shared_gate_up_scale = (
                     is_scale
                     and is_gate_up

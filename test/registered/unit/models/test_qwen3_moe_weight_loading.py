@@ -19,9 +19,12 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 NUM_EXPERTS, INTERMEDIATE, HIDDEN = 4, 4, 5
 
 
-def _make_model(params, start_layer=0, end_layer=3):
+def _make_model(params, start_layer=0, end_layer=3, *, quant_config=None):
     model = object.__new__(Qwen3MoeForCausalLM)
-    model.config = SimpleNamespace(num_experts=NUM_EXPERTS)
+    model.config = SimpleNamespace(
+        num_experts=NUM_EXPERTS, moe_intermediate_size=INTERMEDIATE, hidden_size=HIDDEN
+    )
+    model.quant_config = quant_config
     model.model = SimpleNamespace(start_layer=start_layer, end_layer=end_layer)
     model.named_parameters = lambda: iter(params.items())
     return model
@@ -182,8 +185,12 @@ class TestQwen3MoeWeightLoading(CustomTestCase):
                     (f"{prefix}.w13_weight", expected_gate_up),
                     (f"{prefix}.w2_weight", expected_down),
                 ):
-                    torch.testing.assert_close(fused_params[name], split_params[name])
-                    torch.testing.assert_close(fused_params[name], expected)
+                    torch.testing.assert_close(
+                        fused_params[name], split_params[name], rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        fused_params[name], expected, rtol=0, atol=0
+                    )
 
     def test_pipeline_layer_bounds_with_target_and_mtp_checkpoints(self):
         for root in ("model", "mtp"):
@@ -309,6 +316,62 @@ class TestQwen3MoeWeightLoading(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, name):
                     model.load_weights([(f"{prefix}.{name}", malformed)])
                 self.assertEqual(calls, [])
+
+    def test_fused_logical_shape_mismatch_rejected_before_loading(self):
+        """Reject undersized checkpoint weights before they can be loaded as padding."""
+        prefix = "model.layers.0.mlp.experts"
+        moe = _make_fused_moe()
+        for name, malformed in (
+            ("gate_up_proj", self.gate_up[:, :-2]),
+            ("down_proj", self.down[..., :-1]),
+            ("gate_up_proj", self.gate_up[..., :-1]),
+            ("down_proj", self.down[:, :-1]),
+        ):
+            with self.subTest(name=name, shape=malformed.shape):
+                params, _ = _expert_params(prefix, self.gate_up, self.down)
+                for param in params.values():
+                    param.weight_loader = moe.weight_loader
+                with self.assertRaisesRegex(ValueError, name):
+                    _make_model(params).load_weights([(f"{prefix}.{name}", malformed)])
+                for param in params.values():
+                    self.assertTrue(torch.all(param == -1))
+
+    def test_valid_fused_checkpoint_loads_into_padded_runtime_buffer(self):
+        prefix = "model.layers.0.mlp.experts"
+        moe = _make_fused_moe()
+        padded = INTERMEDIATE + 2
+        params, _ = _expert_params(
+            prefix,
+            self.gate_up.new_empty((NUM_EXPERTS, 2 * padded, HIDDEN)),
+            self.down.new_empty((NUM_EXPERTS, HIDDEN, padded)),
+        )
+        for param in params.values():
+            param.weight_loader = moe.weight_loader
+        _make_model(params).load_weights(self._fused_weights(prefix))
+
+        gate, up = params[f"{prefix}.w13_weight"].chunk(2, dim=1)
+        expected_gate, expected_up = self.gate_up.chunk(2, dim=1)
+        down = params[f"{prefix}.w2_weight"]
+        self.assertTrue(torch.equal(gate[:, :INTERMEDIATE], expected_gate))
+        self.assertTrue(torch.equal(up[:, :INTERMEDIATE], expected_up))
+        self.assertTrue(torch.equal(down[..., :INTERMEDIATE], self.down))
+        self.assertTrue(torch.all(gate[:, INTERMEDIATE:] == 0))
+        self.assertTrue(torch.all(up[:, INTERMEDIATE:] == 0))
+        self.assertTrue(torch.all(down[..., INTERMEDIATE:] == 0))
+
+    def test_quantized_fused_weights_skip_unquantized_shape_guard(self):
+        prefix = "model.layers.0.mlp.experts"
+        moe = _make_fused_moe()
+        gate_up = self.gate_up[..., : HIDDEN // 2].to(torch.uint8)
+        down = self.down[..., : INTERMEDIATE // 2].to(torch.uint8)
+        params, _ = _expert_params(prefix, gate_up, down)
+        for param in params.values():
+            param.weight_loader = moe.weight_loader
+        _make_model(params, quant_config=object()).load_weights(
+            [(f"{prefix}.gate_up_proj", gate_up), (f"{prefix}.down_proj", down)]
+        )
+        self.assertTrue(torch.equal(params[f"{prefix}.w13_weight"], gate_up))
+        self.assertTrue(torch.equal(params[f"{prefix}.w2_weight"], down))
 
     def test_malformed_fused_scales_raise_before_loading(self):
         prefix = "model.layers.0.mlp.experts"
