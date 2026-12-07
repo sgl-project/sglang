@@ -1,7 +1,9 @@
 """Cached features sent by linking one shared file instead of copying it per request."""
 
 import asyncio
+import contextlib
 import errno
+import fcntl
 import gc
 import mmap
 import os
@@ -50,15 +52,42 @@ def _cache_files_of(pid: int) -> list[str]:
     ]
 
 
-# Shares one feature, prints the pid of its resource tracker and waits.
-_SHARE_AND_WAIT = (
-    "import time, torch\n"
-    "from multiprocessing import resource_tracker\n"
-    "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
-    "kept = share_feature(torch.zeros(1024))\n"
-    "print(resource_tracker._resource_tracker._pid, flush=True)\n"
-    "time.sleep(60)\n"
-)
+def _share_and_wait() -> subprocess.Popen:
+    """A process that shares one feature, prints its tracker's pid and runs until
+    its stdin closes."""
+    code = (
+        "import sys, torch\n"
+        "from multiprocessing import resource_tracker\n"
+        "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
+        "kept = share_feature(torch.zeros(1024))\n"
+        "print(resource_tracker._resource_tracker._pid, flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _remove(path: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+def _wait_for_exit(pid: int) -> None:
+    """Wait for a process this one did not start, such as a child's resource tracker."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            with open(f"/proc/{pid}/stat") as stat:
+                if stat.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return
+        except FileNotFoundError:
+            return
+        time.sleep(0.1)
+    raise TimeoutError(f"process {pid} is still running")
 
 
 def _open_files() -> int:
@@ -180,15 +209,12 @@ class TestSharedFeatureTransport(CustomTestCase):
         processes from 1 again, and a container sharing /dev/shm has pids this
         one cannot see.
         """
-        live = subprocess.Popen(
-            [sys.executable, "-c", _SHARE_AND_WAIT], stdout=subprocess.PIPE, text=True
-        )
-        self.addCleanup(live.wait)
-        self.addCleanup(live.kill)
+        live = _share_and_wait()
+        # Runs until the assertions are done and this closes its stdin.
+        self.addCleanup(live.wait, 60)
+        self.addCleanup(live.stdin.close)
         live.stdout.readline()
-        crashed = subprocess.Popen(
-            [sys.executable, "-c", _SHARE_AND_WAIT], stdout=subprocess.PIPE, text=True
-        )
+        crashed = _share_and_wait()
         os.kill(int(crashed.stdout.readline()), signal.SIGKILL)
         crashed.kill()
         crashed.wait()
@@ -261,6 +287,81 @@ class TestSharedFeatureTransport(CustomTestCase):
         self.assertFalse(os.path.exists(f"/dev/shm/{second}"))
         self.assertTrue(os.path.exists(f"/dev/shm/{other}"))
         self.assertNotIn("KeyError", stderr)
+
+    def test_a_kill_after_drawing_a_name_in_use_leaves_that_file(self):
+        """Another container's tokenizer can have this pid and hold a file under
+        the name a share draws. A kill during that share must not let this
+        process's resource tracker remove the other file."""
+        taken = f"sgl_shm_mmcache_{os.getpid()}_{'t' * 8}"
+        path = f"/dev/shm/{taken}"
+        held = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        self.addCleanup(_remove, path)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_SH)
+        code = (
+            "import os, sys, torch\n"
+            "from multiprocessing import resource_tracker\n"
+            "from sglang.srt.multimodal.transport import shared_feature\n"
+            "resource_tracker.ensure_running()\n"
+            "print(resource_tracker._resource_tracker._pid, flush=True)\n"
+            "draw, link = shared_feature.make_shm_name, shared_feature._link\n"
+            "shared_feature.make_shm_name = (\n"
+            "    lambda kind: sys.argv[1] if kind == 'mmcache' else draw(kind)\n"
+            ")\n"
+            "def link_or_die(fd, name):\n"
+            "    try:\n"
+            "        link(fd, name)\n"
+            "    except FileExistsError:\n"
+            "        os._exit(9)\n"
+            "shared_feature._link = link_or_die\n"
+            "shared_feature.share_feature(torch.zeros(16))\n"
+        )
+        child = subprocess.run(
+            [sys.executable, "-c", code, taken],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(child.returncode, 9, child.stderr[-2000:])
+        _wait_for_exit(int(child.stdout))
+        self.assertTrue(os.path.exists(path))
+
+    def test_a_sweep_keeps_a_new_file_that_took_a_removed_name(self):
+        """Two starting processes can sweep one leftover file. When one removes it
+        and a new file takes its name, the other must not remove the new file."""
+        name = f"sgl_shm_mmcache_{os.getpid()}_{'s' * 8}"
+        path = f"/dev/shm/{name}"
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+        self.addCleanup(_remove, path)
+        flock = fcntl.flock
+
+        def swept_and_reused_before_locking(fd, operation):
+            # The other sweeper removes the file, and a new owner links its own.
+            os.unlink(path)
+            owner = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            self.addCleanup(os.close, owner)
+            flock(owner, fcntl.LOCK_SH)
+            flock(fd, operation)
+
+        with patch.object(
+            shared_feature.fcntl, "flock", swept_and_reused_before_locking
+        ):
+            shared_feature._remove_if_unheld(name)
+        self.assertTrue(os.path.exists(path))
+
+    def test_a_failed_tracker_registration_leaves_no_name_behind(self):
+        """When the resource tracker cannot start, the feature stays in process
+        memory, and its cache name is neither kept in /dev/shm nor held back."""
+        names = set(shared_feature._cache_names)
+        files = _cache_files_of(os.getpid())
+        with patch.object(
+            shared_feature.resource_tracker,
+            "register",
+            side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable"),
+        ):
+            self.assertIsNone(share_feature(torch.ones(16)))
+        self.assertEqual(shared_feature._cache_names, names)
+        self.assertEqual(_cache_files_of(os.getpid()), files)
 
     def test_exiting_after_shutdown_killed_the_tracker_stays_quiet(self):
         """Server shutdown kills the resource tracker before the cache frees its
@@ -349,8 +450,12 @@ class TestSharedFeatureTransport(CustomTestCase):
         threads = lambda: len(os.listdir("/proc/self/task"))
         # 1 MiB: torch copies it in parallel, and a 16 MiB /dev/shm has room for it.
         feature = torch.zeros(1 << 18)
-        room = shared_feature._share_limit(1) - shared_feature._shared_bytes
-        if feature.nbytes > room:
+        shm = os.statvfs("/dev/shm")
+        room = min(
+            shared_feature._share_limit(1) - shared_feature._shared_bytes,
+            shm.f_bavail * shm.f_frsize,
+        )
+        if shared_feature._whole_pages(feature.nbytes) > room:
             self.skipTest("/dev/shm has no room for the feature")
         with ThreadPoolExecutor(max_workers=1) as worker:
             before = worker.submit(threads).result()

@@ -144,20 +144,26 @@ def _name_file(fd: int) -> str:
     # Arbitrary: a random name rarely meets another process's file even once.
     for _ in range(4):
         name = _claim_cache_name()
-        # Registered before the name exists, so a kill right after the link
-        # still leaves the tracker a name to remove.
-        resource_tracker.register(f"/{name}", "shared_memory")
         try:
             # Named before any dispatch: a file whose last name is unlinked cannot
             # be linked again (linkat fails with ENOENT), so the cache keeps one.
             _link(fd, name)
-            return name
         except FileExistsError:
-            # Another process's file that carries this pid; the entry is this call's.
-            _drop_cache_name(name)
+            # Another process's file that carries this pid.
+            _release_cache_name(name)
+            continue
         except BaseException:
-            _drop_cache_name(name)
+            _release_cache_name(name)
             raise
+        try:
+            # Only once the name is this file's: the tracker removes names, not files.
+            # A kill before this line leaves an unheld file for the next sweep.
+            resource_tracker.register(f"/{name}", "shared_memory")
+        except BaseException:
+            os.unlink(name, dir_fd=_shm_dir_fd())
+            _release_cache_name(name)
+            raise
+        return name
     raise FileExistsError("no free cache name in /dev/shm")
 
 
@@ -169,8 +175,7 @@ def _claim_cache_name() -> str:
     return name
 
 
-def _drop_cache_name(name: str) -> None:
-    resource_tracker.unregister(f"/{name}", "shared_memory")
+def _release_cache_name(name: str) -> None:
     with _shared_lock:
         _cache_names.discard(name)
 
@@ -200,7 +205,11 @@ def _remove_if_unheld(name: str) -> None:
     try:
         # Fails while any process, in any pid namespace, still holds the file.
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        os.unlink(name, dir_fd=_shm_dir_fd())
+        held = os.fstat(fd)
+        named = os.stat(name, dir_fd=_shm_dir_fd(), follow_symlinks=False)
+        # Another sweeper may have removed this inode, and a new file taken its name.
+        if (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino):
+            os.unlink(name, dir_fd=_shm_dir_fd())
     except OSError:
         pass
     finally:
@@ -284,8 +293,7 @@ def _close_file(key: int, name: str, nbytes: int) -> None:
     if resource_tracker._resource_tracker._check_alive():
         resource_tracker.unregister(f"/{name}", "shared_memory")
     # Released only now: a name drawn again earlier would share the tracker entry.
-    with _shared_lock:
-        _cache_names.discard(name)
+    _release_cache_name(name)
     _release(nbytes)
 
 
