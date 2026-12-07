@@ -171,6 +171,19 @@ class TestShardedLoaderParallelGroups(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             weight_utils.sharded_weight_loader(0, callback, parallel_group="tp")
 
+    def test_scalar_nan_preserves_dense_fill_conversion(self):
+        for dtype, bits, payload in (
+            (torch.bfloat16, torch.int16, 0x7FC2),
+            (torch.float16, torch.int16, 0x7C02),
+            (torch.float32, torch.int32, 0x7F800023),
+        ):
+            raw = torch.tensor(payload, dtype=bits).view(dtype)
+            for shape in ((), (1,), (1, 1)):
+                dst = torch.empty(shape, dtype=dtype)
+                expected = torch.empty_like(dst).fill_(raw.item())
+                weight_utils.default_weight_loader(dst, raw)
+                self.assertTrue(torch.equal(dst.view(bits), expected.view(bits)))
+
     def test_cpu_uneven_padding_uses_frozen_width(self):
         publish(
             ServerArgs(model_path="dummy", device="cpu", tp_size=3),

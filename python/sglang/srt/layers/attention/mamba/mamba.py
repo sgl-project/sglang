@@ -28,10 +28,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.mem_cache.memory_pool import MambaPool
-from sglang.srt.model_loader.weight_utils import (
-    composed_weight_loader,
-    sharded_weight_loader,
-)
+from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
 
@@ -69,6 +66,33 @@ elif is_xpu():
 LoaderFunction = Callable[[torch.Tensor, torch.Tensor], None]
 
 logger = logging.getLogger(__name__)
+
+
+def _pointwise_head_shard_loader(
+    tp_rank: int,
+    tp_size: int,
+    parallel_group: str,
+    transform: Callable[[torch.Tensor], torch.Tensor],
+) -> LoaderFunction:
+    """Transform an evenly head-sharded vector on its destination device.
+
+    The transform must operate independently on each element and preserve NaNs
+    so masked checkpoint loaders can leave missing positions untouched.
+    """
+    load_shard = sharded_weight_loader(0, parallel_group=parallel_group)
+
+    def load(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        width = param.numel()
+        if loaded_weight.shape == (width * tp_size,):
+            raw = loaded_weight.narrow(0, tp_rank * width, width).to(param)
+        else:
+            # Let the regular loader validate the shape and initialize CPU padding.
+            raw = torch.full_like(param, float("nan"))
+            load_shard(raw, loaded_weight)
+        # Convert the checkpoint shard before writing the live parameter.
+        param.data.copy_(transform(raw))
+
+    return load
 
 
 def mamba_v2_sharded_weight_loader(
@@ -408,9 +432,11 @@ class MambaMixer2(torch.nn.Module):
             self.D,
             {"weight_loader": sharded_weight_loader(0, parallel_group=parallel_group)},
         )
-        a_weight_loader = composed_weight_loader(
-            sharded_weight_loader(0, parallel_group=parallel_group),
-            lambda x: -torch.exp(x.float()),
+        a_weight_loader = _pointwise_head_shard_loader(
+            self.tp_rank,
+            self.tp_size,
+            parallel_group,
+            lambda raw: -torch.exp(raw.float()),
         )
         set_weight_attrs(self.A, {"weight_loader": a_weight_loader})
         set_weight_attrs(

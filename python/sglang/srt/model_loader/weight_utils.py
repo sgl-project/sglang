@@ -13,6 +13,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import struct
@@ -1854,7 +1855,13 @@ def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> N
         # Sometimes scalar values aren't considered tensors with shapes
         # so if both param and loaded_weight are a scalar,
         # "broadcast" instead of copy
-        param.data.fill_(loaded_weight.item())
+        value = loaded_weight.item()
+        if isinstance(value, float) and math.isnan(value) and param.is_floating_point():
+            # Keep the normal scalar conversion, then use the same final copy
+            # as a larger shard so masked checkpoint loads can preserve holes.
+            param.data.copy_(torch.empty_like(param).fill_(value))
+        else:
+            param.data.fill_(value)
     else:
         assert param.size() == loaded_weight.size(), (
             f"Attempted to load weight ({loaded_weight.size()}) "
