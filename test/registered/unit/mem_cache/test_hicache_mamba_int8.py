@@ -274,17 +274,22 @@ class TestHiCacheMambaInt8(CustomTestCase):
             ),
         )
 
-        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
-        self.assertEqual(get_memory().hicache_mamba_dtype, "auto")
+        # `_split_hicache_size` is pure and works without a published runtime context.
         kv_auto, mamba_auto = _split_hicache_size(16, (kv_stub, mamba_stub))
         self.assertAlmostEqual(kv_auto, 8.0, places=5)
         self.assertAlmostEqual(mamba_auto, 8.0, places=5)
+
+        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+        self.assertEqual(get_memory().hicache_mamba_dtype, "auto")
 
         reset_context()
         set_global_server_args_for_scheduler(
             ServerArgs(model_path="dummy", hicache_mamba_dtype="int8")
         )
-        kv_int8, mamba_int8 = _split_hicache_size(16, (kv_stub, mamba_stub))
+        self.assertEqual(get_memory().hicache_mamba_dtype, "int8")
+        kv_int8, mamba_int8 = _split_hicache_size(
+            16, (kv_stub, mamba_stub), mamba_dtype=get_memory().hicache_mamba_dtype
+        )
         ratio = MambaPoolHost.int8_host_size_ratio(info)
         self.assertAlmostEqual(kv_int8, 16.0 / (1.0 + ratio), places=5)
         self.assertAlmostEqual(mamba_int8, 16.0 * ratio / (1.0 + ratio), places=5)
