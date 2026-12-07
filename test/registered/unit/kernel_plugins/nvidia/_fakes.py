@@ -7,7 +7,6 @@ from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.kernels.plugin_kernels.megakernel.spec import (
-    Feature,
     MegakernelSpec,
     Numerics,
     NumericsKind,
@@ -58,8 +57,11 @@ def _build(model, hf_config, context):
 
 SPEC = MegakernelSpec(
     name="fake",
-    requires=Requirements(device_targets=frozenset({ISA}), tp_sizes=frozenset({4})),
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    requires=Requirements(
+        device_targets=frozenset({ISA}),
+        tp_sizes=frozenset({4}),
+        server_args={"speculative_algorithm": frozenset()},
+    ),
     numerics=Numerics(kind=NumericsKind.BITWISE),
     max_rows=8,
     build=_build,

@@ -36,6 +36,7 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_sample_graph,
 )
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.overlap_utils import (
@@ -147,7 +148,7 @@ class TargetVerifyExecutor:
         tp_sync: SpecTpSync,
         verify_epilogue=None,
         simulate_acc_len: float = 0.0,
-        simulated_correct_len: Optional[torch.Tensor] = None,
+        simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         block_verification: bool = False,
         rejection_noise: Optional[RejectionNoise] = None,
     ) -> None:
@@ -165,12 +166,12 @@ class TargetVerifyExecutor:
         self._block_verification = block_verification
         # Block-wise rejection draws (blockwise_rejection.py); None keeps the classic kernel.
         self._rejection_noise = rejection_noise
-        self._simulated_correct_len = simulated_correct_len
+        self._simulated_num_correct_drafts = simulated_num_correct_drafts
         # SGLANG_SIMULATE_ACC_LEN: every TP rank draws the same correct length and
         # bonus seed from the server seed, whatever else reads the process RNG.
         self._simulated_acc_len_rng = (
             simulated_acc_len_generator(target_worker.random_seed)
-            if simulated_correct_len is not None
+            if simulated_num_correct_drafts is not None
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
@@ -230,7 +231,7 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
-            simulated_correct_len=self._simulated_correct_len,
+            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
@@ -239,13 +240,13 @@ class TargetVerifyExecutor:
     def begin_simulated_step(self) -> None:
         """Draw this step's SGLANG_SIMULATE_ACC_LEN correct length and bonus seed,
         before the target verify, so the folded accept in the graph applies them too."""
-        if self._simulated_correct_len is None:
+        if self._simulated_num_correct_drafts is None:
             return
         rng = self._simulated_acc_len_rng
         simulated_acc_len = sample_simulated_acc_len(
             self._simulate_acc_len, SIMULATE_ACC_METHOD, self.gamma + 1, generator=rng
         )
-        self._simulated_correct_len.fill_(simulated_acc_len - 1)
+        self._simulated_num_correct_drafts.fill_(simulated_acc_len - 1)
         self._simulated_bonus_seed = int(torch.randint(0, 2**31, (1,), generator=rng))
         if self.verify_epilogue is not None:
             self.verify_epilogue.sim_seed_buf.fill_(self._simulated_bonus_seed)
@@ -586,7 +587,7 @@ class DsparkVerifyEpilogue:
         device,
         tp_sync: SpecTpSync,
         commit_ctx: Optional[CommitInjectCtx] = None,
-        simulated_correct_len: Optional[torch.Tensor] = None,
+        simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         simulate_fold: bool = False,
         fused_accept_tail: bool = False,
         accept_tail_min_bs: int = 1,
@@ -603,9 +604,11 @@ class DsparkVerifyEpilogue:
         # stage its stores; the next draft forward runs them.
         self.deferred_draft_kv = deferred_draft_kv
         # SGLANG_SIMULATE_ACC_LEN with a sampled bonus inside the graph too: the bonus
-        # is drawn at the simulated correct_len from these buffers, which
+        # is drawn at the simulated num_correct_drafts from these buffers, which
         # begin_sim_bonus writes before replay (<= 0 temperature: argmax).
-        self.simulate_fold = bool(simulate_fold) and simulated_correct_len is not None
+        self.simulate_fold = (
+            bool(simulate_fold) and simulated_num_correct_drafts is not None
+        )
         self.sim_temperatures_buf = torch.zeros(
             (self.max_bs,), dtype=torch.float32, device=device
         )
@@ -624,14 +627,14 @@ class DsparkVerifyEpilogue:
         self.draft_tokens_buf = torch.zeros(
             (self.max_bs * self.gamma,), dtype=torch.int64, device=device
         )
-        self.correct_len_buf = torch.zeros(
+        self.num_correct_drafts_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int64, device=device
         )
         self.bonus_buf = torch.zeros((self.max_bs,), dtype=torch.int64, device=device)
         self.cap_trim_lens_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int32, device=device
         )
-        self.commit_lens_buf = torch.zeros(
+        self.accept_lens_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int32, device=device
         )
         self.new_seq_lens_buf = torch.zeros(
@@ -659,7 +662,7 @@ class DsparkVerifyEpilogue:
             else None
         )
         # SGLANG_SIMULATE_ACC_LEN: the step's correct length, filled per step.
-        self.simulated_correct_len = simulated_correct_len
+        self.simulated_num_correct_drafts = simulated_num_correct_drafts
         self.strided_logits: Optional[torch.Tensor] = None
         self.strided_hidden: Optional[torch.Tensor] = None
         self._static_step_state: Optional[tuple[int, bool]] = None
@@ -754,11 +757,11 @@ class DsparkVerifyEpilogue:
         verify_lens = self.verify_lens_buf[:bs]
         folds = self.folds_static_commit
         gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
-        # Both accept branches leave the ungated commit lengths in commit_lens_buf.
+        # Both accept branches leave the ungated accept lengths in accept_lens_buf.
         committed_engram = self._commit_engram_history(
             io.candidates,
             io.req_pool_indices,
-            self.commit_lens_buf[:bs],
+            self.accept_lens_buf[:bs],
             verify_lens,
             gate,
         )
@@ -767,13 +770,14 @@ class DsparkVerifyEpilogue:
         if not folds:
             return committed_engram
         if self._draft_folds_static_commit:
-            self.commit_ctx.draft_model.store_verify_commit(
-                req_pool_indices=io.req_pool_indices,
-                verify_hidden=io.hidden,
-                commit_lens=self.commit_lens_buf[:bs],
-                stride=self.stride,
-                valid=gated_commit_lens > 0,
-            )
+            with draft_model_scope():
+                self.commit_ctx.draft_model.store_verify_commit(
+                    req_pool_indices=io.req_pool_indices,
+                    verify_hidden=io.hidden,
+                    commit_lens=self.accept_lens_buf[:bs],
+                    stride=self.stride,
+                    valid=gated_commit_lens > 0,
+                )
         cache_loc = io.out_cache_loc
         state_slot = None
         if self.commit_ctx.kv_injector.swa_ring_size is not None:
@@ -819,9 +823,9 @@ class DsparkVerifyEpilogue:
             block = self.read_block_accept_lens(bs)
             if block is not None:
                 # The static tail never cap-trims (it writes cap_trim_lens 0).
-                block.copy_(self.commit_lens_buf[:bs])
+                block.copy_(self.accept_lens_buf[:bs])
             return gated_commit_lens
-        commit_lens = self._accept(
+        accept_lens = self._accept(
             candidates=io.candidates,
             logits=io.logits,
             draft_tokens=io.candidates[:, 1:].contiguous(),
@@ -829,7 +833,7 @@ class DsparkVerifyEpilogue:
         )
         # Same staged locations as target verify; padded and fallback rows skip KV.
         return (
-            torch.minimum(commit_lens, verify_lens.to(torch.int32)) * gate
+            torch.minimum(accept_lens, verify_lens.to(torch.int32)) * gate
             if gated
             else None
         )
@@ -866,13 +870,13 @@ class DsparkVerifyEpilogue:
             seq_lens=seq_lens,
             verify_lens=verify_lens,
             gate=self.inject_gate_buf,
-            correct_len_out=self.correct_len_buf,
+            num_correct_drafts_out=self.num_correct_drafts_buf,
             bonus_out=self.bonus_buf,
             cap_trim_lens_out=self.cap_trim_lens_buf,
-            commit_lens_out=self.commit_lens_buf,
+            accept_lens_out=self.accept_lens_buf,
             new_seq_lens_out=self.new_seq_lens_buf,
             out_tokens_out=self.out_tokens_buf,
-            simulated_correct_len=self.simulated_correct_len,
+            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             bonus_parts=bonus_parts,
             gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
         )
@@ -882,7 +886,7 @@ class DsparkVerifyEpilogue:
         return dict(
             target_logits=logits,
             # One length for every request: a stride-0 view, no copy node in the graph.
-            correct_len=self.simulated_correct_len.expand(bs),
+            correct_len=self.simulated_num_correct_drafts.expand(bs),
             temperatures=self.sim_temperatures_buf[:bs],
             seed=self.sim_seed_buf,
             bs=bs,
@@ -909,7 +913,7 @@ class DsparkVerifyEpilogue:
         )
 
     def _commit_engram_history(
-        self, candidates, req_pool_indices, commit_lens, verify_lens, gate
+        self, candidates, req_pool_indices, accept_lens, verify_lens, gate
     ) -> bool:
         """The post-verify engram history commit, gated per row: padded rows
         (verify_lens 0) and steps the graph does not commit (gate 0) are skipped."""
@@ -920,7 +924,7 @@ class DsparkVerifyEpilogue:
             history,
             candidates,
             req_pool_indices,
-            commit_lens,
+            accept_lens,
             live_rows=verify_lens,
             gate=gate,
         )
@@ -946,10 +950,10 @@ class DsparkVerifyEpilogue:
 
     def read_accept(self, bs: int) -> BlockAccept:
         return BlockAccept(
-            num_correct_drafts=self.correct_len_buf[:bs],
+            num_correct_drafts=self.num_correct_drafts_buf[:bs],
             bonus_tokens=self.bonus_buf[:bs],
             cap_trim_lens=self.cap_trim_lens_buf[:bs],
-            accept_lens=self.commit_lens_buf[:bs],
+            accept_lens=self.accept_lens_buf[:bs],
             new_seq_lens=self.new_seq_lens_buf[:bs],
             tokens=self.out_tokens_buf[:bs],
         )
@@ -1033,7 +1037,7 @@ class DsparkVerifyEpilogue:
             stride=self.stride,
             fill_value=0,
         )
-        commit_lens = self._accept(
+        accept_lens = self._accept(
             candidates=candidates.view(bs, self.stride),
             logits=self.strided_logits[: bs * self.stride],
             draft_tokens=self.draft_tokens_buf[: bs * self.gamma].view(bs, self.gamma),
@@ -1042,7 +1046,7 @@ class DsparkVerifyEpilogue:
         )
         if self.folds_commit:
             self._commit_inject(
-                commit_lens, verify_lens, seq_lens, req_pool_indices, bs
+                accept_lens, verify_lens, seq_lens, req_pool_indices, bs
             )
 
     def _scatter(self, compact_logits, compact_hidden, verify_lens, bs: int) -> None:
@@ -1085,7 +1089,7 @@ class DsparkVerifyEpilogue:
             verify_num_draft_tokens=self.stride,
             tp_sync=self._tp_sync,
             sync_site=SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
-            simulated_correct_len=self.simulated_correct_len,
+            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             target_logits=None if self.simulate_fold else logits,
             out=self.read_accept(bs),
             block_accept_lens_out=self.read_block_accept_lens(bs),
@@ -1093,12 +1097,12 @@ class DsparkVerifyEpilogue:
         return accept.accept_lens
 
     def _commit_inject(
-        self, commit_lens, verify_lens, seq_lens, req_pool_indices, bs: int
+        self, accept_lens, verify_lens, seq_lens, req_pool_indices, bs: int
     ) -> None:
         ctx = self.commit_ctx
         pool = ctx.resolve_pool()
         gated_commit_lens = (
-            torch.minimum(commit_lens, verify_lens.to(torch.int32))
+            torch.minimum(accept_lens, verify_lens.to(torch.int32))
             * self.inject_gate_buf
         )
         if pool.swa_req_ring_size is not None:
@@ -1121,12 +1125,13 @@ class DsparkVerifyEpilogue:
                 stride=self.stride,
             )
         with torch.inference_mode():
-            ctx.draft_model.write_target_hidden_kv(
-                main_hidden=self.strided_hidden[: bs * self.stride],
-                swa_loc=inject_layout.swa_loc,
-                positions=inject_layout.positions,
-                pool=pool,
-            )
+            with draft_model_scope():
+                ctx.draft_model.write_target_hidden_kv(
+                    main_hidden=self.strided_hidden[: bs * self.stride],
+                    swa_loc=inject_layout.swa_loc,
+                    positions=inject_layout.positions,
+                    pool=pool,
+                )
 
 
 def build_block_accept(
@@ -1140,7 +1145,7 @@ def build_block_accept(
     verify_num_draft_tokens: int,
     tp_sync: SpecTpSync,
     sync_site: SpecTpSyncSite,
-    simulated_correct_len: Optional[torch.Tensor] = None,
+    simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     target_logits: Optional[torch.Tensor] = None,
     simulate_bonus_sampling_info=None,
     simulated_bonus_seed: Optional[int] = None,
@@ -1151,9 +1156,9 @@ def build_block_accept(
     ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
     bs = correct_len.shape[0]
-    if simulated_correct_len is not None:
+    if simulated_num_correct_drafts is not None:
         # The accept runs as served; only its length is replaced.
-        correct_len = simulated_correct_len.repeat(bs).to(correct_len.dtype)
+        correct_len = simulated_num_correct_drafts.repeat(bs).to(correct_len.dtype)
         if simulate_bonus_sampling_info is not None:
             assert target_logits is not None and simulated_bonus_seed is not None
             bonus = sample_simulated_bonus(

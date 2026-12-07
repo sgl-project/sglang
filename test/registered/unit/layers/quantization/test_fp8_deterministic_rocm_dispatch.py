@@ -30,7 +30,7 @@ class TestDeterministicRocmBlockFp8Dispatch(CustomTestCase):
         )
         aiter_linear = object()
         with ExitStack() as stack:
-            stack.enter_context(mock.patch.object(fp8_utils, "_use_aiter", True))
+            stack.enter_context(mock.patch.object(fp8_utils, "_use_aiter_ck", True))
             stack.enter_context(
                 mock.patch.object(
                     fp8_utils, "aiter_w8a8_block_fp8_linear", aiter_linear, create=True

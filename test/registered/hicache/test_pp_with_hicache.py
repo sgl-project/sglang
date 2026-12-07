@@ -5,10 +5,12 @@ python3 -m unittest test_pp_with_hicache.TestPPWithHiCache.test_eval_accuracy
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=143, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=174, stage="extra-b", runner_config="4-gpu-h100")
 
 import os
+import socket
 import subprocess
+import sys
 import time
 import unittest
 from types import SimpleNamespace
@@ -20,13 +22,18 @@ from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+    CustomTestCase,
     find_available_port,
     popen_launch_server,
     terminate_and_kill_process_tree,
 )
 
 
-class TestPPWithHiCache(unittest.TestCase):
+class TestPPWithHiCache(CustomTestCase):
+    process = None
+    _mooncake_metadata_process = None
+    _mooncake_master_process = None
+
     @classmethod
     def setUpClass(cls):
         cls.base_url = f"http://127.0.0.1:{find_available_port(23337)}"
@@ -77,7 +84,7 @@ class TestPPWithHiCache(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        if hasattr(cls, "process"):
+        if cls.process is not None:
             terminate_and_kill_process_tree(cls.process)
         cls._stop_mooncake_services()
 
@@ -92,11 +99,12 @@ class TestPPWithHiCache(unittest.TestCase):
 
         cls._mooncake_master_port = find_available_port(50051)
         cls._mooncake_metadata_port = find_available_port(8080)
+        cls._mooncake_metrics_port = find_available_port(10000)
 
         try:
             cls._mooncake_metadata_process = subprocess.Popen(
                 [
-                    "python3",
+                    sys.executable,
                     "-m",
                     "mooncake.http_metadata_server",
                     "--host",
@@ -104,8 +112,6 @@ class TestPPWithHiCache(unittest.TestCase):
                     "--port",
                     str(cls._mooncake_metadata_port),
                 ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
                 preexec_fn=os.setsid,
             )
         except (FileNotFoundError, subprocess.SubprocessError) as exc:
@@ -116,9 +122,13 @@ class TestPPWithHiCache(unittest.TestCase):
 
         try:
             cls._mooncake_master_process = subprocess.Popen(
-                ["mooncake_master", "--port", str(cls._mooncake_master_port)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                [
+                    "mooncake_master",
+                    "--port",
+                    str(cls._mooncake_master_port),
+                    "--metrics_port",
+                    str(cls._mooncake_metrics_port),
+                ],
                 preexec_fn=os.setsid,
             )
         except (FileNotFoundError, subprocess.SubprocessError) as exc:
@@ -127,18 +137,13 @@ class TestPPWithHiCache(unittest.TestCase):
 
         if not cls._wait_for_mooncake_ready():
             cls._stop_mooncake_services()
-            raise unittest.SkipTest("Mooncake services did not become ready in time")
+            raise RuntimeError("Mooncake services did not become ready in time")
 
     @classmethod
     def _stop_mooncake_services(cls):
-        for attr in ("_mooncake_metadata_process", "_mooncake_master_process"):
-            proc = getattr(cls, attr, None)
-            if proc:
-                try:
-                    os.killpg(os.getpgid(proc.pid), 9)
-                    proc.wait(timeout=5)
-                except Exception:
-                    pass
+        for proc in (cls._mooncake_metadata_process, cls._mooncake_master_process):
+            if proc is not None:
+                terminate_and_kill_process_tree(proc)
         cls._mooncake_metadata_process = None
         cls._mooncake_master_process = None
 
@@ -156,37 +161,35 @@ class TestPPWithHiCache(unittest.TestCase):
 
     @classmethod
     def _wait_for_mooncake_ready(cls, timeout: int = 30) -> bool:
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            metadata_ready = False
-            master_ready = False
-
-            if (
-                getattr(cls, "_mooncake_metadata_process", None)
-                and cls._mooncake_metadata_process.poll() is None
+        deadline = time.monotonic() + timeout
+        url = f"http://127.0.0.1:{cls._mooncake_metadata_port}/metadata"
+        params = {"key": "sglang-readiness"}
+        payload = b"ready"
+        while time.monotonic() < deadline:
+            if any(
+                proc.poll() is not None
+                for proc in (
+                    cls._mooncake_metadata_process,
+                    cls._mooncake_master_process,
+                )
             ):
-                try:
-                    resp = requests.get(
-                        f"http://127.0.0.1:{cls._mooncake_metadata_port}/metadata",
-                        timeout=2,
-                    )
-                    print(resp)
-                    metadata_ready = True
-                except requests.RequestException:
-                    metadata_ready = False
-
-            if (
-                getattr(cls, "_mooncake_master_process", None)
-                and cls._mooncake_master_process.poll() is None
-            ):
-                if time.time() - start_time > 3:
-                    master_ready = True
-
-            if metadata_ready and master_ready:
-                return True
-
-            time.sleep(1.5)
-
+                return False
+            try:
+                # A live process or an HTTP 404 does not prove the metadata route works.
+                requests.put(
+                    url, params=params, data=payload, timeout=2
+                ).raise_for_status()
+                response = requests.get(url, params=params, timeout=2)
+                response.raise_for_status()
+                if response.content != payload:
+                    return False
+                requests.delete(url, params=params, timeout=2).raise_for_status()
+                with socket.create_connection(
+                    ("127.0.0.1", cls._mooncake_master_port), timeout=2
+                ):
+                    return True
+            except (requests.RequestException, OSError):
+                time.sleep(0.5)
         return False
 
     def flush_cache(self):

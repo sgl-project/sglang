@@ -23,40 +23,15 @@ if TYPE_CHECKING:
     from sglang.srt.kernel_plugins.nvidia.binding import PreparationView
 
 # bumped on any breaking change to the contracts in this module
-MEGAKERNEL_API_VERSION = 4
+MEGAKERNEL_API_VERSION = 5
 
 # The EAGLE draft graph runners run a draft model's capture check (Step).
 EAGLE_DRAFT_CAPTURE_CHECK = True
 
 
-class Feature(enum.Enum):
-    """SGLang features refused unless a spec lists them."""
-
-    PIPELINE_PARALLEL = "pipeline parallelism"
-    MULTI_NODE_TP = "multi-node tensor parallelism"
-    DP_ATTENTION = "DP attention"
-    EXPERT_PARALLEL = "expert parallelism"
-    EPLB = "EPLB"
-    CONTEXT_PARALLEL = "context parallelism"
-    SPECULATIVE_DECODING = "speculative decoding"
-    RAGGED_VERIFY = "uneven tokens per request in verify (SGLANG_RAGGED_VERIFY_MODE)"
-    TWO_BATCH_OVERLAP = "two-batch / single-batch overlap"
-    LORA = "LoRA"
-    PD_DISAGGREGATION = "PD disaggregation"
-    RETURN_ROUTED_EXPERTS = "--enable-return-routed-experts"
-    RETURN_INDEXER_TOPK = "--enable-return-indexer-topk"
-    KV_OFFLOAD = "KV offload"
-    HISPARSE = "hierarchical sparse attention"
-    MEMORY_RELEASE = "memory release"
-    CPU_OFFLOAD = "CPU offload"
-    TORCH_COMPILE = "torch-compiled decode"
-    DETERMINISTIC_INFERENCE = "deterministic inference"
-    PARTITIONED_GPU = "partitioned GPUs"
-
-
 class _RequirementsMeta(type(msgspec.Struct)):
     def __call__(cls, *args, **kwargs):
-        # Older API v4 providers construct Requirements with isas=.
+        # Providers may still construct Requirements with isas=.
         if "isas" in kwargs:
             targets = kwargs.pop("isas")
             if kwargs.setdefault("device_targets", targets) != targets:
@@ -74,16 +49,19 @@ class Requirements(msgspec.Struct, frozen=True, metaclass=_RequirementsMeta):
     dtypes: frozenset[str] = frozenset()
     # the decode CUDA graph backends the served steps run under
     decode_graph_backends: frozenset[str] = frozenset({"full", "disabled"})
-    # a server argument -> its accepted values, as resolved for this server
+    # Override the startup default for a resolved argument. An empty set accepts
+    # any value for that argument; an omitted key retains the startup default.
     server_args: Mapping[str, frozenset] = {}
     # an HF config field -> the value the kernels are built for
     hf_config: Mapping[str, Any] = {}
     # an SGLang environment variable in envs -> its required value
     env: Mapping[str, Any] = {}
+    # Verify modes allowed when speculative decoding is enabled.
+    ragged_verify_modes: frozenset[str] = frozenset({"static"})
 
     @property
     def isas(self) -> frozenset[str]:
-        """Compatibility attribute for existing API v4 providers."""
+        """Compatibility attribute for providers using the older name."""
         return self.device_targets
 
 
@@ -384,7 +362,6 @@ class MegakernelSpec(msgspec.Struct, frozen=True):
 
     name: str
     requires: Requirements
-    features: frozenset[Feature]  # the refused-by-default features it accepts
     numerics: Numerics
     max_rows: int  # the widest step it covers
     build: Callable[[torch.nn.Module, Any, BuildContext], BuiltMegakernel]
