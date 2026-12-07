@@ -433,7 +433,8 @@ class ViTCudaGraphRunner:
         if output_indices is not None:
             out = out.index_select(0, output_indices)
 
-        return out
+        # Callers keep this result past the next replay, which overwrites block_output.
+        return out.clone() if output_indices is None else out
 
     def run(
         self,
