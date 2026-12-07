@@ -107,6 +107,8 @@ class PendingQueueTree:
             or req.cache_salt is not None
             or req.positional_embed_overrides is not None
             or req.is_dllm()
+            # A streaming-session turn matches its slot's KV, outside the tree.
+            or (req.session is not None and req.session.streaming)
         ):
             self._unwalkable.add(req.rid)
         origin, output = req.origin_input_ids, req.output_ids
@@ -133,9 +135,10 @@ class PendingQueueTree:
     #     page_size 1, FULL attention only, no EAGLE, no session cache, no
     #     cache linker probing the store per match. Otherwise peek-lpm is lpm.
     #   each pass (walkable): mirror intact, no cache linker probing the store
-    #     per match (one can attach at runtime), SGLANG_RADIX_FORCE_MISS off,
-    #     and no waiting request with extra_key,
-    #     cache_salt, positional overrides or dLLM. Otherwise the pass is
+    #     per match (one can attach at runtime), no Unlimited-OCR document
+    #     reuse, SGLANG_RADIX_FORCE_MISS off, and no waiting request with
+    #     extra_key, cache_salt, positional overrides, dLLM or a streaming
+    #     session (its turns match the session slot's KV). Otherwise the pass is
     #     lpm's, cutoff included.
 
     def attach_cache(self, tree_cache: BasePrefixCache) -> Optional[str]:
@@ -150,6 +153,9 @@ class PendingQueueTree:
 
         if not isinstance(tree_cache, UnifiedRadixCache):
             return f"{type(tree_cache).__name__} is not a unified radix cache"
+        if tree_cache.probes_external_store():
+            # Every pass would be lpm's (walkable); keep no tree to sync.
+            return "a cache linker probes the store per match"
         core = tree_cache.tree_core
         if not isinstance(core, UnifiedTreeCore):
             return (
@@ -172,9 +178,6 @@ class PendingQueueTree:
         # ranking's match never reads storage directly. A cache linker that
         # probes the store per match extends a request's hit past the tree, so
         # walkable makes such passes lpm's.
-        if tree_cache.probes_external_store():
-            # Every pass would be lpm's (walkable); keep no tree to sync.
-            return "a cache linker probes the store per match"
         if tree_cache.enable_session_radix_cache:
             return "session radix cache"
         if core.structure_observer is not None:
@@ -203,6 +206,8 @@ class PendingQueueTree:
         return not (
             self._unwalkable
             or self._tree_cache.probes_external_store()
+            # Unlimited-OCR document reuse matches outside the tree.
+            or self._tree_cache.session.uocr_doc_reuse is not None
             or envs.SGLANG_RADIX_FORCE_MISS.get()
         )
 
