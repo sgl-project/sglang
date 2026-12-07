@@ -30,7 +30,7 @@ from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 NUM_ROWS = 4
 
@@ -39,7 +39,15 @@ class _Req:
     owner_list = None
     pp_linker_verdict_pending = False
 
-    def __init__(self, holds_row, rid=None, input_len=0, prefix_len=0):
+    def __init__(
+        self,
+        holds_row,
+        rid=None,
+        input_len=0,
+        prefix_len=0,
+        input_embeds=None,
+        bidir_prefix_len=-1,
+    ):
         self.rid = rid
         self.origin_input_ids = [0] * input_len
         self.output_ids = []
@@ -52,6 +60,8 @@ class _Req:
         self.kv = SimpleNamespace(holds_kv=holds_row)
         self.beam_group = None
         self.token_indices_to_pool = None
+        self.input_embeds = input_embeds
+        self.bidir_prefix_len = bidir_prefix_len
 
     @property
     def seqlen(self):
@@ -222,6 +232,54 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertIsNone(new_batch)
         self.assertIs(s.chunked_req, parked)
         self.assertEqual(list(s.waiting_queue), [waiting])
+
+    def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
+        for first_embeds in (True, False):
+            with self.subTest(first_embeds=first_embeds):
+                first = _Req(
+                    holds_row=False,
+                    rid="first",
+                    input_len=0 if first_embeds else 4,
+                    input_embeds=[[0.1, 0.2]] if first_embeds else None,
+                    bidir_prefix_len=-1 if first_embeds else 2,
+                )
+                second = _Req(
+                    holds_row=False,
+                    rid="second",
+                    input_len=4 if first_embeds else 0,
+                    input_embeds=None if first_embeds else [[0.3, 0.4]],
+                    bidir_prefix_len=2 if first_embeds else -1,
+                )
+                third = _Req(
+                    holds_row=False,
+                    rid="third",
+                    input_len=0 if first_embeds else 4,
+                    input_embeds=[[0.5, 0.6]] if first_embeds else None,
+                    bidir_prefix_len=-1 if first_embeds else 2,
+                )
+                s = self._scheduler(
+                    running=[],
+                    final_chunk=first,
+                    waiting=[second, third],
+                )
+                move(items=[first], dst=s.waiting_queue, at=0)
+
+                def capture(can_run_list, *_args, **_kwargs):
+                    raise _BatchBuilt([r.rid for r in can_run_list])
+
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    with self.assertRaises(_BatchBuilt) as built:
+                        s._get_new_batch_prefill_raw(
+                            prefill_delayer_single_pass=None,
+                            running_batch=ScheduleBatch(reqs=[]),
+                        )
+                self.assertEqual(built.exception.args[0], ["first", "third"])
 
     def _build_batch(self, s, running_batch, chunk_continues):
         adders = []

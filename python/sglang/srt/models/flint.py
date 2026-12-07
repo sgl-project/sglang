@@ -6,8 +6,10 @@ import torch
 from torch import nn
 
 from sglang.srt.configs.flint import SLIDING_ATTENTION, FlintConfig
+from sglang.srt.layers.attention.fused_set_kv_buffer import enable_fused_set_kv_buffer
 from sglang.srt.layers.layer_boundary import declare_attn, declare_ffn
 from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
@@ -24,7 +26,6 @@ from sglang.srt.models.qwen3_moe import (
     Qwen3MoeModel,
     Qwen3MoeSparseMoeBlock,
 )
-from sglang.srt.models.utils import apply_qk_norm, enable_fused_set_kv_buffer
 from sglang.srt.runtime_context import attention_backends, get_exec, get_parallel
 
 

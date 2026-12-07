@@ -177,6 +177,17 @@ class SpeculativeAlgorithm(Enum):
             SpeculativeAlgorithm.DSPARK,
         )
 
+    def supports_decode_radix_cache(self) -> bool:
+        """Whether a PD decode server may run this algorithm with
+        --disaggregation-decode-enable-radix-cache: its draft keeps no KV the
+        decode prefix tree does not account for."""
+        return self in (
+            SpeculativeAlgorithm.DFLASH,
+            SpeculativeAlgorithm.DSPARK,
+            SpeculativeAlgorithm.EAGLE,
+            SpeculativeAlgorithm.EAGLE3,
+        )
+
     def supports_ragged_verify(self) -> bool:
         """Whether this algorithm's verify step may carry a RaggedVerifyLayout
         (per-request verify lengths); gates the token-bucket-keyed verify
