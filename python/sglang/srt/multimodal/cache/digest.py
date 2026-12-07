@@ -21,6 +21,14 @@ from PIL import Image
 from sglang.kernels.selector import get_kernel
 
 _DOMAIN = b"sglang-mm-structured-identity-v1"
+# Arbitrary; large enough that thread dispatch is a small share of the hash.
+_PARALLEL_HASH_MIN_BYTES = 1 << 20
+
+
+def _blake3(data) -> bytes:
+    # BLAKE3 digests do not depend on the thread count.
+    large = memoryview(data).nbytes >= _PARALLEL_HASH_MIN_BYTES
+    return blake3.blake3(data, max_threads=blake3.blake3.AUTO if large else 1).digest()
 
 
 def _frame(tag: bytes, *parts: bytes) -> bytes:
@@ -72,7 +80,7 @@ def _encode(value, gpu_digests) -> bytes:
     if isinstance(value, str):
         return _frame(b"str", value.encode())
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return _frame(b"bytes", blake3.blake3(value).digest())
+        return _frame(b"bytes", _blake3(value))
     if isinstance(value, Image.Image):
         palette = value.palette
         return _frame(
@@ -86,7 +94,7 @@ def _encode(value, gpu_digests) -> bytes:
                 ),
                 gpu_digests,
             ),
-            blake3.blake3(value.tobytes()).digest(),
+            _blake3(value.tobytes()),
         )
     if isinstance(value, (torch.dtype, torch.device, np.dtype)):
         return _frame(b"type", str(value).encode())
@@ -109,7 +117,7 @@ def _encode(value, gpu_digests) -> bytes:
                 .cpu()
                 .numpy()
             )
-            digest = blake3.blake3(memoryview(raw)).digest()
+            digest = _blake3(memoryview(raw))
         return _frame(
             b"tensor",
             str(value.dtype).encode(),
@@ -124,7 +132,7 @@ def _encode(value, gpu_digests) -> bytes:
             b"numpy",
             value.dtype.str.encode(),
             _encode(tuple(value.shape), gpu_digests),
-            blake3.blake3(memoryview(raw.reshape(-1)).cast("B")).digest(),
+            _blake3(memoryview(raw.reshape(-1)).cast("B")),
         )
     if isinstance(value, (list, tuple)):
         return _frame(

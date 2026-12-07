@@ -1,12 +1,13 @@
 import asyncio
 import json
 import math
+import sys
 import tempfile
-import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from tokenizers import (
     AddedToken,
     Tokenizer,
@@ -1167,4 +1168,4 @@ class TestNemotronDecisionEncoding(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

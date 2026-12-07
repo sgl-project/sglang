@@ -84,4 +84,11 @@ def _nemotron_decision_overrides(server_args: Any, hf_config: Any) -> dict:
             "Nemotron Decision scores each question in one bidirectional read; "
             "diffusion generation and speculative decoding are not supported"
         )
+    if cfg.attn_cp_size > 1 or cfg.dcp_size > 1:
+        raise ValueError(
+            "Nemotron Decision does not support context parallelism or "
+            "decode context parallelism (attn_cp_size > 1 or dcp_size > 1) "
+            "because it requires full bidirectional attention with KV heads "
+            "sharded across total TP size"
+        )
     return {}
