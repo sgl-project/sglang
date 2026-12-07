@@ -91,6 +91,21 @@ register_kernel(
     )
 )
 
+for _fn in (
+    "corrector_history_attention",
+    "corrector_context_attention",
+    "corrector_draw",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.speculative.domino_corrector:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+
 # Exactly SM90: an int8 wgmma kernel launched as a cooperative grid, tuned on
 # H100.
 register_kernel(
@@ -113,5 +128,18 @@ register_kernel(
         ),
     )
 )
+
+# SM100 only: multicast push-plane publish (K1), clusters and st.async (K2).
+for _fn in ("dflash_local_topk", "dflash_select_walk"):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.speculative.dflash_select:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}
+            ),
+        )
+    )
 
 __all__ = []
