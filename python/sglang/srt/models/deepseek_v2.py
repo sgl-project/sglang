@@ -524,7 +524,8 @@ class DeepseekV2MLP(nn.Module):
             return down_output
 
         if (
-            self._can_fuse_silu_fp8_down
+            self._enable_silu_fp8_down_fusion
+            and self._can_fuse_silu_fp8_down
             and not torch.compiler.is_compiling()
             and not get_forward().sp_active
             and gate_up.ndim == 2
