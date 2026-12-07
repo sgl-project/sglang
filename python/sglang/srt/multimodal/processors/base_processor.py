@@ -234,7 +234,9 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
 def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype]):
     # Every served vision tower casts pixel values to its patch-embed dtype,
     # the model dtype, before any arithmetic, so casting earlier is bit-identical.
-    if model_dtype not in (torch.bfloat16, torch.float16):
+    if model_dtype == torch.float16:
+        return model_dtype
+    if model_dtype != torch.bfloat16:
         return None
     # Below sm80 the runner builds the model in fp16 whatever the config says
     # (legacy_gpu_dtype). Which visible GPUs run the tower depends on the

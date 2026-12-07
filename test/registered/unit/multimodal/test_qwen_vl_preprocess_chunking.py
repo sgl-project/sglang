@@ -278,7 +278,11 @@ class TestPixelValuesTransportDtype(CustomTestCase):
                 with self.subTest(dtype=dtype):
                     self.assertIs(proc._should_defer_gpu_preprocessing([image]), defer)
 
-    def test_any_pre_sm80_gpu_keeps_fp32_pixels(self):
+    def test_fp16_transport_needs_no_device_probe(self):
+        with patch.object(base_processor, "is_cuda", side_effect=AssertionError):
+            self.assertIs(_pixel_values_transport_dtype(torch.float16), torch.float16)
+
+    def test_any_pre_sm80_gpu_keeps_fp32_pixels_for_bf16_model(self):
         """Below sm80 the runner computes a bf16 checkpoint in fp16, so pixels
         rounded to bf16 first would reach its vision tower with other bits. A
         request may reach any visible GPU, e.g. a T4 behind a second DP replica;
