@@ -31,8 +31,6 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
 
-logger = logging.getLogger(__name__)
-
 PAGE_SIZE = 64
 
 
@@ -41,21 +39,10 @@ class FlashMLADecodeMetadata:
     flashmla_metadata: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
     num_splits: Optional[torch.Tensor] = None
     block_kv_indices: Optional[torch.Tensor] = None
-    # K lens the kernel reads for draft-extend (window-aligned, device int32).
-    # Decode/verify compute theirs inline from forward_batch.seq_lens.
+    # K lens the kernel reads for draft extend (window-aligned) and for a draft
+    # step's decode (device int32). Plain decode and verify compute theirs
+    # inline from forward_batch.seq_lens.
     seq_lens_k: Optional[torch.Tensor] = None
-
-    def __init__(
-        self,
-        flashmla_metadata: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        num_splits: Optional[torch.Tensor] = None,
-        block_kv_indices: Optional[torch.Tensor] = None,
-        seq_lens_k: Optional[torch.Tensor] = None,
-    ):
-        self.flashmla_metadata = flashmla_metadata
-        self.num_splits = num_splits
-        self.block_kv_indices = block_kv_indices
-        self.seq_lens_k = seq_lens_k
 
 
 class FlashMLABackend(FlashInferMLAAttnBackend):
@@ -71,9 +58,14 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         skip_prefill: bool = False,
         kv_indptr_buf: Optional[torch.Tensor] = None,
         kv_last_page_len_buf: Optional[torch.Tensor] = None,
+        speculative_step_id: Optional[int] = None,
     ):
         super().__init__(
-            model_runner, skip_prefill, kv_indptr_buf, kv_last_page_len_buf
+            model_runner,
+            skip_prefill,
+            kv_indptr_buf,
+            kv_last_page_len_buf,
+            speculative_step_id=speculative_step_id,
         )
 
         self.num_q_heads = (
@@ -103,7 +95,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         self.cuda_graph_num_splits = None
         self.cuda_graph_mla_metadata_view = None
         self.cuda_graph_num_splits_view = None
-        # Static K-lens buffer bound by the draft-extend graph kernel.
+        # Static K-lens buffer bound by the draft-extend and draft-step graph kernels.
         self.cuda_graph_draft_extend_seq_lens_k = None
         self._verify_mask = None
         self._eager_kv_indices_buf = None
@@ -172,12 +164,14 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         # else the static bound (kernel reads are capped by seq_lens_k).
         seq_lens_cpu = forward_batch.seq_lens_cpu
         eager_max_k = (
-            seq_lens_cpu.max().item()
-            if seq_lens_cpu is not None
-            else self.max_context_len
+            seq_lens_cpu.max().item() if seq_lens_cpu is not None else self.max_kv_len
         )
         if forward_batch.forward_mode.is_decode_or_idle():
-            max_seqlen_pad = triton.cdiv(eager_max_k, PAGE_SIZE)
+            step_tokens = self._draft_step_tokens(forward_batch.forward_mode)
+            seq_lens = forward_batch.seq_lens
+            if step_tokens:
+                seq_lens = seq_lens + step_tokens
+            max_seqlen_pad = triton.cdiv(eager_max_k + step_tokens, PAGE_SIZE)
             block_kv_indices = self._eager_block_kv_indices(bs, max_seqlen_pad)
             if self.runner_ids.reads_are_translated:
                 assert self.page_size == PAGE_SIZE
@@ -190,14 +184,15 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 ](
                     self.req_to_token,
                     forward_batch.req_pool_indices,
-                    forward_batch.seq_lens,
+                    seq_lens,
                     None,
                     block_kv_indices,
                     self.req_to_token.stride(0),
                     block_kv_indices.stride(0),
                 )
+            seq_lens_k = seq_lens.to(torch.int32)
             mla_metadata, num_splits = self._call_get_mla_metadata(
-                forward_batch.seq_lens.to(torch.int32),
+                seq_lens_k,
                 self.num_q_heads,
                 1,
                 is_fp8_kvcache=self.is_fp8_kvcache,
@@ -206,6 +201,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 mla_metadata,
                 num_splits,
                 block_kv_indices,
+                seq_lens_k if step_tokens else None,
             )
         elif forward_batch.forward_mode.is_target_verify():
             seq_lens = forward_batch.seq_lens + self.num_draft_tokens
@@ -290,7 +286,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
     ):
         if block_kv_indices is None:
             self.cuda_graph_kv_indices = torch.full(
-                (max_bs, (self.max_context_len + PAGE_SIZE) // PAGE_SIZE),
+                (max_bs, (self.max_kv_len + PAGE_SIZE) // PAGE_SIZE),
                 1,
                 dtype=torch.int32,
                 device="cuda",
@@ -315,10 +311,11 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         self.cuda_graph_mla_metadata_view = None
         self.cuda_graph_num_splits_view = None
 
-        if self.num_draft_tokens:
+        if self.num_draft_tokens or self.speculative_step_id is not None:
             self.cuda_graph_draft_extend_seq_lens_k = torch.ones(
                 max_bs, dtype=torch.int32, device="cuda"
             )
+        if self.num_draft_tokens:
             # Target verify never reaches the parent's mask read: every
             # init_forward_metadata* branch handles is_target_verify() itself and
             # only falls through to super() otherwise.
@@ -326,7 +323,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 is_draft_runner=self.is_draft_runner,
                 skip_prefill=self.skip_prefill,
                 max_bs=max_bs,
-                max_context_len=self.max_context_len,
+                max_kv_len=self.max_kv_len,
                 num_draft_tokens=self.num_draft_tokens,
                 device=self.device,
                 is_read=False,
@@ -346,98 +343,100 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         forward_mode: ForwardMode,
     ):
         """Shared decode/target-verify/draft-extend capture+replay body."""
-        if True:
-            seq_lens = seq_lens[:bs]
-            seq_lens_cpu = seq_lens_cpu[:bs] if seq_lens_cpu is not None else None
+        seq_lens = seq_lens[:bs]
+        seq_lens_cpu = seq_lens_cpu[:bs] if seq_lens_cpu is not None else None
 
-            if forward_mode.is_target_verify():
-                seq_lens = seq_lens + self.num_draft_tokens
-                if seq_lens_cpu is not None:
-                    seq_lens_cpu = seq_lens_cpu + self.num_draft_tokens
-            # draft_extend_v2 graph batches arrive with the padded q window
-            # already included in seq_lens; use them as-is.
-
-            # Tight block-table slice when the CPU mirror is free; static
-            # bound otherwise (no D2H; kernel reads are capped by seq_lens_k).
+        if forward_mode.is_target_verify():
+            seq_lens = seq_lens + self.num_draft_tokens
             if seq_lens_cpu is not None:
-                max_seqlen_pad = triton.cdiv(seq_lens_cpu.max().item(), PAGE_SIZE)
-            else:
-                max_seqlen_pad = self.cuda_graph_kv_indices.shape[1]
+                seq_lens_cpu = seq_lens_cpu + self.num_draft_tokens
+        step_tokens = self._draft_step_tokens(forward_mode)
+        if step_tokens:
+            seq_lens = seq_lens + step_tokens
+            if seq_lens_cpu is not None:
+                seq_lens_cpu = seq_lens_cpu + step_tokens
+        # draft_extend_v2 graph batches arrive with the padded q window
+        # already included in seq_lens; use them as-is.
 
-            if self.runner_ids.reads_are_translated:
-                assert self.page_size == PAGE_SIZE
-                # The plan's table reaches a verify's draft tail.
-                self.runner_ids.copy_page_table(
-                    plan, out=self.cuda_graph_kv_indices[:bs]
+        # Tight block-table slice when the CPU mirror is free; static
+        # bound otherwise (no D2H; kernel reads are capped by seq_lens_k).
+        if seq_lens_cpu is not None:
+            max_seqlen_pad = triton.cdiv(seq_lens_cpu.max().item(), PAGE_SIZE)
+        else:
+            max_seqlen_pad = self.cuda_graph_kv_indices.shape[1]
+
+        if self.runner_ids.reads_are_translated:
+            assert self.page_size == PAGE_SIZE
+            # The plan's table reaches a verify's draft tail.
+            self.runner_ids.copy_page_table(plan, out=self.cuda_graph_kv_indices[:bs])
+        else:
+            create_flashmla_kv_indices_triton[
+                (
+                    bs,
+                    get_num_kv_index_blocks_flashmla(
+                        self.cuda_graph_kv_indices.stride(0), PAGE_SIZE
+                    ),
                 )
-            else:
-                create_flashmla_kv_indices_triton[
-                    (
-                        bs,
-                        get_num_kv_index_blocks_flashmla(
-                            self.cuda_graph_kv_indices.stride(0), PAGE_SIZE
-                        ),
-                    )
-                ](
-                    self.req_to_token,
-                    req_pool_indices[:bs],
-                    seq_lens,
-                    None,
-                    self.cuda_graph_kv_indices,
-                    self.req_to_token.stride(0),
-                    self.cuda_graph_kv_indices.stride(0),
+            ](
+                self.req_to_token,
+                req_pool_indices[:bs],
+                seq_lens,
+                None,
+                self.cuda_graph_kv_indices,
+                self.req_to_token.stride(0),
+                self.cuda_graph_kv_indices.stride(0),
+            )
+
+        q_head_mult = (
+            self.num_draft_tokens
+            if forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
+            else 1
+        )
+        mla_metadata, num_splits = self._call_get_mla_metadata(
+            seq_lens.to(torch.int32),
+            q_head_mult * self.num_q_heads,
+            1,
+            is_fp8_kvcache=self.is_fp8_kvcache,
+        )
+
+        actual_num_sm_parts = mla_metadata.shape[0]
+        assert actual_num_sm_parts <= self.cuda_graph_mla_metadata.shape[0], (
+            f"num_sm_parts {actual_num_sm_parts} exceeds preallocated max "
+            f"{self.cuda_graph_mla_metadata.shape[0]}"
+        )
+
+        if (
+            self.cuda_graph_mla_metadata_view is None
+            or actual_num_sm_parts != self.cuda_graph_mla_metadata_view.shape[0]
+        ):
+            if self.cuda_graph_mla_metadata_view is not None:
+                logger.warning(
+                    f"num_sm_parts mismatch in CUDA Graph replay: "
+                    f"capture={self.cuda_graph_mla_metadata_view.shape[0]}, "
+                    f"replay={actual_num_sm_parts}. "
+                    f"This may indicate batch size changed between capture and replay."
                 )
+            self.cuda_graph_mla_metadata_view = self.cuda_graph_mla_metadata[
+                :actual_num_sm_parts
+            ]
+        # num_splits has shape (bs+1,) — always update for the current bs.
+        self.cuda_graph_num_splits_view = self.cuda_graph_num_splits[: bs + 1]
 
-            q_head_mult = (
-                self.num_draft_tokens
-                if forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
-                else 1
-            )
-            mla_metadata, num_splits = self._call_get_mla_metadata(
-                seq_lens.to(torch.int32),
-                q_head_mult * self.num_q_heads,
-                1,
-                is_fp8_kvcache=self.is_fp8_kvcache,
-            )
+        self.cuda_graph_mla_metadata[:actual_num_sm_parts].copy_(mla_metadata)
+        self.cuda_graph_num_splits[: bs + 1].copy_(num_splits)
 
-            actual_num_sm_parts = mla_metadata.shape[0]
-            assert actual_num_sm_parts <= self.cuda_graph_mla_metadata.shape[0], (
-                f"num_sm_parts {actual_num_sm_parts} exceeds preallocated max "
-                f"{self.cuda_graph_mla_metadata.shape[0]}"
-            )
+        seq_lens_k = None
+        if forward_mode.is_draft_extend_v2() or step_tokens:
+            # The graph kernel binds this static buffer; refresh per replay.
+            self.cuda_graph_draft_extend_seq_lens_k[:bs].copy_(seq_lens)
+            seq_lens_k = self.cuda_graph_draft_extend_seq_lens_k[:bs]
 
-            if (
-                self.cuda_graph_mla_metadata_view is None
-                or actual_num_sm_parts != self.cuda_graph_mla_metadata_view.shape[0]
-            ):
-                if self.cuda_graph_mla_metadata_view is not None:
-                    logger.warning(
-                        f"num_sm_parts mismatch in CUDA Graph replay: "
-                        f"capture={self.cuda_graph_mla_metadata_view.shape[0]}, "
-                        f"replay={actual_num_sm_parts}. "
-                        f"This may indicate batch size changed between capture and replay."
-                    )
-                self.cuda_graph_mla_metadata_view = self.cuda_graph_mla_metadata[
-                    :actual_num_sm_parts
-                ]
-            # num_splits has shape (bs+1,) — always update for the current bs.
-            self.cuda_graph_num_splits_view = self.cuda_graph_num_splits[: bs + 1]
-
-            self.cuda_graph_mla_metadata[:actual_num_sm_parts].copy_(mla_metadata)
-            self.cuda_graph_num_splits[: bs + 1].copy_(num_splits)
-
-            seq_lens_k = None
-            if forward_mode.is_draft_extend_v2():
-                # The graph kernel binds this static buffer; refresh per replay.
-                self.cuda_graph_draft_extend_seq_lens_k[:bs].copy_(seq_lens)
-                seq_lens_k = self.cuda_graph_draft_extend_seq_lens_k[:bs]
-
-            self.forward_metadata = FlashMLADecodeMetadata(
-                self.cuda_graph_mla_metadata_view,
-                self.cuda_graph_num_splits_view,
-                self.cuda_graph_kv_indices[:bs, :max_seqlen_pad],
-                seq_lens_k,
-            )
+        self.forward_metadata = FlashMLADecodeMetadata(
+            self.cuda_graph_mla_metadata_view,
+            self.cuda_graph_num_splits_view,
+            self.cuda_graph_kv_indices[:bs, :max_seqlen_pad],
+            seq_lens_k,
+        )
 
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
@@ -463,6 +462,11 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 )
         bs = forward_batch.batch_size
         k_cache = self.kv_layers.read(layer.layer_id).key()
+        cache_seqlens = (
+            self.forward_metadata.seq_lens_k
+            if self.forward_metadata.seq_lens_k is not None
+            else forward_batch.seq_lens.to(torch.int32)
+        )
 
         reshape_q = q.view(bs, -1, layer.tp_q_head_num, layer.head_dim)
         if self.is_fp8_kvcache:
@@ -490,7 +494,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 q=reshape_q_fp8,
                 k_cache=paged_view(k_cache, PAGE_SIZE),
                 block_table=self.forward_metadata.block_kv_indices[:bs],
-                cache_seqlens=forward_batch.seq_lens.to(torch.int32),
+                cache_seqlens=cache_seqlens,
                 head_dim_v=self.kv_lora_rank,
                 tile_scheduler_metadata=self.forward_metadata.flashmla_metadata,
                 num_splits=self.forward_metadata.num_splits,
@@ -507,7 +511,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 q=reshape_q,
                 k_cache=paged_view(k_cache, PAGE_SIZE),
                 block_table=self.forward_metadata.block_kv_indices[:bs],
-                cache_seqlens=forward_batch.seq_lens.to(torch.int32),
+                cache_seqlens=cache_seqlens,
                 head_dim_v=self.kv_lora_rank,
                 tile_scheduler_metadata=self.forward_metadata.flashmla_metadata,
                 num_splits=self.forward_metadata.num_splits,
@@ -641,6 +645,7 @@ class FlashMLAMultiStepDraftBackend:
                     skip_prefill=True,
                     kv_indptr_buf=self.kv_indptr[i],
                     kv_last_page_len_buf=None,
+                    speculative_step_id=i,
                 )
             )
 

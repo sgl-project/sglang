@@ -3,6 +3,7 @@ server-argument resolution imports it without torch."""
 
 import dataclasses
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 
 class EngramPlacement:
@@ -14,7 +15,8 @@ class EngramPlacement:
 class EngramReplication:
     NONE = "none"
     PER_NODE = "per_node"
-    ALL = (NONE, PER_NODE)
+    GROUP_SHARDS = "group_shards"
+    ALL = (NONE, PER_NODE, GROUP_SHARDS)
 
 
 class EngramLookup:
@@ -38,22 +40,101 @@ def _choice(default: str, choices: tuple):
 
 
 @dataclasses.dataclass(frozen=True)
+class EngramPoolConfig:
+    store_url: str = ""
+    world_size: int = 0
+    contribute: bool = True
+    timeout_seconds: int = 1800
+    executor: str = "mte"
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "EngramPoolConfig":
+        fields = {f.name: f for f in dataclasses.fields(cls)}
+        if not isinstance(raw, dict) or any(
+            k not in fields or type(v) is not type(fields[k].default)
+            for k, v in raw.items()
+        ):
+            raise ValueError("--engram-config: invalid pool fields or types")
+        config = cls(**raw)
+        if config.executor not in ("mte", "aicpu"):
+            raise ValueError("--engram-config: pool.executor must be 'mte' or 'aicpu'")
+        if config.world_size < 0 or config.timeout_seconds <= 0:
+            raise ValueError(
+                "--engram-config: pool world_size must be nonnegative and timeout_seconds positive"
+            )
+        if (config.world_size or not config.contribute) and not config.store_url:
+            raise ValueError(
+                "--engram-config: cross-instance pools require pool.store_url"
+            )
+        if config.store_url:
+            endpoint = urlsplit(config.store_url)
+            if endpoint.scheme != "tcp" or not endpoint.hostname or not endpoint.port:
+                raise ValueError(
+                    "--engram-config: pool.store_url must be tcp://host:port"
+                )
+        return config
+
+
+@dataclasses.dataclass(frozen=True)
 class EngramConfig:
     placement: str = _choice(EngramPlacement.GPU, EngramPlacement.ALL)
     replication: str = _choice(EngramReplication.NONE, EngramReplication.ALL)
     lookup: str = _choice(EngramLookup.AUTO, EngramLookup.ALL)
+    # Replication group_shards only: the GPU count of the servers sharing the
+    # tables, and a directory all of them see, empty for each deployment.
+    group_size: int = 0
+    group_store: str = ""
+    pool: Optional[EngramPoolConfig] = None
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "EngramConfig":
+        raw = dict(raw)
+        pool = EngramPoolConfig.from_dict(raw.pop("pool")) if "pool" in raw else None
         if raw.get("lookup") == EngramLookup.COLLECTIVE:
             raw = {**raw, "lookup": EngramLookup.AUTO}
-        choices = {f.name: f.metadata["choices"] for f in dataclasses.fields(cls)}
-        invalid = [f"{k}={v!r}" for k, v in raw.items() if v not in choices.get(k, ())]
+        fields = {f.name: f for f in dataclasses.fields(cls)}
+        choices = {n: f.metadata["choices"] for n, f in fields.items() if f.metadata}
+        invalid = [
+            f"{k}={v!r}"
+            for k, v in raw.items()
+            if k not in fields
+            or (k in choices and v not in choices[k])
+            or (k not in choices and type(v) is not type(fields[k].default))
+        ]
         if invalid:
             raise ValueError(
                 f"--engram-config: invalid {', '.join(invalid)}; choices: {choices}"
             )
-        config = cls(**raw)
+        config = cls(**raw, pool=pool)
+        if pool is not None:
+            if config.placement != EngramPlacement.CPU:
+                raise ValueError("--engram-config: pool requires NPU host offload")
+            if config.replication == EngramReplication.GROUP_SHARDS or (
+                config.replication == EngramReplication.PER_NODE
+                and (pool.world_size or not pool.contribute)
+            ):
+                raise ValueError(
+                    "--engram-config: an explicit pool topology requires replication 'none'"
+                )
+        if config.replication == EngramReplication.GROUP_SHARDS:
+            if config.lookup not in (EngramLookup.AUTO, EngramLookup.PEER_READ):
+                raise ValueError(
+                    "--engram-config: replication 'group_shards' reads the shards "
+                    "in place; lookup must be 'auto' or 'peer_read'."
+                )
+            if config.group_size <= 0 or not config.group_store:
+                raise ValueError(
+                    "--engram-config: replication 'group_shards' needs 'group_size', "
+                    "the GPU count of the servers sharing the tables, and "
+                    "'group_store', a directory all of them see, empty for each "
+                    "deployment."
+                )
+            return dataclasses.replace(config, lookup=EngramLookup.PEER_READ)
+        if config.group_size or config.group_store:
+            raise ValueError(
+                "--engram-config: 'group_size' and 'group_store' apply to "
+                "replication 'group_shards' only."
+            )
         if (
             config.lookup == EngramLookup.PEER_READ
             and config.placement != EngramPlacement.GPU

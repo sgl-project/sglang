@@ -2,6 +2,7 @@
 title: MiniMax-M3.1
 description: "Deploy MiniMax-M3.1-Flash with SGLang — the static-NVFP4 build of MiniMax's sparse-attention Mixture-of-Experts reasoning model, with its bundled DSpark draft or RadixArk's DFlash2 draft for speculative decoding, on NVIDIA and AMD."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
@@ -31,12 +32,13 @@ uv pip install --prerelease=allow -e python
 cd ..
 ```
 
-On NVIDIA Blackwell (B300 / GB300 / B200), also install the MSA sparse-attention kernels at the tested commit. SGLang imports them at startup, and the server fails without them. Hopper and AMD do not use them. Some of these kernels are compiled at runtime and need a **CUDA toolkit (`nvcc`) >= 13.4** on the machine. The CUDA version of the PyTorch wheel (`cu130`) does not count. See [Blackwell prerequisites](#blackwell-prerequisites).
+On NVIDIA Blackwell (B300 / GB300 / B200), also install the MSA sparse-attention kernels at the commit SGLang pins (`ARG MSA_COMMIT` in `docker/Dockerfile.cu134`). SGLang imports them at startup, and the server fails without them; an older MSA commit fails too. Hopper and AMD do not use them. Some of these kernels are compiled at runtime and need a **CUDA toolkit (`nvcc`) >= 13.4** on the machine. The CUDA version of the PyTorch wheel (`cu130`) does not count. See [Blackwell prerequisites](#blackwell-prerequisites). The `submodule update` step fetches the CUTLASS headers that the MSA kernels compile against.
 
 ```bash Command
 git clone https://github.com/MiniMax-AI/MSA.git
 cd MSA
-git checkout c8e1013a16a708d2a7656805d5fc26f2b87715d1
+git checkout 1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
+git submodule update --init --recursive
 uv pip install --no-deps -e .
 cd ..
 ```
@@ -48,9 +50,9 @@ Then run the **Python** output of the command panel below in that environment.
 <Tab title="Docker">
 
 ```bash Command
-docker pull lmsysorg/sglang:dev-minimax-m31-flash
+docker pull lmsysorg/sglang:latest
 # AMD MI350X / MI355X (ROCm 7.2):
-docker pull lmsysorg/sglang:dev-minimax-m31-flash-mi35x
+docker pull lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113
 ```
 
 For how to launch the image, see [Install → Method 3: Using Docker](../../../docs/get-started/install#method-3-using-docker). Substitute the inner `sglang serve ...` with what the command generator below produces.
@@ -118,10 +120,10 @@ import { agentx } from "/src/snippets/agentx/MiniMaxAI/minimax-m3.1.jsx";
 
 ### MonoKernel (Low-Latency)
 
-The B300 **Low-Latency** recipe serves batch-size-1 decode through the MSA-V1 MonoKernel plugin with `--monokernel-backend msa`. The plugin supports Blackwell sm_100 and sm_103 (B200 / GB200 and B300 / GB300) at `--tp 4` only; it has been measured on B300. B200 and GB200 run the same command; their final verification is in progress. Each MoE layer of the DSpark verify step runs as two persistent kernels, MegaAttention then the token-parallel MoE, each fused with its TP4 all-reduce. The DSpark draft step runs as one cooperative kernel per rank. On 4x B300 with the acceptance length fixed at 5, decode reaches 1028 tokens/s at 1K context, 919 at 256K and 723 at 1M, against 479, 465 and 408 on the standard path.
+The B300 **Low-Latency** recipe serves batch-size-1 decode through the MSA-V1 MonoKernel plugin with `--enable-nvidia-megakernel`. The plugin supports Blackwell sm_100 and sm_103 (B200 / GB200 and B300 / GB300) at `--tp 4` only; it has been measured on B300. B200 and GB200 run the same command; their final verification is in progress. Each MoE layer of the DSpark verify step runs as two persistent kernels, MegaAttention then the token-parallel MoE, each fused with its TP4 all-reduce. The DSpark draft step runs as one cooperative kernel per rank. On 4x B300 with the acceptance length fixed at 5, decode reaches 1028 tokens/s at 1K context, 919 at 256K and 723 at 1M, against 479, 465 and 408 on the standard path.
 
 - **Batch size 1 only.** Prefill, plain decode and batches of more than one request run on the standard path, so throughput under concurrency is lower than the Balanced recipe. The recipe caps `--max-running-requests` at 8.
-- **Required flags.** The plugin needs `--page-size 128`, a DSpark chain of 8 draft tokens (`--speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 8 --speculative-dspark-block-size 7`), and `--disable-attn-tp-gather`; without the last one SGLang pads the 7-row draft block and the server refuses to start. At startup the server lists every unsupported setting it finds, and the log confirms the plugin with `--monokernel-backend msa: minimax_m3_msa_v1 on sm_103, widths [8]`.
+- **Required flags.** The plugin needs `--page-size 128`, a DSpark chain of 8 draft tokens (`--speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 8 --speculative-dspark-block-size 7`), and `--disable-attn-tp-gather`; without the last one SGLang pads the 7-row draft block and the server refuses to start. At startup the server lists every unsupported setting it finds, and the log confirms the plugin with `NVIDIA megakernel: active (minimax_m3_msa_v1: ...; widths [8]; ...)`.
 - **`ALLOW_JIT=1`** lets the MonoKernel kernels compile on first launch; set `CACHE_DIR` to keep the compiled kernels across restarts.
 - **`SGLANG_FORCE_COARSE_WAR_BARRIER=1`** runs MegaAttention in canonical cluster placement, about 3–4% faster end to end. Canonical placement faults if another kernel holds SMs when MegaAttention launches, so the server must have the GPUs to itself. Without the variable, the server keeps cluster placement on, which is safe and slightly slower. The log prints `cluster placement off (canonical)` or `cluster placement on`.
 - **Memory.** The plugin keeps its own copy of the routed experts (54.1 GiB per rank), so at `--mem-fraction-static 0.8` the KV pool holds about 6.5M tokens instead of 10.4M.
@@ -387,7 +389,7 @@ A man in a yellow shirt stands on the rear bumper of a yellow taxi, pressing clo
 
 **Supported topology**
 
-- **Same attention parallelism on both roles.** Prefill and decode must use the same `--tp` and `--attn-dp-size`. The sparse-index transfer cannot reshard across different attention TP sizes.
+- **Attention parallelism.** Prefill and decode may use different attention TP sizes, for example TP2 prefill servers behind a decode server with attention TP 1 (`--tp 8 --attn-dp-size 8`). Each prefill rank writes its KV heads into the decode page rows, and one prefill rank per decode rank sends the sparse index.
 - **Single pipeline stage.** PP must be 1, which DSpark also requires.
 - **Speculative decoding.** Run DSpark on both roles. DFlash2 is only supported in colocated serving.
 - **Transfer backend.** Mooncake over RDMA.
@@ -458,7 +460,6 @@ sgl-router \
   --model-id MiniMaxAI/MiniMax-M3.1-Flash \
   --no-tokenizer \
   --worker-urls http://<node-A>:30000 http://<node-B>:30100 \
-  --policy round_robin \
   --host 0.0.0.0 --port 8000
 ```
 

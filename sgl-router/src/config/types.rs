@@ -25,6 +25,7 @@ pub struct ProxyConfig {
     /// Maximum silence between streamed upstream chunks before the stream fails.
     pub stream_idle_timeout_secs: u64,
     /// Dispatch attempts per request, including the first; 1 disables retries.
+    /// Defaults to 2: one retry on a worker the request has not tried.
     pub max_attempts: NonZeroU32,
     /// Backoff before the first retry, doubling per retry up to `max_backoff_ms`.
     pub initial_backoff_ms: u64,
@@ -34,6 +35,9 @@ pub struct ProxyConfig {
     pub decode_dispatch_limit: Option<NonZeroU32>,
     /// PD: return decode's response only once prefill completes.
     pub stream_after_prefill: bool,
+    /// PD: send a request for at most one token to prefill alone, skipping
+    /// decode, when the prefill engine reports it can answer one.
+    pub one_token_on_prefill_only: bool,
 }
 
 impl ProxyConfig {
@@ -62,11 +66,12 @@ impl Default for ProxyConfig {
         Self {
             request_timeout_secs: default_proxy_request_timeout_secs(),
             stream_idle_timeout_secs: 180,
-            max_attempts: NonZeroU32::MIN,
+            max_attempts: NonZeroU32::new(2).unwrap(),
             initial_backoff_ms: 50,
             max_backoff_ms: 2000,
             decode_dispatch_limit: None,
             stream_after_prefill: false,
+            one_token_on_prefill_only: false,
         }
     }
 }
@@ -90,10 +95,12 @@ impl Default for InflightLoadConfig {
     }
 }
 
+/// Worker selection path. `Reorg` is the bucket engine ARCHITECTURE.md
+/// describes; `Legacy` keeps the pre-bucket policies for one more release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ChatRoutingKind {
-    #[default]
     Legacy,
+    #[default]
     Reorg,
 }
 
@@ -169,6 +176,13 @@ pub enum DpRankPolicy {
     /// The worker's ranks in turn.
     #[value(name = "round_robin")]
     RoundRobin,
+    /// The rank expected to hold the fewest KV tokens by the engine's
+    /// `--load-publish-endpoint` feed: tokens in use plus queued, with every
+    /// request the rank holds charged a typical request's KV. Ties,
+    /// and a worker without a fresh reading for every rank, fall back to
+    /// `least_in_flight`.
+    #[value(name = "least_tokens")]
+    LeastTokens,
 }
 
 /// Role served by a static bucket.
@@ -304,6 +318,8 @@ pub struct ServerConfig {
     pub port: u16,
     /// Native gRPC listener on `host`; `None` disables it.
     pub grpc_port: Option<u16>,
+    /// Require local lowering for HTTP requests served through OpenAI chat or completions.
+    pub strict_openai_lowering: bool,
     /// Pause after SIGTERM with `/readyz` returning 503 before stopping accepts.
     /// Allows endpoint removal or readiness-probe failures to reach load balancers.
     /// Leave time in the pod grace period for in-flight draining; 0 disables the pause.
@@ -312,6 +328,8 @@ pub struct ServerConfig {
     pub termination_grace_secs: Option<u64>,
     /// `Authorization` for the router's own requests to workers, from `--worker-api-key`.
     pub worker_auth: Option<HeaderValue>,
+    /// `Authorization` required by Worker management mutation endpoints.
+    pub worker_management_auth: Option<HeaderValue>,
 }
 
 impl ServerConfig {
@@ -340,9 +358,11 @@ impl Default for ServerConfig {
             host: default_host(),
             port: default_port(),
             grpc_port: None,
+            strict_openai_lowering: false,
             shutdown_drain_secs: default_shutdown_drain_secs(),
             termination_grace_secs: None,
             worker_auth: None,
+            worker_management_auth: None,
         }
     }
 }
@@ -397,8 +417,12 @@ pub struct ModelConfig {
     pub decode_policy: DecodePolicyKind,
     /// Send a DP rank as `X-Data-Parallel-Rank`; see [`crate::policies::dp_rank`].
     pub dp_aware: bool,
-    /// Rank choice under `dp_aware` when no routing key or cached prefix decides it.
+    /// Rank choice under `dp_aware` when no routing key or cached prefix decides it;
+    /// in PD mode, the prefill rank.
     pub dp_rank_policy: DpRankPolicy,
+    /// Rank choice under `dp_aware` for the PD decode rank, which no routing key
+    /// or cached prefix ever decides; `None` follows `dp_rank_policy`.
+    pub decode_dp_rank_policy: Option<DpRankPolicy>,
     /// Optional static bucket configuration. `None` uses the global domain.
     pub bucket_config: Option<BucketConfig>,
     /// Reorg `--bucket-config`; `None` builds the default plain and P/D buckets.
@@ -422,6 +446,13 @@ pub struct ModelConfig {
     pub sampling_overrides: SamplingOverrides,
     /// Worker `--default-chat-template-kwargs`, applied when rendering.
     pub default_chat_template_kwargs: crate::tokenizer::chat_formatter::ChatTemplateKwargs,
+}
+
+impl ModelConfig {
+    /// The PD decode rank policy: `--decode-dp-rank-policy`, else `--dp-rank-policy`.
+    pub fn decode_dp_rank_policy(&self) -> DpRankPolicy {
+        self.decode_dp_rank_policy.unwrap_or(self.dp_rank_policy)
+    }
 }
 
 impl ModelConfig {
@@ -540,6 +571,8 @@ pub struct CacheAwareConfig {
     /// Max requests one pending stake may attract before later requests fall
     /// through to the confirmed tree and the load policy; 0 = unlimited.
     pub pending_prefix_max_followers: u64,
+    /// `--cache-media-affinity-ttl-ms`; 0 disables media affinity.
+    pub media_affinity_ttl_ms: u64,
     /// Confirmed-first mode when set: consult and stake pending prefixes only
     /// where a stake is strictly deeper than the confirmed match and while that
     /// match covers less than this share of the prompt. `None` keeps the
@@ -557,6 +590,7 @@ impl Default for CacheAwareConfig {
             bootstrap_seed_required: false,
             pending_prefix_ttl_ms: 0,
             pending_prefix_max_followers: 0,
+            media_affinity_ttl_ms: 0,
             pending_prefix_consult_below: None,
         }
     }

@@ -29,34 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 def get_startup_linker_config() -> dict[str, Any] | None:
-    """Resolve legacy launch options once, outside the linker implementations."""
-    memory = get_memory()
-    config = memory.unified_cache_external_linker_config
-    if config is None and memory.unified_cache_external_linker_backend in (
-        "mooncake",
-        "mori",
-    ):
-        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
-            HybridCacheController,
-        )
-
-        # TODO(#46388): Remove this fallback after one full stable-release
-        # deprecation cycle following the first release containing #46388.
-        legacy_config = memory.hicache_storage_backend_extra_config
-        config, *_ = HybridCacheController.parse_storage_backend_extra_config(
-            legacy_config
-        )
-        if legacy_config:
-            logger.warning(
-                "Using --hicache-storage-backend-extra-config for an external "
-                "linker is deprecated. Migrate to "
-                "--unified-cache-external-linker-config with a JSON object. "
-                "For @file input, pass the file contents as JSON instead. "
-                "This fallback will be removed after a full stable-release "
-                "deprecation cycle. Ordinary HiCache use of the old flag "
-                "is unaffected."
-            )
-    return deepcopy(config)
+    return deepcopy(get_memory().unified_cache_external_linker_config)
 
 
 def create_unified_cache_linker(
@@ -68,7 +41,9 @@ def create_unified_cache_linker(
     components: set[ComponentType],
     forward_stream: torch.cuda.Stream | None = None,
 ) -> UnifiedCacheLinker:
-    load_mode, prefetch_policy, backend_config = parse_linker_load_options(config)
+    load_mode, prefetch_policy, prefetch_async_lookup, backend_config = (
+        parse_linker_load_options(config)
+    )
     extra_config = backend_config
     if backend == "dynamic":
         config = UnifiedCacheLinkerConfig.from_dict(
@@ -109,8 +84,9 @@ def create_unified_cache_linker(
     else:
         raise ValueError(f"Unknown unified cache external linker backend: {backend!r}")
     if backend != "dynamic" and load_mode == "prefetch":
-        # Built-ins may need the mode while constructing their load workers.
+        # Built-ins need these options while constructing their workers.
         extra_config["load_mode"] = load_mode
+        extra_config["prefetch_async_lookup"] = prefetch_async_lookup
     linker = linker_cls(
         server_args,
         params,
@@ -120,4 +96,5 @@ def create_unified_cache_linker(
     )
     linker.load_mode = load_mode
     linker.prefetch_policy = prefetch_policy
+    linker.prefetch_async_lookup = prefetch_async_lookup
     return linker
