@@ -95,6 +95,9 @@ class StackedParamsDispatch(msgspec.Struct, frozen=True):
         the target name (for skip tracking) if the target param is missing
         (e.g. optional bias), or None if no mapping matched.
         """
+        # Already fused checkpoint tensors go through the caller's direct loader.
+        if name in params_dict:
+            return None
         for fused_name, source_name, shard_id in self.mappings:
             if source_name not in name:
                 continue

@@ -601,6 +601,35 @@ class Qwen2ForCausalLM(nn.Module):
     def end_layer(self):
         return self.model.end_layer
 
+    def validate_checkpoint_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]]
+    ) -> Iterable[Tuple[str, torch.Tensor]]:
+        """Require every local parameter (or all of its checkpoint shards)."""
+        seen = set()
+        for name, tensor in weights:
+            seen.add(name)
+            yield name, tensor
+
+        missing = set()
+        for name, _ in self.named_parameters():
+            if name == "lm_head.weight" and self.config.tie_word_embeddings:
+                name = "model.embed_tokens.weight"
+            if name in seen:
+                continue
+            path, _, suffix = name.rpartition(".")
+            prefix, _, module = path.rpartition(".")
+            if module in self.packed_modules_mapping:
+                for shard in self.packed_modules_mapping[module]:
+                    key = f"{prefix}.{shard}.{suffix}"
+                    if key not in seen:
+                        missing.add(key)
+            else:
+                missing.add(name)
+        if missing:
+            raise ValueError(
+                f"Missing checkpoint weights: {', '.join(sorted(missing))}"
+            )
+
     @supports_quantized_rl_reload
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         from sglang.srt.environ import envs
