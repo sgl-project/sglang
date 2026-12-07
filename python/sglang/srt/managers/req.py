@@ -1248,7 +1248,14 @@ class Req(ReqDllmMixin):
         return due
 
     def _in_reasoning(self) -> bool:
-        return self.require_reasoning and not self._is_reasoning_over
+        # The matcher exists only while the scheduler tracks the reasoning end.
+        # Without it (no think_end_ids), _is_reasoning_over never flips, so
+        # treating the request as reasoning would disable every stop string.
+        return (
+            self.require_reasoning
+            and self._think_end_matcher is not None
+            and not self._is_reasoning_over
+        )
 
     def _stop_match_tail_len(self, new_accepted_len: int) -> int:
         max_len_tail_str = max(
