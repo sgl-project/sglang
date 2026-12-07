@@ -28,7 +28,11 @@ export const DiffusionModelCatalog = ({ category }) => {
     },
     {
       name: "Ming-Image",
-      modelIds: ["inclusionAI/Ming-Image-0.1-Design", "inclusionAI/Ming-Image-0.1-Design-Layer"],
+      modelIds: [
+        "inclusionAI/Ming-Image-0.1-Design",
+        "inclusionAI/Ming-Image-0.1-Design-Layer",
+        "inclusionAI/Ming-Image-0.2-Design-Layer",
+      ],
       cookbook: "/cookbook/diffusion/inclusionAI/Ming-Image",
     },
     {
@@ -403,6 +407,11 @@ export const DiffusionModelCatalog = ({ category }) => {
       name: "Pi0.5",
       modelIds: ["lerobot/pi05_base", "lerobot/pi05_libero_base"],
       cookbook: "/cookbook/diffusion/OpenPI/Pi0.5",
+    },
+    {
+      name: "LingBot-VLA-2.0",
+      modelIds: ["robbyant/lingbot-vla-v2-6b", "robbyant/lingbot-vla-v2-6b-robotwin"],
+      cookbook: "/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0",
     },
     {
       name: "Motubrain 2.0",
