@@ -23,9 +23,9 @@ Building on [Thinking Machines Lab's batch-invariant operators](https://github.c
 
 ### Supported Backends
 
-Deterministic inference is only supported with the following three attention backends: **FlashInfer**, **FlashAttention 3 (FA3)**, and **Triton**.
+Deterministic inference is supported with the following attention backends: `flashinfer`, `fa3`, `fa4`, `triton`, `ascend`, and `intel_xpu`. Radix cache under deterministic inference is supported with `fa3`, `fa4`, `triton`, and `ascend`. On gfx950 (MI350X, MI355X), `aiter` is also accepted as `--prefill-attention-backend` or `--decode-attention-backend` (not as `--attention-backend`) for non-MLA models without speculative decoding. `aiter` prefill also needs a bf16 KV cache and a `--chunked-prefill-size` that is a multiple of 128, and it changes a page size that is not a multiple of 128 to 128.
 
-The following table shows feature compatibility for deterministic inference across different attention backends:
+The following table shows feature compatibility for deterministic inference on the three most common backends:
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -105,8 +105,8 @@ python3 -m sglang.launch_server \
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--attention-backend`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>string; default: fa3</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Choose attention backend (flashinfer, fa3, or triton)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>string; default: platform-dependent</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Choose attention backend (`flashinfer`, `fa3`, `fa4`, `triton`, `ascend`, or `intel_xpu`). When unset, deterministic mode picks `fa3` on Hopper and older GPUs, `flashinfer` or `triton` on Blackwell, `triton` on ROCm, and `intel_xpu` on XPU</td>
     </tr>
   </tbody>
 </table>
@@ -141,9 +141,11 @@ python3 -m sglang.launch_server \
 
 SGLang supports deterministic inference even with non-greedy sampling by using sampling seeds. This is particularly useful for reinforcement learning scenarios like GRPO (Group Relative Policy Optimization) where you need multiple diverse but reproducible responses.
 
+A `sampling_seed` in a request takes effect even without `--enable-deterministic-inference`. The flag adds the default seed described below and the batch-invariant operators, and it is still required for a seed to apply under speculative decoding.
+
 #### Default Behavior
 
-By default, SGLang uses a sampling seed of `42` for reproducible sampling:
+With `--enable-deterministic-inference`, SGLang uses a sampling seed of `42` for reproducible sampling:
 
 ```python Example
 import requests

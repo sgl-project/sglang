@@ -224,12 +224,15 @@ class _ResnetBlock3D(nn.Module):
             self.nin_shortcut = _ChunkedConv3d(in_channels, out_channels, kernel_size=1)
 
     def forward(
-        self, x: torch.Tensor, cache: _SegmentCache, zq: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        cache: _SegmentCache,
+        conditioning: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        h = self.norm1(x) if zq is None else self.norm1(x, zq, cache)
+        h = self.norm1(x) if conditioning is None else self.norm1(x, conditioning)
         h = F.silu(h, inplace=True)
         h = self.conv1(h, cache)
-        h = self.norm2(h) if zq is None else self.norm2(h, zq, cache)
+        h = self.norm2(h) if conditioning is None else self.norm2(h, conditioning)
         h = F.silu(h, inplace=True)
         h = self.conv2(h, cache)
         if hasattr(self, "nin_shortcut"):
@@ -252,9 +255,23 @@ def _chunked_interpolate_nearest(
     )
 
 
+def _resize_decoder_condition(
+    zq: torch.Tensor, size: tuple[int, int, int], first: bool
+) -> torch.Tensor:
+    """Resize the current temporal segment's latent for one decoder resolution."""
+    if not first:
+        return _chunked_interpolate_nearest(zq, size)
+    frames, height, width = size
+    # The causal first latent frame maps to exactly one pixel frame.
+    first_frame = _chunked_interpolate_nearest(zq[:, :, :1], (1, height, width))
+    if zq.size(2) == 1:
+        return first_frame
+    remaining = _chunked_interpolate_nearest(zq[:, :, 1:], (frames - 1, height, width))
+    return torch.cat([first_frame, remaining], dim=2)
+
+
 class _SpatialNorm3D(nn.Module):
-    """RMS norm modulated by the latent: ``norm(f) * conv_y(zq) + conv_b(zq)`` with ``zq``
-    nearest-resized to ``f``."""
+    """RMS norm modulated by the segment latent at the current decoder resolution."""
 
     def __init__(self, f_channels: int, zq_channels: int) -> None:
         super().__init__()
@@ -262,23 +279,7 @@ class _SpatialNorm3D(nn.Module):
         self.conv_y = _ChunkedConv3d(zq_channels, f_channels, kernel_size=1)
         self.conv_b = _ChunkedConv3d(zq_channels, f_channels, kernel_size=1)
 
-    def forward(
-        self, f: torch.Tensor, zq: torch.Tensor, cache: _SegmentCache
-    ) -> torch.Tensor:
-        frames, height, width = f.shape[-3:]
-        if cache.first:
-            # The causal first latent frame maps to exactly one pixel frame; the rest cover the
-            # remaining frames.
-            zq_first = _chunked_interpolate_nearest(zq[:, :, :1], (1, height, width))
-            if zq.size(2) > 1:
-                zq_rest = _chunked_interpolate_nearest(
-                    zq[:, :, 1:], (frames - 1, height, width)
-                )
-                zq = torch.cat([zq_first, zq_rest], dim=2)
-            else:
-                zq = zq_first
-        else:
-            zq = _chunked_interpolate_nearest(zq, (frames, height, width))
+    def forward(self, f: torch.Tensor, zq: torch.Tensor) -> torch.Tensor:
         norm_f = self.norm_layer(f)
         norm_f.mul_(self.conv_y(zq))
         norm_f.add_(self.conv_b(zq))
@@ -469,13 +470,18 @@ class _Decoder3D(nn.Module):
 
     def forward(self, z: torch.Tensor, cache: _SegmentCache) -> torch.Tensor:
         h = self.conv_in(z, cache)
-        h = self.mid.block_2(self.mid.block_1(h, cache, z), cache, z)
+        conditioning = _resize_decoder_condition(z, h.shape[-3:], cache.first)
+        h = self.mid.block_1(h, cache, conditioning)
+        h = self.mid.block_2(h, cache, conditioning)
         for up in reversed(self.up):
             for block in up.block:
-                h = block(h, cache, z)
+                h = block(h, cache, conditioning)
             if hasattr(up, "upsample"):
+                # Do not retain the previous size while the upsampler allocates its output.
+                del conditioning
                 h = up.upsample(h, cache)
-        return self.conv_out(_silu(self.norm_out(h, z, cache)), cache)
+                conditioning = _resize_decoder_condition(z, h.shape[-3:], cache.first)
+        return self.conv_out(_silu(self.norm_out(h, conditioning)), cache)
 
 
 # constructor fields; resolution and training-only metadata do not affect the architecture
