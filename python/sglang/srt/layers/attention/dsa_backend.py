@@ -1194,78 +1194,98 @@ class DeepseekSparseAttnBackend(
             hisparse_enabled=self.hisparse_coordinator is not None,
         )
 
-        disagg = get_disagg()
-        exec_cfg = get_exec()
-        cg = exec_cfg.cuda_graph
-        autotune_active = not exec_cfg.kernel.disable_flashinfer_autotune
-        prefill_active = (
-            disagg.disaggregation_mode != "decode"
-            or disagg.enable_pd_role_switch
-            or (autotune_active and envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.get())
-            or (not cg.disable_prefill_cuda_graph and bool(cg.cuda_graph_bs_prefill))
-        )
-        decode_active = (
-            disagg.disaggregation_mode != "prefill"
-            or disagg.enable_pd_role_switch
-            or autotune_active
-            or (not cg.disable_cuda_graph and not cg.disable_decode_cuda_graph)
-        )
-        triton_prefill_active = (
-            prefill_active and self.dsa_prefill_impl == "triton_sparse_mla"
-        )
-        triton_decode_active = (
-            decode_active and self.dsa_decode_impl == "triton_sparse_mla"
-        )
-        if triton_prefill_active or triton_decode_active:
-            num_q_heads = self.num_q_heads
-            if self._is_hy4_flash_sm120:
-                swa_heads = (
-                    model_runner.model_config.hf_text_config.swa_num_attention_heads
-                )
-                num_q_heads = max(num_q_heads, swa_heads // get_parallel().attn_tp_size)
-            _validate_triton_sparse_mla_backend(
-                device_sm_major=self.device_sm_major,
-                num_q_heads=num_q_heads,
-                union=self.dsa_triton_union if triton_prefill_active else 0,
-                index_kpool=self.dsa_index_kpool,
-                has_attention_sinks=bool(
-                    getattr(
-                        model_runner.model_config.hf_text_config,
-                        "learnable_sink",
-                        False,
-                    )
-                ),
-                is_raw_fp8_kv=(
-                    self.kv_cache_dtype in (torch.uint8, torch.float8_e4m3fn)
-                    and not self.dsa_kv_cache_store_fp8
+        if "triton_sparse_mla" in (self.dsa_prefill_impl, self.dsa_decode_impl):
+            from sglang.srt.model_executor.cuda_graph_config import Backend
+            from sglang.srt.model_executor.runner.flashinfer_autotune import (
+                should_run_flashinfer_autotune,
+            )
+
+            disagg = get_disagg()
+            cg_cfg = get_exec().graph.cuda_graph_config
+            autotune_active = getattr(
+                model_runner, "model", None
+            ) is not None and should_run_flashinfer_autotune(
+                model_runner,
+                for_speculative_draft=bool(
+                    getattr(model_runner, "is_draft_worker", False)
                 ),
             )
-            if (
-                triton_prefill_active
-                and uses_raw_fp8_dsa_kv_layout(self.dsa_decode_impl)
-                and self.kv_cache_dtype == torch.float8_e4m3fn
-            ):
-                raise ValueError(
-                    "dsa_prefill_backend='triton_sparse_mla' cannot be paired "
-                    f"with FP8 dsa_decode_backend={self.dsa_decode_impl!r} "
-                    "because it uses the raw FP8 KV layout and skips eager RoPE."
+            prefill_graph_active = (
+                cg_cfg is not None and cg_cfg.prefill.backend != Backend.DISABLED
+            )
+            decode_graph_active = (
+                cg_cfg is not None and cg_cfg.decode.backend != Backend.DISABLED
+            )
+            prefill_active = (
+                disagg.disaggregation_mode != "decode"
+                or disagg.enable_pd_role_switch
+                or (autotune_active and envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.get())
+                or prefill_graph_active
+            )
+            decode_active = (
+                disagg.disaggregation_mode != "prefill"
+                or disagg.enable_pd_role_switch
+                or autotune_active
+                or decode_graph_active
+            )
+            triton_prefill_active = (
+                prefill_active and self.dsa_prefill_impl == "triton_sparse_mla"
+            )
+            triton_decode_active = (
+                decode_active and self.dsa_decode_impl == "triton_sparse_mla"
+            )
+            if triton_prefill_active or triton_decode_active:
+                num_q_heads = self.num_q_heads
+                if self._is_hy4_flash_sm120:
+                    swa_heads = (
+                        model_runner.model_config.hf_text_config.swa_num_attention_heads
+                    )
+                    num_q_heads = max(
+                        num_q_heads, swa_heads // get_parallel().attn_tp_size
+                    )
+                _validate_triton_sparse_mla_backend(
+                    device_sm_major=self.device_sm_major,
+                    num_q_heads=num_q_heads,
+                    union=self.dsa_triton_union if triton_prefill_active else 0,
+                    index_kpool=self.dsa_index_kpool,
+                    has_attention_sinks=bool(
+                        getattr(
+                            model_runner.model_config.hf_text_config,
+                            "learnable_sink",
+                            False,
+                        )
+                    ),
+                    is_raw_fp8_kv=(
+                        self.kv_cache_dtype in (torch.uint8, torch.float8_e4m3fn)
+                        and not self.dsa_kv_cache_store_fp8
+                    ),
                 )
-            if triton_decode_active:
                 if (
-                    uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
+                    triton_prefill_active
+                    and uses_raw_fp8_dsa_kv_layout(self.dsa_decode_impl)
                     and self.kv_cache_dtype == torch.float8_e4m3fn
                 ):
                     raise ValueError(
-                        "dsa_decode_backend='triton_sparse_mla' cannot be paired "
-                        f"with FP8 dsa_prefill_backend={self.dsa_prefill_impl!r} "
-                        "because it uses the raw FP8 KV layout and skips eager "
-                        "RoPE during decode."
+                        "dsa_prefill_backend='triton_sparse_mla' cannot be paired "
+                        f"with FP8 dsa_decode_backend={self.dsa_decode_impl!r} "
+                        "because it uses the raw FP8 KV layout and skips eager RoPE."
                     )
-                if get_parallel().attn_dcp_size > 1:
-                    raise ValueError(
-                        "dsa_decode_backend='triton_sparse_mla' does not support "
-                        f"attn_dcp_size > 1 (got {get_parallel().attn_dcp_size})."
-                    )
+                if triton_decode_active:
+                    if (
+                        uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
+                        and self.kv_cache_dtype == torch.float8_e4m3fn
+                    ):
+                        raise ValueError(
+                            "dsa_decode_backend='triton_sparse_mla' cannot be paired "
+                            f"with FP8 dsa_prefill_backend={self.dsa_prefill_impl!r} "
+                            "because it uses the raw FP8 KV layout and skips eager "
+                            "RoPE during decode."
+                        )
+                    if get_parallel().attn_dcp_size > 1:
+                        raise ValueError(
+                            "dsa_decode_backend='triton_sparse_mla' does not support "
+                            f"attn_dcp_size > 1 (got {get_parallel().attn_dcp_size})."
+                        )
 
         # Q8KV8 per-call device-tensor caches, populated lazily on the first
         # Q8KV8 dispatch (no-ops for other backends).
@@ -3151,23 +3171,30 @@ class DeepseekSparseAttnBackend(
                         mask, topk_indices + topk_indices_offset, topk_indices
                     )
             elif topk_transform_method == TopkTransformMethod.PAGED:
-                assert metadata.dsa_extend_seq_lens_list is not None
-                page_table_1 = transform_index_page_table_prefill(
-                    page_table=(
-                        forward_batch.attn_dcp_metadata.dsa_page_table_1
-                        if dcp_gathered
-                        else metadata.page_table_1
-                    ),
-                    topk_indices=topk_indices,
-                    extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
-                    page_size=1,
-                    output_num_tokens=q_nope.shape[0],
-                    page_table_is_expanded=(
-                        forward_batch.forward_mode.is_target_verify()
-                        or forward_batch.forward_mode.is_draft_extend_v2()
-                    ),
-                    cu_seqlens_q=metadata.cu_seqlens_q,
-                )
+                if self._is_hy4_flash_sm120:
+                    if topk_indices is not None:
+                        topk_indices = self._pad_topk_indices(
+                            topk_indices, q_nope.shape[0]
+                        )
+                    page_table_1 = topk_indices
+                else:
+                    assert metadata.dsa_extend_seq_lens_list is not None
+                    page_table_1 = transform_index_page_table_prefill(
+                        page_table=(
+                            forward_batch.attn_dcp_metadata.dsa_page_table_1
+                            if dcp_gathered
+                            else metadata.page_table_1
+                        ),
+                        topk_indices=topk_indices,
+                        extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
+                        page_size=1,
+                        output_num_tokens=q_nope.shape[0],
+                        page_table_is_expanded=(
+                            forward_batch.forward_mode.is_target_verify()
+                            or forward_batch.forward_mode.is_draft_extend_v2()
+                        ),
+                        cu_seqlens_q=metadata.cu_seqlens_q,
+                    )
 
         # todo hisparse: to cover more backends
         if self.hisparse_coordinator is not None:
@@ -3316,6 +3343,7 @@ class DeepseekSparseAttnBackend(
                     and save_kv_cache
                     and kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
                     and kv_cache.shape[-1] == 656
+                    and kv_cache.is_contiguous()
                     and layer.v_head_dim == 512
                 ):
                     slot_map = (
@@ -3567,6 +3595,8 @@ class DeepseekSparseAttnBackend(
                 topk_indices,
                 layer.layer_id,
             )
+        elif self._is_hy4_flash_sm120:
+            page_table_1 = topk_indices
         elif self.use_fused_topk:
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
         else:
