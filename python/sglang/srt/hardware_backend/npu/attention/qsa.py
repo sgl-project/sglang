@@ -300,10 +300,10 @@ class NPUQSAMetadata:
     def __init__(self, backend, indexer_metadata, batch, mode, spec_info):
         """Prepare paged GBSA inputs or group prefill queries by request."""
         config = backend.runner.model_config
-        tp = get_parallel().attn_tp_size
+        attn_tp_size = get_parallel().attn_tp_size
         heads = (
-            config.get_num_attention_heads(tp),
-            config.get_num_kv_heads(tp),
+            config.get_num_attention_heads(attn_tp_size),
+            config.get_num_kv_heads(attn_tp_size),
             config.head_dim,
         )
         self.profile = backend.qsa_profile
@@ -320,9 +320,8 @@ class NPUQSAMetadata:
         )
         self.indexer = None
         self.short_blocks = None
-        self.paged = None
+        self.per_query_gbsa_metadata = None
         self.prefill = []
-        lengths = indexer_metadata.sequence_lengths
         pages = (
             indexer_metadata.graph_compressed_page_table
             if indexer_metadata.is_cuda_graph
@@ -334,38 +333,58 @@ class NPUQSAMetadata:
                     indexer_metadata.token_to_kv_pool.qsa_compressed_page_size
                 ),
                 compress_ratio=indexer_metadata.compress_ratio,
-                sequence_lengths=lengths,
+                sequence_lengths=indexer_metadata.sequence_lengths,
                 token_slot_table=indexer_metadata.token_slot_table,
             )
-        if indexer_metadata.decode_logical_positions is not None or indexer_metadata.is_cuda_graph:
-            paged = True
+        # Two requests, A and B. Each pages row holds physical page IDs.
+        #             Prefill (A:3, B:4)       Decode (A:1, B:1)    Verify (A:4, B:4)
+        # pages       [[5, 9, 2],              [[5, 9, 2],          [[5, 9, 2],
+        #              [8, 3, 7]]               [8, 3, 7]]           [5, 9, 2],
+        #                                                            [5, 9, 2],
+        #                                                            [5, 9, 2],
+        #                                                            [8, 3, 7],
+        #                                                            [8, 3, 7],
+        #                                                            [8, 3, 7],
+        #                                                            [8, 3, 7]]
+        # token_to_batch_idx (one page-table row index per query):
+        #             [0,0,0,1,1,1,1]          [0,1]                [0,1,2,3,4,5,6,7]
+        # sequence_lengths
+        #             [300,350]                [298,347]            [298,299,300,301,
+        #                                                            347,348,349,350]
+        page_table_already_per_query = (
+            indexer_metadata.decode_logical_positions is not None
+            or indexer_metadata.is_cuda_graph
+        )
+        use_per_query_page_table = (
+            page_table_already_per_query
+            # Grouped prefill needs both the new and total lengths per request.
+            or batch.extend_seq_lens_cpu is None
+            or indexer_metadata.prefill_sequence_lengths_cpu is None
+            # DP padding can present a decode batch as extend.
+            or (
+                batch._original_forward_mode is not None
+                and batch._original_forward_mode.is_decode()
+            )
+        )
+        if page_table_already_per_query:
+            self.visible = indexer_metadata.sequence_lengths
         else:
             pos = batch.positions[0] if batch.positions.ndim == 2 else batch.positions
             self.visible = pos[: indexer_metadata.token_to_batch_idx.numel()].int() + 1
-            paged = (
-                getattr(spec_info, "positions", None) is not None
-                or mode.is_dllm_extend()
-                or batch.extend_seq_lens_cpu is None
-                or indexer_metadata.prefill_sequence_lengths_cpu is None
-                or (
-                    batch._original_forward_mode is not None
-                    and batch._original_forward_mode.is_decode()
-                )
+        if use_per_query_page_table and not page_table_already_per_query:
+            pages = pages.index_select(0, indexer_metadata.token_to_batch_idx.long())
+            self.visible = torch.minimum(
+                self.visible, indexer_metadata.get_seqlens_expanded()
             )
-            if paged:
-                pages = pages.index_select(0, indexer_metadata.token_to_batch_idx.long())
-                lengths = torch.minimum(
-                    self.visible, indexer_metadata.get_seqlens_expanded()
-                )
-        if paged:
-            cu = torch.arange(
-                lengths.numel() + 1, device=lengths.device, dtype=torch.int64
+        if use_per_query_page_table:
+            cu_q = torch.arange(
+                self.visible.numel() + 1, device=self.visible.device, dtype=torch.int64
             )
-            self.paged = GBSAMetadata(
+            self.per_query_gbsa_metadata = GBSAMetadata(
                 pages,
-                cu,
-                lengths.clamp_min(_GBSA_MIN_KV_LENGTH),
-                lengths,
+                cu_q,
+                self.visible.clamp_min(_GBSA_MIN_KV_LENGTH),
+                self.visible,
                 heads,
                 max_query=1,
                 profile=self.profile,
@@ -384,9 +403,9 @@ class NPUQSAMetadata:
                 last = slice(self.width - 1, None, self.width)
                 self.indexer = LightningIndexerMetadata(
                     pages[last],
-                    lengths[last],
-                    lengths,
-                    cu[:: self.width].int(),
+                    self.visible[last],
+                    self.visible,
+                    cu_q[:: self.width].int(),
                     self.profile,
                 )
             return
@@ -480,7 +499,7 @@ class NPUQSAMetadata:
     def refresh_graph(self, indexer_metadata):
         """Refresh GBSA lengths and any indexer inputs for the next graph replay."""
         lengths = indexer_metadata.sequence_lengths
-        self.paged.refresh_graph(lengths)
+        self.per_query_gbsa_metadata.refresh_graph(lengths)
         if self.indexer is not None:
             last = slice(self.width - 1, None, self.width)
             self.indexer.refresh(
@@ -516,8 +535,8 @@ class NPUQSAMetadata:
         """Run each group's attention kernel and return results in query order."""
         k = k.view(-1, self.page_size, *k.shape[-2:])
         v = v.view(-1, self.page_size, *v.shape[-2:])
-        if self.paged is not None:
-            return self.paged.attend(q, k, v, blocks, scale)
+        if self.per_query_gbsa_metadata is not None:
+            return self.per_query_gbsa_metadata.attend(q, k, v, blocks, scale)
         out = torch.empty_like(q, memory_format=torch.contiguous_format)
         for rows, pages, length, plan in self.prefill:
             if plan is None:
