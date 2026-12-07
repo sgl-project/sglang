@@ -39,8 +39,7 @@ BACKENDS = [
 ]
 
 
-@pytest.fixture
-def tower(request):
+def _publish_backend(request, backend):
     reset_context()
     request.addfinalizer(reset_context)
     publish(
@@ -48,10 +47,23 @@ def tower(request):
             model_path="dummy",
             device="cuda",
             tp_size=1,
-            mm_attention_backend=request.param,
+            mm_attention_backend=backend,
         ),
         role="test",
     )
+
+
+def _randomize(model):
+    model = model.to(torch.bfloat16).eval()
+    with torch.no_grad():
+        for param in model.parameters():
+            param.normal_(std=0.2)
+    return model
+
+
+@pytest.fixture
+def tower(request):
+    _publish_backend(request, request.param)
     config = PixtralVisionConfig(
         hidden_size=64,
         intermediate_size=128,
@@ -64,11 +76,50 @@ def tower(request):
     torch.manual_seed(0)
     with torch.device("cuda"):
         model = pixtral.PixtralHFVisionModel(config, quant_config=None)
-    model = model.to(torch.bfloat16).eval()
-    with torch.no_grad():
-        for param in model.parameters():
-            param.normal_(std=0.2)
-    return model
+    return _randomize(model)
+
+
+@pytest.fixture
+def native_tower(request):
+    """The mistral-native VisionTransformer that Mistral Large 4 uses."""
+    _publish_backend(request, request.param)
+    args = pixtral.VisionEncoderArgs(
+        hidden_size=64,
+        num_channels=3,
+        image_size=64,
+        patch_size=PATCH,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        rope_theta=10000.0,
+        image_token_id=10,
+    )
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        model = pixtral.VisionTransformer(args)
+    return _randomize(model)
+
+
+def _spy_attention(tower, monkeypatch):
+    attn_kwargs = []
+    for layer in tower.transformer.layers:
+
+        def spy(*args, _forward=layer.attention.forward, **kwargs):
+            attn_kwargs.append(kwargs)
+            return _forward(*args, **kwargs)
+
+        monkeypatch.setattr(layer.attention, "forward", spy)
+    return attn_kwargs
+
+
+def _assert_varlen_per_image(attn_kwargs, num_layers, counts):
+    # Every attention layer must take the varlen path with one segment per image.
+    cu_seqlens = [0, *itertools.accumulate(counts)]
+    assert len(attn_kwargs) == num_layers
+    for kwargs in attn_kwargs:
+        assert kwargs.get("attention_mask") is None
+        assert kwargs["cu_seqlens"].tolist() == cu_seqlens
+        assert kwargs["forward_metadata"].cu_seqlens.tolist() == cu_seqlens
 
 
 def _images():
@@ -88,14 +139,7 @@ def _batch(images):
 @pytest.mark.parametrize("tower", BACKENDS, indirect=True)
 def test_images_encoded_together_match_one_at_a_time(tower, monkeypatch):
     images = _images()
-    attn_kwargs = []
-    for layer in tower.transformer.layers:
-
-        def spy(*args, _forward=layer.attention.forward, **kwargs):
-            attn_kwargs.append(kwargs)
-            return _forward(*args, **kwargs)
-
-        monkeypatch.setattr(layer.attention, "forward", spy)
+    attn_kwargs = _spy_attention(tower, monkeypatch)
 
     with torch.inference_mode():
         together = tower(_batch(images), image_sizes=IMAGE_SIZES)[0]
@@ -106,13 +150,35 @@ def test_images_encoded_together_match_one_at_a_time(tower, monkeypatch):
         ]
 
     counts = [(h // PATCH) * (w // PATCH) for h, w in IMAGE_SIZES]
-    # Every attention layer must take the varlen path with one segment per image.
-    cu_seqlens = [0, *itertools.accumulate(counts)]
-    assert len(together_attn_kwargs) == len(tower.transformer.layers)
-    for kwargs in together_attn_kwargs:
-        assert kwargs.get("attention_mask") is None
-        assert kwargs["cu_seqlens"].tolist() == cu_seqlens
-        assert kwargs["forward_metadata"].cu_seqlens.tolist() == cu_seqlens
+    _assert_varlen_per_image(
+        together_attn_kwargs, len(tower.transformer.layers), counts
+    )
+    assert together.shape[0] == sum(counts)
+    for got, want in zip(together.split(counts), alone):
+        torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
+
+
+# Mixed sizes encode one conv per image; equal sizes go through one batched conv.
+@pytest.mark.parametrize(
+    "sizes", [IMAGE_SIZES, [(16, 16), (16, 16)]], ids=["mixed", "same_shape"]
+)
+@pytest.mark.parametrize("native_tower", BACKENDS, indirect=True)
+def test_native_tower_images_encoded_together_match_one_at_a_time(
+    native_tower, sizes, monkeypatch
+):
+    torch.manual_seed(1)
+    images = [torch.randn(1, 3, h, w, device="cuda") for h, w in sizes]
+    attn_kwargs = _spy_attention(native_tower, monkeypatch)
+
+    with torch.inference_mode():
+        together = native_tower(images)[0]
+        together_attn_kwargs = list(attn_kwargs)
+        alone = [native_tower([img])[0] for img in images]
+
+    counts = [(h // PATCH) * (w // PATCH) for h, w in sizes]
+    _assert_varlen_per_image(
+        together_attn_kwargs, len(native_tower.transformer.layers), counts
+    )
     assert together.shape[0] == sum(counts)
     for got, want in zip(together.split(counts), alone):
         torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)

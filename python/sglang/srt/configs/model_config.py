@@ -216,7 +216,6 @@ def _is_pixtral_mistral_large_4(config) -> bool:
 
 
 def is_mistral_large_4(config) -> bool:
-    """Mistral Large 4, standalone or wrapped in PixtralForConditionalGeneration."""
     return (
         _hf_arch(config) == "MistralLarge4ForCausalLM"
         or _hf_attr(config, "model_type") == "mistral_large_4"

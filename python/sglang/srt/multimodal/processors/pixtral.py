@@ -147,8 +147,6 @@ class PixtralProcessor(BaseMultimodalProcessor):
             image_data=image_data,
             return_text=True,
         )
-        # ML4 with the HF tokenizer has no mistral-common encoder;
-        # the HF processor's grid is used as is, with no second grid to check.
         grids = None
         if self._mistral_common_image_encoder is not None:
             grids = []

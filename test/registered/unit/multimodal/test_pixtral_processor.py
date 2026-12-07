@@ -228,7 +228,7 @@ class TestPixtralProcessor(CustomTestCase):
             processor._finalize_mm_items([item], images=images)
 
     def test_pretokenized_hf_placeholder_prompt_avoids_retokenize(self):
-        """Pre-tokenized HF prompts expand 2D grids in place without retokenize drift."""
+        """ML4 with the HF tokenizer expands pre-tokenized [IMG] placeholders in place."""
         processor = self._make_processor()
         processor.IM_TOKEN_ID = 10
         processor._img_break_id = 12
@@ -266,8 +266,9 @@ class TestPixtralProcessor(CustomTestCase):
             self.assertTrue(
                 processor._is_placeholder_prompt(prompt_ids, ["img0", "img1"])
             )
+            # Already expanded: the counts match, the grid tokens reject it.
             self.assertFalse(
-                processor._is_placeholder_prompt([1, 10, 12, 10, 13], ["img0"])
+                processor._is_placeholder_prompt([1, 10, 12, 10, 13], ["img0", "img1"])
             )
             out = asyncio.run(
                 processor.process_mm_data_async(["img0", "img1"], prompt_ids, None)
