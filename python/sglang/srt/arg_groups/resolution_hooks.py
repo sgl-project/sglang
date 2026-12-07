@@ -58,6 +58,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_mlu_backends",
         "handle_gpu_memory_settings",
         "handle_model_specific_adjustments",
+        "handle_platform_model_defaults",
         "handle_deterministic_inference",
         "handle_nvfp4_prefill_kv_dequant_dtype",
         "handle_attention_backend_compatibility",
@@ -110,6 +111,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_nvidia_megakernel",
         "validate_deepep_v2_speculative_draft",
         "validate_deepep_v2_dispatch_token_budget",
+        "validate_platform_model_server_args",
     }
 )
 

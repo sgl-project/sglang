@@ -266,8 +266,14 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_model_capability_adjustments,
         handle_model_specific_adjustments,
     )
+    from sglang.srt.arg_groups.platform_hook import (
+        handle_platform_model_defaults,
+        validate_platform_model_server_args,
+    )
 
     run_hook(handle_model_specific_adjustments, server_args)
+    # Right after the model's own adjustments, so the platform's values win.
+    run_hook(handle_platform_model_defaults, server_args)
     run_hook(default_unset_prefill_decode_interval, server_args)
     # After the model overrides: Qwen4-Exp declares the PLE offload default there.
     run_hook(handle_offload_compatibility, server_args)
@@ -423,6 +429,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # The chunk size is final here, after attention-DP division and alignment.
     finalize_prefill_token_budget(server_args)
+    # After every value is final, including the prefill budget just refit.
+    run_hook(validate_platform_model_server_args, server_args)
 
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)

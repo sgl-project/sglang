@@ -163,6 +163,23 @@ class TestEndToEnd(_IsolatedRegistry):
             "steps after handle_cuda_graph_config did not run",
         )
 
+    def test_the_platform_model_steps_are_overridable(self):
+        """Each name must match its function, or a registration never runs."""
+        ran = []
+        names = (
+            "handle_platform_model_defaults",
+            "validate_platform_model_server_args",
+        )
+        for name in names:
+
+            @register_resolution_hook(name)
+            def _record(server_args, previous, name=name):
+                previous(server_args)
+                ran.append(name)
+
+        ServerArgs(model_path=self._config_dir, device="cuda").resolve_once()
+        self.assertEqual(ran, list(names))
+
     def test_with_nothing_registered_resolution_is_unchanged(self):
         baseline = ServerArgs(model_path=self._config_dir, device="cuda")
         baseline.resolve_once()
