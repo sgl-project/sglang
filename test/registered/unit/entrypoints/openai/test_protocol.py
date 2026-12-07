@@ -34,6 +34,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     DeltaMessage,
     Function,
     FunctionResponse,
+    ResponsesRequest,
     Tool,
     ToolCall,
     UsageInfo,
@@ -871,6 +872,44 @@ class TestThinkingObject(unittest.TestCase):
     def test_explicit_none_effort_survives_a_thinking_object(self):
         request = self._request(reasoning_effort="none", thinking={"keep": "all"})
         self.assertIs(request.chat_template_kwargs["thinking"], False)
+
+
+class TestRoutedDpRankLegacyKey(CustomTestCase):
+    """sglang-router <= 0.3 --dp-aware sends the rank as `data_parallel_rank`.
+
+    Dropping it silently sends every session turn through the DP load balancer
+    instead of to the rank that holds its prefix.
+    """
+
+    def _requests(self, extra):
+        return [
+            ChatCompletionRequest.model_validate(
+                {"model": "m", "messages": [{"role": "user", "content": "hi"}], **extra}
+            ),
+            CompletionRequest.model_validate({"model": "m", "prompt": "hi", **extra}),
+            ResponsesRequest.model_validate({"model": "m", "input": "hi", **extra}),
+        ]
+
+    def test_legacy_key_sets_routed_dp_rank(self):
+        for request in self._requests({"data_parallel_rank": 1}):
+            self.assertEqual(request.routed_dp_rank, 1, type(request).__name__)
+            self.assertEqual(request.pd_routing_kwargs()["routed_dp_rank"], 1)
+
+    def test_routed_dp_rank_wins_over_legacy_key(self):
+        for request in self._requests({"routed_dp_rank": 0, "data_parallel_rank": 1}):
+            self.assertEqual(request.routed_dp_rank, 0, type(request).__name__)
+
+    def test_field_name_still_accepted(self):
+        request = ChatCompletionRequest(
+            model="m", messages=[{"role": "user", "content": "hi"}], routed_dp_rank=1
+        )
+        self.assertEqual(request.routed_dp_rank, 1)
+        self.assertEqual(
+            ChatCompletionRequest.model_validate(
+                request.model_dump(by_alias=True)
+            ).routed_dp_rank,
+            1,
+        )
 
 
 if __name__ == "__main__":
