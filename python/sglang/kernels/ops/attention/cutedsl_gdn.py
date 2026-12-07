@@ -18,8 +18,21 @@ _SUPPORTED_INDEX_DTYPES = (torch.int32, torch.int64)
 
 TILE_K = 128
 TILE_V = 16
+TILE_V_LARGE = 64
 WARPS_PER_BLOCK = 4
 NUM_THREADS = WARPS_PER_BLOCK * 32
+
+
+def _select_tile_v(N: int, HV: int, V: int, state_dtype: torch.dtype) -> int:
+    # 16-bit state pools process 2 V-rows per warp per iteration, so larger
+    # batches benefit from amortizing Q/K loads and gate math across 64 V-rows.
+    if (
+        state_dtype in (torch.bfloat16, torch.float16)
+        and N * HV >= 256
+        and V % TILE_V_LARGE == 0
+    ):
+        return TILE_V_LARGE
+    return TILE_V
 
 
 def _define_kernels():
@@ -43,6 +56,7 @@ def _define_kernels():
         H: cutlass.Constexpr[int],
         HV: cutlass.Constexpr[int],
         V: cutlass.Constexpr[int],
+        tile_v: cutlass.Constexpr[int],
         use_qk_l2norm: cutlass.Constexpr[bool],
     ):
         """Zero-smem, 128-bit vectorized GDN decode kernel.
@@ -57,7 +71,7 @@ def _define_kernels():
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         bidx, _, _ = cute.arch.block_idx()
 
-        num_v_blocks = V // TILE_V
+        num_v_blocks = V // tile_v
         v_block = bidx % num_v_blocks
         batch_idx = bidx // num_v_blocks
         i_n = batch_idx // HV
@@ -142,9 +156,9 @@ def _define_kernels():
             r_g = cute.arch.shuffle_sync(r_g, 0)
             r_beta = cute.arch.shuffle_sync(r_beta, 0)
 
-            v_per_warp = TILE_V // WARPS_PER_BLOCK
+            v_per_warp = tile_v // WARPS_PER_BLOCK
             v_iters = v_per_warp // v_groups
-            v_start = v_block * TILE_V + warp_idx * v_per_warp
+            v_start = v_block * tile_v + warp_idx * v_per_warp
 
             rH_raw = cute.make_rmem_tensor((elems,), state_dtype)
             rH = cute.make_rmem_tensor((elems,), cutlass.Float32)
@@ -224,11 +238,12 @@ def _create_jit_function():
         H: cutlass.Constexpr[int],
         HV: cutlass.Constexpr[int],
         V: cutlass.Constexpr[int],
+        tile_v: cutlass.Constexpr[int],
         use_qk_l2norm: cutlass.Constexpr[bool],
         stream: cuda.CUstream,
     ):
         n_indices = h0_indices.layout.shape[0]
-        grid_x = n_indices * HV * (V // TILE_V)
+        grid_x = n_indices * HV * (V // tile_v)
 
         gdn_decode(
             q,
@@ -247,6 +262,7 @@ def _create_jit_function():
             H,
             HV,
             V,
+            tile_v,
             use_qk_l2norm,
         ).launch(
             grid=(grid_x, 1, 1),
@@ -268,7 +284,7 @@ def _get_jit_function():
     return _jit_function
 
 
-def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes):
+def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes, tile_v):
     """Get or compile the kernel for given dimensions and tensor dtypes.
 
     ``h0_source`` is the caller's real state pool (``[pool_size, HV, V, K]``):
@@ -301,6 +317,7 @@ def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes):
         tuple(h0_source.stride()),
         state_dtype,
         tensor_dtypes,
+        tile_v,
         device,
     )
     if key in _compiled_kernels:
@@ -339,6 +356,7 @@ def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes):
         H=H,
         HV=HV,
         V=V,
+        tile_v=tile_v,
         use_qk_l2norm=True,
         stream=stream,
     )
@@ -346,7 +364,7 @@ def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes):
     _compiled_kernels[key] = compiled_kernel
     logger.info(
         f"CuTe DSL GDN kernel compiled: N={N}, H={H}, HV={HV}, K={K}, V={V}, "
-        f"pool_size={pool_size}, pool_strides={tuple(h0_source.stride())}, "
+        f"tile_v={tile_v}, pool_size={pool_size}, pool_strides={tuple(h0_source.stride())}, "
         f"state_dtype={state_dtype}, dt_bias_dtype={dt_bias_dtype}, q_dtype={q_dtype}"
     )
 
@@ -502,7 +520,10 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
         dt_bias_flat.dtype,
         indices_flat.dtype,
     )
-    compiled_kernel = _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes)
+    tile_v = _select_tile_v(N, HV, V, h0_source.dtype)
+    compiled_kernel = _get_compiled_kernel(
+        N, H, HV, K, V, h0_source, tensor_dtypes, tile_v
+    )
 
     stream = cuda.CUstream(torch.cuda.current_stream(h0_source.device).cuda_stream)
     compiled_kernel(
