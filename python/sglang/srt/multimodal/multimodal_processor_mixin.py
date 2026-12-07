@@ -60,8 +60,11 @@ class _FastProcessorCudaPools:
             device = torch.device(device.type, torch.cuda.current_device())
         with self._lock:
             self._num_in_use += 1
-            pools = self._idle_pools.get(device)
-            pool = pools.pop() if pools else None
+            # No local may keep the idle list: a purge frees it inside a device
+            # guard, and a reference left here would free its pools outside one.
+            pool = (
+                self._idle_pools[device].pop() if self._idle_pools.get(device) else None
+            )
         failed = True
         try:
             if pool is None:

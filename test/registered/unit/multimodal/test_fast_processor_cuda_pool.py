@@ -85,12 +85,12 @@ class TestFastProcessorCudaPool(CustomTestCase):
         return [ref for ref in self.created if ref() is not None]
 
     @contextmanager
-    def _holding(self, count):
+    def _holding(self, count, device="cuda:0"):
         """Keep `count` calls inside pools until the block ends."""
         entered, leave = threading.Barrier(count + 1), threading.Event()
 
         def hold():
-            with self.processor._temporary_fast_processor_cuda_pool("cuda:0"):
+            with self.processor._temporary_fast_processor_cuda_pool(device):
                 entered.wait(timeout=30)
                 leave.wait(timeout=30)
 
@@ -186,6 +186,31 @@ class TestFastProcessorCudaPool(CustomTestCase):
             self.assertEqual(len(self._live_pools()), 2)
 
         self.assertEqual(self._live_pools(), [])
+
+    def test_a_failed_call_frees_the_idle_pools_on_their_device(self):
+        """A failed call on cuda:1 must free cuda:1's idle pools on cuda:1, not on
+        the device of the worker thread that made the call."""
+        with self._holding(3, device="cuda:1"):
+            pass
+        current, freed_on = [0], []
+
+        @contextmanager
+        def device(device):
+            previous, current[0] = current[0], torch.device(device).index
+            try:
+                yield
+            finally:
+                current[0] = previous
+
+        for ref in self._live_pools():
+            weakref.finalize(ref(), lambda: freed_on.append(current[0]))
+        with patch.object(torch.cuda, "device", device):
+            with self.assertRaises(torch.OutOfMemoryError):
+                with self.processor._temporary_fast_processor_cuda_pool("cuda:1"):
+                    raise torch.OutOfMemoryError("CUDA out of memory")
+
+        self.assertEqual(self._live_pools(), [])
+        self.assertEqual(freed_on, [1, 1, 1])
 
     def test_a_busy_device_does_not_keep_another_devices_pools(self):
         """Video calls on cuda:1 every half second must not keep the last image
