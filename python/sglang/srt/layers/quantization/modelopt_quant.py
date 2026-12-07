@@ -324,8 +324,8 @@ _BARE_LAYER_EXPERTS = re.compile(r"(?:^|\.)layers\.\d+\.experts\b")
 
 
 def _has_bare_layer_expert_names(quantized_layers: Dict[str, Any]) -> bool:
-    # Mistral Large 4's checkpoint names (layers.N.experts, no .mlp. module), which
-    # the per-layer walk in can_fuse_shared_expert cannot parse.
+    # Mistral Large 4's checkpoint names (layers.N.experts, no .mlp. module);
+    # the per-layer walk in can_fuse_shared_expert cannot parse them.
     return not any(".mlp." in name for name in quantized_layers) and any(
         _BARE_LAYER_EXPERTS.search(name) for name in quantized_layers
     )
