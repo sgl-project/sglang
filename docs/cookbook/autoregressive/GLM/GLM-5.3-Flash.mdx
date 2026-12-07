@@ -33,6 +33,8 @@ pip install --extra-index-url https://download.pytorch.org/whl/cpu -e python/
 pip install --no-deps -e .
 ```
 
+The agentic long-context TPU7x commands in [TPU7x deployment measured with SemiAnalysis InferenceX](#tpu7x-deployment-measured-with-semianalysis-inferencex) need a different SGLang-TorchTPU branch.
+
 </Accordion>
 
 <Accordion title="Install and prepare Ascend NPUs">
@@ -242,6 +244,694 @@ python -m sglang.launch_server \
 </Tab>
 </Tabs>
 
+### TPU7x deployment measured with SemiAnalysis InferenceX
+
+<Note>
+**These commands need an SGLang-TorchTPU branch that is not merged yet.** They run on the branch [`tpu/glm-flash-agentx-cc-recipes`](https://github.com/sgl-project/sglang-torchtpu/tree/tpu/glm-flash-agentx-cc-recipes) ([sglang-torchtpu #2251](https://github.com/sgl-project/sglang-torchtpu/pull/2251)), not on SGLang-TorchTPU `main`, which the install steps above build. Twelve of their environment variables, listed below, turn on kernels and scheduling features that only that branch has. They are the settings used for the InferenceX submission, including many experimental environment variables and flags.
+</Note>
+
+FP8 checkpoint with MTP on one Google Cloud TPU7x host (2x2x1: 4 chips, 8 TensorCores, `--tp-size 8`) with [SGLang-TorchTPU](https://github.com/sgl-project/sglang-torchtpu), measured in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) on the AgentX coding-agent traces at concurrency 1–32, one 1-hour window per concurrency. Each concurrency has its own command and runs one engine with no router. The InferenceX run is not public, so it has no link here. The explorer above is generated from public InferenceX data only, which is why TPU7x is listed in this hand-written section.
+
+- **Container image.** `<public sglang-torchtpu image: TBD>`. The InferenceX run used an image built from commit [`485834c692`](https://github.com/sgl-project/sglang-torchtpu/commit/485834c6927d5be9ca1f85b2163fc37a6a9fdbdd) of that branch, with libtpu 0.0.50.
+- **Checkpoint.** `zai-org/GLM-5.3-Flash` at revision `46a050bec13002ad29ee795c16e61cf4fa3c4a9c`. The run loaded it from a local snapshot; the commands name the Hugging Face repository in `--model-path` and `--speculative-draft-model-path`, since the MTP layer is part of the checkpoint.
+- **Host.** 960 GiB of RAM. The HiCache host tier (raiden, `write_through`) is `--hicache-ratio` times the device KV pool per rank: 2x at concurrency 1 and 4, 1.5x at 8, 1.7x at 16, and 1.2x at 32.
+- **Draft length.** Concurrency 4, 16 and 32 draft 3 tokens per step (`--speculative-num-steps 3`). Concurrency 1 and 8 launch with 7 steps and set `SGLANG_TPU_SPEC_STEPS_BY_RUNNING=1:7,2:3`, which drafts 7 tokens while one request runs and 3 tokens once two or more run.
+- **Cache split.** `SGLANG_TPU_DSA_MLA_KV_SHARDS` splits the MLA latent cache by 2 at concurrency 8 and 16 and by 8 at concurrency 32, where `SGLANG_TPU_DSA_INDEX_KV_SHARD=1` also splits the DSA indexer's key cache. Concurrency 32 also adds `--xla_tpu_enable_sparse_core_collective_offload_all_gather=false` to `LIBTPU_INIT_ARGS`, because the split cache gives wrong results with the SparseCore-offloaded all-gather. It also takes no KDA checkpoints during decode (`--mamba-track-interval 1048576`) and admits waiting prefills at every step (`--prefill-decode-interval 0`).
+- **Branch-only settings.** `SGLANG_TPU_DSA_INDEX_KV_SHARD`, `SGLANG_TPU_DSA_KV_SHARD_RAGGED_BLOCK`, `SGLANG_TPU_DSA_MLA_KV_SHARDS`, `SGLANG_TPU_DSA_MLA_KV_SHARD_BF16_MERGE`, `SGLANG_TPU_DSA_OWNED_ROWS_KERNEL`, `SGLANG_TPU_ENABLE_MOE_PREQUANT_DISPATCH`, `SGLANG_TPU_ENABLE_MOE_RING_KERNEL`, `SGLANG_TPU_FUSED_MHC_INPUT_SCATTERED`, `SGLANG_TPU_HICACHE_STATE_RATIO`, `SGLANG_TPU_ROUTER_TOPK_KERNEL_PREFILL`, `SGLANG_TPU_SPEC_STEPS_BY_RUNNING` and `SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS` have no effect on SGLang-TorchTPU `main`.
+- **Synthetic acceptance.** For speculative AgentX throughput points, the InferenceX driver adds the variables in each tab's second block: every MTP step accepts InferenceX's golden acceptance length for its draft length (3.00 for 3 draft tokens, 3.93 for 7), whether or not the target model agrees. `SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS` gives each draft length its own value when the draft length changes with the number of running requests. The output is then not the target model's, so leave these variables out when serving real traffic. Real speed depends on your workload's acceptance.
+- **Accuracy.** GSM8K strict-match accuracy is 0.9757 and 0.9735 in the run's two attempts (1,319 questions, InferenceX's lm-eval harness), served with the concurrency 32 command and real MTP verification, without the synthetic-acceptance variables.
+- **Startup.** The first start compiles every batch size in `--tpu-compile-bs` and every prefill size in `--tpu-compile-tokens`. The compile caches live under `/root/.cache/glm53flash/c<N>/`, one directory per concurrency, so later starts reuse them.
+- **GKE.** On a GKE TPU pod, unset the slice variables GKE injects so that the host serves alone, as the InferenceX run did: `TPU_WORKER_ID`, `TPU_WORKER_HOSTNAMES`, `TPU_PROCESS_ADDRESSES`, `TORCH_TPU_SLICEBUILDER_ADDRESSES`, `TORCH_TPU_TOPOLOGY`, `TPU_VISIBLE_CHIPS`, `TPU_CHIPS_PER_HOST_BOUNDS` and `TPU_HOST_BOUNDS`.
+
+Measured with the synthetic acceptance above. Throughput counts prompt and completion tokens, cached prompt tokens included, per TPU7x chip.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Concurrency</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Total tok/s per chip</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Output tok/s per chip</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>TTFT p50 / p90 (s)</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>TPOT p50 (ms)</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>E2E latency p90 (s)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>6,445</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>42.1</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>0.31 / 0.82</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>2.18</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>11.7</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px"}}>4</td>
+      <td style={{padding: "9px 12px"}}>9,075</td>
+      <td style={{padding: "9px 12px"}}>63.2</td>
+      <td style={{padding: "9px 12px"}}>0.28 / 1.04</td>
+      <td style={{padding: "9px 12px"}}>2.35</td>
+      <td style={{padding: "9px 12px"}}>10.3</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>8</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>14,943</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>108.4</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>0.28 / 0.96</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>3.12</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>10.3</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px"}}>16</td>
+      <td style={{padding: "9px 12px"}}>26,190</td>
+      <td style={{padding: "9px 12px"}}>169.2</td>
+      <td style={{padding: "9px 12px"}}>0.34 / 2.27</td>
+      <td style={{padding: "9px 12px"}}>4.87</td>
+      <td style={{padding: "9px 12px"}}>14.0</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>32</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>44,190</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>278.9</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>0.48 / 2.27</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>8.41</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>26.9</td>
+    </tr>
+  </tbody>
+</table>
+
+{/* TPU7x commands: begin */}
+
+<Tabs>
+<Tab title="Concurrency 1">
+
+```bash TPU7x TP8 (concurrency 1)
+ENABLE_TPU_TELEMETRY=0 \
+FORCE_SINGLE_HOST=1 \
+HF_HUB_OFFLINE=0 \
+LIBTPU_INIT_ARGS="--xla_tpu_enable_async_collective_fusion=true --xla_tpu_overlap_compute_collective_tc=true --xla_tpu_enable_async_collective_fusion_multiple_steps=true --xla_tpu_enable_latency_hiding_scheduler=true --xla_latency_hiding_scheduler_rerun=10 --xla_tpu_all_gather_collective_matmul_mode=post_spmd_conservative --xla_tpu_reduce_scatter_collective_matmul_mode=post_spmd_conservative --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false --xla_tpu_buffer_assignment_enable_fast_merge_fallback=false" \
+SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
+SGLANG_CACHE_DIR=/root/.cache/glm53flash/c1/sglang \
+SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0 \
+SGLANG_MAMBA_SSM_DTYPE=float32 \
+SGLANG_OPT_FUSE_MHC_POST_PRE=0 \
+SGLANG_OPT_USE_TILELANG_MHC_POST=0 \
+SGLANG_OPT_USE_TILELANG_MHC_PRE=0 \
+SGLANG_PLATFORM=tpu \
+SGLANG_SET_CPU_AFFINITY=1 \
+SGLANG_SPEC_TP_SYNC=rng \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_TPU_DSA_KPOOL_RAW_RING=1 \
+SGLANG_TPU_DSA_KV_SHARD_RAGGED_BLOCK=128 \
+SGLANG_TPU_DSA_OWNED_ROWS_KERNEL=1 \
+SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1 \
+SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL=1 \
+SGLANG_TPU_ENABLE_GLM5_NEXT_FUSED_MHC=1 \
+SGLANG_TPU_ENABLE_MOE_PREQUANT_DISPATCH=1 \
+SGLANG_TPU_ENABLE_MOE_RING_KERNEL=1 \
+SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER=1 \
+SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL=1 \
+SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING=1 \
+SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL=1 \
+SGLANG_TPU_FP8_MOE_FP32_SCALES=1 \
+SGLANG_TPU_FUSED_MHC_INPUT_SCATTERED=1 \
+SGLANG_TPU_FUSED_MOE_PERMUTE_DENSE_THRESHOLD=512 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL=0 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_LEN=1048576 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_ROWS=16 \
+SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM=1 \
+SGLANG_TPU_OVERLAP_PROFILE=1 \
+SGLANG_TPU_PRELOAD_TELEMETRY_STUB=1 \
+SGLANG_TPU_ROUTER_TOPK_KERNEL_PREFILL=1 \
+SGLANG_TPU_SPEC_STEPS_BY_RUNNING=1:7,2:3 \
+SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S=2400 \
+TORCHINDUCTOR_CACHE_DIR=/root/.cache/glm53flash/c1/inductor \
+TORCH_LOGS=+recompiles \
+TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false \
+TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE=glm53flash_c1 \
+TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_LOCAL_BACKUP_TASK=1 \
+TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT=/root/.cache/glm53flash/c1/tier3 \
+TPU_DIAGNOSTIC_HARVESTER_INTERVAL_SEC=86400 \
+TPU_DISABLE_DIAGNOSTIC_COORDINATOR=1 \
+TPU_ENABLE_DIAGNOSTIC_COORDINATOR=0 \
+TPU_ENABLE_TELEMETRY=0 \
+TPU_ENABLE_TELEMETRY_HARVESTING=0 \
+TPU_TELEMETRY_INTERVAL_SEC=86400 \
+TPU_TELEMETRY_INTERVAL_SECONDS=86400 \
+TRANSFORMERS_OFFLINE=0 \
+python3 -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3-Flash \
+  --served-model-name zai-org/GLM-5.3-Flash \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --attention-backend pallas_tpu_mla_sparse \
+  --chunked-prefill-size 4096 \
+  --context-length 1048576 \
+  --device tpu \
+  --disable-shared-experts-fusion \
+  --dtype bfloat16 \
+  --enable-cache-report \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --enable-request-time-stats-logging \
+  --enable-torch-compile \
+  --ep-size 1 \
+  --gc-threshold 50000 100 100 \
+  --grammar-backend none \
+  --hicache-io-backend raiden \
+  --hicache-mem-layout page_first_fused \
+  --hicache-ratio 2 \
+  --hicache-write-policy write_through \
+  --hybrid-cache-checkpoints-level 3 \
+  --kv-cache-dtype fp8_e4m3 \
+  --language-model-only \
+  --mamba-radix-cache-strategy extra_buffer \
+  --max-mamba-cache-size 74 \
+  --max-prefill-tokens 4096 \
+  --max-running-requests 2 \
+  --max-total-tokens 3407872 \
+  --mem-fraction-static 0.9 \
+  --page-size 128 \
+  --prefill-decode-interval 16 \
+  --quantization fp8 \
+  --reasoning-parser glm45 \
+  --scheduler-recv-interval 8 \
+  --speculative-algorithm NEXTN \
+  --speculative-draft-model-path zai-org/GLM-5.3-Flash \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 8 \
+  --speculative-num-steps 7 \
+  --tool-call-parser glm47 \
+  --torch-compile-max-bs 2 \
+  --tp-size 8 \
+  --tpu-compile-bs 1 2 \
+  --tpu-compile-tokens 1024 2048 3072 4096 \
+  --tpu-compile-tracer direct \
+  --use-spmd-compile \
+  --watchdog-timeout 1800 \
+  --weight-loader-drop-cache-after-load \
+  --weight-loader-prefetch-checkpoints
+```
+
+Benchmark only, to reproduce the measurement (synthetic MTP acceptance):
+
+```bash Synthetic acceptance (concurrency 1)
+export SGLANG_SIMULATE_ACC_LEN=3.93
+export SGLANG_SIMULATE_ACC_METHOD=match-expected
+export SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
+export SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS=3:3,7:3.93
+```
+
+</Tab>
+<Tab title="Concurrency 4">
+
+```bash TPU7x TP8 (concurrency 4)
+ENABLE_TPU_TELEMETRY=0 \
+FORCE_SINGLE_HOST=1 \
+HF_HUB_OFFLINE=0 \
+LIBTPU_INIT_ARGS="--xla_tpu_enable_async_collective_fusion=true --xla_tpu_overlap_compute_collective_tc=true --xla_tpu_enable_async_collective_fusion_multiple_steps=true --xla_tpu_enable_latency_hiding_scheduler=true --xla_latency_hiding_scheduler_rerun=10 --xla_tpu_all_gather_collective_matmul_mode=post_spmd_conservative --xla_tpu_reduce_scatter_collective_matmul_mode=post_spmd_conservative --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false --xla_tpu_buffer_assignment_enable_fast_merge_fallback=false" \
+SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
+SGLANG_CACHE_DIR=/root/.cache/glm53flash/c4/sglang \
+SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0 \
+SGLANG_MAMBA_SSM_DTYPE=float32 \
+SGLANG_OPT_FUSE_MHC_POST_PRE=0 \
+SGLANG_OPT_USE_TILELANG_MHC_POST=0 \
+SGLANG_OPT_USE_TILELANG_MHC_PRE=0 \
+SGLANG_PLATFORM=tpu \
+SGLANG_SET_CPU_AFFINITY=1 \
+SGLANG_SPEC_TP_SYNC=rng \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_TPU_DSA_KPOOL_RAW_RING=1 \
+SGLANG_TPU_DSA_KV_SHARD_RAGGED_BLOCK=128 \
+SGLANG_TPU_DSA_OWNED_ROWS_KERNEL=1 \
+SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1 \
+SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL=1 \
+SGLANG_TPU_ENABLE_GLM5_NEXT_FUSED_MHC=1 \
+SGLANG_TPU_ENABLE_MOE_PREQUANT_DISPATCH=1 \
+SGLANG_TPU_ENABLE_MOE_RING_KERNEL=1 \
+SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER=1 \
+SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL=1 \
+SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING=1 \
+SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL=1 \
+SGLANG_TPU_FP8_MOE_FP32_SCALES=1 \
+SGLANG_TPU_FUSED_MHC_INPUT_SCATTERED=1 \
+SGLANG_TPU_FUSED_MOE_PERMUTE_DENSE_THRESHOLD=512 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL=0 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_LEN=1048576 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_ROWS=32 \
+SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM=1 \
+SGLANG_TPU_OVERLAP_PROFILE=1 \
+SGLANG_TPU_PRELOAD_TELEMETRY_STUB=1 \
+SGLANG_TPU_ROUTER_TOPK_KERNEL_PREFILL=1 \
+SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S=2400 \
+TORCHINDUCTOR_CACHE_DIR=/root/.cache/glm53flash/c4/inductor \
+TORCH_LOGS=+recompiles \
+TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false \
+TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE=glm53flash_c4 \
+TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_LOCAL_BACKUP_TASK=1 \
+TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT=/root/.cache/glm53flash/c4/tier3 \
+TPU_DIAGNOSTIC_HARVESTER_INTERVAL_SEC=86400 \
+TPU_DISABLE_DIAGNOSTIC_COORDINATOR=1 \
+TPU_ENABLE_DIAGNOSTIC_COORDINATOR=0 \
+TPU_ENABLE_TELEMETRY=0 \
+TPU_ENABLE_TELEMETRY_HARVESTING=0 \
+TPU_TELEMETRY_INTERVAL_SEC=86400 \
+TPU_TELEMETRY_INTERVAL_SECONDS=86400 \
+TRANSFORMERS_OFFLINE=0 \
+python3 -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3-Flash \
+  --served-model-name zai-org/GLM-5.3-Flash \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --attention-backend pallas_tpu_mla_sparse \
+  --chunked-prefill-size 4096 \
+  --context-length 1048576 \
+  --device tpu \
+  --disable-shared-experts-fusion \
+  --dtype bfloat16 \
+  --enable-cache-report \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --enable-request-time-stats-logging \
+  --enable-torch-compile \
+  --ep-size 1 \
+  --gc-threshold 50000 100 100 \
+  --grammar-backend none \
+  --hicache-io-backend raiden \
+  --hicache-mem-layout page_first_fused \
+  --hicache-ratio 2 \
+  --hicache-write-policy write_through \
+  --hybrid-cache-checkpoints-level 3 \
+  --kv-cache-dtype fp8_e4m3 \
+  --language-model-only \
+  --mamba-radix-cache-strategy extra_buffer \
+  --max-mamba-cache-size 384 \
+  --max-prefill-tokens 4096 \
+  --max-running-requests 4 \
+  --max-total-tokens 3407872 \
+  --mem-fraction-static 0.9 \
+  --page-size 128 \
+  --prefill-decode-interval 16 \
+  --quantization fp8 \
+  --reasoning-parser glm45 \
+  --scheduler-recv-interval 8 \
+  --speculative-algorithm NEXTN \
+  --speculative-draft-model-path zai-org/GLM-5.3-Flash \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --speculative-num-steps 3 \
+  --tool-call-parser glm47 \
+  --torch-compile-max-bs 4 \
+  --tp-size 8 \
+  --tpu-compile-bs 1 2 3 4 \
+  --tpu-compile-tokens 1024 2048 3072 4096 \
+  --tpu-compile-tracer direct \
+  --watchdog-timeout 1800 \
+  --weight-loader-drop-cache-after-load \
+  --weight-loader-prefetch-checkpoints
+```
+
+Benchmark only, to reproduce the measurement (synthetic MTP acceptance):
+
+```bash Synthetic acceptance (concurrency 4)
+export SGLANG_SIMULATE_ACC_LEN=3
+export SGLANG_SIMULATE_ACC_METHOD=match-expected
+export SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
+```
+
+</Tab>
+<Tab title="Concurrency 8">
+
+```bash TPU7x TP8 (concurrency 8)
+ENABLE_TPU_TELEMETRY=0 \
+FORCE_SINGLE_HOST=1 \
+HF_HUB_OFFLINE=0 \
+LIBTPU_INIT_ARGS="--xla_tpu_enable_async_collective_fusion=true --xla_tpu_overlap_compute_collective_tc=true --xla_tpu_enable_async_collective_fusion_multiple_steps=true --xla_tpu_enable_latency_hiding_scheduler=true --xla_latency_hiding_scheduler_rerun=10 --xla_tpu_all_gather_collective_matmul_mode=post_spmd_conservative --xla_tpu_reduce_scatter_collective_matmul_mode=post_spmd_conservative --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false --xla_tpu_buffer_assignment_enable_fast_merge_fallback=false" \
+SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
+SGLANG_CACHE_DIR=/root/.cache/glm53flash/c8/sglang \
+SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0 \
+SGLANG_MAMBA_SSM_DTYPE=float32 \
+SGLANG_OPT_FUSE_MHC_POST_PRE=0 \
+SGLANG_OPT_USE_TILELANG_MHC_POST=0 \
+SGLANG_OPT_USE_TILELANG_MHC_PRE=0 \
+SGLANG_PLATFORM=tpu \
+SGLANG_SET_CPU_AFFINITY=1 \
+SGLANG_SPEC_TP_SYNC=rng \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_TPU_DSA_KPOOL_RAW_RING=1 \
+SGLANG_TPU_DSA_KV_SHARD_RAGGED_BLOCK=128 \
+SGLANG_TPU_DSA_MLA_KV_SHARDS=2 \
+SGLANG_TPU_DSA_OWNED_ROWS_KERNEL=1 \
+SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT=1 \
+SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1 \
+SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL=1 \
+SGLANG_TPU_ENABLE_GLM5_NEXT_FUSED_MHC=1 \
+SGLANG_TPU_ENABLE_MOE_PREQUANT_DISPATCH=1 \
+SGLANG_TPU_ENABLE_MOE_RING_KERNEL=1 \
+SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER=1 \
+SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL=1 \
+SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING=1 \
+SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL=1 \
+SGLANG_TPU_FP8_MOE_FP32_SCALES=1 \
+SGLANG_TPU_FUSED_MHC_INPUT_SCATTERED=1 \
+SGLANG_TPU_FUSED_MOE_PERMUTE_DENSE_THRESHOLD=512 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL=0 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_LEN=1048576 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_ROWS=32 \
+SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM=1 \
+SGLANG_TPU_OVERLAP_PROFILE=1 \
+SGLANG_TPU_PRELOAD_TELEMETRY_STUB=1 \
+SGLANG_TPU_ROUTER_TOPK_KERNEL_PREFILL=1 \
+SGLANG_TPU_SPEC_STEPS_BY_RUNNING=1:7,2:3 \
+SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S=2400 \
+TORCHINDUCTOR_CACHE_DIR=/root/.cache/glm53flash/c8/inductor \
+TORCH_LOGS=+recompiles \
+TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false \
+TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE=glm53flash_c8 \
+TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_LOCAL_BACKUP_TASK=1 \
+TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT=/root/.cache/glm53flash/c8/tier3 \
+TPU_DIAGNOSTIC_HARVESTER_INTERVAL_SEC=86400 \
+TPU_DISABLE_DIAGNOSTIC_COORDINATOR=1 \
+TPU_ENABLE_DIAGNOSTIC_COORDINATOR=0 \
+TPU_ENABLE_TELEMETRY=0 \
+TPU_ENABLE_TELEMETRY_HARVESTING=0 \
+TPU_TELEMETRY_INTERVAL_SEC=86400 \
+TPU_TELEMETRY_INTERVAL_SECONDS=86400 \
+TRANSFORMERS_OFFLINE=0 \
+python3 -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3-Flash \
+  --served-model-name zai-org/GLM-5.3-Flash \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --attention-backend pallas_tpu_mla_sparse \
+  --chunked-prefill-size 4096 \
+  --context-length 1048576 \
+  --device tpu \
+  --disable-shared-experts-fusion \
+  --dtype bfloat16 \
+  --enable-attn-tp-input-scattered \
+  --enable-cache-report \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --enable-request-time-stats-logging \
+  --enable-torch-compile \
+  --ep-size 1 \
+  --gc-threshold 50000 100 100 \
+  --grammar-backend none \
+  --hicache-io-backend raiden \
+  --hicache-mem-layout page_first_fused \
+  --hicache-ratio 1.5 \
+  --hicache-write-policy write_through \
+  --hybrid-cache-checkpoints-level 3 \
+  --kv-cache-dtype fp8_e4m3 \
+  --language-model-only \
+  --mamba-radix-cache-strategy extra_buffer \
+  --max-mamba-cache-size 800 \
+  --max-prefill-tokens 4096 \
+  --max-running-requests 8 \
+  --max-total-tokens 9437184 \
+  --mem-fraction-static 0.9 \
+  --page-size 128 \
+  --prefill-decode-interval 16 \
+  --quantization fp8 \
+  --reasoning-parser glm45 \
+  --scheduler-recv-interval 8 \
+  --speculative-algorithm NEXTN \
+  --speculative-draft-model-path zai-org/GLM-5.3-Flash \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 8 \
+  --speculative-num-steps 7 \
+  --tool-call-parser glm47 \
+  --torch-compile-max-bs 8 \
+  --tp-size 8 \
+  --tpu-compile-bs 1 2 3 4 5 6 7 8 \
+  --tpu-compile-tokens 1024 2048 3072 4096 \
+  --tpu-compile-tracer direct \
+  --watchdog-timeout 1800 \
+  --weight-loader-drop-cache-after-load \
+  --weight-loader-prefetch-checkpoints
+```
+
+Benchmark only, to reproduce the measurement (synthetic MTP acceptance):
+
+```bash Synthetic acceptance (concurrency 8)
+export SGLANG_SIMULATE_ACC_LEN=3.93
+export SGLANG_SIMULATE_ACC_METHOD=match-expected
+export SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
+export SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS=3:3,7:3.93
+```
+
+</Tab>
+<Tab title="Concurrency 16">
+
+```bash TPU7x TP8 (concurrency 16)
+ENABLE_TPU_TELEMETRY=0 \
+FORCE_SINGLE_HOST=1 \
+HF_HUB_OFFLINE=0 \
+LIBTPU_INIT_ARGS="--xla_tpu_enable_async_collective_fusion=true --xla_tpu_overlap_compute_collective_tc=true --xla_tpu_enable_async_collective_fusion_multiple_steps=true --xla_tpu_enable_latency_hiding_scheduler=true --xla_latency_hiding_scheduler_rerun=10 --xla_tpu_all_gather_collective_matmul_mode=post_spmd_conservative --xla_tpu_reduce_scatter_collective_matmul_mode=post_spmd_conservative --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false --xla_tpu_buffer_assignment_enable_fast_merge_fallback=false" \
+SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
+SGLANG_CACHE_DIR=/root/.cache/glm53flash/c16/sglang \
+SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0 \
+SGLANG_MAMBA_SSM_DTYPE=float32 \
+SGLANG_OPT_FUSE_MHC_POST_PRE=0 \
+SGLANG_OPT_USE_TILELANG_MHC_POST=0 \
+SGLANG_OPT_USE_TILELANG_MHC_PRE=0 \
+SGLANG_PLATFORM=tpu \
+SGLANG_SET_CPU_AFFINITY=1 \
+SGLANG_SPEC_TP_SYNC=rng \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_TPU_DSA_KPOOL_RAW_RING=1 \
+SGLANG_TPU_DSA_KV_SHARD_RAGGED_BLOCK=128 \
+SGLANG_TPU_DSA_MLA_KV_SHARDS=2 \
+SGLANG_TPU_DSA_MLA_KV_SHARD_BF16_MERGE=1 \
+SGLANG_TPU_DSA_OWNED_ROWS_KERNEL=1 \
+SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT=1 \
+SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1 \
+SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL=1 \
+SGLANG_TPU_ENABLE_GLM5_NEXT_FUSED_MHC=1 \
+SGLANG_TPU_ENABLE_MOE_PREQUANT_DISPATCH=1 \
+SGLANG_TPU_ENABLE_MOE_RING_KERNEL=1 \
+SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER=1 \
+SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL=1 \
+SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING=1 \
+SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL=1 \
+SGLANG_TPU_FP8_MOE_FP32_SCALES=1 \
+SGLANG_TPU_FUSED_MHC_INPUT_SCATTERED=1 \
+SGLANG_TPU_FUSED_MOE_PERMUTE_DENSE_THRESHOLD=512 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL=0 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_LEN=1048576 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_ROWS=64 \
+SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM=1 \
+SGLANG_TPU_HICACHE_STATE_RATIO=1.429 \
+SGLANG_TPU_OVERLAP_PROFILE=1 \
+SGLANG_TPU_PRELOAD_TELEMETRY_STUB=1 \
+SGLANG_TPU_ROUTER_TOPK_KERNEL_PREFILL=1 \
+SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S=2400 \
+TORCHINDUCTOR_CACHE_DIR=/root/.cache/glm53flash/c16/inductor \
+TORCH_LOGS=+recompiles \
+TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false \
+TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE=glm53flash_c16 \
+TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_LOCAL_BACKUP_TASK=1 \
+TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT=/root/.cache/glm53flash/c16/tier3 \
+TPU_DIAGNOSTIC_HARVESTER_INTERVAL_SEC=86400 \
+TPU_DISABLE_DIAGNOSTIC_COORDINATOR=1 \
+TPU_ENABLE_DIAGNOSTIC_COORDINATOR=0 \
+TPU_ENABLE_TELEMETRY=0 \
+TPU_ENABLE_TELEMETRY_HARVESTING=0 \
+TPU_TELEMETRY_INTERVAL_SEC=86400 \
+TPU_TELEMETRY_INTERVAL_SECONDS=86400 \
+TRANSFORMERS_OFFLINE=0 \
+python3 -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3-Flash \
+  --served-model-name zai-org/GLM-5.3-Flash \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --attention-backend pallas_tpu_mla_sparse \
+  --chunked-prefill-size 4096 \
+  --context-length 1048576 \
+  --device tpu \
+  --disable-shared-experts-fusion \
+  --dtype bfloat16 \
+  --enable-attn-tp-input-scattered \
+  --enable-cache-report \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --enable-request-time-stats-logging \
+  --enable-torch-compile \
+  --ep-size 1 \
+  --gc-threshold 50000 100 100 \
+  --grammar-backend none \
+  --hicache-io-backend raiden \
+  --hicache-mem-layout page_first_fused \
+  --hicache-ratio 1.7 \
+  --hicache-write-policy write_through \
+  --hybrid-cache-checkpoints-level 3 \
+  --kv-cache-dtype fp8_e4m3 \
+  --language-model-only \
+  --mamba-radix-cache-strategy extra_buffer \
+  --max-mamba-cache-size 1400 \
+  --max-prefill-tokens 4096 \
+  --max-running-requests 16 \
+  --max-total-tokens 9437184 \
+  --mem-fraction-static 0.9 \
+  --page-size 128 \
+  --prefill-decode-interval 16 \
+  --quantization fp8 \
+  --reasoning-parser glm45 \
+  --scheduler-recv-interval 8 \
+  --speculative-algorithm NEXTN \
+  --speculative-draft-model-path zai-org/GLM-5.3-Flash \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --speculative-num-steps 3 \
+  --tool-call-parser glm47 \
+  --torch-compile-max-bs 16 \
+  --tp-size 8 \
+  --tpu-compile-bs 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 \
+  --tpu-compile-tokens 1024 2048 3072 4096 \
+  --tpu-compile-tracer direct \
+  --watchdog-timeout 1800 \
+  --weight-loader-drop-cache-after-load \
+  --weight-loader-prefetch-checkpoints
+```
+
+Benchmark only, to reproduce the measurement (synthetic MTP acceptance):
+
+```bash Synthetic acceptance (concurrency 16)
+export SGLANG_SIMULATE_ACC_LEN=3
+export SGLANG_SIMULATE_ACC_METHOD=match-expected
+export SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
+```
+
+</Tab>
+<Tab title="Concurrency 32">
+
+```bash TPU7x TP8 (concurrency 32)
+ENABLE_TPU_TELEMETRY=0 \
+FORCE_SINGLE_HOST=1 \
+HF_HUB_OFFLINE=0 \
+LIBTPU_INIT_ARGS="--xla_tpu_enable_async_collective_fusion=true --xla_tpu_overlap_compute_collective_tc=true --xla_tpu_enable_async_collective_fusion_multiple_steps=true --xla_tpu_enable_latency_hiding_scheduler=true --xla_latency_hiding_scheduler_rerun=10 --xla_tpu_all_gather_collective_matmul_mode=post_spmd_conservative --xla_tpu_reduce_scatter_collective_matmul_mode=post_spmd_conservative --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false --xla_tpu_buffer_assignment_enable_fast_merge_fallback=false --xla_tpu_enable_sparse_core_collective_offload_all_gather=false" \
+SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
+SGLANG_CACHE_DIR=/root/.cache/glm53flash/c32/sglang \
+SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0 \
+SGLANG_MAMBA_SSM_DTYPE=float32 \
+SGLANG_OPT_FUSE_MHC_POST_PRE=0 \
+SGLANG_OPT_USE_TILELANG_MHC_POST=0 \
+SGLANG_OPT_USE_TILELANG_MHC_PRE=0 \
+SGLANG_PLATFORM=tpu \
+SGLANG_SET_CPU_AFFINITY=1 \
+SGLANG_SPEC_TP_SYNC=rng \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_TPU_DSA_INDEX_KV_SHARD=1 \
+SGLANG_TPU_DSA_KPOOL_RAW_RING=1 \
+SGLANG_TPU_DSA_KV_SHARD_RAGGED_BLOCK=128 \
+SGLANG_TPU_DSA_MLA_KV_SHARDS=8 \
+SGLANG_TPU_DSA_MLA_KV_SHARD_BF16_MERGE=1 \
+SGLANG_TPU_DSA_OWNED_ROWS_KERNEL=1 \
+SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT=1 \
+SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1 \
+SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL=1 \
+SGLANG_TPU_ENABLE_GLM5_NEXT_FUSED_MHC=1 \
+SGLANG_TPU_ENABLE_MOE_PREQUANT_DISPATCH=1 \
+SGLANG_TPU_ENABLE_MOE_RING_KERNEL=1 \
+SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER=1 \
+SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL=1 \
+SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING=1 \
+SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL=1 \
+SGLANG_TPU_FP8_MOE_FP32_SCALES=1 \
+SGLANG_TPU_FUSED_MHC_INPUT_SCATTERED=1 \
+SGLANG_TPU_FUSED_MOE_PERMUTE_DENSE_THRESHOLD=512 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL=0 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_LEN=1048576 \
+SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_ROWS=64 \
+SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM=1 \
+SGLANG_TPU_HICACHE_STATE_RATIO=2.5 \
+SGLANG_TPU_OVERLAP_PROFILE=1 \
+SGLANG_TPU_PRELOAD_TELEMETRY_STUB=1 \
+SGLANG_TPU_ROUTER_TOPK_KERNEL_PREFILL=1 \
+SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S=2400 \
+TORCHINDUCTOR_CACHE_DIR=/root/.cache/glm53flash/c32/inductor \
+TORCH_LOGS=+recompiles \
+TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false \
+TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE=glm53flash_c32 \
+TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_LOCAL_BACKUP_TASK=1 \
+TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT=/root/.cache/glm53flash/c32/tier3 \
+TPU_DIAGNOSTIC_HARVESTER_INTERVAL_SEC=86400 \
+TPU_DISABLE_DIAGNOSTIC_COORDINATOR=1 \
+TPU_ENABLE_DIAGNOSTIC_COORDINATOR=0 \
+TPU_ENABLE_TELEMETRY=0 \
+TPU_ENABLE_TELEMETRY_HARVESTING=0 \
+TPU_TELEMETRY_INTERVAL_SEC=86400 \
+TPU_TELEMETRY_INTERVAL_SECONDS=86400 \
+TRANSFORMERS_OFFLINE=0 \
+python3 -m sglang.launch_server \
+  --model-path zai-org/GLM-5.3-Flash \
+  --served-model-name zai-org/GLM-5.3-Flash \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --attention-backend pallas_tpu_mla_sparse \
+  --chunked-prefill-size 4096 \
+  --context-length 1048576 \
+  --device tpu \
+  --disable-shared-experts-fusion \
+  --dtype bfloat16 \
+  --enable-attn-tp-input-scattered \
+  --enable-cache-report \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --enable-request-time-stats-logging \
+  --enable-torch-compile \
+  --ep-size 1 \
+  --gc-threshold 50000 100 100 \
+  --grammar-backend none \
+  --hicache-io-backend raiden \
+  --hicache-mem-layout page_first_fused \
+  --hicache-ratio 1.2 \
+  --hicache-write-policy write_through \
+  --hybrid-cache-checkpoints-level 3 \
+  --kv-cache-dtype fp8_e4m3 \
+  --language-model-only \
+  --mamba-radix-cache-strategy extra_buffer \
+  --mamba-track-interval 1048576 \
+  --max-mamba-cache-size 1200 \
+  --max-prefill-tokens 4096 \
+  --max-running-requests 32 \
+  --max-total-tokens 14155776 \
+  --mem-fraction-static 0.9 \
+  --page-size 128 \
+  --prefill-decode-interval 0 \
+  --quantization fp8 \
+  --reasoning-parser glm45 \
+  --scheduler-recv-interval 8 \
+  --speculative-algorithm NEXTN \
+  --speculative-draft-model-path zai-org/GLM-5.3-Flash \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --speculative-num-steps 3 \
+  --tool-call-parser glm47 \
+  --torch-compile-max-bs 32 \
+  --tp-size 8 \
+  --tpu-compile-bs 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 24 28 32 \
+  --tpu-compile-tokens 1024 2048 3072 4096 \
+  --tpu-compile-tracer direct \
+  --watchdog-timeout 1800 \
+  --weight-loader-drop-cache-after-load \
+  --weight-loader-prefetch-checkpoints
+```
+
+Benchmark only, to reproduce the measurement (synthetic MTP acceptance):
+
+```bash Synthetic acceptance (concurrency 32)
+export SGLANG_SIMULATE_ACC_LEN=3
+export SGLANG_SIMULATE_ACC_METHOD=match-expected
+export SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
+```
+
+</Tab>
+</Tabs>
+
+{/* TPU7x commands: end */}
+
 ## 1. Model introduction
 
 GLM-5.3-Flash is a natively multimodal Mixture-of-Experts model built around a hybrid attention architecture — 320B total parameters with 18B active. Its 45 text layers combine MLA attention, DSA sparse attention, and KDA linear attention, and a 24-layer vision encoder handles image and video input. The checkpoint uses 288 routed experts with 8 active experts per token and includes a native MTP draft layer for speculative decoding. See the [GLM-5.3-Flash blog](https://z.ai/blog/glm-5.3-flash) and the [GLM-5 technical report](https://arxiv.org/abs/2602.15763) for training details.
@@ -303,7 +993,7 @@ Neither algorithm runs with DP-Attention; the card disables the affected chips a
 
 ### Serve on TPU7x
 
-The TPU7x recipe serves the language model with DeepSeek Sparse Attention on the Pallas sparse MLA kernels and MTP 3/1/4 on the experimental chain speculative worker (`SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1`). On TPU7x, 3/1/4 decodes faster than 5/1/6 at the same accept length, because each extra draft row widens the target verify. It is sized for one request with 8K input and 1K output: `--context-length 10240`, `--max-running-requests 1`, and a 20,480-token KV pool. Raise `--context-length`, `--max-total-tokens`, `--max-running-requests` and `--max-mamba-cache-size` together for longer or concurrent requests; those settings are outside the verified command. The first start compiles every decode and prefill shape listed in `--tpu-compile-bs` and `--tpu-compile-tokens`, so it takes longer than later starts that reuse the compilation cache.
+The TPU7x recipe serves the language model with DeepSeek Sparse Attention on the Pallas sparse MLA kernels and MTP 3/1/4 on the experimental chain speculative worker (`SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1`). On TPU7x, 3/1/4 decodes faster than 5/1/6 at the same accept length, because each extra draft row widens the target verify. It is sized for one request with 8K input and 1K output: `--context-length 10240`, `--max-running-requests 1`, and a 20,480-token KV pool. Raise `--context-length`, `--max-total-tokens`, `--max-running-requests` and `--max-mamba-cache-size` together for longer or concurrent requests; those settings are outside the verified command. The first start compiles every decode and prefill shape listed in `--tpu-compile-bs` and `--tpu-compile-tokens`, so it takes longer than later starts that reuse the compilation cache. For agentic long-context traffic at concurrency 1–32 with HiCache, see [TPU7x deployment measured with SemiAnalysis InferenceX](#tpu7x-deployment-measured-with-semianalysis-inferencex).
 
 ### Size both memory pools
 
