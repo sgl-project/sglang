@@ -5,10 +5,12 @@ One co-walk of this tree with a native mirror of the KV cache tree (kept in
 sync through ``UnifiedTreeCore.structure_observer``) gives every waiting
 request's cache hit, comparing each shared prefix once, not once per request.
 
-Scope: a page_size 1, FULL-attention cache on the Python tree core, with any of
-its tiers -- device, a HiCache host tier, and L3 storage (a HiCache storage
-backend or a cache linker) -- and requests without a cache namespace; checked in
-``attach_cache`` (once) and ``walkable`` (each pass). Outside it peek-lpm is lpm.
+Scope: a page_size 1, FULL-attention cache on the Python tree core -- device
+(L1) and a HiCache host tier (L2), which is also where a HiCache storage
+backend's prefetches land -- and requests without a cache namespace; checked in
+``attach_cache`` (once) and ``walkable`` (each pass). A cache linker that probes
+the store per match (direct L3) makes a pass lpm's. Outside the scope peek-lpm
+is lpm.
 
 Needs the optional ``peek-kv`` package: ``pip install "sglang[peek]"``.
 
@@ -19,7 +21,7 @@ from __future__ import annotations
 
 import logging
 from array import array
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
 from sglang.srt.environ import envs
 
@@ -116,18 +118,18 @@ class PendingQueueTree:
     # The walk equals per-request matching only where the mirror models the
     # cache exactly. Checked:
     #   once (attach_cache): UnifiedRadixCache on the Python UnifiedTreeCore,
-    #     page_size 1, FULL attention only, no EAGLE, no session cache. Any
-    #     tier is in scope: device, HiCache host, and L3 storage. Otherwise
-    #     peek-lpm is lpm.
-    #   each pass (walkable): mirror intact, SGLANG_RADIX_FORCE_MISS off, and
-    #     no waiting request with extra_key,
+    #     page_size 1, FULL attention only, no EAGLE, no session cache.
+    #     Otherwise peek-lpm is lpm.
+    #   each pass (walkable): mirror intact, no cache linker probing the store
+    #     per match (one can attach at runtime), SGLANG_RADIX_FORCE_MISS off,
+    #     and no waiting request with extra_key,
     #     cache_salt, positional overrides or dLLM. Otherwise the pass is
     #     lpm's, cutoff included.
 
     def attach_cache(self, tree_cache: BasePrefixCache) -> Optional[str]:
         """Start mirroring ``tree_cache``. Returns why it is outside the walk's
-        scope, or None. Every tier is in scope: device, HiCache host, and L3
-        storage."""
+        scope, or None. Device and a HiCache host tier are in scope, with or
+        without a storage backend behind the host tier."""
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
         from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
             UnifiedTreeCore,
@@ -153,12 +155,11 @@ class PendingQueueTree:
         # a node stays in the tree while resident on device *or* host (dropped,
         # via on_remove, only once dead), so the co-walk's shared-prefix length
         # equals matching's device_prefix_len + host_hit_length -- lpm's
-        # num_matched_prefix_tokens. L3 storage is in scope too. A HiCache
-        # storage prefetch lands as host nodes (insert_host -> on_add), and
-        # ranking's match never reads storage directly, so the walk still equals
-        # matching. A cache linker that probes per match (load_mode other than
-        # prefetch) extends a request's hit past the tree; the policy probes it
-        # once per request, as lpm does, and ranks by the larger of the two.
+        # num_matched_prefix_tokens. A HiCache storage backend does not change
+        # that: its prefetches land as host nodes (insert_host -> on_add), and
+        # ranking's match never reads storage directly. A cache linker that
+        # probes the store per match extends a request's hit past the tree, so
+        # walkable makes such passes lpm's.
         if tree_cache.enable_session_radix_cache:
             return "session radix cache"
         if core.structure_observer is not None:
@@ -184,7 +185,11 @@ class PendingQueueTree:
                     broken,
                 )
             return False
-        return not (self._unwalkable or envs.SGLANG_RADIX_FORCE_MISS.get())
+        return not (
+            self._unwalkable
+            or self._tree_cache.probes_external_store()
+            or envs.SGLANG_RADIX_FORCE_MISS.get()
+        )
 
     def resident_hits(self, waiting_queue: List[Req]) -> Optional[List[int]]:
         """Each request's resident prefix length, in queue order, from one
@@ -198,21 +203,36 @@ class PendingQueueTree:
             return None
         return self.walk(waiting_queue)
 
-    def device_prefix_len(self, req: Req, limit: int) -> int:
-        """``req``'s device-resident prefix, up to ``limit`` tokens: matching's
-        ``device_prefix_len`` (lpm's in-batch check reads it), which the walk's
-        hit does not separate from host hits. Read-only: unlike a match it
-        neither splits nor touches nodes. Device residency is prefix-closed (a
-        node loses its device copy only after its children), so it stops at the
-        first node not on device."""
+    def device_prefix_reader(self, limit: int) -> Callable[[Req], int]:
+        """A reader of each request's device-resident prefix, up to ``limit``
+        tokens, for one pass: matching's ``device_prefix_len``, which lpm's
+        in-batch check reads and the walk's hit does not separate from host
+        hits. Requests sharing their first ``limit`` tokens share the answer,
+        so the cache tree is walked once per distinct head. Use it within one
+        pass only: moving a prefix between device and host leaves the tree's
+        structure, and so the mirror's version, unchanged."""
+        memo: Dict[Any, int] = {}
+
+        def read(req: Req) -> int:
+            head = req.origin_input_ids[:limit]
+            if len(head) < limit:
+                head = head + req.output_ids[: limit - len(head)]
+            key = head.tobytes() if isinstance(head, array) else tuple(head)
+            found = memo.get(key)
+            if found is None:
+                found = memo[key] = self._device_prefix_len(req, head)
+            return found
+
+        return read
+
+    def _device_prefix_len(self, req: Req, head) -> int:
+        # Read-only: unlike a match it neither splits nor touches nodes. Device
+        # residency is prefix-closed (a node loses its device copy only after
+        # its children), so the walk stops at the first node not on device.
         from sglang.srt.mem_cache.radix_cache import RadixKey
 
-        core = self._tree_cache.tree_core
-        head = req.origin_input_ids[:limit]
-        if len(head) < limit:
-            head = head + req.output_ids[: limit - len(head)]
         key = RadixKey.from_req(req, head)
-        node, matched = core.root_node, 0
+        node, matched = self._tree_cache.tree_core.root_node, 0
         while matched < len(key):
             child = node.children.get(key.child_key_at(matched, 1))
             if child is None or child.evicted:

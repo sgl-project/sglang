@@ -42,6 +42,25 @@ except Exception:  # pragma: no cover - CPU-only or missing optional deps
     _HAS_KIT = False
 
 
+# Below MM_PAD_SHIFT_VALUE (1,000,000): a larger token reads as a multimodal pad,
+# gives the request a cache salt and makes the pass unwalkable (lpm vs lpm).
+_TOKEN_MAX = 900_000
+
+
+def _count_walks(sp):
+    """Count the pending-tree walks ``sp`` runs, so a parity test can require
+    that its passes actually walked rather than fell back to lpm."""
+    calls = []
+    real = sp.pending_tree.walk
+
+    def walk(queue):
+        calls.append(len(queue))
+        return real(queue)
+
+    sp.pending_tree.walk = walk
+    return calls
+
+
 def _make_req(rid, ids):
     return Req(rid, "", array("q", ids), SamplingParams())
 
@@ -187,14 +206,14 @@ class TestPeekLpmMatchesLpm(CustomTestCase):
     def test_random_queues(self):
         rng = random.Random(0)
         groups = [
-            [rng.randrange(1 << 20) for _ in range(rng.randrange(1, 80))]
+            [rng.randrange(_TOKEN_MAX) for _ in range(rng.randrange(1, 80))]
             for _ in range(6)
         ]
         for _ in range(20):
             cached = [g[: rng.randrange(1, len(g) + 1)] for g in rng.sample(groups, 3)]
             reqs = [
                 rng.choice(groups)
-                + [rng.randrange(1 << 20) for _ in range(rng.randrange(1, 5))]
+                + [rng.randrange(_TOKEN_MAX) for _ in range(rng.randrange(1, 5))]
                 for _ in range(rng.randrange(1, 40))
             ]
             lpm, peek = self._orders(cached, reqs)
@@ -635,50 +654,72 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
         self.assertIsNotNone(sp.pending_tree)
         self.assertTrue(sp.pending_tree.walkable())
 
-    def test_linker_hits_equal_lpm(self):
-        # A cache linker (direct L3) that probes per match extends a request's
-        # hit past the tree. peek-lpm probes it once per request, as lpm does,
-        # and its order and num_matched_prefix_tokens stay equal to lpm's.
+    def test_probing_linker_runs_the_pass_as_lpm(self):
+        # A cache linker that probes the store per match (direct L3) reaches
+        # past the tree, which peek-lpm's L1 + L2 walk does not see: such passes
+        # are lpm's, probes included, and the walk resumes without one. A
+        # device-only cache: the server rejects a linker with HiCache.
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+
+        cache, alloc, pool = build_fixture(self.cfg, tree_core_backend="python")
         shared = self._make_seq(1000, 40)
-        self._ins(shared)
-        self._simulate_backup_tree(self.cache)
-        self.cache.evict(EvictParams(num_tokens=20))  # part of it host-only
+        self._insert(cache, alloc, pool, shared)
         probes = []
 
         def match(key, req, result):
             probes.append(req.rid)
-            # External hits: some requests reach further in L3 than the tree.
-            ext = 0 if int(req.rid[-1]) % 3 else 30
-            return result._replace(host_hit_length=result.host_hit_length + ext)
+            # As the real linker: the store's hit replaces host_hit_length,
+            # counted from the device end.
+            ext = 30 if req.rid in ("r0", "r3") else 0
+            return result._replace(host_hit_length=ext)
 
-        linker = SimpleNamespace(load_mode="layerwise", match=match)
-        peek_sp = _policy("peek-lpm", self.cache)
-        lpm_sp = _policy("lpm", self.cache)
-        self.cache.linker = linker
-        self.addCleanup(setattr, self.cache, "linker", None)
-        self.assertTrue(self.cache.probes_external_store())
+        peek_sp = _policy("peek-lpm", cache)
+        lpm_sp = _policy("lpm", cache)
         self.assertTrue(peek_sp.pending_tree.walkable())
+        cache.linker = SimpleNamespace(load_mode="layerwise", match=match)
+        self.addCleanup(setattr, cache, "linker", None)
+        self.assertFalse(peek_sp.pending_tree.walkable())
         ids = [shared[:30] + self._make_seq(7000 + 100 * i, 40) for i in range(3)] + [
             self._make_seq(9000 + 100 * i, 40) for i in range(3)
         ]
         peek_q = [_make_req(f"r{i}", t) for i, t in enumerate(ids)]
         lpm_q = [_make_req(f"r{i}", t) for i, t in enumerate(ids)]
-        for _ in range(2):  # the first pass probes, the second reuses the hit
-            del probes[:]
-            peek_order = [r.rid for r in peek_sp.calc_priority(list(peek_q))]
-            peek_probes = sorted(probes)
-            del probes[:]
-            lpm_order = [r.rid for r in lpm_sp.calc_priority(list(lpm_q))]
-            self.assertEqual(peek_order, lpm_order)
-            self.assertEqual(
-                [r.num_matched_prefix_tokens for r in peek_q],
-                [r.num_matched_prefix_tokens for r in lpm_q],
-            )
-            self.assertEqual(peek_probes, sorted(probes))
-        # A linker hit counts: r0 (tree + L3) first, and r3 (L3 only) ahead of
-        # the cold requests.
-        self.assertEqual(peek_order[0], "r0")
-        self.assertLess(peek_order.index("r3"), peek_order.index("r4"))
+        peek_order = [r.rid for r in peek_sp.calc_priority(list(peek_q))]
+        peek_probes = sorted(probes)
+        del probes[:]
+        lpm_order = [r.rid for r in lpm_sp.calc_priority(list(lpm_q))]
+        self.assertEqual(peek_order, lpm_order)
+        self.assertEqual(
+            [r.num_matched_prefix_tokens for r in peek_q],
+            [r.num_matched_prefix_tokens for r in lpm_q],
+        )
+        self.assertEqual(peek_probes, sorted(probes))
+        self.assertEqual(peek_order[0], "r0")  # the linker hit counted
+
+        # A linker in prefetch mode does not probe per match: the walk runs.
+        cache.linker = SimpleNamespace(load_mode="prefetch", match=match)
+        self.assertTrue(peek_sp.pending_tree.walkable())
+
+    def test_device_prefix_read_once_per_head(self):
+        # Under a host tier, the in-batch check's device prefix is read with
+        # one tree walk per distinct 33-token head per pass, not per request.
+        groups = [self._make_seq(1000 * (g + 1), 40) for g in range(2)]
+        for p in groups:
+            self._ins(p)
+        sp = _policy("peek-lpm", self.cache)
+        calls = []
+        real = sp.pending_tree._device_prefix_len
+
+        def counting(req, head):
+            calls.append(req.rid)
+            return real(req, head)
+
+        sp.pending_tree._device_prefix_len = counting
+        q = [_make_req(f"r{i}", groups[i % 2] + [5000 + i]) for i in range(10)]
+        sp.calc_priority(q)
+        self.assertEqual(len(calls), 2)
+        sp.calc_priority(q)  # a new pass reads afresh
+        self.assertEqual(len(calls), 4)
 
     def test_order_and_matches_equal_lpm_across_host_eviction(self):
         rng = random.Random(3)
@@ -691,6 +732,7 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
         for p in groups:
             self._ins(p)
 
+        walks = _count_walks(peek_sp)
         saw_host_hit = False
         for step in range(25):
             # Most steps back the tree up to host first, so the eviction demotes
@@ -701,7 +743,8 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
                 self._simulate_backup_tree(self.cache)
             self.cache.evict(EvictParams(num_tokens=rng.randrange(1, 120)))
             ids = [
-                rng.choice(groups)[: rng.randrange(1, 60)] + [rng.randrange(1, 1 << 20)]
+                rng.choice(groups)[: rng.randrange(1, 60)]
+                + [rng.randrange(1, _TOKEN_MAX)]
                 for _ in range(rng.randrange(1, 20))
             ]
             peek_q = [_make_req(f"s{step}r{i}", t) for i, t in enumerate(ids)]
@@ -717,6 +760,7 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
             saw_host_hit = saw_host_hit or any(
                 getattr(r, "host_hit_length", 0) > 0 for r in lpm_q
             )
+        self.assertEqual(len(walks), 25, "a pass fell back to lpm")
         # The run must actually exercise host-resident prefixes, or it would
         # prove nothing beyond the device-only suite.
         self.assertTrue(saw_host_hit, "no host-tier hit was exercised")
@@ -788,6 +832,7 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
         ]
         for p in groups:
             self._insert(cache, alloc, pool, p)
+        walks = _count_walks(peek_sp)
         saw_host = False
         for step in range(60):
             op = rng.random()
@@ -798,7 +843,8 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
             else:
                 self._insert(cache, alloc, pool, rng.choice(groups))
             ids = [
-                rng.choice(groups)[: rng.randrange(1, 40)] + [rng.randrange(1, 1 << 20)]
+                rng.choice(groups)[: rng.randrange(1, 40)]
+                + [rng.randrange(1, _TOKEN_MAX)]
                 for _ in range(rng.randrange(1, 12))
             ]
             peek_q = [_make_req(f"w{step}_{i}", t) for i, t in enumerate(ids)]
@@ -817,6 +863,7 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
                 getattr(r, "host_hit_length", 0) > 0 for r in lpm_q
             )
         self.assertTrue(saw_host, "write-back host tier never exercised")
+        self.assertEqual(len(walks), 60, "a pass fell back to lpm")
 
 
 @unittest.skipUnless(_HAS_KIT, "cache fixture kit not importable")
@@ -836,7 +883,7 @@ class TestPeekLpmWithL3Storage(UnifiedRadixCacheStorageFixtures, CustomTestCase)
 
         kit = self
         storage_dir = kit._make_storage_dir()
-        groups = [kit._make_seq(1000 * (g + 1), 32 + 8 * g) for g in range(3)]
+        groups = [kit._make_seq(1000 * (g + 1), 40 + 8 * g) for g in range(3)]
         for seq in groups:
             kit._l3_produce(storage_dir, seq)
         cons, alloc, rtp = build_fixture(kit.cfg, tree_core_backend="python")
@@ -849,6 +896,12 @@ class TestPeekLpmWithL3Storage(UnifiedRadixCacheStorageFixtures, CustomTestCase)
         self.assertIsNotNone(peek_sp.pending_tree)
         self.assertTrue(peek_sp.pending_tree.walkable())
 
+        walks = _count_walks(peek_sp)
+        reads = []
+        real_read = peek_sp.pending_tree._device_prefix_len
+        peek_sp.pending_tree._device_prefix_len = lambda r, h: (
+            reads.append(r.rid) or real_read(r, h)
+        )
         rng = random.Random(5)
         for step, seq in enumerate(groups[:2]):
             # Prefetch a group from L3 after peek-lpm attached: its host nodes
@@ -858,7 +911,8 @@ class TestPeekLpmWithL3Storage(UnifiedRadixCacheStorageFixtures, CustomTestCase)
             # Two requests on the prefetched (host-only) prefix exercise lpm's
             # in-batch check too.
             ids = [seq + [1], seq + [2]] + [
-                rng.choice(groups)[: rng.randrange(8, 40)] + [rng.randrange(1, 1 << 20)]
+                rng.choice(groups)[: rng.randrange(8, 40)]
+                + [rng.randrange(1, _TOKEN_MAX)]
                 for _ in range(10)
             ]
             peek_q = [_make_req(f"s{step}r{i}", t) for i, t in enumerate(ids)]
@@ -873,8 +927,11 @@ class TestPeekLpmWithL3Storage(UnifiedRadixCacheStorageFixtures, CustomTestCase)
                 [r.num_matched_prefix_tokens for r in lpm_q],
                 f"step {step}",
             )
-            # The prefetched prefixes count, as host hits.
+            # The prefetched prefixes count, as host hits, and the second
+            # request on one is deferred as lpm defers it.
             self.assertTrue(any(r.host_hit_length > 0 for r in lpm_q))
+        self.assertEqual(len(walks), 2, "a pass fell back to lpm")
+        self.assertTrue(reads, "the device-prefix check never ran")
 
 
 if __name__ == "__main__":
