@@ -235,6 +235,8 @@ class LinearBase(torch.nn.Module):
     # Module value under self._modules, which this default then shadows on read.
     # VocabParallelEmbedding and FusedMoE carry the same default.
     scheme = None
+    # Per-layer opt-out of AITER GEMM dispatch (e.g. for vision towers with dynamic shapes).
+    skip_aiter_gemm: bool = False
     # Set on a layer whose input producer hands it an already-quantized NVFP4
     # (fp4, swizzled block scale) tuple instead of an activation; the quant
     # method then skips its own input quantization. An explicit opt-in, so a
