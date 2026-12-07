@@ -777,6 +777,10 @@ class HummingConfig(QuantizationConfig):
 
 
 class HummingLayerQuantizationConfig(HummingConfig):
+    # Set for ModelOpt NVFP4 layers routed here, which the weight checker
+    # refuses as it refuses ModelOpt's NVFP4 methods.
+    is_modelopt_nvfp4 = False
+
     def __init__(
         self,
         weight_schema: "BaseWeightSchema",
@@ -810,13 +814,15 @@ class HummingLayerQuantizationConfig(HummingConfig):
         16-bit input schema then drops."""
         _lazy_import_humming()
         config = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
-        return cls(
+        layer_config = cls(
             weight_schema=BaseWeightSchema.from_config(config),
             input_schema=(
                 BaseInputSchema.from_config(config) if has_input_scale else None
             ),
             force_input_schema=HummingInputSchema() if has_input_scale else None,
         )
+        layer_config.is_modelopt_nvfp4 = True
+        return layer_config
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str

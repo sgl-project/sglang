@@ -30,6 +30,7 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig  # noqa: E402
 from sglang.srt.layers.moe.utils import MoeRunnerBackend  # noqa: E402
 from sglang.srt.layers.quantization import modelopt_quant  # noqa: E402
 from sglang.srt.layers.quantization.humming import (  # noqa: E402
+    HummingLayerQuantizationConfig,
     HummingLinearMethod,
     HummingMoEMethod,
 )
@@ -39,6 +40,9 @@ from sglang.srt.layers.quantization.modelopt_quant import (  # noqa: E402
 )
 from sglang.srt.layers.quantization.unquant import (  # noqa: E402
     UnquantizedLinearMethod,
+)
+from sglang.srt.model_executor.weight_checker_comparator import (  # noqa: E402
+    select_comparable_weight,
 )
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -384,6 +388,26 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
             nvfp4_linear, HummingLinearMethod, has_input_scale=True
         )
         self.assertIsInstance(fp8_linear, modelopt_quant.ModelOptFp8LinearMethod)
+
+    def test_weight_checker_refuses_routed_layers_like_modelopt(self):
+        # Main's weight checker refuses ModelOpt's NVFP4 methods instead of
+        # comparing them raw, and must refuse the same layers on Humming.
+        for is_w4a16 in (False, True):
+            with self.subTest(w4a16=is_w4a16), _gpu():
+                config = _fp4_config(is_w4a16)
+                linear = config.get_quant_method(_linear(), "model.layers.0.mlp")
+                moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
+            for method in (linear, moe):
+                with self.subTest(w4a16=is_w4a16, method=type(method).__name__):
+                    with self.assertRaises(NotImplementedError):
+                        select_comparable_weight(method)
+        # Humming layers from any other config keep main's raw compare.
+        for cls in (HummingLinearMethod, HummingMoEMethod):
+            other = mock.MagicMock(spec=cls)
+            other.quant_config = HummingLayerQuantizationConfig.__new__(
+                HummingLayerQuantizationConfig
+            )
+            self.assertIsNone(select_comparable_weight(other))
 
 
 if __name__ == "__main__":

@@ -11,6 +11,10 @@ from sglang.srt.layers.quantization.fp8_utils import (
     block_quant_dequant,
     inverse_transform_scale_ue8m0,
 )
+from sglang.srt.layers.quantization.humming import (
+    HummingLinearMethod,
+    HummingMoEMethod,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4LinearMethod,
     ModelOptNvFp4FusedMoEMethod,
@@ -209,7 +213,10 @@ def select_comparable_weight(quant_method) -> Optional[type]:
         raise NotImplementedError(
             f"weight checker has no ComparableWeight for {type(quant_method).__name__}"
         )
-    if isinstance(quant_method, ModelOptFp4LinearMethod):
+    if isinstance(quant_method, ModelOptFp4LinearMethod) or (
+        isinstance(quant_method, (HummingLinearMethod, HummingMoEMethod))
+        and quant_method.quant_config.is_modelopt_nvfp4
+    ):
         raise NotImplementedError(
             f"weight checker has no ComparableWeight for {type(quant_method).__name__}"
         )
