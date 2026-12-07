@@ -1000,6 +1000,21 @@ register_conv_template(
     )
 )
 
+# Reference: https://huggingface.co/openbmb/MiniCPM-V-4_5/blob/main/tokenizer_config.json
+register_conv_template(
+    Conversation(
+        name="minicpmv-4.5",
+        system_message="",
+        system_template="<|im_start|>system\n{system_message}",
+        roles=("<|im_start|>user", "<|im_start|>assistant"),
+        sep="<|im_end|>\n",
+        sep_style=SeparatorStyle.ADD_NEW_LINE_SINGLE,
+        stop_str=("<|im_end|>", "<|endoftext|>"),
+        image_token="(<image>./</image>)",
+        video_token="(<video>./</video>)",
+    )
+)
+
 # Reference: https://github.com/deepseek-ai/Janus?tab=readme-ov-file#janus-pro
 register_conv_template(
     Conversation(
@@ -1111,7 +1126,6 @@ MODEL_TYPE_TO_TEMPLATE = {
     "deepseek_vl_v2": "deepseek-vl2",
     "multi_modality": "janus-pro",
     "phi4mm": "phi-4-mm",
-    "minicpmv": "minicpmv",
     "minicpmo": "minicpmo",
     "moss_vl": "moss-vl",
     "deepseek-ocr": "deepseek-ocr",
@@ -1189,6 +1203,19 @@ def match_qwen_chat_ml(model_path: str):
         return "chatml-llava"
 
 
+def _get_minicpm_version(model_path: str) -> Optional[str]:
+    config_path = os.path.join(model_path, "config.json")
+    if not os.path.exists(config_path):
+        return None
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            config = json.load(f)
+        version = config.get("version")
+        return str(version) if version is not None else None
+    except (IOError, json.JSONDecodeError):
+        return None
+
+
 @register_conv_template_matching_function
 def match_minicpm(model_path: str):
     # MiniCPM-V 4.6+ uses its own chat_template.jinja with `<|image_pad|>` and
@@ -1201,9 +1228,17 @@ def match_minicpm(model_path: str):
     # to a path-version check: exclude 4.6 and later, match only legacy 2.x/4.0/4.5.
     if re.search(r"minicpm-(v|o)-4[._][67]", model_path, re.IGNORECASE):
         return None
+    # MiniCPM-V 4.5 uses Qwen3 hybrid thinking and has no default system message
+    # or trailing period in system_template.
+    if (model_type == "minicpmv" and _get_minicpm_version(model_path) == "4.5") or (
+        re.search(r"minicpm-v-4[._]5", model_path, re.IGNORECASE)
+    ):
+        return "minicpmv-4.5"
     match = re.search(r"minicpm-(v|o)", model_path, re.IGNORECASE)
     if match:
         return f"minicpm{match.group(1).lower()}"
+    if model_type == "minicpmv":
+        return "minicpmv"
     return MODEL_TYPE_TO_TEMPLATE.get(model_type)
 
 
