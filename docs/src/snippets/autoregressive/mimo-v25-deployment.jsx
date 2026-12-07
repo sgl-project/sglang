@@ -15,9 +15,9 @@ export const MiMoV25Deployment = () => {
   //     GB300 → tp=4, dp=1, single-node, FP8 (Blackwell: vision fa4)
   //
   //   Optional toggles:
-  //     EAGLE MTP — adds --speculative-* flags.
-  //     DeepEP    — Hopper only (Blackwell uses flashinfer_trtllm). Adds
-  //                 --moe-a2a-backend deepep + --moe-dense-tp-size 1
+  //     EAGLE MTP — adds --speculative-* flags (CUDA only).
+  //     DeepEP    — Hopper and Ascend A5 (Blackwell uses flashinfer_trtllm).
+  //                 Adds --moe-a2a-backend deepep + --moe-dense-tp-size 1
   //                 (and --ep on Pro) + SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256.
   //                 Requires `pip install deep_ep`.
 
@@ -40,7 +40,7 @@ export const MiMoV25Deployment = () => {
         { id: "gb300",    label: "GB300",    default: false },
         { id: "tpu-v7x",  label: "TPU v7x",  default: false, subtitle: "sgl-jax, Pro only" },
         { id: "tpu-v6e",  label: "TPU v6e",  default: false, subtitle: "sgl-jax, Pro only" },
-        { id: "ascend-a5", label: "Ascend 950PR/DT", default: false, subtitle: "A5, Pro only" },
+        { id: "ascend-a5", label: "Ascend A5",  default: false, subtitle: "950PR/DT, Pro only" },
       ],
     },
     deploymentShape: {
@@ -82,7 +82,6 @@ export const MiMoV25Deployment = () => {
     deepep: {
       name: "deepep",
       title: "DeepEP",
-      condition: (values) => values.hardware !== "ascend-a5",
       items: [
         { id: "enabled",  label: "Enabled",  default: false, subtitle: "needs deep_ep" },
         { id: "disabled", label: "Disabled", default: true,  subtitle: "default" },
@@ -91,7 +90,6 @@ export const MiMoV25Deployment = () => {
     reasoningParser: {
       name: "reasoningParser",
       title: "Reasoning Parser",
-      condition: (values) => values.hardware !== "ascend-a5",
       items: [
         { id: "enabled",  label: "Enabled",  default: true,  subtitle: "mimo" },
         { id: "disabled", label: "Disabled", default: false },
@@ -100,7 +98,6 @@ export const MiMoV25Deployment = () => {
     toolcall: {
       name: "toolcall",
       title: "Tool Call Parser",
-      condition: (values) => values.hardware !== "ascend-a5",
       items: [
         { id: "enabled",  label: "Enabled",  default: true,  subtitle: "mimo" },
         { id: "disabled", label: "Disabled", default: false },
@@ -153,7 +150,7 @@ export const MiMoV25Deployment = () => {
     const jax = spec ? spec.jax : false;
     const c = {};
     // Ascend A5 (950PR/DT) recipes exist for MiMo-V2.5-Pro only; the
-    // CUDA-side toggles are hidden for A5.
+    // CUDA-only toggles are hidden for A5.
     if (hardware === "ascend-a5") {
       c.modelVariant = { force: "pro", reason: "Ascend A5 recipes exist for MiMo-V2.5-Pro only." };
       return c;
@@ -246,12 +243,18 @@ export const MiMoV25Deployment = () => {
   }, [values.modelVariant, values.hardware]);
 
   const handleRadioChange = (optionName, value) => {
-    setValues((prev) => ({ ...prev, [optionName]: value }));
+    setValues((prev) => {
+      const next = { ...prev, [optionName]: value };
+      // The A5 recipes are validated with DeepEP on; keep the toggle in sync
+      // with the platform default when switching to/from A5.
+      if (optionName === "hardware") {
+        if (value === "ascend-a5") next.deepep = "enabled";
+        else if (prev.hardware === "ascend-a5") next.deepep = "disabled";
+      }
+      return next;
+    });
   };
 
-  // Ascend A5 (950PR/DT) MiMo-V2.5-Pro MXFP4 recipes, transcribed from:
-  //   single: ascend-npus/model-deployment/tutorials/mimo_v2_5_pro
-  //   PD:     ascend-npus/model-deployment/best-practices/mimo_v2_5_pro
   const ascendA5SingleCommand = String.raw`# ============================================================
 # Ascend A5 (950PR/DT), 1 node / 8 cards, PD mixed.
 # Before running, update the following variables:
@@ -414,10 +417,42 @@ sgl-router \
     --stale-request-timeout-secs 1800
 `;
 
+  // The A5 recipes are validated with DeepEP (the NPU "Expert Parallelism"
+  // path). When the toggle is off, drop the DeepEP env vars and MoE all-to-all
+  // flags so the server falls back to the default MoE backend.
+  const withoutDeepEp = (cmd) =>
+    cmd
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .filter(
+        (line) =>
+          !line.startsWith("export DEEPEP_") &&
+          !line.startsWith("export SGLANG_DEEPEP_") &&
+          !line.includes("--moe-a2a-backend deepep") &&
+          !line.includes("--deepep-mode "),
+      )
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      // Drop a dangling line continuation if the removed flag was last.
+      .replace(/[ \t]*\\\n$/, "\n");
+
   const generateCommand = () => {
     const { modelVariant, hardware, eagleMtp, dpAttention, expertParallelism, deepep, reasoningParser, toolcall, deploymentShape } = values;
     if (hardware === "ascend-a5") {
-      return deploymentShape === "pd" ? ascendA5PdCommand : ascendA5SingleCommand;
+      const cmd = deploymentShape === "pd" ? ascendA5PdCommand : ascendA5SingleCommand;
+      let out = deepep === "enabled" ? cmd : withoutDeepEp(cmd);
+      const parserFlags = [];
+      if (reasoningParser === "enabled") parserFlags.push("--reasoning-parser mimo");
+      if (toolcall === "enabled") parserFlags.push("--tool-call-parser mimo");
+      if (parserFlags.length) {
+        const suffix = parserFlags.map((flag) => ` \\\n    ${flag}`).join("");
+        // PD recipes run prefill and decode as separate servers; both get the
+        // parser flags (the router does not).
+        out = deploymentShape === "pd"
+          ? out.replace(/([ \t]*--disable-radix-cache)(\r?\n)/g, `$1${suffix}$2`)
+          : out.replace(/\s*$/, "") + suffix;
+      }
+      return out;
     }
     const specKey = `${modelVariant}|${hardware}`;
     const spec = HW_VARIANT_SPEC[specKey];

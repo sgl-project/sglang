@@ -89,9 +89,7 @@ python3 -m sglang.launch_server \
     --speculative-num-steps 3 \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
-    --speculative-draft-model-quantization unquant \
-    --reasoning-parser qwen3 \
-    --tool-call-parser qwen3_coder`;
+    --speculative-draft-model-quantization unquant`;
 
   // Atlas A3 single-node PD mixed recipe for Qwen3.5-122B-A10B (BF16, text-only, 4 cards / 8 dies).
   const ascendA3Command122b = String.raw`# ============================================================
@@ -254,7 +252,6 @@ python3 -m sglang.launch_server \
     reasoning: {
       name: 'reasoning',
       title: 'Reasoning Parser',
-      condition: (values) => values.hardware !== 'ascend-a3',
       items: [
         { id: 'disabled', label: 'Disabled', default: false },
         { id: 'enabled',  label: 'Enabled',  default: true  }
@@ -263,7 +260,6 @@ python3 -m sglang.launch_server \
     toolcall: {
       name: 'toolcall',
       title: 'Tool Call Parser',
-      condition: (values) => values.hardware !== 'ascend-a3',
       items: [
         { id: 'disabled', label: 'Disabled', default: false },
         { id: 'enabled',  label: 'Enabled',  default: true  }
@@ -519,13 +515,17 @@ python3 -m sglang.launch_server \
 
   // Keep existing GPU and CPU commands aligned with sgl-cookbook.
   const generateCommand = () => {
-    const { model, hardware, quantization, speculative, mambaCache, kvOffload } = values;
+    const { model, hardware, quantization, speculative, mambaCache, kvOffload, reasoning, toolcall } = values;
 
     if (hardware === 'ascend-a3') {
-      if (model === '122b') return ascendA3Command122b;
-      if (model === '35b') return ascendA3Command35b;
-      if (model === '397b') return ascendA3Command;
-      return '# Ascend A3 supports Qwen3.5-397B/122B/35B only';
+      let cmd;
+      if (model === '122b') cmd = ascendA3Command122b;
+      else if (model === '35b') cmd = ascendA3Command35b;
+      else if (model === '397b') cmd = ascendA3Command;
+      else return '# Ascend A3 supports Qwen3.5-397B/122B/35B only';
+      if (reasoning === 'enabled') cmd += ` \\\n    --reasoning-parser qwen3`;
+      if (toolcall === 'enabled') cmd += ` \\\n    --tool-call-parser qwen3_coder`;
+      return cmd;
     }
 
     let hwConfig = modelConfigs[model]?.[hardware]?.[quantization];
