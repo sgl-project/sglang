@@ -372,12 +372,20 @@ def parse_windows(log_paths: List[str]):
                     and "test/registered/cpu/" in line
                     and line.lstrip().startswith("python3")
                 ):
+                    if bench and bench[1]:
+                        windows.append((bench[0], "benchmark", bench[1], bench[2]))
                     if test and test_start:
                         windows.append((test, "test", test_start, test_last))
                     test, test_start, test_last = m.group(1), None, None
                     bench = None
                     continue
-                ends_bench = BENCH_END_RE.search(line)
+                ends_bench = BENCH_END_RE.search(line) or any(
+                    marker in line
+                    for marker in (
+                        "serving benchmark failed:",
+                        "Error running benchmark for ",
+                    )
+                )
                 if bench and ends_bench and bench[1]:
                     windows.append((bench[0], "benchmark", bench[1], bench[2]))
                     bench = None
@@ -394,6 +402,8 @@ def parse_windows(log_paths: List[str]):
                     if bench:
                         bench[1] = bench[1] or t
                         bench[2] = t
+        if bench and bench[1]:
+            windows.append((bench[0], "benchmark", bench[1], bench[2]))
         if test and test_start:
             windows.append((test, "test", test_start, test_last))
     return windows
