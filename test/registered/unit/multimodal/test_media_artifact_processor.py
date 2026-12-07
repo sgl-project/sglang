@@ -154,7 +154,7 @@ class TestMediaArtifactProcessor(CustomTestCase):
         import torch
 
         from sglang.srt.multimodal.kimi_k3_image_processing import (
-            fill_transparent_bg,
+            composite_transparent_bg,
             to_chw_uint8,
         )
         from sglang.srt.multimodal.processors.kimi_common import unwrap_kimi_images
@@ -162,6 +162,7 @@ class TestMediaArtifactProcessor(CustomTestCase):
 
         processor = KimiK3ImageProcessor.__new__(KimiK3ImageProcessor)
         processor.gpu_image_decode = False
+        unchanged_size = {"new_width": 8, "new_height": 8}
         for mode in ("RGBA", "LA", "P"):
             image = Image.new("RGBA", (8, 8), (80, 160, 240, 0)).convert(mode)
             if mode == "P":
@@ -173,14 +174,18 @@ class TestMediaArtifactProcessor(CustomTestCase):
                     snapshot = snapshot_media(source)
                     actual = processor.decode_media_snapshot(snapshot, Modality.IMAGE)
                     self.assertEqual(actual.mode, mode)
-                    pixels = to_chw_uint8(actual).unsqueeze(0).float()
-                    self.assertEqual(pixels.shape[1], 4)
+                    pixels = to_chw_uint8(actual, unchanged_size)
+                    self.assertEqual(pixels.shape[0], 4)
                     uncached = processor._load_single_item(
                         source, Modality.IMAGE, discard_alpha_channel=False
                     )
                     uncached = unwrap_kimi_images([uncached])[0]
-                    self.assertTrue(torch.equal(pixels[0], to_chw_uint8(uncached)))
-                    composited = fill_transparent_bg(pixels, {"pattern": "white"})
+                    self.assertTrue(
+                        torch.equal(pixels, to_chw_uint8(uncached, unchanged_size))
+                    )
+                    composited = composite_transparent_bg(
+                        pixels.permute(1, 2, 0), {"pattern": "white"}
+                    )
                     self.assertTrue(torch.all(composited == 255).item())
 
     def test_default_image_decoder_rejects_lazy_pil_failure(self):
@@ -189,6 +194,7 @@ class TestMediaArtifactProcessor(CustomTestCase):
         )
         processor = MediaArtifactCacheMixin()
         processor.gpu_image_decode = False
+        processor.apply_exif_orientation = True
 
         with self.assertRaisesRegex(ValueError, "Could not decode image"):
             processor.decode_media_snapshot(
@@ -231,8 +237,8 @@ class TestMediaArtifactProcessor(CustomTestCase):
                         if mode == "RGB" and source is image and not smart:
                             self.assertIs(actual, snapshot.data)
 
-    def test_smart_decoder_applies_exif_orientation_to_rgb_images(self):
-        """Smart conversion transposes RGB like the legacy loader does."""
+    def test_exif_orientation_follows_apply_exif_orientation_not_rgb_mode(self):
+        """EXIF orientation follows apply_exif_orientation in both RGB modes."""
         image = Image.new("RGB", (40, 20), (80, 160, 240))
         exif = image.getexif()
         exif[0x0112] = 6
@@ -240,13 +246,15 @@ class TestMediaArtifactProcessor(CustomTestCase):
         image.save(buf, format="JPEG", exif=exif.tobytes())
         processor = MediaArtifactCacheMixin()
         processor.gpu_image_decode = False
-        for smart, size in ((False, (40, 20)), (True, (20, 40))):
-            with self.subTest(smart=smart):
-                processor.smart_rgb_conversion = smart
-                snapshot = snapshot_media(buf.getvalue())
-                actual = processor.decode_media_snapshot(snapshot, Modality.IMAGE)
-                self.assertEqual(actual.mode, "RGB")
-                self.assertEqual(actual.size, size)
+        for apply_exif, size in ((True, (20, 40)), (False, (40, 20))):
+            for smart in (False, True):
+                with self.subTest(apply_exif=apply_exif, smart=smart):
+                    processor.apply_exif_orientation = apply_exif
+                    processor.smart_rgb_conversion = smart
+                    snapshot = snapshot_media(buf.getvalue())
+                    actual = processor.decode_media_snapshot(snapshot, Modality.IMAGE)
+                    self.assertEqual(actual.mode, "RGB")
+                    self.assertEqual(actual.size, size)
 
     def test_unknown_model_option_is_part_of_artifact_identity(self):
         processor = _Processor()
