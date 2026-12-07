@@ -155,7 +155,17 @@ class StaticKVStorage:
         # A window pool's kept tail, by the window pool's name, bound once at
         # startup (`bind_window_retention`).
         self._window_retention: Optional[Dict[str, int]] = None
+        # The stream a window retirement's frees wait for, bound once at startup
+        # (`bind_window_free_fence`).
+        self._window_free_fence = None
         self._row_resets = RowResets(self._reset_request_rows)
+
+    def bind_window_free_fence(self, forward_stream) -> None:
+        """Make the frees of rows a window no longer reads wait for the work
+        queued on ``forward_stream``. A scheduler that runs ahead of its
+        forwards with no write-after-read barrier retires them while the
+        forward it launched last may still read them."""
+        self._window_free_fence = forward_stream
 
     def bind_shape(self, shape: StaticPoolShape) -> None:
         """Describe the static pools for their usage and prefix-tree slots.
@@ -189,6 +199,7 @@ class StaticKVStorage:
         table, was told at startup."""
         self._shape = other._shape
         self._window_retention = other._window_retention
+        self._window_free_fence = other._window_free_fence
         # The rows index the same allocator state: a pending reset survives the swap.
         self._row_resets = other._row_resets
         self.bind_transfer_draft(
@@ -448,7 +459,17 @@ class StaticKVStorage:
             retain_floor=retain_floor,
             eviction_interval=eviction_interval,
             window_sub_pool=window_sub_pool or _WINDOW,
+            free_segment=(
+                None if self._window_free_fence is None else self._fenced_window_free
+            ),
         )
+
+    def _fenced_window_free(self, ids: torch.Tensor, *, start_pos: int) -> None:
+        # The free's device work runs on the current stream, not on the forward's.
+        torch.get_device_module(ids.device).current_stream().wait_stream(
+            self._window_free_fence
+        )
+        self._allocator.free_swa_segment(ids, start_pos=start_pos)
 
     def record_forward(
         self,

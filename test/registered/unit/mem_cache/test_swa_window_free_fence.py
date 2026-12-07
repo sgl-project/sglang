@@ -1,0 +1,121 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+_WINDOW = 128
+_PAGE_SIZE = 16
+
+
+def _static_storage(events):
+    """A static window pool whose segment frees and stream waits land in ``events``."""
+    req_to_token_pool = SimpleNamespace(req_to_token=torch.arange(1024).reshape(1, -1))
+    allocator = Mock(spec=["free_swa_segment", "page_size", "storage"])
+    allocator.page_size = _PAGE_SIZE
+    allocator.storage = None
+    allocator.free_swa_segment.side_effect = lambda ids, start_pos: events.append(
+        ("free", ids.clone(), start_pos)
+    )
+    return kv_storage_of(req_to_token_pool, allocator)
+
+
+def _current_stream_recording(events):
+    current = Mock()
+    current.wait_stream.side_effect = lambda stream: events.append(("wait", stream))
+    return patch(
+        "sglang.srt.mem_cache.static_kv_storage.torch.get_device_module",
+        return_value=SimpleNamespace(current_stream=lambda: current),
+    )
+
+
+def _retire(storage, req, frontier):
+    storage.advance(req, frontier, window=_WINDOW, window_sub_pool="swa")
+
+
+def _running_req():
+    return SimpleNamespace(kv=ReqKvInfo(req_pool_idx=0, cache_protected_len=0))
+
+
+class TestSWAWindowFreeFence(unittest.TestCase):
+    def test_bound_fence_orders_the_free_after_the_forward_stream(self):
+        """A retirement that frees rows first makes the current stream wait for
+        the bound forward stream, then frees exactly the rows behind the window."""
+        events = []
+        storage = _static_storage(events)
+        forward_stream = object()
+        storage.bind_window_free_fence(forward_stream)
+        with _current_stream_recording(events):
+            _retire(storage, _running_req(), 400)
+
+        self.assertEqual([event[0] for event in events], ["wait", "free"])
+        self.assertIs(events[0][1], forward_stream)
+        self.assertTrue(torch.equal(events[1][1], torch.arange(0, 272)))
+        self.assertEqual(events[1][2], 0)
+
+    def test_no_fence_without_a_binding_or_without_rows_to_free(self):
+        """Unbound storage frees as before; a bound one waits only when rows go."""
+        events = []
+        storage = _static_storage(events)
+        with _current_stream_recording(events):
+            _retire(storage, _running_req(), 400)
+        self.assertEqual([event[0] for event in events], ["free"])
+
+        events.clear()
+        storage.bind_window_free_fence(object())
+        with _current_stream_recording(events):
+            # The whole sequence is still inside the window.
+            _retire(storage, _running_req(), _WINDOW)
+        self.assertEqual(events, [])
+
+    def test_storage_over_a_new_request_table_keeps_the_fence(self):
+        """The storage rebuilt for another request table still waits before frees."""
+        events = []
+        storage = _static_storage(events)
+        forward_stream = object()
+        storage.bind_window_free_fence(forward_stream)
+        new_pool = SimpleNamespace(req_to_token=torch.arange(1024).reshape(1, -1))
+        rebuilt = kv_storage_of(new_pool, storage._allocator)
+        self.assertIsNot(rebuilt, storage)
+        with _current_stream_recording(events):
+            _retire(rebuilt, _running_req(), 400)
+        self.assertEqual([event[0] for event in events], ["wait", "free"])
+        self.assertIs(events[0][1], forward_stream)
+
+
+class TestWindowFreesRaceForwards(unittest.TestCase):
+    def test_only_a_rocm_scheduler_running_ahead_without_the_barrier(self):
+        """The fence is bound only on ROCm, with a separate schedule stream and
+        the WAR barrier off; CUDA (barrier on) and other devices keep main's path."""
+        forward_stream = object()
+        cases = [
+            # (is_hip, schedule stream, WAR barrier, expected)
+            (True, object(), False, True),
+            (True, forward_stream, False, False),
+            (True, object(), True, False),
+            (False, object(), False, False),
+        ]
+        for is_hip, schedule_stream, barrier, expected in cases:
+            scheduler = SimpleNamespace(
+                forward_stream=forward_stream,
+                schedule_stream=schedule_stream,
+                _war_barrier_enabled=barrier,
+            )
+            with (
+                self.subTest(is_hip=is_hip, barrier=barrier),
+                patch("sglang.srt.managers.scheduler._is_hip", is_hip),
+            ):
+                self.assertEqual(
+                    Scheduler._window_frees_race_forwards(scheduler), expected
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
