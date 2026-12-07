@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -28,6 +30,8 @@ from sglang.multimodal_gen.runtime.models.parameter import (
     PerTensorScaleParameter,
 )
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
+
+logger = logging.getLogger(__name__)
 
 
 class ComfyFullPrecisionFp8LinearMethod(LinearMethodBase):
@@ -122,10 +126,17 @@ class ComfyFp8Config(QuantizationConfig):
 
     checkpoint_uses_native_qkv_layout = True
 
-    def __init__(self, layer_markers: dict[str, dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        layer_markers: dict[str, dict[str, Any]],
+        dequant_dtype: torch.dtype | None = None,
+    ) -> None:
         super().__init__()
         self.layer_markers = layer_markers
         self.selected: list[str] = []
+        # Set when the device has no FP8 GEMM: every layer then takes the
+        # dequantized weights comfy_legacy_fp8_weights materializes.
+        self.dequant_dtype = dequant_dtype
         # Checkpoint -> runtime prefix of each FP8 layer in a file that predates
         # comfy_quant metadata; set by build_comfy_legacy_fp8_config.
         self.legacy_runtime_prefixes: dict[str, str] | None = None
@@ -173,7 +184,7 @@ class ComfyFp8Config(QuantizationConfig):
         if not isinstance(layer, LinearBase):
             return None
         marker = self.layer_markers.get(prefix)
-        if marker is None:
+        if marker is None or self.dequant_dtype is not None:
             return UnquantizedLinearMethod()
         self.selected.append(prefix)
         if marker.get("full_precision_matrix_mult", False):
@@ -191,6 +202,40 @@ _OTHER_FORMAT_SUFFIXES = (".weight_scale", ".input_scale", ".comfy_quant")
 # ComfyUI saves a whole-model checkpoint's DiT tensors under this prefix.
 _COMFY_DIT_PREFIX = "model.diffusion_model."
 
+_FP8_PROBE_EXTENT = 16
+
+
+@lru_cache(maxsize=1)
+def _scaled_mm_fp8_supported() -> bool:
+    """Whether this device runs an FP8 GEMM through ``torch._scaled_mm``.
+
+    RDNA parts such as gfx1151 expose no FP8 matrix core, so the operator that
+    ``Fp8LinearMethod`` applies raises on first use, after the whole checkpoint
+    is already resident. Probing once at load time keeps that failure out of the
+    denoising loop and lets the checkpoint be decoded instead.
+    """
+    if not torch.cuda.is_available():
+        return False
+    try:
+        device = torch.device("cuda", torch.cuda.current_device())
+        a = torch.zeros(
+            _FP8_PROBE_EXTENT,
+            _FP8_PROBE_EXTENT,
+            dtype=torch.float8_e4m3fn,
+            device=device,
+        )
+        b = torch.zeros(
+            _FP8_PROBE_EXTENT,
+            _FP8_PROBE_EXTENT,
+            dtype=torch.float8_e4m3fn,
+            device=device,
+        )
+        one = torch.ones(1, dtype=torch.float32, device=device)
+        torch._scaled_mm(a, b.t(), scale_a=one, scale_b=one, out_dtype=torch.bfloat16)
+    except Exception:
+        return False
+    return True
+
 
 def build_comfy_legacy_fp8_config(
     tensor_dtypes: dict[str, str], param_names_mapping: dict
@@ -203,6 +248,10 @@ def build_comfy_legacy_fp8_config(
     Returns None when no FP8 weight is present, or when the file carries scale
     tensors of another format (``weight_scale``, ``input_scale``,
     ``comfy_quant``), which must not be read as unscaled FP8.
+
+    Devices without an FP8 GEMM (``torch._scaled_mm``) get the same layer
+    markers, but the runtime keeps the weights dequantized instead of failing at
+    the first matmul.
     """
     from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 
@@ -243,7 +292,16 @@ def build_comfy_legacy_fp8_config(
             "_activation_scheme": "dynamic",
             "_legacy_scale": bool(scaled),
         }
-    config = ComfyFp8Config(markers)
+    config = ComfyFp8Config(
+        markers, dequant_dtype=None if _scaled_mm_fp8_supported() else torch.bfloat16
+    )
+    if config.dequant_dtype is not None:
+        logger.info(
+            "torch._scaled_mm cannot run FP8 GEMMs on this device; decoding %d "
+            "ComfyUI FP8 layers to %s during load",
+            len(fp8_layers),
+            config.dequant_dtype,
+        )
     config.legacy_runtime_prefixes = runtime_prefixes
     return config
 
@@ -259,7 +317,8 @@ def comfy_legacy_fp8_weights(
     projection that the runtime model builds without a quantized method. Those
     load as ``weight * scale_weight`` in FP32; the loader then casts them to the
     parameter dtype. Runs after model construction, so ``config.selected`` is
-    final.
+    final. When the device has no FP8 GEMM every FP8 layer is decoded this way,
+    straight to ``config.dequant_dtype``.
     """
     from safetensors import safe_open
 
@@ -292,7 +351,13 @@ def comfy_legacy_fp8_weights(
         elif name.endswith(".weight"):
             scale = scales.get(prefix)
             decoded = tensor.float()
-            yield name, decoded * scale.float() if scale is not None else decoded
+            decoded = decoded * scale.float() if scale is not None else decoded
+            yield (
+                name,
+                decoded
+                if config.dequant_dtype is None
+                else decoded.to(config.dequant_dtype),
+            )
 
 
 __all__ = [
