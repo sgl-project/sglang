@@ -11,12 +11,18 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import importlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import sglang.srt.platforms as platforms_module
 from sglang.srt.arg_groups import model_hook, model_override_base, overrides
+
+# Pre-import before any test patches ``sglang.srt.platforms.current_platform``
+# so ``mamba_hook``'s top-level binding does not capture a test double across
+# multi-file pytest runs.
+importlib.import_module("sglang.srt.arg_groups.mamba_hook")
 from sglang.srt.arg_groups.model_overrides.deepseek_v2 import _deepseek_family_overrides
 from sglang.srt.arg_groups.model_overrides.deepseek_v4 import _deepseek_v4_overrides
 from sglang.srt.arg_groups.model_overrides.gemma4 import (
@@ -1205,6 +1211,120 @@ class TestOotAttentionSelection(CustomTestCase):
                 ),
                 ("both_only_attn",),
             )
+
+        #    g) DSA-only models (e.g. MistralLarge4 with nope_layer_flags) honor
+        #       OOT per-phase/unified backends and reject unsupported ones without
+        #       clobbering OOT with built-in "dsa", while keeping CUDA unchanged.
+        mistral4_hf = {"index_topk": 2048, "nope_layer_flags": [True]}
+        with (
+            self.subTest(edge="mistral4_dsa_only_oot_unified_and_partial"),
+            override_platform(**_OOT_PLATFORM_FACTS),
+        ):
+            with patch.object(
+                platforms_module, "current_platform", ReferenceOOTPlatform()
+            ):
+                sa_m4, hf_m4, _ = _make_server_args(
+                    "MistralLarge4ForCausalLM",
+                    hf_extra=mistral4_hf,
+                    mc_extra={"attention_arch": AttentionArch.MLA},
+                    device="ref_oot",
+                )
+                self.assertEqual(
+                    _deepseek_family_overrides(sa_m4, hf_m4)["attention_backend"],
+                    "ref_dsa",
+                )
+                sa_m4_bad, hf_m4_bad, _ = _make_server_args(
+                    "MistralLarge4ForCausalLM",
+                    hf_extra=mistral4_hf,
+                    mc_extra={"attention_arch": AttentionArch.MLA},
+                    device="ref_oot",
+                    attention_backend="flashinfer",
+                )
+                with self.assertRaises(ValueError):
+                    _deepseek_family_overrides(sa_m4_bad, hf_m4_bad)
+
+            with patch.object(
+                platforms_module, "current_platform", PrefillOnlyOOTPlatform()
+            ):
+                sa_m4_p, hf_m4_p, _ = _make_server_args(
+                    "MistralLarge4ForCausalLM",
+                    hf_extra=mistral4_hf,
+                    mc_extra={"attention_arch": AttentionArch.MLA},
+                    device="prefill_only_oot",
+                    decode_attention_backend="user_decode",
+                )
+                out_m4_p = _deepseek_family_overrides(sa_m4_p, hf_m4_p)
+                self.assertEqual(
+                    out_m4_p.get("prefill_attention_backend"), "plugin_prefill"
+                )
+                self.assertNotIn("attention_backend", out_m4_p)
+                self.assertNotIn("decode_attention_backend", out_m4_p)
+
+            with patch.object(
+                platforms_module, "current_platform", StrictNonTritonOOTPlatform()
+            ):
+                sa_m4_strict, hf_m4_strict, _ = _make_server_args(
+                    "MistralLarge4ForCausalLM",
+                    hf_extra=mistral4_hf,
+                    mc_extra={"attention_arch": AttentionArch.MLA},
+                    device="strict_oot",
+                    attention_backend="dsa",
+                )
+                with self.assertRaises(ValueError) as ctx:
+                    _deepseek_family_overrides(sa_m4_strict, hf_m4_strict)
+                msg = str(ctx.exception)
+                self.assertIn("strict_oot", msg)
+                self.assertIn("explicitly rejected", msg)
+                self.assertIn("['strict_attn']", msg)
+
+            with patch.object(
+                platforms_module, "current_platform", SplitPhaseOOTPlatform()
+            ):
+                sa_m4_split, hf_m4_split, _ = _make_server_args(
+                    "MistralLarge4ForCausalLM",
+                    hf_extra=mistral4_hf,
+                    mc_extra={"attention_arch": AttentionArch.MLA},
+                    device="split_oot",
+                )
+                self.assertEqual(
+                    _deepseek_family_overrides(sa_m4_split, hf_m4_split),
+                    {
+                        "prefill_attention_backend": "split_prefill",
+                        "decode_attention_backend": "split_decode",
+                    },
+                )
+                sa_m4_swapped, hf_m4_swapped, _ = _make_server_args(
+                    "MistralLarge4ForCausalLM",
+                    hf_extra=mistral4_hf,
+                    mc_extra={"attention_arch": AttentionArch.MLA},
+                    device="split_oot",
+                    prefill_attention_backend="split_decode",
+                    decode_attention_backend="split_prefill",
+                )
+                with self.assertRaises(ValueError):
+                    _deepseek_family_overrides(sa_m4_swapped, hf_m4_swapped)
+
+            with patch.object(
+                platforms_module, "current_platform", ReferenceOOTPlatform()
+            ):
+                pixtral_text_cfg = SimpleNamespace(
+                    architectures=["MistralLarge4ForCausalLM"],
+                    model_type="mistral_large_4",
+                    **mistral4_hf,
+                )
+                sa_pix, hf_pix, _ = _make_server_args(
+                    "PixtralForConditionalGeneration",
+                    hf_extra={"text_config": pixtral_text_cfg},
+                    mc_extra={
+                        "hf_text_config": pixtral_text_cfg,
+                        "attention_arch": AttentionArch.MLA,
+                    },
+                    device="ref_oot",
+                )
+                self.assertEqual(
+                    _deepseek_family_overrides(sa_pix, hf_pix)["attention_backend"],
+                    "ref_dsa",
+                )
 
     def test_oot_unimplemented_vs_deferral_semantics(self):
         """Unimplemented OOT fails fast when unset; explicit deferral honors supports_triton."""
