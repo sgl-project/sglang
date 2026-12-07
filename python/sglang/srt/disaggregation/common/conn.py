@@ -3565,9 +3565,11 @@ class CommonKVReceiver(BaseKVReceiver):
                     f"{type(self).__name__} does not support "
                     f"{destination.value} KV destinations for this peer"
                 )
-            # Recorded before the first send: a peer whose send later fails may
-            # still have the addresses, so its ack is required to release them.
-            self._host_destination_acks = len(self.bootstrap_infos)
+            # Counted per attempted send, not per known prefill rank: the loop
+            # returns on the first failure, so the ranks behind it never receive
+            # these addresses and must not keep the room pinned for their ack.
+            # A rank whose send fails stays counted -- it may hold the addresses.
+            self._host_destination_acks = 0
 
         self.chunk_staging_infos = []
         if (
@@ -3591,6 +3593,8 @@ class CommonKVReceiver(BaseKVReceiver):
                 device_kv_indices=device_kv_indices,
                 destination=destination,
             )
+            if self._host_destination_acks is not None:
+                self._host_destination_acks += 1
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
                 message=message,
