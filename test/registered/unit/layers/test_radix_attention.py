@@ -14,11 +14,13 @@ from sglang.srt.model_executor.runner_utils.forward_batch import (
     set_forward_batch,
 )
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    PrefillAttentionBreaks,
     PrefillAttentionState,
     get_prefill_raw_num_tokens,
     is_in_full_prefill_graph,
     prefill_graph_scope,
     record_prefill_attention_breaks,
+    replay_prefill_attention_breaks,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -172,12 +174,74 @@ def test_breakable_attention_records_the_batch_state_it_breaks_on():
     ):
         with record_prefill_attention_breaks() as breaks:
             layer(q, q, q, batch, key_value_num_tokens=3)
-    assert breaks.layers == {layer}
+            layer(q, q, q, batch, key_value_num_tokens=3)
     assert breaks.states == {
-        PrefillAttentionState(
+        layer: PrefillAttentionState(
             mha_one_shot=True, mha_return_lse=False, attn_attend_prefix_cache=False
         )
     }
+    assert not breaks.ambiguous_layers
+
+    # Breaks of one layer in two states leave replay no state to restore.
+    with (
+        attention_scope(batch, backend, raw_num_tokens=2),
+        patch(
+            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
+            return_value=True,
+        ),
+        record_prefill_attention_breaks() as breaks,
+    ):
+        layer(q, q, q, batch, key_value_num_tokens=3)
+        batch.mha_one_shot = False
+        layer(q, q, q, batch, key_value_num_tokens=3)
+    assert breaks.ambiguous_layers == {layer}
+
+
+def test_breakable_replay_restores_each_layer_state_at_its_break():
+    """Replay skips the model code that set each break's state, so every break
+    must get back the state its own layer was captured in."""
+    mha_layer = RadixAttention(2, 3, 1.0, 2, 7)
+    mla_layer = RadixAttention(2, 3, 1.0, 2, 8)
+    mha = PrefillAttentionState(
+        mha_one_shot=True, mha_return_lse=False, attn_attend_prefix_cache=False
+    )
+    batch = make_batch()
+    batch.mha_one_shot = None
+    batch.mha_return_lse = None
+    batch.attn_attend_prefix_cache = None
+    batch.set_attn_attend_prefix_cache = lambda value: setattr(
+        batch, "attn_attend_prefix_cache", value
+    )
+    seen = []
+
+    def backend_forward(q, k, v, layer, forward_batch, *args, **kwargs):
+        seen.append((layer, PrefillAttentionState.of(forward_batch)))
+        return torch.zeros_like(q)
+
+    q = torch.zeros(4, 2, 3)
+    breaks = PrefillAttentionBreaks(
+        states={mha_layer: mha, mla_layer: PrefillAttentionState()}
+    )
+    with (
+        attention_scope(
+            batch, SimpleNamespace(forward=backend_forward), raw_num_tokens=2
+        ),
+        patch(
+            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
+            return_value=True,
+        ),
+    ):
+        with replay_prefill_attention_breaks(breaks):
+            for layer in (mha_layer, mla_layer, mha_layer):
+                layer(q, q, q, batch, key_value_num_tokens=3)
+        # Outside a replay the break leaves the batch alone.
+        mla_layer(q, q, q, batch, key_value_num_tokens=3)
+    assert seen == [
+        (mha_layer, mha),
+        (mla_layer, PrefillAttentionState()),
+        (mha_layer, mha),
+        (mla_layer, mha),
+    ]
 
 
 if __name__ == "__main__":
