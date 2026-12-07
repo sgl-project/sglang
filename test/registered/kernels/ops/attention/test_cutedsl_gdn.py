@@ -168,8 +168,84 @@ def test_cutedsl_gdn_dt_bias_dtypes(B: int, varlen: bool, dt_bias_dtype: torch.d
 
 @pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
 @pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
-@pytest.mark.parametrize("B", [8, 64])
-def test_cutedsl_gdn_strided_pool_and_split_ab(B: int):
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dt_bias_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("B", [16, 64])
+def test_cutedsl_gdn_state_and_dt_bias_dtypes(
+    B: int, varlen: bool, dt_bias_dtype: torch.dtype, state_dtype: torch.dtype
+):
+    """Support BF16/FP16 state pools and FP32/BF16 dt_bias without silent corruption."""
+    torch.manual_seed(2026)
+    T, H, K, V, HV = 1, 16, 128, 128, 32
+    scale = K**-0.5
+    lead = (1, B) if varlen else (B, T)
+    gate_shape = (B, HV) if varlen else (B, T, HV)
+
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(HV, dtype=dt_bias_dtype, device="cuda")
+    pool_size = 2 * B + 1
+    indices = torch.randperm(pool_size, device="cuda")[:B].to(torch.int32)
+    indices[B // 2] = -1
+    valid = indices >= 0
+    cu_seqlens = (
+        torch.arange(B + 1, dtype=torch.int32, device="cuda") if varlen else None
+    )
+    state_cutedsl = torch.randn(pool_size, HV, V, K, dtype=state_dtype, device="cuda")
+    state_triton = state_cutedsl.clone()
+    untouched_mask = torch.ones(pool_size, dtype=torch.bool, device="cuda")
+    untouched_mask[indices[valid].long()] = False
+    untouched_ref = state_cutedsl[untouched_mask].clone()
+
+    for _ in range(2):
+        a = torch.randn(*gate_shape, dtype=torch.bfloat16, device="cuda")
+        b = torch.randn(*gate_shape, dtype=torch.bfloat16, device="cuda")
+        q = torch.randn(*lead, H, K, dtype=torch.bfloat16, device="cuda")
+        k = torch.randn(*lead, H, K, dtype=torch.bfloat16, device="cuda")
+        v = torch.randn(*lead, HV, V, dtype=torch.bfloat16, device="cuda")
+
+        out_cutedsl = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            a,
+            b,
+            state_cutedsl,
+            indices,
+            cu_seqlens,
+            scale=scale,
+        )
+        out_triton = run_triton_kernel(
+            A_log, dt_bias, q, k, v, a, b, state_triton, indices, scale, cu_seqlens
+        )
+
+        assert torch.isfinite(out_cutedsl.reshape(B, HV, V)[valid]).all()
+        assert torch.isfinite(state_cutedsl).all()
+        # Untouched pool slots must remain bit-identical (guards against OOB writes).
+        torch.testing.assert_close(
+            state_cutedsl[untouched_mask], untouched_ref, atol=0, rtol=0
+        )
+        atol = 2e-2 if state_dtype == torch.bfloat16 else 5e-3
+        rtol = 2e-2 if state_dtype == torch.bfloat16 else 1e-2
+        torch.testing.assert_close(
+            out_cutedsl.reshape(B, HV, V)[valid].float(),
+            out_triton.reshape(B, HV, V)[valid].float(),
+            atol=atol,
+            rtol=rtol,
+        )
+        torch.testing.assert_close(
+            state_cutedsl.float(), state_triton.float(), atol=atol, rtol=rtol
+        )
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+@pytest.mark.parametrize(
+    ("B", "state_dtype"), [(8, torch.float32), (64, torch.float32), (8, torch.bfloat16)]
+)
+def test_cutedsl_gdn_strided_pool_and_split_ab(B: int, state_dtype: torch.dtype):
     """Envelope-strided state pools and non-contiguous split a/b must match Triton."""
     torch.manual_seed(2027)
     H, K, V, HV = 16, 128, 128, 32
@@ -178,7 +254,7 @@ def test_cutedsl_gdn_strided_pool_and_split_ab(B: int):
     extra_pad = 128  # extra elements per slot so stride(0) > HV * V * K
 
     raw_backing = torch.randn(
-        pool_size, HV * V * K + extra_pad, dtype=torch.float32, device="cuda"
+        pool_size, HV * V * K + extra_pad, dtype=state_dtype, device="cuda"
     )
     pad_ref = raw_backing[:, HV * V * K :].clone()
     state_cutedsl = raw_backing[:, : HV * V * K].view(pool_size, HV, V, K)
@@ -205,15 +281,21 @@ def test_cutedsl_gdn_strided_pool_and_split_ab(B: int):
     )
 
     torch.testing.assert_close(raw_backing[:, HV * V * K :], pad_ref, atol=0, rtol=0)
+    is_bf16 = state_dtype == torch.bfloat16
     torch.testing.assert_close(
-        out_cutedsl.float(), out_triton.float(), atol=1e-3, rtol=1e-2
+        out_cutedsl.float(),
+        out_triton.float(),
+        atol=2e-2 if is_bf16 else 1e-3,
+        rtol=2e-2 if is_bf16 else 1e-2,
     )
-    torch.testing.assert_close(state_cutedsl, state_triton, atol=1e-4, rtol=1e-4)
+    state_tol = 2e-2 if is_bf16 else 1e-4
+    torch.testing.assert_close(state_cutedsl, state_triton, atol=state_tol, rtol=state_tol)
 
 
 @pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
 @pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
-def test_cutedsl_gdn_fp16_inputs_and_cuda_graph():
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_cutedsl_gdn_fp16_inputs_and_cuda_graph(state_dtype: torch.dtype):
     """FP16 inputs/outputs and CUDA Graph capture/replay must match Triton (H=16, HV=48)."""
     torch.manual_seed(2028)
     B, H, K, V, HV = 16, 16, 128, 128, 48
@@ -232,7 +314,7 @@ def test_cutedsl_gdn_fp16_inputs_and_cuda_graph():
     b = torch.randn(B, HV, dtype=torch.float16, device="cuda")
 
     state_init = (
-        torch.randn(pool_size, HV, V, K, dtype=torch.float32, device="cuda") * 0.2
+        torch.randn(pool_size, HV, V, K, dtype=state_dtype, device="cuda") * 0.2
     )
     state_cutedsl = state_init.clone()
     state_triton = state_init.clone()
@@ -265,10 +347,20 @@ def test_cutedsl_gdn_fp16_inputs_and_cuda_graph():
     out_triton = run_triton_kernel(
         A_log, dt_bias, q, k, v, a, b, state_triton, indices, scale, cu_seqlens
     )
+    state_atol, state_rtol = {
+        torch.float32: (1e-4, 1e-4),
+        torch.bfloat16: (2e-2, 2e-2),
+        torch.float16: (5e-3, 1e-2),
+    }[state_dtype]
     torch.testing.assert_close(
-        out_graph.float(), out_triton.float(), atol=1e-3, rtol=1e-2
+        out_graph.float(),
+        out_triton.float(),
+        atol=max(1e-3, state_atol),
+        rtol=max(1e-2, state_rtol),
     )
-    torch.testing.assert_close(state_cutedsl, state_triton, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(
+        state_cutedsl, state_triton, atol=state_atol, rtol=state_rtol
+    )
 
 
 @pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
@@ -328,7 +420,7 @@ def test_cutedsl_gdn_indices_dtype(B: int, varlen: bool, indices_dtype: torch.dt
 @pytest.mark.parametrize("varlen", [False, True])
 @pytest.mark.parametrize("B", [8, 64])
 def test_cutedsl_gdn_output_store_precision(B: int, varlen: bool, dtype: torch.dtype):
-    """All four output stores must avoid an intermediate BF16 rounding step."""
+    """The output store must avoid an intermediate BF16 rounding step."""
     H, HV, K, V = 1, 1, 128, 128
     lead = (1, B) if varlen else (B, 1)
     gate_shape = (B, HV) if varlen else (B, 1, HV)
@@ -360,8 +452,6 @@ def test_cutedsl_gdn_output_store_precision(B: int, varlen: bool, dtype: torch.d
 @pytest.mark.parametrize(
     ("state_dtype", "pool_heads", "error"),
     [
-        (torch.bfloat16, 32, "initial_state_source dtypes"),
-        (torch.float16, 32, "initial_state_source dtypes"),
         (torch.float64, 32, "initial_state_source dtypes"),
         (torch.float32, 16, "initial_state_source shape"),
     ],
