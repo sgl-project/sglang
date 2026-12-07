@@ -1601,9 +1601,13 @@ class BufferModePipeline:
                 self._clear_storage_hit(req)
             return True
         joint_len = req.prefix_len
-        if joint_len >= f.matched_len + f.num_tokens:
+        staged_end = f.matched_len + f.num_tokens
+        if joint_len >= staged_end or (
+            req.bidir_prefix_len >= 0 and staged_end < req.bidir_prefix_len
+        ):
             # The joint match already covers the staged span; a shorter FULL-only
             # prefix would strand the slots recomputed below cache_protected_len.
+            # A bidir state block matches only whole; drop a shorter staged prefix.
             self._resolve_device_covered(req)
             return True
         key = RadixKey(
