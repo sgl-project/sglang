@@ -13,6 +13,10 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.messages import (
+    StagingReq,
+    Watermark,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -34,12 +38,12 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
-    KVArgsRegisterInfo,
     MooncakeKVManager,
     PeerBuffers,
-    TransferInfo,
 )
+from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
@@ -77,7 +81,7 @@ from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=23, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
 class TestRequestWindowRetention(CustomTestCase):
@@ -184,6 +188,7 @@ class TestDisaggregationWire(unittest.TestCase):
                                 ],
                                 dst_state_dim_per_tensor=[[], []],
                                 dst_state_layer_ids=[layer_ids, layer_ids],
+                                dst_tp_rank=0,
                                 dst_attn_tp_size=1,
                                 dst_aux_ptrs=[0x6000],
                                 dst_aux_item_lens=None,
@@ -855,7 +860,7 @@ class TestDisaggregationWire(unittest.TestCase):
         ):
             for prefill_width, decode_width, accepted in (
                 (default, default, True),
-                (default, 2 * default, True),
+                (default, 2 * default, False),
                 (2 * default, 2 * default, True),
                 (2 * default, default, False),
                 (4 * default, 2 * default, False),
@@ -881,6 +886,44 @@ class TestDisaggregationWire(unittest.TestCase):
                             ValueError, "metadata buffer layout mismatch"
                         ):
                             manager.validate_aux_buffers(dst_ptrs, peer_lens)
+
+    def test_sampling_mask_alone_requires_matching_aux_rows(self):
+        with (
+            get_context().override_server_args() as server_args,
+            get_context().parallel.override(
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                attn_dcp_rank=0,
+                attn_dp_rank=0,
+                pp_rank=0,
+            ),
+            envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(0),
+            envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+                return_value=(0, None),
+            ),
+        ):
+            prefill = MetadataBuffers(1, 16, torch.float32, max_sampling_mask_tokens=32)
+            decode = MetadataBuffers(1, 16, torch.float32, max_sampling_mask_tokens=64)
+            src_ptrs, _, src_lens = prefill.get_buf_infos()
+            dst_ptrs, _, dst_lens = decode.get_buf_infos()
+            args = SimpleNamespace(
+                aux_data_ptrs=src_ptrs,
+                aux_item_lens=src_lens,
+                kv_cache_dtype_str="auto",
+                kv_layout=None,
+                kv_item_lens=[],
+                state_item_lens=[],
+                system_dp_rank=0,
+                pp_rank=0,
+            )
+            manager = CommonKVManager(args, DisaggregationMode.DECODE, server_args)
+            self.addCleanup(manager._zmq_ctx.term)
+            self.assertTrue(manager.exchange_aux_item_lens)
+            manager.validate_aux_buffers(src_ptrs, src_lens)
+            with self.assertRaisesRegex(ValueError, "metadata buffer layout mismatch"):
+                manager.validate_aux_buffers(dst_ptrs, dst_lens)
 
     def test_mooncake_aux_transfer_uses_destination_row_stride(self):
         source = np.arange(192, dtype=np.uint8).reshape(3, 64)
@@ -959,6 +1002,8 @@ class TestDisaggregationWire(unittest.TestCase):
                 dst_aux_ptrs=[0x3000] * 8,
                 dst_aux_item_lens=[64] * 6 + [2048 if room == 21 else 4096, 64],
                 requires_dcp_relayout=False,
+                dst_tp_rank=0,
+                dst_attn_tp_size=1,
             )
             for room in (21, 22)
         }
@@ -1146,10 +1191,20 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
                     self.assertFalse(fully_checked)
                     self.assertIn(f"prefill=4 decode={dst_attn_tp_size}", mismatch)
 
-    def _run_room(self, prefill, dst_ranks, required_dst_info_num):
+    @staticmethod
+    def _run_room(
+        prefill,
+        dst_ranks,
+        required_dst_info_num,
+        *,
+        dst_attn_tp_size=None,
+        cp_tp_group_sharing=True,
+    ):
         """One last chunk with state through ``transfer_worker`` to the given
         decode attention-TP ranks; returns the engine write mock, which
         sees the aux writes (the state send is mocked)."""
+        if dst_attn_tp_size is None:
+            dst_attn_tp_size = prefill.state_tp_size
         prefill.kv_args.kv_data_ptrs = []
         prefill.kv_args.aux_data_ptrs = [0x5000]
         prefill.kv_args.aux_item_lens = [8]
@@ -1189,7 +1244,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
             prefill.decode_kv_args_table[session] = SimpleNamespace(
                 requires_dcp_relayout=False,
                 dst_tp_rank=dst_rank,
-                dst_attn_tp_size=prefill.state_tp_size,
+                dst_attn_tp_size=dst_attn_tp_size,
                 dst_aux_ptrs=[0x6000],
                 dst_aux_item_lens=None,
             )
@@ -1219,7 +1274,8 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         prefill.maybe_send_extra = Mock(return_value=0)
         with (
             get_context().override_server_args(
-                enable_cp_tp_group_sharing=True, enable_unified_memory=False
+                enable_cp_tp_group_sharing=cp_tp_group_sharing,
+                enable_unified_memory=False,
             ),
             patch.object(envs.SGLANG_MOONCAKE_SEND_AUX_TCP, "get", return_value=False),
         ):
@@ -1258,6 +1314,167 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         self.assertIn("1 of 4 decode ranks", prefill.failure_records[42])
         prefill.maybe_send_extra.assert_not_called()
         transfer_data.assert_not_called()
+
+
+class TestAuxRowSingleWriter(unittest.TestCase):
+    """A decode rank can pull one request from several prefill ranks. Exactly
+    one of them writes the request's aux row into the decode slot."""
+
+    @staticmethod
+    def _real_senders(
+        *, prefill_tp, prefill_cp, decode_tp, dst_rank, mla, sharded, all_cp
+    ):
+        """The registered prefill ``(tp_rank, cp_rank)``s that send real data
+        to decode global TP rank ``dst_rank``."""
+        decode = object.__new__(CommonKVManager)
+        decode.attn_tp_size = decode_tp
+        decode.kv_args = SimpleNamespace(engine_rank=dst_rank)
+        decode.is_mla_backend = mla
+        decode.is_hybrid_mla_backend = False
+        decode.attn_cp_size, decode.attn_cp_rank = 1, 0
+        decode.pp_size, decode.pp_rank = 1, 0
+        decode.enable_all_cp_ranks_for_transfer = all_cp
+        info = SimpleNamespace(
+            attn_tp_size=prefill_tp,
+            attn_cp_size=prefill_cp,
+            pp_size=1,
+            enable_kv_cache_sharding=sharded,
+            enable_dsa_cache_layer_split=False,
+        )
+        decode._resolve_rank_mapping(info)
+        # CommonKVReceiver._setup_bootstrap_infos: an MLA decode marks every
+        # TP rank but target_tp_rank as a dummy, which sends no data.
+        return [
+            (tp_rank, cp_rank)
+            for cp_rank in info.target_cp_ranks
+            for tp_rank in info.target_tp_ranks
+            if not mla or info.target_tp_rank in (None, tp_rank)
+        ]
+
+    @staticmethod
+    def _prefill(tp_rank, cp_rank, *, tp_size, cp_size, group_sharing):
+        """The prefill rank that registers as ``(tp_rank, cp_rank)``."""
+        prefill = object.__new__(CommonKVManager)
+        if group_sharing:
+            # register_to_bootstrap advertises CP rank r as TP rank r of a
+            # CP-1 prefill.
+            prefill.attn_tp_size, prefill.attn_tp_rank = 1, 0
+            prefill.attn_cp_size, prefill.attn_cp_rank = tp_size, tp_rank
+        else:
+            prefill.attn_tp_size, prefill.attn_tp_rank = tp_size, tp_rank
+            prefill.attn_cp_size, prefill.attn_cp_rank = cp_size, cp_rank
+        prefill.aux_writer_tp = prefill._resolve_aux_writer_tp()
+        return prefill
+
+    def test_one_of_the_ranks_a_decode_rank_pulls_from_writes_its_aux_row(self):
+        # (registered prefill TP, CP), decode attention TP, topology flags, and
+        # the writer for decode global TP ranks 0, 1, ... (two attention-DP
+        # groups). Decode attention-TP rank 0 always reads prefill rank (0, 0).
+        cases = [
+            # Equal TP: one sender per decode rank.
+            ((4, 1), 4, {}, [(0, 0), (1, 0), (2, 0), (3, 0)] * 2),
+            # Wider decode: one sender, shared by several decode ranks.
+            ((2, 1), 4, {}, [(0, 0), (0, 0), (1, 0), (1, 0)] * 2),
+            # Narrower non-MLA decode: P // D senders each, the first writes.
+            ((2, 1), 1, {}, [(0, 0)] * 2),
+            ((4, 1), 2, {}, [(0, 0), (2, 0)] * 2),
+            ((4, 1), 1, {}, [(0, 0)] * 2),
+            # Narrower MLA decode: the others are dummies.
+            ((4, 1), 2, {"mla": True}, [(0, 0), (2, 0)] * 2),
+            # CP prefill: CP rank 0 alone, or every CP rank.
+            ((1, 4), 1, {}, [(0, 0)] * 2),
+            ((1, 4), 1, {"all_cp": True}, [(0, 0)] * 2),
+            ((2, 2), 1, {"all_cp": True}, [(0, 0)] * 2),
+            ((2, 2), 2, {"all_cp": True}, [(0, 0), (1, 0)] * 2),
+            # KV sharding: every TP rank sends pages, the matched one the row.
+            ((4, 1), 4, {"sharded": True}, [(0, 0), (1, 0), (2, 0), (3, 0)] * 2),
+            (
+                (4, 1),
+                4,
+                {"sharded": True, "mla": True},
+                [(0, 0), (1, 0), (2, 0), (3, 0)] * 2,
+            ),
+            # KV sharding over a CP group: every CP rank sends pages.
+            ((2, 2), 2, {"sharded": True}, [(0, 0), (1, 0)] * 2),
+            # CP-TP group sharing: the CP ranks register as TP ranks.
+            ((4, 1), 4, {"group_sharing": True}, [(0, 0), (1, 0), (2, 0), (3, 0)] * 2),
+            ((4, 1), 2, {"group_sharing": True}, [(0, 0), (2, 0)] * 2),
+            (
+                (4, 1),
+                4,
+                {"group_sharing": True, "sharded": True},
+                [(0, 0), (1, 0), (2, 0), (3, 0)] * 2,
+            ),
+        ]
+        for (prefill_tp, prefill_cp), decode_tp, flags, expected in cases:
+            mla = flags.get("mla", False)
+            sharded = flags.get("sharded", False)
+            group_sharing = flags.get("group_sharing", False)
+            self.assertEqual(len(expected), 2 * decode_tp)
+            for dst_rank, writer in enumerate(expected):
+                with self.subTest(
+                    prefill=(prefill_tp, prefill_cp),
+                    decode_tp=decode_tp,
+                    dst_rank=dst_rank,
+                    **flags,
+                ):
+                    senders = self._real_senders(
+                        prefill_tp=prefill_tp,
+                        prefill_cp=prefill_cp,
+                        decode_tp=decode_tp,
+                        dst_rank=dst_rank,
+                        mla=mla,
+                        sharded=sharded,
+                        all_cp=flags.get("all_cp", False),
+                    )
+                    with get_context().override_server_args(
+                        enable_cp_tp_group_sharing=group_sharing
+                    ):
+                        writers = [
+                            rank
+                            for rank in senders
+                            if self._prefill(
+                                *rank,
+                                tp_size=prefill_tp,
+                                cp_size=prefill_cp,
+                                group_sharing=group_sharing,
+                            )._is_aux_writer(
+                                dst_tp_rank=dst_rank, dst_attn_tp_size=decode_tp
+                            )
+                        ]
+                    self.assertEqual(writers, [writer])
+
+    def test_mooncake_tp2_prefill_writes_a_tp1_decode_aux_row_from_rank_0(self):
+        """A non-MLA TP-1 decode pulls KV heads from both ranks of a TP-2
+        prefill. Both finish the room; only rank 0 writes the aux row."""
+        aux_write = call("decode:0", [(0x5000 + 2 * 8, 0x6000 + 5 * 8, 8)])
+        for rank, expected_writes in ((0, [aux_write]), (1, [])):
+            with self.subTest(rank=rank):
+                prefill = object.__new__(MooncakeKVManager)
+                prefill.attn_tp_size, prefill.attn_tp_rank = 2, rank
+                prefill.attn_cp_size, prefill.attn_cp_rank = 1, 0
+                prefill.kv_shard_size, prefill.kv_shard_rank = 1, 0
+                prefill.state_tp_size = 2
+                prefill.customized_info_enabled = False
+                prefill.exchange_aux_item_lens = False
+                prefill.is_mla_backend = prefill.is_hybrid_mla_backend = False
+                prefill.kv_args = SimpleNamespace(engine_rank=rank)
+                with get_context().override_server_args(
+                    enable_cp_tp_group_sharing=False
+                ):
+                    prefill.aux_writer_tp = prefill._resolve_aux_writer_tp()
+                transfer_data = TestKvShardedCpTpPrefillPairing._run_room(
+                    prefill,
+                    dst_ranks=[0],
+                    required_dst_info_num=1,
+                    dst_attn_tp_size=1,
+                    cp_tp_group_sharing=False,
+                )
+                self.assertEqual(prefill.request_status[42], KVPoll.Success)
+                prefill._send_multipart_locked.assert_called_once()
+                # Each rank still sends its own share of the state.
+                prefill.maybe_send_extra.assert_called_once()
+                self.assertEqual(transfer_data.call_args_list, expected_writes)
 
 
 class TestQwen4StateWire(unittest.TestCase):
@@ -1525,29 +1742,34 @@ class TestQwen4StateWire(unittest.TestCase):
         self.assertEqual(len(manager.sent), 1)
         self.assertEqual(manager.sent[0]["item_lens"], [16])
 
-    def test_draft_ring_sent_once_under_mixed_tp_on_non_mla(self):
+    def test_draft_ring_and_corrector_window_sent_once_under_mixed_tp(self):
+        state_types = [
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+        ]
         req = SimpleNamespace(
-            room=42, mooncake_session_id="session", dst_state_indices=[[5, 6], [3]]
+            room=42,
+            mooncake_session_id="session",
+            dst_state_indices=[[8, 9], [4], [5, 6], [3]],
         )
         decode_info = SimpleNamespace(
             dst_attn_tp_size=1,
-            dst_state_data_ptrs=[[2000], [3000]],
-            dst_state_item_lens=[[576], [4]],
-            dst_state_dim_per_tensor=[[], []],
-            dst_state_layer_ids=[[], []],
+            dst_state_data_ptrs=[[1500], [1600], [2000], [3000]],
+            dst_state_item_lens=[[512], [4], [576], [4]],
+            dst_state_dim_per_tensor=[[], [], [], []],
+            dst_state_layer_ids=[[], [], [], []],
         )
-        for engine_rank, expected in (
-            (0, [StateType.DRAFT_RING, StateType.REQUEST_ROW]),
-            (1, []),
-        ):
+        for engine_rank, expected in ((0, state_types), (1, [])):
             manager = self._qsa_compressed_manager(src_item_len=576)
             manager.kv_args = SimpleNamespace(
                 engine_rank=engine_rank,
-                state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
-                state_data_ptrs=[[1000], [1100]],
-                state_item_lens=[[576], [4]],
-                state_dim_per_tensor=[[], []],
-                state_layer_ids=[[], []],
+                state_types=state_types,
+                state_data_ptrs=[[900], [950], [1000], [1100]],
+                state_item_lens=[[512], [4], [576], [4]],
+                state_dim_per_tensor=[[], [], [], []],
+                state_layer_ids=[[], [], [], []],
             )
             attach_mooncake_transport(
                 manager,
@@ -1558,7 +1780,7 @@ class TestQwen4StateWire(unittest.TestCase):
             rc = MooncakeKVManager.maybe_send_extra(
                 manager,
                 req,
-                [[1, 2], [7]],
+                [[10, 11], [2], [1, 2], [7]],
                 None,
                 target_rank_registration_info=decode_info,
             )
@@ -1899,7 +2121,7 @@ class TestMooncakeTransferInfoIsDummy(unittest.TestCase):
         ]
 
     def test_dummy_parses_dummy_and_clears_payload_fields(self):
-        info = TransferInfo.from_zmq(self._frames(b"", b"", b"", b"0"))
+        info = mooncake_legacy.parse_transfer(self._frames(b"", b"", b"", b"0"))
 
         self.assertTrue(info.is_dummy)
         self.assertEqual(info.dst_kv_indices.size, 0)
@@ -1963,24 +2185,25 @@ class TestStagingWatermark(unittest.TestCase):
         ctx = PrefillStagingContext(remote_watermarks={"session": old_watermark})
         self.assertFalse(is_watermark_ready(ctx, "session", rnd, offset + 80))
         handle_watermark_msg(
-            ctx, [b"WATERMARK", str(new.watermark_round).encode(), b"0", b"session"]
+            ctx, Watermark(round=new.watermark_round, tail=0, session_id="session")
         )
         self.assertTrue(is_watermark_ready(ctx, "session", rnd, offset + 80))
         _, offset, rnd = new.assign(80)  # wraps over the still-unconsumed first slot
         handle_watermark_msg(
-            ctx, [b"WATERMARK", str(old_watermark[0]).encode(), b"0", b"session"]
+            ctx, Watermark(round=old_watermark[0], tail=0, session_id="session")
         )
         self.assertFalse(is_watermark_ready(ctx, "session", rnd, offset + 80))
         new.free(first_id)
         wm_round, wm_tail = new.get_watermark()
         handle_watermark_msg(
             ctx,
-            [b"WATERMARK", str(wm_round).encode(), str(wm_tail).encode(), b"session"],
+            Watermark(round=wm_round, tail=wm_tail, session_id="session"),
         )
         self.assertTrue(is_watermark_ready(ctx, "session", rnd, offset + 80))
 
     def test_role_switch_registration_reserves_the_refresh_wire_slot(self):
-        manager = SimpleNamespace(
+        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager.__dict__.update(
             get_session_id=Mock(return_value="session"),
             kv_args=SimpleNamespace(
                 kv_data_ptrs=[4096],
@@ -2007,18 +2230,34 @@ class TestStagingWatermark(unittest.TestCase):
         )
         legacy = MooncakeKVManager.build_receiver_registration_message(manager)
         self.assertEqual(len(legacy), 24)
-        self.assertFalse(KVArgsRegisterInfo.from_zmq(legacy).requires_session_refresh)
-        self.assertTrue(KVArgsRegisterInfo.from_zmq(legacy).dst_needs_full_draft_kv)
-        self.assertEqual(KVArgsRegisterInfo.from_zmq(legacy).num_draft_entries, 0)
+        self.assertFalse(
+            mooncake_legacy.parse_register(legacy).requires_session_refresh
+        )
+        self.assertTrue(mooncake_legacy.parse_register(legacy).dst_needs_full_draft_kv)
+        self.assertEqual(mooncake_legacy.parse_register(legacy).num_draft_entries, 0)
+        self.assertEqual(
+            mooncake_legacy.encode_register(mooncake_legacy.parse_register(legacy)),
+            legacy,
+        )
         manager._role_switch_enabled = True
         message = MooncakeKVManager.build_receiver_registration_message(manager)
         self.assertEqual(message[:24], legacy)
         self.assertEqual(message[24:], [b"1"])
-        self.assertTrue(KVArgsRegisterInfo.from_zmq(message).requires_session_refresh)
+        self.assertTrue(
+            mooncake_legacy.parse_register(message).requires_session_refresh
+        )
+        self.assertEqual(
+            mooncake_legacy.encode_register(mooncake_legacy.parse_register(message)),
+            message,
+        )
         manager.decode_enable_radix_cache = False
         message = MooncakeKVManager.build_receiver_registration_message(manager)
-        self.assertFalse(KVArgsRegisterInfo.from_zmq(message).dst_needs_full_draft_kv)
-        self.assertTrue(KVArgsRegisterInfo.from_zmq(message).requires_session_refresh)
+        self.assertFalse(
+            mooncake_legacy.parse_register(message).dst_needs_full_draft_kv
+        )
+        self.assertTrue(
+            mooncake_legacy.parse_register(message).requires_session_refresh
+        )
 
     @patch("sglang.srt.disaggregation.common.staging_buffer.StagingBuffer")
     def test_empty_ring_restarts_at_zero(self, staging_buffer):
@@ -2079,7 +2318,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
             page_size=64, kv_item_lens=[4096, 4096], total_kv_head_num=4, engine_rank=0
         )
         handle_staging_req(
-            [b"STAGING_REQ", str(room).encode(), b"0", b"3", b"peer"],
+            StagingReq(room=room, chunk_idx=0, num_pages=3, session_id="peer"),
             allocator,
             kv_args,
             attn_tp_size=2,
@@ -2396,7 +2635,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
     def test_registration_carries_draft_entry_count(self):
         msg = self._manager(2).build_receiver_registration_message()
 
-        info = KVArgsRegisterInfo.from_zmq(msg)
+        info = mooncake_legacy.parse_register(msg)
 
         self.assertEqual(info.num_draft_entries, 2)
         self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
@@ -2700,7 +2939,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in seeds],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -2714,6 +2952,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
         )
         override.install()
         self.addCleanup(override.restore)
@@ -2752,7 +2991,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in wire_positions],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -2771,6 +3009,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
             disaggregation_mode="decode",
             enable_hisparse=False,
         )
@@ -2817,7 +3056,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 self._make_req(torch.tensor([0, 3, -1], dtype=torch.int32)),
             ],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -2836,6 +3074,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
             disaggregation_mode="decode",
             enable_hisparse=False,
         )

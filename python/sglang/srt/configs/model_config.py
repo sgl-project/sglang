@@ -28,7 +28,10 @@ from transformers.utils import cached_file
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
-from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
+from sglang.srt.configs.bailing_hybrid import (
+    BailingHybridConfig,
+    is_bailing_multi_gate_enabled,
+)
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.ernie55 import (
     ERNIE5_5_ARCHS,
@@ -38,6 +41,7 @@ from sglang.srt.configs.ernie55 import (
 )
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -724,6 +728,7 @@ class ModelConfig:
         uocr_v2_default_context_len: int = FALLBACK_CONTEXT_LENGTH,
         inkling2_loop_num_passes: Optional[int] = None,
         inkling2_loop_share_cache: bool = False,
+        load_format: Optional[str] = None,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -812,10 +817,19 @@ class ModelConfig:
             self.hf_config.architectures, self.hf_text_config
         )
         self.is_embedding_gemma = is_embedding_gemma(self.hf_text_config)
+        (
+            self.has_noncausal_attention,
+            self.has_inactive_beam_window,
+            self.has_custom_sliding_window,
+        ) = _bidir_attention_capabilities(
+            hf_config=self.hf_config,
+            hf_text_config=self.hf_text_config,
+        )
         self.embedding_model_spec = resolve_embedding_model_spec(
             self.hf_config.architectures,
             is_embedding_requested=bool(is_embedding),
             is_embedding_gemma=self.is_embedding_gemma,
+            hf_config=self.hf_config,
         )
 
         rope_scaling = getattr(self.hf_text_config, "rope_parameters", None) or getattr(
@@ -1061,6 +1075,7 @@ class ModelConfig:
 
         # Verify quantization
         self._verify_quantization()
+        self._apply_load_format_quantization(load_format)
 
         if getattr(self.hf_config, "dual_chunk_attention_config", None) is not None:
             logger.warning(
@@ -1128,6 +1143,21 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
+        # A config can be built before the load-format hook, so apply the
+        # path-forced format here too. A draft's named format wins.
+        from sglang.srt.arg_groups.model_path_hook import load_format_forced_by_path
+
+        load_format = load_format_forced_by_path(cfg.model_path) or cfg.load_format
+        if is_draft_model:
+            draft_path = cfg.speculative_draft_model_path
+            draft_forced = (
+                "runai_streamer"
+                if draft_path is not None and is_runai_obj_uri(draft_path)
+                else None
+            )
+            load_format = (
+                cfg.speculative_draft_load_format or draft_forced or load_format
+            )
         return ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
@@ -1162,6 +1192,7 @@ class ModelConfig:
             ).default_context_length(),
             inkling2_loop_num_passes=cfg.inkling2_loop_num_passes,
             inkling2_loop_share_cache=cfg.inkling2_loop_share_cache,
+            load_format=load_format,
             **kwargs,
         )
 
@@ -1352,6 +1383,14 @@ class ModelConfig:
             "BailingMoeV3ForCausalLM",
         ]:
             self.hf_config.architectures[0] = "BailingMoeForCausalLMNextN"
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0] == "BailingMoeForCausalLMNextN"
+            and isinstance(self.hf_config, BailingHybridConfig)
+        ):
+            # The NextN draft builds one full-attention layer; set the layout
+            # before anything sizes it.
+            self.hf_config.for_nextn_model = True
         if (
             is_draft_model
             and self.hf_config.architectures[0] == "Ernie4_5_MoeForCausalLM"
@@ -2251,6 +2290,18 @@ class ModelConfig:
             return has_hf_quant_config(self.model_path)
         return True
 
+    def _apply_load_format_quantization(self, load_format: Optional[str]) -> None:
+        """``flash_rl`` builds an unquantized checkpoint with native FP8."""
+        # Compared as ``LoadConfig`` normalizes it: a string in any case.
+        if isinstance(load_format, str):
+            load_format = load_format.lower()
+        if load_format == LoadFormat.FLASH_RL and not self.quantization:
+            logger.info(
+                "QuantizedRL: Setting quantization to fp8 (native SGLang support). "
+                "Model will be loaded with FP8 infrastructure"
+            )
+            self.quantization = "fp8"
+
     def _get_modelopt_quant_type(self) -> str:
         """Extract ModelOpt quantization type from unified quantization flag."""
         if self.quantization == "modelopt_fp8":
@@ -2682,6 +2733,54 @@ def is_embedding_nemotron3(config) -> bool:
     )
 
 
+_UNSUPPORTED_BIDIR_WINDOW_ARCHS = frozenset(
+    {
+        "IQuestLoopCoderForCausalLM",
+        "JetNemotronForCausalLM",
+        "JetVLMForConditionalGeneration",
+    }
+)
+
+
+def _has_noncausal_attention_fields(*, config_fields: dict, text_fields: dict) -> bool:
+    architectures = config_fields.get("architectures") or ()
+    is_hrm_text = (
+        config_fields.get("model_type") == "hrm_text"
+        or "HrmTextForCausalLM" in architectures
+    )
+    return (
+        text_fields.get("is_causal") is False
+        or bool(text_fields.get("use_bidirectional_attention"))
+        or is_hrm_text
+    )
+
+
+def _bidir_attention_capabilities(
+    *, hf_config, hf_text_config
+) -> tuple[bool, bool, bool]:
+    config_fields = hf_config.to_dict()
+    text_fields = (
+        config_fields if hf_text_config is hf_config else hf_text_config.to_dict()
+    )
+    architectures = config_fields.get("architectures") or ()
+    has_noncausal = _has_noncausal_attention_fields(
+        config_fields=config_fields, text_fields=text_fields
+    )
+    layer_types = text_fields.get("layer_types")
+    # Matches _is_listed_hybrid_swa_model: all-full Beam builds no sliding window.
+    has_inactive_beam_window = (
+        "BeamForCausalLM" in architectures
+        and isinstance(layer_types, (list, tuple))
+        and bool(layer_types)
+        and "sliding_attention" not in layer_types
+    )
+    # These architectures build local windows outside top-level sliding_window.
+    has_custom_window = any(
+        arch in _UNSUPPORTED_BIDIR_WINDOW_ARCHS for arch in architectures
+    )
+    return has_noncausal, has_inactive_beam_window, has_custom_window
+
+
 def is_generation_model(model_architectures: List[str], is_embedding: bool = False):
     # We have two ways to determine whether a model is a generative model.
     # 1. Check the model architecture
@@ -2690,6 +2789,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
     if (
         "LlamaEmbeddingModel" in model_architectures
         or "MistralModel" in model_architectures
+        or "Mistral3ForSequenceClassification" in model_architectures
         or "LlamaForSequenceClassification" in model_architectures
         or "LlamaForSequenceClassificationWithNormal_Weights" in model_architectures
         or "InternLM2ForRewardModel" in model_architectures
@@ -2700,6 +2800,8 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "Qwen3Model" in model_architectures
         or "CLIPModel" in model_architectures
         or "BertModel" in model_architectures
+        or "ModernBertModel" in model_architectures
+        or "ModernBertForMaskedLM" in model_architectures
         or "EmbeddingNemotron3Model" in model_architectures
         or "Contriever" in model_architectures
         or "BertForSequenceClassification" in model_architectures
@@ -2748,11 +2850,13 @@ multimodal_model_archs = [
     "Lfm3AudioForConditionalGeneration",
     "Lfm3OmniForConditionalGeneration",
     "LightOnOCRForConditionalGeneration",
+    "RadioMBartPrefixForCausalLM",
     *MIMO_V2_MULTIMODAL_ARCHS,
     "MiMoV2ASRForCausalLM",
     "MiniCPMO",
     "MiniCPMV",
     "Mistral3ForConditionalGeneration",
+    "Mistral3ForSequenceClassification",
     "MultiModalityCausalLM",
     "MllamaForConditionalGeneration",
     "MossVLForConditionalGeneration",
@@ -2836,6 +2940,8 @@ multimodal_piecewise_cuda_graph_supported_model_archs = [
 multimodal_breakable_cuda_graph_supported_model_archs = [
     "MiniMaxM3SparseForConditionalGeneration",
     "Cohere2VisionForConditionalGeneration",
+    "Gemma4ForConditionalGeneration",
+    "Gemma4UnifiedForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
     "InternS2MobiusForConditionalGeneration",
     "PaddleOCRVLForConditionalGeneration",
@@ -2843,6 +2949,8 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
+    "Qwen3VLForConditionalGeneration",
+    "Qwen3VLMoeForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
@@ -2934,6 +3042,19 @@ _cross_encoding_pooler_archs = [
 
 def is_cross_encoding_pooler_model(model_architectures: List[str]) -> bool:
     return any(arch in _cross_encoding_pooler_archs for arch in model_architectures)
+
+
+# --language-only builds no encoder for these, so images cannot fall back to local work
+_encoderless_language_only_archs = [
+    "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+    "MuseSparkForConditionalGeneration",
+    *INKLING2_ARCHS,
+]
+
+
+def is_encoderless_language_only_model(model_architectures: List[str]) -> bool:
+    return any(arch in _encoderless_language_only_archs for arch in model_architectures)
 
 
 # SequenceClassification models whose forward routes the head through
