@@ -1788,40 +1788,16 @@ class UnifiedRadixCache(BasePrefixCache):
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
         is_finished = req.finished()
-        previous_prefix_len = req.kv.cache_protected_len
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         if is_finished:
-            if previous_prefix_len and self.is_swa_enabled and self.is_mamba_enabled:
-                self._touch_prompt_checkpoint(req, previous_prefix_len)
             self._release_request_mamba(req)
-
-    def _touch_prompt_checkpoint(self, req: Req, checkpoint_len: int) -> None:
-        # A follow-up needs the window at the prefill checkpoint, even when
-        # decode finishes before it has another state to insert.
-        prompt = RadixKey(
-            req.origin_input_ids,
-            req.extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
-        )
-        prompt_len = len(prompt)
-        if checkpoint_len < req.kv.cache_protected_len <= prompt_len:
-            # The final insert already refreshed a later checkpoint in the prompt.
-            return
-        if checkpoint_len > prompt_len:
-            # Re-prefill after retraction can include output. Walk back to an
-            # existing boundary so touching the prompt cannot split a node.
-            (path,) = self.tree_core.collect_path_info([req.last_node])
-            checkpoint_len = max(
-                (n.path_end for n in path if n.path_end <= prompt_len), default=0
-            )
-        if checkpoint_len:
-            self.touch_prefix(prompt[:checkpoint_len])
 
     def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
+        if req.bidir_prefix_len >= 0:
+            up_to = min(up_to, req.bidir_prefix_len)
         token_ids = req.full_untruncated_fill_ids[:up_to]
 
         if self.disable:
@@ -1856,6 +1832,16 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
+        cleanup_params = insert_params
+        if req.bidir_prefix_len > 0:
+            effective_cache_len, insert_params = self._bidir_state_block_fallback(
+                req=req,
+                token_ids_len=len(token_ids),
+                is_finished=is_finished,
+                effective_cache_len=effective_cache_len,
+                insert_params=insert_params,
+            )
+
         radix_key = RadixKey.from_req(
             req,
             token_ids[:effective_cache_len],
@@ -1871,8 +1857,13 @@ class UnifiedRadixCache(BasePrefixCache):
             # sliding window of live SWA and the match after the insert rejects it.
             # The insert stops at page_floor(len(radix_key)), and a bigram key is
             # one shorter than the tokens it spans, so measure the key.
+            frontier = len(radix_key) - 1
+            if insert_params.mamba_checkpoint_dropped:
+                # Nothing is inserted, so no leaf needs a window behind the key:
+                # retire behind the request's own frontier, as decode does.
+                frontier = len(token_ids) - 1
             for comp in self._components_tuple:
-                comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
+                comp.free_out_of_window_slots(req, frontier, insert_params)
 
         if effective_cache_len <= 0:
             for comp in self._components_tuple:
@@ -1917,10 +1908,23 @@ class UnifiedRadixCache(BasePrefixCache):
             # prefix.
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
-                    req, is_finished=is_finished, insert_params=insert_params
+                    req=req, is_finished=is_finished, insert_params=cleanup_params
                 )
             return
         req.kv.record_insert(page_aligned_len)
+        last_node = result.last_device_node
+
+        if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
+            # A bidir request reuses a state block only when all of it matched,
+            # so keep the state KV past the component checkpoint.
+            page_aligned_len, last_node = self._keep_bidir_state_block(
+                req=req,
+                token_ids=token_ids,
+                kv_indices=kv_indices_orig,
+                insert_params=insert_params,
+                page_aligned_len=page_aligned_len,
+                last_node=last_node,
+            )
 
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
@@ -1950,7 +1954,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # With PD decode radix caching, SWA matching can stop short of the inserted path.
         # Repoint from that path to protect all tree-owned KV.
-        new_last_node = result.last_device_node
+        new_last_node = last_node
         new_indices = self.path_device_indices(new_last_node)
         new_prefix_len = result.prefix_len
         assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
@@ -1988,10 +1992,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # cleanup
         for comp in self._components_tuple:
             comp.cleanup_after_caching_req(
-                req,
+                req=req,
                 is_finished=is_finished,
                 insert_result=result,
-                insert_params=insert_params,
+                insert_params=cleanup_params,
             )
 
         if (
@@ -2007,9 +2011,7 @@ class UnifiedRadixCache(BasePrefixCache):
             from sglang.srt.managers.req_types import FINISH_ABORT
 
             if not isinstance(req.finished_reason, FINISH_ABORT):
-                self.session_refs.register_session_ref(
-                    req, leaf=result.last_device_node
-                )
+                self.session_refs.register_session_ref(req=req, leaf=last_node)
 
         # After the last prefill chunk, decode retires the request's own window, so
         # the rest of the forward must enter the tree now to keep a window at its end.
@@ -2020,6 +2022,66 @@ class UnifiedRadixCache(BasePrefixCache):
             and up_to >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+
+    def _bidir_state_block_fallback(
+        self,
+        *,
+        req: Req,
+        token_ids_len: int,
+        is_finished: bool,
+        effective_cache_len: int,
+        insert_params: InsertParams,
+    ) -> tuple[int, InsertParams]:
+        if not (
+            is_finished
+            and effective_cache_len <= 0 < req.bidir_prefix_len <= token_ids_len
+            and req.kv.cache_protected_len < req.bidir_prefix_len
+        ):
+            return effective_cache_len, insert_params
+        # No component checkpoint, as the state ran past the key while decoding;
+        # keep the state block via a copy, so cleanup still frees the staged state.
+        state_params = replace(
+            insert_params,
+            mamba_value=None,
+            mamba_host_value=None,
+            mamba_host_src=None,
+            allow_missing_mamba=True,
+        )
+        return req.bidir_prefix_len, state_params
+
+    def _keep_bidir_state_block(
+        self,
+        *,
+        req: Req,
+        token_ids,
+        kv_indices: torch.Tensor,
+        insert_params: InsertParams,
+        page_aligned_len: int,
+        last_node: Any,
+    ) -> tuple[int, Any]:
+        state_key = RadixKey.from_req(
+            req,
+            token_ids[: req.bidir_prefix_len],
+            is_bigram=self.tree_core.is_eagle,
+        ).page_aligned(self.page_size)
+        with self._linker_offload_skip_prefix(req=req, token_ids=token_ids):
+            state_result = self.insert(
+                replace(
+                    insert_params,
+                    key=state_key,
+                    value=kv_indices[: len(state_key)].to(dtype=torch.int64, copy=True),
+                    mamba_value=None,
+                    mamba_host_value=None,
+                    mamba_host_src=None,
+                    allow_missing_mamba=True,
+                    prev_prefix_len=page_aligned_len,
+                    inserted_len=page_aligned_len,
+                )
+            )
+        if state_result.rotation_tail_declined:
+            return page_aligned_len, last_node
+        req.kv.record_insert(len(state_key))
+        return len(state_key), state_result.last_device_node
 
     @rank_consensus(same_params=["req.rid"])
     def advance_unpublished_req(self, req: Req) -> None:
@@ -5148,7 +5210,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             if self.pp_size > 1:
                 self._commit_pp_linker_offloads()
-            else:
+            # Every rank queues the same offloads in the same step, so all ranks
+            # skip this per-step CPU all-reduce together when none is in flight.
+            elif self.linker.pending_offloads:
                 self._commit_linker_offloads()
             self.linker.check_prefetch_events()
             return

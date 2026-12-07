@@ -228,7 +228,7 @@ class TestXpuGraphCapture(CustomTestCase):
             """
             import torch
             from sglang.srt.utils import xpu_vmm_utils as vmm
-            from sglang.srt.weight_cache.vmm_fd_xpu import tensor_from_pointer
+            from sglang.srt.utils.device import tensor_from_pointer
 
             torch.xpu.set_device(0)
             nbytes = vmm.aligned_size(1 << 20)

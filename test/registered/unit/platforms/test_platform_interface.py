@@ -406,6 +406,47 @@ class TestMpsDeviceMixin(CustomTestCase):
                 device_utils.get_device.cache_clear()
 
 
+class TestXpuAvailableMemory(CustomTestCase):
+    """Regression tests for XpuSRTPlatform.get_available_memory."""
+
+    def test_xpu_platform_memory_query_guards(self):
+        total = 16 << 30
+        props = MagicMock(total_memory=total)
+        cases = (
+            ("cross_process", 1 << 30, (3 << 30, total), None, 3 << 30),
+            ("clamp_214_overreport", 10 << 30, (total, total), None, 6 << 30),
+            (
+                "sysman_runtime_error_fallback",
+                4 << 30,
+                None,
+                RuntimeError("Sysman unavailable"),
+                12 << 30,
+            ),
+            ("missing_query_fallback", 4 << 30, None, AttributeError(), 12 << 30),
+        )
+
+        for name, allocated, mem_info, side_effect, expected_free in cases:
+            with (
+                self.subTest(case=name),
+                patch.object(torch.xpu, "is_available", return_value=True),
+                patch.object(torch.xpu, "device_count", return_value=2),
+                patch.object(torch.xpu, "current_device", return_value=1),
+                patch.object(torch.xpu, "get_device_properties", return_value=props),
+                patch.object(torch.xpu, "memory_allocated", return_value=allocated),
+                patch.object(
+                    torch.xpu,
+                    "mem_get_info",
+                    return_value=mem_info,
+                    side_effect=side_effect,
+                ) as mem_get_info,
+            ):
+                self.assertEqual(
+                    XpuSRTPlatform().get_available_memory(1),
+                    (expected_free, total),
+                )
+                mem_get_info.assert_called_once_with(1)
+
+
 class TestPinMemoryAvailability(CustomTestCase):
     """Tests for common pin-memory helper dispatch through platforms."""
 

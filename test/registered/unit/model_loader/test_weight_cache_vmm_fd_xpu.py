@@ -29,15 +29,17 @@ from unittest import mock
 
 import torch
 
+import sglang.srt.platforms as platforms_mod
+import sglang.srt.utils as sglang_utils
 from sglang.srt.utils.xpu_vmm_utils import ZeVmmError
-from sglang.srt.weight_cache import vmm_fd_xpu
+from sglang.srt.weight_cache import transport as transport_mod
+from sglang.srt.weight_cache import vmm_driver as vmm_driver_mod
 from sglang.srt.weight_cache.protocol import recv_msg
-from sglang.srt.weight_cache.transport import VMM_FD_BACKEND
-from sglang.srt.weight_cache.vmm_fd_xpu import (
-    XpuVmmFdTransportBackend,
-    allocation_granularity,
-    check_device_indices,
+from sglang.srt.weight_cache.transport import (
+    VMM_FD_BACKEND,
+    VmmFdTransportBackend,
 )
+from sglang.srt.weight_cache.vmm_driver import XpuVmmDriver
 from sglang.srt.weight_cache.vmm_layout import SLOT_ALIGNMENT
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -149,6 +151,9 @@ class _FakeLevelZero:
 
     ZeVmmError = ZeVmmError
     CAPACITY = 64 << 20
+    ACCESS_NONE = 0
+    ACCESS_READWRITE = 1
+    ACCESS_READONLY = 2
 
     def __init__(self, *, page_size=PAGE_SIZE, device_count=1, create_fails_after=None):
         self.page_size = page_size
@@ -252,42 +257,64 @@ class _FakeLevelZero:
         return reservation
 
 
-class _HostXpuBackend(XpuVmmFdTransportBackend):
-    """The XPU backend with its torch.xpu calls answered on the host.
+class _HostPlatform:
+    device_type = "xpu"
+    """Answer the backend's device calls on the host.
 
-    Only the device calls and the storage construction are replaced, so that
-    this runs where no XPU exists; every Level Zero decision stays real code.
+    The backend reaches the device through ``current_platform`` now rather than
+    through subclass hooks, so this is where a host-only run is made possible;
+    every Level Zero decision below stays real code.
     """
 
     free_bytes = 1 << 40
 
-    def _empty_cache(self) -> None:
+    def get_device(self, device_id: int = 0) -> torch.device:
+        return CPU if device_id == 0 else torch.device("cpu", device_id)
+
+    def empty_cache(self) -> None:
         pass
 
-    def _synchronize(self) -> None:
+    def synchronize(self) -> None:
         pass
 
-    def _free_device_bytes(self) -> int:
-        return self.free_bytes
+    def get_available_memory(self, device_id: int = 0):
+        return (self.free_bytes, self.free_bytes)
 
-    @property
-    def _device_index(self) -> int:
-        return 0
 
-    def _current_device(self) -> torch.device:
-        return CPU
+def _host_tensor(pointer: int, nbytes: int, *, shape=None, dtype=torch.uint8, device_id):
+    storage = torch._C._construct_storage_from_data_pointer(pointer, CPU, nbytes)
+    return torch.empty(0, dtype=dtype).set_(storage, 0, shape or (nbytes,))
 
-    def _tensor_from_pointer(self, pointer: int, nbytes: int) -> torch.Tensor:
-        storage = torch._C._construct_storage_from_data_pointer(pointer, CPU, nbytes)
-        return torch.empty(0, dtype=torch.uint8).set_(storage, 0, (nbytes,))
+
+def _xpu_driver(fake) -> XpuVmmDriver:
+    """An XpuVmmDriver whose Level Zero module is the host fake.
+
+    Built without __init__ because that imports the real xpu_vmm_utils, but it
+    repeats __init__'s guard so "an unsupported driver is refused" still has
+    something to refuse.
+    """
+    driver = XpuVmmDriver.__new__(XpuVmmDriver)
+    driver.xpu = fake
+    if reason := fake.vmm_unsupported_reason():
+        raise RuntimeError(f"Level Zero VMM weight sharing unavailable: {reason}")
+    return driver
 
 
 @contextlib.contextmanager
 def _level_zero(**kwargs):
     fake = _FakeLevelZero(**kwargs)
+    platform = _HostPlatform()
     try:
         with (
-            mock.patch.object(vmm_fd_xpu, "xpu_vmm", fake),
+            mock.patch.object(sglang_utils, "xpu_vmm_utils", fake, create=True),
+            mock.patch.object(transport_mod, "current_platform", platform),
+            # The map-failure diagnostic reads the platform late, by module
+            # attribute, so that it cannot be the thing that raises.
+            mock.patch.object(platforms_mod, "current_platform", platform),
+            mock.patch.object(transport_mod, "tensor_from_pointer", _host_tensor),
+            mock.patch.object(
+                transport_mod, "_vmm_driver", lambda: _xpu_driver(fake)
+            ),
             mock.patch.object(
                 torch.xpu, "device_count", return_value=fake.device_count()
             ),
@@ -297,9 +324,12 @@ def _level_zero(**kwargs):
         fake.close()
 
 
-def _backend(fake, *, max_alloc_bytes=1 << 30) -> _HostXpuBackend:
-    return _HostXpuBackend(
-        device=CPU, granularity=fake.page_size, max_alloc_bytes=max_alloc_bytes
+def _backend(fake, *, max_alloc_bytes=1 << 30) -> VmmFdTransportBackend:
+    return VmmFdTransportBackend(
+        device=CPU,
+        prop=0,
+        granularity=fake.page_size,
+        max_alloc_bytes=max_alloc_bytes,
     )
 
 
@@ -318,20 +348,20 @@ class TestGranularity(CustomTestCase):
             fake.query_page_size = lambda size, *, device_index=0: (
                 sizes.append(size) or PAGE_SIZE
             )
-            self.assertEqual(allocation_granularity(0), PAGE_SIZE)
-        self.assertEqual(sizes, [vmm_fd_xpu._GRANULARITY_PROBE_BYTES])
+            self.assertEqual(_xpu_driver(fake).granularity(0), PAGE_SIZE)
+        self.assertEqual(sizes, [vmm_driver_mod._GRANULARITY_PROBE_BYTES])
 
     def test_a_page_size_that_breaks_slot_alignment_is_refused(self):
-        with _level_zero(page_size=SLOT_ALIGNMENT + 1):
+        with _level_zero(page_size=SLOT_ALIGNMENT + 1) as fake:
             with self.assertRaisesRegex(RuntimeError, "slot alignment"):
-                allocation_granularity(0)
+                _xpu_driver(fake).granularity(0)
 
     def test_a_reservation_whose_pages_do_not_divide_the_alignment_is_refused(self):
         with _level_zero() as fake:
             backend = _backend(fake)
             fake.page_size = 3 << 20  # does not divide the 2 MiB alignment
             with self.assertRaisesRegex(RuntimeError, "does not divide"):
-                backend._reserve(6 << 20)
+                _xpu_driver(fake).reserve(6 << 20, 0, 0, backend._granularity)
         self.assertTrue(fake.reservations[-1].closed)
 
 
@@ -340,15 +370,15 @@ class TestDeviceIndices(CustomTestCase):
         """Allocations are addressed by the torch device index while the driver
         layer indexes its own list; ZE_AFFINITY_MASK can shorten one of them
         and silently put the weights on another card."""
-        with _level_zero(device_count=8):
+        with _level_zero(device_count=8) as fake:
             with mock.patch.object(torch.xpu, "device_count", return_value=4):
                 with self.assertRaisesRegex(RuntimeError, "ZE_AFFINITY_MASK"):
-                    check_device_indices()
+                    _xpu_driver(fake).check_device_indices()
 
     def test_matching_counts_pass(self):
-        with _level_zero(device_count=8):
+        with _level_zero(device_count=8) as fake:
             with mock.patch.object(torch.xpu, "device_count", return_value=8):
-                check_device_indices()
+                _xpu_driver(fake).check_device_indices()
 
 
 class TestForExport(CustomTestCase):
@@ -356,14 +386,15 @@ class TestForExport(CustomTestCase):
         with _level_zero() as fake:
             fake.unsupported_reason = "no dma-buf fd"
             with self.assertRaisesRegex(RuntimeError, "no dma-buf fd"):
-                XpuVmmFdTransportBackend.for_export(0)
+                VmmFdTransportBackend.for_export(0)
 
     def test_a_supported_driver_yields_a_backend_on_that_device(self):
         with _level_zero() as fake:
-            backend = XpuVmmFdTransportBackend.for_export(3)
-        self.assertEqual(backend.device_type, "xpu")
+            backend = VmmFdTransportBackend.for_export(3)
         self.assertEqual(backend.name, VMM_FD_BACKEND)
-        self.assertEqual(backend._device, torch.device("xpu", 3))
+        # _HostPlatform stands in for the device; what matters is that
+        # for_export targeted the index it was asked for.
+        self.assertEqual(backend._device, torch.device("cpu", 3))
         self.assertEqual(backend._granularity, fake.page_size)
 
 
@@ -374,7 +405,8 @@ class TestDaemonExport(CustomTestCase):
         holding a handle."""
         with _level_zero(create_fails_after=0) as fake:
             backend = _backend(fake)
-            backend.free_bytes = 1 << 20
+            _HostPlatform.free_bytes = 1 << 20
+            self.addCleanup(setattr, _HostPlatform, "free_bytes", 1 << 40)
             with self.assertRaisesRegex(RuntimeError, "ERROR_OUT_OF_DEVICE_MEMORY"):
                 backend.prepare_export(_state(w=torch.ones(1024)))
         self.assertEqual(len(fake.physicals), 1)
@@ -383,7 +415,8 @@ class TestDaemonExport(CustomTestCase):
     def test_the_out_of_memory_message_names_the_free_memory_and_the_cause(self):
         with _level_zero(create_fails_after=0) as fake:
             backend = _backend(fake)
-            backend.free_bytes = 4096
+            _HostPlatform.free_bytes = 4096
+            self.addCleanup(setattr, _HostPlatform, "free_bytes", 1 << 40)
             with self.assertRaises(RuntimeError) as caught:
                 backend.prepare_export(_state(w=torch.ones(1024)))
         message = str(caught.exception)
@@ -444,7 +477,12 @@ class TestEngineImport(CustomTestCase):
             client = _backend(fake)
             with self.assertRaisesRegex(RuntimeError, "not multiples of"):
                 client._map_imported(fds, [sizes[0] + SLOT_ALIGNMENT])
-            self.assertEqual(fake.imported, [])
+            # The shared path needs an imported handle to ask the driver for
+            # its granularity, so the refusal lands after the import rather
+            # than before it. What matters is that it comes before any mapping
+            # and leaves nothing behind.
+            self.assertTrue(all(p.closed for p in fake.imported))
+            self.assertIsNone(client._reservation)
 
     def test_a_failed_map_leaves_neither_a_handle_nor_a_reservation(self):
         with _exported_allocations(2, create_fails_after=1) as (fake, sizes, fds):
@@ -498,7 +536,7 @@ class TestEngineImport(CustomTestCase):
             client = _backend(fake)
             client._map_imported(fds, sizes)
             fake.imported[1].close = mock.Mock(side_effect=ZeVmmError("handle in use"))
-            with self.assertLogs(vmm_fd_xpu.logger, "WARNING"):
+            with self.assertLogs(vmm_driver_mod.logger, "WARNING"):
                 client.close()
             self.assertTrue(fake.imported[0].closed)
             self.assertTrue(fake.imported[2].closed)
@@ -581,7 +619,7 @@ class TestRoundTripThroughTheXpuHooks(CustomTestCase):
                     )
                     client = _backend(fake)
                     client.recv_fetch_state_response(b, recv_msg(b))
-                    bases.append(client._reservation_base)
+                    bases.append(client._reservation.base)
                     torch.testing.assert_close(
                         client.import_tensor(entries["w"]),
                         torch.ones(1024),

@@ -34,11 +34,8 @@ import torch
 from sglang.srt.layers.moe.utils import XPU_MOE_LD_PADDING_BYTES
 from sglang.srt.utils import xpu_vmm_utils as vmm
 from sglang.srt.weight_cache.protocol import recv_msg
-from sglang.srt.weight_cache.transport import VMM_FD_BACKEND
-from sglang.srt.weight_cache.vmm_fd_xpu import (
-    XpuVmmFdTransportBackend,
-    allocation_granularity,
-)
+from sglang.srt.weight_cache.transport import VMM_FD_BACKEND, VmmFdTransportBackend
+from sglang.srt.weight_cache.vmm_driver import XpuVmmDriver
 from sglang.test import xpu_vmm_test_utils as vmmtest
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -125,15 +122,16 @@ def _daemon(path: str, out, ready, engine_wrote, late_written, stop) -> None:
     try:
         torch.xpu.set_device(DEVICE_INDEX)
         device = torch.device("xpu", DEVICE_INDEX)
-        backend = XpuVmmFdTransportBackend(
+        backend = VmmFdTransportBackend(
             device=device,
-            granularity=allocation_granularity(DEVICE_INDEX),
+            prop=DEVICE_INDEX,
+            granularity=XpuVmmDriver().granularity(DEVICE_INDEX),
             max_alloc_bytes=_MAX_ALLOC_BYTES,
         )
         entries = backend.prepare_export(_expected_tensors(device))
         out["num_allocations"] = backend.num_allocations
         out["exported_bytes"] = backend.exported_bytes
-        out["reservation_base"] = backend._reservation_base
+        out["reservation_base"] = backend._reservation.base
         out["identities"] = _daemon_identities(backend)
         out["pid"] = os.getpid()
 
@@ -200,7 +198,7 @@ class _Engine:
     the engine sees them: an imported allocation cannot be exported again.
     """
 
-    class _Backend(XpuVmmFdTransportBackend):
+    class _Backend(VmmFdTransportBackend):
         def _map_imported(self, fds, sizes):
             self.identities = [
                 (identity.st_dev, identity.st_ino)
@@ -224,7 +222,7 @@ class _Engine:
 
     @property
     def base(self) -> int:
-        return self.backend._reservation_base
+        return self.backend._reservation.base
 
     def identities(self):
         return self.backend.identities
@@ -453,7 +451,7 @@ class TestXpuWeightCacheTransport(CustomTestCase):
         """A layout the engine rejects must cost neither a mapping nor an fd;
         the fds still queued on the socket die with it."""
         before = _open_fds()
-        backend = XpuVmmFdTransportBackend()
+        backend = VmmFdTransportBackend()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(_CONNECT_TIMEOUT_S)
         sock.connect(self.path)
@@ -492,9 +490,9 @@ class TestXpuWeightCacheTransport(CustomTestCase):
         self.assertEqual(total, float(sum(range(24))))
 
     def test_for_export_probes_the_driver_before_anything_is_packed(self):
-        backend = XpuVmmFdTransportBackend.for_export(DEVICE_INDEX)
+        backend = VmmFdTransportBackend.for_export(DEVICE_INDEX)
         try:
-            self.assertEqual(backend.device_type, "xpu")
+            self.assertIsInstance(backend._driver, XpuVmmDriver)
             self.assertEqual(backend._device, torch.device("xpu", DEVICE_INDEX))
             self.assertEqual(backend._granularity % 4096, 0)
             self.assertEqual(backend.num_allocations, 0)

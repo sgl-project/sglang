@@ -7,7 +7,7 @@ standing in for the VMM allocations:
 
   - the packing plan: slots, alignment, allocation sizes, aliasing
   - the daemon's export path (WeightCacheDaemon._export_state ->
-    CudaVmmFdTransportBackend.prepare_export): values, ties, and freeing every
+    VmmFdTransportBackend.prepare_export): values, ties, and freeing every
     original as its allocation is filled
   - the packing plan's sizes and the free device memory, logged before
     anything is allocated or copied, and the warning when the free memory is
@@ -50,7 +50,7 @@ from sglang.srt.weight_cache.protocol import (
 from sglang.srt.weight_cache.transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
-    CudaVmmFdTransportBackend,
+    VmmFdTransportBackend,
     TorchIpcTransportBackend,
     get_client_transport_backend,
     recv_fds,
@@ -89,6 +89,9 @@ def _fake_platform(device_type: str, transports):
         weight_cache_transports=lambda: transports,
         is_xpu=lambda: device_type == "xpu",
         is_cuda_alike=lambda: device_type in ("cuda", "rocm", "musa", "sail"),
+        # No test under this helper touches the device itself, and torch has no
+        # device type for some of the platforms named here.
+        get_device=lambda device_id=0: torch.device("cpu", device_id),
     )
     with mock.patch.object(transport, "current_platform", platform):
         yield
@@ -124,20 +127,64 @@ class _HostReservation:
         self.close_calls += 1
 
 
+class _CudaHostPlatform:
+    """Stand-in for ``current_platform`` while the backend packs into host
+    memory. The transport reaches the device through the platform now, so the
+    free-memory reading and the cache drops land here instead of on
+    ``torch.cuda``."""
+
+    device_type = "cuda"
+
+    def __init__(self, free_bytes: int):
+        self.free_bytes = free_bytes
+        self.empty_cache = mock.Mock()
+        self.synchronize = mock.Mock()
+
+    def get_device(self, device_id: int = 0) -> torch.device:
+        return torch.device("cuda", device_id)
+
+    def get_available_memory(self, device_id: int = 0):
+        return (self.free_bytes, self.free_bytes)
+
+    def is_cuda_alike(self) -> bool:
+        return True
+
+    def is_xpu(self) -> bool:
+        return False
+
+    def weight_cache_transports(self):
+        return CUDA_TRANSPORTS
+
+
 @contextlib.contextmanager
 def _host_vmm(free_bytes=1 << 40):
     """Run the vmm_fd backend's packing on host memory, with ``free_bytes`` of
     free device memory."""
+    platform = _CudaHostPlatform(free_bytes)
     with (
         mock.patch.object(cuda_vmm_utils, "VmmReservation", _HostReservation),
-        mock.patch.object(
-            cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
-        ),
+        mock.patch.object(transport, "tensor_from_pointer", _cpu_tensor_from_pointer),
+        mock.patch.object(transport, "current_platform", platform),
         mock.patch("torch.cuda.synchronize"),
-        mock.patch("torch.cuda.empty_cache") as empty_cache,
         mock.patch("torch.cuda.mem_get_info", return_value=(free_bytes, free_bytes)),
     ):
-        yield empty_cache
+        yield platform.empty_cache
+
+
+def setUpModule():
+    # Pin the driver this file is about, so it does not depend on the host the
+    # suite runs on: the selector reads both of these.
+    forced = [
+        mock.patch.object(transport, "is_hip", return_value=False),
+        mock.patch.object(transport, "is_xpu", return_value=False),
+        # The selector refuses vmm_fd on a device that has no VMM driver, so a
+        # CUDA-alike platform stands in for the host's own throughout. Tests
+        # about another device state it themselves with _fake_platform.
+        mock.patch.object(transport, "current_platform", _CudaHostPlatform(1 << 40)),
+    ]
+    for patcher in forced:
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 def _open_fd_count() -> int:
@@ -357,7 +404,7 @@ class TestVmmExportAndImport(CustomTestCase):
         del tensors
 
         # One slot per allocation, so packing runs over several allocations.
-        backend = CudaVmmFdTransportBackend(
+        backend = VmmFdTransportBackend(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
         )
         freed_at_each_empty_cache = []
@@ -399,7 +446,7 @@ class TestVmmExportAndImport(CustomTestCase):
         exported = _memfds([b"alloc-%d" % i for i in range(len(backend._alloc_sizes))])
         exported_inodes = [os.fstat(fd).st_ino for fd in exported]
         received_inodes = []
-        client = CudaVmmFdTransportBackend()
+        client = VmmFdTransportBackend()
 
         def fake_map(fds, sizes):
             # Stand-in for import + cuMemMap: map the same host memory.
@@ -417,7 +464,7 @@ class TestVmmExportAndImport(CustomTestCase):
                 mock.patch.object(backend, "_export_fds", return_value=exported),
                 mock.patch.object(client, "_map_imported", side_effect=fake_map),
                 mock.patch.object(
-                    cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
+                    transport, "tensor_from_pointer", _cpu_tensor_from_pointer
                 ),
             ):
                 backend.send_fetch_state_response(
@@ -457,6 +504,49 @@ class TestVmmExportAndImport(CustomTestCase):
         backend.close()
         self.assertEqual(reservation.close_calls, 1)
 
+    def test_aiter_bf16_shuffle_marker_survives_parameter_binding(self):
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+
+        def model_on(device):
+            model = torch.nn.Module()
+            for name in ("w13_weight", "w2_weight", "dense"):
+                weight = torch.arange(4, dtype=torch.bfloat16, device=device)
+                model.register_parameter(name, torch.nn.Parameter(weight))
+            return model
+
+        owner = model_on(CPU)
+        owner.w13_weight.is_shuffled = True
+        owner.dense.is_shuffled = True  # unrelated parameter metadata stays local
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        daemon = _make_daemon(owner, backend)
+        del owner
+
+        loader = ipc_loader.WeightCacheModelLoader(
+            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
+        )
+        loader._transport_backend = backend
+        with (
+            _host_vmm(),
+            mock.patch.object(
+                ipc_loader, "_initialize_model", return_value=model_on("meta")
+            ),
+        ):
+            daemon._export_state(preserve_aiter_shuffle=True)
+            model = loader._load_zero_copy_mode(
+                SimpleNamespace(dtype=torch.bfloat16), None, daemon.state_entries, None
+            )
+        try:
+            self.assertTrue(model.w13_weight.is_shuffled)
+            self.assertFalse(hasattr(model.w2_weight, "is_shuffled"))
+            self.assertFalse(hasattr(model.dense, "is_shuffled"))
+            for weight in model.parameters():
+                torch.testing.assert_close(
+                    weight, torch.arange(4, dtype=torch.bfloat16)
+                )
+        finally:
+            ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
+            backend.close()
+
     def test_cached_buffer_owner_is_released_before_packing(self):
         from sglang.srt.layers.rotary_embedding import factory
 
@@ -468,7 +558,7 @@ class TestVmmExportAndImport(CustomTestCase):
         cache = {"example": cached_layer}
         daemon = _make_daemon(
             model,
-            CudaVmmFdTransportBackend(device=CPU, granularity=GRANULARITY),
+            VmmFdTransportBackend(device=CPU, granularity=GRANULARITY),
         )
         del model, cached_layer
         with mock.patch.object(factory, "_ROPE_DICT", cache), _host_vmm():
@@ -498,7 +588,7 @@ class TestVmmExportAndImport(CustomTestCase):
         registry = {"model.layers.0.mlp": moe_layer}
         daemon = _make_daemon(
             model,
-            CudaVmmFdTransportBackend(device=CPU, granularity=GRANULARITY),
+            VmmFdTransportBackend(device=CPU, granularity=GRANULARITY),
         )
         del model, moe_layer
         with (
@@ -522,7 +612,7 @@ class TestVmmExportAndImport(CustomTestCase):
             state_dict[prefix + "weight"] = state_dict[prefix + "weight"] * 2
 
         model._register_state_dict_hook(double_weight)
-        backend = CudaVmmFdTransportBackend(
+        backend = VmmFdTransportBackend(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=1 << 20
         )
         with _host_vmm():
@@ -643,15 +733,16 @@ class TestLayoutCompatibility(CustomTestCase):
             check_layout_device("xpu", "cuda")
 
     def test_the_daemon_stamps_both_on_its_response(self):
-        backend = CudaVmmFdTransportBackend()
-        a, b = socket.socketpair()
-        try:
-            with mock.patch.object(backend, "_export_fds", return_value=[]):
-                backend.send_fetch_state_response(a, config={}, entries={}, pid=1)
-            response = recv_msg(b)
-        finally:
-            a.close()
-            b.close()
+        with _fake_platform("cuda", CUDA_TRANSPORTS):
+            backend = VmmFdTransportBackend()
+            a, b = socket.socketpair()
+            try:
+                with mock.patch.object(backend, "_export_fds", return_value=[]):
+                    backend.send_fetch_state_response(a, config={}, entries={}, pid=1)
+                response = recv_msg(b)
+            finally:
+                a.close()
+                b.close()
         self.assertEqual(response["layout_version"], LAYOUT_VERSION)
         self.assertEqual(response["device_type"], "cuda")
 
@@ -768,7 +859,7 @@ class TestFdPassing(CustomTestCase):
 
     def test_daemon_closes_exported_fds_when_sending_fails(self):
         before = _open_fd_count()
-        backend = CudaVmmFdTransportBackend()
+        backend = VmmFdTransportBackend()
         backend._alloc_sizes = [GRANULARITY, GRANULARITY]
         a, b = socket.socketpair()
         b.close()
@@ -781,7 +872,7 @@ class TestFdPassing(CustomTestCase):
 
     def _send_layout(self, entries, sizes, fd_contents):
         """Daemon side of fetch_state; returns (daemon socket, engine socket)."""
-        backend = CudaVmmFdTransportBackend()
+        backend = VmmFdTransportBackend()
         backend._alloc_sizes = sizes
         a, b = socket.socketpair()
         with mock.patch.object(
@@ -805,7 +896,7 @@ class TestFdPassing(CustomTestCase):
             }
         }
         a, b = self._send_layout(bad, [GRANULARITY], [b"a"])
-        client = CudaVmmFdTransportBackend()
+        client = VmmFdTransportBackend()
         try:
             with mock.patch.object(client, "_map_imported") as map_imported:
                 with self.assertRaisesRegex(ValueError, "does not fit"):
@@ -819,7 +910,7 @@ class TestFdPassing(CustomTestCase):
     def test_engine_closes_received_fds_when_mapping_fails(self):
         before = _open_fd_count()
         a, b = self._send_layout({}, [GRANULARITY, GRANULARITY], [b"a", b"b"])
-        client = CudaVmmFdTransportBackend()
+        client = VmmFdTransportBackend()
         try:
             with mock.patch.object(
                 client, "_map_imported", side_effect=RuntimeError("map failed")
@@ -863,7 +954,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
         self.expected = {name: t.detach().clone() for name, t in tensors.items()}
         del tensors
         # One slot per allocation, so that a fetch passes several fds.
-        backend = CudaVmmFdTransportBackend(
+        backend = VmmFdTransportBackend(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
         )
         self.daemon = _make_daemon(model, backend)
@@ -877,7 +968,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                 cuda_vmm_utils, "_get_cuda_driver", return_value=self.driver
             ),
             mock.patch.object(
-                cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
+                transport, "tensor_from_pointer", _cpu_tensor_from_pointer
             ),
         ):
             patcher.start()
@@ -939,7 +1030,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
         if break_off == "after_request":
             client_sock.close()
         errors = []
-        client = CudaVmmFdTransportBackend()
+        client = VmmFdTransportBackend()
         with mock.patch.object(
             transport, "_send_fd", send_fd_after_half_waits_for_the_client
         ):
@@ -1053,20 +1144,40 @@ class TestTransportSelection(CustomTestCase):
             self.assertEqual(resolve_daemon_transport("auto"), TORCH_IPC_BACKEND)
             self.assertEqual(resolve_daemon_transport("vmm_fd"), VMM_FD_BACKEND)
 
-    def test_engine_backend_for_vmm_fd_follows_the_platform(self):
-        from sglang.srt.weight_cache.vmm_fd_xpu import XpuVmmFdTransportBackend
+    def test_the_vmm_fd_driver_follows_the_platform(self):
+        """One backend, one driver per device.
 
-        for device_type, transports, expected in (
-            ("cuda", CUDA_TRANSPORTS, CudaVmmFdTransportBackend),
-            ("xpu", XPU_TRANSPORTS, XpuVmmFdTransportBackend),
+        Packing, fd framing and layout are device-neutral, so the backend class
+        is shared and only the driver differs -- CUDA cuMemCreate, HIP
+        hipMemCreate, or Level Zero physical memory on XPU. Asserted on the
+        driver rather than the backend type for that reason.
+        """
+        from sglang.srt.weight_cache import transport as transport_mod
+
+        sentinels = {"CudaVmmDriver": object(), "HipVmmDriver": object()}
+        sentinels["XpuVmmDriver"] = object()
+        for hip, xpu, device_type, expected in (
+            (False, False, "cuda", "CudaVmmDriver"),
+            (True, False, "rocm", "HipVmmDriver"),
+            (False, True, "xpu", "XpuVmmDriver"),
         ):
             with (
-                self.subTest(device_type=device_type),
-                _fake_platform(device_type, transports),
+                self.subTest(hip=hip, xpu=xpu),
+                _fake_platform(device_type, CUDA_TRANSPORTS),
+                mock.patch.object(transport_mod, "is_hip", lambda hip=hip: hip),
+                mock.patch.object(transport_mod, "is_xpu", lambda xpu=xpu: xpu),
+                # Constructing a real driver would need that device present.
+                mock.patch.object(
+                    transport_mod, "CudaVmmDriver", lambda: sentinels["CudaVmmDriver"]
+                ),
+                mock.patch.object(
+                    transport_mod, "HipVmmDriver", lambda: sentinels["HipVmmDriver"]
+                ),
+                mock.patch.object(
+                    transport_mod, "XpuVmmDriver", lambda: sentinels["XpuVmmDriver"]
+                ),
             ):
-                self.assertIsInstance(
-                    get_client_transport_backend(VMM_FD_BACKEND), expected
-                )
+                self.assertIs(transport_mod._vmm_driver(), sentinels[expected])
 
     def test_a_device_with_no_vmm_implementation_says_so(self):
         """Before vmm_fd had an implementation per platform, asking for it on
@@ -1270,7 +1381,7 @@ class TestRegisterableRegionVmmFd(CustomTestCase):
         """A backend that has really packed a model, on host memory."""
         torch.manual_seed(0)
         model = _TinyModel()
-        backend = CudaVmmFdTransportBackend(
+        backend = VmmFdTransportBackend(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
         )
         with _host_vmm():
@@ -1281,7 +1392,7 @@ class TestRegisterableRegionVmmFd(CustomTestCase):
 
     def test_every_exported_tensor_resolves_to_a_packed_allocation(self):
         backend, entries = self._exported_backend()
-        base = backend._reservation_base
+        base = backend._reservation.base
         spans = {
             (base + offset, size)
             for offset, size in zip(backend._alloc_offsets, backend._alloc_sizes)
@@ -1316,7 +1427,7 @@ class TestRegisterableRegionVmmFd(CustomTestCase):
         backend, _ = self._exported_backend()
         if backend.num_allocations < 2:
             self.skipTest("needs more than one packed allocation")
-        base = backend._reservation_base
+        base = backend._reservation.base
         region = backend.registerable_region(base + backend._alloc_offsets[0], 8)
         self.assertEqual(
             region, (base + backend._alloc_offsets[0], backend._alloc_sizes[0])
@@ -1325,14 +1436,14 @@ class TestRegisterableRegionVmmFd(CustomTestCase):
 
     def test_an_address_outside_every_allocation_is_refused(self):
         backend, _ = self._exported_backend()
-        base = backend._reservation_base
+        base = backend._reservation.base
         total = backend._alloc_offsets[-1] + backend._alloc_sizes[-1]
         with self.assertRaises(ValueError) as caught:
             backend.registerable_region(base + total + (1 << 20), 8)
         self.assertIn("no mapped allocation owns", str(caught.exception))
 
     def test_before_anything_is_mapped_it_refuses(self):
-        backend = CudaVmmFdTransportBackend(
+        backend = VmmFdTransportBackend(
             device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
         )
         with self.assertRaises(ValueError) as caught:
@@ -1346,7 +1457,7 @@ class TestRegisterableRegionVmmFd(CustomTestCase):
         nothing to do with the exported weights.
         """
         backend, _ = self._exported_backend()
-        base = backend._reservation_base
+        base = backend._reservation.base
         platform = SimpleNamespace(
             memory_snapshot=lambda: (_ for _ in ()).throw(
                 AssertionError("vmm_fd consulted the caching allocator")
@@ -1356,6 +1467,95 @@ class TestRegisterableRegionVmmFd(CustomTestCase):
             backend.registerable_region(
                 base + backend._alloc_offsets[0], backend._alloc_sizes[0]
             )
+
+
+class _StubReservation:
+    """A reservation that records what was mapped into it."""
+
+    base = 0x1000
+
+    def __init__(self, fail_at=None):
+        self.mapped = []
+        self.closed = False
+        self._fail_at = fail_at
+
+    def map_existing(self, offset, size, handle):
+        if self._fail_at is not None and len(self.mapped) >= self._fail_at:
+            raise RuntimeError("mapping refused")
+        self.mapped.append((offset, size, handle))
+
+    def close(self):
+        self.closed = True
+
+
+class _StubDriver:
+    """A driver that only answers what the import path asks of it."""
+
+    def __init__(self, mapping_holds_reference, fail_at=None):
+        self.mapping_holds_reference = mapping_holds_reference
+        self.released = []
+        self.reservation = _StubReservation(fail_at)
+
+    def import_fd(self, fd, size=None):
+        return f"handle-{fd}"
+
+    def imported_prop(self, handle, device_id):
+        return None
+
+    def granularity(self, prop):
+        return 4096
+
+    def reserve(self, size, prop, device_id, granularity, *, importing=False):
+        return self.reservation
+
+    def release(self, handle):
+        self.released.append(handle)
+
+
+class TestImportedHandleOwnership(CustomTestCase):
+    """Who releases an imported allocation handle, and when.
+
+    cuMemMap and hipMemMap take their own reference to the memory, so the
+    importer may drop its handle once the mapping exists. zeVirtualMemMap does
+    not: on Intel XPU the handle is what keeps the dma-buf alive, and releasing
+    it would tear down the mapping the engine just made -- the engine would
+    then be reading freed memory, with nothing to report it. The driver
+    declares which of the two it is and the transport has to obey.
+    """
+
+    def _import(self, mapping_holds_reference, fail_at=None):
+        with _fake_platform("cuda", CUDA_TRANSPORTS):
+            backend = VmmFdTransportBackend()
+            driver = _StubDriver(mapping_holds_reference, fail_at)
+            backend._driver = driver
+            try:
+                backend._map_imported([7, 8], [4096, 4096])
+            except RuntimeError:
+                if fail_at is None:
+                    raise
+            return backend, driver
+
+    def test_a_mapping_that_holds_a_reference_frees_the_import_handles(self):
+        backend, driver = self._import(True)
+        self.assertEqual(driver.released, ["handle-7", "handle-8"])
+        self.assertEqual(backend._handles, [])
+        self.assertIsNotNone(backend._reservation)
+
+    def test_a_mapping_that_holds_none_keeps_them_for_the_mapping(self):
+        backend, driver = self._import(False)
+        self.assertEqual(driver.released, [])
+        self.assertEqual(backend._handles, ["handle-7", "handle-8"])
+        self.assertIsNotNone(backend._reservation)
+
+    def test_a_failed_map_frees_the_import_handles_either_way(self):
+        """Nothing is mapped, so nothing can be holding them."""
+        for mapping_holds_reference in (True, False):
+            with self.subTest(mapping_holds_reference=mapping_holds_reference):
+                backend, driver = self._import(mapping_holds_reference, fail_at=1)
+                self.assertEqual(driver.released, ["handle-7", "handle-8"])
+                self.assertTrue(driver.reservation.closed)
+                self.assertIsNone(backend._reservation)
+                self.assertEqual(backend._handles, [])
 
 
 if __name__ == "__main__":

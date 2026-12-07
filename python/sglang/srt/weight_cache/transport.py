@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import array
+import hashlib
 import logging
 import os
 import socket
@@ -15,9 +16,12 @@ from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
 import torch
 
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import MultiprocessingSerializer, is_npu
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils import MultiprocessingSerializer, is_hip, is_npu, is_xpu
+from sglang.srt.utils.device import tensor_from_pointer
 
-from .protocol import send_msg
+from .protocol import UnsupportedQuantForIPCError, hash_quant_config, send_msg
+from .vmm_driver import CudaVmmDriver, HipVmmDriver, XpuVmmDriver
 from .vmm_layout import (
     LAYOUT_VERSION,
     check_layout_device,
@@ -189,7 +193,7 @@ class WeightCacheTransportBackend(ABC):
         - ``vmm_fd`` copies weights into its own driver allocations, which are
           deliberately *outside* the caching allocator, so the allocator
           snapshot does not cover them at all and this default would
-          (correctly) refuse. ``VmmFdTransportBase`` overrides it.
+          (correctly) refuse. ``VmmFdTransportBackend`` overrides it.
 
         Returns ``(base, size)``. Raises ``ValueError`` if nothing owns the
         range, which is a real error: registering memory the engine does not own
@@ -236,6 +240,27 @@ class WeightCacheTransportBackend(ABC):
             f"{self.name}: no active allocation owns [{address}, {end}); the "
             f"range is not registerable through this transport"
         )
+
+
+def _vmm_driver():
+    """The POSIX-fd VMM driver for the active device.
+
+    Selected here rather than per-platform subclasses: the packing, fd framing
+    and layout are device-neutral, and only the handful of driver calls differ.
+    """
+    if is_hip():
+        return HipVmmDriver()
+    if is_xpu():
+        return XpuVmmDriver()
+    if not current_platform.is_cuda_alike():
+        # Otherwise this would go on to load the CUDA driver on a device that
+        # has none, and fail with ctypes noise instead of the reason.
+        raise RuntimeError(
+            f"[weight_cache] The vmm_fd transport has no implementation for "
+            f"{current_platform.device_type!r}: it needs CUDA VMM, HIP VMM or "
+            f"Level Zero VMM. Use --weight-cache-transport torch_ipc."
+        )
+    return CudaVmmDriver()
 
 
 def _check_npu_zero_copy(
@@ -313,47 +338,43 @@ class TorchIpcTransportBackend(WeightCacheTransportBackend):
         return MultiprocessingSerializer.deserialize(entry["handle"])
 
 
-class VmmFdTransportBase(WeightCacheTransportBackend):
-    """Share weights as VMM allocations passed as POSIX file descriptors.
+class VmmFdTransportBackend(WeightCacheTransportBackend):
+    """Share weights as device VMM allocations passed as POSIX file descriptors.
 
-    One wire contract with one implementation per platform: the packing layout,
-    the fd framing and the engine-side tensor rebuild live here, and a subclass
-    supplies the driver calls that create, export, import and map memory.
-
-    Daemon (``for_export`` + ``prepare_export``): copy every storage into a few
-    large exportable allocations (layout in ``vmm_layout``), dropping its
-    reference to each original once it is copied. Each ``fetch_state`` gets the
-    layout, then one freshly exported fd per allocation over ``SCM_RIGHTS``.
+    Daemon (``for_export`` + ``prepare_export``): copy every storage into a
+    few large device-local allocations that can be exported as POSIX fds
+    (layout in ``vmm_layout``), dropping its reference to each original once
+    it is copied. Each ``fetch_state`` gets the layout, then one freshly
+    exported fd per allocation over ``SCM_RIGHTS``.
 
     Engine (``recv_fetch_state_response`` + ``import_tensor``): reserve one
     virtual address range, import and map every allocation into it, and build
-    the tensors on top. A driver frees such an allocation only once every
-    mapping and handle is released, so the engine's mappings keep its weights
-    valid even if the daemon exits. ``close`` unmaps them and frees the address
-    range; the IPC loader calls it only when a load fails, since the tensors of
-    a loaded model do not own the mappings (they stay until the process exits).
+    the tensors on top. The driver frees an allocation only after all
+    of its mappings and handles are released, so the engine's mappings keep
+    its weights valid even if the daemon exits. ``close`` unmaps them and
+    frees the address range; the IPC loader calls it only when a load fails,
+    since the tensors of a loaded model do not own the mappings (they stay
+    until the process exits).
     """
 
     name = VMM_FD_BACKEND
-    # torch device type this implementation drives. It travels with the layout,
-    # so an engine refuses allocation handles that came from another driver.
-    device_type: str
 
     def __init__(
         self,
         *,
         device: Optional[torch.device] = None,
+        prop: Any = None,
         granularity: int = 0,
         max_alloc_bytes: int = VMM_FD_MAX_ALLOC_BYTES,
     ):
+        self._driver = _vmm_driver()
         # Daemon-side allocation parameters, filled in by for_export().
         self._device = device
+        self._prop = prop
         self._granularity = granularity
         self._max_alloc_bytes = max_alloc_bytes
-        self._reservation = None  # the reservation holding every allocation
-        # Daemon: allocation handles retained for export. Engine: the handles
-        # imported from the daemon's fds, on a platform that must keep them.
-        self._handles: List[Any] = []
+        self._reservation = None  # VmmReservation holding every allocation
+        self._handles: List[Any] = []  # daemon: retained handles to export
         self._alloc_sizes: List[int] = []
         self._alloc_offsets: List[int] = []  # allocation starts in the reservation
         # Engine: one storage per slot, so aliases share it.
@@ -361,109 +382,63 @@ class VmmFdTransportBase(WeightCacheTransportBackend):
         self.exported_bytes = 0
 
     @property
+    def _device_index(self) -> int:
+        """The index of the device these allocations live on.
+
+        ``torch.device("cuda")`` carries no index and means "the current
+        device", which the platform and driver calls cannot be handed as None.
+        """
+        if self._device is not None and self._device.index is not None:
+            return self._device.index
+        return torch.accelerator.current_device_index()
+
+    @property
     def num_allocations(self) -> int:
         """Allocations packed (daemon) or mapped (engine)."""
         return len(self._alloc_sizes)
 
     def registerable_region(self, address: int, nbytes: int) -> Tuple[int, int]:
-        """The packed allocation containing the range.
+        """The packed allocation containing ``address``.
 
-        These allocations come from the driver's VMM calls, not the caching
-        allocator, so the base implementation's snapshot would not see them --
-        a measured fact, not a guess: a VMM-mapped address is absent from
-        ``memory_snapshot()`` while an ordinary tensor's is present.
-
-        Returning the containing allocation rather than the whole reservation
-        matters. The reservation is a virtual range that can be larger than
-        what is mapped into it, and registering unmapped pages is exactly the
-        kind of thing an RDMA engine accepts and then mishandles. One
-        allocation is contiguous, fully mapped, and already shared by every
-        aliased weight packed into it.
-
-        Works on both sides: the daemon fills these in when it packs, the
-        engine when it maps.
+        These allocations come from the device driver directly, not the caching
+        allocator, so the base implementation's snapshot walk cannot see them.
+        Returns the one allocation that owns the range -- never the whole
+        reservation, which spans several independently mapped allocations and
+        whose gaps may be unmapped.
         """
         if nbytes <= 0:
             raise ValueError(f"nbytes must be positive, got {nbytes}")
         if self._reservation is None:
-            raise ValueError(
-                f"{self.name}: nothing is mapped yet, so no region owns "
-                f"[{address}, {address + nbytes})"
-            )
-        base = self._reservation_base
+            raise ValueError(f"{self.name}: nothing is mapped yet")
         end = address + nbytes
+        base = self._reservation.base
         for offset, size in zip(self._alloc_offsets, self._alloc_sizes):
-            start = base + offset
-            if start <= address and end <= start + size:
-                return (start, size)
+            alloc_base = base + offset
+            if alloc_base <= address and end <= alloc_base + size:
+                return (alloc_base, size)
         raise ValueError(
             f"{self.name}: no mapped allocation owns [{address}, {end}); "
             f"reservation starts at {base} with {self.num_allocations} "
             f"allocation(s)"
         )
 
-    # ------------------------------------------------------------------
-    # Driver hooks, implemented once per platform
-    # ------------------------------------------------------------------
+    @classmethod
+    def for_export(cls, device_id: int) -> VmmFdTransportBackend:
+        """Daemon-side backend for ``device_id``.
 
-    @property
-    @abstractmethod
-    def _reservation_base(self) -> int:
-        """Address the reservation starts at."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def _empty_cache(self) -> None:
-        """Hand back what the torch allocator caches for this device."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def _synchronize(self) -> None:
-        """Wait for this device's queued work to retire."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def _free_device_bytes(self) -> int:
-        """Device memory free right now, for the pack-plan log."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def _reserve(self, total_bytes: int):
-        """Reserve one address range that holds every allocation."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def _create_and_map(self, offset: int, size: int):
-        """Create one exportable allocation, map it at ``offset`` in the
-        reservation, and return the handle to retain for export."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def _tensor_from_pointer(self, pointer: int, nbytes: int) -> torch.Tensor:
-        """A uint8 tensor over ``nbytes`` at ``pointer``, on non-owning storage."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def _export_fds(self) -> List[int]:
-        """Export a fresh fd per allocation; the caller closes them."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def _map_imported(self, fds: Sequence[int], sizes: Sequence[int]) -> None:
-        """Import every allocation and map them back to back, in order, into
-        one reserved address range on the current device."""
-        raise NotImplementedError
-
-    def _release_handles(self, handles: Sequence[Any]) -> None:
-        """Release allocation handles once the reservation is unmapped.
-
-        The default suits a driver whose reservation releases the handles it
-        retained; a platform that owns them separately overrides this.
+        Creates and exports one granule as a probe, so a GPU or driver that
+        cannot share POSIX-fd VMM memory fails before the model is loaded.
         """
-
-    # ------------------------------------------------------------------
-    # Daemon
-    # ------------------------------------------------------------------
+        backend = cls(device=current_platform.get_device(device_id))
+        driver = backend._driver
+        backend._prop = driver.prop(device_id)
+        backend._granularity = driver.granularity(backend._prop)
+        handle = driver.create(backend._granularity, backend._prop)
+        try:
+            os.close(driver.export_fd(handle))
+        finally:
+            driver.release(handle)
+        return backend
 
     def prepare_export(
         self, state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]]
@@ -489,24 +464,38 @@ class VmmFdTransportBase(WeightCacheTransportBackend):
             return plan.entries
         # Hand back what torch still caches (e.g. from the released model), so
         # that the free memory read here is what the first allocation can use.
-        self._empty_cache()
-        self._log_pack_plan(plan, self._free_device_bytes())
+        current_platform.empty_cache()
+        free_bytes, _ = current_platform.get_available_memory(self._device_index)
+        self._log_pack_plan(plan, free_bytes)
 
         offsets = _prefix_offsets(plan.alloc_sizes)
-        self._reservation = self._reserve(sum(plan.alloc_sizes))
+        self._reservation = self._driver.reserve(
+            sum(plan.alloc_sizes),
+            self._prop,
+            self._device_index,
+            self._granularity,
+        )
         slots_by_alloc = [[] for _ in plan.alloc_sizes]
         for slot in plan.slots:
             slots_by_alloc[slot.alloc_index].append(slot)
         for alloc_index, size in enumerate(plan.alloc_sizes):
-            self._handles.append(self._create_and_map(offsets[alloc_index], size))
-            alloc_base = self._reservation_base + offsets[alloc_index]
-            for slot in slots_by_alloc[alloc_index]:
-                dst = self._tensor_from_pointer(alloc_base + slot.offset, slot.nbytes)
+            slots = slots_by_alloc[alloc_index]
+            self._driver.prepare_allocation(self._device, size, slots)
+            self._handles.append(
+                self._reservation.map(offsets[alloc_index], size, retain_handle=True)
+            )
+            alloc_base = self._reservation.base + offsets[alloc_index]
+            for slot in slots:
+                dst = tensor_from_pointer(
+                    alloc_base + slot.offset,
+                    slot.nbytes,
+                    device_id=self._device_index,
+                )
                 pack_slot(slot, dst)
             # Wait for the copies, then hand the replaced originals back to
             # the driver so that they can back the next allocation.
-            self._synchronize()
-            self._empty_cache()
+            current_platform.synchronize()
+            current_platform.empty_cache()
 
         self._alloc_sizes = list(plan.alloc_sizes)
         self._alloc_offsets = offsets
@@ -516,7 +505,7 @@ class VmmFdTransportBase(WeightCacheTransportBackend):
             "allocation(s), %.2f GiB, in %.2fs",
             len(plan.entries),
             len(plan.slots),
-            len(plan.alloc_sizes),
+            self.num_allocations,
             self.exported_bytes / (1 << 30),
             time.perf_counter() - tic,
         )
@@ -529,7 +518,7 @@ class VmmFdTransportBase(WeightCacheTransportBackend):
         Free memory below the largest allocation only gets a warning: packing
         returns originals to the driver as it copies them, so the free memory
         before packing is not the exact need, and an allocation that does not
-        fit fails the driver call before any engine attaches.
+        fit makes cuMemCreate fail before any engine attaches.
         """
         largest = max(plan.slots, key=lambda slot: slot.nbytes)
         slot_key = (largest.alloc_index, largest.offset, largest.nbytes)
@@ -565,6 +554,18 @@ class VmmFdTransportBase(WeightCacheTransportBackend):
                 largest_alloc,
             )
 
+    def _export_fds(self) -> List[int]:
+        """Export a fresh POSIX fd per allocation; the caller closes them."""
+        fds: List[int] = []
+        try:
+            for handle in self._handles:
+                fds.append(self._driver.export_fd(handle))
+        except BaseException:
+            for fd in fds:
+                os.close(fd)
+            raise
+        return fds
+
     def send_fetch_state_response(
         self,
         conn: socket.socket,
@@ -574,40 +575,37 @@ class VmmFdTransportBase(WeightCacheTransportBackend):
         pid: int,
         preloaded_weights_bytes: int = 0,
     ) -> None:
+        response = {
+            "status": "ok",
+            "config": config,
+            "entries": entries,
+            "pid": pid,
+            "transport_backend": self.name,
+            "preloaded_weights_bytes": preloaded_weights_bytes,
+            "allocation_sizes": list(self._alloc_sizes),
+            "layout_version": LAYOUT_VERSION,
+            # A packed layout is only mappable by the same device class: the
+            # handles and the page size are the driver's, not portable.
+            "device_type": current_platform.device_type,
+        }
         fds = self._export_fds()
         try:
-            send_msg(
-                conn,
-                {
-                    "status": "ok",
-                    "config": config,
-                    "entries": entries,
-                    "pid": pid,
-                    "transport_backend": self.name,
-                    "preloaded_weights_bytes": preloaded_weights_bytes,
-                    "allocation_sizes": list(self._alloc_sizes),
-                    "layout_version": LAYOUT_VERSION,
-                    "device_type": self.device_type,
-                },
-            )
+            send_msg(conn, response)
             send_fds(conn, fds)
         finally:
             for fd in fds:
                 os.close(fd)
-
-    # ------------------------------------------------------------------
-    # Engine
-    # ------------------------------------------------------------------
 
     def recv_fetch_state_response(
         self, sock: socket.socket, result: Dict[str, Any]
     ) -> Dict[str, Any]:
         sizes = result.get("allocation_sizes")
         # Reject a bad layout before reading any fd. Closing the socket makes
-        # the kernel drop the fds still queued on it. A daemon that predates
-        # either field sends neither, and read as version 1 on this device.
+        # the kernel drop the fds still queued on it.
+        # A daemon that predates either field sends neither, and is read as
+        # version 1 on this device.
         check_layout_version(result.get("layout_version"))
-        check_layout_device(result.get("device_type"), self.device_type)
+        check_layout_device(result.get("device_type"), current_platform.device_type)
         validate_vmm_layout(result["entries"], sizes)
         fds = recv_fds(sock, len(sizes))
         try:
@@ -617,6 +615,72 @@ class VmmFdTransportBase(WeightCacheTransportBackend):
                 os.close(fd)
         return result
 
+    def _release_imported(self, handles: Sequence[Any]) -> None:
+        """Drop import handles. Never raises: callers are cleaning up, often
+        while another exception is already on its way out."""
+        for handle in handles:
+            try:
+                self._driver.release(handle)
+            except RuntimeError as error:
+                logger.warning("vmm_fd: releasing imported handle: %s", error)
+
+    def _map_imported(self, fds: Sequence[int], sizes: Sequence[int]) -> None:
+        """Import each allocation and map them into a contiguous address range."""
+        driver = self._driver
+        tic = time.perf_counter()
+        if self._reservation is not None:
+            raise RuntimeError("vmm_fd backend already holds a mapping")
+        # The engine maps into whichever accelerator it is running on. Same
+        # API DeviceMixin.memory_reserved() uses, so this stays correct for
+        # CUDA, HIP and XPU without a device import here.
+        device_id = torch.accelerator.current_device_index()
+        self._device = current_platform.get_device(device_id)
+        if not sizes:
+            return
+        offsets = _prefix_offsets(sizes)
+        handles = []
+        try:
+            for fd, size in zip(fds, sizes):
+                handles.append(driver.import_fd(fd, size))
+            prop = driver.imported_prop(handles[0], device_id)
+            granularity = driver.granularity(prop)
+            if any(size % granularity for size in sizes):
+                raise RuntimeError(
+                    f"vmm_fd allocation sizes {list(sizes)} are not multiples of "
+                    f"the {granularity}-byte allocation granularity"
+                )
+            reservation = driver.reserve(
+                sum(sizes), prop, device_id, granularity, importing=True
+            )
+            try:
+                for handle, offset, size in zip(handles, offsets, sizes):
+                    reservation.map_existing(offset, size, handle)
+            except BaseException:
+                reservation.close()
+                raise
+        except BaseException:
+            # Nothing is mapped, so nothing else can be holding these.
+            self._release_imported(handles)
+            raise
+        if driver.mapping_holds_reference:
+            # CUDA and HIP: the mapping took its own reference, so this
+            # process's import handles have done their job.
+            self._release_imported(handles)
+        else:
+            # Level Zero: the handle is the thing keeping the dma-buf alive, so
+            # it is retained until close(), which releases it after unmapping.
+            self._handles = handles
+        self._reservation = reservation
+        self._alloc_sizes = list(sizes)
+        self._alloc_offsets = offsets
+        logger.info(
+            "[weight_cache] vmm_fd: mapped %d allocation(s), %.2f GiB, at 0x%x in %.3fs",
+            len(sizes),
+            sum(sizes) / (1 << 30),
+            reservation.base,
+            time.perf_counter() - tic,
+        )
+
     def import_tensor(self, entry: Dict[str, Any]) -> torch.Tensor:
         if self._reservation is None:
             raise RuntimeError("vmm_fd: no allocation is mapped")
@@ -624,9 +688,9 @@ class VmmFdTransportBase(WeightCacheTransportBackend):
         storage = self._storages.get(key)
         if storage is None:
             alloc_index, offset, nbytes = key
-            pointer = self._reservation_base + self._alloc_offsets[alloc_index]
-            storage = self._tensor_from_pointer(
-                pointer + offset, nbytes
+            pointer = self._reservation.base + self._alloc_offsets[alloc_index]
+            storage = tensor_from_pointer(
+                pointer + offset, nbytes, device_id=self._device_index
             ).untyped_storage()
             self._storages[key] = storage
         return view_from_entry(storage, entry, self._device)
@@ -636,216 +700,10 @@ class VmmFdTransportBase(WeightCacheTransportBackend):
         releases its allocation handles. Tensors built on these mappings must
         not be used afterwards."""
         self._storages.clear()
-        handles, self._handles = self._handles, []
+        self._handles = []
         reservation, self._reservation = self._reservation, None
-        try:
-            if reservation is not None:
-                reservation.close()
-        finally:
-            # Always, so a driver that refuses one unmap does not strand every
-            # handle: a platform that owns them must still get its chance.
-            self._release_handles(handles)
-
-
-class CudaVmmFdTransportBackend(VmmFdTransportBase):
-    """``vmm_fd`` over the CUDA driver.
-
-    Allocations come from ``cuMemCreate`` with the POSIX-fd handle type, are
-    mapped with ``cuMemMap`` into a ``cuMemAddressReserve`` range, and travel as
-    the fd ``cuMemExportToShareableHandle`` hands out. CUDA frees the memory only
-    after every mapping and handle is released, and ``VmmReservation.close``
-    releases the handles it retained, so this class owns no handle separately.
-    """
-
-    device_type = "cuda"
-
-    def __init__(
-        self,
-        *,
-        device: Optional[torch.device] = None,
-        prop: Any = None,
-        granularity: int = 0,
-        max_alloc_bytes: int = VMM_FD_MAX_ALLOC_BYTES,
-    ):
-        super().__init__(
-            device=device, granularity=granularity, max_alloc_bytes=max_alloc_bytes
-        )
-        self._prop = prop
-
-    @classmethod
-    def for_export(cls, device_id: int) -> CudaVmmFdTransportBackend:
-        """Daemon-side backend for ``device_id``.
-
-        Creates and exports one granule as a probe, so a GPU or driver that
-        cannot share POSIX-fd VMM memory fails before the model is loaded.
-        """
-        from sglang.srt.utils.cuda_vmm_utils import (
-            _get_cuda_driver,
-            check_drv,
-            get_allocation_granularity,
-            make_device_allocation_prop,
-        )
-
-        drv = _get_cuda_driver()
-        posix_fd = (
-            drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-        )
-        prop = make_device_allocation_prop(device_id, handle_types=int(posix_fd))
-        granularity = get_allocation_granularity(prop)
-        handle = check_drv(
-            drv.cuMemCreate(granularity, prop, 0), "cuMemCreate(vmm_fd probe)"
-        )
-        try:
-            fd = check_drv(
-                drv.cuMemExportToShareableHandle(handle, posix_fd, 0),
-                "cuMemExportToShareableHandle(vmm_fd probe)",
-            )
-            os.close(int(fd))
-        finally:
-            check_drv(drv.cuMemRelease(handle), "cuMemRelease(vmm_fd probe)")
-        return cls(
-            device=torch.device("cuda", device_id),
-            prop=prop,
-            granularity=granularity,
-        )
-
-    @property
-    def _reservation_base(self) -> int:
-        return self._reservation.base
-
-    def _empty_cache(self) -> None:
-        torch.cuda.empty_cache()
-
-    def _synchronize(self) -> None:
-        torch.cuda.synchronize(self._device)
-
-    def _free_device_bytes(self) -> int:
-        free_bytes, _ = torch.cuda.mem_get_info(self._device)
-        return int(free_bytes)
-
-    def _reserve(self, total_bytes: int):
-        from sglang.srt.utils.cuda_vmm_utils import VmmReservation
-
-        return VmmReservation(
-            total_bytes,
-            self._prop,
-            self._device.index,
-            alignment=self._granularity,
-        )
-
-    def _create_and_map(self, offset: int, size: int):
-        return self._reservation.map(offset, size, retain_handle=True)
-
-    def _tensor_from_pointer(self, pointer: int, nbytes: int) -> torch.Tensor:
-        from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
-
-        return tensor_from_pointer(pointer, nbytes, device_id=self._device.index)
-
-    def _export_fds(self) -> List[int]:
-        """Export a fresh POSIX fd per allocation; the caller closes them."""
-        from sglang.srt.utils.cuda_vmm_utils import _get_cuda_driver, check_drv
-
-        drv = _get_cuda_driver()
-        posix_fd = (
-            drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-        )
-        fds: List[int] = []
-        try:
-            for handle in self._handles:
-                fd = check_drv(
-                    drv.cuMemExportToShareableHandle(handle, posix_fd, 0),
-                    "cuMemExportToShareableHandle(vmm_fd)",
-                )
-                fds.append(int(fd))
-        except BaseException:
-            for fd in fds:
-                os.close(fd)
-            raise
-        return fds
-
-    def _map_imported(self, fds: Sequence[int], sizes: Sequence[int]) -> None:
-        from sglang.srt.utils.cuda_vmm_utils import (
-            VmmReservation,
-            _get_cuda_driver,
-            check_drv,
-            get_allocation_granularity,
-        )
-
-        if self._reservation is not None:
-            raise RuntimeError("vmm_fd backend already holds a mapping")
-        device_id = torch.cuda.current_device()
-        self._device = torch.device("cuda", device_id)
-        if not fds:
-            return
-        drv = _get_cuda_driver()
-        posix_fd = (
-            drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-        )
-        offsets = _prefix_offsets(sizes)
-        handles = []
-        try:
-            for index, fd in enumerate(fds):
-                handles.append(
-                    check_drv(
-                        drv.cuMemImportFromShareableHandle(fd, posix_fd),
-                        f"cuMemImportFromShareableHandle(vmm_fd allocation {index})",
-                    )
-                )
-            prop = check_drv(
-                drv.cuMemGetAllocationPropertiesFromHandle(handles[0]),
-                "cuMemGetAllocationPropertiesFromHandle(vmm_fd)",
-            )
-            granularity = get_allocation_granularity(prop)
-            if any(size % granularity for size in sizes):
-                raise RuntimeError(
-                    f"vmm_fd allocation sizes {list(sizes)} are not multiples of "
-                    f"the {granularity}-byte allocation granularity"
-                )
-            reservation = VmmReservation(
-                sum(sizes), prop, device_id, alignment=granularity
-            )
-            try:
-                for handle, offset, size in zip(handles, offsets, sizes):
-                    reservation.map_existing(offset, size, handle)
-            except BaseException:
-                reservation.close()
-                raise
-        finally:
-            # Each mapping holds its own reference to the memory, so the
-            # imported handles can go whether or not mapping succeeded.
-            for handle in handles:
-                err = drv.cuMemRelease(handle)
-                err = err[0] if isinstance(err, tuple) else err
-                if err != drv.CUresult.CUDA_SUCCESS:
-                    logger.warning("cuMemRelease(vmm_fd import) -> %s", err)
-        self._reservation = reservation
-        self._alloc_sizes = list(sizes)
-        self._alloc_offsets = offsets
-        logger.info(
-            "[weight_cache] vmm_fd: mapped %d allocation(s), %.2f GiB, at 0x%x",
-            len(sizes),
-            sum(sizes) / (1 << 30),
-            reservation.base,
-        )
-
-
-def vmm_fd_backend_class() -> type:
-    """The ``vmm_fd`` implementation for the active platform.
-
-    One ``--weight-cache-transport vmm_fd`` names one wire contract, and the
-    platform decides which driver carries it; see ``VmmFdTransportBase``.
-    """
-    if current_platform.is_xpu():
-        from .vmm_fd_xpu import XpuVmmFdTransportBackend
-
-        return XpuVmmFdTransportBackend
-    if not current_platform.is_cuda_alike():
-        raise RuntimeError(
-            f"[weight_cache] The vmm_fd transport has no implementation for "
-            f"{current_platform.device_type!r}: it needs CUDA VMM or Level Zero "
-            f"VMM. Use --weight-cache-transport torch_ipc."
-        )
-    return CudaVmmFdTransportBackend
+        if reservation is not None:
+            reservation.close()
 
 
 def resolve_daemon_transport(requested: Optional[str]) -> str:
@@ -877,7 +735,12 @@ def create_daemon_transport_backend(
     name: str, device_id: int
 ) -> WeightCacheTransportBackend:
     if name == VMM_FD_BACKEND:
-        backend = vmm_fd_backend_class().for_export(device_id)
+        if is_npu():
+            raise RuntimeError(
+                "[weight_cache] The vmm_fd transport needs CUDA VMM and is not "
+                "available on NPU. Use --weight-cache-transport torch_ipc."
+            )
+        backend = VmmFdTransportBackend.for_export(device_id)
     elif name == TORCH_IPC_BACKEND:
         backend = TorchIpcTransportBackend()
     else:
@@ -898,9 +761,64 @@ def check_served_transport(requested: Optional[str], served: str) -> None:
     )
 
 
+def weight_cache_quant_hash(
+    quant_method: str,
+    quant_config: Any,
+    *,
+    transport: Optional[str],
+    moe_runner_backend: str,
+) -> str:
+    """Fingerprint HIP VMM's same-shape unquantized expert weight layouts."""
+    from sglang.srt.platforms import current_platform
+
+    config_hash = hash_quant_config(quant_config)
+    if transport != VMM_FD_BACKEND or quant_method or not current_platform.is_rocm():
+        return config_hash
+
+    from sglang.srt.layers.moe.utils import resolve_moe_runner_backend
+    from sglang.srt.layers.quantization.unquant import (
+        aiter_unquantized_moe_preshuffle_enabled,
+    )
+
+    # AUTO can choose either layout. Per-layer CK eligibility is determined by
+    # the model, but this packing switch can differ between the two processes.
+    # Use the configured runner: the scheduler skips MoE flag init for dense models.
+    runner = resolve_moe_runner_backend(moe_runner_backend)
+    layout = (
+        "aiter_16x16"
+        if aiter_unquantized_moe_preshuffle_enabled(runner)
+        else "row_major"
+    )
+    return hashlib.sha256(f"{config_hash}:{layout}".encode()).hexdigest()
+
+
+def check_hip_vmm_support(transport: str, quant_method: str) -> None:
+    if transport != VMM_FD_BACKEND or not is_hip():
+        return
+
+    if get_exec().moe.enable_eplb:
+        raise ValueError(
+            "--enable-eplb moves expert weights in place, but HIP vmm_fd "
+            "maps shared weights read-only. Disable EPLB or the weight cache."
+        )
+
+    if quant_method == "fp8":
+        from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+
+        # The disk loader converts the weights to e4m3fnuz and adjusts the scales.
+        # The IPC loader expects the original e4m3fn dtype.
+        if is_fp8_fnuz():
+            raise UnsupportedQuantForIPCError(
+                "HIP vmm_fd does not support block-wise FP8 weights on gfx94 "
+                "(including MI300X): the loaded e4m3fnuz weights do not match "
+                "the engine's e4m3fn model layout. "
+                "Use --weight-cache-mode off for this configuration."
+            )
+
+
 def get_client_transport_backend(name: Optional[str]) -> WeightCacheTransportBackend:
     if name in (None, "", TORCH_IPC_BACKEND):
         return TorchIpcTransportBackend()
     if name == VMM_FD_BACKEND:
-        return vmm_fd_backend_class()()
+        return VmmFdTransportBackend()
     raise RuntimeError(f"Unknown weight cache transport backend {name!r}")
