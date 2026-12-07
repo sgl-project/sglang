@@ -36,6 +36,7 @@ class KvStatus(_Message):
     status: int
     prefill_rank: int
     failure_reason: Optional[str] = None
+    generation: Optional[int] = None
 
 
 class AbortNotification(_Message):
@@ -83,6 +84,7 @@ class Bootstrap(_Message):
     host: str
     port: int
     required_dst_info_num: int
+    generation: Optional[int] = None
 
 
 class ChunkReady(_Message):

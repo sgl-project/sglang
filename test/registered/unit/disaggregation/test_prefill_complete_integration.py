@@ -629,6 +629,76 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(new_state.failed_retry_counts, {})
         del old_receiver
 
+    def test_stalled_send_after_room_check_does_not_fail_reused_room(self):
+        """A failure stalled in socket send after the room check cannot fail a reused room."""
+        old_receiver = self.receiver(room=42)
+        self.flush()
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_send = self.prefill.send_kv_status_message
+
+        def stalled_send(**kwargs):
+            if kwargs["bootstrap_room"] == 42 and not entered.is_set():
+                entered.set()
+                release.wait(5)
+            return orig_send(**kwargs)
+
+        with patch.object(
+            self.prefill, "send_kv_status_message", side_effect=stalled_send
+        ):
+            try:
+                self.prefill.fail_before_sender(42, status_code=400)
+                # The worker has already passed is_current_failed_room and is
+                # now stalled inside send_kv_status_message for old room 42.
+                self.assertTrue(entered.wait(1))
+                old_receiver.clear()
+                self.wire.clear()
+                bootstrap = self.prefill.deferred_bootstrap
+                with bootstrap.lock:
+                    bootstrap.rooms.pop(42, None)
+                new_receiver = self.receiver(room=42)
+                while self.wire:
+                    ep, msg = self.wire.popleft()
+                    ip, port = ep.removeprefix("tcp://").split(":")
+                    self.endpoints[(ip, int(port))]._handle_bootstrap_message(msg)
+            finally:
+                release.set()
+            self.flush()
+
+        # The stale 400 frame reached decode with the old receiver generation
+        # and must be dropped without failing the new request.
+        self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+
+    def test_recovery_scans_skip_decode_canceled_rooms(self):
+        """Recovery scans only select endpoints owed a wakeup, skipping Decode-canceled rooms."""
+        bootstrap = self.prefill.deferred_bootstrap
+        canceled_peer = ("canceled-peer", 9)
+        for room in (230, 231, 232):
+            bootstrap.register(room, DECODE)
+        bootstrap.register(233, canceled_peer)
+
+        bootstrap.cancel(230)
+        bootstrap.cancel(231)
+        bootstrap.cancel(233)
+        bootstrap.fail(232, status_code=400)
+
+        items, has_more = bootstrap.pending_failures_for(DECODE, limit=10)
+        self.assertFalse(has_more)
+        self.assertEqual([room for room, _, _ in items], [232])
+        self.assertEqual(
+            bootstrap.pending_failure_endpoints(active=set(), limit=10), [DECODE]
+        )
+
+        # Once Decode cancels a previously failed room, it is no longer owed a wakeup.
+        bootstrap.cancel(232)
+        items, has_more = bootstrap.pending_failures_for(DECODE, limit=10)
+        self.assertFalse(has_more)
+        self.assertEqual(items, [])
+        self.assertEqual(
+            bootstrap.pending_failure_endpoints(active=set(), limit=10), []
+        )
+
     def test_bootstrap_notify_refill_respects_backlog_cap_under_concurrent_enqueue(
         self,
     ):

@@ -505,6 +505,10 @@ class CommonKVManager(BaseKVManager):
             # reuse.
             self._deferred_abort_ack_tracker: Dict[int, DeferredAbortAckState] = {}
             self._deferred_abort_generation = 0
+            # Deferred bootstrap wakeup: room -> current receiver generation,
+            # so a late wakeup from an expired room cannot affect a reused room.
+            self._bootstrap_wakeup_generations: Dict[int, int] = {}
+            self._bootstrap_wakeup_generation = 0
             # Heartbeat interval should be at least 2 seconds
             self.heartbeat_interval = max(
                 envs.SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL.get(), 2.0
@@ -1036,6 +1040,7 @@ class CommonKVManager(BaseKVManager):
         *,
         record_retry: bool = False,
         expected_state: Optional[object] = None,
+        generation: Optional[int] = None,
     ) -> bool:
         if notification is None:
             return False
@@ -1049,12 +1054,18 @@ class CommonKVManager(BaseKVManager):
         )
         retry_pending = False
         for endpoint in endpoints:
+            ep_generation = generation
+            if ep_generation is None and self.deferred_bootstrap is not None:
+                ep_generation = self.deferred_bootstrap.endpoint_generation_for(
+                    room, endpoint, expected_state=expected_state
+                )
             send_failed = self.send_kv_status_message(
                 targets=[endpoint],
                 bootstrap_room=room,
                 status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
                 failure_reason=failure_reason,
                 include_reason=failed and status_code is not None,
+                generation=ep_generation,
             )
             if failed and self.deferred_bootstrap is not None:
                 if not send_failed:
@@ -1328,12 +1339,17 @@ class CommonKVManager(BaseKVManager):
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
             fan_in = int(msg[4]) if msg[0] == BOOTSTRAP_TAG and len(msg) > 4 else 1
+            generation = (
+                int(msg[5])
+                if msg[0] == BOOTSTRAP_TAG and len(msg) > 5 and msg[5]
+                else None
+            )
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == BOOTSTRAP_TAG:
             notification = self.deferred_bootstrap.register(
-                room, endpoint, fan_in=fan_in
+                room, endpoint, fan_in=fan_in, generation=generation
             )
             if (
                 notification is not None
@@ -1345,7 +1361,7 @@ class CommonKVManager(BaseKVManager):
                     room, notification, status_code=status_code
                 )
             else:
-                self._notify_bootstrap(room, notification)
+                self._notify_bootstrap(room, notification, generation=generation)
             return True
         self._fail_bootstrap_room(room)
         return False
@@ -1400,14 +1416,21 @@ class CommonKVManager(BaseKVManager):
         status: KVPoll,
         failure_reason: Optional[str],
         include_reason: bool = False,
+        generation: Optional[int] = None,
     ) -> List[bytes]:
         parts = [
             str(bootstrap_room).encode("ascii"),
             str(int(status)).encode("ascii"),
             str(self._prefill_unique_rank()).encode("ascii"),
         ]
-        if self.kv_status_msg_carries_reason or include_reason:
+        if (
+            self.kv_status_msg_carries_reason
+            or include_reason
+            or generation is not None
+        ):
             parts.append((failure_reason or "").encode("utf-8"))
+        if generation is not None:
+            parts.append(str(generation).encode("ascii"))
         if self.kv_status_msg_tag is not None:
             parts.insert(0, self.kv_status_msg_tag)
         return parts
@@ -1427,6 +1450,9 @@ class CommonKVManager(BaseKVManager):
             bootstrap_room = int(msg[0].decode("ascii"))
             status = int(msg[1].decode("ascii"))
             prefill_rank = int(msg[2].decode("ascii"))
+            generation = (
+                int(msg[4].decode("ascii")) if len(msg) > 4 and msg[4] else None
+            )
         except (UnicodeDecodeError, ValueError):
             logger.warning("Dropping unparsable prefill status message")
             return None
@@ -1435,7 +1461,9 @@ class CommonKVManager(BaseKVManager):
             if len(msg) > 3 and msg[3]
             else None
         )
-        return KvStatus(bootstrap_room, status, prefill_rank, failure_reason)
+        return KvStatus(
+            bootstrap_room, status, prefill_rank, failure_reason, generation
+        )
 
     def apply_kv_status(self, status: KvStatus) -> None:
         self.apply_prefill_status(
@@ -1443,6 +1471,7 @@ class CommonKVManager(BaseKVManager):
             status=status.status,
             prefill_rank=status.prefill_rank,
             failure_reason=status.failure_reason,
+            generation=status.generation,
         )
 
     def send_kv_status_message(
@@ -1453,6 +1482,7 @@ class CommonKVManager(BaseKVManager):
         status: KVPoll,
         failure_reason: Optional[str] = None,
         include_reason: bool = False,
+        generation: Optional[int] = None,
     ) -> bool:
         """Push status to decode endpoints; return whether any send failed."""
         if not targets:
@@ -1462,6 +1492,7 @@ class CommonKVManager(BaseKVManager):
             status=status,
             failure_reason=failure_reason,
             include_reason=include_reason,
+            generation=generation,
         )
         failed = False
         for endpoint, dst_port in targets:
@@ -1592,6 +1623,17 @@ class CommonKVManager(BaseKVManager):
             failure_reason=failure_reason,
         )
 
+    def register_bootstrap_wakeup_room(self, bootstrap_room: int) -> int:
+        """Assign a receiver generation for a room's deferred bootstrap wakeups."""
+        with self._status_lock:
+            gen = self.__dict__.get("_bootstrap_wakeup_generation", 0) + 1
+            self._bootstrap_wakeup_generation = gen
+            gens = self.__dict__.get("_bootstrap_wakeup_generations")
+            if gens is None:
+                gens = self._bootstrap_wakeup_generations = {}
+            gens[bootstrap_room] = gen
+            return gen
+
     def apply_prefill_status(
         self,
         *,
@@ -1599,6 +1641,7 @@ class CommonKVManager(BaseKVManager):
         status: int,
         prefill_rank: int,
         failure_reason: Optional[str] = None,
+        generation: Optional[int] = None,
     ) -> None:
         """Decode-side handling of one prefill rank's bootstrap/transfer status."""
         if bootstrap_room not in self.request_status:
@@ -1607,6 +1650,17 @@ class CommonKVManager(BaseKVManager):
             # would pick up as its own root cause.
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
+        if generation is not None:
+            gens = self.__dict__.get("_bootstrap_wakeup_generations")
+            current_gen = gens.get(bootstrap_room) if gens is not None else None
+            if current_gen != generation:
+                logger.debug(
+                    "Dropping stale bootstrap status for room %s (gen %s != %s)",
+                    bootstrap_room,
+                    generation,
+                    current_gen,
+                )
+                return
         if status == KVPoll.WaitingForInput and self.defer_decode_allocation:
             # Any prefill rank's readiness admits the room: each PP stage sends
             # its readiness before its own Success on the same socket.
@@ -3422,6 +3476,9 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
+        self._bootstrap_wakeup_generation = self.kv_mgr.register_bootstrap_wakeup_room(
+            self.bootstrap_room
+        )
         try:
             for info in self.bootstrap_infos:
                 sock, lock = self._connect_to_bootstrap_server(info)
@@ -3433,6 +3490,7 @@ class CommonKVReceiver(BaseKVReceiver):
                                 host=self.kv_mgr.local_ip,
                                 port=self.kv_mgr.rank_port,
                                 required_dst_info_num=self.required_dst_info_num,
+                                generation=self._bootstrap_wakeup_generation,
                             )
                         )
                     )
@@ -3790,6 +3848,11 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         with self.kv_mgr._status_lock:
             self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            gens = self.kv_mgr.__dict__.get("_bootstrap_wakeup_generations")
+            if gens is not None and gens.get(self.bootstrap_room) == getattr(
+                self, "_bootstrap_wakeup_generation", None
+            ):
+                gens.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(

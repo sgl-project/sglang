@@ -19,10 +19,12 @@ BootstrapNotification = tuple[list[Endpoint], bool] | None
 class BootstrapRoom(msgspec.Struct):
     owner: object | None = None
     endpoints: list[Endpoint] = []
+    endpoint_generations: dict[Endpoint, int] = msgspec.field(default_factory=dict)
     fan_in: int = 1
     ready: bool = False
     ready_notified: list[Endpoint] = []
     failed: bool = False
+    failed_wakeup_endpoints: list[Endpoint] = []
     failed_notified: list[Endpoint] = []
     # Count failed async replay attempts per endpoint without recording delivery.
     failed_retry_counts: dict[Endpoint, int] = msgspec.field(default_factory=dict)
@@ -34,6 +36,7 @@ class BootstrapRoom(msgspec.Struct):
     # Decode's registrations of the room's next request, which arrived while
     # this one was concluded but not released.
     next_endpoints: list[Endpoint] = []
+    next_endpoint_generations: dict[Endpoint, int] = msgspec.field(default_factory=dict)
     next_fan_in: int = 1
 
 
@@ -85,7 +88,12 @@ class DeferredBootstrap:
             return state
 
     def register(
-        self, room: int, endpoint: Endpoint, *, fan_in: int = 1
+        self,
+        room: int,
+        endpoint: Endpoint,
+        *,
+        fan_in: int = 1,
+        generation: int | None = None,
     ) -> BootstrapNotification:
         with self.lock:
             state = self._room(room)
@@ -99,9 +107,17 @@ class DeferredBootstrap:
                     and len(state.next_endpoints) < state.next_fan_in
                 ):
                     state.next_endpoints = state.next_endpoints + [endpoint]
+                if generation is not None and endpoint in state.next_endpoints:
+                    state.next_endpoint_generations[endpoint] = generation
                 return None
             if endpoint in state.endpoints:
+                if generation is not None:
+                    state.endpoint_generations[endpoint] = generation
                 state.failed_retry_counts.pop(endpoint, None)
+                if state.failed and endpoint not in state.failed_wakeup_endpoints:
+                    state.failed_wakeup_endpoints = state.failed_wakeup_endpoints + [
+                        endpoint
+                    ]
                 return self._notification(state, [endpoint])
             if not state.endpoints:
                 state.fan_in = fan_in
@@ -110,6 +126,12 @@ class DeferredBootstrap:
                 # Reject another receiver without replacing the registered ones.
                 return [endpoint], True
             state.endpoints = state.endpoints + [endpoint]
+            if generation is not None:
+                state.endpoint_generations[endpoint] = generation
+            if state.failed and endpoint not in state.failed_wakeup_endpoints:
+                state.failed_wakeup_endpoints = state.failed_wakeup_endpoints + [
+                    endpoint
+                ]
             return self._notification(state, [endpoint])
 
     def complete(self, room: int, owner: object) -> BootstrapNotification:
@@ -153,6 +175,7 @@ class DeferredBootstrap:
                 # Decode already holds a concluded transfer's Success.
                 return None
             state.failed = True
+            state.failed_wakeup_endpoints = list(state.endpoints)
             state.failure_status_code = status_code
             if state.owner is None:
                 state.expires_at = time.monotonic() + self.timeout
@@ -167,6 +190,21 @@ class DeferredBootstrap:
         with self.lock:
             return self.rooms.get(room)
 
+    def endpoint_generation_for(
+        self,
+        room: int,
+        endpoint: Endpoint,
+        *,
+        expected_state: BootstrapRoom | None = None,
+    ) -> int | None:
+        with self.lock:
+            state = (
+                expected_state if expected_state is not None else self.rooms.get(room)
+            )
+            if state is None:
+                return None
+            return state.endpoint_generations.get(endpoint)
+
     def is_current_failed_room(
         self, room: int, expected_state: BootstrapRoom, endpoint: Endpoint
     ) -> bool:
@@ -174,14 +212,20 @@ class DeferredBootstrap:
         with self.lock:
             state = self.rooms.get(room)
             return (
-                state is expected_state and state.failed and endpoint in state.endpoints
+                state is expected_state
+                and state.failed
+                and endpoint in state.failed_wakeup_endpoints
             )
 
     def has_recorded_failure_for(self, room: int, endpoint: Endpoint) -> bool:
         """Whether `endpoint` is registered on a failed room that replay can recover."""
         with self.lock:
             state = self.rooms.get(room)
-            return state is not None and state.failed and endpoint in state.endpoints
+            return (
+                state is not None
+                and state.failed
+                and endpoint in state.failed_wakeup_endpoints
+            )
 
     def mark_failed_notified(
         self,
@@ -219,7 +263,7 @@ class DeferredBootstrap:
                 if (
                     state.failed
                     and (state.owner is not None or state.expires_at > now)
-                    and endpoint in state.endpoints
+                    and endpoint in state.failed_wakeup_endpoints
                     and endpoint not in state.failed_notified
                     and state.failed_retry_counts.get(endpoint, 0)
                     < self.max_failed_notify_retries
@@ -244,7 +288,7 @@ class DeferredBootstrap:
                     state.owner is None and state.expires_at <= now
                 ):
                     continue
-                for ep in state.endpoints:
+                for ep in state.failed_wakeup_endpoints:
                     if (
                         ep not in seen
                         and ep not in state.failed_notified
@@ -271,7 +315,7 @@ class DeferredBootstrap:
                 state is None
                 or (expected_state is not None and state is not expected_state)
                 or not state.failed
-                or endpoint not in state.endpoints
+                or endpoint not in state.failed_wakeup_endpoints
             ):
                 return False
             count = state.failed_retry_counts.get(endpoint, 0) + 1
@@ -282,7 +326,9 @@ class DeferredBootstrap:
         """Record decode's ABORT; on a concluded room it cancels the room's
         next request, the only one decode can still abort."""
         with self.lock:
-            self._room(room).failed = True
+            state = self._room(room)
+            state.failed = True
+            state.failed_wakeup_endpoints = []
 
     def close(
         self, room: int, owner: object, *, success: bool = False
@@ -299,6 +345,7 @@ class DeferredBootstrap:
                 else:
                     self.rooms[room] = BootstrapRoom(
                         endpoints=state.next_endpoints,
+                        endpoint_generations=state.next_endpoint_generations,
                         fan_in=state.next_fan_in,
                         expires_at=time.monotonic() + self.timeout,
                     )
@@ -307,6 +354,8 @@ class DeferredBootstrap:
             state.concluded = False
             already_failed = state.failed
             state.failed = True
+            if not already_failed:
+                state.failed_wakeup_endpoints = list(state.endpoints)
             state.expires_at = time.monotonic() + self.timeout
             # Retain a bounded tombstone: a late endpoint must not wait forever
             # or attach to a second request using the same bootstrap room.

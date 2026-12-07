@@ -114,13 +114,16 @@ def _encode_abort_ack(body: AbortAck) -> List[bytes]:
 
 
 def _encode_bootstrap(body: Bootstrap) -> List[bytes]:
-    return [
+    frames = [
         BOOTSTRAP_TAG,
         _ascii(body.room),
         body.host.encode("ascii"),
         _ascii(body.port),
         _ascii(body.required_dst_info_num),
     ]
+    if body.generation is not None:
+        frames.append(_ascii(body.generation))
+    return frames
 
 
 # ======== CHUNK_READY ========
