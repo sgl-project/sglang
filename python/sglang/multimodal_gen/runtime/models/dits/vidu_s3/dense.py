@@ -66,18 +66,49 @@ class EditingPositions(NamedTuple):
     sink_chunks: int
 
 
-def history_parts(
-    history: list[KV], pos: EditingPositions
-) -> tuple[list[Tensor], list[Tensor]]:
-    keys = [kv.key for kv in history[: pos.sink_chunks]]
-    values = [kv.value for kv in history[: pos.sink_chunks]]
-    window = history[pos.sink_chunks :]
-    if window:
-        keys.append(
-            apply_rotary(torch.cat([kv.key for kv in window]), pos.window_video)
-        )
-        values.append(torch.cat([kv.value for kv in window]))
-    return keys, values
+def rotary_rows(phases: RotaryPhases, start: int, count: int) -> RotaryPhases:
+    if phases.cos.shape[0] == 1:
+        return phases
+    end = start + count
+    return RotaryPhases(phases.cos[start:end], phases.sin[start:end], phases.widths)
+
+
+def concat_kv(blocks: list[tuple[KV, RotaryPhases | None]]) -> KV:
+    """Concatenate KV blocks along tokens, rotating the keys that carry phases.
+
+    Rotated keys are written straight into the result, which matches rotating
+    them first and concatenating after, without the intermediate copies.
+    """
+    first = blocks[0][0].key
+    total = sum(kv.key.shape[0] for kv, _ in blocks)
+    key = first.new_empty((total, *first.shape[1:]))
+    start = run_start = 0
+    run = []
+    for kv, phases in blocks:
+        count = kv.key.shape[0]
+        if phases is None:
+            run.append(kv.key)
+        else:
+            if run:
+                torch.cat(run, out=key[run_start:start])
+                run = []
+            apply_rotary(kv.key, phases, out=key[start : start + count])
+            run_start = start + count
+        start += count
+    if run:
+        torch.cat(run, out=key[run_start:start])
+    return KV(key, torch.cat([kv.value for kv, _ in blocks]))
+
+
+def rotated_history(
+    history: list[KV], phases: RotaryPhases
+) -> list[tuple[KV, RotaryPhases]]:
+    """Pair each history chunk with its rows of a table built for all of them."""
+    blocks, start = [], 0
+    for kv in history:
+        blocks.append((kv, rotary_rows(phases, start, kv.key.shape[0])))
+        start += kv.key.shape[0]
+    return blocks
 
 
 class RMSNorm(nn.Module):
@@ -281,20 +312,19 @@ class DenseAttention(nn.Module):
         identity = None if self.r_embed is None else self.r_embed.weight[0]
         if identity is not None:
             q, k = q + identity, k + identity
-        keys, values = [], []
+        blocks = []
         if conditions.reference is not None:
-            keys.append(conditions.reference.key)
-            values.append(conditions.reference.value)
-        if history:
-            hk, hv = (torch.cat(parts) for parts in zip(*history))
-            hk = apply_rotary(hk, history_rope)
-            if identity is not None:
-                hk = hk + identity
-            keys.append(hk)
-            values.append(hv)
-        keys.extend((k, conditions.audio.key, conditions.caption.key))
-        values.extend((v, conditions.audio.value, conditions.caption.value))
-        out = self.attn(q[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
+            blocks.append((conditions.reference, None))
+        history_start = sum(kv.key.shape[0] for kv, _ in blocks)
+        blocks.extend(rotated_history(history, history_rope) if history else ())
+        history_end = sum(kv.key.shape[0] for kv, _ in blocks)
+        blocks.extend(
+            ((KV(k, v), None), (conditions.audio, None), (conditions.caption, None))
+        )
+        key, value = concat_kv(blocks)
+        if identity is not None and history:
+            key[history_start:history_end] += identity
+        out = self.attn(q[None], key[None], value[None])[0]
         return self.x_proj(
             heads_to_sequence(out, counts, self.cp_group).flatten(1)
         ), current
@@ -371,14 +401,18 @@ class DenseAttention(nn.Module):
         else:
             source_out = None
 
-        keys, values = history_parts(history, pos)
-        keys.extend(
-            (conditions.reference.key, conditions.caption.key, xk, source_kv.key)
+        sink, window = history[: pos.sink_chunks], history[pos.sink_chunks :]
+        key, value = concat_kv(
+            [(kv, None) for kv in sink]
+            + (rotated_history(window, pos.window_video) if window else [])
+            + [
+                (conditions.reference, None),
+                (conditions.caption, None),
+                (KV(xk, xv), None),
+                (source_kv, None),
+            ]
         )
-        values.extend(
-            (conditions.reference.value, conditions.caption.value, xv, source_kv.value)
-        )
-        out = self.attn(xq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
+        out = self.attn(xq[None], key[None], value[None])[0]
         target_out = self.x_proj(
             heads_to_sequence(out, counts, self.cp_group).flatten(1)
         )
