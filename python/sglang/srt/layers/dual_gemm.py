@@ -20,6 +20,30 @@ if TYPE_CHECKING:
 QUACK_SWIGLU = "quack_swiglu"
 
 
+def _is_prefill_forward() -> bool:
+    """Whether the running forward is a prefill (extend) batch.
+
+    The token gate alone would let a decode batch above
+    ``SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS`` take the QuACK prefill path. The
+    prefill graph runner publishes its batch around capture and replay, and
+    ModelRunner publishes every forward's batch. Decode CUDA-graph capture
+    publishes neither, so it records the non-QuACK path. Decode, target-verify,
+    idle and an unpublished batch return False. Python-only: nothing is captured.
+    """
+    from sglang.srt.model_executor.runner_utils.forward_batch import (
+        get_forward_batch,
+    )
+
+    try:
+        forward_batch = get_forward_batch()
+    except RuntimeError:
+        forward_batch = get_forward().forward_batch
+    if forward_batch is None:
+        return False
+    mode = forward_batch.forward_mode
+    return mode.is_extend() and not mode.is_target_verify()
+
+
 class DualGemm:
     """Dispatch fused gate/up projection and activation for compatible layers."""
 
@@ -148,8 +172,10 @@ class DualGemm:
             quack_swiglu_gemm_supported,
         )
 
-        return not torch.compiler.is_compiling() and quack_swiglu_gemm_supported(
-            x, gate_up_proj.weight
+        return (
+            not torch.compiler.is_compiling()
+            and _is_prefill_forward()
+            and quack_swiglu_gemm_supported(x, gate_up_proj.weight)
         )
 
     def can_run(self, x, gate_up_proj: "MergedColumnParallelLinear") -> bool:
