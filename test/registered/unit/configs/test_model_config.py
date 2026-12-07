@@ -2,11 +2,12 @@
 
 import json
 import os
-import unittest
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 from transformers import (
     Cohere2Config,
     Gemma2Config,
@@ -15,6 +16,8 @@ from transformers import (
     Qwen3_5Config,
 )
 
+from sglang.srt.configs.bailing_hybrid import BailingHybridConfig, BailingMoeV3VLConfig
+from sglang.srt.configs.hybrid_arch import hybrid_kda_config, hybrid_lightning_config
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
@@ -339,5 +342,48 @@ class TestNemotronLabsDiffusionConfig(CustomTestCase):
             self.assertNotIn("type", config.rope_parameters)
 
 
+@pytest.mark.parametrize("schedule", [4, 1, [1, 0, 1, 0], [0, 0, 0, 0]])
+@pytest.mark.parametrize("use_kda", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("config_type", [ModelConfig, SimpleNamespace])
+def test_bailing_hybrid_classification_is_cached(
+    schedule, use_kda, wrapped, config_type
+):
+    text = BailingHybridConfig(
+        num_hidden_layers=4,
+        layer_group_size=schedule,
+        short_conv_kernel_size=4 if use_kda else None,
+    )
+    model = config_type.__new__(config_type)
+    model.hf_config = BailingMoeV3VLConfig(text_config=text) if wrapped else text
+    classify = hybrid_kda_config if use_kda else hybrid_lightning_config
+    # Lightning classification accepts text configs; KDA also accepts VL wrappers.
+    expected = text if text.linear_layer_ids and (use_kda or not wrapped) else None
+    assert classify(model) is expected
+    with mock.patch.object(
+        BailingHybridConfig,
+        "layers_block_type",
+        new_callable=mock.PropertyMock,
+        side_effect=AssertionError("schedule rebuilt"),
+    ):
+        assert classify(model) is expected
+        assert classify(model) is expected
+
+
+@pytest.mark.parametrize("config_type", [ModelConfig, SimpleNamespace])
+def test_bailing_target_and_nextn_have_independent_caches(config_type):
+    wrapper = BailingMoeV3VLConfig(
+        text_config=dict(
+            num_hidden_layers=4, layer_group_size=4, short_conv_kernel_size=4
+        )
+    )
+    target, draft = (config_type.__new__(config_type) for _ in range(2))
+    target.hf_config = wrapper
+    assert hybrid_kda_config(target) is wrapper.text_config
+    draft.hf_config = wrapper.get_nextn_config()
+    assert hybrid_kda_config(draft) is None
+    assert hybrid_kda_config(target) is wrapper.text_config
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

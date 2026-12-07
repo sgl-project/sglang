@@ -92,37 +92,6 @@ class TestDPSpecPrefillCoordinationPlan(CustomTestCase):
                         self.assertFalse(batch.can_run_decode_cuda_graph)
                         self.assertFalse(batch.can_run_dp_prefill_cuda_graph)
 
-    def test_eagle_does_not_materialize_dspark_masks(self):
-        plan = make_plan()
-        self.assertIsNone(plan.dspark_prefill_mask)
-        self.assertIsNone(plan.dspark_draft_mask)
-        for phase in ("draft", "target", "draft_extend"):
-            for local_only in (False, True):
-                batch = make_batch(plan.counts, plan.logprob_counts)
-                plan.apply(batch, phase, 1, local_only=local_only)
-                self.assertIsNone(batch.dp_spec_prefill_coordination_prefills)
-
-    def test_dspark_reuses_phase_masks(self):
-        plan = DPSpecPrefillCoordinationPlan.for_dspark(
-            [11, 2, 0], [1, 2, 0], torch.tensor([1, 0, 0]), 3, 4
-        )
-        batch = make_batch(plan.counts, plan.logprob_counts)
-        for phase in ("target", "draft_extend", "target"):
-            plan.apply(batch, phase, 1, local_only=False)
-            self.assertIs(
-                batch.dp_spec_prefill_coordination_prefills, plan.dspark_prefill_mask
-            )
-            self.assertEqual(
-                batch.dp_spec_prefill_coordination_prefills, [True, False, False]
-            )
-        plan.apply(batch, "draft", 1, local_only=False)
-        self.assertIs(
-            batch.dp_spec_prefill_coordination_prefills, plan.dspark_draft_mask
-        )
-        self.assertEqual(batch.dp_spec_prefill_coordination_prefills, [False] * 3)
-        plan.apply(batch, "target", 0, local_only=True)
-        self.assertEqual(batch.dp_spec_prefill_coordination_prefills, [True])
-
     def test_local_draft_restores_target_counts(self):
         plan = DPSpecPrefillCoordinationPlan(
             [4096, 24], [1, 24], torch.tensor([1, 0]), 10, 32

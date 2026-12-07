@@ -311,9 +311,7 @@ def resolve_namespaced_dspark_draft_config(config: Any) -> Optional[Any]:
     if not draft_fields.get("architectures"):
         raise ValueError("Namespaced DSpark requires dspark_config.architectures.")
     text = get_hf_text_config(isolated)
-    # The wrapper can carry the target's quantization metadata while its text
-    # config does not. Keep that provenance until ModelConfig resolves an
-    # explicit draft quantization override.
+    # Retain wrapper quantization until ModelConfig resolves the draft override.
     if getattr(text, "quantization_config", None) is None:
         text.quantization_config = getattr(isolated, "quantization_config", None)
     for key, value in draft_fields.items():

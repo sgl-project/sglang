@@ -1287,16 +1287,14 @@ class ModelConfig:
                         raise ValueError(
                             "Explicit unquant cannot override a quantized DSpark draft."
                         )
-                    # Only the inherited target metadata is discarded. The
-                    # target's config remains isolated from this draft copy.
+                    # Discard inherited metadata only on the isolated draft copy.
                     projected.quantization_config = None
                 elif (
                     not self.is_draft_quantization_explicit
                     and not draft_quantized
                     and _hf_arch(projected) == "LingV3ForCausalLMDSparkMLA"
                 ):
-                    # The native Ling draft has no quantized form; target
-                    # quantization reaches it only by inheritance.
+                    # Native drafts are unquantized; do not inherit target quantization.
                     projected.quantization_config = None
                     self.quantization = None
 

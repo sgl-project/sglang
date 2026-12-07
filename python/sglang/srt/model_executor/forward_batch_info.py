@@ -278,12 +278,7 @@ def _dspark_fixed_block_alignment(
     attn_tp_size: int,
     sync_group_size: int,
 ) -> Optional[int]:
-    """Return cluster-wide token alignment for fixed-width DSpark blocks.
-
-    Every DP rank in ``prepare_mlp_sync_batch`` must compute the identical
-    ``global_num_tokens`` array, so this helper reads only rank-invariant
-    state (never local ``forward_mode`` or ``spec_info``).
-    """
+    """Align DSpark blocks using only rank-invariant state so DP counts agree."""
     if batch.spec_algorithm is None or not batch.spec_algorithm.is_dspark():
         return None
     if batch.is_extend_in_batch and not batch.dp_spec_prefill_coordination_applied:
@@ -1864,9 +1859,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         sync_group_size = len(global_num_tokens)
         attn_tp_size = get_parallel().attn_tp_size
 
-        # Fixed-width DSpark verification/drafting must preserve complete
-        # request blocks using only cluster-wide state so every DP rank
-        # computes the identical global_num_tokens vector.
+        # Every DP rank must preserve the same complete draft/verify blocks.
         dspark_block_alignment = _dspark_fixed_block_alignment(
             self, model_runner, attn_tp_size, sync_group_size
         )

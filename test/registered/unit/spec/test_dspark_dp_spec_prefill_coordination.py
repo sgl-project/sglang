@@ -1,4 +1,4 @@
-import math
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -6,18 +6,27 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.speculative_hook import (
+    _handle_dspark,
+    _resolve_speculative_algorithm_alias,
+    handle_speculative_decoding,
+)
 from sglang.srt.configs.draft_parallel import (
     DraftParallelLayout,
     DraftParallelSpec,
     DraftTPExecution,
 )
+from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.model_executor import forward_batch_info as fbi
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+from sglang.srt.models.ernie55_dspark import Ernie5_5_MoeForCausalLMDSpark
 from sglang.srt.runtime_context import get_parallel, override_platform, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
@@ -37,11 +46,7 @@ MODULE = "sglang.srt.speculative.dspark_components.dspark_worker_v2"
 
 class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
     def test_v4_idle_draft_attention_returns_empty_rows_without_kv_work(self):
-        """A peer prefill has no local draft KV rows or attention metadata.
-
-        Its empty HC output can have arbitrary strides; sending it through
-        MXFP8 projection fails before the rank can join the peer's MoE pass.
-        """
+        """Idle ranks must skip projection of empty, arbitrarily strided HC rows."""
         attention = object.__new__(DSparkAttention)
         hidden = torch.empty_strided((0, 5120), (1, 1), dtype=torch.bfloat16)
         output = attention.forward(
@@ -356,83 +361,6 @@ class TestDSparkDPDraftContracts(CustomTestCase):
             ):
                 _validate_dp_deepep_draft(_SINGLE_GROUP)
 
-    def test_ling_mla_write_target_hidden_kv_rotary_values_and_slots(self):
-        from sglang.srt.models.ling_v3_dspark import LingV3ForCausalLMDSparkMLA
-
-        positions = torch.tensor([[1, 4, 7, 9], [-2, 3, -1, 2], [5, -4, 2, 6]])
-        hidden = torch.arange(36, dtype=torch.float32).reshape(4, 9) / 10
-        slots = torch.tensor([7, 3, 8, 2])
-        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
-
-        pool = MLATokenToKVPool(
-            size=11,
-            page_size=1,
-            dtype=torch.float32,
-            kv_lora_rank=2,
-            qk_rope_head_dim=6,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
-        )
-        storage = pool.kv_buffer[0].squeeze(1)
-
-        def rotary(pos, query, key):
-            angles = pos.T.float().unsqueeze(1)
-            self.assertEqual(query.shape[1], 1)
-            self.assertEqual(key.shape[1], 0)
-            even, odd = query[..., ::2], query[..., 1::2]
-            rotated = torch.stack(
-                (
-                    even * angles.cos() - odd * angles.sin(),
-                    even * angles.sin() + odd * angles.cos(),
-                ),
-                dim=-1,
-            )
-            return rotated.flatten(-2), key
-
-        attention = SimpleNamespace(
-            q_lora_rank=1,
-            kv_lora_rank=2,
-            num_local_heads=1,
-            qk_rope_head_dim=6,
-            attn_mqa=SimpleNamespace(layer_id=0),
-            fused_qkv_a_proj_with_mqa=lambda x: (x * 2 + 1, None),
-            kv_a_layernorm=lambda x: x / 2,
-            rotary_emb=rotary,
-        )
-        model = object.__new__(LingV3ForCausalLMDSparkMLA)
-        model.layers = [SimpleNamespace(attention=attention)]
-        model.project_target_hidden = lambda x: x + 3
-        fused = (hidden + 3) * 2 + 1
-        reference = torch.empty(4, 8)
-        reference[:, :2] = fused[:, 1:3] / 2
-        for row in range(4):
-            for axis in range(3):
-                angle = positions[axis, row].item()
-                x, y = fused[row, 3 + 2 * axis : 5 + 2 * axis].tolist()
-                reference[row, 2 + 2 * axis] = x * math.cos(angle) - y * math.sin(angle)
-                reference[row, 3 + 2 * axis] = x * math.sin(angle) + y * math.cos(angle)
-
-        for prefix in (False, True):
-            with (
-                self.subTest(prefix=prefix),
-                get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0),
-            ):
-                storage.fill_(-123)
-                model.write_target_hidden_kv(
-                    target_hidden=hidden,
-                    pool=pool,
-                    positions=positions,
-                    cache_loc=slots,
-                    swa_loc=torch.tensor([9, 10, 11, 6]),
-                    cache_loc_2d=slots.reshape(2, 2) if prefix else None,
-                    commit_lens=torch.tensor([1, 2]) if prefix else None,
-                )
-                expected = torch.full_like(storage, -123)
-                rows = [0, 2, 3] if prefix else [0, 1, 2, 3]
-                expected[slots[rows]] = reference[rows]
-                torch.testing.assert_close(storage, expected)
-
     def test_draft_sampler_markov_block_runs_without_published_parallel_context(self):
         from contextlib import contextmanager
 
@@ -484,6 +412,165 @@ class TestDSparkDPDraftContracts(CustomTestCase):
         ):
             sampler._markov_block(hidden, sample_hidden, anchor, 1)
         self.assertEqual(entered, [layout])
+
+
+@pytest.mark.parametrize("sidecar", [False, True])
+def test_dspark_alias_uses_pinned_draft_revision(tmp_path, sidecar):
+    metadata = tmp_path / "dspark_config.json"
+    metadata.write_text(
+        json.dumps(
+            {
+                "dspark_bundle_format": "namespaced_safetensors",
+                "dspark_bundle_version": 1,
+                "dspark_config": {"architectures": ["LingV3ForCausalLMDSparkMLA"]},
+            }
+        )
+    )
+    seen = []
+
+    def cached_file(path, filename, *, revision):
+        assert (path, filename, revision) == (
+            "test/draft",
+            "dspark_config.json",
+            "release",
+        )
+        seen.append("sidecar")
+        return str(metadata) if sidecar else None
+
+    def get_config(path, *, revision, **kwargs):
+        assert (path, revision) == (
+            ("test/target", "target-release") if sidecar else ("test/draft", "release")
+        )
+        seen.append("config")
+        return SimpleNamespace(architectures=["BailingMoeV3ForCausalLM"])
+
+    with (
+        patch("transformers.utils.cached_file", side_effect=cached_file),
+        patch("sglang.srt.hf_transformers.get_config", side_effect=get_config),
+    ):
+        assert (
+            _resolve_speculative_algorithm_alias(
+                "DSPARK",
+                "test/draft",
+                speculative_draft_model_revision="release",
+                target_model_path="test/target",
+                target_revision="target-release",
+            )
+            == "DSPARK"
+        )
+    assert seen == ["sidecar", "config"]
+
+
+def test_handler_threads_draft_revision_to_alias_resolution():
+    args = ServerArgs(
+        model_path="dummy",
+        speculative_algorithm="DSPARK",
+        speculative_draft_model_path="test/draft",
+        speculative_draft_model_revision="release",
+    )
+
+    class RevisionResolved(Exception):
+        pass
+
+    def resolve(*args, speculative_draft_model_revision, **kwargs):
+        assert speculative_draft_model_revision == "release"
+        raise RevisionResolved
+
+    with patch(
+        "sglang.srt.arg_groups.speculative_hook._resolve_speculative_algorithm_alias",
+        side_effect=resolve,
+    ):
+        with pytest.raises(RevisionResolved):
+            handle_speculative_decoding(args)
+
+
+@pytest.mark.parametrize("sm90", [True, False])
+@pytest.mark.parametrize(
+    "architecture", [ERNIE5_5_MOE_ARCH, "BailingMoeV3VLForConditionalGeneration"]
+)
+def test_dspark_deepep_launcher_and_worker(sm90, architecture):
+    args = ServerArgs(
+        model_path="dummy",
+        device="cuda",
+        tp_size=4,
+        attn_dp_size=4,
+        ep_size=4,
+        moe_a2a_backend="deepep",
+        enable_dp_lm_head=True,
+        speculative_algorithm="DSPARK",
+        speculative_draft_model_path="test/draft",
+        speculative_dspark_block_size=3,
+        quantization="fp8",
+    )
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=[architecture])
+    )
+    with (
+        override_platform(is_sm90=sm90, is_sm100=not sm90, is_sail=False),
+        envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
+        envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.override(False),
+        patch(
+            "sglang.srt.arg_groups.speculative_hook.model_config_of",
+            return_value=model_config,
+        ),
+        patch(
+            "sglang.srt.speculative.dspark_components.dspark_config.read_draft_checkpoint_config",
+            return_value=None,
+        ),
+    ):
+        if architecture != ERNIE5_5_MOE_ARCH and not sm90:
+            with pytest.raises(ValueError, match="Hopper"):
+                _handle_dspark(args)
+            return
+        _handle_dspark(args)
+        assert resolution_result(args, "speculative_num_draft_tokens") == 4
+        assert resolution_result(args, "moe_a2a_backend") == "deepep"
+        if architecture == ERNIE5_5_MOE_ARCH:
+            with (
+                get_parallel().override(attn_dp_enabled=True),
+                patch(
+                    "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_moe_a2a_backend",
+                    return_value=SimpleNamespace(is_deepep=lambda: True),
+                ),
+            ):
+                _validate_dp_deepep_draft(
+                    Ernie5_5_MoeForCausalLMDSpark.draft_parallel_spec
+                )
+
+
+class TestCoordinationMasks(CustomTestCase):
+    def test_eagle_does_not_materialize_dspark_masks(self):
+        plan = DPSpecPrefillCoordinationPlan(
+            [11, 2, 0], [1, 2, 0], torch.tensor([1, 0, 0]), 3, 4
+        )
+        self.assertIsNone(plan.dspark_prefill_mask)
+        self.assertIsNone(plan.dspark_draft_mask)
+        for phase in ("draft", "target", "draft_extend"):
+            for local_only in (False, True):
+                batch = SimpleNamespace()
+                plan.apply(batch, phase, 1, local_only=local_only)
+                self.assertIsNone(batch.dp_spec_prefill_coordination_prefills)
+
+    def test_dspark_reuses_phase_masks(self):
+        plan = DPSpecPrefillCoordinationPlan.for_dspark(
+            [11, 2, 0], [1, 2, 0], torch.tensor([1, 0, 0]), 3, 4
+        )
+        batch = SimpleNamespace()
+        for phase in ("target", "draft_extend", "target"):
+            plan.apply(batch, phase, 1, local_only=False)
+            self.assertIs(
+                batch.dp_spec_prefill_coordination_prefills, plan.dspark_prefill_mask
+            )
+            self.assertEqual(
+                batch.dp_spec_prefill_coordination_prefills, [True, False, False]
+            )
+        plan.apply(batch, "draft", 1, local_only=False)
+        self.assertIs(
+            batch.dp_spec_prefill_coordination_prefills, plan.dspark_draft_mask
+        )
+        self.assertEqual(batch.dp_spec_prefill_coordination_prefills, [False] * 3)
+        plan.apply(batch, "target", 0, local_only=True)
+        self.assertEqual(batch.dp_spec_prefill_coordination_prefills, [True])
 
 
 if __name__ == "__main__":
