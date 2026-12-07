@@ -12,13 +12,14 @@ from sglang.test.test_utils import CustomTestCase
 register_npu_ci(est_time=200, suite="full-test-16-npu-a3", nightly=True)
 
 
-class TestDeepEpQwen(GSM8KAscendMixin, TestMMLU, CustomTestCase):
+class TestAscendOpsQwenLowLatency(GSM8KAscendMixin, TestMMLU, CustomTestCase):
     """
-    Testcase:Test the Qwen3-Coder-480B-A35B-Instruct-w8a8-QuaRot model with DeepEP's auto mode enabled,
-    and verify that there is no drop in accuracy compared to when DeepEP is not enabled.
+    Testcase:Test the Qwen3-Coder-480B-A35B-Instruct-w8a8-QuaRot model with the Ascend Ops MoE A2A backend
+    (prefill alltoallv, decode low_latency) enabled, and verify that there is no drop in accuracy compared
+    to when the A2A backend is not enabled.
 
     [Test Category] Expert Parallelism
-    [Test Target] --moe-a2a-backend, --deepep-mode
+    [Test Target] --moe-a2a-backend, --moe-ascend-ops-config
     """
 
     model = QWEN3_CODER_480B_A35B_INSTRUCT_W8A8_QUAROT_WEIGHTS_PATH
@@ -41,14 +42,14 @@ class TestDeepEpQwen(GSM8KAscendMixin, TestMMLU, CustomTestCase):
         "--dtype",
         "bfloat16",
         "--chunked-prefill-size",
-        28672,
+        1024,
         "--max-prefill-tokens",
         458880,
         "--disable-radix-cache",
         "--moe-a2a-backend",
-        "deepep",
-        "--deepep-mode",
-        "auto",
+        "ascend_ops",
+        "--moe-ascend-ops-config",
+        '{"prefill": "alltoallv", "decode": "low_latency"}',
         "--tp-size",
         16,
         "--attn-dp-size",
@@ -64,7 +65,6 @@ class TestDeepEpQwen(GSM8KAscendMixin, TestMMLU, CustomTestCase):
     env = {
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "600",
-        "DEEPEP_HYBRID_DEPLOYMENT": "1",
         "HCCL_BUFFSIZE": "2100",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "TRANSFORMERS_VERBOSITY": "error",

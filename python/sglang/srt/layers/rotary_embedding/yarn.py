@@ -73,12 +73,17 @@ def deepseek_yarn_inv_freq(
     beta_slow: int,
     extrapolation_factor: float,
     device: torch.device = None,
+    lerope_alpha: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     pos_freqs = base ** (
         torch.arange(0, rotary_dim, 2, dtype=torch.float, device=device) / rotary_dim
     )
     inv_freq_extrapolation = 1.0 / pos_freqs
     inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
+    if lerope_alpha is not None:
+        lerope_scale = torch.exp(lerope_alpha.to(pos_freqs))
+        inv_freq_extrapolation = inv_freq_extrapolation * lerope_scale
+        inv_freq_interpolation = inv_freq_interpolation * lerope_scale
     low, high = yarn_find_correction_range(
         beta_fast, beta_slow, rotary_dim, base, max_position_embeddings
     )
