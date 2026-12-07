@@ -1,8 +1,9 @@
 import math
 import os
-import unittest
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
 import requests
 
 from sglang.srt.utils import kill_process_tree
@@ -136,7 +137,12 @@ class TestNemotronDecisionServing(CustomTestCase):
     def test_distinct_questions_keep_their_answers_under_concurrency(self):
         for route in ("/v1/systemone", "/v1/decisions"):
             with ThreadPoolExecutor(max_workers=4) as pool:
-                list(pool.map(lambda case: self.request_decision(case, route), CASES))
+                list(
+                    pool.map(
+                        lambda case, route=route: self.request_decision(case, route),
+                        CASES,
+                    )
+                )
 
     def test_wide_choice_returns_every_candidate(self):
         criteria = {f"item{i:03d}": f"Item {i:03d}" for i in range(501)}
@@ -245,4 +251,4 @@ class TestNemotronDecisionServing(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))
