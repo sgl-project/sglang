@@ -2,10 +2,11 @@
 no L3 write at host insert, the oldest host-only pages written ahead of host
 eviction, and every page leaving host either written or counted lost. On the
 same fixture: settling PP0's own L3 misses (--enable-hicache-l3-settle-miss-at-pp0)
-across two gloo pipeline stages, and moving reloaded pages out of L3
-(--enable-hicache-exclusive-l3-move-on-reload). CPU only: the tree (both cores), the
-controller, its storage threads and the file backend are real; the D2H copy
-engine is faked (no device streams)."""
+across two gloo pipeline stages, moving reloaded pages out of L3
+(--enable-hicache-exclusive-l3-move-on-reload), and fencing a PD prefill eviction's
+copies on the streams. CPU only: the tree (both cores), the controller, its
+storage threads and the file backend are real; the D2H copy engine and the
+streams are faked."""
 
 import collections
 import contextlib
@@ -53,7 +54,7 @@ from sglang.srt.mem_cache.l3_settle import SETTLE_WINDOW, SettleCounts, SettleWi
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
@@ -153,6 +154,37 @@ class _StagedL2Engine:
             for layer in range(num_layers):
                 on_layer_done(layer)
         self._loads.clear()
+
+
+class _PendingCopy(_FakeEvent):
+    """A D2H copy's finish event: the copy lands only when the host waits on it."""
+
+    def __init__(self, engine):
+        self._engine = engine
+        self.landed = False
+
+    def query(self):
+        return self.landed
+
+    def synchronize(self):
+        if not self.landed:
+            self.landed = True
+            self._engine.pending_copies -= 1
+
+
+class _PendingCopyL2Engine(_StagedL2Engine):
+    """``_StagedL2Engine`` whose D2H copies stay pending until the host waits on
+    them; its copy streams take the forward-stream fence."""
+
+    def __init__(self, counter):
+        super().__init__(counter)
+        self.pending_copies = 0
+        self.device_to_host_stream = SimpleNamespace(wait_stream=lambda stream: None)
+        self.host_to_device_stream = self.device_to_host_stream
+
+    def submit_device_to_host(self, transfers):
+        self.pending_copies += 1
+        return TransferCompletion(_FakeEvent(), _PendingCopy(self), False)
 
 
 class _KeyedBackend(HiCacheStorageFailureInjector):
@@ -1481,6 +1513,105 @@ class _ExclusiveL3Suite:
         self.assertEqual(self._stored_pages(chain), 4)
         self.cache.evict_host(len(tokens))
         self.assertEqual(self._lost_tokens(), 0)
+
+    def _build_fenced_prefill(self) -> list:
+        """A PD prefill cache without overlap scheduling whose D2H copies land only
+        when the host waits on them. Returns the log of (stream, event) waits."""
+        self._build()
+        self.enterContext(get_disagg().override(disaggregation_mode="prefill"))
+        waits = []
+        forward = SimpleNamespace(wait_event=lambda e: waits.append(("forward", e)))
+        current = SimpleNamespace(wait_event=lambda e: waits.append(("current", e)))
+        self.enterContext(
+            mock.patch.object(
+                urc_module.device_module, "current_stream", return_value=current
+            )
+        )
+        self.cc.write_fence_stream = self.cc.load_fence_stream = forward
+        self.cc.forward_on_fence_stream = False
+        self.engine = _PendingCopyL2Engine(self.cc.layer_done_counter)
+        self.cc.l2_transfer_engine = self.engine
+        return waits
+
+    def test_a_prefill_eviction_fences_its_copies_instead_of_waiting(self):
+        """PD prefill without overlap scheduling: an eviction orders the freed
+        device pages behind its D2H copies on the forward and current streams
+        instead of waiting on the host, and an L3 write reads host pages only
+        after every fenced copy landed."""
+        waits = self._build_fenced_prefill()
+        self.assertTrue(self.cache._can_fence_write_back_on_streams())
+        with mock.patch.object(self.cc, "forward_on_fence_stream", True):
+            self.assertFalse(self.cache._can_fence_write_back_on_streams())
+        with get_disagg().override(disaggregation_mode="null"):
+            self.assertFalse(self.cache._can_fence_write_back_on_streams())
+
+        nodes = self._insert_seqs(_DEVICE_SEQS + 2)
+        self.assertEqual(self.engine.pending_copies, 2)
+        fenced = [ack.finish_event for ack in self.cache._fenced_write_acks]
+        self.assertEqual(len(fenced), 2)
+        self.assertEqual(
+            sorted((stream, id(event)) for stream, event in waits),
+            sorted((s, id(e)) for e in fenced for s in ("forward", "current")),
+        )
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+
+        pending_at_write = []
+        write_storage = self.writes.side_effect
+
+        def write_after_the_copies(*args, **kwargs):
+            pending_at_write.append(self.engine.pending_copies)
+            return write_storage(*args, **kwargs)
+
+        self.writes.side_effect = write_after_the_copies
+        self._settle_writes()
+        self.assertEqual(self._written_nodes(nodes), nodes[:2])
+        self.assertEqual(pending_at_write, [0, 0])
+
+    def test_a_prefetch_takes_host_pages_only_after_the_fenced_copies(self):
+        """A fenced copy's victim can leave host before the copy lands, so its
+        host pages can go to a storage prefetch: the prefetch reaches the storage
+        thread only after every fenced copy landed."""
+        self._build_fenced_prefill()
+        self._insert_seqs(_DEVICE_SEQS + 2)
+        self._settle_writes()
+        self.cache.evict_host(2 * _SEQ)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
+        _insert(self.cache, self.allocator, _seq(_DEVICE_SEQS + 2))
+        self.assertEqual(self.engine.pending_copies, 1)
+
+        pending_at_put = []
+        put = self.cc.prefetch_buffer.put
+
+        def put_after_the_copies(*args, **kwargs):
+            pending_at_put.append(self.engine.pending_copies)
+            return put(*args, **kwargs)
+
+        with (
+            mock.patch.object(
+                self.cc.prefetch_buffer, "put", side_effect=put_after_the_copies
+            ),
+            # Leaves the prefetch hand-off as the only host wait.
+            mock.patch.object(self.cache, "_write_oldest_host_pages_to_l3"),
+        ):
+            self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self.assertEqual(pending_at_put, [0])
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+
+    def test_a_reset_waits_for_the_fenced_copies(self):
+        self._build_fenced_prefill()
+        self._insert_seqs(_DEVICE_SEQS + 1)
+        self.assertEqual(self.engine.pending_copies, 1)
+        pending_at_clear = []
+        host_pool = self.cc.mem_pool_host
+        clear = host_pool.clear
+
+        def clear_after_the_copies():
+            pending_at_clear.append(self.engine.pending_copies)
+            clear()
+
+        with mock.patch.object(host_pool, "clear", side_effect=clear_after_the_copies):
+            self.cache.reset()
+        self.assertEqual(pending_at_clear, [0])
 
     def test_reclaiming_a_device_duplicate_counts_no_loss(self):
         self._build(watermark=1.0)

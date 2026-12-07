@@ -601,6 +601,10 @@ class UnifiedRadixCache(BasePrefixCache):
         for event in self._backup_copy_events:
             event.synchronize()
         self._backup_copy_events = []
+        if self._exclusive_l3 is not None:
+            # Fenced copies still write host pages that the cleared pool can hand
+            # to a storage prefetch.
+            self.wait_fenced_writes()
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -3254,6 +3258,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def _write_storage_spec(self, node_id: NodeId, spec: StorageBackupSpec) -> int:
         """Queue the storage write of ``spec``, host-locking ``node_id`` until
         its ack; returns the operation id."""
+        if self._exclusive_l3 is not None:
+            # A stream-fenced eviction copy may still be writing these host pages.
+            self.wait_fenced_writes()
         kv_xfer = PoolTransfer(
             name=PoolName.KV,
             host_indices=spec.host_value,
@@ -4678,6 +4685,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self.ongoing_prefetch[request] = info._replace(
                 host_indices=host_indices, rotation_base=rotation_base
             )
+            if self._exclusive_l3 is not None:
+                # The storage thread writes these host pages off the copy streams,
+                # and a fenced copy's victim is host-evictable before it lands.
+                self.wait_fenced_writes()
             cc.prefetch_buffer.put(operation)
             return True
 
@@ -5400,11 +5411,23 @@ class UnifiedRadixCache(BasePrefixCache):
             cc is not None
             and cc.write_fence_stream is not None
             and cc.load_fence_stream is cc.write_fence_stream
-            and not self.enable_storage
+            and (not self.enable_storage or self._fences_with_exclusive_l3())
             and self.buffer_pipeline is None
             and self.linker is None
             and not get_memory().enable_unified_memory
             and get_disagg().disaggregation_mode != "decode"
+        )
+
+    def _fences_with_exclusive_l3(self) -> bool:
+        # Under exclusive L3, host pages reach storage only after a wait for the
+        # fenced copies (storage write, prefetch hand-off, reset); other storage
+        # modes write on the copy's ack. Checked only for PD prefill without
+        # overlap scheduling and full-attention KV.
+        return (
+            self._exclusive_l3 is not None
+            and get_disagg().disaggregation_mode == "prefill"
+            and not self.cache_controller.forward_on_fence_stream
+            and all(ct == BASE_COMPONENT_TYPE for ct in self.tree_components)
         )
 
     def _fence_write_back_on_streams(self) -> None:
