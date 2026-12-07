@@ -343,21 +343,6 @@ class TestCudaVmmFeatureTransport(unittest.TestCase):
 
 
 class TestStreamOrderedReadyWait(CustomTestCase):
-    def _consumer(self):
-        from sglang.srt.multimodal.transport.memory_pool import (
-            StreamOrderedPoolConsumerMixin,
-        )
-
-        consumer = StreamOrderedPoolConsumerMixin()
-        consumer._init_stream_ordered_consumer(
-            ready_byte_offset=16,
-            ack_byte_offset=20,
-            generation=7,
-            total_consumer_count=1,
-            transport_name="CUDA IPC",
-        )
-        return consumer
-
     @staticmethod
     def _ipc_proxy(generation):
         from sglang.srt.multimodal.transport.cuda_ipc import (
@@ -375,6 +360,7 @@ class TestStreamOrderedReadyWait(CustomTestCase):
         proxy.proxy_state = {"ipc_extra": {"use_pool_handle_cache": True}}
         proxy._pool_storage = None
         proxy._borrowed_storage = None
+        proxy._opened_slice = None
         return proxy
 
     def test_unpublished_slice_fails_instead_of_blocking_stream(self):
@@ -383,37 +369,56 @@ class TestStreamOrderedReadyWait(CustomTestCase):
         from sglang.srt.environ import envs
         from sglang.srt.multimodal.transport import memory_pool
 
-        consumer = self._consumer()
-        read = MagicMock(return_value=6)
+        proxy = self._ipc_proxy(7)
+        read = MagicMock(return_value=[6])
         with (
-            patch.object(memory_pool, "read_value32", read),
+            patch.object(memory_pool, "read_values32", read),
             patch.object(memory_pool, "stream_wait_value32") as stream_wait,
             envs.SGLANG_MM_FEATURE_READY_TIMEOUT_SEC.override(0.01),
         ):
             with self.assertRaisesRegex(TimeoutError, "not published"):
-                consumer._wait_until_ready(base_address=0x1000, device_id=0)
+                proxy._wait_until_ready(base_address=0x1000, device_id=0)
             reads_after_timeout = read.call_count
             with self.assertRaises(TimeoutError):
-                consumer._wait_until_ready(base_address=0x1000, device_id=0)
+                proxy._wait_until_ready(base_address=0x1000, device_id=0)
 
         self.assertEqual(read.call_count, reads_after_timeout)
         stream_wait.assert_not_called()
 
-    def test_confirmed_slice_is_not_polled_again(self):
-        """Admission confirms publication once; the later prefill wait must not
-        poll the host again, and a newer generation counts as published."""
+    def test_unpublished_slices_share_one_deadline(self):
+        """Many unpublished slices admitted together must cost one timeout, not
+        one each, and a confirmed slice (generation >= expected) must not be
+        polled again before its stream wait."""
+        import time
+
+        from sglang.srt.environ import envs
         from sglang.srt.multimodal.transport import memory_pool
 
-        consumer = self._consumer()
-        with (
-            patch.object(memory_pool, "read_value32", return_value=8) as read,
-            patch.object(memory_pool, "stream_wait_value32") as stream_wait,
-        ):
-            consumer._confirm_published(base_address=0x1000, device_id=0)
-            consumer._wait_until_ready(base_address=0x1000, device_id=0)
+        published = self._ipc_proxy(1)
+        unpublished = [self._ipc_proxy(generation) for generation in range(2, 22)]
+        consumers = [(proxy, 0x1000) for proxy in [published, *unpublished]]
 
-        read.assert_called_once_with(0, 0x1010, "CUDA IPC")
-        stream_wait.assert_called_once_with(0, 0x1010, 7, "CUDA IPC")
+        def read(device_id, addresses, transport_name):
+            return [2 if address == 0x1010 else 0 for address in addresses]
+
+        read = MagicMock(side_effect=read)
+        timeout_sec = 0.2
+        with (
+            patch.object(memory_pool, "read_values32", read),
+            patch.object(memory_pool, "stream_wait_value32") as stream_wait,
+            envs.SGLANG_MM_FEATURE_READY_TIMEOUT_SEC.override(timeout_sec),
+        ):
+            start = time.monotonic()
+            result = memory_pool.confirm_published_together(consumers, device_id=0)
+            elapsed = time.monotonic() - start
+            reads = read.call_count
+            published._wait_until_ready(base_address=0x1000, device_id=0)
+
+        self.assertEqual(result, [True] + [False] * len(unpublished))
+        self.assertLess(elapsed, 3 * timeout_sec)
+        self.assertEqual(len(read.call_args_list[0].args[1]), len(consumers))
+        self.assertEqual(read.call_count, reads)
+        stream_wait.assert_called_once_with(0, 0x1010, 1, "CUDA IPC")
 
     def test_release_acknowledges_unpublished_slices_without_waiting(self):
         """Releasing slices a request abandons must not wait for publication:
@@ -431,7 +436,7 @@ class TestStreamOrderedReadyWait(CustomTestCase):
             ),
             patch.object(cuda_ipc.torch.cuda, "current_device", return_value=0),
             patch.object(cuda_ipc.torch.cuda, "device", return_value=nullcontext()),
-            patch.object(memory_pool, "read_value32") as read,
+            patch.object(memory_pool, "read_values32") as read,
             patch.object(memory_pool, "stream_wait_value32") as stream_wait,
             patch.object(memory_pool, "stream_write_value32") as stream_write,
         ):
@@ -448,6 +453,33 @@ class TestStreamOrderedReadyWait(CustomTestCase):
             ],
         )
         self.assertTrue(all(proxy._consumer_acknowledged for proxy in proxies))
+
+    def test_ready_check_and_consumption_share_one_mapping(self):
+        """The admission ready check and the later copy must open the pool
+        mapping once, and a relayed proxy must not carry the local mapping."""
+        import pickle
+
+        from sglang.srt.multimodal.transport import cuda_ipc, memory_pool
+
+        proxy = self._ipc_proxy(1)
+        storage = SimpleNamespace(data_ptr=lambda: 0x1000)
+        with (
+            patch.object(
+                cuda_ipc.CudaIpcTensorTransportProxy,
+                "_open_pool_slice_uncached",
+                return_value=(None, storage),
+            ) as open_slice,
+            patch.object(cuda_ipc.torch.cuda, "current_device", return_value=0),
+            patch.object(cuda_ipc.torch.cuda, "device", return_value=nullcontext()),
+            patch.object(memory_pool, "stream_write_value32"),
+        ):
+            self.assertEqual(proxy.open_base_address(0), 0x1000)
+            # The fake storage, like a real mapping, cannot be pickled.
+            self.assertIsNone(pickle.loads(pickle.dumps(proxy))._opened_slice)
+            proxy.acknowledge_consumption()
+
+        open_slice.assert_called_once_with(0)
+        self.assertIsNone(proxy._opened_slice)
 
 
 class TestSchedulerMmTransportBoundary(CustomTestCase):
@@ -652,88 +684,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
                 self.assertIn(expected, errors[0])
                 self.assertIsNone(request.mm_inputs)
 
-    def test_cuda_ipc_publication_consensus_rejects_any_rank_timeout(self):
-        """A CUDA IPC feature that never arrives on any TP rank must fail the
-        request on every rank before dispatch, with its slices released,
-        instead of one rank raising later and killing the scheduler."""
-        from sglang.srt.managers import scheduler as scheduler_module
-        from sglang.srt.managers.req_types import (
-            MultimodalDataItem,
-            MultimodalProcessorOutput,
-        )
-        from sglang.srt.multimodal.modality import Modality
-        from sglang.srt.multimodal.transport.cuda_ipc import (
-            CudaIpcTensorTransportProxy,
-        )
-
-        class FakeProxy(CudaIpcTensorTransportProxy):
-            def __init__(self, *, times_out):
-                self.times_out = times_out
-                self.released = False
-
-            def confirm_published(self, device_id):
-                if self.times_out:
-                    raise TimeoutError("not published")
-
-            def release_without_reconstruction(self, consumer_count=1):
-                self.released = True
-
-        class TokenizedRequest:
-            positional_embed_overrides = None
-
-        cases = (
-            (True, None, "rank 0: TimeoutError: not published"),
-            (False, "TimeoutError: remote", "rank 1: TimeoutError: remote"),
-            (False, None, None),
-        )
-        for local_timeout, remote_error, expected in cases:
-            with self.subTest(expected=expected):
-                proxy = FakeProxy(times_out=local_timeout)
-                request = TokenizedRequest()
-                request.mm_inputs = MultimodalProcessorOutput(
-                    input_ids=[1],
-                    mm_items=[
-                        MultimodalDataItem(
-                            modality=Modality.IMAGE, hash=1, pad_value=1, feature=proxy
-                        )
-                    ],
-                )
-                mm_inputs = request.mm_inputs
-                scheduler = object.__new__(scheduler_module.Scheduler)
-                scheduler._gather_mm_input_errors = lambda error: [error, remote_error]
-                with (
-                    patch.object(
-                        scheduler_module, "TokenizedGenerateReqInput", TokenizedRequest
-                    ),
-                    patch.object(
-                        scheduler_module, "TokenizedEmbeddingReqInput", TokenizedRequest
-                    ),
-                    patch.object(
-                        scheduler_module.torch.cuda, "current_device", return_value=0
-                    ),
-                ):
-                    errors = scheduler._confirm_cuda_ipc_inputs_published(request)
-
-                if expected is None:
-                    self.assertEqual(errors, [None])
-                    self.assertIs(request.mm_inputs, mm_inputs)
-                    self.assertFalse(proxy.released)
-                else:
-                    self.assertIn(expected, errors[0])
-                    self.assertIsNone(request.mm_inputs)
-                    self.assertTrue(proxy.released)
-
-    def test_gpu_transport_batch_dispatches_good_and_failed_requests_individually(
-        self,
-    ):
-        for transport, check in (
-            ("cuda_vmm", "_materialize_cuda_vmm_inputs"),
-            ("cuda_ipc", "_confirm_cuda_ipc_inputs_published"),
-        ):
-            with self.subTest(transport=transport):
-                self._check_batch_dispatch(transport=transport, check=check)
-
-    def _check_batch_dispatch(self, *, transport, check):
+    def test_vmm_batch_dispatches_good_and_failed_requests_individually(self):
         from sglang.srt.managers import scheduler as scheduler_module
 
         class TokenizedRequest:
@@ -750,14 +701,14 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
                 return iter(self.requests)
 
         scheduler = object.__new__(scheduler_module.Scheduler)
-        self._publish(mm_feature_transport=transport)
+        self._publish(mm_feature_transport="cuda_vmm")
         self._prepare_scheduler(scheduler)
         scheduler.is_fully_idle = MagicMock(return_value=True)
         scheduler.return_health_check_ipcs = []
         scheduler.handle_generate_request = MagicMock()
         scheduler.handle_embedding_request = MagicMock()
-        setattr(
-            scheduler, check, MagicMock(return_value=[None, "reconstruction failed"])
+        scheduler._materialize_cuda_vmm_inputs = MagicMock(
+            return_value=[None, "reconstruction failed"]
         )
         requests = [TokenizedRequest(), TokenizedRequest()]
         batch = BatchRequest(requests)

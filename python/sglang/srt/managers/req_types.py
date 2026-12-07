@@ -295,14 +295,13 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             )
         )
 
-    def confirm_cuda_ipc_proxies_published(self, device_id: int) -> None:
-        """Raise TimeoutError if any CUDA IPC proxy here is never published,
-        including deferred ones the model would first wait on during prefill."""
+    def cuda_ipc_proxies(self) -> List[CudaIpcTensorTransportProxy]:
+        """Every proxy the model reads, deferred ones first read in prefill included."""
         values = [self.feature, self.precomputed_embeddings]
         values.extend(self.model_specific_data.values())
-        for value in values:
-            if isinstance(value, CudaIpcTensorTransportProxy):
-                value.confirm_published(device_id)
+        return [
+            value for value in values if isinstance(value, CudaIpcTensorTransportProxy)
+        ]
 
     def reconstruct(self, target_device: int, ipc_consumer_count: int = 1):
         """materialize cuda ipc proxy tensors in-place on target_device"""
