@@ -2965,6 +2965,11 @@ class AscendAttnBackend(AttentionBackend):
                     and layer.qk_head_dim == layer.v_head_dim
                     and layer.qk_head_dim <= 512
                     and q.dtype in (torch.bfloat16, torch.float16)
+                    # KV-shared layers (e.g. Gemma 3n / Gemma 4) pass k/v as None
+                    # with save_kv_cache=False; keep them on the SDPA path, which
+                    # reads from the KV cache instead.
+                    and k is not None
+                    and v is not None
                 ):
                     if (
                         not hasattr(self, "_fa_tnd_mask")
