@@ -94,7 +94,13 @@ _OWNER_SITES = {
         "allocate_spec_decode",
     ): 1,
     (*_RESOLVE, "commit_decode"): 1,
-    (*_RESOLVE, "spec_verify_ct"): 1,
+    # One verify step is counted once: by emit_decode_output when it streams a
+    # result ahead of its retire, else by the settle path.
+    (
+        "managers/scheduler_components/batch_result_processor.py",
+        "_record_spec_verify",
+        "spec_verify_ct",
+    ): 1,
     # Mixed-chunk spec tails: the mixed prefill step commits the pending
     # bonus token, advancing the watermark by exactly that one token.
     (

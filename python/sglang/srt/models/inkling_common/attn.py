@@ -17,6 +17,7 @@ from sglang.kernels.ops.memory.row_compact import row_compact_bf16
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -30,7 +31,6 @@ from sglang.srt.models.inkling_common.kernels.comm import (
 )
 from sglang.srt.models.inkling_common.norm import RMSNorm
 from sglang.srt.models.inkling_common.sconv import SconvType, ShortConvolution
-from sglang.srt.models.utils import apply_qk_norm
 from sglang.srt.runtime_context import (
     attention_backends,
     get_exec,
