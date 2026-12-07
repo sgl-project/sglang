@@ -14,7 +14,8 @@ from sglang_simulator.hook import (
     validate_required_class_hooks,
 )
 from sglang_simulator.hook.utils import get_obj_from_args
-from sglang_simulator.simulation.manager import Envs, StateManager
+from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
+from sglang_simulator.simulation.sglang.model_runner import record_kv_cache_geometry
 from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
 from sglang_simulator.simulation.types import (
     RequestStats,
@@ -26,6 +27,9 @@ from sglang_simulator.simulation.utils import (
 )
 from sglang_simulator.utils import get_logger
 from sglang_simulator.utils.json import CustomJsonEncoder
+
+# Idle step used when no KV transfer completion is pending.
+IDLE_CLOCK_STEP_S = 0.005
 
 logger = get_logger("sgl_simulator")
 
@@ -209,9 +213,10 @@ class ReqDispatcher:
 
         if recv_reqs and StateManager.get_last_real_time_ts() == 0:
             StateManager.set_last_real_time_ts(time.time())
-            StateManager.set_global_clock(
-                now if self.mode == SimulationMode.BLOCKING else 0
-            )
+            # An OFFLINE clock is 0 after a reset and may already sit at the first
+            # arrival; rewinding it would serve that request before it arrived.
+            if self.mode == SimulationMode.BLOCKING:
+                StateManager.set_global_clock(now)
 
         return recv_reqs
 
@@ -248,6 +253,9 @@ class C_SchedulerHook(BaseHook):
     TOTAL_PREDICTOR_TIME_COST = 0
     GET_NEW_BATCH_PREFILL_TIME_COST = 0
 
+    # Reported in a prefill instance's metrics.json; the PD runner builds KV
+    # waves from it.
+    KV_LAYOUT: dict | None = None
     SIM_MODE = SimulationMode(Envs.simulation_mode())
     # Shared singleton instance with `C_SchedulerRequestReceiver.REQ_DISPATCHER`.
     REQ_DISPATCHER = ReqDispatcher(SIM_MODE)
@@ -258,6 +266,7 @@ class C_SchedulerHook(BaseHook):
         original_recv_requests = getattr(target, "recv_requests", None)
         original_prefetch_kvcache = target._prefetch_kvcache
         original_get_new_batch_prefill = target.get_new_batch_prefill
+        original_get_new_prebuilt_batch = target.get_new_prebuilt_batch
         original_run_batch = target.run_batch
         original_process_batch_result = target.process_batch_result
         original_init_request_dispatcher = target.init_request_dispatcher
@@ -279,10 +288,92 @@ class C_SchedulerHook(BaseHook):
                     "simulator must be adapted to this SGLang revision."
                 )
 
+            if self.server_args.disaggregation_mode == "prefill":
+                record_kv_cache_geometry(
+                    self.token_to_kv_pool_allocator.get_kvcache(),
+                    self.server_args.pp_size,
+                )
+                C_SchedulerHook.KV_LAYOUT = {
+                    "page_size": self.server_args.page_size,
+                    "bytes_per_token": ConfigManager.get_kv_cache_bytes(),
+                    "chunked_prefill_size": self.chunked_prefill_size,
+                }
+
         def wrapped_recv_requests(self, *args, **kwargs) -> list:
             recv_reqs = original_recv_requests(self, *args, **kwargs)
             C_SchedulerHook.REQ_DISPATCHER.add(recv_reqs)
             return C_SchedulerHook.REQ_DISPATCHER.dispatch()
+
+        def waits_without_batch(scheduler, running_batch) -> bool:
+            """No batch runs, but a request waits to be scheduled or for its KV."""
+            decode_queues = (
+                scheduler.disagg_decode_prealloc_queue,
+                scheduler.disagg_decode_transfer_queue,
+            )
+            return len(running_batch.reqs) == 0 and (
+                len(scheduler.waiting_queue) > 0
+                or any(
+                    queue is not None and len(queue.queue) > 0
+                    for queue in decode_queues
+                )
+            )
+
+        def idle_advance() -> float:
+            # Land exactly on the next KV transfer completion, since a fixed step
+            # would round every transfer up, but never past the next arrival.
+            now = StateManager.get_global_clock()
+            target = StateManager.next_pending_transfer_completion(now)
+            if target is None:
+                return IDLE_CLOCK_STEP_S
+
+            if C_SchedulerHook.SIM_MODE == SimulationMode.OFFLINE and (
+                C_SchedulerHook.REQ_DISPATCHER.has_next()
+            ):
+                target = min(
+                    target, C_SchedulerHook.REQ_DISPATCHER.next_req_from_future_ts()
+                )
+
+            return max(0.0, target - now)
+
+        def account_new_batch(scheduler, new_batch, running_batch) -> None:
+            """Record queueing for an admitted batch, or move an idle clock."""
+            now = time.time()
+            if new_batch is not None:
+                for req in new_batch.reqs:
+                    req_stats = request_stats_manager.get_req_stats(req.rid)
+                    if req_stats.queue_end == -1:
+                        req_stats.final_device_hit_len = req.cached_tokens
+                        if C_SchedulerHook.SIM_MODE == SimulationMode.BLOCKING:
+                            req_stats.queue_end = now
+                        else:
+                            req_stats.queue_end = StateManager.get_global_clock()
+                    else:
+                        # Chunked request
+                        pass
+            elif waits_without_batch(scheduler, running_batch):
+                # Prefetching, or a decode instance waiting on a KV cache transfer:
+                # those requests sit in the transfer queue, not in waiting_queue.
+                advance = idle_advance()
+                StateManager.step_global_clock(advance)
+                StateManager.set_current_inference_dur(advance)
+            else:
+                # Idle stage, there are some requests pendding in the future queue.
+                if C_SchedulerHook.SIM_MODE == SimulationMode.OFFLINE and (
+                    C_SchedulerHook.REQ_DISPATCHER.has_next()
+                    and not getattr(scheduler, "result_queue", ())
+                    and len(running_batch.reqs) == 0
+                ):
+                    next_created_time = (
+                        C_SchedulerHook.REQ_DISPATCHER.next_req_from_future_ts()
+                    )
+                    # Host work can consume the idle gap; do not charge it again after the jump.
+                    last_real_time = StateManager.get_last_real_time_ts()
+                    if last_real_time and not ConfigManager.ignore_cpu_overhead():
+                        StateManager.step_global_clock(max(now - last_real_time, 0.0))
+                    StateManager.set_global_clock(
+                        max(StateManager.get_global_clock(), next_created_time + 1e-6)
+                    )
+                    StateManager.set_last_real_time_ts(now)
 
         def wrapped_get_new_batch_prefill(self, *args, **kwargs):
             start = time.perf_counter()
@@ -297,41 +388,7 @@ class C_SchedulerHook(BaseHook):
             # A plan reports the running batch before self.running_batch is updated.
             running_batch = getattr(result, "running_batch", self.running_batch)
 
-            now = time.time()
-            if new_batch is not None:
-                for req in new_batch.reqs:
-                    req_stats = request_stats_manager.get_req_stats(req.rid)
-                    if req_stats.queue_end == -1:
-                        req_stats.final_device_hit_len = req.cached_tokens
-                        if C_SchedulerHook.SIM_MODE == SimulationMode.BLOCKING:
-                            req_stats.queue_end = now
-                        else:
-                            req_stats.queue_end = StateManager.get_global_clock()
-                    else:
-                        # Chunked request
-                        pass
-            elif len(running_batch.reqs) == 0 and len(self.waiting_queue) > 0:
-                # Prefetching
-                StateManager.step_global_clock(0.005)
-                StateManager.set_current_inference_dur(0.005)
-            else:
-                # Idle stage, there are some requests pendding in the future queue.
-                if C_SchedulerHook.SIM_MODE == SimulationMode.OFFLINE and (
-                    C_SchedulerHook.REQ_DISPATCHER.has_next()
-                    and not getattr(self, "result_queue", ())
-                    and len(running_batch.reqs) == 0
-                ):
-                    next_created_time = (
-                        C_SchedulerHook.REQ_DISPATCHER.next_req_from_future_ts()
-                    )
-                    # Host work can consume the idle gap; do not charge it again after the jump.
-                    last_real_time = StateManager.get_last_real_time_ts()
-                    if last_real_time:
-                        StateManager.step_global_clock(max(now - last_real_time, 0.0))
-                    StateManager.set_global_clock(
-                        max(StateManager.get_global_clock(), next_created_time + 1e-6)
-                    )
-                    StateManager.set_last_real_time_ts(now)
+            account_new_batch(self, new_batch, running_batch)
             logger.debug(
                 f"Get new batch prefill: global iteration={StateManager.get_iteration()}, "
                 f"new batch={new_batch.batch_size() if new_batch is not None else 0}, "
@@ -340,6 +397,34 @@ class C_SchedulerHook(BaseHook):
 
             return result
 
+        def wrapped_get_new_prebuilt_batch(self, *args, **kwargs):
+            start = time.perf_counter()
+            new_batch = original_get_new_prebuilt_batch(self, *args, **kwargs)
+            C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST = (
+                time.perf_counter() - start
+            )
+
+            account_new_batch(self, new_batch, self.running_batch)
+            if new_batch is not None:
+                for req in new_batch.reqs:
+                    req_stats = request_stats_manager.get_req_stats(req.rid)
+                    # A single-token request finishes next, with no forward to record its service time.
+                    if (
+                        req_stats.output_length == 1
+                        and not req_stats.gen_token_latencies
+                    ):
+                        req_stats.last_event_time = req_stats.queue_end
+                        req_stats.gen_token_latencies.append(
+                            req_stats.queue_end - req_stats.created_time
+                        )
+            logger.debug(
+                f"Get new prebuilt batch: global iteration={StateManager.get_iteration()}, "
+                f"new batch={new_batch.batch_size() if new_batch is not None else 0}, "
+                f"prealloc queue={len(self.disagg_decode_prealloc_queue.queue)}, "
+                f"transfer queue={len(self.disagg_decode_transfer_queue.queue)}"
+            )
+            return new_batch
+
         def wrapped_prefetch_kvcache(self, req, *args, **kwargs):
             original_prefetch_kvcache(self, req, *args, **kwargs)
             req_stats = request_stats_manager.get_req_stats(req.rid)
@@ -347,7 +432,33 @@ class C_SchedulerHook(BaseHook):
             req_stats.recv_host_hit_len = req.host_hit_length
 
         def wrapped_run_batch(self, batch, *args, **kwargs):
+            record_early_sends = (
+                self.server_args.disaggregation_mode == "prefill"
+                and batch is not None
+                and batch.forward_mode.is_extend()
+            )
+            sent_before = (
+                [req.start_send_idx for req in batch.reqs] if record_early_sends else []
+            )
+
             result = original_run_batch(self, batch, *args, **kwargs)
+
+            if record_early_sends:
+                # The overlap loop can schedule the next chunk on the same Req
+                # before consuming this result. Keep the launch-time boundaries.
+                result.simulation_prefill_ends = [req.extend_end for req in batch.reqs]
+                # SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX sends a cached
+                # prefix before the forward; the clock still reads the batch start.
+                batch_start = StateManager.get_global_clock()
+                for req, before in zip(batch.reqs, sent_before):
+                    # A prior in-flight chunk can also advance start_send_idx.
+                    # Its completion is recorded with that chunk's own result.
+                    if before < req.start_send_idx <= req.cached_tokens:
+                        req_stats = request_stats_manager.get_req_stats(req.rid)
+                        req_stats.kv_prefill_chunks.append(
+                            {"t": batch_start, "extend_end": req.start_send_idx}
+                        )
+
             if (
                 getattr(
                     getattr(result, "logits_output", None), "simulation_timing", None
@@ -363,6 +474,13 @@ class C_SchedulerHook(BaseHook):
             return result
 
         def wrapped_process_batch_result(self, batch, result, *args, **kwargs):
+            # Decode starts with a token from prefill. A redundant in-flight
+            # batch may also retire after the final token has been committed.
+            decode_lengths = (
+                [len(req.output_ids) for req in batch.reqs]
+                if batch is not None and self.server_args.disaggregation_mode == "decode"
+                else None
+            )
             timing = getattr(
                 getattr(result, "logits_output", None), "simulation_timing", None
             )
@@ -401,24 +519,34 @@ class C_SchedulerHook(BaseHook):
                 now = time.time()
                 elapsed = max(now - StateManager.get_last_real_time_ts(), 0.0)
                 blocked_wall = timing.blocked_wall if timing else 0.0
-                cpu_overhead = max(elapsed - blocked_wall, 0.0)
-                StateManager.step_global_clock(elapsed)
+                cpu_overhead = 0.0
+                if not ConfigManager.ignore_cpu_overhead():
+                    cpu_overhead = max(elapsed - blocked_wall, 0.0)
+                    StateManager.step_global_clock(elapsed)
                 if timing is None:
                     StateManager.step_global_clock(current_inference_dur)
                 StateManager.set_last_real_time_ts(now)
                 request_response_time = StateManager.get_global_clock()
+                # Record Prefill EXTEND completions. The runner converts these
+                # events into page-aligned KV waves after the Prefill pass.
+                prefill_ends = getattr(result, "simulation_prefill_ends", None)
                 # Request statistics
-                for req in batch.reqs:
-                    if len(req.output_ids) != 0:  # not chunked
-                        req_stats = request_stats_manager.get_req_stats(req.rid)
+                for index, req in enumerate(batch.reqs):
+                    req_stats = request_stats_manager.get_req_stats(req.rid)
+                    if prefill_ends is not None:
+                        req_stats.kv_prefill_chunks.append(
+                            {
+                                "t": request_response_time,
+                                "extend_end": prefill_ends[index],
+                            }
+                        )
+                    previous_length = decode_lengths[index] if decode_lengths else 0
+                    if len(req.output_ids) > previous_length:
                         req_stats.gen_token_latencies.append(
                             request_response_time
                             - req_stats.last_event_time  # queue duration
                         )
                         req_stats.last_event_time = request_response_time
-                    else:
-                        # Chunked request: nothing to do
-                        pass
                 # Iteration statistics
                 C_SchedulerHook.ITERATION_STATS.append(
                     {
@@ -442,9 +570,10 @@ class C_SchedulerHook(BaseHook):
                 )
             else:
                 now = time.time()
-                StateManager.step_global_clock(
-                    now - StateManager.get_last_real_time_ts()
-                )
+                if not ConfigManager.ignore_cpu_overhead():
+                    StateManager.step_global_clock(
+                        max(now - StateManager.get_last_real_time_ts(), 0.0)
+                    )
                 StateManager.set_last_real_time_ts(now)
 
             return ret
@@ -470,6 +599,8 @@ class C_SchedulerHook(BaseHook):
                     item.queue_start -= min_created_time
                     item.queue_end -= min_created_time
                     item.last_event_time -= min_created_time
+                    for chunk in item.kv_prefill_chunks:
+                        chunk["t"] -= min_created_time
 
                 metrics = calc_metrics(stats)
                 metrics["time_cost"] = (
@@ -482,6 +613,8 @@ class C_SchedulerHook(BaseHook):
                     calc_iteration_metrics(C_SchedulerHook.ITERATION_STATS, metrics)
                 )
                 metrics.update(clock.predictor.get_metrics())
+                if C_SchedulerHook.KV_LAYOUT is not None:
+                    metrics["kv_layout"] = C_SchedulerHook.KV_LAYOUT
 
                 try:
                     with open(f"{output_dir}/metrics.json", "w") as f:
@@ -541,6 +674,7 @@ class C_SchedulerHook(BaseHook):
 
         target.__init__ = wrapped_init
         target.get_new_batch_prefill = wrapped_get_new_batch_prefill
+        target.get_new_prebuilt_batch = wrapped_get_new_prebuilt_batch
         target.run_batch = wrapped_run_batch
         target.process_batch_result = wrapped_process_batch_result
         target._prefetch_kvcache = wrapped_prefetch_kvcache

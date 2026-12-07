@@ -93,11 +93,8 @@ class SchedulerInternalStateController:
     def _add_disaggregation(self, state: Dict[str, Any]) -> None:
         # PD role switch: report this instance's role and the decode CUDA graph
         # batch sizes it captured, which a router feeds back as
-        # PdRoleSwitchReqInput.decode_cuda_graph_bs. Unset until
-        # init_disaggregation runs, which also re-derives it on every flip.
-        mode = getattr(self.scheduler, "disaggregation_mode", None)
-        if mode is None:
-            return
+        # PdRoleSwitchReqInput.decode_cuda_graph_bs.
+        mode = self.scheduler.disaggregation_mode
         graph_memory = state["memory_usage"]["graph"]
         state["disaggregation_mode"] = mode.value
         state["decode_cuda_graph_bs"] = (
@@ -106,6 +103,13 @@ class SchedulerInternalStateController:
         state["decode_cuda_graph_memory_gb"] = round(
             sum(graph_memory[phase] for phase in _DECODE_GRAPH_PHASES), 3
         )
+        prealloc_queue = self.scheduler.disagg_decode_prealloc_queue
+        if prealloc_queue is not None:
+            state["decode_prefix_reuse"] = {
+                "published": prealloc_queue.published_destinations,
+                "prefix": prealloc_queue.prefix_destinations,
+                "prefix_tokens": prealloc_queue.prefix_destination_tokens,
+            }
 
     def _add_elastic_ep(self, state: Dict[str, Any]) -> None:
         if get_exec().moe.elastic_ep_backend is None:

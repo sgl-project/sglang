@@ -21,6 +21,7 @@ class ForwardTiming:
     native_event: object = None
     blocked_wall: float = 0.0
     blocked_load_wall: float = 0.0
+    ignore_cpu_overhead: bool = False
 
     def record(self, *args, **kwargs):
         # An async D2H worker may still be recording the native copy event.
@@ -31,7 +32,7 @@ class ForwardTiming:
         if self.native_event is not None:
             self.native_event.synchronize()
         if self.mode == SimulationMode.OFFLINE:
-            now = _offline_time()
+            now = _offline_time(self.ignore_cpu_overhead)
             StateManager.step_global_clock(max(self.ready_at - now, 0.0))
         else:
             now = time.monotonic()
@@ -45,23 +46,28 @@ class ForwardTiming:
 
     def query(self):
         now = (
-            _offline_time() if self.mode == SimulationMode.OFFLINE else time.monotonic()
+            _offline_time(self.ignore_cpu_overhead)
+            if self.mode == SimulationMode.OFFLINE
+            else time.monotonic()
         )
         return now >= self.ready_at and (
             self.native_event is None or self.native_event.query()
         )
 
 
-def _offline_time():
+def _offline_time(ignore_cpu_overhead):
+    if ignore_cpu_overhead:
+        return StateManager.get_global_clock()
     last = StateManager.get_last_real_time_ts()
     elapsed = max(time.time() - last, 0.0) if last else 0.0
     return StateManager.get_global_clock() + elapsed
 
 
 class ForwardClock:
-    def __init__(self, predictor, mode):
+    def __init__(self, predictor, mode, *, ignore_cpu_overhead=False):
         self.predictor = predictor
         self.mode = mode
+        self.ignore_cpu_overhead = ignore_cpu_overhead
         self.ready_at = 0.0
 
     def launch(self, batch):
@@ -92,7 +98,7 @@ class ForwardClock:
         if self.mode == SimulationMode.BLOCKING:
             now = time.monotonic()
         else:
-            now = _offline_time()
+            now = _offline_time(self.ignore_cpu_overhead)
         # Transfers for this batch can run while an earlier forward is in flight.
         # Its compute waits for both that forward and its own inputs.
         load = StateManager.pop_hicache_l2_load_dur()
@@ -104,6 +110,7 @@ class ForwardClock:
             duration=duration,
             ready_at=self.ready_at,
             prediction_cost=cost,
+            ignore_cpu_overhead=self.ignore_cpu_overhead,
             mode=self.mode,
             load_duration=load,
             visible_load=max(load_ready_at - visible_load_start, 0.0),

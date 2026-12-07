@@ -117,6 +117,9 @@ The maintained tests define the supported first-version scope:
   reusable-prefix accounting and cache-tier hit metrics across repeated runs;
 - [`test/test_aisimulate_predictor.py`](test/test_aisimulate_predictor.py):
   real-SDK prefill/decode prediction and prefix reuse in SOL and SILICON modes.
+- [`test/test_simulation_pd_e2e.py`](test/test_simulation_pd_e2e.py):
+  1P1D, 2P1D, 1P2D, 2P2D and 1P3D runs through the repository-level
+  [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).
 
 From `tools/sglang-simulator`:
 
@@ -287,6 +290,222 @@ and synchronized batch steps from a real SGLang server. Then use
 18-feature latency model. Installing the package provides `sglang-simulator-collect`
 and `sglang-simulator-train`, including a small collected training example.
 
+## Prefill-decode disaggregation
+
+[`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py) runs
+one workload on one or more prefill instances and one or more decode instances
+in the same process. All instances go through SGLang's disaggregation queues,
+but no KV cache moves between them: the prefill sender and the decode receiver
+are SGLang's fake implementations, and the transfer time is modelled in between.
+
+```python
+import os
+
+os.environ["SGLANG_SIMULATOR_CONFIG_PATH"] = "/absolute/path/to/simulator.json"
+
+from sglang_simulator.simulation.benchmark import BenchmarkConfig
+from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner
+from sglang.srt.server_args import ServerArgs
+
+common = dict(model_path="/path/to/model", load_format="dummy",
+              chunked_prefill_size=8192, page_size=256)
+runner = PDDisaggBenchmarkRunner(
+    ServerArgs(**common, disaggregation_mode="prefill",
+               disaggregation_transfer_backend="mooncake"),
+    ServerArgs(**common, disaggregation_mode="decode"),
+    output_dir="/tmp/sglang-simulator-pd",
+)
+try:
+    # `dataset` is any simulator dataset, such as a timestamped trace.
+    metrics = runner.benchmark(
+        BenchmarkConfig(ignore_request_timestamp=False), dataset
+    )
+finally:
+    runner.shutdown()
+```
+
+For several instances, pass a list of `ServerArgs` per role and optionally a
+`PDRouter`. The simulator-side `PyPolicy` binding calls public Rust policy APIs
+from the same checkout, without modifying `sgl-router`, joining its workspace,
+or starting a proxy. Install it first (Rust and protoc are required):
+
+```bash
+uv pip install ./tools/sglang-simulator/bindings/python
+```
+
+Prefill defaults to `round_robin`; it also supports `random`, `power_of_two`
+and `load_based`. Decode defaults to its native `power_of_two` proposal and
+also supports `legacy_host_affinity`. For historical placement experiments,
+Decode may explicitly use the basic `round_robin`, `random` or `load_based`
+policy; these are simulator placement choices, not native Decode configurations.
+Unsupported policies and policy arguments raise instead of silently falling back.
+The binding reuses selection algorithms, not the complete online Router's
+capacity admission, cache-event stream, session expiry or service discovery.
+
+```python
+from benchmark.simulator.pd_bench_runner import PDRouter
+
+runner = PDDisaggBenchmarkRunner(
+    [ServerArgs(**common, disaggregation_mode="prefill",
+                disaggregation_transfer_backend="mooncake",
+                disaggregation_bootstrap_port=8998 + i) for i in range(2)],
+    [ServerArgs(**common, disaggregation_mode="decode") for _ in range(2)],
+    router=PDRouter(prefill_policy="round_robin", decode_policy="power_of_two"),
+)
+```
+
+`end_times` accepts `{rid: seconds}` or
+`{rid: {"prefill": prefill_done, "decode": decode_done}}`, which releases each
+role's load separately. Without completion times, the runner simulates the
+workload twice by default (`routing_rounds=2`) and estimates in-flight requests
+from the previous round; this is an offline iterative estimate, not live routing
+feedback. Policies use Router-local in-flight counts released by those completion
+events, not engine-reported token pressure. `routing_prefix` and
+`routing_engine_loads` are explicitly rejected rather than ignored. The native
+Random and Power-of-Two policies own their RNG. The runner's `seed` controls
+bootstrap IDs; `kv_transfer_config.seed` independently controls KV excursions.
+Neither controls the native policies' draws. Use recorded placement
+for deterministic, measurement-matched comparisons.
+
+`RecordedPDRouter` replays a mapping from request ID to `(prefill_index,
+decode_index)` in one pass. Every input ID must have exactly one valid assignment;
+missing IDs, duplicate requests and out-of-pool indices raise. It does not require
+the binding and does not claim that recorded routes match current native policies:
+
+```python
+from benchmark.simulator.pd_bench_runner import RecordedPDRouter
+
+router = RecordedPDRouter({"pd-0": (0, 0), "pd-1": (1, 2)})
+runner = PDDisaggBenchmarkRunner(prefill_args, decode_args, router=router)
+```
+
+The benchmark supplies position-based IDs (`pd-0`, `pd-1`, ...) when request IDs
+are absent, avoiding collisions with explicit IDs. It does not modify the input
+dataset. Supply unique, stable IDs in `extra_args["rid"]` when replaying externally
+recorded placement.
+
+The run has two passes with a transfer step between them:
+
+1. The prefill pass replays the workload's timestamps, or arrivals generated
+   once from `request_rate` when `ignore_request_timestamp` is set. Each prefill
+   instance runs its own requests, concurrently with the others, and records
+   when each EXTEND chunk of a request finishes.
+2. The runner turns those chunks into the KV sends SGLang makes: one send per
+   chunk after the decode bootstrap completes, page-aligned except for the last.
+   A prefill prefix hit already on the device is sent on its own when its batch
+   starts, ahead of the forward, as SGLang does by default. A send moves whole
+   pages, so a partial last page is charged as a full one. Sends of one request
+   are serial. As in SGLang, each prefill instance shards its sends over
+   `transfer_queues` queues by decode instance, and each queue sends one wave at
+   a time. Queues moving data out of one prefill instance, or into one decode
+   instance, share its bandwidth. Queue admission compares only each request's
+   next eligible wave, which becomes eligible after its predecessor finishes.
+   Cross-request order can therefore differ from strict production enqueue FIFO;
+   this is a timing-model approximation, not a replay of the worker queue.
+3. The decode pass always starts each request at the end of its own prefill and holds
+   it in the transfer queue until the part of the transfer that prefill did not
+   hide has elapsed.
+
+`metrics` reports client-visible TTFT and TPOT across both passes, plus lists of
+per-instance metrics under `prefill` and `decode`; the prefill metrics include
+the `kv_layout` (page size, KV bytes per token per rank, chunked prefill size)
+the waves were built from. Each request statistic also carries
+`prefill_instance`, `decode_instance`, `kv_xfer_send_s` (summed send time),
+`kv_xfer_visible_s` (the wait decode observed), `kv_xfer_n_waves`, and
+`kv_xfer_wave_tokens`. Exported request times stay on the workload's timeline;
+aggregate duration and throughput are measured from the first arrival.
+`prefill_rebased` counts requests passed to Decode with a Prefill end time;
+`paired_requests` requires records from both stages. The result reports
+`missing_prefill_request_ids` and `missing_decode_request_ids` separately.
+Requests without a Prefill end time are not sent to Decode. A failed or cancelled
+pass cancels and drains sibling instance and request tasks before returning the
+original exception, so they cannot continue into a later benchmark.
+
+Requirements:
+
+- PD simulation requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
+  `BLOCKING` is rejected before starting PD instances because its wall clock
+  cannot replay the workload and modelled KV deadlines. Non-PD simulation
+  continues to support both modes.
+- Prefill `ServerArgs` keep a valid production transfer backend so upstream
+  argument checks still apply. The simulator entry point swaps in no-network
+  managers, senders and receivers inside the simulation process only and never
+  initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
+  GPU drivers.
+- Only the default `disaggregation_decode_allocation_policy="early"` is
+  supported; deferred allocation and bootstrap notification of
+  `prefill_complete` are not modelled and raise an error.
+- The decode instance always uses the `fake` backend, so decode radix cache is
+  unavailable and the whole prompt is transferred.
+
+Configure the transfer model with `kv_transfer_config` in the simulator
+configuration:
+
+```json
+"kv_transfer_config": {
+  "network": "EXAMPLE",
+  "network_profiles": {"EXAMPLE": {"alpha_us": 100, "bandwidth_gbps": 10}},
+  "seed": 0
+}
+```
+
+A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
+
+| Key | Meaning |
+|---|---|
+| `network` | Profile name looked up in `network_profiles`; see below. Explicit keys below override it. |
+| `network_profiles` | Path to a JSON file of profiles by name, or the mapping itself. A relative path is tried from the working directory, then from the configuration file's directory and its parents. Required with `network`. |
+| `alpha_us` | Per-send fixed cost. Default `0`. |
+| `bandwidth_gbps` | Effective bandwidth of one rank's share of a send. Default: the accelerator's nominal inter-node bandwidth. |
+| `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Default `0`, for a bootstrap that completes before a request's first batch. |
+| `excursion` | Delays above the alpha-beta line, in the profile format below. |
+| `max_inflight_waves` | Sends of different requests that may overlap in one transfer queue. Default `1`, as a Mooncake queue sends one chunk at a time. |
+| `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). Decode instance `j` uses queue `j % transfer_queues`. Default `4`. |
+| `visible_scale` | Scales only the wait decode observes; send times are unchanged. Default `1.0`. |
+| `chunked_prefill` | `false` sends each request in one wave. |
+| `seed` | Seed for excursion sampling, derived per request so runs are reproducible. |
+
+Without `kv_transfer_config`, decode starts as soon as prefill finishes. An
+unknown network or an invalid value raises an error.
+
+No fitted profiles are bundled, because they describe the hardware, model
+and parallelism they were measured on. The values above are made up, not an
+accuracy calibration. Supply your own profile mapping or JSON file and predictor
+bundles trained for your deployment. A profile file maps each network name to:
+
+| Key | Meaning |
+|---|---|
+| `alpha_us` | Fixed cost of one send, in microseconds. |
+| `bandwidth_gbps` | Effective bandwidth of one rank's share of a send, in GB/s. |
+| `excursion.bands` | Delay distributions by send size. A send uses the first band, by ascending `max_bytes` (bytes per rank), that it is smaller than; a band without `max_bytes` has no limit. With `probability`, the send is delayed by a draw from `magnitude_s`, a `{seconds: weight}` distribution. |
+| `excursion.later_wave_exc_scale` | Scales the delay of every wave after a request's first. Default `1`. |
+
+To fit a profile, record the bytes per rank and the elapsed time of every KV
+send on the deployment you simulate; a send takes as long as its slowest rank.
+
+1. Send prompts of several fixed lengths one at a time, and fit
+   `elapsed = alpha + bytes / bandwidth` to the median send time of each size.
+2. Replay a representative trace and take each send's excursion, its elapsed
+   time above that line. Per size band, `probability` is the share of sends
+   whose excursion exceeds a small threshold, and `magnitude_s` is the
+   histogram of those excursions.
+3. Set `later_wave_exc_scale` to the mean excursion of later waves divided by
+   that of first waves.
+
+For a DeepSeek-V4 model, the KV bytes per token are measured from the KV pool,
+whose padded c4, c128 and indexer sub-pools the model config cannot describe.
+Other models keep the size derived from the model config.
+
+The `ml` predictor makes two independent choices. By instance role, a prefill
+instance loads `prefill_database_path` when it is set, and every other instance
+loads `database_path`. By batch phase, a bundle with separate `prefill` and
+`decode` regressors runs `decode` for batches whose requests all extend by one
+token and `prefill` for every other batch; `prefill_scale_factor` and
+`decode_scale_factor` scale the two phases, as they do for `aisimulate`.
+Set `scheduler.ignore_cpu_overhead` to `true` to keep the simulator's own host
+time off the simulated clock. It requires the default `OFFLINE` simulation mode;
+`BLOCKING` times forwards on the wall clock and rejects it.
+
 ## Workload formats
 
 The Autobench trace format uses timestamps in milliseconds:
@@ -315,7 +534,18 @@ python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py
 ```
 
 Run each file as a separate pytest command because the runner test installs
-process-global simulator hooks and state.
+process-global simulator hooks and state. PD unit contracts are grouped in one
+module, with actual scheduler handoff checked separately by all five E2E cases:
+
+```bash
+uv pip install ./tools/sglang-simulator/bindings/python
+python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
+python3 -m pytest -v tools/sglang-simulator/test/test_simulation_pd_e2e.py
+```
+
+Keep the existing offline/blocking compatibility suite enabled as well. These
+software-contract tests do not establish timing accuracy for other deployments
+or equivalence to the complete production Router.
 
 Run repository checks before submitting:
 

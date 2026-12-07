@@ -32,6 +32,48 @@ def _make_mock_model_loader(model_runner_type):
     return None
 
 
+# DSV4 aligns each compressed sub-pool page to this many bytes.
+DSV4_PAGE_ALIGNMENT = 576
+
+
+def _dsv4_kv_bytes_per_token(pool) -> float | None:
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    if not isinstance(pool, DeepSeekV4TokenToKVPool):
+        return None
+    c4, c128, indexer = pool.c4_kv_pool, pool.c128_kv_pool, pool.c4_indexer_kv_pool
+    if c4 is None or c128 is None or indexer is None:
+        return None
+
+    def padded_page_bytes(sub):
+        raw = sub.page_size * sub.get_bytes_per_token()
+        aligned = -(-raw // DSV4_PAGE_ALIGNMENT) * DSV4_PAGE_ALIGNMENT
+        return aligned * sub.layer_num
+
+    bytes_per_page = (
+        padded_page_bytes(c4)
+        + padded_page_bytes(c128)
+        + indexer.page_size * indexer.get_bytes_per_token() * indexer.layer_num
+    )
+    return bytes_per_page / pool.page_size
+
+
+def record_kv_cache_geometry(pool, runtime_pp_size) -> None:
+    """Record DSV4's page-padded KV size for one simulated pipeline stage."""
+    composite = _dsv4_kv_bytes_per_token(pool)
+    if composite is None:
+        return
+    # Native PP already allocates just this stage's layers. Legacy predictor
+    # configs can model PP while the runtime allocates all layers on one rank.
+    measured = composite
+    if runtime_pp_size == 1:
+        measured /= ConfigManager.get_scheduler_config().pp_size
+    ConfigManager.set_measured_kv_cache_bytes_per_token(measured)
+    logging.getLogger(__name__).info(
+        "DSV4 KV cache: %.2f bytes/token per rank from pool.", measured
+    )
+
+
 class C_ModelRunnerHook(BaseHook):
     HOOK_CLASS_NAME = "ModelRunner"
     HOOK_MODULE_NAME = "sglang.srt.model_executor.model_runner"
@@ -72,9 +114,12 @@ class C_ModelRunnerHook(BaseHook):
                 model,
                 ConfigManager.get_accelerator_info(),
                 ConfigManager.get_scheduler_config(),
+                disaggregation_mode=self.server_args.disaggregation_mode,
             )
             self.simulation_clock = ForwardClock(
-                predictor, SimulationMode(Envs.simulation_mode())
+                predictor,
+                SimulationMode(Envs.simulation_mode()),
+                ignore_cpu_overhead=ConfigManager.ignore_cpu_overhead(),
             )
 
         def wrapped_forward(self, forward_batch, *args, **kwargs):
