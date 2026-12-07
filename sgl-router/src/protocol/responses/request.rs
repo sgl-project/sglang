@@ -383,12 +383,23 @@ fn convert_items(items: Vec<Value>, messages: &mut Vec<Value>) -> Result<(), Str
                 let call_id = obj
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("input[{i}] ({typ}) is missing `call_id`"))?;
-                let output = match obj.get("output") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(v @ Value::Array(_)) => content_text(v, i)?,
-                    None | Some(Value::Null) => String::new(),
-                    Some(other) => other.to_string(),
+                    .ok_or_else(|| format!("input[{i}] ({typ}) is missing `call_id`"))?
+                    .to_owned();
+                let output = match obj.remove("output") {
+                    Some(Value::String(s)) => Value::String(s),
+                    Some(Value::Array(parts))
+                        if parts.iter().any(|p| {
+                            matches!(
+                                p.get("type").and_then(Value::as_str),
+                                Some("input_image" | "image_url")
+                            )
+                        }) =>
+                    {
+                        convert_content(Value::Array(parts), i)?
+                    }
+                    Some(v @ Value::Array(_)) => Value::String(content_text(&v, i)?),
+                    None | Some(Value::Null) => Value::String(String::new()),
+                    Some(other) => Value::String(other.to_string()),
                 };
                 messages.push(json!({
                     "role": "tool",
@@ -508,7 +519,7 @@ fn reasoning_text(obj: &Map<String, Value>) -> String {
         .unwrap_or_default()
 }
 
-/// Content as plain text, for assistant turns and tool outputs.
+/// Content as plain text, for assistant turns and text-only tool outputs.
 fn content_text(content: &Value, i: usize) -> Result<String, String> {
     match content {
         Value::String(s) => Ok(s.clone()),
@@ -538,7 +549,7 @@ fn content_text(content: &Value, i: usize) -> Result<String, String> {
     }
 }
 
-/// User / system / developer content → chat content.
+/// User / system / developer / multimodal tool-output content → chat content.
 fn convert_content(content: Value, i: usize) -> Result<Value, String> {
     let parts = match content {
         Value::String(_) => return Ok(content),
@@ -1063,6 +1074,92 @@ mod tests {
                 {"type": "image_url", "image_url": {"url": "https://x/a.png", "detail": "low"}},
             ])
         );
+    }
+
+    #[test]
+    fn tool_output_preserves_images_and_flattens_text_only_arrays() {
+        for typ in ["function_call_output", "custom_tool_call_output"] {
+            let c = chat(json!({"model": "m", "input": [
+                {"type": "function_call", "call_id": "c1", "name": "snap", "arguments": "{}"},
+                {
+                    "type": typ,
+                    "call_id": "c1",
+                    "output": [
+                        {"type": "input_text", "text": "captured"},
+                        {"type": "input_image", "image_url": "https://x/screen.png", "detail": "low"},
+                    ],
+                },
+            ]}));
+            assert_eq!(
+                c["messages"][1],
+                json!({
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "content": [
+                        {"type": "text", "text": "captured"},
+                        {"type": "image_url", "image_url": {"url": "https://x/screen.png", "detail": "low"}},
+                    ],
+                }),
+                "typ={typ}"
+            );
+        }
+
+        let image_only = chat(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "c1b", "name": "snap", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "c1b",
+                "output": [
+                    {"type": "input_image", "image_url": "https://x/only.png"},
+                ],
+            },
+        ]}));
+        assert_eq!(
+            image_only["messages"][1]["content"],
+            json!([{"type": "image_url", "image_url": {"url": "https://x/only.png"}}])
+        );
+
+        let image_url_part = chat(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "c1c", "name": "snap", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "c1c",
+                "output": [
+                    {"type": "image_url", "image_url": {"url": "https://x/raw.png"}},
+                ],
+            },
+        ]}));
+        assert_eq!(
+            image_url_part["messages"][1]["content"],
+            json!([{"type": "image_url", "image_url": {"url": "https://x/raw.png"}}])
+        );
+
+        let text_only = chat(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "c2", "name": "echo", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "c2",
+                "output": [
+                    {"type": "input_text", "text": "hello "},
+                    {"type": "input_text", "text": "world"},
+                ],
+            },
+        ]}));
+        assert_eq!(text_only["messages"][1]["content"], "hello world");
+
+        let err = to_chat(
+            json!({"model": "m", "input": [
+                {"type": "function_call", "call_id": "c3", "name": "snap", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "c3",
+                    "output": [{"type": "input_image", "file_id": "file_123"}],
+                },
+            ]}),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("file_id"), "{err}");
     }
 
     #[test]
