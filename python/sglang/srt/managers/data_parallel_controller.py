@@ -1066,7 +1066,9 @@ class DataParallelController:
         already_sent = self.maybe_external_dp_rank_routing(req)
         active = self._routable_workers()
         if not active:
-            raise DPRoutingUnavailable("No active DP workers are available for routing.")
+            raise DPRoutingUnavailable(
+                "No active DP workers are available for routing."
+            )
         input_tokens = len(
             req.input_ids if req.input_ids is not None else req.input_embeds
         )
