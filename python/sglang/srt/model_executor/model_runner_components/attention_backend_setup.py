@@ -67,7 +67,13 @@ def configure_aux_hidden_state_capture(
         if is_dspark and hasattr(model, "set_dspark_layers_to_capture"):
             model.set_dspark_layers_to_capture(dflash_target_layer_ids)
         elif hasattr(model, "set_dflash_layers_to_capture"):
-            model.set_dflash_layers_to_capture(dflash_target_layer_ids)
+            source = get_exec().features.return_aux_hidden_state_source
+            if source is not None:
+                model.set_dflash_layers_to_capture(
+                    dflash_target_layer_ids, source=source
+                )
+            else:
+                model.set_dflash_layers_to_capture(dflash_target_layer_ids)
         else:
             raise ValueError(
                 f"Model {model.__class__.__name__} implements neither "

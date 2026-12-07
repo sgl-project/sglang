@@ -1937,16 +1937,21 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         ple_batch: Optional[Union[_PLEBatch, _BreakablePLEBatch]],
+        captured_last_layer_outputs: Optional[list[torch.Tensor]] = None,
     ) -> torch.Tensor:
         # The read runs inside prepare and reaches the PLE batch through the
         # layer for the duration of that call.
         if self.ple is None:
-            return self.attn_boundary.prepare(hidden_states, forward_batch)
-        self._ple_forward_batch, self._ple_batch = forward_batch, ple_batch
-        try:
-            return self.attn_boundary.prepare(hidden_states, forward_batch)
-        finally:
-            self._ple_forward_batch = self._ple_batch = None
+            mixed = self.attn_boundary.prepare(hidden_states, forward_batch)
+        else:
+            self._ple_forward_batch, self._ple_batch = forward_batch, ple_batch
+            try:
+                mixed = self.attn_boundary.prepare(hidden_states, forward_batch)
+            finally:
+                self._ple_forward_batch = self._ple_batch = None
+        if captured_last_layer_outputs is not None:
+            captured_last_layer_outputs.append(mixed)
+        return mixed
 
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -2035,7 +2040,10 @@ class Qwen4ExpLinearDecoderLayer(
         forward_batch = kwargs.get("forward_batch", None)
 
         hidden_states = self._prepare_attn_stage(
-            hidden_states, forward_batch, kwargs.get("ple_batch")
+            hidden_states,
+            forward_batch,
+            kwargs.get("ple_batch"),
+            captured_last_layer_outputs=kwargs.get("captured_last_layer_outputs"),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2104,9 +2112,9 @@ class Qwen4ExpAttentionDecoderLayer(
             )
             # A capture records the bridge it is given; the warmup before it
             # allocates one.
-            assert output is not None or _current_capture_var.get() is None, (
-                "qsa top-k bridge not allocated before capture"
-            )
+            assert (
+                output is not None or _current_capture_var.get() is None
+            ), "qsa top-k bridge not allocated before capture"
             _breakable_qsa_indexer(
                 layer=self,
                 hidden_states=hidden_states,
@@ -2243,7 +2251,10 @@ class Qwen4ExpAttentionDecoderLayer(
         **kwargs: Any,
     ):
         hidden_states = self._prepare_attn_stage(
-            hidden_states, forward_batch, kwargs.get("ple_batch")
+            hidden_states,
+            forward_batch,
+            kwargs.get("ple_batch"),
+            captured_last_layer_outputs=kwargs.get("captured_last_layer_outputs"),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2299,7 +2310,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         super().__init__(config, quant_config, prefix, is_nextn)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
+        self._dflash_capture_source: Optional[str] = None
         self._dflash_completed_layer_ids: tuple[int, ...] = ()
+        self._dflash_capture_final_hc_mix: bool = False
         self._last_dflash_hc_hidden_states: Optional[torch.Tensor] = None
         self.has_ple = any(
             self.layers[layer_id].ple is not None
@@ -2420,7 +2433,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 )
 
             prepared_norm = norms.output
-            if i in self._dflash_completed_layer_ids:
+            if (
+                self._dflash_capture_source == "layer_output_mean"
+                and i in self._dflash_completed_layer_ids
+            ):
                 if shards_rows:
                     raise ValueError(
                         "Qwen4Exp DFlash aux hidden state capture does not "
@@ -2463,7 +2479,14 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 if capture is not None and capture.need_capture()
                 else None
             )
-        if self._dflash_completed_layer_ids:
+        if self._dflash_capture_source is not None:
+            if shards_rows:
+                raise ValueError(
+                    "Qwen4Exp DFlash aux hidden state capture does not "
+                    "support context-parallel row sharding."
+                )
+            if self._dflash_capture_final_hc_mix:
+                aux_hidden_states.append(hidden_states)
             self._last_dflash_hc_hidden_states = (
                 hc_hidden_states if not forward_batch.forward_mode.is_idle() else None
             )
@@ -2529,7 +2552,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         )
         if isinstance(model_output, PPProxyTensors):
             return model_output
-        if self._dflash_completed_layer_ids:
+        if self._dflash_capture_source is not None:
             hidden_states, aux_hidden_states = model_output
             if self._last_dflash_hc_hidden_states is not None:
                 self.last_hc_hidden_states = self._captured_hc_hidden_states(
@@ -2580,17 +2603,39 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
 
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+    def set_dflash_layers_to_capture(
+        self, layer_ids: list[int], *, source: str = "layer_output_mean"
+    ) -> None:
         if not self.pp_group.is_last_rank:
             return
         if layer_ids is None:
             raise ValueError(
                 "DFLASH requires explicit layer_ids for aux hidden capture."
             )
+        if source not in ("layer_output_mean", "post_next_hc_mix"):
+            raise ValueError(
+                "Qwen4Exp DFlash aux hidden source must be 'layer_output_mean' "
+                f"or 'post_next_hc_mix', got {source!r}."
+            )
         self.capture_aux_hidden_states = True
-        self.model._dflash_completed_layer_ids = tuple(layer_ids)
+        self.model._dflash_capture_source = source
+        self.model._dflash_completed_layer_ids = ()
+        self.model._dflash_capture_final_hc_mix = False
         for layer in self.model.layers:
             layer._is_layer_to_capture = False
+        if source == "layer_output_mean":
+            self.model._dflash_completed_layer_ids = tuple(layer_ids)
+        else:
+            num_layers = len(self.model.layers)
+            for layer_id in layer_ids:
+                if layer_id < 0 or layer_id >= num_layers:
+                    raise ValueError(
+                        f"DFLASH layer_ids {list(layer_ids)} out of range [0, {num_layers})."
+                    )
+                if layer_id + 1 < num_layers:
+                    self.model.layers[layer_id + 1]._is_layer_to_capture = True
+                else:
+                    self.model._dflash_capture_final_hc_mix = True
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
@@ -2995,9 +3040,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     if name.endswith(ignore_suffixes) and name not in params_dict:
                         continue
                     if name.endswith("_scale") and name not in params_dict:
-                        assert abs(loaded_weight.item() - 1.0) < 1e-6, (
-                            f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
-                        )
+                        assert (
+                            abs(loaded_weight.item() - 1.0) < 1e-6
+                        ), f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
                         continue
                     if name in params_dict:
                         param = params_dict[name]

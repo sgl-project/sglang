@@ -221,9 +221,9 @@ def validate_uocr_document_config(server_args: Any) -> None:
 
 def check_pipeline_parallel_compat(cfg: Any) -> None:
     """Validate features used with pipeline parallelism."""
-    assert cfg.disable_overlap_schedule, (
-        "Pipeline parallelism is not compatible with overlap schedule"
-    )
+    assert (
+        cfg.disable_overlap_schedule
+    ), "Pipeline parallelism is not compatible with overlap schedule"
     if cfg.speculative_algorithm in ("DSPARK", "DFLASH"):
         assert cfg.disaggregation_mode == "prefill", (
             f"Pipeline parallel {cfg.speculative_algorithm} requires "
@@ -247,14 +247,14 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
             # topk_index / hidden states through RelayPayload; the gated
             # flow replaces that relay with its own and does not carry
             # those fields.
-            assert cfg.disaggregation_mode == "null", (
-                "SGLANG_ENABLE_PP_SPEC is not compatible with --disaggregation-mode"
-            )
+            assert (
+                cfg.disaggregation_mode == "null"
+            ), "SGLANG_ENABLE_PP_SPEC is not compatible with --disaggregation-mode"
             # The PP relay slices spec results with the configured
             # num_draft_tokens; adaptive spec changes it at runtime.
-            assert not cfg.speculative_adaptive, (
-                "SGLANG_ENABLE_PP_SPEC is not compatible with --speculative-adaptive"
-            )
+            assert (
+                not cfg.speculative_adaptive
+            ), "SGLANG_ENABLE_PP_SPEC is not compatible with --speculative-adaptive"
             # Every stage rebuilds the same verify input from the relayed
             # per-request state, so all stages must see the same batch.
             # DP attention partitions it per DP rank.
@@ -292,9 +292,9 @@ def check_server_args(server_args: Any):
 
     # Check parallel size constraints (offset joiners run per-cohort tp_size).
     if not ep_offset_joiner_of(cfg):
-        assert (cfg.tp_size * cfg.pp_size) % cfg.nnodes == 0, (
-            "tp_size must be divisible by number of nodes"
-        )
+        assert (
+            cfg.tp_size * cfg.pp_size
+        ) % cfg.nnodes == 0, "tp_size must be divisible by number of nodes"
 
     assert cfg.pp_max_micro_batch_size is None or cfg.pp_max_micro_batch_size >= 1, (
         "pp_max_micro_batch_size must be a positive integer or None (for auto-compute). "
@@ -402,9 +402,9 @@ def check_server_args(server_args: Any):
     # Skip validation if chunked prefill is disabled (i.e., size <= 0).
     # Skip validation if disaggregation mode is decode.
     if cfg.chunked_prefill_size > 0 and cfg.disaggregation_mode != "decode":
-        assert cfg.chunked_prefill_size % cfg.page_size == 0, (
-            "chunked_prefill_size must be divisible by page_size"
-        )
+        assert (
+            cfg.chunked_prefill_size % cfg.page_size == 0
+        ), "chunked_prefill_size must be divisible by page_size"
 
     assert cfg.tokenizer_worker_num > 0, "Tokenizer worker num must >= 1"
     assert cfg.detokenizer_worker_num > 0, "Detokenizer worker num must >= 1"
@@ -419,16 +419,12 @@ def check_server_args(server_args: Any):
         cfg.enable_uniboost_gamma_ada
         and cfg.pp_size > 1
         and cfg.disaggregation_mode == "prefill"
-    ), (
-        "--enable-uniboost-gamma-ada is not supported with --pp-size > 1 on a PD prefill server"
-    )
+    ), "--enable-uniboost-gamma-ada is not supported with --pp-size > 1 on a PD prefill server"
     if cfg.enable_priority_scheduling:
         assert cfg.schedule_policy in [
             "fcfs",
             "lof",
-        ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs' or 'lof'. '{cfg.schedule_policy}' is not supported."
-        )
+        ], f"To use priority scheduling, schedule_policy must be 'fcfs' or 'lof'. '{cfg.schedule_policy}' is not supported."
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
                 "--enable-unified-memory turns priority preemption off: a "
@@ -515,14 +511,14 @@ def check_server_args(server_args: Any):
 
     run_post_process_pass(server_args, _hisparse_validation)
 
-    assert cfg.schedule_conservativeness >= 0, (
-        "schedule_conservativeness must be non-negative"
-    )
+    assert (
+        cfg.schedule_conservativeness >= 0
+    ), "schedule_conservativeness must be non-negative"
 
     if cfg.model_impl == "mindspore":
-        assert get_platform().is_npu, (
-            "MindSpore model impl is only supported on Ascend npu."
-        )
+        assert (
+            get_platform().is_npu
+        ), "MindSpore model impl is only supported on Ascend npu."
 
     # ROCm also uses PyTorch's "cuda" device type.
     if cfg.load_format == "instanttensor" and cfg.device != "cuda":
@@ -612,45 +608,43 @@ def validate_buckets_rule(arg_name: str, buckets_rule: List[str]):
         "tse",
         "default",
         "custom",
-    ], (
-        f"Unsupported {arg_name} rule type: '{rule}'. Must be one of: 'tse', 'default', 'custom'"
-    )
+    ], f"Unsupported {arg_name} rule type: '{rule}'. Must be one of: 'tse', 'default', 'custom'"
 
     if rule == "tse":
-        assert len(buckets_rule) == 4, (
-            f"{arg_name} TSE rule requires exactly 4 parameters: ['tse', middle, base, count], got {len(buckets_rule)}"
-        )
+        assert (
+            len(buckets_rule) == 4
+        ), f"{arg_name} TSE rule requires exactly 4 parameters: ['tse', middle, base, count], got {len(buckets_rule)}"
         try:
             middle = float(buckets_rule[1])
             base = float(buckets_rule[2])
             count = int(buckets_rule[3])
         except (ValueError, IndexError):
-            assert False, (
-                f"{arg_name} TSE rule parameters must be: ['tse', <float:middle>, <float:base>, <int:count>]"
-            )
+            assert (
+                False
+            ), f"{arg_name} TSE rule parameters must be: ['tse', <float:middle>, <float:base>, <int:count>]"
         assert base > 1, f"{arg_name} TSE base must be larger than 1, got: {base}"
         assert count > 0, f"{arg_name} TSE count must be positive, got: {count}"
         assert middle > 0, f"{arg_name} TSE middle must be positive, got: {middle}"
 
     elif rule == "default":
-        assert len(buckets_rule) == 1, (
-            f"{arg_name} default rule should only have one parameter: ['default'], got {len(buckets_rule)}"
-        )
+        assert (
+            len(buckets_rule) == 1
+        ), f"{arg_name} default rule should only have one parameter: ['default'], got {len(buckets_rule)}"
 
     elif rule == "custom":
-        assert len(buckets_rule) >= 2, (
-            f"{arg_name} custom rule requires at least one bucket value: ['custom', value1, ...]"
-        )
+        assert (
+            len(buckets_rule) >= 2
+        ), f"{arg_name} custom rule requires at least one bucket value: ['custom', value1, ...]"
         try:
             bucket_values = [float(x) for x in buckets_rule[1:]]
         except ValueError:
             assert False, f"{arg_name} custom rule bucket values must be numeric"
-        assert len(set(bucket_values)) == len(bucket_values), (
-            f"{arg_name} custom rule bucket values should not contain duplicates"
-        )
-        assert all(val >= 0 for val in bucket_values), (
-            f"{arg_name} custom rule bucket values should be non-negative"
-        )
+        assert len(set(bucket_values)) == len(
+            bucket_values
+        ), f"{arg_name} custom rule bucket values should not contain duplicates"
+        assert all(
+            val >= 0 for val in bucket_values
+        ), f"{arg_name} custom rule bucket values should be non-negative"
 
 
 def check_load_publish_args(server_args: Any):
@@ -1043,7 +1037,20 @@ def handle_aux_hidden_state_capture(server_args: Any):
                 "--return-aux-hidden-state-layer-ids requires "
                 "--enable-return-aux-hidden-states."
             )
+        if cfg.return_aux_hidden_state_source is not None:
+            raise ValueError(
+                "--return-aux-hidden-state-source requires "
+                "--enable-return-aux-hidden-states."
+            )
         return
+    if cfg.return_aux_hidden_state_source is not None and (
+        cfg.return_aux_hidden_state_source
+        not in ("layer_output_mean", "post_next_hc_mix")
+    ):
+        raise ValueError(
+            "--return-aux-hidden-state-source must be 'layer_output_mean' or "
+            f"'post_next_hc_mix', got {cfg.return_aux_hidden_state_source!r}."
+        )
     method = (cfg.speculative_algorithm or "").upper()
     if method not in _AUX_HIDDEN_STATE_CAPTURE_METHODS:
         raise ValueError(

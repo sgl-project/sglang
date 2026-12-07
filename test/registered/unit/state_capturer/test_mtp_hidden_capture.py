@@ -715,5 +715,72 @@ def test_deepseek_v4_target_exposes_pre_hc_head_only_when_mtp_capture_enabled():
     assert out_off.mtp_target_hidden_states is None
 
 
+def test_return_aux_hidden_state_source_validation_and_qwen4_modes():
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+    # CLI validation: requires --enable-return-aux-hidden-states and valid source
+    with pytest.raises(ValueError, match="requires --enable-return-aux-hidden-states"):
+        ServerArgs(
+            model_path="dummy", return_aux_hidden_state_source="post_next_hc_mix"
+        ).resolve_once()
+
+    with pytest.raises(ValueError, match="layer_output_mean"):
+        ServerArgs(
+            model_path="dummy",
+            enable_return_aux_hidden_states=True,
+            speculative_algorithm="DFLASH",
+            return_aux_hidden_state_layer_ids=[0, 1],
+            return_aux_hidden_state_source="bogus",
+        ).resolve_once()
+
+    for src in ("layer_output_mean", "post_next_hc_mix"):
+        args = ServerArgs(
+            model_path="dummy",
+            enable_return_aux_hidden_states=True,
+            speculative_algorithm="DFLASH",
+            return_aux_hidden_state_layer_ids=[0, 3],
+            return_aux_hidden_state_source=src,
+        )
+        args.resolve_once()
+        assert args.return_aux_hidden_state_source == src
+
+    # Qwen4ExpForConditionalGeneration.set_dflash_layers_to_capture configures both modes
+    layers = [SimpleNamespace(_is_layer_to_capture=False) for _ in range(4)]
+    model_stub = SimpleNamespace(
+        layers=layers,
+        _dflash_capture_source=None,
+        _dflash_completed_layer_ids=(),
+        _dflash_capture_final_hc_mix=False,
+    )
+    wrapper = Qwen4ExpForConditionalGeneration.__new__(Qwen4ExpForConditionalGeneration)
+    wrapper.pp_group = SimpleNamespace(is_last_rank=True)
+    wrapper.model = model_stub
+    wrapper.capture_aux_hidden_states = False
+
+    # Mode 1: layer_output_mean
+    wrapper.set_dflash_layers_to_capture([0, 3], source="layer_output_mean")
+    assert model_stub._dflash_capture_source == "layer_output_mean"
+    assert model_stub._dflash_completed_layer_ids == (0, 3)
+    assert model_stub._dflash_capture_final_hc_mix is False
+    assert [layer._is_layer_to_capture for layer in layers] == [
+        False,
+        False,
+        False,
+        False,
+    ]
+
+    # Mode 2: post_next_hc_mix (layer 0 -> layer 1 entry, layer 3 -> final hc_mixer)
+    wrapper.set_dflash_layers_to_capture([0, 3], source="post_next_hc_mix")
+    assert model_stub._dflash_capture_source == "post_next_hc_mix"
+    assert model_stub._dflash_completed_layer_ids == ()
+    assert model_stub._dflash_capture_final_hc_mix is True
+    assert [layer._is_layer_to_capture for layer in layers] == [
+        False,
+        True,
+        False,
+        False,
+    ]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

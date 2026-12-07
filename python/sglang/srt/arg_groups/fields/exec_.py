@@ -202,6 +202,12 @@ class ExecFeatures(msgspec.Struct):
         "differ from draft-checkpoint layer ids. Required for DFLASH and DSPARK; "
         "EAGLE3 defaults to the model's EAGLE3 layers.",
     ] = None
+    return_aux_hidden_state_source: A[
+        Optional[str],
+        "Optional auxiliary hidden state aggregation source for multi-stream "
+        "hyper-connection targets (e.g. 'layer_output_mean' or 'post_next_hc_mix'). "
+        "Requires --enable-return-aux-hidden-states.",
+    ] = None
     enable_return_mtp_hidden_states: A[
         bool,
         "Capture shifted post-norm hidden states from the target checkpoint's "
