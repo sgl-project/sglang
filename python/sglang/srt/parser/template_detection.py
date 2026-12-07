@@ -92,8 +92,8 @@ class _GenerationTagExtension(jinja2.ext.Extension):
 def _has_toggle_default_assignment(
     ctx: TemplateDetectionContext, param: str, default: bool
 ) -> bool:
-    """True if the template applies Jinja's ``default`` filter (or its ``d``
-    alias) to ``param`` with working-toggle semantics and the given default,
+    """True if a guarded assignment or Jinja's ``default`` filter (or its ``d``
+    alias) gives ``param`` working-toggle semantics and the given default,
     e.g. ``{%- set enable_thinking = enable_thinking | default(false) -%}``
     (Laguna-XS-2.1) or ``default(true)`` (Laguna-S-2.1).
 
@@ -116,6 +116,9 @@ def _has_toggle_default_assignment(
         # must never take down server startup (mirrors
         # detect_inline_system_support).
         return False
+    guarded_default = _get_guarded_toggle_default(tree, param)
+    if guarded_default is not None:
+        return guarded_default is default
     for node in tree.find_all(jinja2.nodes.Filter):
         if node.name not in ("default", "d") or node.dyn_args or node.dyn_kwargs:
             continue
@@ -140,6 +143,51 @@ def _has_toggle_default_assignment(
         if default_value is default:
             return True
     return False
+
+
+def _get_guarded_toggle_default(
+    tree: jinja2.nodes.Template, param: str
+) -> Optional[bool]:
+    assignments = [
+        node
+        for node in tree.find_all(jinja2.nodes.Assign)
+        if isinstance(node.target, jinja2.nodes.Name) and node.target.name == param
+    ]
+    # Only unconditional, top-level guards establish a template-wide default.
+    for node in tree.body:
+        if not isinstance(node, jinja2.nodes.If) or node.elif_:
+            continue
+        test = node.test
+        missing_branch = node.else_
+        if isinstance(test, jinja2.nodes.Not):
+            test = test.node
+            missing_branch = node.body
+        if not (
+            isinstance(test, jinja2.nodes.Test)
+            and test.name == "defined"
+            and isinstance(test.node, jinja2.nodes.Name)
+            and test.node.name == param
+        ):
+            continue
+        defaults = [
+            assignment for assignment in assignments if assignment in missing_branch
+        ]
+        if len(defaults) != 1:
+            continue
+        assignment = defaults[0]
+        if not isinstance(assignment.node, jinja2.nodes.Const) or not isinstance(
+            assignment.node.value, bool
+        ):
+            continue
+        # Reject conditional or competing writes, but allow an else branch to
+        # preserve the caller's value with `set param = param`.
+        if all(
+            other is assignment
+            or (isinstance(other.node, jinja2.nodes.Name) and other.node.name == param)
+            for other in assignments
+        ):
+            return assignment.node.value
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -198,13 +246,8 @@ REASONING_MODE_RULES = (
         value=ReasoningToggleConfig(
             toggle_param="enable_thinking", default_enabled=False
         ),
-        predicate=lambda ctx: (
-            ctx.has_pattern(
-                r"{%\s*if\s+not\s+enable_thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+enable_thinking\s*=\s*(?:false|False)\s*%}",
-                re.DOTALL,
-            )
-            or _has_toggle_default_assignment(ctx, "enable_thinking", False)
+        predicate=lambda ctx: _has_toggle_default_assignment(
+            ctx, "enable_thinking", False
         ),
     ),
     DetectionRule(
@@ -225,11 +268,6 @@ REASONING_MODE_RULES = (
         ),
         predicate=lambda ctx: (
             ctx.has_pattern(
-                r"{%\s*if\s+not\s+enable_thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+enable_thinking\s*=\s*(?:true|True)\s*%}",
-                re.DOTALL,
-            )
-            or ctx.has_pattern(
                 r"set\s+enable_thinking\s*=\s*enable_thinking\s+if\s+enable_thinking\s+is\s+defined\s+else\s+(?:true|True)"
             )
             or ctx.has_pattern(
@@ -245,25 +283,13 @@ REASONING_MODE_RULES = (
     DetectionRule(
         name="explicit_thinking_default_false",
         value=ReasoningToggleConfig(toggle_param="thinking", default_enabled=False),
-        predicate=lambda ctx: (
-            ctx.has_pattern(
-                r"{%\s*if\s+not\s+thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+thinking\s*=\s*(?:false|False)\s*%}",
-                re.DOTALL,
-            )
-            or _has_toggle_default_assignment(ctx, "thinking", False)
-        ),
+        predicate=lambda ctx: _has_toggle_default_assignment(ctx, "thinking", False),
     ),
     DetectionRule(
         name="thinking_default_true",
         value=ReasoningToggleConfig(toggle_param="thinking", default_enabled=True),
         predicate=lambda ctx: (
             ctx.has_pattern(
-                r"{%\s*if\s+not\s+thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+thinking\s*=\s*(?:true|True)\s*%}",
-                re.DOTALL,
-            )
-            or ctx.has_pattern(
                 r"set\s+thinking\s*=\s*thinking\s+if\s+thinking\s+is\s+defined\s+else\s+(?:true|True)"
             )
             or ctx.has_pattern(

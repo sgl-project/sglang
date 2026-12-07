@@ -4,7 +4,9 @@ import unittest
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+import jinja2
 import msgspec
+import pytest
 
 from sglang.srt.parser.template_detection import (
     REASONING_PARSER_RULES,
@@ -53,6 +55,74 @@ _XML_TOOL_CALL_BLOCK = (
 _GRANITE_42_TEMPLATE = (
     _GRANITE_THINKING_TOGGLES + _GRANITE_DEFERRED_TOOL_LOADING + _XML_TOOL_CALL_BLOCK
 )
+
+
+@pytest.mark.parametrize("param", ["enable_thinking", "thinking"])
+@pytest.mark.parametrize("guard", ["{param} is not defined", "not {param} is defined"])
+@pytest.mark.parametrize(
+    "opening,closing", [("{%", "%}"), ("{%-", "%}"), ("{%", "-%}"), ("{%-", "-%}")]
+)
+@pytest.mark.parametrize("value", ["true", "false", "True", "False"])
+def test_guarded_thinking_defaults(param, guard, opening, closing, value):
+    template = (
+        f"{opening} if {guard.format(param=param)} {closing}"
+        f"{opening} set {param} = {value} {closing}"
+        f"{opening} endif {closing}"
+    )
+    expected = value.lower() == "true"
+    assert detect_reasoning_pattern(template) == (
+        False,
+        ReasoningToggleConfig(toggle_param=param, default_enabled=expected),
+    )
+    rendered = jinja2.Template(template + "{{ " + param + " }}")
+    assert rendered.render() == str(expected)
+    for override in (False, True):
+        assert rendered.render(**{param: override}) == str(override)
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+@pytest.mark.parametrize("defined_first", [False, True])
+def test_guarded_thinking_default_with_else(value, defined_first):
+    default = "{% set enable_thinking = " + value + " %}"
+    preserve = "{% set enable_thinking = enable_thinking %}"
+    template = (
+        "{% if enable_thinking is "
+        + ("" if defined_first else "not ")
+        + "defined %}"
+        + (preserve if defined_first else default)
+        + "{% else %}"
+        + (default if defined_first else preserve)
+        + "{% endif %}"
+    )
+    assert detect_reasoning_pattern(template) == (
+        False,
+        ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=value == "true"
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{% if enable_thinking is not defined %}{{ enable_thinking }}{% endif %}",
+        "{% if not defined %}{% set enable_thinking = false %}{% endif %}",
+        "{% if other is not defined %}{% set enable_thinking = false %}{% endif %}",
+        "{% if enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}",
+        "{% if not enable_thinking is defined %}text{% else %}{% set enable_thinking = false %}{% endif %}",
+        "{% if enable_thinking is not defined %}{% if other %}{% set enable_thinking = false %}{% endif %}{% endif %}",
+        "{% if other %}{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}{% endif %}",
+        "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% else %}{% set enable_thinking = true %}{% endif %}",
+        "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% set enable_thinking = true %}{% endif %}",
+        "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}{% set enable_thinking = true %}",
+        "{% if enable_thinking is not defined %}{% set enable_thinking = other %}{% endif %}",
+        "{# {% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %} #}",
+        "{% raw %}{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}{% endraw %}",
+        "{{ '{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}' }}",
+    ],
+)
+def test_guarded_thinking_default_requires_unambiguous_assignment(template):
+    assert detect_reasoning_pattern(template) == (False, None)
 
 
 class TestTemplateManagerReasoningDetection(CustomTestCase):
@@ -1004,4 +1074,4 @@ class TestChatTemplateWithoutTokenizer(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

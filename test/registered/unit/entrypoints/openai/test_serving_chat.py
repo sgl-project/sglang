@@ -69,7 +69,10 @@ from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
     ResponseTemplateToolDetector,
 )
-from sglang.srt.parser.template_detection import ReasoningToggleConfig
+from sglang.srt.parser.template_detection import (
+    ReasoningToggleConfig,
+    detect_reasoning_pattern,
+)
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_in_grammar,
@@ -4391,6 +4394,60 @@ class ServingChatTestCase(CustomTestCase):
 
         self.assertFalse(self.chat._get_reasoning_from_request(disabled_by_default))
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_explicitly))
+
+    def test_guarded_thinking_default_streaming(self):
+        for default, override, stream_reasoning in itertools.product(
+            (False, True), (None, False, True), (False, True)
+        ):
+            with self.subTest(
+                default=default, override=override, stream_reasoning=stream_reasoning
+            ):
+                self._setup_fallback("ling3")
+                template = (
+                    "{%- if enable_thinking is not defined %}"
+                    "{%- set enable_thinking = " + str(default).lower() + " %}"
+                    "{%- endif %}"
+                    "{{ '<think>' if enable_thinking else '<think></think>' }}"
+                )
+                force, config = detect_reasoning_pattern(template)
+                self.template_manager.force_reasoning = force
+                self.template_manager.reasoning_config = config
+                kwargs = None if override is None else {"enable_thinking": override}
+                request = ChatCompletionRequest(
+                    model="test-model",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    stream=True,
+                    stream_reasoning=stream_reasoning,
+                    chat_template_kwargs=kwargs,
+                )
+                enabled = default if override is None else override
+                self.assertEqual(
+                    self.chat._get_reasoning_from_request(request), enabled
+                )
+                self.assertEqual(
+                    _compile_jinja_template(template).render(**(kwargs or {})),
+                    "<think>" if enabled else "<think></think>",
+                )
+                chunks = ["The answer ", "is 42."]
+                if enabled:
+                    chunks = ["Let me think.", "</think>"] + chunks
+                parsers = {}
+                reasoning_parts, content_parts = [], []
+                for chunk in chunks:
+                    reasoning, content = self.chat._process_reasoning_stream(
+                        0, chunk, parsers, {}, request
+                    )
+                    reasoning_parts.append(reasoning or "")
+                    content_parts.append(content or "")
+                reasoning, content = self.chat._process_reasoning_stream(
+                    0, "", parsers, {}, request, finish_reason_type="stop"
+                )
+                reasoning_parts.append(reasoning or "")
+                content_parts.append(content or "")
+                self.assertEqual("".join(content_parts), "The answer is 42.")
+                self.assertEqual(
+                    "".join(reasoning_parts), "Let me think." if enabled else ""
+                )
 
     # --- fallback path tests (config=None, uses reasoning_default) ---
 
