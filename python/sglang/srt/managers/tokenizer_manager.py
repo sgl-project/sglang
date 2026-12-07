@@ -322,7 +322,7 @@ def _reject_unused_audio(request_obj, mm_inputs):
     if not getattr(request_obj, "audio_data", None) or mm_inputs is None:
         return
     if not any(item.is_audio() for item in (mm_inputs.mm_items or [])):
-        raise ValueError("This model does not accept audio input.")
+        raise ValueError("No audio input was produced for this request.")
 
 
 _INCREMENTAL_STREAMING_META_INFO_KEYS = (
