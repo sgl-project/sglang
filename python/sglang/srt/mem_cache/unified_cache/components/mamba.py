@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import heapq
+import logging
 import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -50,7 +52,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec
+from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -63,6 +65,9 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+
+logger = logging.getLogger(__name__)
 
 
 def branching_checkpoint_depth(
@@ -216,6 +221,24 @@ class MambaComponent(TreeComponent):
         branching_seqlen = branching_checkpoint_depth(
             result.full_kv_hit_length, mamba_boundary_len, self.mamba_checkpoint_grid
         )
+
+        if (
+            envs.SGLANG_LOG_MAMBA_PREFIX_MATCH.get()
+            and params.req is not None
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_parallel().tp_rank == 0
+        ):
+            logger.info(
+                "Mamba prefix match rid=%s full_kv=%d full_device=%s "
+                "reusable_device=%d reusable_host=%d checkpoint_grid=%d branch=%s",
+                params.req.rid,
+                result.full_kv_hit_length,
+                result.full_device_match_len,
+                result.device_prefix_len,
+                result.host_hit_length,
+                self.mamba_checkpoint_grid,
+                branching_seqlen,
+            )
 
         # HiCache: if mamba was evicted from device but has host backup,
         # ensure mamba_host_hit_length >= 1 so load_back is triggered.

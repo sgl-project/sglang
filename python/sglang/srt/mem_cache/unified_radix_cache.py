@@ -137,6 +137,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_observability,
+    get_parallel,
 )
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align
@@ -1876,6 +1877,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return
         req.kv.record_insert(page_aligned_len)
+        if (
+            envs.SGLANG_LOG_MAMBA_PREFIX_MATCH.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_parallel().tp_rank == 0
+        ):
+            logger.info(
+                "Radix prefix insert rid=%s page_size=%d input_cache_len=%d "
+                "effective_cache_len=%d inserted_key_len=%d is_bigram=%s",
+                req.rid,
+                self.page_size,
+                len(token_ids),
+                effective_cache_len,
+                page_aligned_len,
+                radix_key.is_bigram,
+            )
 
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
