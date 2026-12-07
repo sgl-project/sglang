@@ -47,7 +47,7 @@ def make_backend():
     )
     backend.page_size = 16
     backend.device = "npu"
-    backend._dspark_dsa_ragged_verify = True
+    backend.dspark_dsa_ragged_verify = True
     return backend
 
 

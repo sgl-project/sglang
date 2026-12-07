@@ -44,7 +44,7 @@ def source_method(path, cls, method, namespace):
 @pytest.fixture
 def backend():
     obj = mod.AscendAttnBackend.__new__(mod.AscendAttnBackend)
-    obj._dspark_dsa_ragged_verify = False
+    obj.dspark_dsa_ragged_verify = False
     obj.use_quant_flash_attn = False
     obj.use_paged_mtp = True
     obj.paged_mtp_attention_decode = Mock()

@@ -584,12 +584,12 @@ class AscendAttnBackend(AttentionBackend):
 
     def _init_dspark_ragged_verify(self, model_runner: ModelRunner) -> None:
         hf_config = model_runner.model_config.hf_config
-        self._dspark_dsa_ragged_verify = (
+        self.dspark_dsa_ragged_verify = (
             is_glm_moe_dsa(hf_config)
             and model_runner.spec_algorithm.is_dspark()
             and not model_runner.is_draft_worker
         )
-        if not self._dspark_dsa_ragged_verify:
+        if not self.dspark_dsa_ragged_verify:
             return
         if ragged_verify_compact_enabled():
             index_kpool = get_dsa_index_kpool(hf_config)
@@ -618,11 +618,6 @@ class AscendAttnBackend(AttentionBackend):
                     "NPU DSpark compact requires " + ", ".join(unsupported) + "."
                 )
         self.supports_ragged_verify_graph = True
-
-    @property
-    def supports_dspark_compact_dp(self) -> bool:
-        """Whether idle DP groups may replay with a zero-query slot."""
-        return self._dspark_dsa_ragged_verify
 
     def _is_swa_layer(self, layer: RadixAttention) -> bool:
         return (
@@ -745,7 +740,7 @@ class AscendAttnBackend(AttentionBackend):
     ) -> Optional[RaggedVerifyLayout]:
         if (
             forward_batch.forward_mode.is_target_verify()
-            and self._dspark_dsa_ragged_verify
+            and self.dspark_dsa_ragged_verify
         ):
             return forward_batch.ragged_verify_layout
         return None

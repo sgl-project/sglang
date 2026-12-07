@@ -172,7 +172,7 @@ class TestNpuCompactMetadata(CustomTestCase):
             req_to_token=torch.arange(256).view(4, 64),
             page_size=8,
             device="cpu",
-            _dspark_dsa_ragged_verify=True,
+            dspark_dsa_ragged_verify=True,
         )
         _bind_metadata_methods(backend)
         init = _backend_method(
@@ -211,7 +211,7 @@ class TestNpuCompactMetadata(CustomTestCase):
             (True, ForwardMode.TARGET_VERIFY, None),
             (True, ForwardMode.TARGET_VERIFY, layout),
         ):
-            backend = SimpleNamespace(_dspark_dsa_ragged_verify=enabled)
+            backend = SimpleNamespace(dspark_dsa_ragged_verify=enabled)
             batch = SimpleNamespace(
                 forward_mode=mode,
                 ragged_verify_layout=request_layout,
@@ -221,7 +221,7 @@ class TestNpuCompactMetadata(CustomTestCase):
 
     def test_eager_fallback_keeps_selected_graph_tier_without_dp(self):
         backend = SimpleNamespace(
-            _dspark_dsa_ragged_verify=True,
+            dspark_dsa_ragged_verify=True,
             req_to_token=torch.arange(8, 264).view(4, 64),
             page_size=8,
             device="cpu",
@@ -267,7 +267,7 @@ class TestNpuCompactMetadata(CustomTestCase):
             req_to_token=torch.arange(8, 8 + 4 * 64).view(4, 64),
             page_size=8,
             device="cpu",
-            _dspark_dsa_ragged_verify=True,
+            dspark_dsa_ragged_verify=True,
             needs_cpu_seq_lens=True,
         )
         _bind_metadata_methods(backend)
@@ -331,7 +331,7 @@ class TestNpuCompactMetadata(CustomTestCase):
         table = torch.arange(4 * 1024).view(4, 1024)
         backend = SimpleNamespace(
             graph_mode=False,
-            _dspark_dsa_ragged_verify=True,
+            dspark_dsa_ragged_verify=True,
             supports_ragged_verify_graph=True,
             req_to_token_pool=SimpleNamespace(req_to_token=table),
             req_to_token=table,
@@ -398,7 +398,7 @@ class TestNpuCompactMetadata(CustomTestCase):
         backend.use_quant_flash_attn = False
         backend.dense_mla_dcp_target = False
         backend.needs_cpu_seq_lens = True
-        backend._dspark_dsa_ragged_verify = False
+        backend.dspark_dsa_ragged_verify = False
         _bind_metadata_methods(backend)
         for algorithm, expected, pages in (
             (SpeculativeAlgorithm.DSPARK, [128, 256], 3),
@@ -432,7 +432,7 @@ class TestNpuCompactExecution(CustomTestCase):
         table = torch.arange(3 * 128, dtype=torch.int32).view(3, 128)
         backend = SimpleNamespace(
             graph_mode=False,
-            _dspark_dsa_ragged_verify=True,
+            dspark_dsa_ragged_verify=True,
             supports_ragged_verify_graph=True,
             req_to_token_pool=SimpleNamespace(req_to_token=table),
             req_to_token=table,

@@ -715,7 +715,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
         if self._verify_planner.is_compact_mode and get_parallel().attn_dp_enabled:
             self._compact_attention_dp = getattr(
-                self.model_runner.attn_backend, "supports_dspark_compact_dp", False
+                self.model_runner.attn_backend, "dspark_dsa_ragged_verify", False
             )
             if (
                 not self._compact_attention_dp

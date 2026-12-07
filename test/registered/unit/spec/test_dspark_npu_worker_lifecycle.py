@@ -213,8 +213,8 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
             with pytest.raises(ValueError, match="dense-draft compact verify"):
                 worker.init_attention_backends()
             draft_worker.init_attention_backends.assert_not_called()
-        target_runner.attn_backend.supports_dspark_compact_dp = True
-        draft_runner.attn_backend = SimpleNamespace(_dspark_dsa_ragged_verify=False)
+        target_runner.attn_backend.dspark_dsa_ragged_verify = True
+        draft_runner.attn_backend = SimpleNamespace(dspark_dsa_ragged_verify=False)
         worker.init_attention_backends()
         assert worker._compact_attention_dp == compact_dp
         draft_runner.sampling_params_pool = SimpleNamespace(
