@@ -4922,6 +4922,8 @@ class HybridLinearKVPool(KVCache):
             )
 
     def get_v_head_dim(self):
+        if hasattr(self.full_kv_pool, "get_v_head_dim"):
+            return self.full_kv_pool.get_v_head_dim()
         # Use start_layer to handle pipeline parallelism where layer 0
         # may not be present in this stage's buffer.
         return self.full_kv_pool.get_value_buffer(self.full_kv_pool.start_layer).shape[
