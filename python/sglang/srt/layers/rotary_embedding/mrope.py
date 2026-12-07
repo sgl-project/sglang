@@ -139,6 +139,9 @@ class MRotaryEmbedding(RotaryEmbedding):
         """The map only where the older rope kernels read it; one is out of tree."""
         return self.axis_map if self.mrope_interleaved_glm else None
 
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        return False
+
     def get_cos_sin_with_position(self, positions):
         if positions.ndim == 1:
             return super().get_cos_sin_with_position(positions)

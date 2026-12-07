@@ -20,6 +20,7 @@ def _table_qk_norm_rope_kernel(
     q_size,
     k_out_ptr,
     v_out_ptr,
+    q_out_ptr,
     key_cache_ptr,
     value_cache_ptr,
     slot_mapping_ptr,
@@ -32,6 +33,7 @@ def _table_qk_norm_rope_kernel(
     MROPE: tl.constexpr,
     HEADS_PER_PROGRAM: tl.constexpr,
     KV_OUT: tl.constexpr,
+    Q_OUT: tl.constexpr,
     CACHE_OUT: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
@@ -102,6 +104,9 @@ def _table_qk_norm_rope_kernel(
     if KV_OUT:
         k_row = (k_out_ptr + (t * (NH - NHQ) + heads - NHQ) * D)[:, None]
         row = tl.where(is_q, row, k_row)
+    if Q_OUT:
+        q_row = (q_out_ptr + (t * NHQ + heads) * D)[:, None]
+        row = tl.where(is_q, q_row, row)
     if CACHE_OUT:
         # Match store_cache: slot 0 is reserved for graph padding. A negative
         # slot is also a no-op. Q is still computed for every padded row.
@@ -137,6 +142,7 @@ def table_qk_norm_rope_(
     match_cuda: bool = False,
     axis_map: Optional[torch.Tensor] = None,
     kv_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    q_out: Optional[torch.Tensor] = None,
     kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     slot_mapping: Optional[torch.Tensor] = None,
 ) -> None:
@@ -157,10 +163,11 @@ def table_qk_norm_rope_(
     match ``triton_mrope_fused``.
 
     With ``kv_out`` = (k, v), contiguous ``[T, num_k_heads * head_dim]`` each, the normed / roped K and a copy
-    of V are written there instead of into ``qkv`` (not with ``match_cuda``).
+    of V are written there instead of into ``qkv`` (not with ``match_cuda``). Likewise with ``q_out``,
+    contiguous ``[T, num_q_heads * head_dim]``, for the normed / roped Q.
     With kv_cache and slot_mapping, write normalized/rotated K and unchanged
     V directly to contiguous [capacity, num_k_heads, 128] BF16 caches. Q is
-    updated in qkv; packed K and V remain untouched. This CUDA-compatible
+    written to q_out when supplied, or to qkv otherwise; packed K and V remain untouched. This CUDA-compatible
     NeoX decode mode skips slots <= 0, matching the native cache writer's
     reserved padding slot. Positive slots must be unique and in range.
     """
@@ -232,6 +239,7 @@ def table_qk_norm_rope_(
         num_q_heads * head_dim,
         k_out,
         v_out,
+        q_out,
         kv_cache[0] if kv_cache is not None else None,
         kv_cache[1] if kv_cache is not None else None,
         slot_mapping,
@@ -244,6 +252,7 @@ def table_qk_norm_rope_(
         MROPE=axis_map is not None,
         HEADS_PER_PROGRAM=heads_per_program,
         KV_OUT=kv_out is not None,
+        Q_OUT=q_out is not None,
         CACHE_OUT=kv_cache is not None,
         num_warps=num_warps,
     )
