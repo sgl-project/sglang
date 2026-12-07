@@ -678,7 +678,11 @@ Use the fully qualified backend class name, as in `LinearAttnModelSpec`.
 In-tree platforms and unregistered classes keep their existing backend.
 Subclass `GDNAttnBackend` or `KDAAttnBackend` and override
 `_create_kernel_dispatcher()` to customize kernels while reusing cache and
-forward-metadata handling. Your backend owns validation of its supported options.
+forward-metadata handling. Your backend owns validation of its supported options:
+it receives the launch's kernel choices as they are. A `GDNAttnBackend` subclass
+that keeps `_create_kernel_dispatcher()` receives choices already replaced by the
+kernels its GPU can run, as `GDNAttnBackend` does; register the class itself as the
+factory for that, since a factory function is treated as owning its dispatcher.
 
 #### Platform-registered KV cache dtypes
 
