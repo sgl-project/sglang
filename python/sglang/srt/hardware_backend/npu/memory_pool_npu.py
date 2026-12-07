@@ -1397,6 +1397,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         return 1 if packed else 2
 
     def get_kv_layer_ids(self):
+        """Global layer id per PD entry, aligned with get_contiguous_buf_infos()."""
         return [layer_id for _, _, layer_id in self._get_disagg_buffer_entries()]
 
     def get_state_layer_ids(self):
