@@ -49,6 +49,17 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
             )
         return
 
+    # NVFP4 decode runs only on trtllm_mha, which is not batch-invariant. This
+    # runs after the deterministic backend check, so reject the combination here
+    # rather than silently switching decode to trtllm_mha.
+    if cfg.enable_deterministic_inference:
+        raise ValueError(
+            "--kv-cache-dtype=nvfp4 does not support deterministic inference "
+            "(--enable-deterministic-inference or --rl-on-policy-target): NVFP4 "
+            "decode requires trtllm_mha, which is not batch-invariant. Use "
+            "--kv-cache-dtype fp8_e4m3 or auto."
+        )
+
     if requested_dtype == "auto":
         explicit_backend = cfg.prefill_attention_backend or cfg.attention_backend
         if explicit_backend in _NVFP4_PREFILL_DEQUANT_DTYPE:
