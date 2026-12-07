@@ -57,8 +57,8 @@ resolved value for that key. Use `config_disable_reasons` for constraints
 involving multiple settings and `model_disable_reasons` for loaded-model
 checks.
 
-API v5 replaces `MegakernelSpec.features` with these argument-level
-requirements. Use `Requirements.ragged_verify_modes` to declare supported
+API v5 uses `Requirements.device_targets` for device targeting and replaces
+`MegakernelSpec.features` with these argument-level requirements. Use `Requirements.ragged_verify_modes` to declare supported
 speculative verify modes.
 
 ### Out-of-tree platform selection
