@@ -4645,23 +4645,14 @@ class KimiK3ForConditionalGeneration(nn.Module):
                     item.reconstruct(device_index)
                 selected_items.append(item)
 
-            locally_preprocessed = [
-                item.model_specific_data.get(LOCAL_PREPROCESSED_KEY, False)
-                for item in selected_items
-            ]
-            if any(locally_preprocessed):
-                if not all(locally_preprocessed):
-                    raise ValueError(
-                        "Kimi-K3 cannot mix local preprocessed and deferred images"
-                    )
-                return materialize_multimodal_features(
-                    [item.feature for item in selected_items],
-                    device=device,
-                    dtype=target_dtype,
-                )
-
+            # A partial cache hit re-balances vision DP, so this rank can get raw
+            # images next to ones it already preprocessed; those are ready as is.
             deferred = [
-                item.model_specific_data.get(DEFERRED_PREPROCESSING_KEY)
+                (
+                    None
+                    if item.model_specific_data.get(LOCAL_PREPROCESSED_KEY, False)
+                    else item.model_specific_data.get(DEFERRED_PREPROCESSING_KEY)
+                )
                 for item in selected_items
             ]
             if any(config is not None for config in deferred):

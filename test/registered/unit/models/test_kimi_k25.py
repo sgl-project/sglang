@@ -4,6 +4,7 @@ import asyncio
 import base64
 import functools
 import io
+import math
 import pickle
 import tempfile
 from array import array
@@ -42,9 +43,11 @@ from sglang.srt.multimodal.cache import (
     resolve_multimodal_item_hash,
     snapshot_media,
 )
+from sglang.srt.multimodal.encoder_preprocessing import LOCAL_PREPROCESSED_KEY
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
     KimiK3DeferredPreprocessing,
+    prepare_kimi_k3_encoder_inputs,
 )
 from sglang.srt.multimodal.media_artifacts.kimi_k3 import (
     KimiK3ImagePreprocessArtifact,
@@ -52,7 +55,10 @@ from sglang.srt.multimodal.media_artifacts.kimi_k3 import (
     KimiK3ResizeConfig,
 )
 from sglang.srt.multimodal.media_io import ImageData
-from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+from sglang.srt.multimodal.mm_utils import (
+    get_dp_encoder_lb_assignment,
+    run_dp_sharded_mrope_vision_model,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
@@ -69,6 +75,8 @@ from sglang.srt.multimodal.processors.kimi_k3 import (
 from sglang.srt.multimodal.processors.kimi_k25 import (
     KimiGPUProcessorWrapper,
     _expand_image_token_ids,
+    _grid_thw_from_resize_config,
+    navit_resize_config,
 )
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
@@ -485,7 +493,13 @@ def test_kimi_k3_epd_rebuild_uses_the_same_media_contract(config_cls, model_cls)
     # owner-side image processing stays deferred; no vision weights or GPU needed
     encoder.use_image_processor_gpu = True
     media = {"type": "image", "image": [Image.new("RGB", size) for size in sizes]}
-    with ThreadPoolExecutor(max_workers=1) as encoder.io_executor:
+    with (
+        patch(
+            "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=True
+        ),
+        ThreadPoolExecutor(max_workers=1) as encoder.io_executor,
+        ThreadPoolExecutor(max_workers=1) as encoder.preproc_executor,
+    ):
         prepared, counts = asyncio.run(
             encoder.process_batch_mm_items([{"mm_items": [media]}], Modality.IMAGE)
         )
@@ -770,6 +784,86 @@ def test_kimi_k3_model_accepts_mixed_cached_eager_and_deferred_artifacts():
         output = model.get_image_feature([eager, deferred])
 
     torch.testing.assert_close(output, torch.tensor([[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]))
+
+
+class _K3CpuImageProcessor:
+    """The checkpoint processor's contract: one constant patch row per patch."""
+
+    media_proc_cfg = _HFProcessor().media_processor.media_proc_cfg
+
+    def preprocess(self, medias, return_tensors):
+        cfg = self.media_proc_cfg
+        grids, pixel_values = [], []
+        for media in medias:
+            image = media["image"]
+            resize_config = navit_resize_config(
+                *image.size,
+                cfg["patch_size"],
+                cfg["merge_kernel_size"],
+                cfg["in_patch_limit"],
+                cfg["patch_limit_on_one_side"],
+            )
+            grid = _grid_thw_from_resize_config(resize_config, cfg["patch_size"])
+            grids.append(grid)
+            value = float(image.getpixel((0, 0))[0])
+            pixel_values.append(torch.full((math.prod(grid), 4), value))
+        return {
+            "pixel_values": torch.cat(pixel_values),
+            "grid_thws": torch.tensor(grids, dtype=torch.int64),
+        }
+
+
+def test_kimi_k3_rank_uses_ready_and_raw_images_after_a_partial_cache_hit():
+    """After a partial cache hit, one rank can own raw and preprocessed images."""
+
+    class _Tower(nn.Module):
+        device = torch.device("cpu")
+        patch_size = 14
+
+        def __init__(self):
+            super().__init__()
+            self.patch_embed = SimpleNamespace(
+                proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.float32))
+            )
+
+        def forward(self, pixel_values, _grid_thws):
+            return pixel_values
+
+    processor = _K3CpuImageProcessor()
+    # 16, 12, 8 and 4 patches.
+    sizes = ((56, 56), (84, 28), (56, 28), (28, 28))
+    images = [
+        Image.new("RGB", size, (10 * (index + 1), 0, 0))
+        for index, size in enumerate(sizes)
+    ]
+    output = prepare_kimi_k3_encoder_inputs(images, processor)
+    output.materialize_for_rank(1, 2)
+    # Image 0 hits the cache; the other three are re-balanced across two ranks.
+    missing = [1, 2, 3]
+    shuffled, counts, _ = get_dp_encoder_lb_assignment(
+        [output.item_sizes[index] for index in missing], 2
+    )
+    owned = [missing[index] for index in shuffled[counts[0] :]]
+    items = [output.mm_items[index] for index in owned]
+    assert {LOCAL_PREPROCESSED_KEY in item.model_specific_data for item in items} == {
+        True,
+        False,
+    }
+
+    model = KimiK3ForConditionalGeneration.__new__(KimiK3ForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.use_data_parallel = False
+    model.vision_tower = _Tower()
+    model.mm_projector = _Projector()
+    model._encoder_image_processor = processor
+    with get_parallel().override(tp_size=1):
+        features = model.get_image_feature(items)
+
+    expected = processor.preprocess(
+        [{"type": "image", "image": images[index]} for index in owned],
+        return_tensors="pt",
+    )["pixel_values"]
+    torch.testing.assert_close(features, expected)
 
 
 def test_kimi_k3_artifact_and_data_item_share_hash_resolution():
@@ -1071,6 +1165,46 @@ def test_kimi_k3_cpu_transport_defers_gpu_preprocessing():
     # GPU arm of `materialize_item_features`.
     assert [config.backend for config in deferred] == ["gpu", "gpu"]
     assert [config.resize_config["new_width"] for config in deferred] == [4, 2]
+
+
+@pytest.mark.parametrize("cuda, backend", [(False, "cpu"), (True, "gpu")])
+def test_kimi_k3_encoder_gpu_preprocessing_needs_cuda(cuda, backend):
+    """Off CUDA (ROCm), the encoder GPU-preprocessing switch must use the CPU path."""
+    image = Image.fromarray(np.zeros((28, 56, 3), dtype=np.uint8))
+    image_processor = _HFProcessor().media_processor
+    with patch(
+        "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=cuda
+    ):
+        output = prepare_kimi_k3_encoder_inputs(
+            [image], image_processor, use_gpu_preprocessing=True
+        )
+    (item,) = output.mm_items
+    assert item.model_specific_data[DEFERRED_PREPROCESSING_KEY].backend == backend
+    assert (item.feature is image) == (backend == "cpu")
+    assert (output.materialize_local_items is not None) == (backend == "cpu")
+
+
+def test_kimi_k3_deferred_identity_changes_with_preprocessing_version():
+    """A shared embedding cache must not serve embeddings an older resize produced."""
+    rgba = np.random.default_rng(0).integers(0, 256, (28, 56, 4), dtype=np.uint8)
+    image_processor = _HFProcessor().media_processor
+    with patch(
+        "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=True
+    ):
+        current, older = (
+            prepare_kimi_k3_encoder_inputs(
+                [Image.fromarray(rgba, "RGBA")],
+                image_processor,
+                use_gpu_preprocessing=True,
+            ).mm_items[0]
+            for _ in range(2)
+        )
+    config = older.model_specific_data[DEFERRED_PREPROCESSING_KEY]
+    older.model_specific_data[DEFERRED_PREPROCESSING_KEY] = replace(
+        config, version=config.version - 1
+    )
+    assert torch.equal(current.feature, older.feature)
+    assert current.cache_key != older.cache_key
 
 
 class _Video(VideoDecoderWrapper):

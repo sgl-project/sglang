@@ -7,7 +7,12 @@ import numpy as np
 import torch
 from PIL import Image
 
+from sglang.srt.utils import is_cuda
+
 DEFERRED_PREPROCESSING_KEY = "kimi_k3_deferred_preprocessing"
+# Part of each deferred item's cache identity: bump it when the owner-side
+# preprocessing output changes for the same staged pixels and config.
+DEFERRED_PREPROCESSING_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -24,6 +29,7 @@ class KimiK3DeferredPreprocessing:
     image_std: list[float]
     transparent_bg_config: Optional[dict]
     resize_config: dict
+    version: int = DEFERRED_PREPROCESSING_VERSION
 
 
 def prepare_kimi_k3_encoder_inputs(
@@ -47,6 +53,9 @@ def prepare_kimi_k3_encoder_inputs(
         navit_resize_config,
     )
 
+    # The deferred GPU arm resizes with a CUDA-only kernel; elsewhere the
+    # checkpoint processor runs on the owner's CPU.
+    use_gpu_preprocessing = use_gpu_preprocessing and is_cuda()
     try:
         media_proc_cfg = image_processor.media_proc_cfg
     except AttributeError as exc:
