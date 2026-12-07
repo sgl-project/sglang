@@ -42,7 +42,10 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
-from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
+from sglang.srt.distributed.parallel_state import (
+    get_lm_head_vp_group,
+    lm_head_vp_spans_dp,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
@@ -897,12 +900,7 @@ class LogitsProcessor(nn.Module):
         return False
 
     def _vp_spans_dp_replicas(self) -> bool:
-        parallel = get_parallel()
-        return (
-            self.lm_head_vp_group is not None
-            and parallel.attn_dp_size > 1
-            and self.lm_head_vp_group.world_size > parallel.attn_tp_size
-        )
+        return self.lm_head_vp_group is not None and lm_head_vp_spans_dp()
 
     def _verify_vocab_shard(
         self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata

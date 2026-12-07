@@ -938,8 +938,8 @@ class Envs:
     SGLANG_ENABLE_EMBED_REPLICATION = EnvBool(False)
     # Subgroup size for vocab-parallel LM head sharding (0 disables; e.g. 8
     # shards the LM head across 8-GPU NVLink cliques instead of full TP).
-    # Active only when > 1, TP size and world size are multiples of it, and
-    # vp_size is nested with attn_tp_size; otherwise ignored with a warning.
+    # When > 1, TP size and world size must be multiples of it and vp_size must
+    # align with attn_tp_size; raises ValueError otherwise.
     SGLANG_LM_HEAD_VP_SIZE = EnvInt(0)
     # With a prefill graph enabled, a 0-token DP rank keeps SUM_LEN and the
     # step runs eagerly with only the rows that exist, instead of padding the
