@@ -5,6 +5,7 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
@@ -34,6 +35,8 @@ class MultimodalProcessorMixin:
     """Share media loading and preprocessing resources across training and serving."""
 
     gpu_image_decode = True  # Enable device image decoding by default
+    # False keeps images in their stored orientation, ignoring the EXIF tag.
+    apply_exif_orientation = True
     gpu_video_decode = True
     smart_rgb_conversion = False
     auto_mm_io_worker_num = 4
@@ -90,7 +93,7 @@ class MultimodalProcessorMixin:
         else:
             self.mm_io_worker_num = self.auto_mm_io_worker_num
             io_worker_source = "auto"
-        self.io_executor = concurrent.futures.ThreadPoolExecutor(
+        self.io_executor = MediaThreadPool(
             max_workers=self.mm_io_worker_num,
             thread_name_prefix="sglang-mm-io",
             initializer=self._worker_thread_initializer(),
@@ -211,7 +214,11 @@ class MultimodalProcessorMixin:
             return data
         try:
             if modality == Modality.IMAGE:
-                img, _ = load_image(data, cls.gpu_image_decode)
+                img, _ = load_image(
+                    data,
+                    cls.gpu_image_decode,
+                    apply_exif_orientation=cls.apply_exif_orientation,
+                )
                 if isinstance(img, torch.Tensor):
                     return img  # JPEG already decoded to a device tensor
                 # PIL decodes lazily; do it here in the io worker so the decode

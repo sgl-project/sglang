@@ -1,9 +1,20 @@
 from __future__ import annotations
 
+import contextlib
+import functools
 import gc
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    ContextManager,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -94,6 +105,17 @@ def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     return None
 
 
+def _in_weight_scope(method):
+    """Run a weight-changing operation in the updater's ``weight_scope``."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.weight_scope():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WeightUpdater:
     tp_rank: int
@@ -105,6 +127,9 @@ class WeightUpdater:
     update_model_fields: Callable[..., None]
     recapture_cuda_graph: Callable[[], None]
     get_model_runner: Callable[[], ModelRunner]
+    # Entered around every operation that loads or post-processes weights: the
+    # owning runner's model scope (its MoE choices included); none without one.
+    weight_scope: Callable[[], ContextManager[None]] = contextlib.nullcontext
     _model_update_group: dict = field(default_factory=dict)
 
     def init_weights_update_group(
@@ -193,6 +218,7 @@ class WeightUpdater:
             return str(e)
         return _unsupported_derived_weight_cache_error(self.get_model())
 
+    @_in_weight_scope
     def update_weights_from_disk(
         self: WeightUpdater,
         model_path: str,
@@ -272,6 +298,7 @@ class WeightUpdater:
         if recapture_cuda_graph and (
             self.device == "cuda"
             or self.device == "musa"
+            or self.device == "mlu"
             or (
                 current_platform.is_out_of_tree()
                 and current_platform.capabilities.graph_capture
@@ -343,6 +370,7 @@ class WeightUpdater:
         )
         return bucket.reconstruct_tensors()
 
+    @_in_weight_scope
     def begin_weight_update(self: WeightUpdater) -> None:
         model = self.get_model()
         DefaultModelLoader.restore_weights_before_loading(
@@ -352,6 +380,7 @@ class WeightUpdater:
         # half that would otherwise pair with this session's other half.
         _discard_pending_weight_halves(model)
 
+    @_in_weight_scope
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
         """Finish the session; return why the update is incomplete, or None."""
         model = self.get_model()
@@ -360,6 +389,7 @@ class WeightUpdater:
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
         return _unpaired_weight_halves_error(model)
 
+    @_in_weight_scope
     def load_weights_from_distributed(
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]
     ) -> Tuple[bool, str]:
@@ -379,6 +409,7 @@ class WeightUpdater:
             return False, error_msg
         return True, "Succeeded to update parameter online."
 
+    @_in_weight_scope
     def update_weights_from_tensor(
         self: WeightUpdater,
         named_tensors: List[Tuple[str, Union[torch.Tensor, LocalSerializedTensor]]],
@@ -464,6 +495,7 @@ class WeightUpdater:
 
         return True, "Success"
 
+    @_in_weight_scope
     def update_weights_from_ipc(self: WeightUpdater, recv_req):
         """Update weights from IPC for checkpoint-engine integration."""
         self._assert_weight_cache_inactive("update_weights_from_ipc")

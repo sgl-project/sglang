@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
+import io
 import logging
+import pickle
+import struct
+import threading
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Optional, Tuple
 
 import msgspec
@@ -16,6 +21,60 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+
+class RustMmVideoSampling(msgspec.Struct, frozen=True, kw_only=True):
+    """``qwen_vl_media_processing.py``'s frame sampling and pre-resize inputs,
+    read at launch because ``VIDEO_TOTAL_PIXELS`` comes from the environment.
+    Mirrors ``sglang_processor::VideoSampling``."""
+
+    config: Dict[str, float]
+    fps: float
+    min_frames: float
+    max_frames: float
+    frame_factor: float
+    factor: float
+    min_pixels: float
+    max_pixels: float
+    total_pixels: float
+
+
+class RustMmVideoSpec(msgspec.Struct, frozen=True, kw_only=True):
+    """Qwen3-VL video: the token ids ``Qwen3VLProcessor`` inserts, its
+    ``Qwen3VLVideoProcessor``, and SGLang's sampling ahead of it."""
+
+    video_token_id: int
+    vision_start_token_id: int
+    vision_end_token_id: int
+    patch_size: int
+    merge_size: int
+    temporal_patch_size: int
+    # The video processor's size["shortest_edge"] and size["longest_edge"].
+    min_pixels: int
+    max_pixels: int
+    image_mean: Tuple[float, ...]
+    image_std: Tuple[float, ...]
+    sampling: RustMmVideoSampling
+
+    def rust_json(self) -> Dict[str, Any]:
+        """``dynamo_multimodal``'s ``QwenVlVideoSpec``."""
+        return {
+            "video_token_id": self.video_token_id,
+            "vision_start_token_id": self.vision_start_token_id,
+            "vision_end_token_id": self.vision_end_token_id,
+            "processor": {
+                "video_processor_type": "Qwen3VLVideoProcessor",
+                "patch_size": self.patch_size,
+                "merge_size": self.merge_size,
+                "temporal_patch_size": self.temporal_patch_size,
+                "size": {
+                    "shortest_edge": self.min_pixels,
+                    "longest_edge": self.max_pixels,
+                },
+            },
+            "image_mean": self.image_mean,
+            "image_std": self.image_std,
+        }
 
 
 class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
@@ -40,6 +99,8 @@ class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
     vision_start_token_id: Optional[int]
     vision_end_token_id: Optional[int]
     video_token_id: Optional[int]
+    # None: the model or its config takes no video on the Rust path.
+    video: Optional[RustMmVideoSpec] = None
 
     # Used by the drain adapter only; every other field goes to Rust.
     DRAIN_ONLY = ("vision_start_token_id", "vision_end_token_id", "video_token_id")
@@ -52,8 +113,14 @@ class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
         """The subset `sglang_mm::registry::pipeline_from_spec` parses — the
         JSON form the ``_multimodal`` parity API takes; the server itself is
         handed the typed ``MmSpec`` instead."""
-        fields = (f for f in self.__struct_fields__ if f not in self.DRAIN_ONLY)
-        return msgspec.json.encode({f: getattr(self, f) for f in fields}).decode()
+        fields = (
+            f for f in self.__struct_fields__ if f not in self.DRAIN_ONLY + ("video",)
+        )
+        spec = {f: getattr(self, f) for f in fields}
+        if self.video is not None:
+            spec["video"] = self.video.rust_json()
+            spec["video_sampling"] = self.video.sampling
+        return msgspec.json.encode(spec).decode()
 
 
 class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
@@ -102,11 +169,80 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
 )
 
 
+# Qwen3-VL video only: Qwen2-VL and Qwen2.5-VL size video and place it in
+# M-RoPE differently.
+RUST_MM_VIDEO_MODEL_TYPES = frozenset(("qwen3_vl", "qwen3_vl_moe"))
+
+# The `--mm-process-config` video keys `preprocess_video` consumes; any other key
+# would reach the HF video processor, which Rust does not mirror.
+RUST_MM_VIDEO_CONFIG_KEYS = frozenset(
+    (
+        "fps",
+        "nframes",
+        "min_frames",
+        "max_frames",
+        "min_pixels",
+        "max_pixels",
+        "total_pixels",
+    )
+)
+
+
+def _video_processor_mismatch(video_processor: Any) -> Optional[str]:
+    """Why the Rust video stages cannot reproduce this HF video processor, or
+    ``None`` when they can."""
+    from transformers.image_utils import PILImageResampling
+
+    name = type(video_processor).__name__
+    if name != "Qwen3VLVideoProcessor":
+        return f"video processor {name}"
+    vp = video_processor
+    if not (vp.do_resize and vp.do_rescale and vp.do_normalize):
+        return "a video processor stage is off"
+    if vp.resample != PILImageResampling.BICUBIC:
+        return f"video resample {vp.resample}"
+    if vp.rescale_factor != 1 / 255:
+        return "video rescale_factor is not 1/255"
+    if vp.cap_pixels_per_frame:
+        return "video cap_pixels_per_frame is on"
+    return None
+
+
+def _video_spec(
+    hf_config: Any, video_processor: Any, config: Dict[str, float]
+) -> RustMmVideoSpec:
+    from sglang.srt.multimodal import qwen_vl_media_processing as media
+
+    sampling = RustMmVideoSampling(
+        config={key: float(value) for key, value in config.items()},
+        fps=float(media.FPS),
+        min_frames=float(media.FPS_MIN_FRAMES),
+        max_frames=float(media.FPS_MAX_FRAMES),
+        frame_factor=float(media.FRAME_FACTOR),
+        factor=float(media.IMAGE_FACTOR),
+        min_pixels=float(media.VIDEO_MIN_PIXELS),
+        max_pixels=float(media.VIDEO_MAX_PIXELS),
+        total_pixels=float(media.VIDEO_TOTAL_PIXELS),
+    )
+    return RustMmVideoSpec(
+        video_token_id=hf_config.video_token_id,
+        vision_start_token_id=hf_config.vision_start_token_id,
+        vision_end_token_id=hf_config.vision_end_token_id,
+        patch_size=video_processor.patch_size,
+        merge_size=video_processor.merge_size,
+        temporal_patch_size=video_processor.temporal_patch_size,
+        min_pixels=int(video_processor.size["shortest_edge"]),
+        max_pixels=int(video_processor.size["longest_edge"]),
+        image_mean=tuple(float(x) for x in video_processor.image_mean),
+        image_std=tuple(float(x) for x in video_processor.image_std),
+        sampling=sampling,
+    )
+
+
 def rust_mm_family_for(
     mm_processor_cls: Any, model_type: Optional[str]
 ) -> Optional[RustMmFamily]:
-    """The declared family serving this model, or ``None`` — which
-    :meth:`RustServer.launch` turns into a hard error (no Python fallback)."""
+    """The declared family serving this model, or ``None``."""
     return next(
         (f for f in RUST_MM_FAMILIES if f.serves(mm_processor_cls, model_type)), None
     )
@@ -213,8 +349,7 @@ class RustMmProcessor:
     time :meth:`wrap_encoded` wraps the Rust-produced buffers into the
     scheduler's ``MultimodalProcessorOutput``.
 
-    There is no Python fallback: a model without a Rust MM spec fails at launch,
-    and inputs outside the pipeline's scope are rejected per request.
+    Inputs outside the pipeline's scope are rejected per request.
     """
 
     # Rust mm-worker threads when --mm-processor-worker-num is 0. They are
@@ -252,7 +387,7 @@ class RustMmProcessor:
 
     def resolve_spec(self) -> Optional[RustMmSpec]:
         """The :class:`RustMmSpec` for this model, or ``None`` when it has no
-        Rust pipeline (the launch gate turns that into a hard error).
+        Rust pipeline.
 
         Carries only resolved settings — patch geometry, pixel limits,
         normalization, token ids — never the HF config, and is conservative by
@@ -313,11 +448,36 @@ class RustMmProcessor:
                 vision_start_token_id=getattr(hf_config, "vision_start_token_id", None),
                 vision_end_token_id=getattr(hf_config, "vision_end_token_id", None),
                 video_token_id=getattr(hf_config, "video_token_id", None),
+                video=self._resolve_video_spec(hf_config),
             )
         except (AttributeError, TypeError):  # missing/odd processor attrs
             return None
         logger.info("rust server: Rust MM pipeline enabled (family=%s)", family.name)
         return spec
+
+    def _resolve_video_spec(self, hf_config) -> Optional[RustMmVideoSpec]:
+        """The video half of the spec, or ``None`` when Rust cannot mirror
+        this model's or this server's video processing; images still run."""
+        if hf_config.model_type not in RUST_MM_VIDEO_MODEL_TYPES:
+            return None
+        config = dict((get_mm().mm_process_config or {}).get("video", {}))
+        try:
+            video_processor = self._processor.video_processor
+            reason = _video_processor_mismatch(video_processor)
+            if reason is None and not set(config) <= RUST_MM_VIDEO_CONFIG_KEYS:
+                reason = f"--mm-process-config video keys {sorted(config)}"
+            if reason is None and {"fps", "nframes"} <= set(config):
+                reason = "--mm-process-config video sets both fps and nframes"
+            if reason is None and any(
+                type(v) not in (int, float) for v in config.values()
+            ):
+                reason = f"--mm-process-config video values {config}"
+            if reason is None:
+                return _video_spec(hf_config, video_processor, config)
+        except (AttributeError, KeyError, TypeError) as error:
+            reason = f"unreadable video processor: {error!r}"
+        logger.warning("rust server: video input disabled: %s", reason)
+        return None
 
     def _use_feature_shm(self) -> bool:
         """Whether to park feature buffers in POSIX shm rather than inline.
@@ -434,14 +594,135 @@ class RustMmProcessor:
             )
             stubs.append(stub)
             feature = stub
-        t, h, w = item["model_specific_data"]["image_grid_thw"]
+        grid = "video_grid_thw" if item["modality"] == "video" else "image_grid_thw"
+        t, h, w = item["model_specific_data"][grid]
         return MultimodalDataItem(
             modality=_MODALITIES[item["modality"]],
             feature=feature,
             hash=item["hash"],
             identity=bytes(item["identity"]),
             offsets=[tuple(span) for span in item["offsets"]],
-            model_specific_data={
-                "image_grid_thw": torch.tensor([[t, h, w]], dtype=torch.long)
-            },
+            model_specific_data={grid: torch.tensor([[t, h, w]], dtype=torch.long)},
         )
+
+
+def _tensor_from_bytes(data, dtype, shape):
+    import torch
+
+    return torch.from_numpy(data).view(dtype).reshape(shape)
+
+
+class _OutOfBandPickler(pickle.Pickler):
+    """Hands each CPU tensor's bytes to the buffer callback, in place of torch's
+    own pickling, which copies them through `torch.save` while holding the GIL."""
+
+    def reducer_override(self, obj):
+        import torch
+
+        if (
+            type(obj) is torch.Tensor
+            and obj.device.type == "cpu"
+            and obj.layout == torch.strided
+            and not obj.is_quantized
+        ):
+            data = obj.detach().contiguous().reshape(-1).view(torch.uint8).numpy()
+            return _tensor_from_bytes, (data, obj.dtype, tuple(obj.shape))
+        return NotImplemented
+
+
+class PythonMmFallback:
+    """Runs SGLang's Python MM processor on the Rust MM workers, for a model with
+    no Rust pipeline."""
+
+    # Payload: u64 buffer count, u64 pickle length, u64 length per buffer, the
+    # pickle, then each out-of-band buffer at an offset aligned to this.
+    PAYLOAD_ALIGN = 64
+
+    def __init__(
+        self,
+        *,
+        server_args: ServerArgs,
+        model_config: ModelConfig,
+        processor,
+        max_req_input_len: int,
+    ):
+        from sglang.srt.hf_transformers.common import get_tokenizer_from_processor
+        from sglang.srt.managers.multimodal_processor import get_mm_processor
+
+        # In-process: no feature transport, as for the scheduler's own processor.
+        self._mm_processor = get_mm_processor(
+            model_config.hf_config,
+            server_args,
+            processor,
+            "default",
+            model_config=model_config,
+            skip_mm_pool=True,
+        )
+        self._max_req_input_len = max_req_input_len
+        self._tokenizer = get_tokenizer_from_processor(processor)
+        # The processors are async and own their executors: one loop serves them all.
+        self._loop = asyncio.new_event_loop()
+        threading.Thread(
+            target=self._loop.run_forever, name="py-mm-fallback", daemon=True
+        ).start()
+
+    def __call__(self, input_ids, images, videos, audios) -> Tuple[list, bytes]:
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        request = GenerateReqInput(
+            input_ids=input_ids,
+            image_data=images or None,
+            video_data=videos or None,
+            audio_data=audios or None,
+        )
+        prompt = input_ids
+        if not self._mm_processor.prefer_tokenized_input:
+            # The Python frontend hands these processors the prompt text.
+            prompt = self._tokenizer.decode(input_ids)
+        coro = self._mm_processor.process_mm_data_async(
+            image_data=request.image_data,
+            audio_data=request.audio_data,
+            input_text=prompt,
+            request_obj=request,
+            max_req_input_len=self._max_req_input_len,
+        )
+        output = asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+        # The drain requires a full identity on every item; hash here, off the scheduler loop.
+        self._mm_processor.finalize_cache_identities(output)
+        for item in output.mm_items:
+            item.set_pad_value()
+        ids = input_ids if output.input_ids is None else output.input_ids
+        return ids, self.wrap(output)
+
+    @classmethod
+    def wrap(cls, output) -> bytes:
+        buffers = []
+        stream = io.BytesIO()
+        pickler = _OutOfBandPickler(stream, protocol=5, buffer_callback=buffers.append)
+        pickler.dump(output)
+        raws = [buffer.raw() for buffer in buffers]
+        lengths = (raw.nbytes for raw in raws)
+        header = struct.pack(f"<{2 + len(raws)}Q", len(raws), stream.tell(), *lengths)
+        parts = [header, stream.getbuffer()]
+        offset = len(header) + stream.tell()
+        for raw in raws:
+            pad = -offset % cls.PAYLOAD_ALIGN
+            parts += (bytes(pad), raw)
+            offset += pad + raw.nbytes
+        return b"".join(parts)
+
+    @classmethod
+    def unwrap(cls, buffers):
+        """Rebuilds the output with its tensors viewing the ring buffer: no copy
+        and no torch unpickling on the scheduler thread."""
+        payload = memoryview(buffers["mm.feature.0"]).cast("B")
+        count, pickle_len = struct.unpack_from("<2Q", payload)
+        lengths = struct.unpack_from(f"<{count}Q", payload, 16)
+        start = 16 + 8 * count
+        offset = start + pickle_len
+        oob = []
+        for length in lengths:
+            offset += -offset % cls.PAYLOAD_ALIGN
+            oob.append(payload[offset : offset + length])
+            offset += length
+        return pickle.loads(payload[start : start + pickle_len], buffers=oob)

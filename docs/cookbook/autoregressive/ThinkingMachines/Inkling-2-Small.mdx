@@ -1,6 +1,7 @@
 ---
 title: Inkling-2-Small
 description: "Deploy Inkling-2-Small with SGLang — verified launch commands, with and without DSpark speculative decoding, for Thinking Machines' NVFP4 / MXFP8 Mixture-of-Experts model on GB300, GB200, B300, B200, Vera Rubin, H200, AMD MI350X / MI355X, and TPU7x."
+modalities: [text]
 ---
 
 <Callout icon="rocket" color="#d55816">

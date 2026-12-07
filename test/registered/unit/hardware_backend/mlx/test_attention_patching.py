@@ -7,7 +7,7 @@ import unittest
 from collections import deque
 from types import SimpleNamespace
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.test.ci.ci_register import register_mlx_ci
 
@@ -439,7 +439,6 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
             device="cpu",
             enable_memory_saver=False,
         )
-        scheduler.enable_overlap = False
 
         original_use_mlx = scheduler_module.use_mlx
         scheduler_module.use_mlx = lambda: True
@@ -1174,6 +1173,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
         scheduler._on_step_launch = lambda batch: None
+        scheduler._set_sampling_launch_state = lambda batch: None
         scheduler.waiting_queue = []
         scheduler.result_queue = deque()
         scheduler.future_map = SimpleNamespace(
@@ -1191,11 +1191,9 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             prefill_input_ids_cpu=torch.tensor([1, 2, 3], dtype=torch.int64),
             input_ids=None,
             mix_running_indices=None,
-            enable_overlap=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             device="cpu",
             reqs=[],
-            sampling_info=SimpleNamespace(set_step_state=lambda reqs: None),
         )
         scheduler.get_next_batch_to_run = lambda running_batch, last_batch: (
             SimpleNamespace(batch_to_run=batch, running_batch=running_batch)
@@ -1212,7 +1210,6 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         tree_cache = object()
         processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            disaggregation_mode=None,
             model_config=None,
             token_to_kv_pool_allocator=None,
             tree_cache=tree_cache,

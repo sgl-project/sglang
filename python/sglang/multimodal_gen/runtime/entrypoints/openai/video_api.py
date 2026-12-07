@@ -63,7 +63,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.video_progress import (
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.logging_utils import (
+    init_logger,
+    log_generation_failure,
+)
 from sglang.srt.observability.trace import extract_trace_headers
 
 logger = init_logger(__name__)
@@ -114,6 +117,8 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "enable_cache_dit",
     "quality",
     "skip_softmax_params",
+    "step_precision",
+    "ulysses_comm_quantization",
 )
 
 
@@ -279,6 +284,11 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
             request, "attention_backend_override"
         ),
         "skip_softmax_params": request_extra_value(request, "skip_softmax_params"),
+        "lora": request_field_value(request, "lora"),
+        "step_precision": request_extra_value(request, "step_precision"),
+        "ulysses_comm_quantization": request_extra_value(
+            request, "ulysses_comm_quantization"
+        ),
         "enable_frame_interpolation": request.enable_frame_interpolation,
         "frame_interpolation_exp": request.frame_interpolation_exp,
         "frame_interpolation_scale": request.frame_interpolation_scale,
@@ -419,7 +429,7 @@ async def _dispatch_job_async(
             # DELETE removed the job and stopped its generation
             logger.info("Video job %s was deleted", job_id)
             return
-        logger.error("Video job %s failed (%s)", job_id, type(e).__name__)
+        log_generation_failure(logger, "Video", job_id, e)
         await VIDEO_STORE.update_fields(
             job_id,
             {
@@ -638,6 +648,7 @@ async def create_video(
                     output_path=form_value("output_path", output_path),
                     perf_dump_path=form_value("perf_dump_path", perf_dump_path),
                     diffusers_kwargs=form_value("diffusers_kwargs", None),
+                    lora=form_value("lora", None),
                     **extra_request_fields,
                 )
             else:

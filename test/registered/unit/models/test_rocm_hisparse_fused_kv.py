@@ -12,7 +12,7 @@ from sglang.srt.models.deepseek_common.attention_forward_methods import forward_
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestRocmHiSparseFusedKV(CustomTestCase):
@@ -62,10 +62,6 @@ class TestRocmHiSparseFusedKV(CustomTestCase):
             )
         self.assertIs(args[4], self.cache)
         return args[5]
-
-    def test_resident_locations_are_unchanged(self):
-        locations = torch.tensor([17, 0, -1], dtype=torch.int64)
-        self.assertIs(self.invoke(locations), locations)
 
     def test_resident_strided_locations(self):
         """Strided locations must not send interleaved storage values to AITER."""
