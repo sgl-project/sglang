@@ -220,7 +220,7 @@ class Pi05Preprocessor:
                 resized_w,
                 filter="bilinear",
                 reference="torch_float",
-                padding=(left, left + extra_w, top, top + extra_h),
+                pad=(left, left + extra_w, top, top + extra_h),
                 round_output_to_uint8_grid=True,
                 mean=(0.5, 0.5, 0.5),
                 std=(0.5, 0.5, 0.5),
