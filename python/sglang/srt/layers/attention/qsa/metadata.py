@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     gather_qsa_compressed_keys,
     qsa_fast_topk,
 )
+from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 
 
 def build_qsa_row_ranges(
@@ -96,12 +97,10 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     defer_block_expansion: bool = False
     # Host copy of the extend sequence_lengths; lets prefill MQA skip a device sync.
     prefill_sequence_lengths_cpu: Optional[Tuple[int, ...]] = None
+    prefill_tp_layout: Optional[QSAPrefillTPLayout] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.sequence_lengths.to(torch.int32)
-
-    def get_token_slot_table(self) -> torch.Tensor:
-        return self.token_slot_table
 
     def get_seqlens_expanded(self) -> torch.Tensor:
         return self.get_seqlens_int32().index_select(
@@ -126,6 +125,21 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
         if row_starts is None or row_ends is None:
             raise ValueError("QSA top-k transform requires row_starts and row_ends")
         return qsa_fast_topk(logits, row_starts, row_ends, topk=self.block_topk)
+
+    def prefill_max_row_keys(self, host_sequence_lengths=None) -> Optional[int]:
+        """Longest request's compressed-block count, from host lengths: the width
+        of request-relative prefill logits. Uses the prefill length tuple when set,
+        else ``host_sequence_lengths`` (the scheduler's ``seq_lens_cpu``; padding
+        entries only raise the bound). None when neither exists: reading the
+        device lengths would sync the host."""
+        lengths = self.prefill_sequence_lengths_cpu
+        if lengths is None:
+            lengths = host_sequence_lengths
+        if lengths is None or len(lengths) == 0:
+            return None
+        if isinstance(lengths, torch.Tensor):
+            return int(lengths.max()) // self.compress_ratio
+        return max(int(length) for length in lengths) // self.compress_ratio
 
     def get_prefill_mqa_inputs(
         self,

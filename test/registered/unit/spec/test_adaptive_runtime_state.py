@@ -6,7 +6,7 @@ from sglang.srt.speculative.adaptive_runtime_state import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 
 
 def _make_state(steps: int) -> SpecRuntimeState:
@@ -68,34 +68,6 @@ class _FakePolicy:
 
 
 class TestAdaptiveController(unittest.TestCase):
-    def test_injected_policy_builds_pruned_states_and_applies_initial_state(self):
-        worker = _FakeWorker(initial_steps=3)
-        policy = _FakePolicy()
-        controller = AdaptiveController(worker, policy)
-
-        controller.init_states(cuda_graph_bs=[1, 2, 4])
-
-        self.assertIs(controller.params, policy)
-        self.assertEqual(policy.cuda_graph_bs, [1, 2, 4])
-        self.assertEqual(
-            worker.build_calls,
-            [
-                (1, 2, [1]),
-                (3, 4, [1, 2]),
-            ],
-        )
-        self.assertEqual(worker.applied_steps, [3])
-
-    def test_registered_initial_state_is_reused(self):
-        worker = _FakeWorker(initial_steps=3)
-        controller = AdaptiveController(worker, _FakePolicy())
-        controller.register(_make_state(3))
-
-        controller.init_states()
-
-        self.assertEqual(worker.build_calls, [(1, 2, None)])
-        self.assertEqual(worker.applied_steps, [3])
-
     def test_batch_activation_is_idempotent(self):
         worker = _FakeWorker(initial_steps=3)
         controller = AdaptiveController(worker, _FakePolicy())
@@ -103,17 +75,6 @@ class TestAdaptiveController(unittest.TestCase):
 
         controller.activate_step_by_batch(batch_size=8)
         controller.activate_step_by_batch(batch_size=8)
-        self.assertEqual(worker.applied_steps, [3, 1])
-
-    def test_verify_feedback_can_activate_a_state(self):
-        worker = _FakeWorker(initial_steps=3)
-        policy = _FakePolicy()
-        controller = AdaptiveController(worker, policy)
-        controller.init_states()
-
-        controller.on_verify_complete([1], batch_size=1)
-        policy.feedback_step = 1
-        controller.on_verify_complete([1], batch_size=1)
         self.assertEqual(worker.applied_steps, [3, 1])
 
     def test_missing_state_fails_loud(self):

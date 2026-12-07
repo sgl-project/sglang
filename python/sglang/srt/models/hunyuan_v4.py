@@ -532,8 +532,7 @@ class HYV4Attention(DeepseekV2AttentionMLA):
         return self._apply_attention_output_gate_fallback(attn_out, gate, backend)
 
     def dispatch_attn_forward_method(self, forward_batch):
-        backend = get_attn_backend()
-        backend = getattr(backend, "primary", backend)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         if hasattr(backend, "use_mha") and backend.use_mha is not False:
             backend.use_mha = False
         method = super().dispatch_attn_forward_method(forward_batch)
@@ -630,7 +629,7 @@ class HYV4DecoderLayer(nn.Module):
                 alt_stream=alt_stream,
                 reduce_results=False,
             )
-            if hasattr(self.mlp, "shared_experts"):
+            if self.mlp.shared_experts is not None:
                 self.mlp.shared_experts.swiglu_limit = None
         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
         self.hc_mlp_layer = HYV4HCLayer(config, f"{prefix}.hc_mlp_layer")

@@ -24,10 +24,11 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
+from transformers import GptOssConfig, PretrainedConfig
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -52,13 +53,15 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import dequant_mxfp4
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -73,10 +76,6 @@ from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
 )
-from sglang.srt.models.utils import (
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -84,15 +83,15 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     LazyValue,
-    add_prefix,
     get_device,
     is_cpu,
     is_cuda,
     is_flashinfer_available,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
-    make_pp_layers,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cpu = is_cpu()
@@ -114,13 +113,6 @@ if _is_tinygemm_supported:
 else:
     tinygemm_bf16 = None
     _is_tinygemm_supported = False
-
-
-class GptOssConfig(PretrainedConfig):
-    model_type = "gpt_oss"
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
 
 
 logger = logging.getLogger(__name__)
@@ -183,11 +175,9 @@ def _resolve_moe_input_pad_multiple(
     GptOssDecoderLayer for the safety preconditions."""
     if quant_config is None:
         return 0
-    from sglang.srt.environ import envs
-
     if not envs.SGLANG_AITER_FUSE_RMSNORM_PAD.get():
         return 0
-    if not (_is_hip and envs.SGLANG_USE_AITER.get()):
+    if not use_aiter():
         return 0
     # Only the MXFP4 path needs the 256-multiple pad on hidden_size; other
     # quant methods (or unquantized bf16) consume the unpadded layernorm
@@ -213,6 +203,7 @@ class GptOssSparseMoeBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer_id = layer_id
         self.hidden_size = config.hidden_size
         self.activation = config.hidden_act
@@ -252,6 +243,18 @@ class GptOssSparseMoeBlock(nn.Module):
             prefix=add_prefix("experts", prefix),
             **extra_kwargs,
         )
+        scheme = getattr(self.experts, "scheme", None)
+        if (
+            envs.SGLANG_GFX1250_W4A8_BYPASS_TOPK.get()
+            and is_gfx1250_supported()
+            and getattr(scheme, "routes_from_router_logits", False)
+            and get_moe_a2a_backend().is_none()
+            and get_exec().moe.expert_distribution_recorder_mode is None
+            and not get_exec().features.enable_return_routed_experts
+        ):
+            # The experts route from the raw router logits themselves; a STANDARD
+            # TopK would compute top-k ids and weights that nothing reads.
+            self.topk.topk_config.output_format = TopKOutputFormat.BYPASSED
         self.topk.bind_runner_backend(self.experts.runner_backend)
 
         self.router = TinyGemmLinear(
@@ -271,7 +274,7 @@ class GptOssSparseMoeBlock(nn.Module):
         if get_parallel().dwdp_size > 1:
             return self.forward_dwdp(hidden_states)
 
-        if not get_moe_a2a_backend().is_deepep():
+        if not self.moe_a2a_backend.is_deepep():
             return self.forward_normal(hidden_states)
         else:
             raise NotImplementedError("forward_deepep branch not implemented yet")
@@ -459,6 +462,7 @@ class GptOssAttention(nn.Module):
             layer_id=layer_id,
             prefix=add_prefix("attn", prefix),
             sliding_window_size=(sliding_window_size if use_sliding_window else -1),
+            rotary_emb=self.rotary_emb,
         )
         self.layer_id = layer_id
 
@@ -472,33 +476,15 @@ class GptOssAttention(nn.Module):
             return hidden_states, forward_batch, None
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-
-        extra_args = {}
-        if not _is_npu:
-            extra_args = {
-                "fused_set_kv_buffer_arg": (
-                    create_fused_set_kv_buffer_arg(
-                        value=v,
-                        layer=self.attn,
-                        forward_batch=forward_batch,
-                    )
-                    if enable_fused_set_kv_buffer(forward_batch)
-                    else None
-                ),
-            }
-        q, k = self.rotary_emb(positions, q, k, **extra_args)
-        inner_state = q, k, v, forward_batch
+        inner_state = q, k, v, forward_batch, positions
         return None, forward_batch, inner_state
 
     def forward_core(self, intermediate_state):
-        hidden_states, forward_batch, inner_state = intermediate_state
+        hidden_states, _, inner_state = intermediate_state
         if inner_state is None:
             return hidden_states
-        attn_output = self.attn(
-            *inner_state,
-            sinks=self.sinks,
-            save_kv_cache=not enable_fused_set_kv_buffer(forward_batch),
-        )
+        q, k, v, fb, positions = inner_state
+        attn_output = self.attn(q, k, v, fb, positions=positions, sinks=self.sinks)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -1004,6 +990,9 @@ class GptOssForCausalLM(nn.Module):
             moe_tp_rank_end = min(
                 (moe_tp_rank + 1) * per_rank_intermediate_size,
                 original_intermediate_size,
+            )
+            experts.loaded_intermediate_size = max(
+                0, moe_tp_rank_end - moe_tp_rank_start
             )
 
             moe_ep_rank_start = moe_ep_rank * moe_num_local_experts

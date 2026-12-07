@@ -21,7 +21,7 @@ parser from chat templates and tokenizer vocabularies.
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Dict, Optional, Tuple
 
 import jinja2
@@ -29,8 +29,9 @@ import jinja2.ext
 import jinja2.nodes
 import jinja2.sandbox
 
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.muse_spark_hook import muse_spark_chat_template_default
-from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,9 @@ class ReasoningToggleConfig:
     default_enabled: Optional[bool] = None
     special_case: Optional[str] = None
     effort_kwarg: Optional[str] = None
+    default_effort: Optional[str] = None
+    # Whether the template also applies default_effort to an explicit None.
+    default_effort_covers_null: bool = False
 
     @property
     def always_on(self) -> bool:
@@ -88,6 +92,78 @@ class _GenerationTagExtension(jinja2.ext.Extension):
         return jinja2.nodes.Scope(body).set_lineno(lineno)
 
 
+def _parse_template(template: str) -> Optional[jinja2.nodes.Template]:
+    try:
+        env = jinja2.Environment(
+            extensions=[jinja2.ext.loopcontrols, _GenerationTagExtension]
+        )
+        return env.parse(template)
+    except Exception:
+        # Malformed or pathologically nested templates must not abort startup.
+        return None
+
+
+def _unset_guard_covers_none(test: jinja2.nodes.Node, param: str) -> Optional[bool]:
+    """For ``param is not defined [or param is none]`` in either order, whether
+    the ``is none`` term is present; None for any other test."""
+    terms = [test.left, test.right] if isinstance(test, jinja2.nodes.Or) else [test]
+    undefined = [
+        isinstance(t, jinja2.nodes.Not)
+        and isinstance(t.node, jinja2.nodes.Test)
+        and t.node.name == "defined"
+        and isinstance(t.node.node, jinja2.nodes.Name)
+        and t.node.node.name == param
+        for t in terms
+    ]
+    is_none = [
+        isinstance(t, jinja2.nodes.Test)
+        and t.name == "none"
+        and isinstance(t.node, jinja2.nodes.Name)
+        and t.node.name == param
+        for t in terms
+    ]
+    if not any(undefined) or not all(u or n for u, n in zip(undefined, is_none)):
+        return None
+    return any(is_none)
+
+
+def _template_omission_default(template: str, param: str) -> Optional[Tuple[str, bool]]:
+    """The constant a top-level ``{% if param is not defined %}{% set param =
+    '…' %}{% endif %}`` assigns, if nothing else binds ``param`` or reads it
+    earlier; only then does passing that value render the same as omitting it.
+    The flag says whether the guard also assigns it over an explicit None."""
+    tree = _parse_template(template)
+    if tree is None:
+        return None
+    bindings = [
+        node
+        for node in tree.find_all(jinja2.nodes.Name)
+        if node.name == param and node.ctx in ("store", "param")
+    ]
+    if len(bindings) != 1:
+        return None
+    for node in tree.body:
+        covers_none = (
+            _unset_guard_covers_none(node.test, param)
+            if isinstance(node, jinja2.nodes.If)
+            else None
+        )
+        if (
+            covers_none is not None
+            and not node.elif_
+            and not node.else_
+            and len(node.body) == 1
+            and isinstance(node.body[0], jinja2.nodes.Assign)
+            and node.body[0].target is bindings[0]
+            and isinstance(node.body[0].node, jinja2.nodes.Const)
+            and isinstance(node.body[0].node.value, str)
+        ):
+            return node.body[0].node.value, covers_none
+        if any(name.name == param for name in node.find_all(jinja2.nodes.Name)):
+            return None
+    return None
+
+
 def _has_toggle_default_assignment(
     ctx: TemplateDetectionContext, param: str, default: bool
 ) -> bool:
@@ -103,17 +179,8 @@ def _has_toggle_default_assignment(
     default-off toggle; only ``default(true, true)`` collapses the toggle
     (an explicit False is replaced by True) and is not matched.
     """
-    try:
-        env = jinja2.Environment(
-            extensions=[jinja2.ext.loopcontrols, _GenerationTagExtension]
-        )
-        tree = env.parse(ctx.template)
-    except jinja2.TemplateError:
-        return False
-    except Exception:
-        # e.g. RecursionError on a pathologically nested template; detection
-        # must never take down server startup (mirrors
-        # detect_inline_system_support).
+    tree = _parse_template(ctx.template)
+    if tree is None:
         return False
     for node in tree.find_all(jinja2.nodes.Filter):
         if node.name not in ("default", "d") or node.dyn_args or node.dyn_kwargs:
@@ -306,6 +373,10 @@ def _is_mistral(ctx):
     )
 
 
+def _is_beam(ctx):
+    return ctx.has_text("<|channel|>") and ctx.has_text("<rfl:parameter")
+
+
 def _is_gpt_oss(ctx):
     return ctx.has_text("<|channel|>")
 
@@ -470,9 +541,7 @@ def _is_minicpm5(ctx):
 
 
 def _is_lfm2(ctx):
-    return (
-        ctx.has_text("<|tool_call_start|>") or ctx.has_vocab("<|tool_call_start|>")
-    ) and (ctx.has_text("<|tool_call_end|>") or ctx.has_vocab("<|tool_call_end|>"))
+    return ctx.has_text("<|tool_call_start|>") and ctx.has_text("<|tool_call_end|>")
 
 
 def _is_step3p5(ctx):
@@ -480,6 +549,14 @@ def _is_step3p5(ctx):
         ctx.has_text("reasoning_effort")
         and ctx.has_text("Reasoning: ")
         and _is_qwen3_coder(ctx)
+    )
+
+
+def _is_step5(ctx):
+    return (
+        _is_step3p5(ctx)
+        and ctx.has_text("preserve_thinking")
+        and ctx.has_pattern(r"\{%-?\s*generation\s*-?%\}")
     )
 
 
@@ -543,6 +620,7 @@ REASONING_PARSER_RULES = (
     DetectionRule(name="kimi", value="kimi", predicate=_is_kimi),
     DetectionRule(name="interns1", value="interns1", predicate=_is_interns1),
     DetectionRule(name="mistral", value="mistral", predicate=_is_mistral),
+    DetectionRule(name="beam", value="beam", predicate=_is_beam),
     DetectionRule(name="gpt_oss", value="gpt-oss", predicate=_is_gpt_oss),
     DetectionRule(name="kimi_k2", value="kimi_k2", predicate=_is_kimi_k2),
     DetectionRule(
@@ -557,6 +635,7 @@ REASONING_PARSER_RULES = (
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(name="minimax_m3", value="minimax-m3", predicate=_is_minimax_m3),
     DetectionRule(name="minimax", value="minimax", predicate=_is_minimax),
+    DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
     DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
@@ -587,6 +666,7 @@ TOOL_CALL_PARSER_RULES = (
     DetectionRule(name="k2_horizon", value="k2_horizon", predicate=_is_k2_v3),
     DetectionRule(name="apertus2509", value="apertus2509", predicate=_is_apertus2509),
     DetectionRule(name="gemma4", value="gemma4", predicate=_is_gemma4),
+    DetectionRule(name="beam", value="beam", predicate=_is_beam),
     DetectionRule(name="gpt_oss", value="gpt-oss", predicate=_is_gpt_oss),
     DetectionRule(name="kimi_k2", value="kimi_k2", predicate=_is_kimi_k2),
     DetectionRule(name="minimax_m3", value="minimax-m3", predicate=_is_minimax_m3),
@@ -599,17 +679,21 @@ TOOL_CALL_PARSER_RULES = (
     DetectionRule(name="deepseek_v31", value="deepseekv31", predicate=_is_deepseek_v31),
     DetectionRule(name="lfm2", value="lfm2", predicate=_is_lfm2),
     DetectionRule(name="glm47", value="glm47", predicate=_is_glm47),
-    DetectionRule(name="glm45", value="glm45", predicate=_is_glm_family),
+    DetectionRule(name="glm45", value="glm", predicate=_is_glm_family),
     DetectionRule(name="minicpm5", value="minicpm5", predicate=_is_minicpm5),
     DetectionRule(name="hunyuan", value="hunyuan", predicate=_is_hunyuan),
     DetectionRule(name="poolside_v1", value="poolside_v1", predicate=_is_poolside_v1),
+    DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
     DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
-    DetectionRule(
-        name="xml_kv_tool_call", value="glm45", predicate=_is_xml_kv_tool_call
-    ),
+    DetectionRule(name="xml_kv_tool_call", value="glm", predicate=_is_xml_kv_tool_call),
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
+    DetectionRule(
+        name="granite_toolcall_parser",
+        value="granite_toolcall_parser",
+        predicate=lambda ctx: _is_granite_thinking_parser(ctx) and _is_qwen3_coder(ctx),
+    ),
     DetectionRule(name="qwen3_coder", value="qwen3_coder", predicate=_is_qwen3_coder),
     DetectionRule(name="qwen", value="qwen", predicate=_is_qwen3),
     DetectionRule(name="deepseek_v3", value="deepseekv3", predicate=_is_deepseek_v3),
@@ -683,7 +767,16 @@ def detect_reasoning_pattern(
     )
     for rule in REASONING_MODE_RULES:
         if rule.predicate(ctx):
-            return rule.value.always_on, rule.value
+            config = rule.value
+            if config.special_case == "mistral":
+                omission = _template_omission_default(template, "reasoning_effort")
+                if omission is not None:
+                    config = replace(
+                        config,
+                        default_effort=omission[0],
+                        default_effort_covers_null=omission[1],
+                    )
+            return config.always_on, config
 
     return False, None
 
@@ -794,6 +887,33 @@ def _log_undetected_parser(attr: str, label: str) -> None:
     )
 
 
+_MISTRAL_COMMON_PARSERS = (
+    ("reasoning_parser", "reasoning parser", ("[THINK]", "[/THINK]")),
+    ("tool_call_parser", "tool-call parser", ("[TOOL_CALLS]",)),
+)
+
+
+def _mistral_common_auto_parsers(
+    tokenizer, needs: Tuple[str, ...]
+) -> Dict[str, Optional[str]]:
+    """The mistral parsers for the control tokens a mistral-common tokenizer defines."""
+    vocab = tokenizer.get_vocab()
+    resolved: Dict[str, Optional[str]] = {}
+    for attr, label, tokens in _MISTRAL_COMMON_PARSERS:
+        if attr not in needs:
+            continue
+        if all(token in vocab for token in tokens):
+            resolved[attr] = "mistral"
+            logger.info(
+                f"Auto-detected --{attr.replace('_', '-')} as 'mistral' from "
+                "the mistral-common tokenizer's control tokens"
+            )
+        else:
+            _log_undetected_parser(attr, label)
+            resolved[attr] = None
+    return resolved
+
+
 def _declare_python_template_parsers(server_args, template, needs) -> None:
     """Resolve the ``auto`` parsers to the ones a Python chat template declares."""
     detected = {attr: getattr(template, attr) for attr in needs}
@@ -806,10 +926,7 @@ def _declare_python_template_parsers(server_args, template, needs) -> None:
 
 
 def _checkpoint_python_chat_template(server_args, template):
-    """The Python chat template replacing the checkpoint's ``template``, if any.
-
-    Mirrors TemplateManager's selection when ``--chat-template`` is not set.
-    """
+    """Resolve templates whose automatic parsers need config-aware matching."""
     from sglang.srt.parser.python_chat_template import (
         may_replace_jinja_template,
         resolve_python_chat_template,
@@ -820,7 +937,7 @@ def _checkpoint_python_chat_template(server_args, template):
 
     cfg = resolving_view(server_args)
     try:
-        from sglang.srt.utils.hf_transformers_utils import get_config
+        from sglang.srt.hf_transformers import get_config
 
         config = get_config(
             cfg.model_path,
@@ -839,7 +956,7 @@ def _checkpoint_python_chat_template(server_args, template):
 def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str, str]:
     """The parsers the model architecture implies, for the fields still on auto."""
     from sglang.srt.entrypoints.openai.chat_encoding import is_deepseek_v41_arch
-    from sglang.srt.utils.hf_transformers_utils import get_config
+    from sglang.srt.hf_transformers import get_config
 
     cfg = resolving_view(server_args)
     config = get_config(
@@ -854,6 +971,8 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
 
     if "KimiK3" in arch or model_type == "kimi_k3":
         reasoning_parser, tool_call_parser = "kimi_k3", "kimi_k3"
+    elif "Ernie5_5" in arch or model_type == "ernie5_5_moe":
+        reasoning_parser, tool_call_parser = "ernie55", "ernie55"
     elif arch == "IQuestQ1ForCausalLM":
         reasoning_parser, tool_call_parser = "iquest_q1", "iquest_q1"
     elif arch in (
@@ -892,12 +1011,12 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
 
 
 def _architecture_parser_defaults(server_args) -> Dict[str, str]:
-    """Parser defaults implied by an architecture when the caller omitted them."""
+    """Parser settings implied by an architecture for omitted or auto fields."""
     cfg = resolving_view(server_args)
     missing = tuple(
         attr
         for attr in ("reasoning_parser", "tool_call_parser")
-        if getattr(cfg, attr) is None
+        if getattr(cfg, attr) in (None, "auto")
     )
     if not missing:
         return {}
@@ -908,10 +1027,14 @@ def _architecture_parser_defaults(server_args) -> Dict[str, str]:
     config = model_config.hf_config
     architectures = getattr(config, "architectures", None) or []
     arch = architectures[0] if architectures else ""
-    if arch != "MuseSparkForConditionalGeneration":
+    if arch == "MuseSparkForConditionalGeneration":
+        parser, unresolved = "muse", None
+    elif arch in ("GigaChat4ForCausalLM", "GigaChat4ForCausalLMNextN"):
+        parser, unresolved = "gigachat4", "auto"
+    else:
         return {}
 
-    defaults = {attr: "muse" for attr in missing}
+    defaults = {attr: parser for attr in missing if getattr(cfg, attr) == unresolved}
     for attr, value in defaults.items():
         logger.info(
             "Defaulting --%s to '%s' for model architecture '%s'",
@@ -968,7 +1091,8 @@ def resolve_auto_parsers(server_args) -> None:
             _declare_python_template_parsers(server_args, python_template, needs)
             return
 
-    from sglang.srt.utils.hf_transformers_utils import get_tokenizer
+    from sglang.srt.hf_transformers import get_tokenizer
+    from sglang.srt.hf_transformers.mistral_utils import is_mistral_common_tokenizer
 
     try:
         explicit_jinja_template = _load_explicit_jinja_template(chat_template_arg)
@@ -990,6 +1114,16 @@ def resolve_auto_parsers(server_args) -> None:
         )
     except Exception as e:
         logger.warning(f"Failed to load tokenizer for auto-detection: {e}")
+
+    # A mistral-common tokenizer renders chats without Jinja; its chat_template
+    # is a placeholder that no template rule can match.
+    if chat_template_arg is None and is_mistral_common_tokenizer(tokenizer):
+        declare_resolution(
+            server_args,
+            "template-detection",
+            **_mistral_common_auto_parsers(tokenizer, needs),
+        )
+        return
 
     template = explicit_jinja_template
     if template is None and tokenizer is not None:
