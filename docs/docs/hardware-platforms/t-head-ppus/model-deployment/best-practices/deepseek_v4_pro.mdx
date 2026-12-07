@@ -1,0 +1,418 @@
+---
+title: "DeepSeek-V4-Pro-0813"
+metatags:
+  description: "Best Practice for DeepSeek-V4-Pro-0813 on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for DeepSeek-V4-Pro-0813 on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [DeepSeek-V4-Pro-0813 Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_pro).
+
+All commands and performance data on this page are extracted from the T-Head official best practices and are measured with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). ZhenWu M890 (2-node PP2×CP8×EP8 prefill / 4-node EP32 decode) and ZhenWu 810E (2-node INT8).
+</Note>
+
+### Recommended Server Configuration
+
+See the hardware and parallelism combinations in each section below — they differ per model.
+
+### Model weights
+
+| Weights | Link |
+| --- | --- |
+| DeepSeek-V4-Pro-0813 INT8 | [Link](https://www.modelscope.cn/models/T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken) |
+| DeepSeek-V4-Pro-0813 MXFP4 | [Link](https://www.modelscope.cn/models/T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+
+## Optimal Configuration
+
+
+## 1. 模型权重
+
+|  | int8 | mxf4 + fp8 |
+| :---: | :---: | :---: |
+| DeepSeek-V4-Pro-0813 | [DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken](https://www.modelscope.cn/models/T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken) | [DeepSeek-V4-Pro-0813-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://www.modelscope.cn/models/T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+
+---
+
+## 2. 真武 M890 运行环境
+
+### 2.1 SGLang v0.5.23 运行步骤
+
+| 硬件配置 | 真武 M890 ICN64 |
+| --- | --- |
+| 镜像 | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
+
+```shell
+# 进到容器(示例命令如下)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+pip install '更新whl包' --force --no-deps
+
+pip install z3-solver==4.13.0
+```
+
+#### 2.1.1 DeepSeek-V4-Pro-0813 运行步骤
+
+##### 2.1.1.1 非 P/D 分离 - Prefill 性能测试
+
+###### 2.1.1.1.1 server 命令
+
+```shell
+# Prefill（2 机，PP2 × CP8 × EP8）
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+# Prefill 2机 PP2 × CP8 × EP8 - Node0
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
+    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
+    --disable-shared-experts-fusion --max-running-requests 64 \
+    --disable-overlap-schedule \
+    --tp-size 8 --pp-size 2 --ep-size 8 --mem-fraction-static 0.9 \
+    --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
+    --kv-cache-dtype fp8_e4m3 --chunked-prefill-size 9984
+
+# Prefill 2机 PP2 × CP8 × EP8 - Node1
+--node-rank 1 其它参数和Node0一致
+
+```
+
+###### 2.1.1.1.2 client 命令
+
+```shell
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=16000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=64000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=100000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+```
+
+###### 2.1.1.1.3 参考性能
+
+平台实测（SGLang 0.5.23，MXFP4-FP8，2 节点 16 卡，吞吐为单卡值）：
+
+| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| PP2 CP8 EP8 | 2-8 | 4000 / 1 | 1 | 298.98 | — | 833.02 | 0.21 |
+| PP2 CP8 EP8 | 2-8 | 16000 / 1 | 1 | 801.57 | — | 1244.08 | 0.08 |
+| PP2 CP8 EP8 | 2-8 | 64000 / 1 | 1 | 2564.53 | — | 1558.96 | 0.02 |
+| PP2 CP8 EP8 | 2-8 | 100000 / 1 | 1 | 4013.82 | — | 1556.59 | 0.02 |
+
+##### 2.1.1.2 非 P/D 分离 Decode 性能测试
+
+###### 2.1.1.2.1 server 命令
+
+```shell
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+#EP测试配置
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 4 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --tp-size 32 \
+    --mem-fraction-static 0.7 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --enable-deepseek-v4-fp4-indexer --page-size 64 --speculative-algorithm DSPARK \
+    --speculative-attention-mode decode --speculative-dspark-block-size 5 \
+    --disable-custom-all-reduce --disable-shared-experts-fusion --log-level info --enable-metrics \
+    --stream-interval 128 --cuda-graph-max-bs-decode 64 --chunked-prefill-size 8192 \
+    --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer --reasoning-parser deepseek-v4 \
+    --tool-call-parser deepseekv4 --moe-a2a-backend deepep --deepep-mode low_latency \
+    --moe-dense-tp-size 1 --enable-dp-lm-head --attn-dp-size 32 \
+    --decode-log-interval 1
+
+# Decode 4机 EP32 - Node1
+--node-rank 1 其它参数和Node0一致
+
+# Decode 4机 EP32 - Node2
+--node-rank 2 其它参数和Node0一致
+
+# Decode 4机 EP32 - Node3
+--node-rank 3 其它参数和Node0一致
+
+#TP测试配置
+#2机TP16 - Node0
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --tp-size 16 \
+    --mem-fraction-static 0.8 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --enable-deepseek-v4-fp4-indexer --page-size 64 --speculative-algorithm DSPARK \
+    --speculative-attention-mode decode --speculative-dspark-block-size 5 \
+    --disable-custom-all-reduce --disable-shared-experts-fusion --log-level info --enable-metrics \
+    --stream-interval 128 --cuda-graph-max-bs-decode 512 --chunked-prefill-size 8192 \
+    --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer --reasoning-parser deepseek-v4 \
+    --tool-call-parser deepseekv4 --decode-log-interval 1
+
+#2机TP16 - Node1
+--node-rank 1 其它参数和Node0一致
+```
+###### 2.1.1.2.2 client 命令
+
+```shell
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 320 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 320 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+```
+
+###### 2.1.1.2.3 参考性能
+
+平台实测（SGLang 0.5.23，MXFP4-FP8，EP32 4 节点 32 卡 / TP16 2 节点 16 卡，吞吐为单卡值）：
+
+| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| EP32 TP1 DP32 | 4-8 | 4000 / 1500 | 64 | 2284.01 | 42.45 | 164.96 | 44.99 |
+| EP32 TP1 DP32 | 4-8 | 16 / 1000 | 64 | 224.37 | 16.25 | 117.68 | 115.83 |
+| TP16 | 2-8 | 4000 / 1500 | 32 | 1304.92 | 18.38 | 374.43 | 102.12 |
+| TP16 | 2-8 | 16 / 1000 | 32 | 230.04 | 16.56 | 116.19 | 114.36 |
+
+##### 2.1.1.3 P/D 分离 - E2E 性能测试
+
+Prefill 使用 node0、node1，Decode 使用 node2、node3；两侧使用相同的 DSpark block size 与 KV layout。若权重既未内置 DSpark draft，也没有可自动发现的 draft 子目录，需在两侧指定 `--speculative-draft-model-path`。
+
+###### 2.1.1.3.1 server 命令
+
+```shell
+# Prefill Node（2 机，PP2 × CP8 × EP8 + DSpark）
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+#请根据机型上实际的RDMA网卡数量增删mlx5_bond数目
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+# Prefill 2机 PP2 × CP8 × EP8 - Node0
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --dist-init-addr node0:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
+    --speculative-algorithm DSPARK --disable-shared-experts-fusion \
+    --speculative-attention-mode decode --speculative-dspark-block-size 5 --max-running-requests 64 \
+    --disable-overlap-schedule --disaggregation-mode prefill \
+    --tp-size 8 --pp-size 2 --ep-size 8 --mem-fraction-static 0.9 \
+    --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
+    --kv-cache-dtype fp8_e4m3 --chunked-prefill-size 9984
+
+# Prefill 2机 PP2 × CP8 × EP8 - Node1
+--node-rank 1 其它参数和Node0一致
+
+# Decode 2机 TP16 - Node0
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+#请根据机型上实际的RDMA网卡数量增删mlx5_bond数目
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 40000 --dist-init-addr node2:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
+    --speculative-algorithm DSPARK --speculative-attention-mode decode \
+    --speculative-dspark-block-size 5 --disable-shared-experts-fusion --disaggregation-mode decode \
+    --tp-size 16 --mem-fraction-static 0.7 --stream-interval 128 --cuda-graph-max-bs-decode 64 \
+    --chunked-prefill-size 8192 --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer \
+    --reasoning-parser deepseek-v4 --tool-call-parser deepseekv4 --moe-a2a-backend deepep \
+    --deepep-mode low_latency --moe-dense-tp-size 1 --enable-dp-lm-head --attn-dp-size 16 --decode-log-interval 1
+
+# Decode 2机 TP16 - Node1
+--node-rank 1 其它参数和Node0一致
+
+ #router
+python -m sglang_router.launch_router --pd-disaggregation --host 0.0.0.0 \
+--mini-lb --port 12345 --prefill http://node0:30000 --decode http://node2:40000
+```
+
+###### 2.1.1.3.2 client 命令
+
+```shell
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=8000 --random-output-len=1000 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=64000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+```
+###### 2.1.1.3.3 参考性能
+
+平台实测（SGLang 0.5.23，MXFP4-FP8，4 节点 32 卡（1P1D），吞吐为单卡值）：
+
+| Prefill 并行 | Decode 并行 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| PP2 CP8 EP8 | EP16 TP1 DP16 | 4-8 | 4000 / 1500 | 64 | 1468.49 | 12.52 | 524.50 | 143.05 |
+| PP2 CP8 EP8 | EP16 TP1 DP16 | 4-8 | 8000 / 1000 | 64 | 6760.82 | 11.09 | 968.15 | 107.57 |
+| PP2 CP8 EP8 | EP16 TP1 DP16 | 4-8 | 64000 / 1500 | 64 | 125827.41 | 8.55 | 899.33 | 20.60 |
+
+#### 2.1.2 v0.5.23 参数校验
+
+校验源码：`thead/sglang-for-sail`，分支 `release/v0.5.23`，提交 `d9e1212901dbf22f8f4a238220ab281df0b99750`；`python/pyproject.toml` 声明版本 `0.5.23`。以下为参数注册、取值和相关兼容逻辑的静态校验，未在 M890 上运行或测量性能；镜像及配套依赖需使用实际发布的 PPU 构建。
+
+| v0.5.21 写法 | v0.5.23 状态及本节处理 |
+| --- | --- |
+| `--dp-size N --enable-dp-attention` | 兼容但已弃用，改为 `--attn-dp-size N`。`--dp-size` 现在表示模型副本数。 |
+| `python3 -m sglang.bench_serving` | 兼容入口已弃用，改为 `python3 -m sglang.benchmark.serving`。 |
+| `--disable-overlap-schedule` | 保留；PP2 时源码自动关闭 overlap，PP 兼容性检查也要求关闭。 |
+| `--speculative-algorithm DSPARK` | 保留；PP + DSpark 仅允许 P/D 分离的 Prefill，独立 Prefill 不开启。 |
+| `--speculative-dspark-block-size 5` | 保留；5 个 draft token 对应 6 个 token 的 verify window；P/D 两侧保持一致。 |
+| `--mamba-radix-cache-strategy no_buffer` | 参数及取值仍存在，沿用原 case 设置；实际生效情况取决于模型缓存路径。 |
+| 压测端口及 P/D 地址 | 客户端统一为服务或 router 的 `12345` 端口；Decode 使用 node2，避免与双机 Prefill 的 node1 冲突。 |
+
+下表逐项列出新章节使用的参数及源码注册位置，路径相对于 `sglang-for-sail` 根目录。
+
+##### 2.1.2.1 Server 参数
+
+| 参数 | 状态 | 源码注册位置 |
+| --- | --- | --- |
+| `--attn-cp-size` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:104` |
+| `--attn-dp-size` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:81` |
+| `--chunked-prefill-size` | 存在 | `python/sglang/srt/arg_groups/fields/schedule.py:52` |
+| `--cp-strategy` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:157` |
+| `--cuda-graph-max-bs-decode` | 存在 | `python/sglang/srt/arg_groups/fields/exec_.py:634` |
+| `--decode-log-interval` | 存在 | `python/sglang/srt/arg_groups/fields/observability.py:136` |
+| `--deepep-mode` | 存在 | `python/sglang/srt/arg_groups/fields/exec_.py:903` |
+| `--disable-custom-all-reduce` | 存在 | `python/sglang/srt/arg_groups/fields/exec_.py:730` |
+| `--disable-overlap-schedule` | 存在 | `python/sglang/srt/arg_groups/fields/schedule.py:193` |
+| `--disable-radix-cache` | 存在 | `python/sglang/srt/arg_groups/fields/memory.py:64` |
+| `--disable-shared-experts-fusion` | 存在 | `python/sglang/srt/arg_groups/fields/exec_.py:994` |
+| `--disaggregation-ib-device` | 存在 | `python/sglang/srt/arg_groups/fields/disagg.py:84` |
+| `--disaggregation-mode` | 存在 | `python/sglang/srt/arg_groups/fields/disagg.py:55` |
+| `--dist-init-addr` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:32` |
+| `--dist-timeout` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:29` |
+| `--enable-cache-report` | 存在 | `python/sglang/srt/arg_groups/fields/serving.py:196` |
+| `--enable-deepseek-v4-fp4-indexer` | 存在 | `python/sglang/srt/arg_groups/fields/exec_.py:439` |
+| `--enable-dp-lm-head` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:199` |
+| `--enable-metrics` | 存在 | `python/sglang/srt/arg_groups/fields/observability.py:70` |
+| `--enable-prefill-cp` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:153` |
+| `--ep-size` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:281` |
+| `--host` | 存在 | `python/sglang/srt/arg_groups/fields/serving.py:65` |
+| `--kv-cache-dtype` | 存在 | `python/sglang/srt/arg_groups/fields/model.py:197` |
+| `--log-level` | 存在 | `python/sglang/srt/arg_groups/fields/observability.py:31` |
+| `--mamba-radix-cache-strategy` | 存在 | `python/sglang/srt/arg_groups/fields/exec_.py:517` |
+| `--max-running-requests` | 存在 | `python/sglang/srt/arg_groups/fields/schedule.py:31` |
+| `--mem-fraction-static` | 存在 | `python/sglang/srt/arg_groups/fields/schedule.py:27` |
+| `--model-path` | 存在 | `python/sglang/srt/arg_groups/fields/model.py:51` |
+| `--moe-a2a-backend` | 存在 | `python/sglang/srt/arg_groups/fields/exec_.py:841` |
+| `--moe-dense-tp-size` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:289` |
+| `--nnodes` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:43` |
+| `--node-rank` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:44` |
+| `--page-size` | 存在 | `python/sglang/srt/arg_groups/fields/schedule.py:143` |
+| `--port` | 存在 | `python/sglang/srt/arg_groups/fields/serving.py:66` |
+| `--pp-size` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:59` |
+| `--reasoning-parser` | 存在 | `python/sglang/srt/server_args.py:368` |
+| `--speculative-algorithm` | 存在 | `python/sglang/srt/arg_groups/fields/spec.py:31` |
+| `--speculative-attention-mode` | 存在 | `python/sglang/srt/arg_groups/fields/spec.py:129` |
+| `--speculative-draft-model-path` | 存在 | `python/sglang/srt/arg_groups/fields/spec.py:36` |
+| `--speculative-dspark-block-size` | 存在 | `python/sglang/srt/arg_groups/fields/spec.py:78` |
+| `--stream-interval` | 存在 | `python/sglang/srt/arg_groups/fields/serving.py:262` |
+| `--tool-call-parser` | 存在 | `python/sglang/srt/server_args.py:378` |
+| `--tp-size` | 存在 | `python/sglang/srt/arg_groups/fields/parallel.py:45` |
+| `--trust-remote-code` | 存在 | `python/sglang/srt/arg_groups/fields/model.py:106` |
+| `--watchdog-timeout` | 存在 | `python/sglang/srt/arg_groups/fields/device.py:66` |
+
+##### 2.1.2.2 压测参数
+
+| 参数 | 状态 | 源码注册位置 |
+| --- | --- | --- |
+| `--dataset-name` | 存在 | `python/sglang/benchmark/serving.py:2351` |
+| `--dataset-path` | 存在 | `python/sglang/benchmark/serving.py:2371` |
+| `--host` | 存在 | `python/sglang/benchmark/serving.py:2337` |
+| `--max-concurrency` | 存在 | `python/sglang/benchmark/serving.py:2501` |
+| `--num-prompts` | 存在 | `python/sglang/benchmark/serving.py:2417` |
+| `--port` | 存在 | `python/sglang/benchmark/serving.py:2340` |
+| `--random-input-len` | 存在 | `python/sglang/benchmark/serving.py:2435` |
+| `--random-output-len` | 存在 | `python/sglang/benchmark/serving.py:2441` |
+| `--random-range-ratio` | 存在 | `python/sglang/benchmark/serving.py:2447` |
+
+##### 2.1.2.3 Router 参数
+
+| 参数 | 状态 | 源码注册位置 |
+| --- | --- | --- |
+| `--decode` | 存在 | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:395` |
+| `--host` | 存在 | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:262` |
+| `--mini-lb` | 存在 | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:372` |
+| `--pd-disaggregation` | 存在 | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:382` |
+| `--port` | 存在 | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:268` |
+| `--prefill` | 存在 | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:387` |
+
+##### 2.1.2.4 环境变量
+
+| 环境变量 | 校验结果 |
+| --- | --- |
+| `SGLANG_DG_CACHE_DIR` | 存在，定义于 `python/sglang/srt/environ.py`。 |
+| `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` | 存在，定义于 `python/sglang/srt/environ.py`。 |
+| `SGLANG_OPT_FLASHMLA_SPARSE_PREFILL` | 存在，定义于 `python/sglang/srt/environ.py`，默认开启。 |
+| `SGLANG_SAIL_DEEPEP_RECV_HOOK` | 存在，定义于 `python/sglang/srt/environ.py`。 |
+| `SGLANG_WARMUP_TIMEOUT` | 存在，定义于 `python/sglang/srt/environ.py`。 |
+| `DG_JIT_CACHE_DIR` | `python/sglang/srt/layers/deep_gemm_wrapper/compile_utils.py` 根据 `SGLANG_DG_CACHE_DIR` 设置。 |
+| `DG_CACHE_DIR` | `python/sglang/srt/layers/deep_gemm_tuner/utils.py` 读取。 |
+| `NCCL_CUMEM_ENABLE` | SGLang 仍设置此变量，具体行为由配套 NCCL/PPU 通信库实现。 |
+| `DG_USE_MOE_DYNAMIC_TILE` | 仓库 PPU 测试仍使用；本仓库未找到读取实现，沿用配套算子库设置，需在 PPU 构建中核实。 |
+| `HGGC_EMBEDDED_COPY_THRESHOLD` | 本仓库未找到定义或读取实现，沿用原 case 的外部依赖设置，需在 PPU 构建中核实。 |
+
+PP 约束见 `python/sglang/srt/arg_groups/overrides.py` 的 `_pipeline_parallel_overlap_disable` 和 `validation_hook.py` 的 `check_pipeline_parallel_compat`；旧 DP 参数转换见 `parallel_hook.py` 的 `handle_deprecated_dp_attention`；DSpark 的 PP 限制、draft 自动发现和 block size 转换见 `speculative_hook.py` 的 `_handle_dspark`。
+

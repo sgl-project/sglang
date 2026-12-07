@@ -1,0 +1,500 @@
+---
+title: "Kimi-K3"
+metatags:
+  description: "Best Practice for Kimi-K3 on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for Kimi-K3 on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [Kimi-K3 Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/kimi_k3).
+</Note>
+
+### Recommended Server Configuration
+
+| Hardware | Quantization | Framework | Configuration |
+| --- | --- | --- | --- |
+| ZhenWu M890 (144G) | MXFP4 | SGLang | TP16-EP16 (2 nodes, 16 cards), short-sequence prefill |
+| ZhenWu M890 (144G) | MXFP4 | SGLang | TP4-PP4 (2 nodes, 16 cards), long-sequence prefill |
+| ZhenWu M890 (144G) | MXFP4 | SGLang | TP32-DP4-EP32 (4 nodes, 32 cards), decode (± DSpark) |
+| ZhenWu M890 (144G) | MXFP4 | SGLang | 1P1D PD disaggregation (P TP16-PP1 + D TP32-DP4-EP32 + DSpark) |
+| ZhenWu 810E (96G) | INT4-W4A16 | SGLang | TP8-PP4 (2 nodes, 16 cards), prefill / decode |
+
+## Optimal Configuration
+
+Common environment variables for the M890 MXFP4-W4A16 configurations below:
+
+```bash Command
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+# mxfp4-w4a16 additional settings
+export DG_USE_MOE_DYNAMIC_TILE=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA=1
+export SGLANG_WARMUP_TIMEOUT=3600
+```
+
+### ZhenWu M890
+
+#### Kimi-K3 MXFP4 · Prefill · TP16-EP16 (2 nodes, 16 cards)
+
+**Model**: Kimi-K3 (official weights)
+
+**Hardware**: ZhenWu M890
+
+**Cards**: 16 (2 nodes, 8 cards per node)
+
+**Deploy Mode**: PD Mixed (prefill case, short sequence)
+
+**Quantization**: MXFP4
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+<a id="kimi-k3-mxfp4-prefill-tp16ep16-zhenwu-m890-2-nodes-16-cards" title="Referenced by external docs. Verify before removing."></a>
+
+##### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   HEAD_ADDR: <head_ip>:20000
+#   MODEL_PATH: path to the Kimi-K3 weights
+#   Set --node-rank 0/1 per node
+# ============================================================
+
+# For the 2-node TP16EP16 configuration, explicitly limit the ICN peer count,
+# otherwise DeepEP inter-node dispatch times out
+export DEEPEP_NUM_MAX_ICN_PEERS=16
+
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 30000 \
+  --dist-init-addr ${HEAD_ADDR} \
+  --nnodes 2 --node-rank 0 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --tp-size 16 \
+  --max-total-tokens 101024 --mem-fraction-static 0.98 \
+  --max-running-requests 96 \
+  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+  --linear-attn-backend flashkda \
+  --moe-runner-backend deep_gemm \
+  --ep-size 16 --moe-a2a-backend deepep \
+  --watchdog-timeout 3600
+```
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --backend sglang \
+    --host 127.0.0.1 --port 30000 \
+    --dataset-name random \
+    --random-input-len 4000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 5 --max-concurrency 1
+
+python3 -m sglang.bench_serving \
+    --backend sglang \
+    --host 127.0.0.1 --port 30000 \
+    --dataset-name random \
+    --random-input-len 16000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 5 --max-concurrency 1
+```
+
+Platform-measured results (SGLang 0.5.23, MXFP4, EP16 TP16 2 nodes 16 cards; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP16 TP16 | 2-16 | 4000 / 1 | 1 | 706.09 | — | 349.18 | 0.09 |
+| EP16 TP16 | 2-16 | 16000 / 1 | 1 | 2244.04 | — | 443.49 | 0.03 |
+
+#### Kimi-K3 MXFP4 · Prefill · TP4-PP4 (2 nodes, 16 cards, long sequence)
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   HEAD_ADDR: <head_ip>:20000
+#   MODEL_PATH: path to the Kimi-K3 weights
+#   Set --node-rank 0/1 per node
+# ============================================================
+
+# PP parallelism additions
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+export SGLANG_PP_LAYER_PARTITION=24,23,23,23
+
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 30000 \
+  --dist-init-addr ${HEAD_ADDR} \
+  --nnodes 2 --node-rank 0 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --tp-size 4 --pp-size 4 \
+  --max-total-tokens 101024 --mem-fraction-static 0.98 \
+  --max-running-requests 96 --pp-async-batch-depth 1 \
+  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+  --linear-attn-backend flashkda \
+  --moe-runner-backend deep_gemm \
+  --chunked-prefill-size 4096 \
+  --watchdog-timeout 3600
+```
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --backend sglang \
+    --host 127.0.0.1 --port 30000 \
+    --dataset-name random \
+    --random-input-len 64000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 5 --max-concurrency 1
+
+python3 -m sglang.bench_serving \
+    --backend sglang \
+    --host 127.0.0.1 --port 30000 \
+    --dataset-name random \
+    --random-input-len 100000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 5 --max-concurrency 1
+```
+
+Platform-measured results (SGLang 0.5.23, MXFP4, TP4 PP4 2 nodes 16 cards; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP4 PP4 | 2-16 | 64000 / 1 | 1 | 9249.87 | — | 432.30 | 0.01 |
+| TP4 PP4 | 2-16 | 100000 / 1 | 1 | 14800.82 | — | 422.18 | 0.00 |
+
+#### Kimi-K3 MXFP4 · Decode · TP32-DP4-EP32 (4 nodes, 32 cards)
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   HEAD_ADDR: <head_ip>:20000
+#   MODEL_PATH: path to the Kimi-K3 weights
+#   Set --node-rank 0/1/2/3 per node
+# ============================================================
+
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 30000 \
+  --dist-init-addr ${HEAD_ADDR} \
+  --nnodes 4 --node-rank 0 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --tp-size 32 --ep-size 32 --dp-size 4 \
+  --enable-dp-attention \
+  --mem-fraction-static 0.88 \
+  --watchdog-timeout 3600 \
+  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+  --linear-attn-backend flashkda \
+  --cuda-graph-backend-prefill disabled \
+  --moe-a2a-backend deepep \
+  --moe-runner-backend deep_gemm \
+  --max-running-requests 128 \
+  --enable-dp-lm-head
+```
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --backend sglang \
+    --host 127.0.0.1 --port 30000 \
+    --dataset-name random \
+    --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --max-concurrency 1
+
+python3 -m sglang.bench_serving \
+    --backend sglang \
+    --host 127.0.0.1 --port 30000 \
+    --dataset-name random \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --max-concurrency 1
+```
+
+Platform-measured results (SGLang 0.5.23, MXFP4, EP32 TP32 DP4 4 nodes; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP32 TP32 DP4 | 4-8 | 16 / 1000 | 1 | 304.65 | 53.16 | 0.59 | 0.59 |
+| EP32 TP32 DP4 | 4-8 | 4096 / 1500 | 1 | 1189.48 | 53.22 | 2.16 | 0.58 |
+
+#### Kimi-K3 MXFP4 · Decode · TP32-DP4-EP32 + DSpark (4 nodes, 32 cards)
+
+With the same topology, DSpark speculative decoding is enabled by adding the draft model:
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   DSPARK_PATH: path to the Kimi-K3-DSpark draft model
+# ============================================================
+
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 30000 \
+  --dist-init-addr ${HEAD_ADDR} \
+  --nnodes 4 --node-rank 0 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --tp-size 32 --ep-size 32 --dp-size 4 \
+  --enable-dp-attention \
+  --mem-fraction-static 0.88 \
+  --watchdog-timeout 3600 \
+  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+  --linear-attn-backend flashkda \
+  --cuda-graph-backend-prefill disabled \
+  --moe-a2a-backend deepep \
+  --moe-runner-backend deep_gemm \
+  --max-running-requests 128 \
+  --enable-dp-lm-head \
+  --speculative-algorithm DSPARK \
+  --speculative-draft-model-path ${DSPARK_PATH} \
+  --speculative-draft-attention-backend fa3 \
+  --speculative-dspark-block-size 7 \
+  --enable-linear-replayssm-spec
+```
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --backend sglang \
+    --host 127.0.0.1 --port 30000 \
+    --dataset-name random \
+    --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --max-concurrency 1
+```
+
+Platform-measured results (SGLang 0.5.23, MXFP4, DSPARK, 4 nodes; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP32 TP32 DP4 | 4-8 | 16 / 1000 | 1 | 331.06 | 11.34 | 2.72 | 2.68 |
+
+#### Kimi-K3 MXFP4 · PD Disaggregation 1P1D (ZhenWu M890)
+
+**Model**: Kimi-K3 (official weights)
+
+**Hardware**: ZhenWu M890
+
+**Deploy Mode**: PD Disaggregation (1P1D: P TP16-PP1 + D TP32-DP4-EP32 + DSpark, 6 nodes 48 cards)
+
+**Quantization**: MXFP4
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+<a id="kimi-k3-mxfp4-pd-disaggregation-1p1d-zhenwu-m890" title="Referenced by external docs. Verify before removing."></a>
+
+##### Model Deployment
+
+Prefill node (TP16-PP1, 2 nodes):
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   HEAD_ADDR: <head_ip>:20000
+#   MODEL_PATH: path to the Kimi-K3 weights
+#   DSPARK_PATH: path to the Kimi-K3-DSpark draft model
+#   Set --node-rank 0/1 per node
+# ============================================================
+
+export PYTHONUNBUFFERED=1
+
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 30000 \
+  --dist-init-addr ${HEAD_ADDR} \
+  --nnodes 2 --node-rank 0 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --log-level info --enable-cache-report --enable-metrics \
+  --dist-timeout 3600 --watchdog-timeout 3600 \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+  --linear-attn-backend flashkda \
+  --moe-runner-backend deep_gemm \
+  --disaggregation-mode prefill \
+  --tp-size 16 --pp-size 1 \
+  --chunked-prefill-size 4096 \
+  --max-total-tokens 101024 --max-running-requests 96 \
+  --mem-fraction-static 0.98 \
+  --speculative-algorithm DSPARK \
+  --speculative-draft-model-path ${DSPARK_PATH} \
+  --speculative-draft-attention-backend fa3 \
+  --speculative-dspark-block-size 7
+```
+
+Decode node (TP32-DP4-EP32 + DSpark, 4 nodes):
+
+```bash Command
+# Set --node-rank 0/1/2/3 per node
+export PYTHONUNBUFFERED=1
+
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 30000 \
+  --dist-init-addr ${HEAD_ADDR} \
+  --nnodes 4 --node-rank 0 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --log-level info --enable-cache-report --enable-metrics \
+  --dist-timeout 3600 --watchdog-timeout 3600 \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+  --linear-attn-backend flashkda \
+  --disaggregation-mode decode \
+  --tp-size 32 --ep-size 32 --dp-size 4 --enable-dp-attention \
+  --mem-fraction-static 0.88 \
+  --cuda-graph-backend-prefill disabled \
+  --moe-a2a-backend deepep \
+  --moe-runner-backend deep_gemm \
+  --max-running-requests 128 \
+  --enable-dp-lm-head \
+  --speculative-algorithm DSPARK \
+  --speculative-draft-model-path ${DSPARK_PATH} \
+  --speculative-draft-attention-backend fa3 \
+  --speculative-dspark-block-size 7 \
+  --enable-linear-replayssm-spec
+```
+
+<Note>
+- The prefill side uses **TP16-PP1**: DSpark requires `pp_size == 1`; TP4-PP4 is incompatible with it (the framework
+  reports `DSpark speculative decoding only supports pp_size == 1`).
+- **Both sides must** load the same DSpark draft model and mirror the speculative parameters — loading it on only one
+  side reports `Layer metadata must be provided by both PD peers or neither`.
+- `--enable-linear-replayssm-spec` goes on the decode side only; setting it on the prefill side reports
+  `ring is spec-verify-only scratch`.
+</Note>
+
+Router (on Prefill Node0):
+
+```bash Command
+python -m sglang_router.launch_router --pd-disaggregation \
+    --host 0.0.0.0 --mini-lb \
+    --port 7000 \
+    --prefill "http://<prefill_node_ip>:30000" \
+    --decode "http://<decode_node_ip>:30000"
+```
+
+Send client requests to the router port (7000), not to the prefill/decode service ports directly.
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --backend sglang \
+    --host 127.0.0.1 --port 7000 \
+    --dataset-name random \
+    --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 \
+    --num-prompts 320 --max-concurrency 32
+```
+
+Platform-measured results (SGLang 0.5.23, MXFP4, 6 nodes 48 cards; per-card Total is normalized over all 48
+cards of the 1P1D deployment, per-card Output over the 32 decode-side cards; each concurrency level is measured
+in a single pass, no multi-round median):
+
+| Prefill Parallel | Decode Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| TP16 PP1 | EP32 TP32 DP4 + DSpark | 6-8 | 16 / 1000 | 32 | 1579.42 | 19.46 | 28.37 | 41.89 |
+| TP16 PP1 | EP32 TP32 DP4 + DSpark | 6-8 | 16 / 1000 | 64 | 540.16 | 25.55 | 47.07 | 69.49 |
+| TP16 PP1 | EP32 TP32 DP4 + DSpark | 6-8 | 16 / 1000 | 128 | 6422.83 | 29.60 | 68.83 | 101.63 |
+
+### ZhenWu 810E
+
+#### Kimi-K3 INT4 · Prefill / Decode · TP8-PP4 (2 nodes, 16 cards)
+
+**Model**: Kimi-K3 (INT4-W4A16 official weights)
+
+**Hardware**: ZhenWu 810E
+
+**Cards**: 16 (2 nodes, 16 cards per node)
+
+**Deploy Mode**: PD Mixed
+
+**Quantization**: INT4-W4A16
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+<a id="kimi-k3-int4-prefill-tp8pp4-zhenwu-810e-2-nodes-16-cards" title="Referenced by external docs. Verify before removing."></a>
+
+##### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   HEAD_ADDR: <head_ip>:20000
+#   MODEL_PATH: path to the Kimi-K3 weights
+#   Set --node-rank 0/1 per node
+# ============================================================
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+# PP parallelism additions
+export SGLANG_PP_LAYER_PARTITION=24,23,23,23
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+python -m sglang.launch_server \
+  --model-path ${MODEL_PATH} --trust-remote-code \
+  --served-model-name Kimi-K3 \
+  --tp-size 8 \
+  --pp-size 4 --pp-async-batch-depth 1 --chunked-prefill-size 4096 \
+  --nnodes 2 --node-rank 0 \
+  --dist-init-addr ${HEAD_ADDR} \
+  --host 0.0.0.0 --port 30000 \
+  --max-total-tokens 101024 --max-running-requests 96 \
+  --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+  --linear-attn-backend flashkda \
+  --watchdog-timeout 3600
+```
+
+##### Benchmark
+
+```bash Command
+# Long-sequence prefill
+python3 -m sglang.benchmark.serving \
+    --backend sglang \
+    --host 127.0.0.1 --port 30000 \
+    --dataset-name random \
+    --random-input-len 64000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 5 --max-concurrency 1
+
+# Decode
+python3 -m sglang.benchmark.serving \
+    --backend sglang \
+    --host 127.0.0.1 --port 30000 \
+    --dataset-name random \
+    --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --max-concurrency 1
+```
+
+Platform-measured results (SGLang 0.5.23, INT4, TP8 PP4 2 nodes; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP8 PP4 | 2-16 | 64000 / 1 | 1 | 11757.84 | — | 170.06 | 0.01 |
+| TP8 PP4 | 2-16 | 16 / 1000 | 1 | 682.2 | 142.54 | 7.10 | 6.99 |
+| TP8 PP4 | 2-16 | 16 / 1000 | 1 | 640.29 | 160.94 | 12.59 | 12.39 |
+
+<Warning>
+All benchmark data above is measured by the T-Head platform and is for reference only. Actual performance depends on
+your specific environment, model version, and workload. Always run benchmarks on your own hardware.
+</Warning>
+
+## Functional verification
+
+```bash Command
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+PORT=30000
+curl -X POST http://localhost:${PORT}/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {"role": "user", "content": "Introduce yourself in a few sentences."}
+    ],
+    "max_completion_tokens": 1500,
+    "top_k": 1
+  }'
+```
