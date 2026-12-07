@@ -488,7 +488,7 @@ class CacheDaemonLoader(SnapshotLoader):
         if role is not None:
             req["role"] = role
         if (
-            self._spec is not None
+            isinstance(self._spec, LoadSpec)
             and self._spec.attn_dp_size == 1
             and self._spec.moe_dp_size == 1
             and not self._spec.enable_dp_lm_head
