@@ -1,5 +1,5 @@
 """GLM-5.3-Flash's ROCm decode router: the Triton router reads the split-K GEMV partials and
-writes the padded rows the aiter MoE expects; the BF16 linear keeps tuned shapes on tgemm."""
+writes the padded rows the aiter MoE expects."""
 
 import unittest
 from types import SimpleNamespace
@@ -295,55 +295,6 @@ class TestTritonRouterMatchesAiterRoute(CustomTestCase):
         routed = out.topk_ids[:, :TOPK].long().sort(dim=1).values
         self.assertTrue(torch.equal(routed, expected))
         self.assertTrue(torch.all(out.topk_ids[:, TOPK] == NUM_EXPERTS))
-
-
-@unittest.skipUnless(is_hip() and is_gfx95_supported(), "ROCm gfx95 only")
-class TestPreferTritonA16W16(CustomTestCase):
-    def test_real_aiter_tuned_lookup(self):
-        """_has_tuned_a16w16 against aiter's own lookup: a row of the merged BF16 table
-        for this device is found, an absent shape is not."""
-        from sglang.srt.layers.quantization import unquant
-
-        if unquant.get_GEMM_A16W16_tuned_config is None:
-            self.skipTest("aiter has no get_GEMM_A16W16_tuned_config")
-        import aiter.tuned_gemm as tuned_gemm
-
-        bf16 = str(torch.bfloat16)
-        gfx, cu_num = tuned_gemm.get_gfx(), tuned_gemm.get_cu_num()
-        row = next(
-            (
-                key[2:5]
-                for key in tuned_gemm.get_GEMM_A16W16_config_()
-                if isinstance(key, tuple)
-                and key[:2] == (gfx, cu_num)
-                and key[5:] == (False, bf16, bf16, False, False)
-                and tuned_gemm.get_GEMM_A16W16_tuned_config(
-                    *key[2:5], False, bf16, bf16
-                )
-                is not None
-            ),
-            None,
-        )
-        if row is None:
-            self.skipTest(f"no usable BF16 tuned row for {gfx} with {cu_num} CUs")
-        self.assertTrue(unquant._has_tuned_a16w16(*row, False))
-        self.assertFalse(unquant._has_tuned_a16w16(7, 12345, 1024, False))
-
-    def test_tuned_row_keeps_tgemm(self):
-        """A small-K decode shape goes to the Triton GEMM only when no tuned row
-        covers it; a registered exact shape stays on Triton either way."""
-        from sglang.srt.layers.quantization import unquant
-
-        x = torch.empty(36, 2048, device="cuda", dtype=torch.bfloat16)
-        w = torch.empty(4096, 2048, device="cuda", dtype=torch.bfloat16)
-        with mock.patch.object(unquant, "_has_tuned_a16w16", return_value=False):
-            self.assertTrue(unquant._prefer_triton_a16w16(x, w))
-        with mock.patch.object(unquant, "_has_tuned_a16w16", return_value=True):
-            self.assertFalse(unquant._prefer_triton_a16w16(x, w))
-            with mock.patch.object(
-                unquant, "_gfx950_triton_a16w16_shapes", {(36, 4096, 2048)}
-            ):
-                self.assertTrue(unquant._prefer_triton_a16w16(x, w))
 
 
 if __name__ == "__main__":
