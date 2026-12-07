@@ -207,6 +207,7 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         self.tile_graphs = TileEncodeGraphs()
         self._encode_graphs = OrderedDict()
         self._encode_shapes = set()
+        self._video_graph_weights = None
         self._encode_graphs_failed = False
 
     @staticmethod
@@ -241,10 +242,36 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
                 return raw(self.encoder, pixels)
         return self.encoder.encode(pixels)
 
-    def _encode_tile(self, pixels, *, use_cache: bool = True):
-        if pixels.is_cuda and pixels.size(2) > 1 and not self._encode_graphs_failed:
-            return self._graphed_encode_tile(pixels)
-        posterior = self._raw_encode(pixels.contiguous(), use_cache=use_cache)
+    def _select_tile_encoder(self, pixels, use_cache):
+        eager = self._encode_tile if use_cache else self._encode_tile_uncached
+        if (
+            not pixels.is_cuda
+            or pixels.size(2) == 1
+            or self.layerwise_offload_managers
+            or self._encode_graphs_failed
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return eager
+        # A captured graph reads the original storages. Check addresses once per
+        # local video slab, including normalization buffers used after encoding.
+        tensors = [
+            *self.encoder.parameters(),
+            *self.encoder.buffers(),
+            self.encoder_mean,
+            self.encoder_inv_std,
+        ]
+        if not all(t.device == pixels.device for t in tensors):
+            return eager
+        weights = tuple(t.data_ptr() for t in tensors)
+        if self._video_graph_weights != weights:
+            self._encode_graphs.clear()
+            self._encode_shapes.clear()
+            self._video_graph_weights = weights
+        return self._graphed_encode_tile
+
+    def _encode_tile(self, pixels):
+        posterior = self._raw_encode(pixels.contiguous())
         return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
 
     def _encode_tile_uncached(self, pixels):
@@ -262,6 +289,8 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         latents are bit-identical. A shape is captured the second time it
         appears, keeping one-off resolutions eager.
         """
+        if self._encode_graphs_failed:
+            return self._encode_tile_uncached(pixels)
         key = (tuple(pixels.shape), pixels.dtype, pixels.device)
         entry = self._encode_graphs.get(key)
         if entry is None:
@@ -351,10 +380,8 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
                     pixels.size(-1),
                 ),
             )
-        return self._blend_tiles(
-            [self._encode_tile(tile, use_cache=use_cache) for tile in tiles],
-            pixels.size(-1),
-        )
+        encode_tile = self._select_tile_encoder(pixels, use_cache)
+        return self._blend_tiles([encode_tile(tile) for tile in tiles], pixels.size(-1))
 
     @staticmethod
     def _blend_tiles(tiles, width):
@@ -410,11 +437,8 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         if not self.use_tiling or (
             image and local.size(-2) * local.size(-1) <= 1376 * 224
         ):
-            z = (
-                self._encode_tile(local)
-                if use_cache
-                else self._encode_tile(local, use_cache=False)
-            )
+            encode_tile = self._select_tile_encoder(local, use_cache)
+            z = encode_tile(local)
         else:
             z = self._encode_tiles(local, use_cache=use_cache, batch_tiles=batch_tiles)
         z = z.narrow(axis, start - left, width).contiguous()

@@ -515,7 +515,7 @@ def test_vae_encode_rank_pixels_with_halo_and_padding(
         encoder_mean=torch.empty(0, dtype=encode_dtype),
         group=None,
         use_tiling=False,
-        _encode_tile=encode_tile,
+        _select_tile_encoder=lambda pixels, use_cache: encode_tile,
     )
     actual = vidu_s3.ViduS3VideoCodec.encode(codec, pixels)
     torch.testing.assert_close(
@@ -536,6 +536,49 @@ def test_uncached_feedback_tile_matches_the_graph_input_layout():
 
     codec = SimpleNamespace(_raw_encode=encode, encoder_mean=0, encoder_inv_std=1)
     assert torch.equal(ViduS3VideoCodec._encode_tile_uncached(codec, pixels), pixels)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs need a GPU")
+def test_video_tile_graphs_use_replaced_weights(monkeypatch):
+    from collections import OrderedDict
+
+    from sglang.multimodal_gen.runtime.models.vaes import vidu_s3
+
+    class Encoder(torch.nn.Conv3d):
+        def encode(self, pixels):
+            latent = self(pixels)[..., ::16, ::16]
+            return SimpleNamespace(mode=lambda: latent)
+
+    codec = vidu_s3.ViduS3VideoCodec.__new__(vidu_s3.ViduS3VideoCodec)
+    torch.nn.Module.__init__(codec)
+    codec.encoder = Encoder(3, 4, 1, bias=False, device="cuda").eval()
+    codec.encoder_mean = torch.zeros(1, device="cuda")
+    codec.encoder_inv_std = torch.ones(1, device="cuda")
+    codec.layerwise_offload_managers = []
+    codec._video_graph_weights = None
+    codec._encode_shapes = set()
+    codec._encode_graphs = OrderedDict()
+    codec._encode_graphs_failed = False
+    monkeypatch.setattr(vidu_s3, "_ENCODE_GRAPH_MIN_FREE", 0)
+    pixels = torch.ones(1, 3, 5, 32, 32, device="cuda")
+
+    def encode():
+        return codec._encode_tiles(pixels, use_cache=False)
+
+    with torch.inference_mode():
+        first = encode()
+        assert torch.equal(encode(), first) and len(codec._encode_graphs) == 1
+        # Keep the old allocation alive so a stale graph deterministically reads it.
+        old_weight = codec.encoder.weight
+        codec.encoder.load_state_dict(
+            {"weight": torch.full_like(old_weight, 2.0)}, assign=True
+        )
+        expected = codec._encode_tile_uncached(pixels)
+        assert not torch.equal(first, expected)
+        assert torch.equal(encode(), expected) and not codec._encode_graphs
+        assert torch.equal(encode(), expected) and len(codec._encode_graphs) == 1
+        codec.layerwise_offload_managers = [object()]
+        assert codec._select_tile_encoder(pixels, False) == codec._encode_tile_uncached
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs need a GPU")
