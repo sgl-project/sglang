@@ -141,6 +141,12 @@ CASES = [
         150,
     ),
     (
+        "Tongyi-MAI/Z-Image-Turbo",
+        "bdsqlsz/qinglong_DetailedEyes_Z-Image",
+        "qinglong_detailedeye_z-imageV2comfy.safetensors",
+        168,
+    ),
+    (
         "Lightricks/LTX-2",
         "Lightricks/LTX-2-19b-LoRA-Camera-Control-Dolly-Left",
         "ltx-2-19b-lora-camera-control-dolly-left.safetensors",

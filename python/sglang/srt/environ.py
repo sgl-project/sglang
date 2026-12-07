@@ -1064,6 +1064,9 @@ class Envs:
     MOONCAKE_TENANT_ID = EnvStr("default")
     MOONCAKE_ENABLE_EGM_STORE_POOL = EnvBool(False)
     MOONCAKE_EGM_NUMA_NODES = EnvStr(None)
+    # HBM each rank lends to the pool when the Mooncake config omits
+    # hbm_segment_size: bytes, "<n>gb", or "auto".
+    MOONCAKE_HBM_SEGMENT_SIZE = EnvStr(None)
 
     # ===================================================================
     # Ascend MemCache (HiCache L3); see https://gitcode.com/Ascend/memcache
@@ -1455,6 +1458,11 @@ class Envs:
     SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE = EnvBool(False)
     SGLANG_FP8_IGNORED_LAYERS = EnvStr("")
     SGLANG_FP4_IGNORED_LAYERS = EnvStr("")
+    # On by default; set SGLANG_ENABLE_FP8_SMALL_M_W8A16=0 as a kill switch.
+    # SM10x W8A16 GEMM for the block-FP8 decode projections at M <= 16
+    # (kernels/ops/gemm/fused_a_gemm.py). An explicit --fp8-gemm-backend also
+    # keeps every layer on that backend.
+    SGLANG_ENABLE_FP8_SMALL_M_W8A16 = EnvBool(True)
     SGLANG_NVFP4_ONLINE_DENSE_LINEAR = EnvBool(False)
 
     # ===================================================================

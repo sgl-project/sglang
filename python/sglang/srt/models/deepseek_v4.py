@@ -198,7 +198,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_xpu,
     _use_aiter_bpreshuffle_gfx95,
     is_wint4afp8_or_wint4a16_config,
-    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE
 from sglang.srt.models.deepseek_v4_platform_stage import (
@@ -941,6 +940,15 @@ def deepseek_v4_write_tail_source_kv(layer, x, positions) -> None:
 
 def _write_tail_source_kv_on_capture(layer, x, positions) -> None:
     get_attn_backend().tail_source_kv_layer_id = layer.layer_id
+
+
+def maybe_prefetch_next_layer_kv(
+    forward_batch: ForwardBatch, next_layer_id: int
+) -> None:
+    """One-layer-ahead KV owner-broadcast under cache layer-split."""
+    maybe = getattr(get_token_to_kv_pool(), "maybe_prefetch_next_layer", None)
+    if maybe is not None:
+        maybe(next_layer_id, forward_batch)
 
 
 # The captured tail reads this layer id to skip the source layer's compressor,
@@ -4859,6 +4867,11 @@ class DeepseekV4Model(nn.Module):
                     mhc_stream_mean(
                         completed, out=dspark_aux_hidden_states.slot(completed[:, 0])
                     )
+                # Layer-split prefetch (loop-body tail, matching the hc-pre
+                # loop): layer i's reads consumed kick(i), and kick(i+1) issued
+                # here overlaps the next layer's head kernels. No-op unless the
+                # layer-split pool is active.
+                maybe_prefetch_next_layer_kv(forward_batch, i + 1)
             if _is_cuda:
                 hidden_states = residual_batch.read_output(
                     hidden_states, forward_batch, hc_boundary.FinalRead(), None
@@ -5175,7 +5188,7 @@ class DeepseekV4ForCausalLM(
         model is built."""
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "

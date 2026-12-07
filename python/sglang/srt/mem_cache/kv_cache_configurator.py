@@ -2271,6 +2271,7 @@ class KVCacheConfigurator:
         # follows the same fixed ring ownership as GPU. Do not replace the
         # configurator's C4-SWA/C128-request budgets with a paged allocator
         # estimate: arch22 cache_mode=2 consumes explicit flat state_locs.
+        layer_shard_kwargs = {}
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
                 DSV4NPUTokenToKVPool,
@@ -2283,6 +2284,18 @@ class KVCacheConfigurator:
                 # pool generation instead of relying on ``compression_ratios``
                 # having been emptied to ``[0] * layers`` above.
                 kv_layout_kwargs = {"npu_window_generation": "v4"}
+            from sglang.srt.layers.cp.utils import get_dsv4_cp_layer_shard_info
+
+            shard_rank, shard_size = get_dsv4_cp_layer_shard_info(self)
+            if shard_rank is not None:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv4_cache_layer_split import (
+                    LayerSplitDSV4NPUTokenToKVPool,
+                )
+
+                pool_cls = LayerSplitDSV4NPUTokenToKVPool
+                layer_shard_kwargs = dict(
+                    layer_shard_rank=shard_rank, layer_shard_size=shard_size
+                )
         else:
             pool_cls = DeepSeekV4TokenToKVPool
             kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
@@ -2340,6 +2353,7 @@ class KVCacheConfigurator:
             full_size=full_max_total_num_tokens,
             **({"is_draft_worker": self.is_draft_worker} if not _is_npu else {}),
             **kv_layout_kwargs,
+            **layer_shard_kwargs,
         )
         if not self.is_draft_worker:
             # Fresh rows include beam slots and PD preallocation. Reused rows
@@ -3510,12 +3524,17 @@ class KVCacheConfigurator:
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
-        rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        rest_memory -= draft_kv_ring_gb
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
+            # The multimodal reservation and the draft KV ring come out of the
+            # budget at any fraction, so the fraction has to leave room for them
+            # as well as for the weights.
+            reserved_gb = mm_reservation_gb + draft_kv_ring_gb
             minimum_mem_fraction_static = (
-                1 - available_gpu_memory / pre_model_load_memory
+                1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
             suggested_mem_fraction_static = (
                 math.ceil(minimum_mem_fraction_static * 1000) / 1000
@@ -3525,9 +3544,10 @@ class KVCacheConfigurator:
                 f"--mem-fraction-static={get_schedule().mem_fraction_static}. "
                 f"Raise --mem-fraction-static above "
                 f"{suggested_mem_fraction_static:.3f} "
-                f"(minimum viable = 1 - available/pre = "
-                f"{minimum_mem_fraction_static:.4f}). If using speculative "
-                f"decoding, draft weights are now counted."
+                f"(minimum viable = 1 - (available - reserved)/pre = "
+                f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
+                f"reserved for multimodal allocations and the draft KV ring). "
+                f"If using speculative decoding, draft weights are now counted."
             )
 
         return int(rest_memory * (1 << 30))  # return in bytes
@@ -3761,10 +3781,14 @@ class KVCacheConfigurator:
             get_spec().speculative_eagle_topk == 1
             and not mamba.enable_linear_replayssm
             and not mamba.enable_linear_replayssm_spec
-            # Only the Triton verify kernel writes the tuples.
-            and model_execution_config(
-                ModelRole.TARGET
-            ).linear_attn_backends.verify.is_triton()
+            # Triton writes tuples only when explicitly chosen; a substituted
+            # verify keeps the snapshots.
+            and (
+                backends := model_execution_config(
+                    ModelRole.TARGET
+                ).linear_attn_backends
+            ).verify.is_triton()
+            and not backends.verify_substituted
             and not get_memory().enable_unified_memory
             # The verify reshapes the batch to a fixed draft width.
             and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
