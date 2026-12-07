@@ -57,24 +57,16 @@ class TestMegakernelRegistry(unittest.TestCase):
             )
         self.assertTrue(legacy_spec.spec_registered([ARCH], target=OOT))
 
-    def test_requirements_accept_legacy_device_target_keyword(self):
+    def test_requirements_expose_device_targets(self):
         targets = frozenset({CUDA})
         tp_sizes = frozenset({4})
-        legacy = legacy_spec.Requirements(isas=targets, tp_sizes=tp_sizes)
-        canonical = registry.Requirements(device_targets=targets, tp_sizes=tp_sizes)
-        self.assertEqual(legacy, canonical)
-        self.assertEqual(canonical.isas, targets)
-        self.assertEqual(legacy.device_targets, targets)
-        self.assertEqual(registry.Requirements(targets, tp_sizes), canonical)
+        requirements = registry.Requirements(device_targets=targets, tp_sizes=tp_sizes)
+        self.assertEqual(requirements.device_targets, targets)
+        self.assertIs(legacy_spec.Requirements, registry.Requirements)
         self.assertEqual(
-            replace(canonical, device_targets=frozenset({OOT})).device_targets,
+            replace(requirements, device_targets=frozenset({OOT})).device_targets,
             frozenset({OOT}),
         )
-
-        with self.assertRaisesRegex(ValueError, "device_targets and isas must agree"):
-            registry.Requirements(
-                device_targets=targets, tp_sizes=tp_sizes, isas=frozenset({OOT})
-            )
 
     def test_registration_metadata_is_lazy_and_target_specific(self):
         with patch.object(registry.importlib, "import_module") as import_module:
