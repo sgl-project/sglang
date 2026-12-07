@@ -58,14 +58,19 @@ def _gfx950_extend_waves_per_eu(
     batch_size: int,
     grid: tuple[int, ...],
     num_warps: int,
+    head_dim_qk: int,
+    head_dim_v: int,
     k_dtype: torch.dtype,
     v_dtype: torch.dtype,
     sliding_window_size: int,
     device: torch.device,
 ) -> int:
+    # head_dim <= 128 fits inside the 128 VGPR/wave budget of waves_per_eu=4 on gfx950;
+    # wider head dims (192/256) exceed it and spill heavily or abort in register allocation.
     if (
         _is_gfx95
         and num_warps == 8
+        and max(head_dim_qk, head_dim_v) <= 128
         and k_dtype == torch.float8_e4m3fn
         and v_dtype == torch.float8_e4m3fn
         and sliding_window_size < 0
@@ -1247,6 +1252,8 @@ def extend_attention_fwd(
                 batch_size=batch_size,
                 grid=grid,
                 num_warps=num_warps,
+                head_dim_qk=Lq,
+                head_dim_v=Lv,
                 k_dtype=k_buffer.dtype,
                 v_dtype=v_buffer.dtype,
                 sliding_window_size=sliding_window_size,

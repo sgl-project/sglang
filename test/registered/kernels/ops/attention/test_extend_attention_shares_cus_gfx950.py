@@ -26,6 +26,46 @@ def test_shares_cus_boundary():
     not (torch.cuda.is_available() and is_gfx95_supported()),
     reason="gfx950 (MI35x) only",
 )
+def test_gfx950_extend_waves_per_eu_guards():
+    dev = torch.device("cuda:0")
+    cu = ea._device_cu_count(dev)
+    big_grid = (2, 16, (4 * cu + 31) // 32)
+    small_grid = (2, 16, 1)
+    base = dict(
+        batch_size=2,
+        grid=big_grid,
+        num_warps=8,
+        head_dim_qk=128,
+        head_dim_v=128,
+        k_dtype=torch.float8_e4m3fn,
+        v_dtype=torch.float8_e4m3fn,
+        sliding_window_size=-1,
+        device=dev,
+    )
+    assert ea._gfx950_extend_waves_per_eu(**base) == 4
+    # Negative cases must stay at waves_per_eu=1.
+    assert ea._gfx950_extend_waves_per_eu(**{**base, "grid": small_grid}) == 1
+    assert ea._gfx950_extend_waves_per_eu(**{**base, "sliding_window_size": 128}) == 1
+    assert ea._gfx950_extend_waves_per_eu(**{**base, "k_dtype": torch.bfloat16}) == 1
+    assert ea._gfx950_extend_waves_per_eu(**{**base, "v_dtype": torch.bfloat16}) == 1
+    assert ea._gfx950_extend_waves_per_eu(**{**base, "head_dim_qk": 192}) == 1
+    assert ea._gfx950_extend_waves_per_eu(**{**base, "head_dim_v": 192}) == 1
+    assert (
+        ea._gfx950_extend_waves_per_eu(
+            **{**base, "head_dim_qk": 256, "head_dim_v": 256}
+        )
+        == 1
+    )
+    assert (
+        ea._gfx950_extend_waves_per_eu(**{**base, "head_dim_qk": 64, "head_dim_v": 64})
+        == 4
+    )
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx95_supported()),
+    reason="gfx950 (MI35x) only",
+)
 def test_fp8_extend_shares_cus_bit_exact():
     num_q_heads, num_kv_heads, head_dim = 16, 2, 128
     gen = torch.Generator(device="cuda").manual_seed(99)
@@ -122,6 +162,45 @@ def test_fp8_extend_shares_cus_bit_exact():
     assert seen_wpe == [4, 1], f"expected waves_per_eu [4, 1], got {seen_wpe}"
     assert torch.equal(o_shared, o_ref)
     assert torch.equal(lse_shared, lse_ref)
+
+    # Unified extend must keep waves_per_eu=1 (wider registers spill at 4).
+    seen_unified: list[int] = []
+    orig_unified = ea._fwd_kernel_unified
+
+    class _RecordingUnified:
+        def __getitem__(self, grid):
+            fn = orig_unified[grid]
+
+            def _call(*args, **kwargs):
+                seen_unified.append(kwargs["waves_per_eu"])
+                return fn(*args, **kwargs)
+
+            return _call
+
+    o_uni = torch.empty_like(q)
+    try:
+        ea._fwd_kernel_unified = _RecordingUnified()
+        prefix_lens = torch.tensor(
+            [48000 - 4096, 72000 - 4096], dtype=torch.int32, device="cuda"
+        )
+        ea.extend_attention_fwd_unified(
+            q,
+            o_uni,
+            k_pool,
+            v_pool,
+            1.0,
+            1.0,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            prefix_lens,
+            4096,
+            sm_scale=1.0,
+        )
+    finally:
+        ea._fwd_kernel_unified = orig_unified
+
+    assert seen_unified == [1], f"unified extend expected [1], got {seen_unified}"
 
 
 if __name__ == "__main__":
