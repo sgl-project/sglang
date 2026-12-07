@@ -14,6 +14,7 @@ from sglang.srt.layers.attention.vision import (
     VisionAttention,
     VisionAttentionBackend,
     VisionAttentionMetadata,
+    VisionSdpaAttention,
     prepare_vision_attention_metadata,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -62,6 +63,21 @@ class _PackedVarlenAttention(VisionAttentionBackend):
         )
 
 
+class _StridedSdpaAttention(VisionAttentionBackend):
+    """SRT's SDPA backend, for a selected kernel without a packed varlen path."""
+
+    # diffusion turns cuDNN SDPA off at import; the remaining SDPA kernels read q/k/v
+    # through strides, so the dense copies VisionAttention makes for "sdpa" are not needed
+    accepts_strided_qkv = True
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__()
+        self.impl = VisionSdpaAttention(**kwargs)
+
+    def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        return self.impl(*args, **kwargs)
+
+
 def qwen_vl_vision_attention(
     config: Any,
     *,
@@ -92,7 +108,13 @@ def qwen_vl_vision_attention(
             f"{model_name} vision attention uses torch SDPA because "
             f"{backend.get_enum().name.lower()} does not support packed sequences"
         )
-        qkv_backend = "sdpa"
+        qkv_backend = _StridedSdpaAttention(
+            head_dim=head_dim,
+            num_heads=local_heads,
+            num_kv_heads=local_heads,
+            flatten_batch=True,
+            softmax_scale=softmax_scale,
+        )
     return VisionAttention(
         embed_dim=config.hidden_size,
         num_heads=config.num_heads,
