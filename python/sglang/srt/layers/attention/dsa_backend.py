@@ -1194,12 +1194,27 @@ class DeepseekSparseAttnBackend(
             hisparse_enabled=self.hisparse_coordinator is not None,
         )
 
-        disagg_mode = get_disagg().disaggregation_mode
+        disagg = get_disagg()
+        exec_cfg = get_exec()
+        cg = exec_cfg.cuda_graph
+        autotune_active = not exec_cfg.kernel.disable_flashinfer_autotune
+        prefill_active = (
+            disagg.disaggregation_mode != "decode"
+            or disagg.enable_pd_role_switch
+            or (autotune_active and envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.get())
+            or (not cg.disable_prefill_cuda_graph and bool(cg.cuda_graph_bs_prefill))
+        )
+        decode_active = (
+            disagg.disaggregation_mode != "prefill"
+            or disagg.enable_pd_role_switch
+            or autotune_active
+            or (not cg.disable_cuda_graph and not cg.disable_decode_cuda_graph)
+        )
         triton_prefill_active = (
-            disagg_mode != "decode" and self.dsa_prefill_impl == "triton_sparse_mla"
+            prefill_active and self.dsa_prefill_impl == "triton_sparse_mla"
         )
         triton_decode_active = (
-            disagg_mode != "prefill" and self.dsa_decode_impl == "triton_sparse_mla"
+            decode_active and self.dsa_decode_impl == "triton_sparse_mla"
         )
         if triton_prefill_active or triton_decode_active:
             num_q_heads = self.num_q_heads
@@ -1225,6 +1240,16 @@ class DeepseekSparseAttnBackend(
                     and not self.dsa_kv_cache_store_fp8
                 ),
             )
+            if (
+                triton_prefill_active
+                and uses_raw_fp8_dsa_kv_layout(self.dsa_decode_impl)
+                and self.kv_cache_dtype == torch.float8_e4m3fn
+            ):
+                raise ValueError(
+                    "dsa_prefill_backend='triton_sparse_mla' cannot be paired "
+                    f"with FP8 dsa_decode_backend={self.dsa_decode_impl!r} "
+                    "because it uses the raw FP8 KV layout and skips eager RoPE."
+                )
             if triton_decode_active:
                 if (
                     uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
