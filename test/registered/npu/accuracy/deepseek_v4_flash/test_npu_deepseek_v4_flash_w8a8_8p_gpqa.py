@@ -13,10 +13,12 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST
 from sglang.utils import wait_for_server
 
-register_npu_ci(est_time=3600, suite="extra-c-acc-test-16-npu-a3")
+# GPQA generations have a long tail (~80k output tokens); 7200 gives
+# run_suite a 10800 s per-case budget.
+register_npu_ci(est_time=7200, suite="extra-c-acc-test-16-npu-a3", nightly=True)
 
 register_npu_ci(
-    est_time=3600,
+    est_time=7200,
     suite="full-acc-test-16-npu-a3",
     nightly=True,
 )
@@ -77,7 +79,7 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "--watchdog-timeout",
     9000,
     "--mem-fraction-static",
-    0.68,
+    0.59,
     "--prefill-max-requests",
     192,
     "--max-prefill-tokens",
@@ -91,7 +93,7 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "--moe-a2a-backend",
     "ascend_ops",
     "--moe-ascend-ops-config",
-    '{"prefill": "alltoallv", "decode": "low_latency"}',
+    '{"prefill":"allgather","decode":"low_latency"}',
     "--quantization",
     "modelslim",
     "--enable-dp-lm-head",
@@ -99,6 +101,12 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "bfloat16",
     "--load-balance-method",
     "round_robin",
+    "--cuda-graph-backend-prefill",
+    "breakable",
+    # Single 128-token bucket: this is the memory profile validated on
+    # 26.0.rc3 without OOM during prefill-graph capture.
+    "--cuda-graph-bs-prefill",
+    128,
     "--speculative-algorithm",
     "DSPARK",
     "--speculative-draft-model-path",
