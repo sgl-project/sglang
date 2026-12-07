@@ -653,7 +653,8 @@ class SchedulePolicy:
         in-batch prefix check defers. ``resident_hits`` (peek-lpm's walk, in
         queue order) replaces the match; each hit already spans the device and
         any HiCache host tier, so the matched count is that hit under matching's
-        cap."""
+        cap. A cache linker's external hit is probed once per request, as
+        ``_match_for_ranking`` does for lpm, and the larger hit counts."""
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
 
@@ -661,7 +662,15 @@ class SchedulePolicy:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         hits = itertools.repeat(None) if resident_hits is None else resident_hits
-        for r, prefix_len in zip(waiting_queue, hits):
+        reach = (
+            itertools.repeat(None)
+            if resident_hits is None
+            else self._with_linker_hits(waiting_queue, resident_hits)
+        )
+        # The in-batch check reads the device prefix alone; with a host tier the
+        # walk's hit may include host tokens, so read the device prefix there.
+        host_tier = resident_hits is not None and self.pending_tree.has_host_tier()
+        for r, prefix_len, hit in zip(waiting_queue, hits, reach):
             if prefix_len is None:
                 prefix_ids = r.origin_input_ids + r.output_ids
                 self._match_for_ranking(r, prefix_ids)
@@ -669,12 +678,16 @@ class SchedulePolicy:
             else:
                 prefix_ids = None
                 # A miss stays 0; skip computing the cap.
-                r.num_matched_prefix_tokens = prefix_len and min(
-                    prefix_len,
+                r.num_matched_prefix_tokens = hit and min(
+                    hit,
                     r._compute_max_prefix_len(
                         len(r.origin_input_ids) + len(r.output_ids)
                     ),
                 )
+                if host_tier and prefix_len > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                    prefix_len = self.pending_tree.device_prefix_len(
+                        r, IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD + 1
+                    )
             if prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
@@ -721,6 +734,21 @@ class SchedulePolicy:
                     )
                 )
         return temporary_deprioritized
+
+    def _with_linker_hits(
+        self, waiting_queue: List[Req], resident_hits: List[int]
+    ) -> List[int]:
+        """The walk's hits, each raised to its request's cache-linker hit (L3
+        reached past the tree), probed once per request as lpm's
+        ``_match_for_ranking`` does. Unchanged without a probing linker."""
+        if not self.tree_cache.probes_external_store():
+            return resident_hits
+        out = []
+        for r, hit in zip(waiting_queue, resident_hits):
+            if r.external_hit_end is None:
+                self._match_for_ranking(r)
+            out.append(max(hit, r.external_hit_end))
+        return out
 
     def _match_for_ranking(self, r: Req, token_ids=None) -> None:
         # The external store lookup is a remote call plus a collective, so ranking

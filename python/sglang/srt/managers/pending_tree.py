@@ -5,10 +5,10 @@ One co-walk of this tree with a native mirror of the KV cache tree (kept in
 sync through ``UnifiedTreeCore.structure_observer``) gives every waiting
 request's cache hit, comparing each shared prefix once, not once per request.
 
-Scope: a page_size 1, FULL-attention cache on the Python tree core -- device,
-or device plus a HiCache host tier, but not external storage -- and requests
-without a cache namespace; checked in ``attach_cache`` (once) and ``walkable``
-(each pass). Outside it peek-lpm is lpm.
+Scope: a page_size 1, FULL-attention cache on the Python tree core, with any of
+its tiers -- device, a HiCache host tier, and L3 storage (a HiCache storage
+backend or a cache linker) -- and requests without a cache namespace; checked in
+``attach_cache`` (once) and ``walkable`` (each pass). Outside it peek-lpm is lpm.
 
 Needs the optional ``peek-kv`` package: ``pip install "sglang[peek]"``.
 
@@ -116,19 +116,18 @@ class PendingQueueTree:
     # The walk equals per-request matching only where the mirror models the
     # cache exactly. Checked:
     #   once (attach_cache): UnifiedRadixCache on the Python UnifiedTreeCore,
-    #     page_size 1, FULL attention only, no EAGLE, a device or HiCache host
-    #     tier but no external storage, no session cache. Otherwise peek-lpm is
-    #     lpm.
-    #   each pass (walkable): mirror intact, no external storage (a linker or
-    #     storage backend, either of which can attach at runtime),
-    #     SGLANG_RADIX_FORCE_MISS off, and no waiting request with extra_key,
+    #     page_size 1, FULL attention only, no EAGLE, no session cache. Any
+    #     tier is in scope: device, HiCache host, and L3 storage. Otherwise
+    #     peek-lpm is lpm.
+    #   each pass (walkable): mirror intact, SGLANG_RADIX_FORCE_MISS off, and
+    #     no waiting request with extra_key,
     #     cache_salt, positional overrides or dLLM. Otherwise the pass is
     #     lpm's, cutoff included.
 
     def attach_cache(self, tree_cache: BasePrefixCache) -> Optional[str]:
         """Start mirroring ``tree_cache``. Returns why it is outside the walk's
-        scope, or None. A HiCache host tier is in scope; external storage (a
-        cache linker) is not -- its hits reach past the mirrored tree."""
+        scope, or None. Every tier is in scope: device, HiCache host, and L3
+        storage."""
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
         from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
             UnifiedTreeCore,
@@ -154,15 +153,12 @@ class PendingQueueTree:
         # a node stays in the tree while resident on device *or* host (dropped,
         # via on_remove, only once dead), so the co-walk's shared-prefix length
         # equals matching's device_prefix_len + host_hit_length -- lpm's
-        # num_matched_prefix_tokens. External storage is not: its hits extend
-        # num_matched_prefix_tokens past the deepest tree node (see
-        # unified_cache_linker), and the mirror never sees those tokens, so a
-        # linked cache would rank short. (A linker attached after this runs is
-        # caught each pass by walkable.)
-        if tree_cache.linker is not None or getattr(
-            tree_cache, "enable_storage", False
-        ):
-            return "the cache has external storage"
+        # num_matched_prefix_tokens. L3 storage is in scope too. A HiCache
+        # storage prefetch lands as host nodes (insert_host -> on_add), and
+        # ranking's match never reads storage directly, so the walk still equals
+        # matching. A cache linker that probes per match (load_mode other than
+        # prefetch) extends a request's hit past the tree; the policy probes it
+        # once per request, as lpm does, and ranks by the larger of the two.
         if tree_cache.enable_session_radix_cache:
             return "session radix cache"
         if core.structure_observer is not None:
@@ -188,12 +184,7 @@ class PendingQueueTree:
                     broken,
                 )
             return False
-        return not (
-            self._unwalkable
-            or self._tree_cache.linker is not None
-            or getattr(self._tree_cache, "enable_storage", False)
-            or envs.SGLANG_RADIX_FORCE_MISS.get()
-        )
+        return not (self._unwalkable or envs.SGLANG_RADIX_FORCE_MISS.get())
 
     def resident_hits(self, waiting_queue: List[Req]) -> Optional[List[int]]:
         """Each request's resident prefix length, in queue order, from one
@@ -206,6 +197,35 @@ class PendingQueueTree:
         if not self.walkable():
             return None
         return self.walk(waiting_queue)
+
+    def device_prefix_len(self, req: Req, limit: int) -> int:
+        """``req``'s device-resident prefix, up to ``limit`` tokens: matching's
+        ``device_prefix_len`` (lpm's in-batch check reads it), which the walk's
+        hit does not separate from host hits. Read-only: unlike a match it
+        neither splits nor touches nodes. Device residency is prefix-closed (a
+        node loses its device copy only after its children), so it stops at the
+        first node not on device."""
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        core = self._tree_cache.tree_core
+        head = req.origin_input_ids[:limit]
+        if len(head) < limit:
+            head = head + req.output_ids[: limit - len(head)]
+        key = RadixKey.from_req(req, head)
+        node, matched = core.root_node, 0
+        while matched < len(key):
+            child = node.children.get(key.child_key_at(matched, 1))
+            if child is None or child.evicted:
+                break
+            step = child.key.match_at(key, matched, page_size=1)
+            matched += step
+            if step < len(child.key):
+                break
+            node = child
+        return matched
+
+    def has_host_tier(self) -> bool:
+        return bool(getattr(self._tree_cache.tree_core, "enable_hicache", False))
 
     def walk(self, waiting_queue: List[Req]) -> List[int]:
         """The co-walk's resident-prefix hits, in queue order. Assumes ``sync``
