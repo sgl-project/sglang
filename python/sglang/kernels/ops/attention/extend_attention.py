@@ -656,7 +656,7 @@ def _fwd_kernel(
                     D_LIMIT=Lq,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=True,
-                    out_dtype=q.dtype,
+                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -689,7 +689,9 @@ def _fwd_kernel(
             # On all other platforms keep the original q.to(k.dtype) downcast, unless
             # BF16_DOT asks for the same upcast so that q and the dots stay BF16.
             # TODO: drop IS_GFX1250 here once the gfx1250 fp8 tl.dot issue is resolved.
-            if IS_GFX1250 or BF16_DOT:
+            if IS_FP4_MX_BLOCK16 and q.dtype != k.dtype:
+                qk = tl.dot(q.to(tl.float32), k.to(tl.float32))
+            elif IS_GFX1250 or BF16_DOT:
                 qk = tl.dot(q, k.to(q.dtype))
             else:
                 qk = tl.dot(q.to(k.dtype), k)
@@ -715,7 +717,7 @@ def _fwd_kernel(
                         D_LIMIT=Lq,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=True,
-                        out_dtype=qpe.dtype,
+                        out_dtype=tl.bfloat16,
                         ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
@@ -737,7 +739,9 @@ def _fwd_kernel(
                         mask=mask_n[None, :],
                         other=0.0,
                     )
-                if IS_GFX1250 or BF16_DOT:
+                if IS_FP4_MX_BLOCK16 and qpe.dtype != kpe.dtype:
+                    qk += tl.dot(qpe.to(tl.float32), kpe.to(tl.float32))
+                elif IS_GFX1250 or BF16_DOT:
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 else:
                     qk += tl.dot(qpe.to(kpe.dtype), kpe)
@@ -803,7 +807,7 @@ def _fwd_kernel(
                     D_LIMIT=Lv,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
-                    out_dtype=q.dtype,
+                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -832,7 +836,7 @@ def _fwd_kernel(
                 # keep softmax weights p in fp32 for the P·V dot (do not downcast to bf16)
                 # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
                 # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
-                if IS_GFX1250:
+                if IS_GFX1250 or (IS_FP4_MX_BLOCK16 and q.dtype != v.dtype):
                     dot = tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
                 elif BF16_DOT:
                     dot = tl.dot(p.to(q.dtype), v.to(q.dtype))
@@ -933,7 +937,10 @@ def _fwd_kernel(
                 K_Extend + offs_k, mask=(mask_n[None, :]) & (mask_d[:, None]), other=0.0
             )
 
-            qk = tl.dot(q, k, out_dtype=tl.float32)
+            if IS_FP4_MX_BLOCK16 and q.dtype != k.dtype:
+                qk = tl.dot(q.to(tl.float32), k.to(tl.float32), out_dtype=tl.float32)
+            else:
+                qk = tl.dot(q, k, out_dtype=tl.float32)
             if BLOCK_DPE > 0:
                 offs_kpe = (
                     (cur_seq_extend_start_idx + start_n + offs_n[None, :]) * stride_kbs
@@ -945,7 +952,10 @@ def _fwd_kernel(
                     mask=mask_n[None, :],
                     other=0.0,
                 )
-                qk += tl.dot(qpe, kpe)
+                if IS_FP4_MX_BLOCK16 and qpe.dtype != kpe.dtype:
+                    qk += tl.dot(qpe.to(tl.float32), kpe.to(tl.float32))
+                else:
+                    qk += tl.dot(qpe, kpe)
 
             if USE_EXP2:
                 qk *= sm_scale * LOG2E
@@ -1003,7 +1013,7 @@ def _fwd_kernel(
                 # keep softmax weights p in fp32 for the P·V dot (do not downcast to bf16)
                 # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
                 # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
-                if IS_GFX1250:
+                if IS_GFX1250 or (IS_FP4_MX_BLOCK16 and q.dtype != v.dtype):
                     dot = tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
                 else:
                     dot = tl.dot(p.to(v.dtype), v)
@@ -1668,7 +1678,7 @@ def _fwd_kernel_unified(
                     D_LIMIT=Lq,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=True,
-                    out_dtype=q.dtype,
+                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -1701,7 +1711,9 @@ def _fwd_kernel_unified(
             # downcasting q to fp8. No-op for a bf16 cache. (Do NOT revert to q.to(fp8).)
             # On all other platforms keep the original q.to(k.dtype) downcast.
             # TODO: remove this branch once the gfx1250 fp8 tl.dot issue is resolved.
-            if IS_GFX1250:
+            if IS_FP4_MX_BLOCK16 and q.dtype != k.dtype:
+                qk = tl.dot(q.to(tl.float32), k.to(tl.float32))
+            elif IS_GFX1250:
                 qk = tl.dot(q, k.to(q.dtype))
             else:
                 qk = tl.dot(q.to(k.dtype), k)
@@ -1727,7 +1739,7 @@ def _fwd_kernel_unified(
                         D_LIMIT=Lq,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=True,
-                        out_dtype=qpe.dtype,
+                        out_dtype=tl.bfloat16,
                         ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
@@ -1749,7 +1761,9 @@ def _fwd_kernel_unified(
                         mask=mask_n[None, :],
                         other=0.0,
                     )
-                if IS_GFX1250:
+                if IS_FP4_MX_BLOCK16 and qpe.dtype != kpe.dtype:
+                    qk += tl.dot(qpe.to(tl.float32), kpe.to(tl.float32))
+                elif IS_GFX1250:
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 else:
                     qk += tl.dot(qpe.to(kpe.dtype), kpe)
@@ -1809,7 +1823,7 @@ def _fwd_kernel_unified(
                     D_LIMIT=Lv,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
-                    out_dtype=q.dtype,
+                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -1834,7 +1848,7 @@ def _fwd_kernel_unified(
             # keep softmax weights p in fp32 for the P·V dot (do not downcast to bf16)
             # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
             # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
-            if IS_GFX1250:
+            if IS_GFX1250 or (IS_FP4_MX_BLOCK16 and q.dtype != v.dtype):
                 dot = tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
             else:
                 dot = tl.dot(p.to(v.dtype), v)

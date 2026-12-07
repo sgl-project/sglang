@@ -2211,6 +2211,245 @@ class TestTritonAttention(CustomTestCase):
         )
         torch.testing.assert_close(o_fp4, o_ref, atol=5e-3, rtol=1e-2)
 
+    def test_fp4_mx_block16_fp16_q_65504_no_overflow(self):
+        """Regression test for FP16-Q with quantized 65504 -> 65536 dequant values.
+
+        FP4MXBlock16KVCacheMethod's plain KV contract is BF16. Finite FP16 max
+        (65504) quantizes to E2M1 code 6 (4.0) with E8M0 scale 141 (2^14=16384),
+        which dequantizes to 65536 — finite in BF16, but +inf in FP16. Inline
+        dequant must stay in BF16 so FP16 queries match BF16-KV FP32 attention
+        without producing NaN (large K) or inf (large V).
+        """
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            FP4MXBlock16KVQuantizeUtil,
+        )
+
+        device = get_device()
+        D = 64
+        page_size = 16
+        pool_tokens = 32
+        slots = [29, 2]
+        sm_scale = 1.0 / (D**0.5)
+
+        def _build_sentinel_pool(H_KV, sentinel_kind):
+            k_src = torch.zeros(
+                (pool_tokens, H_KV, D), dtype=torch.float16, device=device
+            )
+            v_src = torch.zeros(
+                (pool_tokens, H_KV, D), dtype=torch.float16, device=device
+            )
+            if sentinel_kind == "large_k":
+                k_src[slots[0], :, 0] = 65504.0
+                v_src[slots[0], :, 0] = 4.0
+            else:
+                v_src[slots[0], :, 0] = 65504.0
+            k_fp4, k_sf = FP4MXBlock16KVQuantizeUtil.batched_quantize(k_src)
+            v_fp4, v_sf = FP4MXBlock16KVQuantizeUtil.batched_quantize(v_src)
+            k_bf16 = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                k_fp4, k_sf, dtype=torch.bfloat16
+            )
+            v_bf16 = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                v_fp4, v_sf, dtype=torch.bfloat16
+            )
+            if sentinel_kind == "large_k":
+                self.assertEqual(int(k_sf[slots[0], 0].item()), 141)
+                self.assertEqual(int(k_fp4[slots[0], 0, 0].item()) & 0x0F, 6)
+                self.assertEqual(k_bf16[slots[0], 0, 0].float().item(), 65536.0)
+            else:
+                self.assertEqual(int(v_sf[slots[0], 0].item()), 141)
+                self.assertEqual(int(v_fp4[slots[0], 0, 0].item()) & 0x0F, 6)
+                self.assertEqual(v_bf16[slots[0], 0, 0].float().item(), 65536.0)
+            return k_fp4, k_sf, v_fp4, v_sf, k_bf16, v_bf16
+
+        def _fp32_ref(q_fp16, k_bf16_seq, v_bf16_seq):
+            # q_fp16: [1, H_Q, D], k/v_bf16_seq: [2, H_KV, D]
+            group = q_fp16.shape[1] // k_bf16_seq.shape[1]
+            qf = q_fp16.float()
+            kf = k_bf16_seq.float().repeat_interleave(group, dim=1)
+            vf = v_bf16_seq.float().repeat_interleave(group, dim=1)
+            logits = torch.einsum("qhd,khd->hqk", qf, kf) * sm_scale
+            probs = torch.softmax(logits, dim=-1)
+            out = torch.einsum("hqk,khd->qhd", probs, vf)
+            return out.to(torch.float16)
+
+        for sentinel_kind, expected_scalar in (
+            ("large_k", 3.5234375),
+            ("large_v", 32768.0),
+        ):
+            for H_Q, H_KV in ((2, 2), (4, 2)):
+                with self.subTest(
+                    path="decode", sentinel=sentinel_kind, H_Q=H_Q, H_KV=H_KV
+                ):
+                    k_fp4, k_sf, v_fp4, v_sf, k_bf16, v_bf16 = _build_sentinel_pool(
+                        H_KV, sentinel_kind
+                    )
+                    q = torch.zeros((1, H_Q, D), dtype=torch.float16, device=device)
+                    if sentinel_kind == "large_k":
+                        q[:, :, 0] = 2.0**-12
+                    kv_indptr = torch.tensor([0, 2], dtype=torch.int32, device=device)
+                    kv_indices = torch.tensor(slots, dtype=torch.int32, device=device)
+                    num_kv_splits = torch.tensor([1], dtype=torch.int32, device=device)
+                    attn_logits = torch.empty(
+                        (1, H_Q, 1, D), dtype=torch.float32, device=device
+                    )
+                    attn_lse = torch.empty(
+                        (1, H_Q, 1), dtype=torch.float32, device=device
+                    )
+                    o = torch.empty_like(q)
+                    decode_attention_fwd(
+                        q,
+                        k_fp4,
+                        v_fp4,
+                        o,
+                        kv_indptr,
+                        kv_indices,
+                        attn_logits,
+                        attn_lse,
+                        num_kv_splits,
+                        1,
+                        sm_scale,
+                        1.0,
+                        1.0,
+                        page_size=page_size,
+                        k_scale_buffer=k_sf,
+                        v_scale_buffer=v_sf,
+                    )
+                    expected = _fp32_ref(q, k_bf16[slots], v_bf16[slots])
+                    self.assertEqual(expected[0, 0, 0].item(), expected_scalar)
+                    self.assertTrue(torch.isfinite(o).all())
+                    torch.testing.assert_close(o, expected, atol=1e-2, rtol=1e-2)
+
+                with self.subTest(
+                    path="extend_prefix", sentinel=sentinel_kind, H_Q=H_Q, H_KV=H_KV
+                ):
+                    k_fp4, k_sf, v_fp4, v_sf, k_bf16, v_bf16 = _build_sentinel_pool(
+                        H_KV, sentinel_kind
+                    )
+                    q = torch.zeros((1, H_Q, D), dtype=torch.float16, device=device)
+                    if sentinel_kind == "large_k":
+                        q[:, :, 0] = 2.0**-12
+                    k_ext = torch.zeros(
+                        (1, H_KV, D), dtype=torch.float16, device=device
+                    )
+                    v_ext = torch.zeros(
+                        (1, H_KV, D), dtype=torch.float16, device=device
+                    )
+                    qo_indptr = torch.tensor([0, 1], dtype=torch.int32, device=device)
+                    prefix_indptr = torch.tensor(
+                        [0, 1], dtype=torch.int32, device=device
+                    )
+                    prefix_kv_indices = torch.tensor(
+                        [slots[0]], dtype=torch.int32, device=device
+                    )
+                    o = torch.empty_like(q)
+                    extend_attention_fwd(
+                        q,
+                        k_ext,
+                        v_ext,
+                        o,
+                        k_fp4,
+                        v_fp4,
+                        qo_indptr,
+                        prefix_indptr,
+                        prefix_kv_indices,
+                        None,
+                        True,
+                        None,
+                        1,
+                        1.0,
+                        1.0,
+                        sm_scale=sm_scale,
+                        page_size=page_size,
+                        k_scale_buffer=k_sf,
+                        v_scale_buffer=v_sf,
+                    )
+                    expected = _fp32_ref(q, k_bf16[slots], v_bf16[slots])
+                    self.assertTrue(torch.isfinite(o).all())
+                    torch.testing.assert_close(o, expected, atol=1e-2, rtol=1e-2)
+
+                    # Also verify cross-page prefix slots [29, 2] via skip_extend=True
+                    # and unified extend_attention_fwd_unified, plus BF16 k_extend/v_extend
+                    # (target-verify dequantized path).
+                    if H_Q == 4 and H_KV == 2:
+                        o_skip = torch.empty_like(q)
+                        extend_attention_fwd(
+                            q,
+                            k_ext,
+                            v_ext,
+                            o_skip,
+                            k_fp4,
+                            v_fp4,
+                            qo_indptr,
+                            torch.tensor([0, 2], dtype=torch.int32, device=device),
+                            torch.tensor(slots, dtype=torch.int32, device=device),
+                            None,
+                            True,
+                            None,
+                            1,
+                            1.0,
+                            1.0,
+                            sm_scale=sm_scale,
+                            skip_extend=True,
+                            page_size=page_size,
+                            k_scale_buffer=k_sf,
+                            v_scale_buffer=v_sf,
+                        )
+                        self.assertTrue(torch.isfinite(o_skip).all())
+                        torch.testing.assert_close(
+                            o_skip, expected, atol=1e-2, rtol=1e-2
+                        )
+
+                        o_bf16_ext = torch.empty_like(q)
+                        extend_attention_fwd(
+                            q,
+                            k_bf16[slots[0] : slots[0] + 1].contiguous(),
+                            v_bf16[slots[0] : slots[0] + 1].contiguous(),
+                            o_bf16_ext,
+                            k_fp4,
+                            v_fp4,
+                            qo_indptr,
+                            prefix_indptr,
+                            torch.tensor([slots[1]], dtype=torch.int32, device=device),
+                            None,
+                            True,
+                            None,
+                            1,
+                            1.0,
+                            1.0,
+                            sm_scale=sm_scale,
+                            page_size=page_size,
+                            k_scale_buffer=k_sf,
+                            v_scale_buffer=v_sf,
+                        )
+                        self.assertTrue(torch.isfinite(o_bf16_ext).all())
+                        torch.testing.assert_close(
+                            o_bf16_ext, expected, atol=1e-2, rtol=1e-2
+                        )
+
+                        o_uni = torch.empty_like(q)
+                        extend_attention_fwd_unified(
+                            q,
+                            o_uni,
+                            k_fp4,
+                            v_fp4,
+                            1.0,
+                            1.0,
+                            qo_indptr,
+                            torch.tensor([0, 2], dtype=torch.int32, device=device),
+                            torch.tensor(slots, dtype=torch.int32, device=device),
+                            torch.tensor([1], dtype=torch.int32, device=device),
+                            1,
+                            sm_scale=sm_scale,
+                            is_causal=True,
+                            page_size=page_size,
+                            k_scale_buffer=k_sf,
+                            v_scale_buffer=v_sf,
+                        )
+                        self.assertTrue(torch.isfinite(o_uni).all())
+                        torch.testing.assert_close(
+                            o_uni, expected, atol=1e-2, rtol=1e-2
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

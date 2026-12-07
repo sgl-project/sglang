@@ -1977,17 +1977,18 @@ class TritonAttnBackend(AttentionBackend):
             if self._is_fp4_mx_block16_layer(kv_layer):
                 k_fp4, v_fp4, k_scale_buf, v_scale_buf = kv_layer.raw_kv()
                 quant_method = kv_layer.view.quant_method
+                # Dequantize using FP4MXBlock16KVCacheMethod's plain attention KV dtype
+                # (BF16) rather than q.dtype: quantized FP16 max (65504) dequantizes to
+                # 65536, which is finite in BF16 but overflows to inf in FP16.
                 k = quant_method.dequantize_kv_tensor(
                     k_fp4[cache_loc],
                     k_scale_buf[cache_loc],
                     layer.layer_id,
-                    dtype=q.dtype,
                 )
                 v = quant_method.dequantize_kv_tensor(
                     v_fp4[cache_loc],
                     v_scale_buf[cache_loc],
                     layer.layer_id,
-                    dtype=q.dtype,
                 )
             else:
                 k_buffer, v_buffer = kv_layer.kv()

@@ -594,7 +594,7 @@ def _fwd_kernel_stage1(
                     D_LIMIT=Lk,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
-                    out_dtype=q.dtype,
+                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -619,8 +619,13 @@ def _fwd_kernel_stage1(
                     other=0.0,
                 )
             # Reduce in fp32; a bf16 tl.sum rounds each partial sum in compiler order.
-            # Cast the product, not q and k, to avoid a fp32 [BLOCK_N, D] tile.
-            qk = tl.sum((q[None, :] * k).to(tl.float32), 1)
+            # Cast the product, not q and k, to avoid a fp32 [BLOCK_N, D] tile, except
+            # when fp4_mx_block16 dequantizes KV to bf16 while Q is fp16 (65504 -> 65536
+            # overflows fp16, and promoting both to fp32 preserves fp16 Q mantissa).
+            if IS_FP4_MX_BLOCK16 and q.dtype != k.dtype:
+                qk = tl.sum(q[None, :].to(tl.float32) * k.to(tl.float32), 1)
+            else:
+                qk = tl.sum((q[None, :] * k).to(tl.float32), 1)
             qk *= sm_scale_withk
 
             if logit_cap > 0:
@@ -666,7 +671,7 @@ def _fwd_kernel_stage1(
                     D_LIMIT=Lv,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
-                    out_dtype=q.dtype,
+                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -1068,7 +1073,7 @@ def _fwd_grouped_kernel_stage1(
                         D_LIMIT=Lk,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=True,
-                        out_dtype=q_k.dtype,
+                        out_dtype=tl.bfloat16,
                         ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
@@ -1087,7 +1092,9 @@ def _fwd_grouped_kernel_stage1(
                         mask=(offs_n[None, :] < split_kv_end) & (mask_d[:, None]),
                         other=0.0,
                     )
-                if IS_GFX1250:
+                if IS_FP4_MX_BLOCK16 and q_k.dtype != k.dtype:
+                    qk = tl.dot(q_k.to(tl.float32), k.to(tl.float32))
+                elif IS_GFX1250:
                     qk = tl.dot(q_k, k.to(q_k.dtype))
                 else:
                     qk = tl.dot(q_k, k)
@@ -1113,7 +1120,7 @@ def _fwd_grouped_kernel_stage1(
                             D_LIMIT=Lk,
                             PAGE_SIZE=PAGE_SIZE,
                             TRANSPOSED=True,
-                            out_dtype=qpe.dtype,
+                            out_dtype=tl.bfloat16,
                             ALIGNED_LOAD=IS_FP4_ALIGNED,
                         )
                     else:
@@ -1132,7 +1139,10 @@ def _fwd_grouped_kernel_stage1(
                             mask=(offs_n[None, :] < split_kv_end) & (mask_dpe[:, None]),
                             other=0.0,
                         )
-                    qk += tl.dot(qpe, kpe.to(qpe.dtype))
+                    if IS_FP4_MX_BLOCK16 and qpe.dtype != kpe.dtype:
+                        qk += tl.dot(qpe.to(tl.float32), kpe.to(tl.float32))
+                    else:
+                        qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 qk *= sm_scale_withk
 
                 if logit_cap > 0:
@@ -1187,7 +1197,7 @@ def _fwd_grouped_kernel_stage1(
                         D_LIMIT=Lv,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=False,
-                        out_dtype=q_k.dtype,
+                        out_dtype=tl.bfloat16,
                         ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 elif V_TOKENS_LAST:
@@ -1230,7 +1240,7 @@ def _fwd_grouped_kernel_stage1(
                 # fp32 SDPA reference (recovers gfx1250 R1 GSM8K ~0.82 -> ~0.92 with
                 # attention idealized). On other platforms restore the p.to(v.dtype) cast.
                 # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
-                if IS_GFX1250:
+                if IS_GFX1250 or (IS_FP4_MX_BLOCK16 and q_k.dtype != v.dtype):
                     acc += tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
                 else:
                     acc += tl.dot(p.to(v.dtype), v)
