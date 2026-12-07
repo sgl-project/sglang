@@ -865,11 +865,6 @@ class OpenAIServingChat(OpenAIServingBase):
         remaining_logprobs = choice_logprobs
 
         finishing = finish_reason_type is not None and finish_reason_type != "abort"
-        harmony_delta = (
-            delta
-            if self.tool_call_parser == self.reasoning_parser == "gpt-oss"
-            else None
-        )
         # Handle reasoning content
         if self.reasoning_parser and request.separate_reasoning:
             reasoning_text, delta = self._process_reasoning_stream(
@@ -927,7 +922,7 @@ class OpenAIServingChat(OpenAIServingBase):
         ):
             async for chunk in self._process_tool_call_stream(
                 index,
-                harmony_delta if harmony_delta is not None else delta,
+                delta,
                 parser_dict,
                 content,
                 request,
@@ -1786,13 +1781,11 @@ class OpenAIServingChat(OpenAIServingBase):
         # when --reasoning-parser is configured, so builtin xgrammar
         # tags must describe only the post-reasoning tool-call suffix.
         xgrammar_reasoning = thinking_mode and (self.reasoning_parser is None)
-        # Exception: xgrammar's post-reasoning harmony tag cannot start with
-        # `<|start|>assistant`, so after `<|end|>` a forced call can only stop
-        # on `<|call|>`. The gpt-oss tag must own the analysis channel instead.
+        # Harmony must own analysis and the next assistant opener; activating its
+        # suffix after <|end|> otherwise allows only an empty <|call|> stop.
         harmony_tag_reasoning = (
-            self.tool_call_parser == "gpt-oss"
+            self.tool_call_parser == self.reasoning_parser == "gpt-oss"
             and thinking_mode
-            and self.reasoning_parser is not None
         )
         tool_call_reasoning_in_grammar = False
         tool_call_constraint = None
@@ -3073,11 +3066,6 @@ class OpenAIServingChat(OpenAIServingBase):
                 text, finish_reason, request, text
             )
 
-            harmony_text = (
-                text
-                if self.tool_call_parser == self.reasoning_parser == "gpt-oss"
-                else None
-            )
             # Handle reasoning content
             reasoning_text = None
             tool_calls = None
@@ -3122,7 +3110,6 @@ class OpenAIServingChat(OpenAIServingBase):
                 and not answer_started
             ):
                 history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
-                # Preserve channel framing so quoted headers in final text stay content.
                 tool_calls, text, finish_reason = self._process_tool_calls(
                     text,
                     effective_tools,
@@ -3134,7 +3121,6 @@ class OpenAIServingChat(OpenAIServingBase):
                         request._response_parser_tool_grammar,
                         request._response_parser_grammar_start,
                     ),
-                    raw_text=harmony_text,
                 )
 
             # Extract prompt_token_ids if requested
@@ -3349,7 +3335,6 @@ class OpenAIServingChat(OpenAIServingBase):
         history_tool_calls_cnt: int = 0,
         response_parser_prefix: str = "",
         constrained: bool = False,
-        raw_text: Optional[str] = None,
     ) -> ToolCallProcessingResult:
         """Process tool calls in the response"""
 
@@ -3369,10 +3354,9 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             detector_owns_format = parser.owns_tool_format()
             should_try_parser = not is_required or detector_owns_format
-            parser_text = raw_text if raw_text is not None else text
-            if should_try_parser and parser.has_tool_call(parser_text):
+            if should_try_parser and parser.has_tool_call(text):
                 try:
-                    text, call_info_list = parser.parse_non_stream(parser_text)
+                    text, call_info_list = parser.parse_non_stream(text)
                     if not call_info_list:
                         logger.warning(
                             "Tool call marker present but no complete call parsed "
