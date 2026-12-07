@@ -163,13 +163,13 @@ jobs:
 
   nightly-test-1-npu-a3:
     name: nightly-test-1-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       self_name: nightly-test-1-npu-a3
-      runner_config: linux-aarch64-a3-2-
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-2
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '90'
       timeout_per_file: '3600'
@@ -179,13 +179,13 @@ jobs:
 
   nightly-test-2-npu-a3:
     name: nightly-test-2-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       self_name: nightly-test-2-npu-a3
-      runner_config: linux-aarch64-a3-2-
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-4
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '90'
       timeout_per_file: '3600'
@@ -196,13 +196,13 @@ jobs:
   # The nightly-test-4-npu-a3 suite is split across 2 parallel partition jobs, mirroring extra-b-test-4-npu-a3 in the PR pipeline.
   nightly-test-4-npu-a3:
     name: nightly-test-4-npu-a3
-    if: false
+    if: true
     needs: [set-image-config, sgl-router-build-aarch64]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       self_name: nightly-test-4-npu-a3
-      runner_config: linux-aarch64-a3-4-
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-6
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '120'
       timeout_per_file: '5400'
@@ -215,13 +215,13 @@ jobs:
 
   nightly-test-8-npu-a3:
     name: nightly-test-8-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       self_name: nightly-test-8-npu-a3
-      runner_config: linux-aarch64-a3-8-
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-8
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '60'
       timeout_per_file: '3600'
@@ -231,13 +231,13 @@ jobs:
 
   nightly-test-16-npu-a3:
     name: nightly-test-16-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       self_name: nightly-test-16-npu-a3
-      runner_config: linux-aarch64-a3-16-
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-16
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '120'
       timeout_per_file: '3600'
@@ -245,11 +245,11 @@ jobs:
       skip_pr_test_health_check: 'true'
     secrets: inherit
 
-  # Temporary PR rerun pipeline: the only enabled test job, running just the
-  # Qwen3.6-27B 1080p single-node perf case.
+  # Disabled in the temporary PR rerun pipeline: only the nightly-test-* suites
+  # below are enabled.
   nightly-perf-test-2-npu-a3:
     name: nightly-perf-test-2-npu-a3
-    if: true
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -361,10 +361,9 @@ jobs:
        device_type_for_deps: 'a5'
        run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
 
-  # Disabled in the temporary PR rerun pipeline: the single-node perf case does
-  # not need the router.
+  # Enabled because the nightly-test-4-npu-a3 PD suite needs the prebuilt router.
   sgl-router-build-aarch64:
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
