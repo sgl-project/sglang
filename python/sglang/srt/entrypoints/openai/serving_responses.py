@@ -3060,7 +3060,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         def _namespace_field(state: dict) -> dict:
             return {"namespace": state["namespace"]} if state["namespace"] else {}
 
-        def _close_tool_call_state(tool_index: int):
+        def _close_tool_call_state(tool_index: int, cut_off: bool = False):
             state = tool_call_states.get(tool_index)
             if state is None or state.get("done"):
                 return []
@@ -3113,7 +3113,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             else:
                 item_status = (
                     "incomplete"
-                    if tool_index in _incomplete_tool_call_indices(tool_parser)
+                    if cut_off
+                    or tool_index in _incomplete_tool_call_indices(tool_parser)
                     else "completed"
                 )
                 completed_item = ResponseFunctionToolCall(
@@ -3540,8 +3541,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             yield ev
         for ev in _close_message_item():
             yield ev
+        # Most detectors do not mark a call cut off by the token limit, so a
+        # call still open when generation stops early is unfinished.
+        cut_off = self._status_from_finish_reason(finish_reason) != "completed"
         for tool_index in list(tool_call_states):
-            for ev in _close_tool_call_state(tool_index):
+            for ev in _close_tool_call_state(tool_index, cut_off=cut_off):
                 yield ev
 
         final_output_items = list(emitted_items)

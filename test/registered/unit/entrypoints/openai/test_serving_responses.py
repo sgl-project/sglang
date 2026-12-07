@@ -166,6 +166,60 @@ class InputMessageConstructionTestCase(CustomTestCase):
             with self.assertRaises(Rendered):
                 asyncio.run(serving.create_responses(request))
 
+    def test_streamed_truncated_call_echo_reaches_rendering(self):
+        class Rendered(Exception):
+            pass
+
+        text = (
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.weather:0"
+            '<|tool_call_argument_begin|>{"city": "Beij'
+        )
+        tools = [{"type": "function", "name": "weather"}]
+        for finish, status in (("length", "incomplete"), ("stop", "completed")):
+            with self.subTest(finish=finish):
+                serving = make_serving()
+                serving.reasoning_parser = None
+                serving.tool_call_parser = "kimi_k2"
+                request = ResponsesRequest(
+                    model="x", input="weather?", tools=tools, stream=True, store=False
+                )
+                last = engine_chunk(text, finish=True)
+                last["meta_info"]["finish_reason"] = {"type": finish}
+                events = StreamFixture(serving, request).run_seq(
+                    [engine_chunk(text[:60]), last]
+                )
+                (call,) = [
+                    payload["item"]
+                    for kind, payload in events
+                    if kind == "response.output_item.done"
+                    and payload["item"]["type"] == "function_call"
+                ]
+                self.assertEqual(call["arguments"], '{"city": "Beij')
+                self.assertEqual(call["status"], status)
+
+                # A stateless client replays the streamed call with its result.
+                replay = ResponsesRequest(
+                    model="x",
+                    input=[
+                        {"role": "user", "content": "weather?"},
+                        call,
+                        {
+                            "type": "function_call_output",
+                            "call_id": call["call_id"],
+                            "output": "Error: arguments are not valid JSON",
+                        },
+                    ],
+                    tools=tools,
+                    store=False,
+                )
+                with patch.object(serving, "_make_request", side_effect=Rendered):
+                    if status == "incomplete":
+                        with self.assertRaises(Rendered):
+                            asyncio.run(serving.create_responses(replay))
+                    else:
+                        response = asyncio.run(serving.create_responses(replay))
+                        self.assertEqual(response.status_code, 400)
+
     def test_stored_invalid_arguments_keep_legacy_fallback(self):
         for arguments in ('{"city": "Beij', "[]", "null", [], False):
             with self.subTest(arguments=arguments):
