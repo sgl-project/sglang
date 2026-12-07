@@ -3600,6 +3600,7 @@ def test_dfly_draft_rows_reach_the_sparse_kernel_whole(
 
     kernel_owner = SimpleNamespace(
         device_sm_major=9,
+        flashmla_sparse_head_padding=64,
         dsa_index_topk=index_topk,
         _call_flash_mla_sparse_fwd=kernel,
     )
