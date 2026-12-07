@@ -45,6 +45,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.utils import validate_quant_param_compatibility
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -67,18 +68,23 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
 )
-from sglang.srt.models.qwen2_moe import Qwen2MoeMLP, Qwen2MoeSparseMoeBlock
+from sglang.srt.models.qwen2_moe import (
+    Qwen2MoeMLP,
+    Qwen2MoeSparseMoeBlock,
+    num_fusable_qwen_shared_experts,
+    qwen_shared_experts_fusion_disable_reason,
+)
 from sglang.srt.runtime_context import get_parallel, get_stream
 from sglang.srt.utils import (
     LazyValue,
     cpu_has_amx_support,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +92,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_cpu = is_cpu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 # The fused attention prologue is a gfx950-only aiter op; gate the arch here so
 # other HIP devices never take the fused path.
 _use_fused_prologue = _use_aiter and is_gfx95_supported()
@@ -657,8 +663,6 @@ class Qwen3HybridLinearDecoderLayer(nn.Module):
                 alt_stream=alt_stream,
                 prefix=add_prefix("mlp", prefix.replace(".linear_attn", "")),
                 is_nextn=is_nextn,
-                support_shared_expert_fusion=True,
-                enable_cuda_shared_expert_fusion=True,
                 reduce_results=False,
             )
         else:
@@ -829,8 +833,6 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
                 alt_stream=alt_stream,
                 prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
                 is_nextn=is_nextn,
-                support_shared_expert_fusion=True,
-                enable_cuda_shared_expert_fusion=True,
                 reduce_results=False,
             )
         else:
@@ -1178,6 +1180,19 @@ class Qwen3NextForCausalLM(nn.Module):
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
+    # Qwen2MoeSparseMoeBlock appends the fused shared expert after routing.
+    shared_experts_appended_by_layer = True
+
+    @staticmethod
+    def shared_experts_fusion_disable_reason(hf_config, quant_config):
+        return qwen_shared_experts_fusion_disable_reason(
+            hf_config, quant_config, fuses_on_cuda=True
+        )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return num_fusable_qwen_shared_experts(hf_config, fuses_on_cuda=True)
+
     def __init__(
         self,
         config: Qwen3NextConfig,
@@ -1212,7 +1227,7 @@ class Qwen3NextForCausalLM(nn.Module):
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
 
-        self.num_fused_shared_experts = self._get_num_fused_shared_experts()
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         if self.num_fused_shared_experts > 1:
             raise ValueError(
                 "Qwen3-Next shared expert fusion currently supports exactly one "
@@ -1232,14 +1247,6 @@ class Qwen3NextForCausalLM(nn.Module):
     @property
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
-
-    def _get_num_fused_shared_experts(self) -> int:
-        if not hasattr(self.model, "layers"):
-            return 0
-        for layer in self.model.layers:
-            if isinstance(layer.mlp, Qwen2MoeSparseMoeBlock):
-                return layer.mlp.num_fused_shared_experts
-        return 0
 
     @torch.no_grad()
     def forward(

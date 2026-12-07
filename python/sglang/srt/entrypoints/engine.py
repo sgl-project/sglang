@@ -98,6 +98,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
 )
+from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -1507,6 +1508,7 @@ class Engine(EngineScoreMixin, EngineBase):
             except FileNotFoundError:
                 pass
             self._multi_tokenizer_shm = None
+            unlink_pushed_counts(self.port_args.instance_id)
         try:
             if (
                 self.tokenizer_manager is not None
@@ -1972,7 +1974,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         ):
             assert_pkg_version(
                 "flashinfer_python",
-                "0.7.5.post1",
+                "0.7.6.post1",
                 "Please uninstall the old version and "
                 "reinstall the latest version by following the instructions "
                 "at https://docs.flashinfer.ai/installation.html.",
