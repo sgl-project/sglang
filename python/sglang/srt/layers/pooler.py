@@ -304,10 +304,13 @@ class CrossEncodingPooler(nn.Module):
         config: PretrainedConfig,
         classifier: nn.Module,
         pooler: Optional[nn.Module] = None,
+        *,
+        batch_cls: bool = False,
     ):
         super().__init__()
         self.classifier = classifier
         self.pooler = pooler
+        self.batch_cls = batch_cls
         self.default_activation_function = get_cross_encoder_activation_function(config)
 
     def forward(
@@ -316,6 +319,16 @@ class CrossEncodingPooler(nn.Module):
         forward_batch: ForwardBatch,
     ) -> EmbeddingPoolerOutput:
         """Pools sentence pair scores from the hidden_states."""
+
+        if self.batch_cls:
+            # Keep a singleton token axis for heads expecting [batch, seq, hidden].
+            if forward_batch.extend_seq_lens.numel() == 1:
+                cls = hidden_states[:1]
+            else:
+                cls = pool_hidden_states(PoolingType.CLS, hidden_states, forward_batch)
+            logits = self.classifier(cls.unsqueeze(1))
+            scores = self.default_activation_function(logits).squeeze(-1)
+            return EmbeddingPoolerOutput(embeddings=scores)
 
         prompt_lens = forward_batch.extend_seq_lens
 
