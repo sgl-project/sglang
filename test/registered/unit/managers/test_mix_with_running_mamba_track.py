@@ -69,6 +69,7 @@ class _Req:
         self.extend_end = origin_len
         self.mamba_branching_seqlen = None
         self.decode_batch_idx = 3
+        self.bidir_prefix_len = -1
         self.kv = SimpleNamespace(
             mamba_ping_pong_track_buffer=torch.tensor(buf, dtype=torch.int64),
             mamba_ping_pong_empty=[slot == -1 for slot in buf],
