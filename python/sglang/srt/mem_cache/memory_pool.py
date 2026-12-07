@@ -3194,11 +3194,15 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
-        global_layer_id = layer.layer_id if layer is not None else layer_id
 
         if self.is_quantized_kv_cache:
             if dcp_kv_mask is not None:
                 raise RuntimeError("dcp_kv_mask is not supported for FP4 KV cache.")
+            global_layer_id = (
+                layer.layer_id
+                if layer is not None
+                else self.model_layer_ids[layer_id - self.start_layer]
+            )
             self._set_quantized_kv_buffer(
                 layer_id,
                 global_layer_id,

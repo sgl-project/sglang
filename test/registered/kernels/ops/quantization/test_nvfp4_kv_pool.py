@@ -60,7 +60,7 @@ def test_hybrid_swa_pool_stores_native_fp4_per_sub_pool():
         loc, window_locs={SWAKVPool.WINDOW_SUB_POOL: loc}, physical=True
     )
     for layer_id in (*full_ids, *swa_ids):
-        pool.set_kv_buffer(
+        pool.layer_router.layer(layer_id).store(
             SimpleNamespace(layer_id=layer_id), write_loc, k, v, None, None
         )
 
@@ -115,7 +115,7 @@ def test_hybrid_swa_pool_raw_buffers_route_per_sub_pool():
     )
     # Write only layers 1 (full) and 2 (sliding window).
     for layer_id in (1, 2):
-        pool.set_kv_buffer(
+        pool.layer_router.layer(layer_id).store(
             SimpleNamespace(layer_id=layer_id), write_loc, k, v, None, None
         )
 
