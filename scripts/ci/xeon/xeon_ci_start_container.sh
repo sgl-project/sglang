@@ -12,7 +12,8 @@
 #     in the container cannot leave files (e.g. .git/hooks) that later run on the
 #     host.
 # Trusted runs (push to main, schedule, workflow_dispatch, workflow_call) keep the
-# token and read-write bind mounts. XEON_CI_UNTRUSTED=1|0 overrides the event check.
+# token (in the environment only) and read-write bind mounts.
+# XEON_CI_UNTRUSTED=1|0 overrides the event check.
 #
 # Run this script from a trusted checkout (the base branch), never from the PR.
 # Remove containers with xeon_ci_remove_container.sh so their overlays go too.
@@ -45,6 +46,9 @@ esac
 WORKSPACE=${GITHUB_WORKSPACE:-$PWD}
 CACHES=(huggingface sgl_eval)
 OVERLAY_ROOT="$HOME/.cache/sglang-xeon-ci-pr-overlay"
+# Host-side helper (whiteouts, removing root-owned overlay files). Never the
+# sglang_xeon image: on PR runs that image is built from the PR's Dockerfile.
+HELPER_IMAGE=${XEON_CI_HELPER_IMAGE:-busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec}
 
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 
@@ -76,10 +80,12 @@ remove_overlay() {  # remove_overlay <container name>
   for c in "${CACHES[@]}"; do
     docker volume rm -f "${n}-${c}" >/dev/null 2>&1 || true
   done
-  if [[ -d $OVERLAY_ROOT/$n ]]; then
-    # Upper layers hold root-owned files written in the container.
-    docker run --rm --entrypoint rm -v "$OVERLAY_ROOT:/o" "$IMAGE" -rf "/o/$n" >/dev/null 2>&1 \
-      || rm -rf "${OVERLAY_ROOT:?}/$n" 2>/dev/null || true
+  if [[ -d $OVERLAY_ROOT/$n && ! -L $OVERLAY_ROOT/$n ]]; then
+    # Upper layers hold root-owned files written in the container. Mount only this
+    # container's directory into the helper, never the whole overlay root.
+    docker run --rm -v "$OVERLAY_ROOT/$n:/o" "$HELPER_IMAGE" \
+      find /o -mindepth 1 -delete >/dev/null 2>&1 || true
+    rm -rf "${OVERLAY_ROOT:?}/$n" 2>/dev/null || true
   fi
 }
 
@@ -100,10 +106,10 @@ if [[ $UNTRUSTED == 1 ]]; then
     lower="$HOME/.cache/$c"
     mkdir -p "$lower" "$OVERLAY_ROOT/$NAME/$c/upper" "$OVERLAY_ROOT/$NAME/$c/work"
     if [[ $c == huggingface ]]; then
-      # Hide tokens that trusted runs' `hf auth login` stored in the host cache:
+      # Hide any token an earlier `hf auth login` stored in the host cache:
       # a 0/0 character device in the upper layer is an overlayfs whiteout.
-      docker run --rm --entrypoint sh -v "$OVERLAY_ROOT/$NAME/$c/upper:/u" "$IMAGE" \
-        -c 'mknod /u/token c 0 0 && mknod /u/stored_tokens c 0 0'
+      docker run --rm -v "$OVERLAY_ROOT/$NAME/$c/upper:/u" "$HELPER_IMAGE" \
+        sh -c 'mknod /u/token c 0 0 && mknod /u/stored_tokens c 0 0'
     fi
     docker volume create --driver local \
       --opt type=overlay --opt device=overlay \

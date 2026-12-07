@@ -127,22 +127,14 @@ jobs:
           sudo rm -rf ${{ github.workspace }} || true
           sudo mkdir -p ${{ github.workspace }}
           sudo chown $(id -u):$(id -g) ${{ github.workspace }}
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          clean: false
-          persist-credentials: false
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
-          # Fork PR code under pull_request_target: pr-gate.yml approved this exact commit
-          # first, and the checkout keeps no credentials.
-          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
-
-      # Host-side container setup runs from the trusted ref (the base branch under
-      # pull_request_target), never from the PR checkout.
+      # Host-side container setup runs from the workflow's own revision (main, or the
+      # base branch under pull_request_target), never from the code under test. It is
+      # checked out into the still-empty workspace and moved to RUNNER_TEMP before the
+      # PR checkout, so no path in the PR (e.g. a `trusted-ci` symlink) is ever followed.
       - name: Checkout trusted CI scripts
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.sha }}
           path: trusted-ci
           sparse-checkout: scripts/ci/xeon
           persist-credentials: false
@@ -152,6 +144,19 @@ jobs:
           TRUSTED_CI="${RUNNER_TEMP}/trusted-ci"
           rm -rf "${TRUSTED_CI}" && mv trusted-ci "${TRUSTED_CI}"
           echo "TRUSTED_CI=${TRUSTED_CI}/scripts/ci/xeon" >> "$GITHUB_ENV"
+          # Host-side logs also stay out of the PR checkout.
+          rm -rf "${RUNNER_TEMP}/xeon-logs" && mkdir -p "${RUNNER_TEMP}/xeon-logs"
+          echo "XEON_LOG_DIR=${RUNNER_TEMP}/xeon-logs" >> "$GITHUB_ENV"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          clean: false
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
+          # Fork PR code under pull_request_target: pr-gate.yml approved this exact commit
+          # first, and the checkout keeps no credentials.
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       - name: Check disk space
         timeout-minutes: 10
@@ -196,6 +201,11 @@ jobs:
           # came from stale layers). One build per job, one container per box.
           CHECKOUT_SHA=$(git rev-parse HEAD)
           echo "Building Xeon image from checkout ${CHECKOUT_SHA}"
+          # The host reads this file: refuse a symlink (e.g. to a host secret).
+          if [[ -L docker/xeon.Dockerfile || ! -f docker/xeon.Dockerfile ]]; then
+            echo "::error::docker/xeon.Dockerfile must be a regular file"
+            exit 1
+          fi
 
           docker build \
             --build-arg "SGLANG_REPO=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
@@ -213,11 +223,8 @@ jobs:
         timeout-minutes: 120
         run: |
           set -uo pipefail
-          # Trusted runs log in with the host token; PR runs get none (see the start script).
-          HF_LOGIN=""
-          if [[ "${XEON_CI_UNTRUSTED}" != "1" ]]; then
-            HF_LOGIN='hf auth login --token "$HF_TOKEN" && '
-          fi
+          # No `hf auth login`: it would store the token in the host HF cache. Trusted
+          # runs get HF_TOKEN in the environment; PR runs get none (see the start script).
 
           # One socket-pinned container. Physical cores only (0-31 = socket0,
           # 32-63 = socket1); logical/HT siblings (64-127) are never bound.
@@ -233,13 +240,13 @@ jobs:
               -e SGLANG_CPU_OMP_THREADS_BIND="$cpus" || return 1
             docker exec -w /sglang-checkout/ "$cname" bash -c \
               "source /opt/.venv/bin/activate && env -u SGLANG_USE_CPU_ENGINE python3 -c 'import torch; import sgl_kernel; from sglang.srt.platforms import current_platform; assert current_platform.is_cpu(), current_platform; assert torch.cpu._is_amx_tile_supported(); assert hasattr(torch.ops.sgl_kernel, \"convert_weight_packed\")' && \
-               ${HF_LOGIN}cd ./test && python3 run_suite.py --hw cpu --suite ${{ matrix.suite }} --auto-partition-id $pid --auto-partition-size ${{ matrix.part_size }} --timeout-from-est-time"
+               cd ./test && python3 run_suite.py --hw cpu --suite ${{ matrix.suite }} --auto-partition-id $pid --auto-partition-size ${{ matrix.part_size }} --timeout-from-est-time"
           }
 
           # socket0 -> part_lo, socket1 -> part_hi; run concurrently, wait both.
-          run_socket 0 "0-31"  0 ${{ matrix.part_lo }} > s0.log 2>&1 &
+          run_socket 0 "0-31"  0 ${{ matrix.part_lo }} > "${XEON_LOG_DIR}/s0.log" 2>&1 &
           P0=$!
-          run_socket 1 "32-63" 1 ${{ matrix.part_hi }} > s1.log 2>&1 &
+          run_socket 1 "32-63" 1 ${{ matrix.part_hi }} > "${XEON_LOG_DIR}/s1.log" 2>&1 &
           P1=$!
 
           rc=0
@@ -247,9 +254,9 @@ jobs:
           wait $P1 || rc=1
 
           echo "==================== socket0 (partition ${{ matrix.part_lo }}) ===================="
-          cat s0.log || true
+          cat "${XEON_LOG_DIR}/s0.log" || true
           echo "==================== socket1 (partition ${{ matrix.part_hi }}) ===================="
-          cat s1.log || true
+          cat "${XEON_LOG_DIR}/s1.log" || true
           exit $rc
 
       # ============================ Common ================================= #
