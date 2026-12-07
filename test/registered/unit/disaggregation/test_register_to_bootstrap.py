@@ -153,6 +153,9 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr._register_topology_row = CommonKVManager._register_topology_row.__get__(
             mgr, CommonKVManager
         )
+        mgr._registered_attn_tp_cp = CommonKVManager._registered_attn_tp_cp.__get__(
+            mgr, CommonKVManager
+        )
 
         # Set attributes that register_to_bootstrap reads
         mgr.dist_init_addr = dist_init_addr
