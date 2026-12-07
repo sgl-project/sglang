@@ -34,6 +34,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
 from sglang.srt.multimodal.media_budget import (
     clear_inherited_media_budget,
     wait_for_all,
+    worker_result,
 )
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
@@ -1079,7 +1080,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             try:
                 if multimodal_tokens_pattern.match(text_part):
                     modality, raw_data, frame_limit = next(task_info_iter)
-                    result = next(futures_iter).result()
+                    result = await worker_result(next(futures_iter))
 
                     is_precomputed, new_imgs, new_vids, new_auds = (
                         self._process_loaded_mm_data(modality, raw_data, result)
