@@ -708,7 +708,7 @@ impl PreparedRequest {
 
     pub(super) fn engine_rid(&self) -> Option<String> {
         // Caller IDs are unsafe for prefix aborts; fan-out regenerates IDs.
-        // PD shares the minted ID, but only decode arms abort-on-drop.
+        // PD shares the minted ID; prefill and decode both arm abort-on-drop.
         if self.caller_set_rid || self.fans_out {
             return None;
         }

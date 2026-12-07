@@ -57,6 +57,13 @@ def extract_all_tiles(
     return tiles
 
 
+def tile_hann_window(height: int, width: int, device: torch.device) -> torch.Tensor:
+    # Nonzero endpoints keep the outermost tile pixels covered.
+    wy = torch.hann_window(height + 2, device=device)[1:-1]
+    wx = torch.hann_window(width + 2, device=device)[1:-1]
+    return wy[:, None] * wx[None, :]
+
+
 def stitch_tiles_hanning(
     tiles: list[torch.Tensor],
     grid: TileGrid,
@@ -70,11 +77,7 @@ def stitch_tiles_hanning(
     hr_tile_h, hr_tile_w = first.shape[2], first.shape[3]
     device = first.device
 
-    # nonzero endpoints keep the outermost tile pixels covered
-    wy = torch.hann_window(hr_tile_h + 2, device=device)[1:-1]
-    wx = torch.hann_window(hr_tile_w + 2, device=device)[1:-1]
-    window = (wy[:, None] * wx[None, :])[None, None]
-    del wy, wx
+    window = tile_hann_window(hr_tile_h, hr_tile_w, device)[None, None]
 
     out_h = original_h * scale
     out_w = original_w * scale
