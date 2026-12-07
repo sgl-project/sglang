@@ -1182,8 +1182,6 @@ def fused_recurrent_gated_delta_rule_update_fwd(
 
 class FusedRecurrentUpdateFunction(torch.autograd.Function):
     @staticmethod
-    # The kernel steps initial_state_source's slots by stride(0) and updates
-    # them in place, so a strided pool is passed through as is.
     @input_guard(keep_strides=("initial_state_source",))
     def forward(
         ctx,
