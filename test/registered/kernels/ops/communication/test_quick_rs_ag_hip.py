@@ -292,7 +292,12 @@ def _check_two_tiles(rank, world_size, device):
 
     _expect_raises(
         lambda: m.QuickRsAg(dist.group.WORLD, 1 << 20, rs_two_tiles_min=rank % 2),
-        "differs across ranks",
+        "rs_two_tiles_min differs across ranks",
+    )
+    # max_bytes sets the buffer layout peers write into: a difference must fail to open, not corrupt a buffer
+    _expect_raises(
+        lambda: m.QuickRsAg(dist.group.WORLD, (1 << 20) * (1 + rank % 2)),
+        "max_bytes differs across ranks",
     )
     gfx950 = torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx950")
     with m.QuickRsAg(dist.group.WORLD, 1 << 20) as qr:
@@ -379,6 +384,7 @@ class TestQuickRsAgGate(CustomTestCase):
                     (((1 << 30) + 1,), "max_bytes"),
                     ((1 << 20,), "world size 2, 4 or 8"),
                     ((1 << 20, 9), "unknown quick reduce level"),
+                    ((1 << 20, quick_rs_ag_hip.RAW), "all-gather level only"),
                 ):
                     _expect_raises(
                         lambda: quick_rs_ag_hip.QuickRsAg(dist.group.WORLD, *args),
