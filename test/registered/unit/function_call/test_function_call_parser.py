@@ -4253,8 +4253,11 @@ class TestLing3Detector(unittest.TestCase):
             (["hello!\n<tool_call>get_da"], "hello!", []),
             (["hello!\n", call], "hello!", ["get_date"]),
             (["ok\u3000", call, "\u00a0"], "ok", ["get_date"]),
-            (["a\n", call + call, "b"], "a\nb", ["get_date", "get_date"]),
-            (["a", "\n", "b", "\n"], "a\nb", []),
+            (["a\n", call + call, "b"], "ab", ["get_date", "get_date"]),
+            (["a\n", call, "\nb"], "a\nb", ["get_date"]),
+            (["a", "\n", "b", "\n"], "a\nb\n", []),
+            (["done\n"], "done\n", []),
+            (["\n"], "\n", []),
         ]
         for chunks, expected_text, expected_names in cases:
             with self.subTest(chunks=chunks):

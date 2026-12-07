@@ -2890,7 +2890,7 @@ class ServingChatTestCase(CustomTestCase):
                 )
                 self.assertEqual(
                     order,
-                    ["A", (0, "get_date"), *" \nB", (1, "get_date"), *"尾文 <tool_"],
+                    ["A", (0, "get_date"), "B", (1, "get_date"), *"尾文 <tool_"],
                 )
                 self.assertEqual(arguments, {0: "{}", 1: "{}"})
 

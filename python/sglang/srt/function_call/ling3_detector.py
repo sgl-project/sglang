@@ -26,6 +26,7 @@ class Ling3Detector(Glm4MoeDetector):
     def __init__(self):
         super().__init__()
         self._pending_whitespace = ""
+        self._seen_tool_call = False
         self.func_detail_regex = re.compile(
             r"\A<tool_call>\s*(.*?)(?:(?:\\n|\n)\s*|(?=<arg_key>)|(?=</tool_call>))"
             r"(<arg_key>.*?)?</tool_call>",
@@ -36,20 +37,26 @@ class Ling3Detector(Glm4MoeDetector):
         self, new_text: str, tools: list[Tool]
     ) -> StreamingParseResult:
         self._buffer += new_text
-        prefix = ""
-        if not self._buffer.startswith(self.bot_token):
-            start = self._buffer.find(self.bot_token)
+        start = self._buffer.find(self.bot_token)
+        if start != -1:
+            self._seen_tool_call = True
+            prefix = ""
             if start > 0:
                 prefix, self._buffer = self._buffer[:start], self._buffer[start:]
+            # Drop framing whitespace immediately before <tool_call> so it
+            # neither trails pre-call text nor crosses into post-call text.
+            pre_text = (
+                self._pending_whitespace + prefix.replace(self.eot_token, "")
+            ).rstrip()
+            self._pending_whitespace = ""
+            result = super().parse_streaming_increment("", tools)
+            result.normal_text = pre_text + result.normal_text
+            return result
 
         result = super().parse_streaming_increment("", tools)
-        # Keep separators between text fragments, but omit framing whitespace
-        # if the response ends with a tool call.
-        text = (
-            self._pending_whitespace
-            + prefix.replace(self.eot_token, "")
-            + result.normal_text
-        )
+        # Hold trailing whitespace until we know whether normal text or a
+        # tool call follows.
+        text = self._pending_whitespace + result.normal_text
         result.normal_text = text.rstrip()
         self._pending_whitespace = text[len(result.normal_text) :]
         return result
@@ -58,6 +65,8 @@ class Ling3Detector(Glm4MoeDetector):
         # A partial opening tag is ordinary text at EOF. A full opening tag
         # starts a call, whose unfinished payload must stay out of content.
         tail = self._buffer.partition(self.bot_token)[0].replace(self.eot_token, "")
-        text = (self._pending_whitespace + tail).rstrip()
+        text = self._pending_whitespace + tail
+        if self._seen_tool_call:
+            text = text.rstrip()
         self._buffer = self._pending_whitespace = ""
         return StreamingParseResult(normal_text=text)
