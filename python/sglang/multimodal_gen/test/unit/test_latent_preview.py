@@ -84,6 +84,26 @@ def test_image_preview_is_sent_per_output():
     assert reporter.sent[0]["mime"] == "image/jpeg" and image.size == (32, 32)
 
 
+def test_preview_decode_oom_drops_only_the_current_preview(monkeypatch):
+    decoder = LightDecoder("taesd", TinyImageDecoder(4)).eval()
+    reporter = _Reporter()
+    previewer = _previewer(decoder, ["job"], reporter)
+    latents = torch.randn(1, 4, 4, 4)
+
+    def fail_decode(*args, **kwargs):
+        raise torch.OutOfMemoryError("preview allocation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(decoder, "decode", fail_decode)
+        previewer.submit(1, latents)
+    assert previewer._inflight is None
+    assert not reporter.sent
+
+    previewer.submit(3, latents)
+    previewer._inflight.result()
+    assert [message["step"] for message in reporter.sent] == [4]
+
+
 def test_merged_requests_get_their_own_sample():
     decoder = LightDecoder("taesd", TinyImageDecoder(4)).eval()
     reporter = _Reporter()

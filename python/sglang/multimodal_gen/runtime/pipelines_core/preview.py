@@ -196,22 +196,27 @@ class LatentPreviewer:
         stream = self._stream
         if stream is not None:
             stream.wait_stream(torch.cuda.current_stream(latents.device))
-        with torch.cuda.stream(stream) if stream is not None else nullcontext():
-            frames = self.decoder.decode(
-                _shrink(latents, self.decoder), chunk_bytes=_PREVIEW_CHUNK_BYTES
-            )
-            pixels = frames.mul(255).round_().to(torch.uint8)
-            host = torch.empty(
-                pixels.shape, dtype=torch.uint8, pin_memory=pixels.is_cuda
-            )
-            host.copy_(pixels, non_blocking=True)
-            copied = None
-            if stream is not None:
-                copied = torch.cuda.Event(blocking=True)
-                copied.record(stream)
-        if stream is not None:
-            # the side stream reads it after the caller has moved on
+            # The decoder can enqueue work before a later allocation fails.
             latents.record_stream(stream)
+        try:
+            with torch.cuda.stream(stream) if stream is not None else nullcontext():
+                frames = self.decoder.decode(
+                    _shrink(latents, self.decoder), chunk_bytes=_PREVIEW_CHUNK_BYTES
+                )
+                pixels = frames.mul(255).round_().to(torch.uint8)
+                host = torch.empty(
+                    pixels.shape, dtype=torch.uint8, pin_memory=pixels.is_cuda
+                )
+                host.copy_(pixels, non_blocking=True)
+                copied = None
+                if stream is not None:
+                    copied = torch.cuda.Event(blocking=True)
+                    copied.record(stream)
+        except torch.OutOfMemoryError:
+            logger.warning(
+                "Skipping latent preview at step %d: out of memory", step_index + 1
+            )
+            return
         self._inflight = _encoder().submit(self._send, copied, host, step_index + 1)
 
     def _send(self, copied, host: torch.Tensor, step: int) -> None:
