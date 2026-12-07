@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -25,33 +26,44 @@ def _server_args(*, disable_overlap=False, enable_tbo=False):
     )
 
 
+def _policy(server_args, backends):
+    with (
+        patch(
+            "sglang.srt.managers.overlap_utils.get_exec",
+            return_value=SimpleNamespace(overlap=server_args),
+        ),
+        patch("sglang.srt.managers.overlap_utils.get_spec", return_value=server_args),
+    ):
+        return decide_needs_cpu_seq_lens(backends)
+
+
 class TestOverlapSeqLensPolicy(CustomTestCase):
     def test_ngram_without_precompute_keeps_cpu_lengths(self):
         backend = _Backend(needs_cpu_seq_lens=False)
         with envs.SGLANG_ENABLE_NGRAM_PRECOMPUTE.override(False):
-            self.assertTrue(decide_needs_cpu_seq_lens(_server_args(), [backend]))
+            self.assertTrue(_policy(_server_args(), [backend]))
 
     def test_ngram_precompute_uses_gpu_only_lengths(self):
         backend = _Backend(needs_cpu_seq_lens=False)
         with envs.SGLANG_ENABLE_NGRAM_PRECOMPUTE.override(True):
-            self.assertFalse(decide_needs_cpu_seq_lens(_server_args(), [backend]))
+            self.assertFalse(_policy(_server_args(), [backend]))
 
     def test_ngram_precompute_rejects_unsupported_backend(self):
         with envs.SGLANG_ENABLE_NGRAM_PRECOMPUTE.override(True):
             with self.assertRaisesRegex(ValueError, "_Backend"):
-                decide_needs_cpu_seq_lens(_server_args(), [_Backend()])
+                _policy(_server_args(), [_Backend()])
 
     def test_ngram_precompute_rejects_disabled_overlap(self):
         backend = _Backend(needs_cpu_seq_lens=False)
         with envs.SGLANG_ENABLE_NGRAM_PRECOMPUTE.override(True):
             with self.assertRaisesRegex(ValueError, "overlap scheduling"):
-                decide_needs_cpu_seq_lens(_server_args(disable_overlap=True), [backend])
+                _policy(_server_args(disable_overlap=True), [backend])
 
     def test_ngram_precompute_rejects_tbo(self):
         backend = _Backend(needs_cpu_seq_lens=False)
         with envs.SGLANG_ENABLE_NGRAM_PRECOMPUTE.override(True):
             with self.assertRaisesRegex(ValueError, "two-batch overlap"):
-                decide_needs_cpu_seq_lens(_server_args(enable_tbo=True), [backend])
+                _policy(_server_args(enable_tbo=True), [backend])
 
 
 if __name__ == "__main__":

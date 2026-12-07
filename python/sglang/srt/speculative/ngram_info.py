@@ -20,7 +20,6 @@ class NgramVerifyInput(SpecInput):
         retrieve_next_token: torch.Tensor = None,
         retrieve_next_sibling: torch.Tensor = None,
         draft_token_num: int = None,
-
         future_indices: Optional[torch.Tensor] = None,
         new_seq_lens: Optional[torch.Tensor] = None,
         accept_tokens: Optional[torch.Tensor] = None,
@@ -38,8 +37,6 @@ class NgramVerifyInput(SpecInput):
         self.draft_token_num = draft_token_num
         self.num_tokens_per_req = draft_token_num
         self.num_tokens_for_logprob_per_req = draft_token_num
-        self.is_compact_mask = is_compact_mask
-        self.grammar = grammar
 
         # Inputs for V2 overlap worker
         self.future_indices = future_indices
@@ -66,7 +63,6 @@ class NgramVerifyInput(SpecInput):
     def tree_topk(self) -> int:
         # Irregular tree: per-level branching follows the corpus matches.
         return -1
-
 
     def generate_attn_arg_prefill(
         self,
@@ -127,6 +123,12 @@ class NgramVerifyInput(SpecInput):
                     ),
                 ],
                 dim=0,
+            )
+        if window is not None:
+            custom_mask = window.tree_mask(
+                custom_mask,
+                width=self.draft_token_num,
+                read_lens_sum=paged_kernel_lens_sum,
             )
 
         return kv_indices, cum_kv_seq_len, self.qo_indptr, custom_mask

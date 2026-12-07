@@ -9,12 +9,12 @@ from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_f
 from sglang.kernels.ops.speculative.reconstruct_tree import (
     reconstruct_indices_from_tree_mask_func,
 )
+from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode, pack_ngram_full_mask
 from sglang.srt.environ import envs
-from sglang.kernels.ops.speculative.spec_tree import pack_ngram_full_mask
-from sglang.srt.layers.attention.verify_mask import tree_mask_numel
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
+from sglang.srt.layers.attention.verify_mask import tree_mask_numel
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -22,6 +22,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import (
     get_device,
+    get_exec,
     get_schedule,
     get_spec,
 )
@@ -52,7 +53,6 @@ _is_cpu = is_cpu()
 logger = logging.getLogger(__name__)
 
 
-USE_FULL_MASK = True
 # Tail of each request's context inserted into the trie once its prefill ends.
 NGRAM_EXTEND_PROMPT_WINDOW = 1024
 
@@ -119,7 +119,7 @@ class NGRAMWorker(BaseSpecWorker):
         self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.enable_precompute = envs.SGLANG_ENABLE_NGRAM_PRECOMPUTE.get()
-        if self.enable_precompute and not self.enable_overlap:
+        if self.enable_precompute and get_exec().overlap.disable_overlap_schedule:
             raise ValueError(
                 "SGLANG_ENABLE_NGRAM_PRECOMPUTE requires overlap scheduling."
             )
@@ -302,14 +302,6 @@ class NGRAMWorker(BaseSpecWorker):
             )
         return self._full_tree_mask_fallback
 
-    def on_verify_complete_cpu(
-        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
-    ) -> None:
-        # Signature must match BaseSpecWorker.on_verify_complete_cpu; the
-        # result processor calls it with batch_size as a keyword argument.
-        if self.adaptive_controller is not None:
-            self.adaptive_controller.on_verify_complete(num_correct_drafts_per_req)
-
     @staticmethod
     def _efficient_concat_last_n(
         seq1: Sequence[int], seq2: Sequence[int], n: int
@@ -326,7 +318,8 @@ class NGRAMWorker(BaseSpecWorker):
         tree_mask: torch.Tensor,
     ) -> bool:
         state = self._precompute_state
-        if state is None or batch.has_grammar:
+        facts = batch.sampling_info.facts
+        if state is None or facts.grammar or facts.custom_logit_processor:
             return False
         return state.consume_if_available(
             req_ids=[req.rid for req in batch.reqs],
@@ -431,24 +424,30 @@ class NGRAMWorker(BaseSpecWorker):
         if used_precomputed_drafts:
             self.prev_token_ids = []
             self.prev_accept_lens = []
-            self.grammar_tree_host = None
+            self.staged_tree_parts = None
         else:
-            # all reqs miss or it's the first decode batch
+            # Generate a fresh tree when no precompute cache can be consumed.
             req_drafts, mask = self._prepare_draft_tokens(batch)
             draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
             tree_mask.copy_(torch.from_numpy(mask), non_blocking=True)
 
-            if self._precompute_state is not None and not batch.has_grammar:
+            facts = batch.sampling_info.facts
+            if (
+                self._precompute_state is not None
+                and not facts.grammar
+                and not facts.custom_logit_processor
+            ):
                 # Seed the next two-phase precompute from this fresh tree.
                 self._precompute_state.set_bootstrap_inputs(
-                    accept_tokens=self.prev_token_ids,
+                    accept_tokens=self.prev_token_ids
+                    or [0] * (bs * self.draft_token_num),
                     accept_lens=self.prev_accept_lens,
                     draft_tokens=req_drafts,
                     tree_mask=mask,
                 )
 
-            # Grammar sampling derives its traversal links from the host tree.
-            self.grammar_tree_host = (mask, draft_tokens) if batch.has_grammar else None
+            # Grammar and custom logits processing consume the host traversal tree.
+            self.staged_tree_parts = (mask, req_drafts)
 
         # Generate positions and tree traversal links from the selected tree.
         reconstruct_indices_from_tree_mask_func(
@@ -522,13 +521,13 @@ class NGRAMWorker(BaseSpecWorker):
         # Precompute accepts a one-iteration-lagged online trie so this update
         # never needs the previous verify result. The ordinary NGRAM path keeps
         # the original splice and its fresher corpus.
-        use_prev_tokens = (
-            self.enable_overlap and not self.enable_precompute and not batch.has_grammar
-        )
+        use_prev_tokens = not self.enable_precompute
         for req in batch.reqs:
-            prev_tokens = self.prev_token_ids[
-                i * stride : i * stride + self.prev_accept_lens[i]
-            ]
+            prev_tokens = (
+                self.prev_token_ids[i * stride : i * stride + self.prev_accept_lens[i]]
+                if use_prev_tokens
+                else []
+            )
             put_ids = self._efficient_concat_last_n(
                 list(req.origin_input_ids_unpadded[-self.max_trie_depth :]),
                 list(req.output_ids[-self.max_trie_depth :]) + prev_tokens,
@@ -552,7 +551,7 @@ class NGRAMWorker(BaseSpecWorker):
         base_total_lens = []
         stride = self.draft_token_num
         for req_idx, req in enumerate(batch.reqs):
-            accept_len = inputs.accept_lens[req_idx]
+            accept_len = inputs.accept_lens[req_idx] if req.inflight_steps > 1 else 0
             accept_tokens = inputs.accept_tokens[
                 req_idx * stride : req_idx * stride + accept_len
             ]
@@ -560,13 +559,15 @@ class NGRAMWorker(BaseSpecWorker):
             req_ids.append(req.rid)
             base_tokens.append(
                 self._efficient_concat_last_n(
-                    req.origin_input_ids,
+                    req.origin_input_ids_unpadded,
                     output_tail,
                     self.max_trie_depth,
                 )
             )
             base_total_lens.append(
-                len(req.origin_input_ids) + len(req.output_ids) + len(accept_tokens)
+                len(req.origin_input_ids_unpadded)
+                + len(req.output_ids)
+                + len(accept_tokens)
             )
         return req_ids, base_tokens, base_total_lens
 
@@ -575,7 +576,12 @@ class NGRAMWorker(BaseSpecWorker):
         state = self._precompute_state
         if state is None:
             return
-        if not batch.forward_mode.is_target_verify() or batch.has_grammar:
+        facts = batch.sampling_info.facts
+        if (
+            not batch.forward_mode.is_target_verify()
+            or facts.grammar
+            or facts.custom_logit_processor
+        ):
             state.discard_cache()
             return
 

@@ -43,7 +43,6 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_cache_transfer_indices,
     is_cp_active,
 )
-
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
@@ -329,7 +328,6 @@ class FlashAttentionBackend(AttentionBackend):
                 max_req_pool_idx + 1, dtype=torch.int32, device=model_runner.device
             )
             self._pa_swa_max_prefill_len = 0
-
 
         # Select version
         self.fa_impl_ver = fa_impl_ver
@@ -2938,7 +2936,6 @@ class FlashAttentionBackend(AttentionBackend):
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
-
         # This is being used by normal decode and draft decode when topk == 1
         self.decode_cuda_graph_metadata = {
             "cache_seqlens": torch.zeros(max_bs, dtype=torch.int32, device=self.device),

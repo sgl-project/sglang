@@ -48,6 +48,8 @@ class TreeMaskMode(IntEnum):
     FULL_MASK = 0
     QLEN_ONLY = 1
     QLEN_ONLY_BITPACKING = 2
+
+
 _NGRAM_MASK_BLOCK_SIZE = 256
 
 
