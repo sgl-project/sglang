@@ -1106,6 +1106,20 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         "config_groups": {"group_0": {"format": "float-quantized"}},
     }
 
+    def test_deterministic_bf16_qwen3_moe_resolves_to_triton_on_sm100(self):
+        """The sm100 model override picks flashinfer_trtllm before the deterministic pass runs."""
+        with override_platform(is_sm100=True):
+            default = self._construct("Qwen3MoeForCausalLM", "qwen3_moe")
+            deterministic = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                enable_deterministic_inference=True,
+            )
+
+        b = "moe_runner_backend"
+        self.assertEqual(self._resolved(default, b), "flashinfer_trtllm")
+        self.assertEqual(self._resolved(deterministic, b), "triton")
+
     def test_cohere2_moe_runner_gate(self):
         """FP8 must stay on auto. flashinfer_trtllm rejects its quant info at
         the first forward, so a wrong answer here crashes mid-serving."""
