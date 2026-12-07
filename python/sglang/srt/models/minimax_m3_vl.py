@@ -12,6 +12,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_num_fused_shared_experts,
+    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import PPMissingLayer
@@ -27,7 +28,6 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.deepseek_common.utils import quant_blocks_shared_experts_fusion
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
     mxfp8_linear_scale_alias,
     remap_llm_compressor_nvfp4_expert,

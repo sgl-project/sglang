@@ -30,13 +30,13 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
 )
-from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.qwen3_5 import QWEN3_5_KV_SCALE_MAPPER
-from sglang.srt.models.utils import (
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     can_run_silu_fp4_quant_fusion,
     maybe_enable_silu_fp4_quant_fusion,
     silu_and_mul_fp4_quant,
 )
+from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.qwen3_5 import QWEN3_5_KV_SCALE_MAPPER
 from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase

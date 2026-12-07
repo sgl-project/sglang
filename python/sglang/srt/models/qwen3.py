@@ -28,6 +28,9 @@ from sglang.srt.layers.quantization.fp8_activation import (
     aiter_takes_fp8_group_input,
     fp8_group_quant_fusion_allowed,
 )
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    maybe_enable_silu_fp4_quant_fusion,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
@@ -49,7 +52,6 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.qwen2 import Qwen2MLP as Qwen3MLP
 from sglang.srt.models.qwen2 import Qwen2Model
-from sglang.srt.models.utils import maybe_enable_silu_fp4_quant_fusion
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attention_backends,

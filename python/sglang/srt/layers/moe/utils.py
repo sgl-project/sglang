@@ -4,7 +4,7 @@ import json
 import logging
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import msgspec
 import torch
@@ -29,11 +29,16 @@ from sglang.srt.runtime_context import (
     get_spec,
     model_execution_configs_installed,
 )
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import get_device_sm, is_cuda, is_npu
 
+_is_cuda = is_cuda()
 _is_npu = is_npu()
+_device_sm = get_device_sm()
 
 from sglang.srt.utils.log_utils import log_info_on_rank0
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 logger = logging.getLogger(__name__)
 
@@ -1281,3 +1286,28 @@ def route_dropped_experts_to_local(
     """Map -1 ids (EP-dropped, padded) to expert 0 at weight 0 for sgl-kernel-xpu."""
     dropped = topk_ids < 0
     return topk_weights.masked_fill(dropped, 0), topk_ids.masked_fill(dropped, 0)
+
+
+def quant_blocks_shared_experts_fusion(
+    quant_config: Optional[QuantizationConfig],
+) -> bool:
+    """Whether the quantization keeps shared experts at a higher precision than
+    the routed experts, which would require shared expert fusion to be disabled.
+    """
+    can_fuse_fn = getattr(quant_config, "can_fuse_shared_expert", None)
+    return can_fuse_fn is not None and not can_fuse_fn()
+
+
+def tiny_router_gemm_max_tokens(
+    *, num_experts: int, hidden_size: int, weight_dtype: torch.dtype
+) -> int:
+    """Rows up to which the tiny GEMM beats cuBLAS for the router, -1 when the
+    shape or the device rules it out."""
+    if not _is_cuda or _device_sm < 90 or weight_dtype != torch.bfloat16:
+        return -1
+
+    from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
+
+    if not can_use_tiny_gemm(num_experts, hidden_size):
+        return -1
+    return 16

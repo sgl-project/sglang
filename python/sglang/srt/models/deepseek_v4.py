@@ -115,6 +115,7 @@ from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.utils import (
     current_moe_backends,
     get_num_fused_shared_experts,
+    quant_blocks_shared_experts_fusion,
     should_skip_post_experts_all_reduce,
     uses_per_rank_fused_shared_slots,
 )
@@ -198,7 +199,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_xpu,
     _use_aiter_bpreshuffle_gfx95,
     is_wint4afp8_or_wint4a16_config,
-    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE
 from sglang.srt.models.deepseek_v4_platform_stage import (

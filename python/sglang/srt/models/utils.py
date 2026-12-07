@@ -17,29 +17,17 @@ import itertools
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 import torch
 
-from sglang.kernels.ops.attention.rope import FusedSetKVBufferArg
-from sglang.srt.environ import envs
-from sglang.srt.layers.cp.utils import is_cp_active
-from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_context import (
-    get_kv_layers,
-    get_token_to_kv_pool,
-)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_npu,
-    print_info_once,
 )
 
 if TYPE_CHECKING:
@@ -295,207 +283,6 @@ class AutoWeightsLoader:
             (name, weight) for name, weight in weights if not self._can_skip(name)
         )
         return set(self._load_module("", self.module, weights))
-
-
-def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
-    """Enable fused set_kv_buffer on CUDA with bfloat16 KV cache and HIP with bf16/fp16/fp8 KV cache.
-
-    SHUFFLE 5D pools on HIP also work — the underlying triton kernel
-    (`fused_qk_rope_reshape_and_cache`) natively supports the 5D
-    SHUFFLE layout (key_cache.ndim==5, value_cache.ndim==5). We just need
-    the per-layer arg builder to pass the raw 5D buffers without the
-    `.view(-> 4D NHD)` reshape, and let the rotary forward pass
-    `flash_layout=False`. See `create_fused_set_kv_buffer_arg` below.
-    """
-    # The fused RoPE writer cannot localize DCP slots or filter token owners.
-    if get_parallel().dcp_enabled:
-        return False
-    pool = get_token_to_kv_pool()
-    return (
-        _is_cuda
-        and pool.dtype == torch.bfloat16
-        and pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None
-        and not is_cp_active(forward_batch)
-        and getattr(forward_batch, "dcp_kv_mask", None) is None
-    ) or (
-        _is_hip
-        and getattr(forward_batch, "dcp_kv_mask", None) is None
-        and not _window_writes_translated(pool)
-    )
-
-
-def _window_writes_translated(pool) -> bool:
-    """Whether the pool's window layers write at ids of their own that only the
-    pool's write door derives (a unified pool's window view). The fused store
-    maps window slots through `full_to_swa_index_mapping`, which such a pool
-    does not have, so it would write window layers at the owner's ids."""
-    router = pool.layer_router
-    window = router.sub_pool(IdSpaceKind.SLIDING_WINDOW)
-    return window is not None and router.view(window.name).requires_physical_write_loc
-
-
-def create_fused_set_kv_buffer_arg(
-    value: torch.Tensor,
-    layer: RadixAttention,
-    forward_batch: ForwardBatch,
-):
-    layer_id = layer.layer_id
-    token_to_kv_pool = get_token_to_kv_pool()
-    kv = get_kv_layers().read(layer_id)
-    k_buffer, v_buffer = kv.key(), kv.value()
-
-    if not _is_hip:
-        # CUDA path.
-        assert layer.k_scale is None and layer.v_scale is None, "scale not supported"
-        return FusedSetKVBufferArg(
-            value=value,
-            k_buffer=k_buffer.view(k_buffer.shape[0], -1),
-            v_buffer=v_buffer.view(v_buffer.shape[0], -1),
-            cache_loc=forward_batch.out_cache_loc,
-        )
-    else:
-        # ROCm path.
-        page_size = token_to_kv_pool.page_size
-        # A non-hybrid pool has no full->SWA remap: SWA and full layers
-        # share one slot space indexed directly by out_cache_loc (as --disable-hybrid-swa-memory
-        # gives). Leaving swa_slot_mapping=None makes the fused store write at
-        # out_cache_loc, matching the CUDA path (which never fuses the hybrid pool).
-        full_to_swa = (
-            token_to_kv_pool.full_to_swa_index_mapping
-            if token_to_kv_pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW)
-            is not None
-            else None
-        )
-        slot_mapping_swa = (
-            full_to_swa.long()
-            if layer.sliding_window_size > 0 and full_to_swa is not None
-            else None
-        )
-        # SHUFFLE 5D pools (k_buffer.ndim == 5) consumed natively by
-        # fused_qk_rope_reshape_and_cache via flash_layout=False. For the
-        # legacy NHD 3D pool we reshape to the (num_blocks, page_size, H, D)
-        # paged view the kernel expects under flash_layout=True.
-        if k_buffer.ndim == 5:
-            key_cache = k_buffer
-            value_cache = v_buffer
-        else:
-            key_cache = paged_kv_view(
-                k_buffer, page_size, layer.tp_k_head_num, layer.qk_head_dim
-            )
-            value_cache = paged_kv_view(
-                v_buffer, page_size, layer.tp_v_head_num, layer.v_head_dim
-            )
-        return {
-            "v": value.view(-1, layer.tp_v_head_num, layer.v_head_dim),
-            "k_scale": layer.k_scale,
-            "v_scale": layer.v_scale,
-            "key_cache": key_cache,
-            "value_cache": value_cache,
-            "slot_mapping": forward_batch.out_cache_loc,
-            "swa_slot_mapping": slot_mapping_swa,
-        }
-
-
-def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
-    """Fuse SiLU+mul with the down_proj NVFP4 input quantization.
-
-    Replaces the separate act_and_mul and per-token FP4 quantize kernels with
-    one FlashInfer kernel and feeds down_proj a prequantized (fp4, scale)
-    tuple. For ModelOpt and compressed-tensors W4A4 NVFP4 projections.
-    Kill switch: SGLANG_DISABLE_SILU_FP4_QUANT_FUSION=1.
-    """
-    if envs.SGLANG_DISABLE_SILU_FP4_QUANT_FUSION.get():
-        return
-    from sglang.srt.layers.quantization.compressed_tensors.schemes import (
-        CompressedTensorsW4A4Fp4,
-    )
-    from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
-    from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
-
-    gate_up, down = mlp.gate_up_proj, mlp.down_proj
-    if (
-        isinstance(gate_up.quant_method, ModelOptFp4LinearMethod)
-        and gate_up.quant_method.quant_mode == "w4a4"
-        and isinstance(down.quant_method, ModelOptFp4LinearMethod)
-    ):
-        # The fused producer does not apply AWQ's per-input-channel scale.
-        if down.quant_method.quant_config.is_awq:
-            return
-    elif not (
-        isinstance(gate_up.scheme, CompressedTensorsW4A4Fp4)
-        and isinstance(down.scheme, CompressedTensorsW4A4Fp4)
-    ):
-        return
-    # Marlin, the SM80-SM90 default, takes a floating-point input, not the tuple.
-    if get_fp4_gemm_runner_backend().is_marlin():
-        return
-    # The fused kernel never writes the scale padding, which exists when K % 64 != 0.
-    if mlp.down_proj.input_size_per_partition % 64 != 0:
-        return
-    try:
-        from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize  # noqa: F401
-    except ImportError:
-        return
-    mlp._enable_silu_fp4_quant_fusion = True
-    mlp.down_proj._accepts_prequantized_fp4 = True
-    print_info_once("Enabled fused SiLU+mul+FP4-quant for dense MLP down_proj input.")
-
-
-def can_run_silu_fp4_quant_fusion(
-    mlp: torch.nn.Module, gate_up: torch.Tensor | tuple
-) -> bool:
-    """Whether this forward can hand down_proj the fused (fp4, scale) tuple."""
-    return (
-        mlp._enable_silu_fp4_quant_fusion
-        and not isinstance(gate_up, tuple)
-        and gate_up.dim() == 2
-        and not get_forward().sp_active  # the SP g-bar matmul needs a tensor
-        and not hasattr(mlp.down_proj, "base_layer")  # LoRA reads the activation
-        # down_proj outputs its params_dtype for the tuple, and gate_up's dtype
-        # for an activation; fuse only where the two agree. After the LoRA check:
-        # the LoRA wrapper has no params_dtype.
-        and gate_up.dtype == mlp.down_proj.params_dtype
-    )
-
-
-def silu_and_mul_fp4_quant(
-    mlp: torch.nn.Module, gate_up: torch.Tensor
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """SiLU(gate) * up of a dense MLP, quantized to NVFP4 for its down_proj."""
-    from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize
-
-    from sglang.srt.layers.quantization.compressed_tensors.schemes import (
-        CompressedTensorsW4A4Fp4,
-    )
-
-    # The global scale is final only after weight loading, so derive it lazily;
-    # the fused kernel requires a 1-D global scale.
-    if mlp._down_input_scale_inv_1d is None:
-        down = mlp.down_proj
-        # The scale each format's own input quant multiplies by.
-        if isinstance(down.scheme, CompressedTensorsW4A4Fp4):
-            scale = down.input_global_scale
-        else:
-            scale = down.input_scale_inv
-        mlp._down_input_scale_inv_1d = scale.reshape(1)
-    num_tokens = gate_up.shape[0]
-    masked_m = mlp._masked_m_cache.get(num_tokens)
-    if masked_m is None:
-        masked_m = torch.tensor([num_tokens], dtype=torch.int32, device=gate_up.device)
-        mlp._masked_m_cache[num_tokens] = masked_m
-    y_fp4, y_sf = silu_and_mul_scaled_nvfp4_experts_quantize(
-        gate_up.unsqueeze(0),
-        masked_m,
-        mlp._down_input_scale_inv_1d,
-    )
-    # [M, K/2, 1] -> [M, K/2]; scale: expert-grouped 6-D swizzle
-    # (32, 4, m_blocks, 4, K/64, 1) -> the dense swizzled layout
-    # fp4_gemm expects (verified bit-exact vs fp4_quantize up to FP4
-    # rounding ties for M in 64..8192).
-    y_fp4 = y_fp4.squeeze(-1).view(torch.uint8)
-    m_padded = y_sf.shape[2] * y_sf.shape[0] * y_sf.shape[3]  # m_blocks*32*4
-    y_sf = y_sf.view(torch.uint8).permute(2, 4, 0, 1, 3, 5).reshape(m_padded, -1)
-    return y_fp4, y_sf
 
 
 def permute_inv(perm: torch.Tensor) -> torch.Tensor:

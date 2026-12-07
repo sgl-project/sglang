@@ -73,6 +73,8 @@ from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
     get_num_fused_shared_experts,
+    quant_blocks_shared_experts_fusion,
+    tiny_router_gemm_max_tokens,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
@@ -110,10 +112,6 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
-)
-from sglang.srt.models.deepseek_common.utils import (
-    quant_blocks_shared_experts_fusion,
-    tiny_router_gemm_max_tokens,
 )
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
     mxfp8_linear_scale_alias,

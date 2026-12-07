@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention import fused_set_kv_buffer
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PublicSubPool
-from sglang.srt.models import utils as model_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
@@ -76,11 +76,13 @@ def _hip_write_slots(pool, layer, out_cache_loc):
     """The slots the fused store writes ``layer`` at: ``out_cache_loc``,
     mapped through ``swa_slot_mapping`` when it has one."""
     with (
-        patch.object(model_utils, "_is_hip", True),
-        patch.object(model_utils, "get_token_to_kv_pool", return_value=pool),
-        patch.object(model_utils, "get_kv_layers", return_value=pool.layer_router),
+        patch.object(fused_set_kv_buffer, "_is_hip", True),
+        patch.object(fused_set_kv_buffer, "get_token_to_kv_pool", return_value=pool),
+        patch.object(
+            fused_set_kv_buffer, "get_kv_layers", return_value=pool.layer_router
+        ),
     ):
-        arg = model_utils.create_fused_set_kv_buffer_arg(
+        arg = fused_set_kv_buffer.create_fused_set_kv_buffer_arg(
             torch.zeros(out_cache_loc.numel(), _HEADS * _DIM),
             layer,
             SimpleNamespace(out_cache_loc=out_cache_loc),
@@ -93,16 +95,16 @@ def _hip_write_slots(pool, layer, out_cache_loc):
 
 def _hip_gate(pool, dcp_kv_mask=None) -> bool:
     with (
-        patch.object(model_utils, "_is_hip", True),
-        patch.object(model_utils, "_is_cuda", False),
+        patch.object(fused_set_kv_buffer, "_is_hip", True),
+        patch.object(fused_set_kv_buffer, "_is_cuda", False),
         patch.object(
-            model_utils,
+            fused_set_kv_buffer,
             "get_parallel",
             return_value=SimpleNamespace(dcp_enabled=False),
         ),
-        patch.object(model_utils, "get_token_to_kv_pool", return_value=pool),
+        patch.object(fused_set_kv_buffer, "get_token_to_kv_pool", return_value=pool),
     ):
-        return model_utils.enable_fused_set_kv_buffer(
+        return fused_set_kv_buffer.enable_fused_set_kv_buffer(
             SimpleNamespace(dcp_kv_mask=dcp_kv_mask)
         )
 

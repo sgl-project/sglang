@@ -67,6 +67,7 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     filter_moe_weight_param_global_expert,
     get_num_fused_shared_experts,
+    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import PPMissingLayer
@@ -87,7 +88,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_xpu,
     _use_aiter,
     fuse_qkv_a_proj_tensors,
-    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
