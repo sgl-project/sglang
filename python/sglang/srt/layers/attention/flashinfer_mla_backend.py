@@ -233,9 +233,8 @@ class FlashInferMLAAttnBackend(AttentionBackend):
     # graphs key their wrappers by token tier (_verify_graph_key).
     supports_ragged_verify_graph: bool = True
 
-    # The draft step a multi-step draft backend runs this instance for; None for
-    # every other use, this class's own included: that wrapper passes each step
-    # lengths that already hold its draft tokens.
+    # Set by the trtllm/flashmla/cutedsl multi-step drafts; this class's own one
+    # leaves it None, since it passes each step lengths that hold its drafts.
     speculative_step_id: Optional[int] = None
 
     def __init__(
