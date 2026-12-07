@@ -86,9 +86,9 @@ class SchedulerDllmMixin:
         forward_mode = self._process_dllm_batches(adder, running_batch=running_batch)
 
         can_run_list = adder.can_run_list
-        # Preempted requests are released already, admitted or not.
-        self._update_state_for_batch(adder)
         if not can_run_list:
+            # Preempted requests are released already, admitted or not.
+            self._update_state_for_batch(adder)
             return None
 
         # Record metrics
@@ -98,6 +98,8 @@ class SchedulerDllmMixin:
         new_batch = self._create_dllm_batch(
             can_run_list, forward_mode, adder=adder, running_batch=running_batch
         )
+        # Once the batch holds its memory (`Scheduler.requeue_preempted`).
+        self._update_state_for_batch(adder)
         return new_batch
 
     def process_batch_result_dllm(
