@@ -17,14 +17,26 @@ NUM_BLOCKS: int = 64
 MAX_SLOTS: int = 1024
 MAX_HEAD_DIM: int = 512
 _VECS_PER_SLOT: int = MAX_HEAD_DIM // 8 + 1
-DATA_BYTES: int = 2 * MAX_SLOTS * WORLD_SIZE * _VECS_PER_SLOT * 16
-_FLAG_BYTES: int = NUM_BLOCKS * WORLD_SIZE * 4
+_A2A_DATA_BYTES: int = 2 * MAX_SLOTS * WORLD_SIZE * _VECS_PER_SLOT * 16
+# csrc/dsa/dcp_topk_gather_hip.cuh shares the IPC memory: two halves of [rows, kRowWords]
+# words (2048 fp32 scores, 512 cut keys, a 4-word header) after the a2a data, and one flag word
+# per row per rank after the a2a flags. 128 rows cover the DCP8 recipes' verify batches (16 x 6).
+TOPK_MAX_ROWS: int = 128
+_TOPK_ROW_WORDS: int = 2048 + 512 + 4
+TOPK_DATA_OFFSET: int = _A2A_DATA_BYTES
+TOPK_DATA_BYTES: int = 2 * TOPK_MAX_ROWS * _TOPK_ROW_WORDS * 4
+DATA_BYTES: int = _A2A_DATA_BYTES + TOPK_DATA_BYTES
+_FLAG_BYTES: int = (NUM_BLOCKS + TOPK_MAX_ROWS) * WORLD_SIZE * 4
 
 
 class DcpLLComm(NamedTuple):
     comm: CustomAllreduce
     data_ptrs: torch.Tensor
     epochs: torch.Tensor
+    # Per-row epochs, followed by the cumulative count of full-row pulls.
+    topk_state: Optional[torch.Tensor] = None
+    # the top-k gather runs one block a row, all resident at once
+    topk_max_rows: int = 0
 
 
 def preflight_dcp_a2a_hip() -> bool:
@@ -32,8 +44,14 @@ def preflight_dcp_a2a_hip() -> bool:
     try:
         from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
 
+        from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
+            preload_dcp_topk_gather_hip,
+        )
+
         _ = CustomAllreduce
         _module()
+        # the top-k gather shares this communicator; a rank failing to build it opts every rank out
+        preload_dcp_topk_gather_hip()
         return True
     except Exception:
         return False
@@ -53,9 +71,17 @@ def create_dcp_ll_comm(
             return None
         data_ptrs = torch.tensor(data_ptrs_list, dtype=torch.int64, device="cpu")
         epochs = torch.zeros(NUM_BLOCKS, dtype=torch.int32, device=device)
+        topk_state = torch.zeros(TOPK_MAX_ROWS + 1, dtype=torch.int32, device=device)
+        compute_units = torch.cuda.get_device_properties(device).multi_processor_count
         # Pre-compile JIT module outside graph capture.
         _module()
-        return DcpLLComm(comm, data_ptrs, epochs)
+        return DcpLLComm(
+            comm=comm,
+            data_ptrs=data_ptrs,
+            epochs=epochs,
+            topk_state=topk_state,
+            topk_max_rows=min(TOPK_MAX_ROWS, compute_units),
+        )
 
 
 @cache_once
