@@ -6,10 +6,12 @@ LMCache owns external storage; retrieved KV is published after reaching GPU.
 from __future__ import annotations
 
 import atexit
+import dataclasses
 import logging
 from array import array
 from typing import TYPE_CHECKING, Any, Optional
 
+import msgspec
 import torch
 from lmcache.integration.sglang.lmcache_mp_metadata import (
     LMCacheExternalFlow,
@@ -19,6 +21,7 @@ from lmcache.integration.sglang.unified_lmcache_mp_connector import (
     UnifiedLMCacheMPConnector,
 )
 
+from sglang.srt.disaggregation.kv_events import _unescape_causal_extra_key
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
@@ -27,15 +30,19 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.capacity import reclaim_for_load_back, shares_memory
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.kv_hints import KvHintsEnvelope
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 
 logger = logging.getLogger(__name__)
@@ -43,6 +50,8 @@ logger = logging.getLogger(__name__)
 
 class LMCacheUnifiedRadixCache(UnifiedRadixCache):
     """Unified radix tree with device-direct LMCache MP KV/state I/O."""
+
+    supports_media_prefix = False
 
     def __init__(
         self,
@@ -111,14 +120,12 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             and flow.load is None
         ):
             # Use the shortest cross-rank L1 prefix for consistent admission.
-            params = MatchPrefixParams(
-                key=params.key[: flow.local_hit_tokens],
-                cow_mamba=params.cow_mamba,
-                req=req,
+            params = dataclasses.replace(
+                params, key=params.key[: flow.local_hit_tokens]
             )
         elif flow is not None and flow.load is not None and params.cow_mamba:
             # Re-arm Mamba COW from the retrieved checkpoint on retry.
-            self._arm_external_mamba_cow(flow, req)
+            self._arm_external_mamba_cow(flow, req, take_slot=not params.defer_cow_slot)
             params = MatchPrefixParams(key=params.key, cow_mamba=False, req=req)
         result = super().match_prefix(params)
         if req is None:
@@ -182,8 +189,13 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         extra_key: Optional[str] = None,
         cache_salt: Optional[str] = None,
         storage_hit_end: Optional[int] = None,
+        *,
+        kv_hints: Optional[KvHintsEnvelope] = None,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
+        request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ) -> None:
-        del last_hash, prefix_keys, storage_hit_end
+        assert not media_identity.boundaries
+        del last_hash, prefix_keys, storage_hit_end, kv_hints
         req_id = request.rid
         if req_id in self._external_flows:
             return
@@ -199,6 +211,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
+            request_cache_salt=request_cache_salt,
         ).page_aligned(self.page_size)
         if len(key) == 0:
             return
@@ -207,7 +220,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             req_id,
             token_ids,
             local_hit_tokens=min(len(local_tokens), len(key)),
-            cache_salt=self.lmcache_connector.build_cache_salt(cache_salt, extra_key),
+            cache_salt=self.lmcache_connector.build_cache_salt(
+                cache_salt, _unescape_causal_extra_key(extra_key)
+            ),
         )
         self._external_flows[req_id] = LMCacheExternalFlow(
             key=key,
@@ -264,6 +279,8 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             self._abandon_attempt(req.cache_request_handle)
 
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
+        if req.bidir_prefix_len >= 0:
+            up_to = min(up_to, req.bidir_prefix_len)
         self._publish_external_loaded_prefix(req, token_ids_len=up_to)
         super().checkpoint(req, up_to=up_to, **kwargs)
         self._retire_loaded_flow(req.rid)
@@ -458,12 +475,18 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             self.lmcache_connector.reset_mamba_checkpoint_metadata(physical)
         return slot
 
-    def _arm_external_mamba_cow(self, flow: LMCacheExternalFlow, req: Req) -> None:
-        """Give a request a mutable state slot and COW from the loaded checkpoint."""
+    def _arm_external_mamba_cow(
+        self, flow: LMCacheExternalFlow, req: Req, *, take_slot: bool = True
+    ) -> None:
+        """Give a request a mutable state slot and COW from the loaded checkpoint.
+        Without ``take_slot``, a request holding none gets its own with its row."""
         checkpoint = flow.mamba_value
         if checkpoint is None:
             return
-        if req.kv.mamba_pool_idx is None:
+        if req.kv.mamba_pool_idx is None and not take_slot:
+            flow.request_mamba_value = None
+            flow.allocated_request_mamba_for_load = False
+        elif req.kv.mamba_pool_idx is None:
             active = self._allocate_external_mamba_slot()
             assert active is not None, "Cannot allocate Mamba request state for LMCache"
             req.kv.mamba_pool_idx = active[0]
@@ -478,25 +501,43 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
 
     def _allocate_external_slots(self, num_tokens: int) -> Optional[torch.Tensor]:
         allocator = self.token_to_kv_pool_allocator
-        if not self.is_swa_enabled:
+        # Allocate SWA only for the trailing window; older pages use dummy page 0.
+        swa_tail_tokens = 0
+        if self.is_swa_enabled:
+            assert self.sliding_window_size is not None
+            swa_tail_tokens = min(
+                num_tokens,
+                self.lmcache_connector.aligned_swa_window_size(),
+            )
+        # Only the tree's window slot is allocated here.
+        window = (
+            self.window_sub_pool_of_slot(self.slot_id(TREE_WINDOW))
+            if swa_tail_tokens
+            else None
+        )
+        if shares_memory(allocator):
+            # Sub-pools share one memory: reclaim the load's whole demand.
+            reclaim_for_load_back(
+                self,
+                allocator,
+                KVDemand(
+                    full_tokens=num_tokens,
+                    window_tokens={window: swa_tail_tokens} if window else {},
+                ),
+            )
+        elif not self.is_swa_enabled:
             if allocator.available_size() < num_tokens:
                 self.evict(EvictParams(num_tokens=num_tokens))
+        else:
+            if allocator.full_attn_allocator.available_size() < num_tokens:
+                self.evict(EvictParams(num_tokens=num_tokens))
+            if allocator.swa_attn_allocator.available_size() < swa_tail_tokens:
+                self.evict(EvictParams(window_num_tokens={window: swa_tail_tokens}))
+        if not self.is_swa_enabled:
             return allocator.alloc(num_tokens)
 
-        # Allocate SWA only for the trailing window; older pages use dummy page 0.
-        assert self.sliding_window_size is not None
-        swa_tail_tokens = min(
-            num_tokens,
-            self.lmcache_connector.aligned_swa_window_size(),
-        )
         full_allocator = allocator.full_attn_allocator
         swa_allocator = allocator.swa_attn_allocator
-        if full_allocator.available_size() < num_tokens:
-            self.evict(EvictParams(num_tokens=num_tokens))
-        if swa_allocator.available_size() < swa_tail_tokens:
-            # Only the tree's window slot is allocated here: evict from it alone.
-            target = self.window_sub_pool_of_slot(self.slot_id(TREE_WINDOW))
-            self.evict(EvictParams(window_num_tokens={target: swa_tail_tokens}))
 
         full_indices = full_allocator.alloc(num_tokens)
         if full_indices is None:
@@ -849,11 +890,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         flow.prefix_published = True
 
     def _submit_store(self, req: Req, token_ids: list[int]) -> None:
-        key = RadixKey(
+        key = RadixKey.from_req(
+            req,
             token_ids,
-            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
         aligned_len = (
             len(key)
@@ -947,7 +987,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 ),
                 device_indices_start=store_start,
                 cache_salt=self.lmcache_connector.build_cache_salt(
-                    req.cache_salt, req.extra_key
+                    req.cache_salt, _unescape_causal_extra_key(req.extra_key)
                 ),
             )
         except Exception:

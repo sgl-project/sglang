@@ -48,7 +48,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.kv.plan import TreeSlot
     from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -71,6 +71,9 @@ class SWAComponent(TreeComponent):
     """
 
     family = TREE_WINDOW
+    # The window-boundary uuids mark the node's older edge, which a split moves
+    # to the parent; both tiers migrate with it.
+    split_boundary_keys = ("uuid", "host_uuid")
 
     @property
     def window_sub_pool(self) -> str:
@@ -439,7 +442,7 @@ class SWAComponent(TreeComponent):
             return
         result.record_adopted_range(BASE_COMPONENT_TYPE, start, end)
         full_cd.value = incoming_full.clone()
-        cache_actions.append(FreeDeviceKVFullOnly([old_full]))
+        cache_actions.append(FreeDeviceKVFullOnly([old_full], tree_owned=True))
         self._publish_window(node=node, cache_actions=cache_actions)
 
     def update_component_on_insert_overlap(
@@ -617,70 +620,26 @@ class SWAComponent(TreeComponent):
     def redistribute_on_node_split(
         self, new_parent: UnifiedTreeNode, child: UnifiedTreeNode
     ):
-        new_parent.component_data[self.component_type].lock_ref = child.component_data[
-            self.component_type
-        ].lock_ref
-        new_parent.component_data[
-            self.component_type
-        ].host_lock_ref = child.component_data[self.component_type].host_lock_ref
-        new_parent.component_data[
-            self.component_type
-        ].session_ref = child.component_data[self.component_type].session_ref
-        assert new_parent.component_data[self.component_type].session_ids is None
-
-        child_swa_value = child.component_data[self.component_type].value
-        if child_swa_value is not None:
-            split_len = len(new_parent.key)
-            new_parent.component_data[self.component_type].value = child_swa_value[
-                :split_len
-            ].clone()
-            child.component_data[self.component_type].value = child_swa_value[
-                split_len:
-            ].clone()
-        else:
-            new_parent.component_data[self.component_type].value = None
-
-        child_swa_host_value = child.component_data[self.component_type].host_value
-        if child_swa_host_value is not None:
-            split_len = len(new_parent.key)
-            new_parent.component_data[
-                self.component_type
-            ].host_value = child_swa_host_value[:split_len].clone()
-            child.component_data[self.component_type].host_value = child_swa_host_value[
-                split_len:
-            ].clone()
-            parent_swa_data = new_parent.component_data[self.component_type]
-            child_swa_data = child.component_data[self.component_type]
-            parent_swa_data.host_lock_ref = child_swa_data.host_lock_ref
-
-            host_lru = self.tree_core.host_lru_lists[self.component_type]
-            # Host-locked halves stay out of the host LRU: in-flight IO
-            # holds them, and host acquire removed the node at 0->1.
-            if (
-                new_parent.component_data[self.component_type].value is None
-                and parent_swa_data.host_lock_ref == 0
-            ):
-                if host_lru.in_list(child):
-                    host_lru.insert_after(child, new_parent)
-                else:
-                    host_lru.insert_mru(new_parent)
-            if (
-                child.component_data[self.component_type].value is None
-                and child_swa_data.host_lock_ref == 0
-                and not host_lru.in_list(child)
-            ):
-                host_lru.insert_mru(child)
-
-        # The window-boundary uuids mark the node's older edge, which the
-        # split moves to the parent — both tiers migrate with it.
-        new_parent.component_data[self.component_type].metadata["uuid"] = (
-            child.component_data[self.component_type].metadata.get("uuid")
-        )
-        child.component_data[self.component_type].metadata.pop("uuid", None)
-        new_parent.component_data[self.component_type].metadata["host_uuid"] = (
-            child.component_data[self.component_type].metadata.get("host_uuid")
-        )
-        child.component_data[self.component_type].metadata.pop("host_uuid", None)
+        super().redistribute_on_node_split(new_parent, child)
+        ct = self.component_type
+        parent_cd = new_parent.component_data[ct]
+        child_cd = child.component_data[ct]
+        if parent_cd.host_value is None:
+            return
+        host_lru = self.tree_core.host_lru_lists[ct]
+        # Host-locked halves stay out of the host LRU: in-flight IO
+        # holds them, and host acquire removed the node at 0->1.
+        if parent_cd.value is None and parent_cd.host_lock_ref == 0:
+            if host_lru.in_list(child):
+                host_lru.insert_after(child, new_parent)
+            else:
+                host_lru.insert_mru(new_parent)
+        if (
+            child_cd.value is None
+            and child_cd.host_lock_ref == 0
+            and not host_lru.in_list(child)
+        ):
+            host_lru.insert_mru(child)
 
     def evict_component(
         self,
@@ -1035,8 +994,6 @@ class SWAComponent(TreeComponent):
         return effective_cache_len
 
     def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
-        if self.sliding_window_size is None:
-            return
         self.cache.kv_storage().advance(
             req,
             pre_len,
@@ -1087,20 +1044,7 @@ class SWAComponent(TreeComponent):
         # unified_kv keeps SWA as a device-only ring -- nothing to prefetch into.
         if self._swa_kv_pool_host is None:
             return PreparePrefetchResult()
-        sw_pages = self.full_window_pages
-        if sw_pages == 0:
-            return PreparePrefetchResult()
-        prefetch_pages = prefetch_tokens // self.cache.page_size
-        if prefetch_pages >= sw_pages:
-            num_pages = sw_pages
-        elif prefetch_pages > 0 and self.tree_core.is_root(node_id):
-            # At root the sequence is shorter than the window, so its whole
-            # SWA is the window -- complete, not a partial fetch.
-            num_pages = prefetch_pages
-        else:
-            # Mid-tree short span: the window head would have to come from the
-            # device prefix, which the match validator does not promise.
-            return PreparePrefetchResult()
+        num_pages = min(prefetch_tokens // self.cache.page_size, self.full_window_pages)
         return PreparePrefetchResult(staging_tokens=num_pages * self.cache.page_size)
 
     def alloc_prefetch_staging(self, num_tokens: int) -> Optional[torch.Tensor]:
@@ -1279,7 +1223,7 @@ class SWAComponent(TreeComponent):
         if phase == LinkerTransferPhase.LOAD:
             num_tokens = len(tail_keys) * page
             storage, sub_pool = self.storage_and_sub_pool()
-            if storage.available_units(sub_pool) < num_tokens:
+            if not storage.units_fit(sub_pool, num_tokens):
                 self.cache.evict_for_alloc(
                     KVDemand(window_tokens={sub_pool: num_tokens})
                 )
@@ -1423,7 +1367,7 @@ class SWAComponent(TreeComponent):
     ) -> None:
         """Fill the prefetched SWA window onto the leaf→anchor path.
 
-        All-or-nothing over one full window: ``loaded_pages`` is the cross-rank
+        All-or-nothing over the staged window: ``loaded_pages`` is the cross-rank
         MIN, so ``loaded_pages < window_pages`` drops the whole window (keeps the
         tree identical across TP ranks). Otherwise map the buffer to token range
         ``[loaded_start, total_len)`` and walk leaf→anchor, filling SWA
@@ -1448,13 +1392,6 @@ class SWAComponent(TreeComponent):
             and insert_result.inserted_host_node is not None
             else None
         )
-        if anchor is not self.tree_core.root_node:
-            # Cache-mode graft commit only (buffer fills never reach here):
-            # a hit-shrunk window mid-tree is missing its head — drop it.
-            # Root anchors are complete windows of their own.
-            if window_require_pages < self.full_window_pages:
-                self._release_swa_host(host_indices, cache_actions)
-                return
         if (
             target is None
             or window_require_pages == 0

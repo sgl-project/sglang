@@ -27,7 +27,11 @@ from transformers import PretrainedConfig
 from transformers.utils import cached_file
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
-from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
+from sglang.srt.configs.bailing_hybrid import (
+    BailingHybridConfig,
+    is_bailing_multi_gate_enabled,
+)
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.ernie55 import (
     ERNIE5_5_ARCHS,
@@ -35,7 +39,9 @@ from sglang.srt.configs.ernie55 import (
     to_dspark_draft_config,
     to_nextn_draft_config,
 )
+from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -50,7 +56,7 @@ from sglang.srt.hf_transformers import (
 from sglang.srt.hf_transformers.config import POINTER_ADAPTER_BASES
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import is_hip, is_npu, retry
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, retry
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -215,11 +221,34 @@ def is_deepseek_dsa(config) -> bool:
             "Dots3NoteForCausalLMNextN",
             "HYV4ForCausalLM",
             "HYV4ForCausalLMNextN",
+            "HYV4FlashForConditionalGeneration",
             "Ernie5_5_MoeForCausalLM",
             "Ernie5_5_MoeForCausalLMNextN",
+            "GigaChat4ForCausalLM",
+            "GigaChat4ForCausalLMNextN",
         )
         and _hf_attr(config, "index_topk") is not None
     ) or is_kimi_k31(config)
+
+
+def is_q8_raw_fp8_nope_layout(
+    *,
+    prefill_backend: Optional[str],
+    decode_backend: Optional[str],
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+) -> bool:
+    """Whether Q8 prefill and TileLang decode can share raw 512-byte FP8 rows.
+
+    This checks consumers and geometry, not the model name. Callers validate
+    dtype, device and incompatible serving options separately.
+    """
+    return (
+        prefill_backend == "flashmla_sparse_q8"
+        and decode_backend == "tilelang"
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 0
+    )
 
 
 def dsa_draft_shards_under_dcp(config, dcp_size: int) -> bool:
@@ -256,12 +285,15 @@ def is_glm_moe_dsa(config) -> bool:
     )
 
 
+KIMI_K3_ARCHS = (
+    "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+    "KimiK3LinearForCausalLM",
+)
+
+
 def is_kimi_k3(config) -> bool:
-    return _hf_arch(config) in (
-        "KimiK3ForConditionalGeneration",
-        "KimiK31ForConditionalGeneration",
-        "KimiK3LinearForCausalLM",
-    )
+    return _hf_arch(config) in KIMI_K3_ARCHS
 
 
 _KIMI_K31_ARCHS = (
@@ -694,6 +726,9 @@ class ModelConfig:
         speculative_algorithm: Optional[str] = None,
         is_draft_quantization_explicit: bool = False,
         uocr_v2_default_context_len: int = FALLBACK_CONTEXT_LENGTH,
+        inkling2_loop_num_passes: Optional[int] = None,
+        inkling2_loop_share_cache: bool = False,
+        load_format: Optional[str] = None,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -733,6 +768,15 @@ class ModelConfig:
                 **kwargs,
             )
         )
+        if (
+            get_platform().is_npu
+            and self.hf_config.model_type == "longcat_flash"
+            and not hasattr(self.hf_config, "indexer_rope_interleave")
+        ):
+            # Resolve LongCat's indexer layout after applying model overrides.
+            self.hf_config.indexer_rope_interleave = getattr(
+                self.hf_config, "rope_interleave", True
+            )
         self.pointer_head = None
         base = POINTER_ADAPTER_BASES.get((self.model_path, revision))
         if base is not None:
@@ -741,6 +785,11 @@ class ModelConfig:
             self.model_path, self.revision = base
             revision = self.revision
         self.hf_text_config = get_hf_text_config(self.hf_config)
+        if inkling2_loop_num_passes is not None or inkling2_loop_share_cache:
+            self._configure_inkling2_loop(
+                num_passes=inkling2_loop_num_passes,
+                share_cache=inkling2_loop_share_cache,
+            )
         self.decision_config = None
         if self.hf_config.architectures == ["Qwen3_5Model"]:
             self.decision_config = load_decision_config(self.model_path, revision)
@@ -768,10 +817,19 @@ class ModelConfig:
             self.hf_config.architectures, self.hf_text_config
         )
         self.is_embedding_gemma = is_embedding_gemma(self.hf_text_config)
+        (
+            self.has_noncausal_attention,
+            self.has_inactive_beam_window,
+            self.has_custom_sliding_window,
+        ) = _bidir_attention_capabilities(
+            hf_config=self.hf_config,
+            hf_text_config=self.hf_text_config,
+        )
         self.embedding_model_spec = resolve_embedding_model_spec(
             self.hf_config.architectures,
             is_embedding_requested=bool(is_embedding),
             is_embedding_gemma=self.is_embedding_gemma,
+            hf_config=self.hf_config,
         )
 
         rope_scaling = getattr(self.hf_text_config, "rope_parameters", None) or getattr(
@@ -804,6 +862,7 @@ class ModelConfig:
                 "Llama4ForConditionalGeneration",
                 "Step3VLForConditionalGeneration",
                 "InklingForConditionalGeneration",
+                *INKLING2_ARCHS,
             ]
             if (
                 self.hf_config.architectures[0] in mm_disabled_models
@@ -885,6 +944,15 @@ class ModelConfig:
             n_group = getattr(self.hf_config, "n_group", None)
             if n_group is not None:
                 self.hf_config.topk_group = n_group
+
+        # ERNIE 5.5 mxfp4 ckpts may declare the routed-expert layout via expert_dtype.
+        if (
+            not self.is_fp4_experts
+            and is_ernie5_5(self.hf_config)
+            and str(quantization_config.get("expert_dtype") or "").lower() == "mxfp4"
+        ):
+            self.is_fp4_experts = True
+            logger.info("Detected ERNIE 5.5 mxfp4 routed-expert layout.")
 
         # Handle hybrid NVFP4 moe (nvidia/DeepSeek-V4-Pro-NVFP4)
         self.nvfp4_moe_meta: Optional[dict] = None
@@ -1007,6 +1075,7 @@ class ModelConfig:
 
         # Verify quantization
         self._verify_quantization()
+        self._apply_load_format_quantization(load_format)
 
         if getattr(self.hf_config, "dual_chunk_attention_config", None) is not None:
             logger.warning(
@@ -1018,6 +1087,7 @@ class ModelConfig:
         self.hf_eos_token_id = self._get_hf_eos_token_id()
         # Set by scheduler when reasoning_parser is enabled
         self.think_end_ids: Optional[List[int]] = None
+        self.think_end_lookahead_id: Optional[int] = None
         self.self_opened_think_start_ids: Optional[List[int]] = None
         self.request_selectable_think_end_id_sequences: Optional[List[List[int]]] = None
 
@@ -1073,6 +1143,21 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
+        # A config can be built before the load-format hook, so apply the
+        # path-forced format here too. A draft's named format wins.
+        from sglang.srt.arg_groups.model_path_hook import load_format_forced_by_path
+
+        load_format = load_format_forced_by_path(cfg.model_path) or cfg.load_format
+        if is_draft_model:
+            draft_path = cfg.speculative_draft_model_path
+            draft_forced = (
+                "runai_streamer"
+                if draft_path is not None and is_runai_obj_uri(draft_path)
+                else None
+            )
+            load_format = (
+                cfg.speculative_draft_load_format or draft_forced or load_format
+            )
         return ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
@@ -1082,7 +1167,9 @@ class ModelConfig:
             ),
             model_override_args=cfg.json_model_override_args,
             is_embedding=cfg.is_embedding,
-            enable_multimodal=cfg.enable_multimodal,
+            enable_multimodal=(
+                False if cfg.disable_multimodal else cfg.enable_multimodal
+            ),
             dtype=cfg.dtype,
             quantization=quantization,
             model_impl=cfg.model_impl,
@@ -1103,8 +1190,31 @@ class ModelConfig:
             uocr_v2_default_context_len=UocrDocumentConfig.from_args(
                 cfg
             ).default_context_length(),
+            inkling2_loop_num_passes=cfg.inkling2_loop_num_passes,
+            inkling2_loop_share_cache=cfg.inkling2_loop_share_cache,
+            load_format=load_format,
             **kwargs,
         )
+
+    def _configure_inkling2_loop(
+        self, *, num_passes: Optional[int], share_cache: bool
+    ) -> None:
+        if self.hf_config.model_type != "inkling2_loop":
+            raise ValueError(
+                "--inkling2-loop-num-passes and --inkling2-loop-share-cache need an "
+                f"inkling2_loop checkpoint, not {self.hf_config.model_type!r}"
+            )
+        checkpoint_passes = self.hf_text_config.loop_config["num_passes"]
+        if (
+            self.speculative_algorithm is not None
+            and num_passes is not None
+            and num_passes != checkpoint_passes
+        ):
+            raise ValueError(
+                "Inkling2 DSpark drafts read hidden states at fixed layer visits; "
+                f"serve them at the checkpoint's {checkpoint_passes} loop passes"
+            )
+        self.hf_config.configure_loop(num_passes=num_passes, share_cache=share_cache)
 
     def _derive_multimodal_cuda_graph_support(self, enable_multimodal: bool) -> None:
         """Declare graph capabilities before deriving shapes and validating config.
@@ -1243,11 +1353,23 @@ class ModelConfig:
                 self.sliding_window_size = (
                     self.hf_text_config.mtp_local_extent or self.sliding_window_size
                 )
+        if is_draft_model and self.hf_config.architectures[0] in INKLING2_ARCHS:
+            from sglang.srt.configs.inkling2 import Inkling2MTPConfig
+
+            if self.speculative_algorithm not in (None, "DSPARK"):
+                raise ValueError("Inkling2 MTP requires --speculative-algorithm DSPARK")
+            if self.quantization is not None and self.is_draft_quantization_explicit:
+                raise ValueError("Inkling2 MTP uses its checkpoint BF16 precision")
+            self.quantization = None
+            self.hf_config = Inkling2MTPConfig.from_target(self.hf_config)
+            self.hf_text_config = self.hf_config
         if (
             is_draft_model
             and self.hf_config.architectures[0] == "GigaChat35ForCausalLM"
         ):
             self.hf_config.architectures[0] = "GigaChat35ForCausalLMNextN"
+        if is_draft_model and self.hf_config.architectures[0] == "GigaChat4ForCausalLM":
+            self.hf_config.architectures[0] = "GigaChat4ForCausalLMNextN"
         if (
             is_draft_model
             and self.hf_config.architectures[0] == "Step3p7ForConditionalGeneration"
@@ -1261,6 +1383,14 @@ class ModelConfig:
             "BailingMoeV3ForCausalLM",
         ]:
             self.hf_config.architectures[0] = "BailingMoeForCausalLMNextN"
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0] == "BailingMoeForCausalLMNextN"
+            and isinstance(self.hf_config, BailingHybridConfig)
+        ):
+            # The NextN draft builds one full-attention layer; set the layout
+            # before anything sizes it.
+            self.hf_config.for_nextn_model = True
         if (
             is_draft_model
             and self.hf_config.architectures[0] == "Ernie4_5_MoeForCausalLM"
@@ -1386,6 +1516,7 @@ class ModelConfig:
             "EmbeddingGemma2Model",
             "InklingForConditionalGeneration",
             "InklingForConditionalGenerationMTP",
+            *INKLING2_ARCHS,
             "Gemma4UnifiedForConditionalGeneration",
             "DiffusionGemmaForBlockDiffusion",
         ]
@@ -1506,6 +1637,7 @@ class ModelConfig:
                 setattr(self.hf_text_config, "head_dim", self.head_dim)
 
         self.v_head_dim = getattr(self.hf_text_config, "v_head_dim", None)
+        configured_v_head_dim = self.v_head_dim
         if self.v_head_dim is None or self.v_head_dim == 0:
             self.v_head_dim = self.head_dim
             setattr(self.hf_text_config, "v_head_dim", self.v_head_dim)
@@ -1536,6 +1668,7 @@ class ModelConfig:
             or "LongcatFlashForCausalLMNextN" in self.hf_config.architectures
             or "HYV4ForCausalLM" in self.hf_config.architectures
             or "HYV4ForCausalLMNextN" in self.hf_config.architectures
+            or "HYV4FlashForConditionalGeneration" in self.hf_config.architectures
             or "DotsVLMForCausalLM" in self.hf_config.architectures
             or "Dots3NoteForCausalLM" in self.hf_config.architectures
             or "Dots3NoteForCausalLMNextN" in self.hf_config.architectures
@@ -1550,6 +1683,8 @@ class ModelConfig:
             or "GigaChat35ForCausalLM" in self.hf_config.architectures
             or "GigaChat35ForCausalLMNextN" in self.hf_config.architectures
             or "Xing4_0ForCausalLM" in self.hf_config.architectures
+            or "GigaChat4ForCausalLM" in self.hf_config.architectures
+            or "GigaChat4ForCausalLMNextN" in self.hf_config.architectures
         ):
             self.head_dim = 256
             self.attention_arch = AttentionArch.MLA
@@ -1681,6 +1816,9 @@ class ModelConfig:
             self.qk_nope_head_dim = self.hf_config.qk_nope_head_dim
             self.v_head_dim = self.hf_config.v_head_dim
             self._init_mla_scaling(self.hf_config.rope_scaling)
+        elif getattr(self.hf_text_config, "use_mla", False) is True:
+            # External models can opt in without extending the architecture list.
+            self._init_configured_mla(v_head_dim=configured_v_head_dim)
         else:
             if (
                 "MistralModel" in self.hf_config.architectures
@@ -1755,7 +1893,10 @@ class ModelConfig:
             ):
                 self.hc_hidden_size = self.hidden_size * hc_mult
         self.num_hidden_layers = self.hf_text_config.num_hidden_layers
-        self.num_attention_layers = self.num_hidden_layers
+        # Partially looped models cache one attention layer per layer visit.
+        self.num_attention_layers = getattr(
+            self.hf_text_config, "num_attention_layers", self.num_hidden_layers
+        )
         if "LongcatFlashForCausalLM" in self.hf_config.architectures:
             self.num_attention_layers = self.num_hidden_layers * 2
         if "IQuestLoopCoderForCausalLM" in self.hf_config.architectures:
@@ -1783,15 +1924,50 @@ class ModelConfig:
         # Use vision_vocab_size for lm_head, LogitsProcessor, and graph-mode logits buffers.
         if _hf_arch(self.hf_config) == "GlmImageForConditionalGeneration":
             self.vocab_size = self.hf_text_config.vision_vocab_size
+        self.token_id_vocab_size = self.vocab_size
+        if _hf_arch(self.hf_config) in {
+            *INKLING2_ARCHS,
+            "Inkling2ForConditionalGenerationMTP",
+        }:
+            self.vocab_size = self.hf_text_config.padded_vocab_size
+
+    def _init_configured_mla(self, *, v_head_dim: Optional[int]) -> None:
+        dimensions = {
+            "kv_lora_rank": getattr(self.hf_text_config, "kv_lora_rank", None),
+            "qk_nope_head_dim": getattr(self.hf_text_config, "qk_nope_head_dim", None),
+            "qk_rope_head_dim": getattr(self.hf_text_config, "qk_rope_head_dim", None),
+            # Check the checkpoint value before the generic MHA default filled it.
+            "v_head_dim": v_head_dim,
+        }
+        for name, value in dimensions.items():
+            minimum = 0 if name in ("qk_nope_head_dim", "qk_rope_head_dim") else 1
+            if type(value) is not int or value < minimum:
+                raise ValueError(
+                    f"use_mla=True requires {name} to be an integer >= {minimum}; "
+                    f"got {value!r}"
+                )
+        if dimensions["qk_nope_head_dim"] + dimensions["qk_rope_head_dim"] == 0:
+            raise ValueError(
+                "use_mla=True requires qk_nope_head_dim + qk_rope_head_dim > 0"
+            )
+
+        for name, value in dimensions.items():
+            setattr(self, name, value)
+        self.attention_arch = AttentionArch.MLA
+        self.head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.swa_kv_lora_rank = self.kv_lora_rank
+        self.swa_qk_rope_head_dim = self.qk_rope_head_dim
+        self.index_head_dim = None
+        rope_scaling = getattr(self.hf_text_config, "rope_parameters", None) or getattr(
+            self.hf_text_config, "rope_scaling", None
+        )
+        self._init_mla_scaling(rope_scaling)
 
     def _init_mla_scaling(self, rope_scaling: Optional[dict]) -> None:
         """Base MLA attention scale from the head dims, then the rope mscale."""
         self.scaling = 1 / math.sqrt(self.qk_nope_head_dim + self.qk_rope_head_dim)
         if rope_scaling:
             self.scaling = compute_mla_mscale_scaling(rope_scaling, self.scaling)
-
-    def get_total_num_attention_heads(self) -> int:
-        return self.num_attention_heads
 
     def get_num_attention_heads(self, tensor_parallel_size) -> int:
         # Pure-SSM (Mamba) models have no attention; num_attention_heads is None.
@@ -1901,6 +2077,8 @@ class ModelConfig:
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _parse_quant_hf_config(self):
+        if self.hf_config.architectures == ["Inkling2ForConditionalGenerationMTP"]:
+            return None
         quant_cfg = _quant_config_to_dict(
             getattr(self.hf_config, "quantization_config", None)
         )
@@ -2023,6 +2201,8 @@ class ModelConfig:
 
             {"quant_algo": "FP8", "quant_method": "modelopt", ...}
         """
+        if quant_config_dict.get("quant_method") == "inkling2":
+            return quant_config_dict
         json_quant_configs = unwrap_modelopt_quantization_config(quant_config_dict)
         if not json_quant_configs:
             return None
@@ -2110,6 +2290,18 @@ class ModelConfig:
             return has_hf_quant_config(self.model_path)
         return True
 
+    def _apply_load_format_quantization(self, load_format: Optional[str]) -> None:
+        """``flash_rl`` builds an unquantized checkpoint with native FP8."""
+        # Compared as ``LoadConfig`` normalizes it: a string in any case.
+        if isinstance(load_format, str):
+            load_format = load_format.lower()
+        if load_format == LoadFormat.FLASH_RL and not self.quantization:
+            logger.info(
+                "QuantizedRL: Setting quantization to fp8 (native SGLang support). "
+                "Model will be loaded with FP8 infrastructure"
+            )
+            self.quantization = "fp8"
+
     def _get_modelopt_quant_type(self) -> str:
         """Extract ModelOpt quantization type from unified quantization flag."""
         if self.quantization == "modelopt_fp8":
@@ -2181,6 +2373,7 @@ class ModelConfig:
         rocm_supported_quantization = [
             "awq",
             "fp8",
+            "gptq",
             "compressed_tensors",
             "compressed-tensors",
             "w8a8_fp8",
@@ -2192,8 +2385,11 @@ class ModelConfig:
             "auto-round-int8",
             "quark_int4fp8_moe",
             "quark_mxfp4",
+            "inkling2",
             "minimax_m3_nvfp4",
         ]
+        if is_gfx95_supported():
+            rocm_supported_quantization.append("modelopt_fp8")
         optimized_quantization_methods = [
             "fp8",
             "marlin",
@@ -2428,7 +2624,9 @@ class ModelConfig:
             # with statement to avoid closing the client.
             client = create_remote_connector(self.model_path)
             if is_remote_url(self.model_path):
-                client.pull_files(allow_pattern=["*config.json"])
+                client.pull_files(
+                    allow_pattern=["*config.json", f"*{TRIE_OUTPUT_HEAD_FILENAME}"]
+                )
                 self.model_weights = self.model_path
                 self.model_path = client.get_local_dir()
 
@@ -2535,6 +2733,54 @@ def is_embedding_nemotron3(config) -> bool:
     )
 
 
+_UNSUPPORTED_BIDIR_WINDOW_ARCHS = frozenset(
+    {
+        "IQuestLoopCoderForCausalLM",
+        "JetNemotronForCausalLM",
+        "JetVLMForConditionalGeneration",
+    }
+)
+
+
+def _has_noncausal_attention_fields(*, config_fields: dict, text_fields: dict) -> bool:
+    architectures = config_fields.get("architectures") or ()
+    is_hrm_text = (
+        config_fields.get("model_type") == "hrm_text"
+        or "HrmTextForCausalLM" in architectures
+    )
+    return (
+        text_fields.get("is_causal") is False
+        or bool(text_fields.get("use_bidirectional_attention"))
+        or is_hrm_text
+    )
+
+
+def _bidir_attention_capabilities(
+    *, hf_config, hf_text_config
+) -> tuple[bool, bool, bool]:
+    config_fields = hf_config.to_dict()
+    text_fields = (
+        config_fields if hf_text_config is hf_config else hf_text_config.to_dict()
+    )
+    architectures = config_fields.get("architectures") or ()
+    has_noncausal = _has_noncausal_attention_fields(
+        config_fields=config_fields, text_fields=text_fields
+    )
+    layer_types = text_fields.get("layer_types")
+    # Matches _is_listed_hybrid_swa_model: all-full Beam builds no sliding window.
+    has_inactive_beam_window = (
+        "BeamForCausalLM" in architectures
+        and isinstance(layer_types, (list, tuple))
+        and bool(layer_types)
+        and "sliding_attention" not in layer_types
+    )
+    # These architectures build local windows outside top-level sliding_window.
+    has_custom_window = any(
+        arch in _UNSUPPORTED_BIDIR_WINDOW_ARCHS for arch in architectures
+    )
+    return has_noncausal, has_inactive_beam_window, has_custom_window
+
+
 def is_generation_model(model_architectures: List[str], is_embedding: bool = False):
     # We have two ways to determine whether a model is a generative model.
     # 1. Check the model architecture
@@ -2543,6 +2789,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
     if (
         "LlamaEmbeddingModel" in model_architectures
         or "MistralModel" in model_architectures
+        or "Mistral3ForSequenceClassification" in model_architectures
         or "LlamaForSequenceClassification" in model_architectures
         or "LlamaForSequenceClassificationWithNormal_Weights" in model_architectures
         or "InternLM2ForRewardModel" in model_architectures
@@ -2553,6 +2800,8 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "Qwen3Model" in model_architectures
         or "CLIPModel" in model_architectures
         or "BertModel" in model_architectures
+        or "ModernBertModel" in model_architectures
+        or "ModernBertForMaskedLM" in model_architectures
         or "EmbeddingNemotron3Model" in model_architectures
         or "Contriever" in model_architectures
         or "BertForSequenceClassification" in model_architectures
@@ -2587,6 +2836,7 @@ multimodal_model_archs = [
     "GlmOcrForConditionalGeneration",
     "GlmAsrForConditionalGeneration",
     "GlmImageForConditionalGeneration",
+    "HYV4FlashForConditionalGeneration",
     "Grok1VForCausalLM",
     "Grok1AForCausalLM",
     "LlavaLlamaForCausalLM",
@@ -2596,12 +2846,17 @@ multimodal_model_archs = [
     "LlavaForConditionalGeneration",
     "LlavaVidForCausalLM",
     "Lfm2VlForConditionalGeneration",
+    "Lfm3VlForConditionalGeneration",
+    "Lfm3AudioForConditionalGeneration",
+    "Lfm3OmniForConditionalGeneration",
     "LightOnOCRForConditionalGeneration",
+    "RadioMBartPrefixForCausalLM",
     *MIMO_V2_MULTIMODAL_ARCHS,
     "MiMoV2ASRForCausalLM",
     "MiniCPMO",
     "MiniCPMV",
     "Mistral3ForConditionalGeneration",
+    "Mistral3ForSequenceClassification",
     "MultiModalityCausalLM",
     "MllamaForConditionalGeneration",
     "MossVLForConditionalGeneration",
@@ -2626,6 +2881,7 @@ multimodal_model_archs = [
     "KimiVLForConditionalGeneration",
     "LocateAnythingForConditionalGeneration",
     "InternVLChatModel",
+    *INKLING2_ARCHS,
     "InternS1ForConditionalGeneration",
     "InternS1ProForConditionalGeneration",
     "Phi4MMForCausalLM",
@@ -2684,6 +2940,8 @@ multimodal_piecewise_cuda_graph_supported_model_archs = [
 multimodal_breakable_cuda_graph_supported_model_archs = [
     "MiniMaxM3SparseForConditionalGeneration",
     "Cohere2VisionForConditionalGeneration",
+    "Gemma4ForConditionalGeneration",
+    "Gemma4UnifiedForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
     "InternS2MobiusForConditionalGeneration",
     "PaddleOCRVLForConditionalGeneration",
@@ -2691,6 +2949,8 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
+    "Qwen3VLForConditionalGeneration",
+    "Qwen3VLMoeForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
@@ -2782,6 +3042,19 @@ _cross_encoding_pooler_archs = [
 
 def is_cross_encoding_pooler_model(model_architectures: List[str]) -> bool:
     return any(arch in _cross_encoding_pooler_archs for arch in model_architectures)
+
+
+# --language-only builds no encoder for these, so images cannot fall back to local work
+_encoderless_language_only_archs = [
+    "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+    "MuseSparkForConditionalGeneration",
+    *INKLING2_ARCHS,
+]
+
+
+def is_encoderless_language_only_model(model_architectures: List[str]) -> bool:
+    return any(arch in _encoderless_language_only_archs for arch in model_architectures)
 
 
 # SequenceClassification models whose forward routes the head through
@@ -3042,10 +3315,10 @@ def get_hybrid_layer_ids(
         # (1 = SWA, 0 = full) without needing to be added to the allowlist.
         hybrid_layer_pattern = hf_text_config.hybrid_layer_pattern
         swa_attention_layer_ids = [
-            i for i in range(num_hidden_layers) if hybrid_layer_pattern[i] == 1
+            i for i, pattern in enumerate(hybrid_layer_pattern) if pattern == 1
         ]
         full_attention_layer_ids = [
-            i for i in range(num_hidden_layers) if hybrid_layer_pattern[i] == 0
+            i for i, pattern in enumerate(hybrid_layer_pattern) if pattern == 0
         ]
     elif (layer_types := mixed_sliding_layer_types(hf_text_config)) is not None:
         swa_attention_layer_ids = [

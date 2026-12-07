@@ -3,8 +3,11 @@
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
-from unittest.mock import patch
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
@@ -12,11 +15,12 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
+    TransferReady,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 SLICE = 10
 
@@ -28,12 +32,13 @@ class FakePool:
     def prepare_locations(self, host_indices):
         return list(host_indices)
 
-    def get_prepared_layer_range_meta(self, locations, layer):
-        if layer in self.skip_layers:
+    def get_prepared_layers_range_meta(self, locations, layers):
+        layers = [layer for layer in layers if layer not in self.skip_layers]
+        if not layers:
             return None
-        ptrs = [[(row, layer)] for row in locations]
-        sizes = [[SLICE] for _ in locations]
-        offsets = [[layer * SLICE] for _ in locations]
+        ptrs = [[(row, layer) for layer in layers] for row in locations]
+        sizes = [[SLICE] * len(layers) for _ in locations]
+        offsets = [[layer * SLICE for layer in layers] for _ in locations]
         return ptrs, sizes, offsets
 
 
@@ -57,7 +62,11 @@ class FakeStore:
         time.sleep(self.delay(keys))
         with self.lock:
             self.calls.append(list(keys))
-            for key, key_ptrs, key_offsets in zip(keys, ptrs, offsets):
+            for key, key_ptrs, key_sizes, key_offsets in zip(
+                keys, ptrs, sizes, offsets
+            ):
+                assert len(key_ptrs) == len(key_sizes) == len(key_offsets)
+                assert all(size == SLICE for size in key_sizes)
                 for ptr, offset in zip(key_ptrs, key_offsets):
                     self.ranges.append((key, ptr, offset))
             self.events.append(("get", time.monotonic()))
@@ -96,6 +105,7 @@ def make_linker(store, *, num_layers, layer_group, threads, pools):
     linker.pools = pools
     linker.storage = FakeStorage(store)
     linker.layer_done_counter = RecordingCounter(num_layers)
+    linker.staging = None
     return linker
 
 
@@ -154,9 +164,78 @@ class TestGroupedLoad(CustomTestCase):
         self.assertTrue(linker.layer_done_counter.finish(index))
         self.assertEqual(linker.layer_done_counter.order, [0, 1, 2, 3])
 
+    def test_landed_groups_complete_before_later_groups_are_submitted(self):
+        submitted = []
+        last_submit = threading.Event()
+        release = threading.Event()
+
+        linker = make_linker(
+            FakeStore(),
+            num_layers=3,
+            layer_group=1,
+            threads=2,
+            pools={PoolName.KV: FakePool()},
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        submit = linker.load_io_executor.submit
+
+        def recording_submit(*args):
+            if len(submitted) == 1:
+                # Group 0's reads land while group 1 is being submitted.
+                wait(list(submitted), timeout=5)
+            elif len(submitted) == 2:
+                last_submit.set()
+                if not release.wait(5):
+                    raise TimeoutError("Last group was not released")
+            future = submit(*args)
+            submitted.append(future)
+            return future
+
+        counter = linker.layer_done_counter
+        index = counter.update_producer()
+        with patch.object(linker.load_io_executor, "submit", recording_submit):
+            with ThreadPoolExecutor(1) as loader:
+                loading = loader.submit(
+                    linker.load_layer_wise, index, [[transfer(PoolName.KV, ["k0"])]]
+                )
+                try:
+                    self.assertTrue(last_submit.wait(5))
+                    # Layer 0 completes while the load thread still submits layer 2.
+                    counter.futures[index][0].result(timeout=5)
+                    self.assertFalse(counter.futures[index][2].done())
+                finally:
+                    release.set()
+                loading.result(timeout=5)
+        self.assertTrue(counter.finish(index))
+        self.assertEqual(counter.order, [0, 1, 2])
+
+    def test_failed_group_keeps_later_groups_unpublished(self):
+        store = FakeStore(
+            delay=lambda keys: 0.05 if keys == ["k0"] else 0, fail_key="k0"
+        )
+        linker = make_linker(
+            store,
+            num_layers=3,
+            layer_group=1,
+            threads=3,
+            pools={
+                PoolName.KV: FakePool(skip_layers={1, 2}),
+                PoolName.INDEXER: FakePool({0}),
+            },
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        index = load(
+            linker,
+            [[transfer(PoolName.KV, ["k0"]), transfer(PoolName.INDEXER, ["i0"])]],
+        )
+        # Layers 1-2 land before layer 0 fails, but never complete ahead of it.
+        self.assertFalse(linker.layer_done_counter.finish(index))
+        self.assertEqual(linker.layer_done_counter.order, [])
+
     def test_failure_waits_for_inflight_reads_before_releasing_consumers(self):
         """Failed loads must stop writing before consumers can recycle their rows."""
-        for failure in ("read", "metadata", "submit"):
+        # Range-building failures happen before any read; see TestLoadFence.
+        for failure in ("read", "submit"):
             with self.subTest(failure=failure):
                 self._check_failure_drains_reads(failure)
 
@@ -183,20 +262,10 @@ class TestGroupedLoad(CustomTestCase):
                     keys, ptrs, sizes, offsets
                 )
 
-        class FailingPool(FakePool):
-            def get_prepared_layer_range_meta(self, locations, layer):
-                fail()
-
         store = BlockingStore()
         pools = {PoolName.KV: FakePool()}
         keys = ["bad", "slow"] if failure == "read" else ["slow", "bad"]
         transfers = [transfer(PoolName.KV, keys)]
-        if failure == "metadata":
-            pools[PoolName.INDEXER] = FailingPool()
-            transfers = [
-                transfer(PoolName.KV, ["slow"]),
-                transfer(PoolName.INDEXER, ["bad"]),
-            ]
         linker = make_linker(store, num_layers=1, layer_group=1, threads=2, pools=pools)
         self.addCleanup(linker.load_io_executor.shutdown)
         submit = linker.load_io_executor.submit
@@ -226,6 +295,165 @@ class TestGroupedLoad(CustomTestCase):
         last_get = max(t for kind, t in store.events if kind == "get")
         first_end = min(t for kind, t in store.events if kind == "end")
         self.assertGreater(first_end, last_get)
+
+
+class TestLoadFence(CustomTestCase):
+    def test_locations_resolve_before_the_forward_and_reads_follow_it(self):
+        order = []
+
+        class Event:
+            def __init__(self, name):
+                self.name = name
+
+            def synchronize(self):
+                order.append(self.name)
+
+        class Pool(FakePool):
+            def prepare_locations(self, host_indices):
+                order.append("prepare")
+                return super().prepare_locations(host_indices)
+
+        class Store(FakeStore):
+            def batch_get_session_start(self, keys):
+                order.append("start")
+                return super().batch_get_session_start(keys)
+
+            def batch_get_into_multi_buffer_ranges(self, keys, ptrs, sizes, offsets):
+                order.append("get")
+                return super().batch_get_into_multi_buffer_ranges(
+                    keys, ptrs, sizes, offsets
+                )
+
+        linker = make_linker(
+            Store(),
+            num_layers=2,
+            layer_group=1,
+            threads=1,
+            pools={PoolName.KV: Pool(), PoolName.INDEXER: Pool()},
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        index = linker.layer_done_counter.update_producer()
+        linker.load_layer_wise(
+            index,
+            [[transfer(PoolName.KV, ["k0", "k1"]), transfer(PoolName.INDEXER, ["i0"])]],
+            TransferReady(Event("indices"), Event("forward")),
+        )
+        self.assertTrue(linker.layer_done_counter.finish(index))
+        # Locations wait only for the indices; sessions and reads wait for the forward.
+        self.assertEqual(order[:3], ["indices", "prepare", "prepare"])
+        forward = order.index("forward")
+        self.assertEqual(order[forward + 1 :], ["start"] + ["get"] * 4)
+
+    def test_range_building_finishes_before_the_forward_fence(self):
+        """Reads are built before the fence; a build failure reads nothing."""
+        for fail_layer in (None, 2):
+            with self.subTest(fail_layer=fail_layer):
+                events = []
+
+                class Event:
+                    def __init__(self, name):
+                        self.name = name
+
+                    def synchronize(self):
+                        events.append(self.name)
+
+                class Pool(FakePool):
+                    def get_prepared_layers_range_meta(self, locations, layers):
+                        events.append("build")
+                        if fail_layer in layers:
+                            raise RuntimeError("Injected range build failure")
+                        return super().get_prepared_layers_range_meta(locations, layers)
+
+                class Store(FakeStore):
+                    def batch_get_session_start(self, keys):
+                        events.append("start")
+                        return super().batch_get_session_start(keys)
+
+                    def batch_get_session_end(self, keys):
+                        events.append("end")
+                        super().batch_get_session_end(keys)
+
+                store = Store()
+                linker = make_linker(
+                    store,
+                    num_layers=3,
+                    layer_group=1,
+                    threads=2,
+                    pools={PoolName.KV: Pool()},
+                )
+                self.addCleanup(linker.load_io_executor.shutdown)
+                index = linker.layer_done_counter.update_producer()
+                linker.load_layer_wise(
+                    index,
+                    [[transfer(PoolName.KV, ["k0", "k1"])]],
+                    TransferReady(Event("indices"), Event("forward")),
+                )
+                landed = linker.layer_done_counter.finish(index)
+                if fail_layer is None:
+                    self.assertTrue(landed)
+                    # The fence waits on the indices again, then the forward.
+                    self.assertEqual(
+                        events,
+                        ["indices"]
+                        + ["build"] * 3
+                        + ["indices", "forward", "start", "end"],
+                    )
+                    self.assertEqual(len(store.calls), 6)
+                else:
+                    # Nothing was read or opened, and every layer is failed.
+                    self.assertFalse(landed)
+                    self.assertEqual(events, ["indices"] + ["build"] * 3)
+                    self.assertEqual(store.calls, [])
+                    self.assertEqual(linker.layer_done_counter.order, [])
+
+
+class TestOffloadOrder(CustomTestCase):
+    def test_offloads_with_nothing_to_write_ack_after_earlier_offloads(self):
+        """An offload with nothing to write on this rank used to ACK before earlier
+        queued offloads, so the cross-rank count released nodes still being written."""
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.offload_queue, linker.offload_results = Queue(), Queue()
+        linker.offload_pools = {PoolName.MAMBA}
+        linker.page_size, linker.stats = 1, {"offload": 0}
+        linker.freeze_gc_once = lambda: None
+        linker.record_transfer_ready = lambda: SimpleNamespace(synchronize=lambda: None)
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda transfers, allow_partial: transfers
+        )
+        linker.storage = MagicMock()
+        linker.storage.batch_set_v2.return_value = {PoolName.MAMBA: [False]}
+        kv = PoolTransfer(PoolName.KV, keys=["k"])
+        mamba = PoolTransfer(PoolName.MAMBA, keys=["k"])
+        self.assertTrue(linker.offload([kv, mamba]))
+        self.assertTrue(linker.offload([kv]))
+        self.assertEqual(linker.offload_results.qsize(), 0)
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(2)], [False, True]
+        )
+        linker.storage.batch_set_v2.assert_called_once_with([mamba], None)
+
+
+class TestPPLookup(CustomTestCase):
+    def test_later_stage_lookup_queries_only_its_own_keys(self):
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.pp_rank = 1
+        linker.pp_stage_suffixes = [{}, {}]
+        linker.stats = defaultdict(int)
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda transfers: transfers
+        )
+        queried = []
+
+        def batch_exists_v2(keys, transfers):
+            queried.append(list(keys))
+            return SimpleNamespace(restorable_prefix_pages=[1, 2])
+
+        linker.storage = SimpleNamespace(batch_exists_v2=batch_exists_v2)
+        kv = transfer(PoolName.KV, ["k0", "k1"])
+        self.assertEqual(linker.lookup("rid", [kv]), [1, 2])
+        self.assertEqual(queried, [["k0", "k1"]])
 
 
 if __name__ == "__main__":

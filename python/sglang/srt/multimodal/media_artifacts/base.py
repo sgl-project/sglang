@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
 import numpy as np
@@ -41,7 +41,12 @@ from sglang.srt.multimodal.cache import (
     parse_content_hash,
     snapshot_media,
 )
-from sglang.srt.multimodal.media_io import load_image
+from sglang.srt.multimodal.media_budget import decoding_admitted_media
+from sglang.srt.multimodal.media_io import (
+    CLIENT_MEDIA_EXCEPTIONS,
+    load_image,
+    smart_to_rgb,
+)
 from sglang.srt.multimodal.modality import Modality
 
 
@@ -58,6 +63,7 @@ class MediaArtifact(Protocol):
     content_digest: str
     artifact_key: str
     feature_hash: int
+    feature: Any
 
     @property
     def has_feature(self) -> bool: ...
@@ -104,6 +110,8 @@ class MediaArtifactCacheMixin:
 
     artifact_modality: Optional[Modality] = None
     artifact_option_defaults: Mapping[str, Any] = {"detail": "auto"}
+    artifact_discard_alpha_channel: bool = True
+    smart_rgb_conversion: bool = False
 
     def artifact_preprocess_kwargs(
         self, source: Any, modality: Modality
@@ -118,7 +126,7 @@ class MediaArtifactCacheMixin:
     def _resolve_artifact_modality(self, modality: Optional[Modality]) -> Modality:
         modality = modality or self.artifact_modality
         if modality is None:
-            raise ValueError("A modality is required for artifact caching")
+            raise RuntimeError("A modality is required for artifact caching")
         return modality
 
     def _artifact_key(
@@ -156,11 +164,29 @@ class MediaArtifactCacheMixin:
             return torch.from_numpy(data)
         if isinstance(data, Image.Image):
             data.load()
-            return data
-        image, _ = load_image(data, self.gpu_image_decode)
-        if isinstance(image, Image.Image):
-            image.load()
-        return image
+            return self._ensure_rgb_image(data)
+        try:
+            with decoding_admitted_media(data):
+                image, _ = load_image(data, self.gpu_image_decode)
+            if isinstance(image, Image.Image):
+                image.load()
+        except CLIENT_MEDIA_EXCEPTIONS as e:
+            raise ValueError(f"Could not load image: {e}") from e
+        return self._ensure_rgb_image(image)
+
+    def _ensure_rgb_image(self, image: Any) -> Any:
+        """Match the default legacy loader RGB conversion before processing."""
+        if not self.artifact_discard_alpha_channel or not isinstance(
+            image, Image.Image
+        ):
+            return image
+        # NOTE: smart_to_rgb also applies EXIF orientation, so RGB images take
+        # it too, as in MultimodalProcessorMixin._load_single_item.
+        if self.smart_rgb_conversion:
+            return smart_to_rgb(image)
+        if image.mode == "RGB":
+            return image
+        return image.convert("RGB")
 
     def snapshot_media_source(self, source: Any, modality: Modality) -> MediaSnapshot:
         """Capture immutable media content before decode and preprocessing.
@@ -202,15 +228,17 @@ class MediaArtifactCacheMixin:
     def validate_artifact(artifact: MediaArtifact, entry: MediaArtifactInput) -> None:
         """Enforce identity invariants shared by every model adapter."""
         if artifact.content_digest != entry.content_digest:
-            raise ValueError("prepare_artifact_batch changed the media content digest")
+            raise RuntimeError(
+                "prepare_artifact_batch changed the media content digest"
+            )
         if artifact.artifact_key != entry.artifact_key:
-            raise ValueError("prepare_artifact_batch changed the media artifact key")
+            raise RuntimeError("prepare_artifact_batch changed the media artifact key")
         if (
             isinstance(artifact.feature_hash, bool)
             or not isinstance(artifact.feature_hash, int)
             or artifact.feature_hash < 0
         ):
-            raise ValueError(
+            raise RuntimeError(
                 "Media artifact feature_hash must be a non-negative integer"
             )
 
@@ -291,7 +319,7 @@ class MediaArtifactCacheMixin:
         if featureless_hit_mask is None:
             featureless_hit_mask = [False] * media_count
         if len(featureless_hit_mask) != media_count:
-            raise ValueError("featureless_hit_mask must align with media_data")
+            raise RuntimeError("featureless_hit_mask must align with media_data")
 
         # keep per-input state aligned for duplicates and partial hits
         artifacts: list[Optional[MediaArtifact]] = [None] * media_count
@@ -465,12 +493,30 @@ class MediaArtifactCacheMixin:
 
         artifacts = await self._run_preprocess_and_build_artifact_batch(entries)
         if len(artifacts) != len(entries):
-            raise ValueError(
+            raise RuntimeError(
                 "prepare_artifact_batch must return one artifact per media input"
             )
         for artifact, entry in zip(artifacts, entries):
             self.validate_artifact(artifact, entry)
         return artifacts
+
+    async def _own_feature_storage(self, artifact: MediaArtifact) -> MediaArtifact:
+        """Copy a retained CPU feature that views a larger storage, such as its batch.
+
+        The cache charges a tensor its whole storage and frees it only when no
+        view is left, so a slice of a batch would cost and keep the whole batch.
+        """
+        feature = artifact.feature
+        if (
+            not isinstance(feature, torch.Tensor)
+            or feature.device.type != "cpu"
+            or feature.untyped_storage().nbytes() == feature.nbytes
+            # The cache would refuse it, so the copy would only be thrown away.
+            or feature.nbytes > self.mm_preprocess_cache.max_size_bytes
+        ):
+            return artifact
+        owned = await asyncio.wrap_future(self.io_executor.submit(feature.clone))
+        return replace(artifact, feature=owned)
 
     async def _compute_cache_misses(
         self,
@@ -513,7 +559,7 @@ class MediaArtifactCacheMixin:
                 missed_media
             )
             if len(missed_artifacts) != len(misses_to_compute):
-                raise ValueError(
+                raise RuntimeError(
                     "prepare_artifact_batch must return one artifact per cache miss"
                 )
             for missed, entry, artifact in zip(
@@ -525,12 +571,16 @@ class MediaArtifactCacheMixin:
                     previous is not None
                     and previous.feature_hash != artifact.feature_hash
                 ):
-                    raise ValueError(
+                    raise RuntimeError(
                         "Cached media artifact feature hash changed for identical "
                         f"identity {missed.key}"
                     )
                 cache_value = artifact.cache_value()
                 self.validate_artifact(cache_value, entry)
+                owned_value = await self._own_feature_storage(cache_value)
+                if cache_value is artifact:
+                    artifact = owned_value
+                cache_value = owned_value
                 # 3. return full artifacts and retain cache-safe copies
                 self.mm_preprocess_cache.complete_miss(
                     missed,
