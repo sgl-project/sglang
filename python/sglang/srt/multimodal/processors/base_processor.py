@@ -57,12 +57,14 @@ from sglang.srt.multimodal.transport.feature_transport import (
     move_feature_to_cpu,
 )
 from sglang.srt.runtime_context import (
+    get_device,
     get_exec,
     get_mm,
+    get_parallel,
     get_serving,
 )
 from sglang.srt.utils import envs, logger
-from sglang.srt.utils.device import get_device_sm, is_cuda
+from sglang.srt.utils.device import get_device_sm, is_cuda, local_worker_gpu_id
 from sglang.srt.utils.process import kill_itself_when_parent_died
 
 
@@ -231,18 +233,50 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
     configure_media_url_security(*media_url_policy)
 
 
+def _model_gpu_ids() -> list[int]:
+    """This process's ordinals of the GPUs on this node that run the model,
+    over every DP replica; every visible GPU when they do not fit, as in a
+    process started with one visible device."""
+    parallel, device = get_parallel(), get_device()
+    pp_per_node = max(parallel.pp_size // parallel.nnodes, 1)
+    tp_per_node = parallel.tp_size // max(parallel.nnodes // parallel.pp_size, 1)
+    replica_stride = parallel.tp_size * parallel.pp_size * device.gpu_id_step
+    gpu_ids = {
+        local_worker_gpu_id(
+            device.base_gpu_id,
+            device.gpu_id_step,
+            tp_per_node,
+            tp_rank,
+            pp_rank,
+            pp_per_node,
+            dp_gpu_offset=replica * replica_stride,
+        )
+        for replica in range(parallel.dp_size)
+        for pp_rank in range(pp_per_node)
+        for tp_rank in range(tp_per_node)
+    }
+    visible = torch.cuda.device_count()
+    if max(gpu_ids) >= visible:
+        return list(range(visible))
+    return sorted(gpu_ids)
+
+
 def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype]):
     # Every served vision tower casts pixel values to its patch-embed dtype,
     # the model dtype, before any arithmetic, so casting earlier is bit-identical.
     if model_dtype not in (torch.bfloat16, torch.float16):
         return None
     # Below sm80 the runner builds the model in fp16 whatever the config says
-    # (legacy_gpu_dtype). Any visible GPU may run the tower (another DP replica,
-    # or the only device a scheduler-side receiver sees), so check them all.
-    if is_cuda() and any(
-        get_device_sm(i) < 80 for i in range(torch.cuda.device_count())
-    ):
-        return None
+    # (legacy_gpu_dtype).
+    if is_cuda():
+        legacy = [i for i in _model_gpu_ids() if get_device_sm(i) < 80]
+        if legacy:
+            logger.info(
+                "Sending fp32 pixel values: GPU %s is below sm80 and runs the "
+                "model in float16.",
+                legacy,
+            )
+            return None
     return model_dtype
 
 

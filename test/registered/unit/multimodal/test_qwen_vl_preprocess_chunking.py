@@ -221,14 +221,27 @@ class TestPixelValuesTransportDtype(CustomTestCase):
             self.assertIs(item.feature, pixels)
 
     @staticmethod
-    def _bind(base_gpu_id, device_sms):
+    def _bind(
+        device_sms,
+        base_gpu_id=0,
+        gpu_id_step=1,
+        tp_size=1,
+        pp_size=1,
+        dp_size=1,
+        nnodes=1,
+    ):
         """Build a processor through get_mm_processor on visible GPUs with these
-        compute capabilities; an ordinal past the last one is not a device."""
+        compute capabilities, for a server placed by these arguments; an
+        ordinal past the last one is not a device."""
 
         class ExplicitConstructor(QwenVLImageProcessor):
             def __init__(self, hf_config, server_args, _processor, transport_mode):
                 pass
 
+        parallel = SimpleNamespace(
+            tp_size=tp_size, pp_size=pp_size, dp_size=dp_size, nnodes=nnodes
+        )
+        device = SimpleNamespace(base_gpu_id=base_gpu_id, gpu_id_step=gpu_id_step)
         with (
             patch.object(
                 multimodal_processor,
@@ -236,6 +249,8 @@ class TestPixelValuesTransportDtype(CustomTestCase):
                 return_value=ExplicitConstructor,
             ),
             patch.object(base_processor, "is_cuda", return_value=True),
+            patch.object(base_processor, "get_parallel", return_value=parallel),
+            patch.object(base_processor, "get_device", return_value=device),
             patch.object(torch.cuda, "device_count", return_value=len(device_sms)),
             patch.object(
                 base_processor, "get_device_sm", side_effect=device_sms.__getitem__
@@ -243,7 +258,7 @@ class TestPixelValuesTransportDtype(CustomTestCase):
         ):
             return multimodal_processor.get_mm_processor(
                 hf_config=None,
-                server_args=SimpleNamespace(base_gpu_id=base_gpu_id),
+                server_args=None,
                 processor=None,
                 transport_mode=None,
                 model_config=SimpleNamespace(dtype=torch.bfloat16),
@@ -252,7 +267,7 @@ class TestPixelValuesTransportDtype(CustomTestCase):
     def test_get_mm_processor_binds_model_dtype_after_construction(self):
         """A processor whose constructor takes no extra keyword arguments still
         builds, and without the model dtype it silently keeps sending fp32."""
-        proc = self._bind(base_gpu_id=1, device_sms=[90, 80])
+        proc = self._bind(device_sms=[90, 80], base_gpu_id=1)
         self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
 
     def test_kimi_defers_by_the_size_it_would_send(self):
@@ -278,20 +293,40 @@ class TestPixelValuesTransportDtype(CustomTestCase):
                 with self.subTest(dtype=dtype):
                     self.assertIs(proc._should_defer_gpu_preprocessing([image]), defer)
 
-    def test_any_pre_sm80_gpu_keeps_fp32_pixels(self):
+    def test_pre_sm80_model_gpu_keeps_fp32_pixels(self):
         """Below sm80 the runner computes a bf16 checkpoint in fp16, so pixels
-        rounded to bf16 first would reach its vision tower with other bits. A
-        request may reach any visible GPU, e.g. a T4 behind a second DP replica."""
-        for base_gpu_id in (0, 1):
-            with self.subTest(base_gpu_id=base_gpu_id):
-                proc = self._bind(base_gpu_id, device_sms=[80, 75])
+        rounded to bf16 first would reach its vision tower with other bits."""
+        cases = {
+            "base GPU": dict(base_gpu_id=1),
+            "second TP rank": dict(tp_size=2),
+            "second PP stage": dict(pp_size=2),
+            "second DP replica": dict(dp_size=2),
+        }
+        for name, placement in cases.items():
+            with self.subTest(name), self.assertLogs(base_processor.logger, "INFO"):
+                proc = self._bind(device_sms=[80, 75], **placement)
                 self.assertIsNone(proc._pixel_values_dtype)
 
-    def test_receiver_with_one_visible_gpu_ignores_base_gpu_id(self):
+    def test_pre_sm80_gpu_outside_the_model_keeps_model_dtype(self):
+        """A visible GPU no rank runs on does not decide what the model's GPUs
+        receive."""
+        cases = {
+            "after the model": (dict(), [80, 75]),
+            "before the base GPU": (dict(base_gpu_id=1), [75, 80]),
+            "between stepped ranks": (dict(tp_size=2, gpu_id_step=2), [80, 75, 80]),
+        }
+        for name, (placement, device_sms) in cases.items():
+            with self.subTest(name):
+                proc = self._bind(device_sms=device_sms, **placement)
+                self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
+
+    def test_process_with_one_visible_gpu_checks_that_gpu(self):
         """A scheduler-side receiver started with one visible device per process
-        sees only cuda:0, whatever --base-gpu-id says."""
-        proc = self._bind(base_gpu_id=1, device_sms=[90])
-        self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
+        sees only its own GPU, as cuda:0, whatever --base-gpu-id says."""
+        for device_sm, dtype in ((90, torch.bfloat16), (75, None)):
+            with self.subTest(device_sm=device_sm):
+                proc = self._bind(device_sms=[device_sm], base_gpu_id=1, tp_size=2)
+                self.assertIs(proc._pixel_values_dtype, dtype)
 
 
 if __name__ == "__main__":
