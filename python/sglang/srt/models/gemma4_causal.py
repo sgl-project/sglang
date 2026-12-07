@@ -34,9 +34,6 @@ from sglang.kernels.ops.moe.gemma4_routing import (
     gemma_routing_post_topk,
 )
 from sglang.srt.distributed.utils import get_group_rank_size
-from sglang.srt.layers.attention.fused_set_kv_buffer import (
-    create_fused_set_kv_buffer_arg,
-)
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.communication import gemma4_ar_fusion
 from sglang.srt.layers.layer_boundary import (
@@ -557,22 +554,10 @@ class Gemma4Attention(nn.Module):
                 v = self.v_norm(v)
 
         # Apply rotary embedding
-        use_fused_kv = False
         if k is not None:
             k = k.flatten(-2, -1)
-            # Fuse RoPE + KV-cache write for non-SWA layers with bf16 cache
-            # DISABLED: causes accuracy regression in launch_server path
-            can_fuse = False
-            if can_fuse:
-                fused_arg = create_fused_set_kv_buffer_arg(
-                    value=v.flatten(-2, -1) if v.dim() == 3 else v,
-                    layer=self.attn,
-                    forward_batch=forward_batch,
-                )
-                use_fused_kv = True
-            else:
-                fused_arg = None
-            q, k = self.rotary_emb(positions, q, k, fused_set_kv_buffer_arg=fused_arg)
+            # Unfused with the KV-cache write: fusing it regressed accuracy.
+            q, k = self.rotary_emb(positions, q, k)
             k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
         else:
             # Rotary embedding requires a key input; use zeros since KV is shared from another layer
@@ -585,7 +570,7 @@ class Gemma4Attention(nn.Module):
             k,
             v,
             forward_batch=forward_batch,
-            save_kv_cache=not self.is_kv_shared_layer and not use_fused_kv,
+            save_kv_cache=not self.is_kv_shared_layer,
         )
         if attn_output.dim() == 3:
             attn_output = attn_output.flatten(-2, -1)
