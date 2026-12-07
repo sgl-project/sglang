@@ -22,27 +22,24 @@ from sglang.srt.managers.io_struct import ProfileReq, ProfileReqOutput, ProfileR
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.step_span_utils import set_detailed_annotations_enabled
 from sglang.srt.observability.kernel_profile import export_kernel_summary
+from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
 from sglang.srt.observability.profile_utils import ProfileManager
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
 from sglang.srt.utils import is_mps, is_npu
+from sglang.srt.utils.common import is_mlu
 from sglang.srt.utils.profile_merger import ProfileMerger
-from sglang.srt.utils.torch_npu_patch_utils import apply_torch_npu_patches
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
+_is_mlu = is_mlu()
 _is_npu = is_npu()
 _is_mps = is_mps()
 if _is_npu:
     import torch_npu
 
-    patches = [
-        ["profiler.profile", torch_npu.profiler.profile],
-        ["profiler.ProfilerActivity.CUDA", torch_npu.profiler.ProfilerActivity.NPU],
-        ["profiler.ProfilerActivity.CPU", torch_npu.profiler.ProfilerActivity.CPU],
-    ]
-    apply_torch_npu_patches(torch_npu, patches)
+    NPUTraceHandler.apply_patches("srt")
 elif _is_mps:
     from sglang.srt.hardware_backend.mlx.profiler import apply_metal_profiler_patches
 
@@ -129,7 +126,7 @@ class SchedulerProfilerManager:
         self.merge_profiles = merge_profiles
 
         if output_dir is None:
-            output_dir = os.getenv("SGLANG_TORCH_PROFILER_DIR", "/tmp")
+            output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
         if activities is None:
             activities = ["CPU", "GPU"]
 
@@ -199,6 +196,8 @@ class SchedulerProfilerManager:
                 )
         if hasattr(torch.profiler.ProfilerActivity, "XPU"):
             activity_map["XPU"] = torch.profiler.ProfilerActivity.XPU
+        if hasattr(torch.profiler.ProfilerActivity, "MLU"):
+            activity_map["MLU"] = torch.profiler.ProfilerActivity.MLU
         torchprof_activities = [
             activity_map[a] for a in activities if a in activity_map
         ]
@@ -241,11 +240,11 @@ class SchedulerProfilerManager:
                 with_stack=with_stack if with_stack is not None else True,
                 record_shapes=record_shapes if record_shapes is not None else False,
                 on_trace_ready=(
-                    None
-                    if not _is_npu
-                    else torch_npu.profiler.tensorboard_trace_handler(
+                    NPUTraceHandler.get_on_trace_ready(
                         str(self.torch_profiler_output_dir)
                     )
+                    if _is_npu
+                    else None
                 ),
                 experimental_config=(
                     None
@@ -271,9 +270,14 @@ class SchedulerProfilerManager:
             self.profile_in_progress = True
 
         if "MEM" in activities:
-            torch.cuda.memory._record_memory_history(
-                max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
-            )
+            if _is_mlu:
+                torch.mlu.memory._record_memory_history(
+                    max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
+                )
+            else:
+                torch.cuda.memory._record_memory_history(
+                    max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
+                )
             self.profile_in_progress = True
 
         if "CUDA_PROFILER" in activities:
@@ -339,8 +343,10 @@ class SchedulerProfilerManager:
         stage_suffix = f"-{stage.name}" if stage else ""
         logger.info("Stop profiling" + stage_suffix + "...")
         if self.torch_profiler is not None:
-            self.torch_profiler.stop()
-            if not _is_npu:
+            if _is_npu:
+                NPUTraceHandler.stop_capture(self.torch_profiler)
+            else:
+                self.torch_profiler.stop()
                 # Build filename with only non-zero ranks to maintain backward compatibility
                 filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
 
@@ -386,8 +392,12 @@ class SchedulerProfilerManager:
                 + stage_suffix
                 + ".pickle",
             )
-            torch.cuda.memory._dump_snapshot(memory_profile_path)
-            torch.cuda.memory._record_memory_history(enabled=None)
+            if _is_mlu:
+                torch.mlu.memory._dump_snapshot(memory_profile_path)
+                torch.mlu.memory._record_memory_history(enabled=None)
+            else:
+                torch.cuda.memory._dump_snapshot(memory_profile_path)
+                torch.cuda.memory._record_memory_history(enabled=None)
 
         if "CUDA_PROFILER" in self.profiler_activities:
             if get_device().gpu_id == get_device().base_gpu_id:

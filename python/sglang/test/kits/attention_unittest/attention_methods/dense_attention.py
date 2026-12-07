@@ -62,7 +62,7 @@ def _swa_decode_uses_min_seq_len_rule(case: "DenseAttentionCase") -> bool:
     raise ValueError(
         f"Unknown SWA decode rule for backend {case.backend!r}. Add it to "
         f"either `_SWA_DECODE_MIN_SEQ_LEN_WINDOW` or `_SWA_DECODE_EXTEND_WINDOW` "
-        f"in common/attention_methods/dense_attention.py, depending on what its "
+        f"in attention_methods/dense_attention.py, depending on what its "
         f"`init_forward_metadata_decode` metadata builder produces."
     )
 
@@ -386,7 +386,7 @@ class MockModelRunner(ModelRunner):
         self.server_args = self._server_args_override.install()
         self.req_to_token_pool = ReqToTokenPool(
             size=pool_batch_size,
-            max_context_len=max_context_len,
+            row_width=max_context_len,
             device=device,
             enable_memory_saver=False,
         )
@@ -648,8 +648,6 @@ def make_loc_fn(
         return loc_fn
 
     import random
-
-    rng = random.Random(seed)
 
     # Each layout precomputes a per-request mapping `pos -> slot_offset_within_request`.
     # Final loc = page_size + req_idx * max_context_len + slot_offset.

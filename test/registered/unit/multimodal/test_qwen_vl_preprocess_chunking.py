@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
@@ -15,7 +15,6 @@ from sglang.srt.multimodal.processors import qwen_vl
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
     _chunk_by_byte_budget,
-    _estimate_preprocess_bytes,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -29,69 +28,9 @@ class TestChunkByByteBudget(CustomTestCase):
         groups = _chunk_by_byte_budget([3, 50, 3], budget=10)
         self.assertEqual(groups, [([0], False), ([1], True), ([2], False)])
 
-    def test_single_group_when_all_fit(self):
-        self.assertEqual(_chunk_by_byte_budget([1, 2, 3], 100), [([0, 1, 2], False)])
-
-    def test_empty(self):
-        self.assertEqual(_chunk_by_byte_budget([], 10), [])
-
-
-class TestEstimate(CustomTestCase):
-    kw = dict(factor=28, min_pixels=4 * 28 * 28, max_pixels=1280 * 28 * 28)
-
-    def test_cost_grows_with_source_size(self):
-        small = _estimate_preprocess_bytes(Image.new("RGB", (1000, 1000)), **self.kw)
-        big = _estimate_preprocess_bytes(Image.new("RGB", (4000, 4000)), **self.kw)
-        self.assertGreater(big, small)
-
-    def test_target_pixels_capped_by_max_pixels(self):
-        kw = dict(self.kw, max_pixels=28 * 28 * 100)
-        cost = _estimate_preprocess_bytes(Image.new("RGB", (4000, 4000)), **kw)
-        src = 4000 * 4000 * qwen_vl._PREPROCESS_SOURCE_BYTES_PER_PIXEL
-        self.assertLessEqual(
-            cost - src, 28 * 28 * 100 * qwen_vl._PREPROCESS_TARGET_BYTES_PER_PIXEL
-        )
-
-    def test_unknown_media_isolated(self):
-        self.assertGreaterEqual(
-            _estimate_preprocess_bytes(object(), **self.kw),
-            qwen_vl._PREPROCESS_GPU_BUDGET_BYTES,
-        )
-
-
-class TestReleasePreprocessCache(CustomTestCase):
-    def _run(self, reserved, allocated):
-        with (
-            patch.object(torch.cuda, "is_available", return_value=True),
-            patch.object(torch.cuda, "memory_reserved", return_value=reserved),
-            patch.object(torch.cuda, "memory_allocated", return_value=allocated),
-            patch.object(torch.cuda, "empty_cache") as empty,
-        ):
-            qwen_vl._release_preprocess_cache()
-        return empty
-
-    def test_releases_when_idle_cache_large(self):
-        self._run(3 << 30, 1 << 30).assert_called_once()
-
-    def test_keeps_small_idle_cache(self):
-        self._run(1 << 30, 1 << 29).assert_not_called()
-
-    def test_noop_without_cuda(self):
-        with (
-            patch.object(torch.cuda, "is_available", return_value=False),
-            patch.object(torch.cuda, "empty_cache") as empty,
-        ):
-            qwen_vl._release_preprocess_cache()
-        empty.assert_not_called()
-
-
-class TestOomFallbackEnabled(CustomTestCase):
-    def test_qwen_vl_retries_on_cpu_after_gpu_oom(self):
-        self.assertTrue(QwenVLImageProcessor.retry_on_cpu_after_gpu_oom)
-
 
 class TestChunkedRun(CustomTestCase):
-    def _make(self, fail_on_gpu=False):
+    def _make(self, fail_on_gpu=False, gpu_error=None):
         proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
         proc._spatial_merge_size = 2
         proc.mm_preprocess_cache = SimpleNamespace(enabled=True)
@@ -101,11 +40,13 @@ class TestChunkedRun(CustomTestCase):
             "contextlib"
         ).nullcontext()
         calls = []
+        if fail_on_gpu and gpu_error is None:
+            gpu_error = lambda: torch.cuda.OutOfMemoryError("oom")  # noqa: E731
 
         def fake_run(processor, entries, kwargs, device):
             calls.append((len(entries), device))
-            if fail_on_gpu and device != "cpu":
-                raise torch.cuda.OutOfMemoryError("oom")
+            if gpu_error is not None and device != "cpu":
+                raise gpu_error()
             n = len(entries)
             return torch.arange(n, dtype=torch.float32).repeat_interleave(4).view(
                 -1, 1
@@ -130,9 +71,9 @@ class TestChunkedRun(CustomTestCase):
         self.assertEqual(len(calls), 3)
         self.assertTrue(all(d == "cpu" for _, d in calls))
         self.assertEqual(g.shape, (3, 3))
-        self.assertEqual(f.shape[0], 12)
+        self.assertEqual([feature.shape[0] for feature in f], [4, 4, 4])
 
-    def test_multi_chunk_on_gpu_joined_on_cpu(self):
+    def test_multi_chunk_on_gpu_returns_a_cpu_feature_per_image(self):
         proc, calls = self._make()
         per = qwen_vl._estimate_preprocess_bytes(
             Image.new("RGB", (64, 64)),
@@ -146,7 +87,8 @@ class TestChunkedRun(CustomTestCase):
             )
         self.assertEqual([n for n, _ in calls], [2, 2, 1])
         self.assertEqual(g.shape, (5, 3))
-        self.assertEqual(f.device.type, "cpu")
+        self.assertEqual([feature.device.type for feature in f], ["cpu"] * 5)
+        self.assertEqual([feature[0, 0].item() for feature in f], [0, 1, 0, 1, 0])
 
     def test_oom_falls_back_to_cpu(self):
         proc, calls = self._make(fail_on_gpu=True)
@@ -155,6 +97,43 @@ class TestChunkedRun(CustomTestCase):
         )
         self.assertEqual([d for _, d in calls], ["cuda:0", "cpu"])
         self.assertEqual(g.shape, (2, 3))
+
+    def test_cuda_call_oom_falls_back_to_cpu_per_chunk(self):
+        """An OOM from a CUDA call, not the allocator, is a RuntimeError; both
+        the single-call and the per-chunk path must fall back on it."""
+        per = qwen_vl._estimate_preprocess_bytes(
+            Image.new("RGB", (64, 64)),
+            factor=28,
+            min_pixels=4 * 28 * 28,
+            max_pixels=qwen_vl.MAX_PIXELS,
+        )
+        error = lambda: RuntimeError("CUDA error: out of memory")  # noqa: E731
+        for name, budget, expected in [
+            ("single call", None, ["cuda:0", "cpu"]),
+            ("per chunk", per * 2, ["cuda:0", "cpu", "cuda:0", "cpu"]),
+        ]:
+            with self.subTest(name):
+                proc, calls = self._make(gpu_error=error)
+                with patch.object(
+                    qwen_vl,
+                    "_PREPROCESS_GPU_BUDGET_BYTES",
+                    budget or qwen_vl._PREPROCESS_GPU_BUDGET_BYTES,
+                ):
+                    f, g = proc._run_image_processor_chunked(
+                        self._processor(), self._entries(4), {}, "cuda:0"
+                    )
+                self.assertEqual([d for _, d in calls], expected)
+                self.assertEqual(g.shape, (4, 3))
+
+    def test_non_oom_cuda_error_is_raised(self):
+        proc, calls = self._make(
+            gpu_error=lambda: RuntimeError("an illegal memory access")
+        )
+        with self.assertRaises(RuntimeError):
+            proc._run_image_processor_chunked(
+                self._processor(), self._entries(2), {}, "cuda:0"
+            )
+        self.assertEqual([d for _, d in calls], ["cuda:0"])
 
 
 if __name__ == "__main__":

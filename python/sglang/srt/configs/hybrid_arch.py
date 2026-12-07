@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import torch
+
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.falcon_h1 import FalconH1Config
 from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
@@ -15,6 +17,7 @@ from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
 from sglang.srt.configs.lfm2_vl import Lfm2VlConfig
 from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
 from sglang.srt.configs.mamba2 import Mamba2Config
+from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
 from sglang.srt.configs.nano_nemotron_vl import NemotronH_Nano_VL_V2_Config
 from sglang.srt.configs.nemotron_h import NemotronHConfig
@@ -55,13 +58,22 @@ def hybrid_gdn_config(model_config: ModelConfig):
     return None
 
 
+def linear_state_dtype(model_config: ModelConfig) -> torch.dtype:
+    """The SSM state dtype a linear-attention model's pool is built with,
+    without building its cache params (they need the parallel layout).
+
+    Only for families whose kernels ``--linear-attn-*-backend`` chooses: GDN
+    honors a checkpoint's ``mamba_ssm_dtype``; KDA and lightning ignore it.
+    """
+    return mamba2_state_dtype(hybrid_gdn_config(model_config)).temporal
+
+
 def mamba2_config(model_config: ModelConfig):
     config = model_config.hf_config
     if isinstance(config, NemotronHConfig) and model_config.is_draft_model:
         # NemotronH MTP draft models have no Mamba layers (pattern like "*E")
         # so they shouldn't use HybridLinearAttnBackend
-        pattern = getattr(config, "mtp_hybrid_override_pattern", None)
-        if pattern is not None and "M" not in pattern:
+        if "M" not in config.mtp_hybrid_override_pattern:
             return None
     if isinstance(
         config,
@@ -85,9 +97,7 @@ def mamba2_config(model_config: ModelConfig):
         return config.llm_config
 
     if isinstance(config, GraniteMoeHybridConfig):
-        has_mamba = any(
-            layer_type == "mamba" for layer_type in getattr(config, "layer_types", [])
-        )
+        has_mamba = any(layer_type == "mamba" for layer_type in config.layer_types)
         if not has_mamba:
             return None
         else:

@@ -5,6 +5,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import torch
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.qk_norm_rope import qk_norm_rope
 from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 from sglang.srt.environ import envs
@@ -20,11 +21,15 @@ from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
+from sglang.srt.layers.qk_norm import apply_qk_norm_rope, can_use_jit_qk_norm_rope
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_activation import (
     aiter_prefers_bf16_input,
     aiter_takes_fp8_group_input,
     fp8_group_quant_fusion_allowed,
+)
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    maybe_enable_silu_fp4_quant_fusion,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
@@ -47,10 +52,6 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.qwen2 import Qwen2MLP as Qwen3MLP
 from sglang.srt.models.qwen2 import Qwen2Model
-from sglang.srt.models.utils import (
-    apply_qk_norm,
-    maybe_enable_silu_fp4_quant_fusion,
-)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attention_backends,
@@ -60,12 +61,12 @@ from sglang.srt.runtime_context import (
     get_stream,
 )
 from sglang.srt.utils import (
-    get_bool_env_var,
     is_cuda,
     is_gfx95_supported,
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 Qwen3Config = None
 
@@ -74,7 +75,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_gfx95 = is_gfx95_supported()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 _has_fused_qk_norm_mrope = False
 _has_fused_qk_norm_rope = False
@@ -97,7 +98,7 @@ if _use_aiter:
         pass
 
 if _is_npu:
-    from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
+    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 
     from sglang.srt.hardware_backend.npu.cmo import get_cmo_stream, wait_cmo_stream
 
@@ -287,6 +288,13 @@ class Qwen3Attention(nn.Module):
         ):
             quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
         self.alt_stream = alt_stream
+        self.use_jit_qk_norm_rope = can_use_jit_qk_norm_rope(
+            self.q_norm,
+            self.k_norm,
+            self.rotary_emb,
+            self.head_dim,
+            torch.get_default_dtype(),
+        )
 
         # Qwen3 guarantees matching norm eps and full-head NeoX RoPE; these
         # CUDA head sizes also select the non-fallback RoPE implementation.
@@ -321,7 +329,7 @@ class Qwen3Attention(nn.Module):
             and quant_config is None
             and attn_tp_size == 1
             and self.head_dim == 128
-            and torch.cuda.get_device_capability()[0] == 9
+            and current_arch().is_sm(9)
             and attention_backends()[0] in ("fa3", "flashinfer")
             and get_spec().speculative_algorithm is None
             and self.rotary_emb.is_neox_style
@@ -415,15 +423,17 @@ class Qwen3Attention(nn.Module):
                 eps=self.q_norm.variance_epsilon,
             )
         else:
-            q, k = apply_qk_norm(
+            q, k = apply_qk_norm_rope(
                 q=q,
                 k=k,
                 q_norm=self.q_norm,
                 k_norm=self.k_norm,
+                rotary_emb=self.rotary_emb,
+                positions=positions,
                 head_dim=self.head_dim,
                 alt_stream=self.alt_stream,
+                use_jit=self.use_jit_qk_norm_rope,
             )
-            q, k = self.rotary_emb(positions, q, k)
         return q, k, v
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
@@ -601,8 +611,9 @@ class Qwen3DecoderLayer(nn.Module):
             (attn, self.input_layernorm),
             (ffn, self.post_attention_layernorm),
         )
-        # Resolved on the first decode: the bpreshuffle happens at weight load.
-        self._decode_quant_formats = None
+        # Only aiter on gfx95 needs detection after weight loading.
+        # Other platforms can resolve the empty formats before tracing forward.
+        self._decode_quant_formats = None if (_use_aiter and _is_gfx95) else ("", "")
 
     @staticmethod
     def stage_facts(config: Qwen3Config, layer_id: int):

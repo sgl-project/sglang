@@ -31,6 +31,7 @@ REASONING_PARSER_NAMES = [
     "nanbeige",
     "step3",
     "step3p5",
+    "step5",
     "mistral",
     "nemotron_3",
     "granite_thinking_parser",
@@ -41,6 +42,7 @@ REASONING_PARSER_NAMES = [
     "flint",
     "cohere_command4",
     "gigachat35",
+    "gigachat4",
     "response_template",
     "xing4_0",
 ]
