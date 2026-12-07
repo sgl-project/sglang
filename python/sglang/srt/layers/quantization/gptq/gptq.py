@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Union
 
@@ -18,6 +19,7 @@ from sglang.srt.layers.quantization.utils import (
     get_dynamic_override,
     get_linear_quant_method,
     get_scalar_types,
+    override_config,
     resolve_dynamic_fused_shards,
 )
 from sglang.srt.utils import is_hip
@@ -487,17 +489,49 @@ class GPTQXPUConfig(GPTQConfig):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 
         if isinstance(layer, FusedMoE):
-            from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
-
-            return MoeWNA16Config.from_config(self.full_config).get_quant_method(
-                layer, prefix
-            )
+            return self._get_moe_quant_method(layer, prefix)
         handled, unquant_method = self._resolve_unquantized_linear_method(layer, prefix)
         if handled:
             return unquant_method
         return get_linear_quant_method(
             self, layer, prefix=prefix, linear_method_cls=GPTQLinearMethod
         )
+
+    def _get_moe_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> Optional[QuantizeMethodBase]:
+        from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+        if self.is_linear_unquantized(prefix):
+            return UnquantizedFusedMoEMethod()
+        config = deepcopy(self)
+        override_config(config, prefix=prefix)
+        if config.desc_act:
+            raise NotImplementedError(
+                "GPTQ MoE checkpoints with desc_act=True are not supported on XPU."
+            )
+        if config.weight_bits not in (4, 8) or config.group_size <= 0:
+            raise NotImplementedError(
+                f"GPTQ MoE with bits={config.weight_bits}, "
+                f"group_size={config.group_size} is not supported on XPU."
+            )
+        moe_config = {
+            **self.full_config,
+            "bits": config.weight_bits,
+            "group_size": config.group_size,
+            "sym": config.is_sym,
+            "desc_act": False,
+        }
+        return MoeWNA16Config(
+            "gptq",
+            config.weight_bits,
+            config.group_size,
+            not config.is_sym,
+            config.lm_head_quantized,
+            [],
+            moe_config,
+        ).get_quant_method(layer, prefix)
 
     def get_linear_scheme(self, layer: torch.nn.Module):
         return GPTQXPULinearScheme(self)

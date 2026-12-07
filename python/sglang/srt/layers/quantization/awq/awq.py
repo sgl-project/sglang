@@ -352,10 +352,31 @@ class AWQXPUConfig(AWQConfig):
 
         if isinstance(layer, FusedMoE):
             from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
-
-            return MoeWNA16Config.from_config(self.full_config).get_quant_method(
-                layer, prefix
+            from sglang.srt.layers.quantization.unquant import (
+                UnquantizedFusedMoEMethod,
             )
+
+            if is_layer_skipped_awq(
+                prefix,
+                modules_to_not_convert=self.modules_to_not_convert,
+                quant_config=self,
+            ):
+                return UnquantizedFusedMoEMethod()
+            moe_config = {
+                **self.full_config,
+                "bits": self.weight_bits,
+                "group_size": self.group_size,
+                "zero_point": self.zero_point,
+            }
+            return MoeWNA16Config(
+                "awq",
+                self.weight_bits,
+                self.group_size,
+                self.zero_point,
+                False,
+                [],
+                moe_config,
+            ).get_quant_method(layer, prefix)
         return super().get_quant_method(layer, prefix)
 
     def get_linear_scheme(self, layer: torch.nn.Module):

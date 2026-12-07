@@ -465,11 +465,11 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 tensor = tensor[1::2, :] * 16 + tensor[::2, :]
             return tensor
 
-        def convert_gptq_int4_qzeros(tensor):
+        def convert_gptq_int4_qzeros(tensor, offset):
             tensor = tensor.view(torch.uint8)
             shifter = torch.tensor([0, 4], dtype=torch.uint8, device=tensor.device)
             tensor = (tensor[:, :, None] >> shifter) & 0xF
-            tensor = tensor + 1
+            tensor = tensor + offset
             tensor = tensor[:, :, 0] + tensor[:, :, 1] * 16
             return tensor
 
@@ -508,10 +508,14 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 elif "zeros" in weight_name:
                     # add 1 to gptq qzeros to align with awq
                     loaded_weight = loaded_weight.view(torch.uint8)
+                    full_config = layer.quant_config.full_config
+                    offset = int(full_config.get("checkpoint_format") != "gptq_v2")
                     if layer.quant_config.weight_bits == 4:
-                        loaded_weight = convert_gptq_int4_qzeros(loaded_weight).T
+                        loaded_weight = convert_gptq_int4_qzeros(
+                            loaded_weight, offset
+                        ).T
                     else:
-                        loaded_weight = loaded_weight.T + 1
+                        loaded_weight = loaded_weight.T + offset
                 else:
                     loaded_weight = loaded_weight.T
 
