@@ -27,6 +27,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import FastHunyuanCo
 from sglang.multimodal_gen.configs.pipeline_configs.joy_image import (
     JoyImageEditPipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.lingbot_video_moe import (
+    LingBotVideoMoEPipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_world import (
     LingBotWorldCausalDMDConfig,
 )
@@ -112,6 +115,7 @@ from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     media_url_security_config,
 )
+from sglang.test.test_utils import CustomTestCase
 
 
 def _from_dict_without_model_resolution(
@@ -2288,6 +2292,24 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertTrue(args.use_fsdp_inference)
         self.assertTrue(args.enable_cfg_parallel)
 
+    def test_ep_preserves_the_sp2_default_exchange(self):
+        args = self._from_dict_with_pipeline_config(
+            LingBotVideoMoEPipelineConfig(),
+            kwargs={
+                "model_path": "robbyant/lingbot-video-moe-30b-a3b",
+                "num_gpus": 2,
+                "ep_size": 2,
+                "performance_mode": "auto",
+            },
+        )
+
+        self.assertFalse(args.enable_cfg_parallel)
+        self.assertEqual(args.cfg_parallel_degree, 1)
+        self.assertEqual(args.sp_degree, 2)
+        self.assertEqual(args.ulysses_degree, 2)
+        self.assertEqual(args.kv_gather_degree, 2)
+        self.assertTrue(args.sp_split_auto)
+
     def test_cache_dit_rejects_explicit_fsdp(self):
         with patch.dict(os.environ, {"SGLANG_CACHE_DIT_ENABLED": "true"}):
             with self.assertRaisesRegex(ValueError, "FSDP inference"):
@@ -2987,6 +3009,109 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 )
 
                 self.assertNotIn("dit", args.layerwise_offload_components or [])
+
+    def test_auto_sizes_an_expert_parallel_dit_by_its_local_experts(self):
+        weights = {
+            "blocks.0.ffn.experts.w1": 28_991_000_000,
+            "blocks.0.attn.to_q.weight": 200_000_000,
+            "blocks.0.attn.to_q.bias": 5_000_000,
+            "blocks.0.attn.to_k.weight": 200_000_000,
+            "blocks.0.attn.to_k.bias": 5_000_000,
+            "blocks.0.attn.to_v.weight": 200_000_000,
+            "blocks.0.attn.to_v.bias": 5_000_000,
+            "blocks.0.attn.to_out.weight": 190_000_000,
+            "blocks.0.ffn.router.weight": 289_000_000,
+        }
+
+        def make_params(fail_kind=None):
+            def params(*_args, name_suffixes=None, **_kwargs):
+                if name_suffixes is None:
+                    return sum(weights.values())
+                if fail_kind == "routed" and ".ffn.experts.w1" in name_suffixes:
+                    return None
+                if fail_kind == "tp" and ".attn.to_q.weight" in name_suffixes:
+                    return None
+                return sum(
+                    count
+                    for name, count in weights.items()
+                    if name.endswith(name_suffixes)
+                )
+
+            return params
+
+        sizes = {
+            "transformer": (30_085_000_000, 60_170_000_000),
+            "text_encoder": (4_437_000_000, 8_874_000_000),
+            "vae": (127_000_000, 508_000_000),
+        }
+        for (
+            available_gb,
+            tp_size,
+            ep_size,
+            checkpoint_sizes,
+            pipeline_class_name,
+            component_precisions,
+            fail_kind,
+            streams,
+            dit_offload,
+        ) in (
+            (30, 1, 2, None, None, {}, None, True, None),
+            (50, 1, 2, None, None, {}, None, False, None),
+            (79, 1, 2, sizes, None, {}, None, False, False),
+            (79, 1, 2, sizes, None, {"dit": "fp32"}, None, False, True),
+            (79, 1, 2, sizes, "LingBotVideoRefinerPipeline", {}, None, False, True),
+            (140, 1, 2, sizes, "LingBotVideoRefinerPipeline", {}, None, False, False),
+            (
+                140,
+                1,
+                2,
+                sizes,
+                "LingBotVideoRefinerPipeline",
+                {"dit": "fp32"},
+                None,
+                False,
+                True,
+            ),
+            (35.2, 2, 2, None, None, {}, None, True, None),
+            (35.45, 2, 2, None, None, {}, None, False, None),
+            (25, 4, 2, None, None, {}, "routed", True, None),
+            (25, 4, 2, None, None, {}, "tp", True, None),
+            (50, 2, 1, None, None, {}, "tp", True, None),
+            (24, 2, 2, None, None, {}, None, True, None),
+        ):
+            with self.subTest(
+                available_gb=available_gb,
+                tp_size=tp_size,
+                ep_size=ep_size,
+                pipeline_class_name=pipeline_class_name,
+                component_precisions=component_precisions,
+                fail_kind=fail_kind,
+            ):
+                kwargs = {
+                    "model_path": "robbyant/lingbot-video-moe-30b-a3b",
+                    "performance_mode": "auto",
+                    "num_gpus": ep_size * tp_size,
+                    "tp_size": tp_size,
+                    "ep_size": ep_size,
+                    "component_precisions": component_precisions,
+                }
+                if ep_size > 1:
+                    kwargs["ulysses_degree"] = ep_size
+                if pipeline_class_name is not None:
+                    kwargs["pipeline_class_name"] = pipeline_class_name
+                args = self._from_dict_with_pipeline_config(
+                    LingBotVideoMoEPipelineConfig(),
+                    available_memory_gb=available_gb,
+                    dit_parameter_count=Mock(side_effect=make_params(fail_kind)),
+                    checkpoint_sizes=checkpoint_sizes,
+                    kwargs=kwargs,
+                )
+
+                self.assertEqual(
+                    "dit" in (args.layerwise_offload_components or []), streams
+                )
+                if dit_offload is not None:
+                    self.assertEqual(args.dit_cpu_offload, dit_offload)
 
     def test_memory_wan_layerwise_offload_is_enabled_without_fsdp(self):
         args = self._from_dict_with_pipeline_config(
@@ -4459,6 +4584,133 @@ class TestPerRoleParallelism(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "only defined for worker roles"):
             args.derive_pool_result_endpoint()
+
+
+class TestExpertParallelMesh(CustomTestCase):
+    def _args(self, **kwargs):
+        return _from_dict_without_model_resolution(
+            {"model_path": "/fake", "performance_mode": "manual", **kwargs},
+            pipeline_config=LingBotVideoMoEPipelineConfig(),
+        )
+
+    def test_ep_accepts_valid_topologies(self):
+        cases = {
+            "composes with TP": dict(num_gpus=4, tp_size=2, ep_size=2),
+            "composes with CFG": dict(num_gpus=4, enable_cfg_parallel=True, ep_size=2),
+            "composes with DP": dict(num_gpus=4, dp_size=2, ep_size=2),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                args = self._args(**kwargs)
+                self.assertEqual(args.ep_size, kwargs["ep_size"])
+                self.assertEqual(args.sp_degree, args.ep_size)
+
+        with self.subTest("ROCm"):
+            args = self._args(num_gpus=2, ep_size=2)
+            with (
+                patch.object(current_platform, "is_cuda", return_value=False),
+                patch.object(current_platform, "is_rocm", return_value=True),
+            ):
+                args._validate_expert_parallel()
+
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2PipelineConfig,
+        )
+
+        for num_gpus, ep_size in ((8, 4), (4, None)):
+            with self.subTest(magi2_flat_ep_size=ep_size):
+                with patch(
+                    "sglang.multimodal_gen.registry.get_model_info",
+                    return_value=SimpleNamespace(
+                        pipeline_config_cls=Magi2PipelineConfig
+                    ),
+                ):
+                    args = ServerArgs.from_dict(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            "num_gpus": num_gpus,
+                            "ep_size": ep_size,
+                        }
+                    )
+                self.assertEqual(args.ep_size, 1)
+                self.assertEqual(args.pipeline_config.ep_size, ep_size)
+
+    def test_ep_rejects_invalid_configs(self):
+        from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+
+        cases = (
+            ("non-positive ep_size", dict(num_gpus=4, ep_size=0), "ep_size"),
+            (
+                "ep_size != sp_degree",
+                dict(num_gpus=4, ep_size=2, ulysses_degree=4),
+                "sp_degree == ep_size",
+            ),
+            (
+                "unassigned GPU ranks",
+                dict(num_gpus=4, ep_size=2, sp_degree=2, ulysses_degree=2),
+                "physical parallel-axis product",
+            ),
+            (
+                "disaggregated mode",
+                dict(num_gpus=2, ep_size=2, disagg_mode=True),
+                "monolithic diffusion serving",
+            ),
+            (
+                "disaggregated role",
+                dict(num_gpus=2, ep_size=2, disagg_role=RoleType.DENOISER),
+                "monolithic diffusion serving",
+            ),
+            (
+                "stage deployment",
+                dict(num_gpus=2, ep_size=2, stage_deployment="pools.json"),
+                "monolithic diffusion serving",
+            ),
+            (
+                "pipeline parallelism",
+                dict(num_gpus=4, pp_size=2, ep_size=2),
+                "pipeline parallelism",
+            ),
+            (
+                "torch.compile",
+                dict(num_gpus=2, ep_size=2, enable_torch_compile=True),
+                "does not support torch.compile",
+            ),
+            (
+                "FSDP inference",
+                dict(num_gpus=2, ep_size=2, use_fsdp_inference=True),
+                "FSDP inference",
+            ),
+        )
+        for name, kwargs, pattern in cases:
+            with self.subTest(name), self.assertRaisesRegex(ValueError, pattern):
+                self._args(**kwargs)
+
+        with (
+            self.subTest("pipeline without EP support"),
+            self.assertRaisesRegex(
+                ValueError,
+                "QwenImagePipelineConfig does not support expert parallelism",
+            ),
+        ):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "performance_mode": "manual",
+                    "num_gpus": 2,
+                    "ep_size": 2,
+                },
+                pipeline_config=QwenImagePipelineConfig(),
+            )
+
+        with self.subTest("unsupported platform"):
+            args = self._args(num_gpus=2, ep_size=2)
+            with (
+                patch.object(current_platform, "is_cuda", return_value=False),
+                patch.object(current_platform, "is_rocm", return_value=False),
+                self.assertRaisesRegex(ValueError, "requires CUDA or ROCm"),
+            ):
+                args._validate_expert_parallel()
 
 
 class TestPipelineResolutionCliOverride(unittest.TestCase):

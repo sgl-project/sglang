@@ -17,6 +17,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_world_size
 
 
 def _qwen3vl_postprocess_text(
@@ -90,7 +91,51 @@ class LingBotVideoMoEPipelineConfig(PipelineConfig):
         return not self.rewriter_auto_negative
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
-        return ModelDeploymentConfig(dit_layerwise_offload_modes=("memory",))
+        return ModelDeploymentConfig(
+            dit_layerwise_offload_modes=("memory",),
+            supports_expert_parallel=True,
+            expert_parallel_param_suffixes=(
+                ".ffn.experts.w1",
+                ".ffn.experts.w2",
+                ".ffn.experts.w3",
+                ".ffn.experts.w13_weight",
+            ),
+            tensor_parallel_param_suffixes=(
+                ".attn.to_q.weight",
+                ".attn.to_q.bias",
+                ".attn.to_k.weight",
+                ".attn.to_k.bias",
+                ".attn.to_v.weight",
+                ".attn.to_v.bias",
+                ".attn.to_out.weight",
+            ),
+        )
+
+    def extra_dit_components(self, server_args) -> tuple[str, ...]:
+        from sglang.multimodal_gen.configs.sample.lingbot_video_moe import (
+            REFINER_PIPELINE_NAME,
+        )
+
+        return (
+            ("transformer_2",)
+            if server_args.pipeline_class_name == REFINER_PIPELINE_NAME
+            else ()
+        )
+
+    def validate_server_args(self, server_args) -> None:
+        if server_args.ring_degree > 1 and server_args.batching_max_size > 1:
+            raise ValueError(
+                "LingBot-Video MoE ring sequence parallelism does not support "
+                "dynamic batching"
+            )
+
+    def shard_latents_for_sp(self, batch, latents):
+        if get_sp_world_size() > 1 and not batch.enable_sequence_shard:
+            raise ValueError(
+                "LingBot-Video MoE requires model-level sequence sharding when "
+                "sp_degree is greater than 1"
+            )
+        return latents, False
 
     def get_pos_prompt_embeds(self, batch):
         return batch.prompt_embeds[0]
