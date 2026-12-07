@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+"""ulysses_comm_quantization: validation and the per-request switch."""
+
+import unittest
+from types import SimpleNamespace
+
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.runtime.layers.attention.ulysses_fp8_exchange import (
+    request_wants_fp8_exchange,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    set_forward_context,
+)
+
+
+class TestUlyssesCommQuantization(unittest.TestCase):
+    def test_values(self):
+        SamplingParams(prompt="p")
+        SamplingParams(prompt="p", ulysses_comm_quantization="fp8")
+        SamplingParams(prompt="p", ulysses_comm_quantization="fp8", quality="high")
+        with self.assertRaises(ValueError):
+            SamplingParams(prompt="p", ulysses_comm_quantization="int8")
+        with self.assertRaises(ValueError):
+            SamplingParams(prompt="p", ulysses_comm_quantization="fp8", quality="exact")
+
+    def test_request_switch(self):
+        self.assertFalse(request_wants_fp8_exchange())
+        for value, wanted in ((None, False), ("fp8", True)):
+            batch = SimpleNamespace(
+                sampling_params=SimpleNamespace(ulysses_comm_quantization=value)
+            )
+            with set_forward_context(0, None, forward_batch=batch):
+                self.assertEqual(request_wants_fp8_exchange(), wanted)
+        with set_forward_context(0, None):
+            self.assertFalse(request_wants_fp8_exchange())
+
+
+if __name__ == "__main__":
+    unittest.main()
