@@ -1,9 +1,10 @@
 """Regression tests for Pixtral multimodal item processing."""
 
+import asyncio
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import torch
@@ -15,6 +16,7 @@ from transformers import PixtralImageProcessor
 from transformers import PixtralProcessor as HFPixtralProcessor
 from transformers import PreTrainedTokenizerFast
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
 from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, pad_mm_tokens
 from sglang.srt.managers.req_types import (
@@ -24,6 +26,9 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+from sglang.srt.multimodal.processors.base_processor import (
+    BaseMultiModalProcessorOutput,
+)
 from sglang.srt.multimodal.processors.nemotron35_reranker import (
     Nemotron35RerankerProcessor,
 )
@@ -47,6 +52,15 @@ class TestPixtralProcessor(CustomTestCase):
         processor.image_size = 1024
         processor._effective_patch_size = 28
         processor._precompute_hashes_before_cpu_transfer = MagicMock()
+        processor.IM_TOKEN_ID = 10
+        processor._img_break_id = 12
+        processor._img_end_id = 13
+        processor._grid_token_ids = {10, 12, 13}
+        processor._non_img_grid_token_ids = (12, 13)
+        processor.image_token = "[IMG]"
+        processor.mm_tokens = MagicMock()
+        processor._mistral_common_image_encoder = None
+        processor._is_mistral_large_4 = True
         return processor
 
     def test_reranker_removes_padding_without_changing_other_pixtral_models(self):
@@ -221,6 +235,95 @@ class TestPixtralProcessor(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "patch rows"):
             processor._finalize_mm_items([item], images=images)
+
+    def test_pretokenized_hf_placeholder_prompt_avoids_retokenize(self):
+        """Pre-tokenized HF prompts expand 2D grids in place without retokenize drift."""
+        processor = self._make_processor()
+        prompt_ids = [1, 100, 101, 10, 200, 201, 10, 300]
+        images = [Image.new("RGB", (28, 56)), Image.new("RGB", (56, 28))]
+        processor.load_mm_data = AsyncMock(
+            return_value=BaseMultiModalProcessorOutput(
+                input_text="[IMG][IMG]",
+                input_ids=None,
+                images=images,
+            )
+        )
+        grid_ids = torch.tensor([1, 10, 12, 10, 13, 10, 10, 13], dtype=torch.long)
+        item0 = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=torch.zeros(1, 3, 56, 28),
+            offsets=[(1, 1), (3, 3)],
+        )
+        item1 = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=torch.zeros(1, 3, 28, 56),
+            offsets=[(5, 6)],
+        )
+        processor.process_and_combine_mm_data_async = AsyncMock(
+            return_value=([item0, item1], grid_ids, {})
+        )
+
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(True):
+            self.assertTrue(
+                processor._is_placeholder_prompt(prompt_ids, ["img0", "img1"])
+            )
+            self.assertFalse(
+                processor._is_placeholder_prompt([1, 10, 12, 10, 13], ["img0"])
+            )
+            out = asyncio.run(
+                processor.process_mm_data_async(["img0", "img1"], prompt_ids, None)
+            )
+
+        self.assertEqual(
+            processor.load_mm_data.await_args.kwargs["prompt"], "[IMG][IMG]"
+        )
+        self.assertEqual(
+            out.input_ids,
+            [1, 100, 101, 10, 12, 10, 13, 200, 201, 10, 10, 13, 300],
+        )
+        self.assertEqual(item0.offsets, [(3, 3), (5, 5)])
+        self.assertEqual(item1.offsets, [(9, 10)])
+
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(False):
+            self.assertFalse(
+                processor._is_placeholder_prompt(prompt_ids, ["img0", "img1"])
+            )
+        # Other HF Pixtral models keep the retokenizing path.
+        processor._is_mistral_large_4 = False
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(True):
+            self.assertFalse(
+                processor._is_placeholder_prompt(prompt_ids, ["img0", "img1"])
+            )
+
+    def test_already_split_one_row_padded_images_are_cropped(self):
+        """One-row multi-image items split by generic expansion must still drop HF padding."""
+        processor = self._make_processor()
+        processor._feature_transport._wrap_tensor_for_cuda_ipc = MagicMock(
+            side_effect=[object(), object()]
+        )
+        feature = torch.arange(2 * 3 * 28 * 56, dtype=torch.float32).reshape(
+            2, 3, 28, 56
+        )
+        image_sizes = torch.tensor([[28, 28], [28, 56]])
+        bundled_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=feature,
+            offsets=[(0, 0), (2, 3)],
+            model_specific_data={"image_sizes": image_sizes},
+        )
+        items = get_new_expanded_mm_items([bundled_item])
+        images = [Image.new("RGB", (28, 28)), Image.new("RGB", (56, 28))]
+
+        processor._finalize_mm_items(items, images=images)
+
+        wrapped_features = [
+            call.args[0]
+            for call in processor._feature_transport._wrap_tensor_for_cuda_ipc.call_args_list
+        ]
+        self.assertEqual(tuple(wrapped_features[0].shape), (1, 3, 28, 28))
+        self.assertTrue(torch.equal(wrapped_features[0], feature[:1, :, :28, :28]))
+        self.assertEqual(tuple(wrapped_features[1].shape), (1, 3, 28, 56))
+        self.assertTrue(torch.equal(wrapped_features[1], feature[1:]))
 
     def test_short_rows_bind_each_image_from_its_first_patch(self):
         processor = self._make_processor()

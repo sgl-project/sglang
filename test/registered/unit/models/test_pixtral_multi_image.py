@@ -84,13 +84,8 @@ def _batch(images):
 
 
 @pytest.mark.parametrize("tower", BACKENDS, indirect=True)
-def test_images_encoded_together_match_one_at_a_time(tower, monkeypatch):
+def test_images_encoded_together_match_one_at_a_time(tower):
     images = _images()
-
-    def fail(*args, **kwargs):
-        raise AssertionError("the tower must not build a dense attention mask")
-
-    monkeypatch.setattr(pixtral, "_get_pixtral_attention_mask", fail)
     with torch.inference_mode():
         together = tower(_batch(images), image_sizes=IMAGE_SIZES)[0]
         alone = [

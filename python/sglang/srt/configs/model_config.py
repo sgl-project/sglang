@@ -215,6 +215,15 @@ def is_pixtral_mistral_large_4(config) -> bool:
     )
 
 
+def is_mistral_large_4(config) -> bool:
+    """Mistral Large 4, standalone or wrapped in PixtralForConditionalGeneration."""
+    return (
+        _hf_arch(config) == "MistralLarge4ForCausalLM"
+        or _hf_attr(config, "model_type") == "mistral_large_4"
+        or is_pixtral_mistral_large_4(config)
+    )
+
+
 def get_dsa_config(config):
     # Multimodal wrappers (Pixtral) keep the DSA fields on their text config.
     if _hf_attr(config, "index_topk") is None:

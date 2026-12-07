@@ -1,3 +1,4 @@
+import bisect
 import copy
 import math
 from typing import Any, List, Optional, Tuple, Union
@@ -9,6 +10,8 @@ from transformers.models.pixtral.image_processing_pixtral import (
     _num_image_tokens as _get_pixtral_hf_num_image_tokens,
 )
 
+from sglang.srt.configs.model_config import is_mistral_large_4
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.mistral_utils import mistral_common_image_encoder
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
@@ -68,14 +71,20 @@ class PixtralProcessor(BaseMultimodalProcessor):
             image_token=self.image_token,
             image_token_id=self.IM_TOKEN_ID,
         ).build(_processor)
-        self._img_break_id = tokenizer.convert_tokens_to_ids("[IMG_BREAK]")
-        self._img_end_id = tokenizer.convert_tokens_to_ids("[IMG_END]")
+        image_break_token = (
+            getattr(_processor, "image_break_token", None) or "[IMG_BREAK]"
+        )
+        image_end_token = getattr(_processor, "image_end_token", None) or "[IMG_END]"
+        self._img_break_id = tokenizer.convert_tokens_to_ids(image_break_token)
+        self._img_end_id = tokenizer.convert_tokens_to_ids(image_end_token)
         self._grid_token_ids = {
             self.IM_TOKEN_ID,
             self._img_break_id,
             self._img_end_id,
         } - {None, tokenizer.unk_token_id}
+        self._non_img_grid_token_ids = tuple(self._grid_token_ids - {self.IM_TOKEN_ID})
         self._mistral_common_image_encoder = mistral_common_image_encoder(tokenizer)
+        self._is_mistral_large_4 = is_mistral_large_4(hf_config)
         tokenizer.add_special_tokens(
             {
                 "pad_token": getattr(hf_config, "pad_token", self.PAD_TOKEN),
@@ -119,41 +128,53 @@ class PixtralProcessor(BaseMultimodalProcessor):
 
     def _is_placeholder_prompt(self, input_text, image_data) -> bool:
         return (
-            self._mistral_common_image_encoder is not None
+            (
+                self._mistral_common_image_encoder is not None
+                or (self._is_mistral_large_4 and envs.SGLANG_MM_AVOID_RETOKENIZE.get())
+            )
+            and self._img_end_id in self._grid_token_ids
             and isinstance(input_text, list)
+            and isinstance(image_data, (list, tuple))
             and bool(image_data)
             and not self._all_mm_data_is_preprocessed(image_data)
             and input_text.count(self.IM_TOKEN_ID) == len(image_data)
-            and not any(
-                token_id in self._grid_token_ids and token_id != self.IM_TOKEN_ID
-                for token_id in input_text
-            )
+            and not any(tid in input_text for tid in self._non_img_grid_token_ids)
         )
 
     async def _process_placeholder_prompt(
         self, image_data: List[Union[str, bytes]], prompt_ids: List[int]
     ) -> MultimodalProcessorOutput:
-        """mistral-common rendered the chat with one [IMG] per image; expand each into
-        the grid mistral-common computes for the loaded image."""
+        """Expand each [IMG] placeholder in pre-tokenized prompt_ids into Pixtral's
+        2D [IMG]/[IMG_BREAK]/[IMG_END] grid without decoding or retokenizing text."""
         mm_data = await self.load_mm_data(
             prompt=self.image_token * len(image_data),
             multimodal_tokens=self.mm_tokens,
             image_data=image_data,
             return_text=True,
         )
-        grids = []
-        for image in mm_data.images:
-            cols, rows = self._mistral_common_image_encoder._image_to_num_tokens(image)
-            grids.append((rows, cols))
-        mm_data.images = self._fit_images_to_grids(mm_data.images, grids)
+        grids = None
+        if self._mistral_common_image_encoder is not None:
+            grids = []
+            for image in mm_data.images:
+                cols, rows = self._mistral_common_image_encoder._image_to_num_tokens(
+                    image
+                )
+                grids.append((rows, cols))
+            mm_data.images = self._fit_images_to_grids(mm_data.images, grids)
         mm_items, grid_ids, _ = await self.process_and_combine_mm_data_async(
             mm_data, self.mm_tokens
         )
         grid_ids = grid_ids.tolist()
         actual_grids = self._prompt_grids(grid_ids)
-        if actual_grids != grids:
+        if grids is not None:
+            if actual_grids != grids:
+                raise ValueError(
+                    f"Image grids {actual_grids} do not match the expected {grids}"
+                )
+        elif len(actual_grids) != len(mm_data.images):
             raise ValueError(
-                f"Image grids {actual_grids} do not match the expected {grids}"
+                f"Image grids count {len(actual_grids)} does not match "
+                f"{len(mm_data.images)} image(s)"
             )
         input_ids = self._expand_image_placeholders(prompt_ids, grid_ids, mm_items)
         return MultimodalProcessorOutput(
@@ -168,29 +189,42 @@ class PixtralProcessor(BaseMultimodalProcessor):
         grid_ids: List[int],
         mm_items: List[MultimodalDataItem],
     ) -> List[int]:
-        image_runs = []
-        run = []
+        # Each image's grid is one contiguous run in grid_ids, ending at [IMG_END].
+        runs: List[Tuple[int, int]] = []
+        run_start: Optional[int] = None
         for pos, token_id in enumerate(grid_ids):
             if token_id in self._grid_token_ids:
-                run.append(pos)
+                if run_start is None:
+                    run_start = pos
                 if token_id == self._img_end_id:
-                    image_runs.append(run)
-                    run = []
-        input_ids = []
-        grid_to_prompt_offset = {}
-        runs = iter(image_runs)
-        for token_id in prompt_ids:
-            if token_id != self.IM_TOKEN_ID:
-                input_ids.append(token_id)
-                continue
-            for pos in next(runs):
-                grid_to_prompt_offset[pos] = len(input_ids)
-                input_ids.append(grid_ids[pos])
+                    runs.append((run_start, pos + 1))
+                    run_start = None
+
+        expected_runs = prompt_ids.count(self.IM_TOKEN_ID)
+        if len(runs) != expected_runs:
+            raise ValueError(
+                f"Pixtral placeholder expansion expected {expected_runs} image run(s), "
+                f"but found {len(runs)}"
+            )
+
+        input_ids: List[int] = []
+        run_starts: List[int] = []
+        run_deltas: List[int] = []
+        cursor = 0
+        for start, end in runs:
+            idx = prompt_ids.index(self.IM_TOKEN_ID, cursor)
+            input_ids.extend(prompt_ids[cursor:idx])
+            run_starts.append(start)
+            run_deltas.append(len(input_ids) - start)
+            input_ids.extend(grid_ids[start:end])
+            cursor = idx + 1
+        input_ids.extend(prompt_ids[cursor:])
         for item in mm_items:
-            item.offsets = [
-                (grid_to_prompt_offset[s], grid_to_prompt_offset[e])
-                for s, e in item.offsets
-            ]
+            new_offsets = []
+            for s, e in item.offsets:
+                delta = run_deltas[bisect.bisect_right(run_starts, s) - 1]
+                new_offsets.append((s + delta, e + delta))
+            item.offsets = new_offsets
         return input_ids
 
     def _postprocess_mm_items_before_transport(
