@@ -111,9 +111,10 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
         include_rank: bool = True,
         enable_dense_mlp_attn_tp: bool = False,
         dcp_replicate_q_proj: bool = False,
+        dcp_size: int = 1,
     ) -> str:
         """Phase 3 Tier 0 content-sharding digest (strips pure-replica dp_size
-        while preserving all 6 effective submodule shard coordinates)."""
+        while preserving all 6 effective submodule shard coordinates + dcp_size)."""
         from .cross_parallel import tier0_content_digest
 
         return tier0_content_digest(
@@ -121,6 +122,7 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
             include_rank=include_rank,
             enable_dense_mlp_attn_tp=enable_dense_mlp_attn_tp,
             dcp_replicate_q_proj=dcp_replicate_q_proj,
+            dcp_size=dcp_size,
         )
 
 

@@ -487,14 +487,12 @@ class CacheDaemonLoader(SnapshotLoader):
         role = getattr(self._spec, "role", None)
         if role is not None:
             req["role"] = role
-        if (
-            isinstance(self._spec, LoadSpec)
-            and self._spec.attn_dp_size == 1
-            and self._spec.moe_dp_size == 1
-            and not self._spec.enable_dp_lm_head
-        ):
-            req["tier0_tag"] = self._spec.content_digest(include_rank=True)
-            req["tier0_group_tag"] = self._spec.content_digest(include_rank=False)
+        if isinstance(self._spec, LoadSpec):
+            from .cross_parallel import is_tier0_pure_replica_dp_eligible
+
+            if is_tier0_pure_replica_dp_eligible(self._spec):
+                req["tier0_tag"] = self._spec.content_digest(include_rank=True)
+                req["tier0_group_tag"] = self._spec.content_digest(include_rank=False)
         reply = self._ask(path, req)
         if reply is None:
             if self.load_config.weight_cache_mode == "daemon":

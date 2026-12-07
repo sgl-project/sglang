@@ -230,6 +230,28 @@ def tier0_content_digest(
     return hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
 
 
+def is_tier0_pure_replica_dp_eligible(spec: LoadSpec) -> bool:
+    """True when ``spec`` is eligible for online Tier 0 pure-replica DP aliasing.
+
+    Explicitly requires ``attn_dp_size == 1``, ``moe_dp_size == 1``,
+    ``not enable_dp_lm_head``, AND ``dcp_size == 1`` (when runtime parallel
+    context is published) so distinct DCP layouts can never collide on Tier 0.
+    """
+    if (
+        spec.attn_dp_size != 1
+        or spec.moe_dp_size != 1
+        or spec.enable_dp_lm_head
+    ):
+        return False
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        dcp_size = int(getattr(get_parallel(), "dcp_size", 1))
+    except (ValueError, RuntimeError):
+        dcp_size = 1
+    return dcp_size == 1
+
+
 def is_tier0_compatible(
     src_spec: LoadSpec,
     dst_spec: LoadSpec,
@@ -425,6 +447,25 @@ def _discover_routed_views_by_storage(
     return by_storage_ptr
 
 
+def _iter_persistent_params_and_buffers(
+    model: nn.Module,
+) -> List[Tuple[str, torch.Tensor]]:
+    """Return all named parameters plus ONLY persistent buffers (excluding
+    construction-derived non-persistent buffers such as rotary ``cos_sin_cache``
+    that do not exist in disk checkpoints)."""
+    out: List[Tuple[str, torch.Tensor]] = list(
+        model.named_parameters(remove_duplicate=False)
+    )
+    for mod_prefix, mod in model.named_modules():
+        non_persistent = getattr(mod, "_non_persistent_buffers_set", ())
+        for bname, buf in mod._buffers.items():
+            if buf is None or bname in non_persistent:
+                continue
+            full = f"{mod_prefix}.{bname}" if mod_prefix else bname
+            out.append((full, buf))
+    return out
+
+
 def _is_reduced_fp8_input_scale_path(path: str, tensor: torch.Tensor) -> bool:
     leaf = path.rsplit(".", 1)[-1]
     return leaf in ("w13_input_scale", "w2_input_scale") and tensor.numel() == 1
@@ -480,9 +521,7 @@ def export_composite_manifest(
     embed_storage_ptrs: Dict[int, str] = {}
     lm_head_tied_to: Optional[str] = None
 
-    named_all: List[Tuple[str, torch.Tensor]] = list(
-        model.named_parameters(remove_duplicate=False)
-    ) + list(model.named_buffers(remove_duplicate=False))
+    named_all = _iter_persistent_params_and_buffers(model)
 
     for local_path, tensor in named_all:
         matched = _match_storage_span(tensor, spans)
@@ -805,9 +844,7 @@ def plan_composite_assembly(
     routed_reqs: Dict[int, List[Tuple[str, torch.Tensor]]] = {}
     bound_scale_reqs: Dict[int, List[Tuple[str, Tuple[int, ...], str, int]]] = {}
 
-    named_all: List[Tuple[str, torch.Tensor]] = list(
-        target_model.named_parameters(remove_duplicate=False)
-    ) + list(target_model.named_buffers(remove_duplicate=False))
+    named_all = _iter_persistent_params_and_buffers(target_model)
 
     for local_path, t in named_all:
         nbytes = t.numel() * t.element_size()
@@ -1018,9 +1055,7 @@ def assemble_composite_model(
     routed_views_by_global: Dict[str, torch.Tensor] = {}
     routed_by_ptr = _discover_routed_views_by_storage(target_model, layer_id_offset)
 
-    named_all: List[Tuple[str, torch.Tensor]] = list(
-        target_model.named_parameters(remove_duplicate=False)
-    ) + list(target_model.named_buffers(remove_duplicate=False))
+    named_all = _iter_persistent_params_and_buffers(target_model)
 
     for local_path, t in named_all:
         gpath, _ = _canonical_global_path(local_path, layer_id_offset)
@@ -1175,32 +1210,46 @@ def expand_component_misses_to_ckpt_keys(
         "model.layers.{layer}.mlp.experts.{expert}.up_proj.weight",
         "model.layers.{layer}.mlp.experts.{expert}.down_proj.weight",
     ),
-) -> Tuple[Tuple[str, ...], List[Tuple[str, Tuple[str, ...]]]]:
+) -> Tuple[Tuple[str, ...], List[Tuple[str, Tuple[Tuple[str, ...], ...]]]]:
     """Expand ``ComponentMiss`` records (preserving ``logical_expert_id``!) into
-    checkpoint keys AND per-miss required key-groups so Tier 3 verifies every
-    individual miss actually resolved in ``model.safetensors.index.json``."""
+    checkpoint keys AND disjunctive-conjunctive requirement sets: each item is
+    ``(label, alternatives)`` where satisfaction requires at least one alternative
+    tuple to have **ALL** of its keys present in the index (e.g. either the packed
+    ``qkv_proj.weight`` OR all three of ``q_proj``, ``k_proj``, ``v_proj``)."""
     packing = (
         DEFAULT_PACKED_MODULES_MAPPING
         if packed_modules_mapping is None
         else packed_modules_mapping
     )
     all_keys: List[str] = []
-    groups: List[Tuple[str, Tuple[str, ...]]] = []
+    groups: List[Tuple[str, Tuple[Tuple[str, ...], ...]]] = []
     for miss in misses:
-        if miss.target_kind == "moe_expert" and miss.global_layer_id is not None and miss.logical_expert_id is not None:
+        if (
+            miss.target_kind == "moe_expert"
+            and miss.global_layer_id is not None
+            and miss.logical_expert_id is not None
+        ):
             ekeys = tuple(
                 tmpl.format(layer=miss.global_layer_id, expert=miss.logical_expert_id)
                 for tmpl in expert_key_templates
             )
             all_keys.extend(ekeys)
+            # ALL 3 projections (gate, up, down) of the missing expert are required!
             groups.append(
-                (f"moe_expert[L{miss.global_layer_id}:E{miss.logical_expert_id}]", ekeys)
+                (
+                    f"moe_expert[L{miss.global_layer_id}:E{miss.logical_expert_id}]",
+                    (ekeys,),
+                )
             )
         else:
             for p in miss.param_paths:
-                expanded = tuple(_expand_packed_key(p, packing))
+                expanded = _expand_packed_key(p, packing)
                 all_keys.extend(expanded)
-                groups.append((p, expanded))
+                # Either the original key p itself exists, OR ALL unpacked sub-parts exist!
+                alts: List[Tuple[str, ...]] = [(p,)]
+                if len(expanded) > 1:
+                    alts.append(tuple(expanded[1:]))
+                groups.append((p, tuple(alts)))
     return tuple(sorted(set(all_keys))), groups
 
 
@@ -1219,8 +1268,8 @@ def plan_safetensors_selective_load(
     ``ComponentMiss`` logical expert IDs, tied sources, and scale sidecars.
 
     When ``strict=True``, verifies EVERY individual requested key/prefix/miss
-    matched at least one checkpoint key (preventing silent partial drops when
-    another key in the same request did match).
+    has EITHER its exact/tied key OR **ALL** required unpacked sub-projections
+    present in the checkpoint index.
     """
     packing = (
         DEFAULT_PACKED_MODULES_MAPPING
@@ -1228,7 +1277,8 @@ def plan_safetensors_selective_load(
         else packed_modules_mapping
     )
     req_exact: Set[str] = set()
-    required_groups: List[Tuple[str, Tuple[str, ...]]] = []
+    # Each entry: (label, tuple_of_conjunctive_alternatives)
+    required_groups: List[Tuple[str, Tuple[Tuple[str, ...], ...]]] = []
 
     if component_misses:
         miss_keys, miss_groups = expand_component_misses_to_ckpt_keys(
@@ -1238,9 +1288,12 @@ def plan_safetensors_selective_load(
         required_groups.extend(miss_groups)
 
     for k in requested_keys:
-        exp = tuple(_expand_packed_key(k, packing))
+        exp = _expand_packed_key(k, packing)
         req_exact.update(exp)
-        required_groups.append((k, exp))
+        alts: List[Tuple[str, ...]] = [(k,)]
+        if len(exp) > 1:
+            alts.append(tuple(exp[1:]))
+        required_groups.append((k, tuple(alts)))
     req_prefs_list: List[str] = []
     for p in requested_prefixes:
         req_prefs_list.extend(_expand_packed_key(p, packing))
@@ -1253,11 +1306,13 @@ def plan_safetensors_selective_load(
                 _segment_prefix_matches(dst_k, p) for p in req_prefs
             ):
                 req_exact.add(src_k)
-        # Update required_groups so a tied destination key is satisfied by its tied source
-        updated_groups: List[Tuple[str, Tuple[str, ...]]] = []
-        for label, cands in required_groups:
-            extra = [tied_key_map[c] for c in cands if c in tied_key_map]
-            updated_groups.append((label, tuple(cands) + tuple(extra)))
+        updated_groups: List[Tuple[str, Tuple[Tuple[str, ...], ...]]] = []
+        for label, alts in required_groups:
+            extra_alts = list(alts)
+            for alt in alts:
+                if len(alt) == 1 and alt[0] in tied_key_map:
+                    extra_alts.append((tied_key_map[alt[0]],))
+            updated_groups.append((label, tuple(extra_alts)))
         required_groups = updated_groups
 
     index_path = os.path.join(checkpoint_dir, "model.safetensors.index.json")
@@ -1302,8 +1357,8 @@ def plan_safetensors_selective_load(
     selected_set = set(selected)
     if strict:
         unresolved: List[str] = []
-        for label, cands in required_groups:
-            if not any(c in selected_set for c in cands):
+        for label, alts in required_groups:
+            if not any(all(k in selected_set for k in alt) for alt in alts):
                 unresolved.append(label)
         for pref in requested_prefixes:
             pref_cands = _expand_packed_key(pref, packing)

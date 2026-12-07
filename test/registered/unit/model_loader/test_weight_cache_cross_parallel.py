@@ -27,6 +27,9 @@ from sglang.srt.weight_cache.cross_parallel import (
 )
 from sglang.srt.weight_cache.daemon_loader import DaemonRegistry
 from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 def _make_spec(
@@ -489,11 +492,11 @@ class TestTier3SelectiveSafetensorsLoader(unittest.TestCase):
             self.assertEqual(set(got2.keys()), set(plan.selected_keys))
 
 
-class TestPhase3AuditR1Regressions(unittest.TestCase):
-    """Targeted regression tests for every GPT-6.2 Phase 3 R1 finding."""
+class TestCrossParallelEdgeCasesAndSafety(unittest.TestCase):
+    """Regression tests for real-model storage matching, PP coverage, FP8 bounds, and Tier 3 strict checks."""
 
     def test_deepseek_data_slice_with_fused_shared_tail_and_qwen_data_view(self):
-        """R1 #1: routed_experts_weights_of_layer returning x.data[:n] (DeepSeek
+        """routed_experts_weights_of_layer returning x.data[:n] (DeepSeek
         fused shared expert tail) or x.data (Qwen3-MoE) matches by storage span."""
 
         class _DeepSeekFusedMoE(nn.Module):
@@ -544,7 +547,7 @@ class TestPhase3AuditR1Regressions(unittest.TestCase):
         self.assertTrue(torch.equal(m_dst.layers[0].w13_weight, m.layers[0].w13_weight))
 
     def test_pp_merge_does_not_drop_final_norm_when_stage0_has_lm_head_only(self):
-        """R1 #2: Stage 0 having lm_head without norm MUST NOT falsely satisfy
+        """Stage 0 having lm_head without norm MUST NOT falsely satisfy
         PP=1 target requiring both lm_head and norm."""
 
         class _HeadOnlyStage0(nn.Module):
@@ -583,7 +586,7 @@ class TestPhase3AuditR1Regressions(unittest.TestCase):
         self.assertLess(plan.reuse_ratio, 1.0)
 
     def test_fp8_bound_layer_checks_logical_expert_order_and_packing_version(self):
-        """R1 #3 & #4: moe_layer_bound rejects same-EP-rank expert permutation
+        """moe_layer_bound rejects same-EP-rank expert permutation
         AND rejects mismatched snapshot_version / packing_sig."""
         m = _ToyPPStageMoE(
             num_layers=1, num_local_experts=2, reduced_per_tensor_fp8=True
@@ -622,7 +625,7 @@ class TestPhase3AuditR1Regressions(unittest.TestCase):
         self.assertEqual(plan_ver.hits, ())
 
     def test_tier3_packed_qkv_segment_boundary_scale2_and_tied_prefix(self):
-        """R1 Tier 3: qkv_proj expands to q/k/v_proj; model.layers.1 does NOT match
+        """qkv_proj expands to q/k/v_proj; model.layers.1 does NOT match
         model.layers.10; .weight_scale_2 is pulled; lm_head. prefix pulls tied embed;
         0 matches raises under strict=True."""
         with tempfile.TemporaryDirectory() as ckpt:
@@ -747,22 +750,43 @@ class TestPhase3AuditR1Regressions(unittest.TestCase):
                 d._running = False
                 th.join(timeout=5.0)
 
-    def test_r2_post_load_mla_materialized_dcp_kv_rank_and_expert_miss_expansion(
+    def test_post_load_mla_materialized_dcp_kv_rank_and_strict_partial_subkeys(
         self,
     ):
-        """R2 P0-1 (post_load_weights materializes derived w_kc/w_vc),
-        R2 P0-2 (ComponentMiss expert IDs expand to experts.<id>.* AND per-item strict),
-        R2 DCP KV rank (TP=4, DCP=2, rank=1 -> kv_rank=0), and multi-version guard."""
-        from sglang.srt.weight_cache.cross_parallel import ComponentMiss
+        """Verifies post_load_weights materializes derived w_kc/w_vc,
+        ComponentMiss expert IDs & packed QKV require ALL sub-projections under
+        strict=True, non-persistent buffers are excluded from misses, and DCP>1
+        disables online Tier 0 aliasing."""
+        from types import SimpleNamespace
 
-        # 1. DCP KV rank formula: TP=4, DCP=2, tp_rank=1 -> attn_kv_shard=(2, 0)
+        from sglang.srt.weight_cache.cross_parallel import (
+            ComponentMiss,
+            is_tier0_pure_replica_dp_eligible,
+        )
+
+        # 1. DCP KV rank formula: TP=4, DCP=2, tp_rank=1 -> attn_kv_shard=(2, 0),
+        #    and online Tier 0 pure-replica DP aliasing is disabled when dcp_size > 1.
         s_dcp = _make_spec(tp_size=4, tp_rank=1, ep_size=4, moe_ep_rank=1)
         eff_dcp = compute_effective_shard_key(s_dcp, dcp_size=2)
         self.assertEqual(eff_dcp.attn_kv_shard, (2, 0))
+        with mock.patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(dcp_size=2),
+        ):
+            self.assertFalse(is_tier0_pure_replica_dp_eligible(s_dcp))
+        with mock.patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(dcp_size=1),
+        ):
+            self.assertTrue(is_tier0_pure_replica_dp_eligible(s_dcp))
 
-        # 2. assemble_composite_model invokes post_load_weights() to materialize w_kc/w_vc
+        # 2. Non-persistent buffers (e.g. rotary cos_sin_cache) are excluded from misses,
+        #    and assemble_composite_model invokes post_load_weights() for w_kc/w_vc!
         m_src = _ToyPPStageMoE(num_layers=1, num_local_experts=2)
         m_dst = _ToyPPStageMoE(num_layers=1, num_local_experts=2)
+        m_dst.layers[0].register_buffer(
+            "cos_sin_cache", torch.ones(4, 4), persistent=False
+        )
         m_dst.w_kc = None
         m_dst.post_load_weights = lambda: setattr(
             m_dst, "w_kc", m_dst.layers[0].self_attn_qkv.weight.clone()
@@ -779,6 +803,8 @@ class TestPhase3AuditR1Regressions(unittest.TestCase):
         plan = plan_composite_assembly(
             target_spec=spec, target_model=m_dst, available_manifests=[comp]
         )
+        # Non-persistent cos_sin_cache MUST NOT cause a miss!
+        self.assertEqual(plan.misses, ())
         res = assemble_composite_model(
             target_model=m_dst,
             plan=plan,
@@ -787,46 +813,35 @@ class TestPhase3AuditR1Regressions(unittest.TestCase):
         self.assertTrue(res["post_load_ran"])
         self.assertIsNotNone(m_dst.w_kc)
 
-        # 3. ComponentMiss with logical_expert_id expands to experts.<id>.{gate,up,down}_proj.weight
-        #    AND strict=True catches a missing expert even when kv_b_proj DID match!
+        # 3. strict=True requires ALL sub-projections for both fused QKV and moe_expert!
         with tempfile.TemporaryDirectory() as ckpt:
             weight_map = {
-                "model.layers.0.self_attn.kv_b_proj.weight": "s0.safetensors",
+                "model.layers.0.self_attn.q_proj.weight": "s0.safetensors",
+                # k_proj / v_proj intentionally missing -> partial QKV MUST fail!
                 "model.layers.0.mlp.experts.5.gate_proj.weight": "s5.safetensors",
-                "model.layers.0.mlp.experts.5.up_proj.weight": "s5.safetensors",
-                "model.layers.0.mlp.experts.5.down_proj.weight": "s5.safetensors",
+                # up_proj / down_proj intentionally missing -> partial expert MUST fail!
             }
             with open(os.path.join(ckpt, "model.safetensors.index.json"), "w") as f:
                 json.dump({"metadata": {}, "weight_map": weight_map}, f)
 
-            hit_miss = ComponentMiss(
+            with self.assertRaises(ValueError):
+                plan_safetensors_selective_load(
+                    ckpt,
+                    requested_keys=("model.layers.0.self_attn.qkv_proj.weight",),
+                    strict=True,
+                )
+
+            partial_miss = ComponentMiss(
                 target_kind="moe_expert",
                 global_layer_id=0,
                 logical_expert_id=5,
                 param_paths=("layers.0.w13_weight", "layers.0.w2_weight"),
                 nbytes=1024,
             )
-            p_ok = plan_safetensors_selective_load(
-                ckpt,
-                requested_keys=("model.layers.0.self_attn.kv_b_proj.weight",),
-                component_misses=[hit_miss],
-                strict=True,
-            )
-            self.assertIn("model.layers.0.mlp.experts.5.gate_proj.weight", p_ok.selected_keys)
-
-            # Missing expert 99 alongside valid kv_b_proj MUST raise under strict=True!
-            bad_miss = ComponentMiss(
-                target_kind="moe_expert",
-                global_layer_id=0,
-                logical_expert_id=99,
-                param_paths=("layers.0.w13_weight",),
-                nbytes=1024,
-            )
             with self.assertRaises(ValueError):
                 plan_safetensors_selective_load(
                     ckpt,
-                    requested_keys=("model.layers.0.self_attn.kv_b_proj.weight",),
-                    component_misses=[bad_miss],
+                    component_misses=[partial_miss],
                     strict=True,
                 )
 

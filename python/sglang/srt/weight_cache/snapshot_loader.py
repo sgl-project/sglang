@@ -610,10 +610,10 @@ def pre_load_check(
             if isinstance(loader, SnapshotLoader):
                 loader._check_raw_fallback(spec=spec, device_config=device_config)
         if manifest is not None:
+            from .cross_parallel import is_tier0_pure_replica_dp_eligible
+
             tier0_ok = (
-                spec.attn_dp_size == 1
-                and spec.moe_dp_size == 1
-                and not spec.enable_dp_lm_head
+                is_tier0_pure_replica_dp_eligible(spec)
                 and manifest.source.get("tier0_content_digest")
                 == spec.content_digest(include_rank=True)
             )

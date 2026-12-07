@@ -758,13 +758,10 @@ class WeightCacheDaemon:
                 f"preloaded_weights_bytes={self._preloaded_bytes_by_tag[draft_tag]})."
             )
         if self.registry is not None and target_spec is not None:
+            from .cross_parallel import is_tier0_pure_replica_dp_eligible
             from .snapshot_loader import _group_tag, _shares_marker
 
-            if (
-                target_spec.attn_dp_size == 1
-                and target_spec.moe_dp_size == 1
-                and not target_spec.enable_dp_lm_head
-            ):
+            if is_tier0_pure_replica_dp_eligible(target_spec):
                 self.registry.register_tier0_alias(
                     tier0_tag=target_spec.content_digest(include_rank=True),
                     tier0_group_tag=target_spec.content_digest(include_rank=False),
