@@ -56,6 +56,8 @@ from .layers import (
     ViduS3BackboneBlock,
     ViduS3EditingBackboneRequest,
     W4A8Linear,
+    renoise_avatar_head,
+    validate_i0_renoise_t,
 )
 
 logger = init_logger(__name__)
@@ -868,10 +870,16 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         sink_frame_num: int | None = None,
         kv_cache_max_frames: int | None = None,
         tp_group: dist.ProcessGroup | None = None,
+        i0_renoise_t: float | None = 0.0,
+        sink_clean: bool = True,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
             raise ValueError(f"Unknown task: {task!r}")
+        self.i0_renoise_t = (
+            validate_i0_renoise_t(i0_renoise_t) if task == "avatar" else 0.0
+        )
+        self.sink_clean = bool(sink_clean)
         if dtype != torch.bfloat16 and not (
             isinstance(dtype, str) and dtype.lower() == "bf16"
         ):
@@ -997,7 +1005,13 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         # Load the unchanged checkpoint on CPU, then release its large modulation
         # matrices before moving the remaining weights and small tables to CUDA.
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu")
+            # The optional renoised portrait uses one extra timestep after the schedule.
+            schedule = (
+                (*self.timesteps, self.i0_renoise_t)
+                if self.i0_renoise_t
+                else self.timesteps
+            )
+            times = torch.tensor(schedule, dtype=torch.float32, device="cpu")
             self.timestep_indices = {
                 time: index for index, time in enumerate(times.tolist())
             }
@@ -1014,6 +1028,7 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
     def reset(self) -> None:
         self.history = tuple(() for _ in self.vidu_blocks)
         self.chunk_index = 0
+        self.pending_i0_video_kv = None
         self.generator = self.grid = self.prompt = None
         self.caption_cache: list[AvatarCaptionKV] = []
         self.avatar_reference_inputs: tuple[Tensor, ...] | None = None
@@ -1104,10 +1119,41 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                 commit=True,
                 caption_cache=caption_cache,
             )
+            if self.i0_renoise_t:
+                noisy = renoise_avatar_head(
+                    head.movedim(1, -1), self.i0_renoise_t, request.seed
+                ).movedim(-1, 1)
+                _, noisy_history = self.forward_step(
+                    noisy,
+                    prompt,
+                    len(self.timesteps),
+                    audio=audio,
+                    source=None,
+                    references=refs,
+                    save_kv=True,
+                    caption_kv=caption_cache,
+                )
+                self.pending_i0_video_kv = tuple(layer[-1] for layer in noisy_history)
             video = head
         else:
             frames = 3 if avatar else 1
-            clean_sink = avatar and self.chunk_index <= (self.sink_frames - 1) // frames
+            # Keep the clean portrait until the rolling window has filled once.
+            if (
+                self.pending_i0_video_kv is not None
+                and self.chunk_index == 1 + (self.cache_frames - 1) // frames
+            ):
+                self.history = tuple(
+                    (noisy, *history[1:])
+                    for noisy, history in zip(
+                        self.pending_i0_video_kv, self.history, strict=True
+                    )
+                )
+                self.pending_i0_video_kv = None
+            clean_sink = (
+                avatar
+                and self.sink_clean
+                and self.chunk_index <= (self.sink_frames - 1) // frames
+            )
             height, width = grid
             noise = torch.randn(
                 (frames * height * width, channels),

@@ -53,8 +53,42 @@ class ViduS3PipelineConfig(PipelineConfig):
         "audio_vae",
     )
 
+    # Avatar only: renoise the portrait sink KV once the window fills (0 = off),
+    # and commit the sink chunks at t=0 after denoising.
+    i0_renoise_t: float = 0.0
+    sink_clean: bool = True
+
     # The Mini Editing backbone captures each window step on its second sighting.
     bcg_captures_on_repeat = True
+
+    @staticmethod
+    def add_pipeline_cli_args(parser):
+        from argparse import BooleanOptionalAction
+
+        group = parser.add_argument_group("Vidu S3")
+        group.add_argument(
+            "--reference-images",
+            nargs="+",
+            default=None,
+            help="Ordered reference images (Editing: up to two; Avatar: up to three).",
+        )
+        group.add_argument(
+            "--reference-timeline",
+            default=None,
+            help="Avatar reference image changes as a JSON array or a JSON file.",
+        )
+        group.add_argument(
+            "--i0-renoise-t",
+            type=float,
+            default=None,
+            help="Avatar: noise level of the replacement portrait KV (0 disables it).",
+        )
+        group.add_argument(
+            "--sink-clean",
+            action=BooleanOptionalAction,
+            default=None,
+            help="Avatar: commit the sink KV at t=0 after denoising (default on).",
+        )
 
     def validate_server_args(self, server_args):
         variant = server_args.model_variant

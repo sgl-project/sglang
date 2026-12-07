@@ -117,6 +117,8 @@ For Pro, select `editing-pro` or `avatar-pro` and add `--num-gpus 4` (or 1 or 2 
 [[0, 1, "Look at the camera."], [1, 2, "Wave at the camera."]]
 ```
 
+- **Avatar references.** Pass up to three identity images with `--reference-images`, or switch them over time with `--reference-timeline` (`[{"start": 0, "images": ["a.png"]}, {"start": 4, "images": ["a.png", "b.png"]}]`, inline or as a file). `--i0-renoise-t` (0 to 1) renoises the portrait key/value once the rolling window fills; it is off by default.
+
 Leave `--enable-frame-interpolation` and `--enable-upscaling` off; each variant includes its own refiner.
 
 ### Quality and speed options

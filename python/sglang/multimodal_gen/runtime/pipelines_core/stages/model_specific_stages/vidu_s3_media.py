@@ -441,6 +441,69 @@ def _reference_image(path):
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
 
 
+def _avatar_reference_image(path, side=512):
+    """Load an Avatar reference at the 512x512-area grid, rounded to 16."""
+    with Image.open(path) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        scale = math.sqrt(side * side / (image.width * image.height))
+        width = max(1, round(image.width * scale / 16)) * 16
+        height = max(1, round(image.height * scale / 16)) * 16
+        if width * height > 2 * side * side:
+            raise ValueError(
+                f"Avatar reference aspect ratio cannot fit the backbone grid: {path}"
+            )
+        rgb = np.asarray(
+            image.resize((width, height), Image.Resampling.BILINEAR), dtype=np.float32
+        )
+    return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def parse_avatar_reference_timeline(
+    timeline: str | list, duration: float
+) -> list[tuple[float, tuple[str, ...]]]:
+    """Parse ``[{"start": s, "images": [...]}, ...]`` into reference changes.
+
+    Paths in a JSON file are relative to that file; inline paths to the caller.
+    Changes that start at or after ``duration`` are dropped.
+    """
+    base = Path.cwd()
+    if isinstance(timeline, str):
+        if timeline.lstrip().startswith("["):
+            timeline = json.loads(timeline)
+        else:
+            path = Path(timeline)
+            base = path.parent
+            timeline = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(timeline, list):
+        raise ValueError("Avatar reference timeline must be a JSON array")
+    changes, previous = [], -1.0
+    for item in timeline:
+        if not isinstance(item, dict) or item.keys() != {"start", "images"}:
+            raise ValueError("Avatar reference timeline entries need start and images")
+        start, images = item["start"], item["images"]
+        if (
+            type(start) not in (int, float)
+            or not math.isfinite(start)
+            or start < 0
+            or start <= previous
+        ):
+            raise ValueError(
+                "Avatar reference start times must be finite, nonnegative and increasing"
+            )
+        if (
+            not isinstance(images, list)
+            or len(images) > 3
+            or not all(isinstance(i, str) and i.strip() for i in images)
+        ):
+            raise ValueError("Each Avatar reference set takes up to three image paths")
+        previous = start
+        if start < duration:
+            changes.append(
+                (float(start), tuple(str((base / i).resolve()) for i in images))
+            )
+    return changes
+
+
 def _video(path, size, limit, source_size=None, device=None):
     """Sample at 24 fps, then resize full-resolution frames in float.
 

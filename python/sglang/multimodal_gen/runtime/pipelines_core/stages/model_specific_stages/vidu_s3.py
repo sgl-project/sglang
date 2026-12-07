@@ -43,6 +43,7 @@ from .vidu_s3_media import (
     VIDU_REALTIME_CHUNK_FRAMES,
     VIDU_REALTIME_PCM_CONDITION,
     ViduS3RealtimeState,
+    _avatar_reference_image,
     _build_avatar_audio,
     _portrait,
     _read_avatar_waveform,
@@ -278,6 +279,14 @@ class ViduS3MediaStage(_ViduS3SourceStage):
             src, reference = _portrait(path, size)
             refs = [reference]
             frames = batch.num_frames
+            paths = dict.fromkeys(
+                p
+                for _, images in batch.extra.get("avatar_reference_changes", ())
+                for p in images
+            )
+            batch.extra["avatar_reference_pixels"] = {
+                p: _avatar_reference_image(p) for p in paths
+            }
         else:
             limit = (
                 batch.num_frames
@@ -371,6 +380,13 @@ class ViduS3VisualEncodingStage(PipelineStage):
         batch.extra["reference_latents"] = [
             self._encode(ref, image=True) for ref in batch.extra.pop("references")
         ]
+        if self.avatar:
+            batch.extra["avatar_reference_latents"] = {
+                path: self._encode(pixels, image=True)
+                for path, pixels in batch.extra.pop(
+                    "avatar_reference_pixels", {}
+                ).items()
+            }
         self.finish_unused_declared_component(component_name="vae", module=self.vae)
         return batch
 
@@ -445,6 +461,10 @@ class ViduS3BackboneStage(PipelineStage):
             return self._forward_realtime(batch)
         extra = batch.extra
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
+        # Avatar reference sets switch at their start times (body seconds).
+        changes = iter(extra.pop("avatar_reference_changes", ()))
+        change = next(changes, None)
+        reference_latents = extra.pop("avatar_reference_latents", {})
         if self.avatar:
             duration = (extra["valid_frames"] - 1) / 24
             req = ViduS3AvatarBackboneRequest(
@@ -452,6 +472,7 @@ class ViduS3BackboneStage(PipelineStage):
                 duration=duration,
                 seed=seed,
                 cond_video_latent=batch.latents,
+                cache_references=True,
                 audio_ref=extra["audio_ref"],
                 speech_cond=extra.pop("speech_cond"),
             )
@@ -480,6 +501,12 @@ class ViduS3BackboneStage(PipelineStage):
                         idx += 1
                     if not intervals[idx][0] <= t < intervals[idx][1]:
                         raise ValueError(f"Prompt timeline does not cover {t} seconds")
+                    while change is not None and change[0] <= t:
+                        req = replace(
+                            req,
+                            references=tuple(reference_latents[p] for p in change[1]),
+                        )
+                        change = next(changes, None)
                     supply = not self.avatar or idx != last
                     r = replace(
                         req,

@@ -36,6 +36,7 @@ from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import ViduS3Checkpoin
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3_media import (
     VIDU_REALTIME_CHUNK_BYTES,
     VIDU_REALTIME_PCM_CONDITION,
+    parse_avatar_reference_timeline,
 )
 from sglang.multimodal_gen.test.unit.test_multiple_task_types import (
     http_client as http_client,
@@ -182,6 +183,30 @@ def test_editing_reference_matches_reference_preprocessing(tmp_path):
     assert (width, height) == (624, 416)
     assert pixels.shape == (1, 3, 1, height, width)
     assert torch.equal(pixels, torch.ones_like(pixels))
+
+
+def test_avatar_reference_timeline(tmp_path):
+    (tmp_path / "timeline.json").write_text(
+        json.dumps(
+            [
+                {"start": 0, "images": ["a.png"]},
+                {"start": 1.5, "images": ["a.png", "b.png"]},
+                {"start": 9, "images": []},
+            ]
+        )
+    )
+    changes = parse_avatar_reference_timeline(str(tmp_path / "timeline.json"), 2.0)
+    assert changes == [
+        (0.0, (str(tmp_path / "a.png"),)),
+        (1.5, (str(tmp_path / "a.png"), str(tmp_path / "b.png"))),
+    ]
+    for entries in (
+        [{"start": 1, "images": []}, {"start": 1, "images": []}],
+        [{"start": 0, "images": ["a", "b", "c", "d"]}],
+        [{"start": -1, "images": []}],
+    ):
+        with pytest.raises(ValueError):
+            parse_avatar_reference_timeline(entries, 2.0)
 
 
 @pytest.mark.parametrize("flag", ["enable_frame_interpolation", "enable_upscaling"])

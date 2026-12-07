@@ -65,6 +65,8 @@ from .layers import (
     graph_runner,
     graphs_enabled,
     prepare_int8_weights,
+    renoise_avatar_head,
+    validate_i0_renoise_t,
 )
 
 logger = init_logger(__name__)
@@ -813,11 +815,15 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
         reuse_editing_source_kv: bool = False,
+        i0_renoise_t: float | None = 0.0,
+        sink_clean: bool = True,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
             raise ValueError(f"Unknown task: {task!r}")
         avatar = task == "avatar"
+        self.i0_renoise_t = validate_i0_renoise_t(i0_renoise_t) if avatar else 0.0
+        self.sink_clean = bool(sink_clean)
         gemm_backend = (
             self.DEFAULT_GEMM_BACKEND if gemm_backend is None else gemm_backend
         )
@@ -970,12 +976,18 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             )
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
         prepare_int8_weights(self, self.device)
+        # The optional renoised portrait uses one extra timestep after the schedule.
+        schedule = (
+            (*self.timesteps, self.i0_renoise_t)
+            if self.i0_renoise_t
+            else self.timesteps
+        )
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             embeddings = tuple(
                 self.timestep_embed(
                     torch.tensor([time], dtype=self.dtype, device="cpu")
                 )
-                for time in self.timesteps
+                for time in schedule
             )
             for block in self.vidu_blocks:
                 block.precompute_adaln(embeddings)
@@ -997,6 +1009,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         prefill = request.mode == "prefill"
         channels = self.patch_embed[0].in_features
         head_dim = self.patch_embed[0].out_features // self.num_heads
+        pending_i0 = None if prefill else self.pending_i0_video_kv
         if prefill:
             head = request.cond_video_latent
             grid = tuple(size // 16 for size in request.resolution)
@@ -1011,6 +1024,13 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             if generator is None:
                 raise RuntimeError("Mini Avatar requires a prefill before decode")
             chunk, frames, cache = self.chunk_index, BODY_FRAMES, self.cache
+            if (
+                pending_i0 is not None
+                and chunk == self.sink_chunks + self.window_chunks
+            ):
+                # Once the window is full, the portrait sink switches to its renoised KV.
+                cache = (ChunkKV(pending_i0, cache[0].audio), *cache[1:])
+                pending_i0 = None
 
         caption = self.prepare_caption(request, prefill)
         dac, audio = self.prepare_audio(request, chunk)
@@ -1096,13 +1116,31 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             conditions.append(condition)
             new_audio.append(raw_audio)
 
-        # Sink KV is clean (t=0). Rolling KV comes from the last noisy evaluation.
+        # Sink KV is clean (t=0) unless sink_clean is off. Rolling KV comes from
+        # the last noisy evaluation.
         if prefill:
-            video = head[0, :, 0].flatten(1).T.to(self.device, self.dtype)
-            video = split_sequence(video, self.cp_group)
+            head_tokens = head[0, :, 0].flatten(1).T
+            video = split_sequence(
+                head_tokens.to(self.device, self.dtype), self.cp_group
+            )
             _, new_video = self(
                 video, 0, conditions, cache, video_rope, history_rope, write=True
             )
+            if self.i0_renoise_t:
+                noisy = renoise_avatar_head(
+                    head_tokens.to(self.device, torch.float32),
+                    self.i0_renoise_t,
+                    request.seed,
+                ).to(self.dtype)
+                _, pending_i0 = self(
+                    split_sequence(noisy, self.cp_group),
+                    len(self.timesteps),
+                    conditions,
+                    cache,
+                    video_rope,
+                    history_rope,
+                    write=True,
+                )
         else:
             video = torch.randn(
                 (frames * height * width, channels),
@@ -1112,7 +1150,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             )
             video = video.to(self.device, self.dtype).float()
             video = split_sequence(video, self.cp_group)
-            in_sink = chunk < self.sink_chunks
+            in_sink = self.sink_clean and chunk < self.sink_chunks
             # History and condition KV are the same at every step of a chunk.
             step_kv: list[StepKV] = []
             for step in range(len(self.timesteps) - 1, 0, -1):
@@ -1147,6 +1185,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         if len(cache) > self.sink_chunks + self.window_chunks:
             cache = cache[: self.sink_chunks] + cache[-self.window_chunks :]
         self.cache, self.chunk_index = cache, chunk + 1
+        self.pending_i0_video_kv = pending_i0
         self.grid, self.prompt, self.generator = grid, caption, generator
         video = gather_sequence(
             video,
@@ -1452,6 +1491,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         self.editing_cache: tuple[list[KV], ...] = ()
         self.static_conditions: tuple[EditingConditions, ...] = ()
         self.chunk_index = 0
+        self.pending_i0_video_kv: list[KV] | None = None
         self.grid = self.prompt = self.generator = None
 
     def prepare_caption(

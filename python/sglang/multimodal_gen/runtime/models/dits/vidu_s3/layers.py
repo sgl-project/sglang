@@ -72,6 +72,21 @@ class ViduS3EditingRefinerRequest:
 _DERIVED_CACHE_MIN_FREE_BYTES = 20 * 1024**3
 
 
+def validate_i0_renoise_t(t: float | None) -> float:
+    if t is None:
+        return 0.0
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 <= t <= 1:
+        raise ValueError("i0_renoise_t must be a number in [0, 1]")
+    return float(t)
+
+
+def renoise_avatar_head(tokens: Tensor, t: float, seed: int) -> Tensor:
+    """Mix the portrait latent with seeded noise for the replacement sink KV."""
+    rng = torch.Generator(device="cpu").manual_seed((seed + 1) % (2**64))
+    noise = torch.randn(tokens.shape, generator=rng, device="cpu", dtype=torch.float32)
+    return (1 - t) * tokens + t * noise.to(tokens.device)
+
+
 def _can_cache_derived_weight(weight: Tensor, extra_bytes: int) -> bool:
     if (
         not weight.is_cuda
