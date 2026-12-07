@@ -38,6 +38,11 @@ from typing import (
     Union,
 )
 
+try:
+    from miles.backends.sglang_utils.gpu_delta import integration as gpu_delta
+except ImportError:
+    gpu_delta = None
+
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -2093,6 +2098,11 @@ class Scheduler(
                 ),
             ]
         )
+
+        if gpu_delta is not None:
+            self._request_dispatcher = gpu_delta.with_gpu_delta_controls(
+                self, self._request_dispatcher
+            )
 
     def get_init_info(self) -> Dict[str, Any]:
         """Return scheduler initialization info for handshake.
