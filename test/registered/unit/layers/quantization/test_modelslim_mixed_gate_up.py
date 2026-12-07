@@ -9,12 +9,14 @@ from torch import nn
 
 from sglang.srt.layers import linear
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    maybe_enable_silu_fp4_quant_fusion,
+)
 from sglang.srt.models.qwen2_moe import Qwen2MoeMLP
 from sglang.srt.models.qwen3_5 import (
     Qwen3_5ForCausalLM,
     Qwen3_5ForConditionalGeneration,
 )
-from sglang.srt.models.utils import maybe_enable_silu_fp4_quant_fusion
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")

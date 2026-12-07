@@ -224,6 +224,7 @@ def _can_use_triton_dense_fp8_prefill(attn, forward_batch) -> bool:
         and attn.kv_lora_rank == 512
         and not get_parallel().dcp_enabled
         and forward_batch.forward_mode.is_extend_without_speculative()
+        and forward_batch.bidir_blocks is None
         and prefix_lens is not None
         and any(prefix_lens)
     )
@@ -263,6 +264,10 @@ def _get_mlu_chunked_prefix_cache_threshold(attn):
 
 
 def handle_attention_mlu(attn, forward_batch):
+    # BCG must capture one projection path regardless of the runtime prefix.
+    if is_in_breakable_cuda_graph():
+        return AttnForwardMethod.MLA
+
     if forward_batch.forward_mode != ForwardMode.EXTEND:
         return AttnForwardMethod.MLA
 
