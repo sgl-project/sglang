@@ -397,22 +397,8 @@ def test_verify_scratch_pitch_uses_allocated_steps():
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
 def test_fused_recurrent_update_strided_state_pool():
-    """FusedRecurrentUpdateFunction must update a strided unified-memory pool.
-
-    Regression test for sgl-project/sglang#53615: with --enable-unified-memory,
-    Jet-Nemotron/JetVLM pass temporal[layer] of the state view over the KV arena
-    as initial_state_source. One slot entry holds every state layer's conv and
-    temporal rows, so the pool is strided and a plain @input_guard used to hand
-    the kernel a .contiguous() copy that was then discarded, leaving the pool
-    untouched and every decode step running from a zeroed state. The fix keeps
-    the pool's strides (keep_strides=("initial_state_source",)), as #50307 did
-    for the GDN chunk prefill.
-
-    Runs a prefill step and a decode step on a TensorEntryLayout strided pool
-    and on a contiguous pool holding the same values, and requires the same
-    outputs, the same updated states, and no writes outside the batch slots'
-    rows of the tested layer.
-    """
+    """A state pool whose slots are strided apart is read and updated in
+    place, with the outputs and states of a contiguous pool of the same values."""
     from sglang.srt.mem_cache.kv.decl import TensorPartDecl
     from sglang.srt.mem_cache.kv.layout.state import state_entry_layout
 
@@ -540,6 +526,28 @@ def test_fused_recurrent_update_strided_state_pool():
             start = base + s * strided_pool.stride(0) * 4
             mask[start : start + H * V * K * 4] = False
         assert torch.equal(raw[mask], raw_before[mask])
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+def test_fused_recurrent_update_rejects_unpacked_state_slots():
+    """A slot whose state is not contiguous cannot be updated in place."""
+    H, K, V = 2, 4, 8
+    pool = torch.zeros(3, H, K, V, dtype=torch.float32, device="cuda")
+    unpacked = pool.transpose(2, 3)
+    assert not unpacked[0].is_contiguous()
+    kwargs = dict(
+        q=torch.zeros(1, 1, H, K, device="cuda", dtype=torch.bfloat16),
+        k=torch.zeros(1, 1, H, K, device="cuda", dtype=torch.bfloat16),
+        v=torch.zeros(1, 1, H, V, device="cuda", dtype=torch.bfloat16),
+        g=torch.zeros(1, 1, H, device="cuda", dtype=torch.float32),
+        beta=torch.zeros(1, 1, H, device="cuda", dtype=torch.bfloat16),
+        initial_state_source=unpacked,
+        initial_state_indices=torch.tensor([1], dtype=torch.int32, device="cuda"),
+        cu_seqlens=torch.tensor([0, 1], dtype=torch.int64, device="cuda"),
+    )
+    with pytest.raises(ValueError, match="updated in place"):
+        fused_recurrent_gated_delta_rule_update(**kwargs)
+    assert torch.count_nonzero(pool) == 0
 
 
 if __name__ == "__main__":

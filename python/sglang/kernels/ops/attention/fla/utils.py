@@ -200,6 +200,14 @@ def input_guard(
 contiguous = input_guard
 
 
+def has_packed_slots(state: torch.Tensor) -> bool:
+    # Each slot's [H, V, K] state is contiguous and no two slots overlap; only
+    # the slot stride may exceed a packed pool's.
+    return state.is_contiguous() or (
+        state[0].is_contiguous() and state.stride(0) >= state[0].numel()
+    )
+
+
 def require_version(version, hint):
     """
     Perform a runtime check of the dependency versions, using the exact same syntax used by pip.
