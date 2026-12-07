@@ -17,10 +17,10 @@ export const config = {
 
   latencyPercentile: "P50",
 
-  supportedHardware: ["h200", "b200", "b300", "gb300", "mi355x", "rtxpro6000", "a3", "a5"],
+  supportedHardware: ["h200", "b200", "b300", "gb300", "vera-rubin", "mi355x", "rtxpro6000", "a3", "a5"],
 
-  // RTX PRO 6000 (SM120, Blackwell workstation) is not in the shared catalog.
   hardware: [
+    { id: "vera-rubin", label: "Vera Rubin", vram: "288GB", vendor: "rubin" },
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
   ],
 
@@ -51,6 +51,7 @@ export const config = {
     HOST_IP:   { target: "command", label: "Bind host",         default: "0.0.0.0"         },
     PORT:      { target: "command", label: "Bind port",         default: "30000"           },
     HF_TOKEN:  { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
+    VR200_MODEL_PATH: { target: "command", label: "VR200 model path", default: "/path/to/DeepSeek-V4.1-Flash-1017", showWhen: (s) => s.hw === "vera-rubin" },
     A3_MODEL_PATH: { target: "command", label: "A3 model path", default: "/path/to/DeepSeek-V4.1-Flash-1017-w8a8", showWhen: (s) => s.hw === "a3" },
     MODEL_PATH: { target: "command", label: "A5 model path", default: "/path/to/dsv4.1-1017", showWhen: (s) => s.hw === "a5" },
     NODE0_IP: { target: "command", label: "A5 node IP", default: "127.0.0.1", showWhen: (s) => s.hw === "a5" },
@@ -70,10 +71,16 @@ export const config = {
     b200:  "lmsysorg/sglang:latest",
     b300:  "lmsysorg/sglang:latest",
     gb300: "lmsysorg/sglang:latest",
+    "vera-rubin": "nvcr.io/nvidia/sglang:26.11-py3",
     mi355x: "lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261111",
     // First nightly with #45261, which SM120 needs to start this model.
     rtxpro6000: "lmsysorg/sglang:nightly-dev-20261119-6b374a55",
   },
+
+  dockerHostNetworkWhen: (sel) => sel.hw === "vera-rubin",
+  dockerMounts: (sel) => sel.hw === "vera-rubin"
+    ? ['"{{VR200_MODEL_PATH}}:{{VR200_MODEL_PATH}}:ro"']
+    : [],
 
   // Initialize the Ascend environment before launching on A5.
   pythonSetupCommand: (sel) => sel.hw === "a5"
@@ -453,7 +460,27 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
       ],
     },
 
-    // 1017 reuses the original recipes; GPU validation is pending.
+    // One Vera Rubin compute tray (4 × VR200).
+    {
+      match: { hw: "vera-rubin", variant: "flash-1017", quant: "fp4", strategy: "balanced", nodes: "single" },
+      nnodes: 1,
+      verified: true,
+      warn: "Set the VR200 model path to the absolute path of a local DeepSeek-V4.1-Flash-1017 checkpoint. This recipe uses an 8K context.",
+      flags: [
+        "--trust-remote-code",
+        '--model-path "{{VR200_MODEL_PATH}}"',
+        "--served-model-name {{MODEL_NAME}}",
+        "--tp-size 4",
+        "--ep-size 4",
+        "--context-length 8192",
+        "--mem-fraction-static 0.8",
+        "--max-running-requests 16",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
+    // These 1017 recipes reuse the original recipes; GPU validation is pending.
     {
       match: { hw: "gb300", variant: "flash-1017", quant: "fp4", strategy: "low-latency", nodes: "single" },
       nnodes: 1,
