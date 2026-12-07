@@ -285,7 +285,8 @@ Each retry first waits out a jittered exponential backoff: a random delay in
 `[d/2, d]`, where `d` starts at `--retry-initial-backoff-ms` (default 50),
 doubles per retry, and is capped at `--retry-max-backoff-ms` (default 2000).
 Set the initial backoff to 0 to retry immediately. A backoff never waits past
-the request's stale deadline.
+the request's stale deadline, and none is taken when no untried worker is
+registered: the last failure returns at once.
 
 Separately, a send whose pooled HTTP/1.1 connection the worker closed before
 answering (reset, broken pipe or EOF) is repeated once, immediately, on the same
