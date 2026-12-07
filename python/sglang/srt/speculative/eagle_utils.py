@@ -165,6 +165,7 @@ def should_split_prefill_draft_extend(
     mm_input_embeds: Optional[torch.Tensor],
     draft_prefill_graph_max_tokens: int,
     target_prefill_graph_max_tokens: int,
+    qsa_compress_ratio: int = 1,
 ) -> bool:
     """Whether the draft extend after this prefill runs as a KV-only pass over
     every request's tokens but its last, plus a pass over the last tokens."""
@@ -194,6 +195,12 @@ def should_split_prefill_draft_extend(
         and (
             target_prefill_graph_max_tokens == 0
             or batch.extend_num_tokens <= target_prefill_graph_max_tokens
+        )
+        # QSA extend requires every tail prefix (seq_len - 1) to align to the
+        # compression ratio so the 1-token tail does not start mid-group.
+        and (
+            qsa_compress_ratio <= 1
+            or ((batch.seq_lens_cpu - 1) % qsa_compress_ratio == 0).all().item()
         )
     )
 

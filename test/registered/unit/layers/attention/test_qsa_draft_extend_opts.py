@@ -306,6 +306,42 @@ class TestQSADraftExtendOpts(CustomTestCase):
         ):
             self.assertIsNone(mtp._selected_layer_rows(batch))
 
+    def test_should_split_prefill_draft_extend_guards_qsa_compress_alignment(self):
+        from sglang.srt.speculative.eagle_utils import should_split_prefill_draft_extend
+
+        def _batch(seq_lens):
+            return SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                input_embeds=None,
+                replace_embeds=None,
+                tbo_split_seq_index=None,
+                reqs=[SimpleNamespace(multimodal_inputs=None) for _ in seq_lens],
+                extend_lens=list(seq_lens),
+                extend_num_tokens=sum(seq_lens),
+                seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
+            )
+
+        # Tail starts at 8191, which is inside a ratio-4 compression group -> skip split.
+        self.assertFalse(
+            should_split_prefill_draft_extend(
+                _batch([8192]),
+                mm_input_embeds=None,
+                draft_prefill_graph_max_tokens=0,
+                target_prefill_graph_max_tokens=0,
+                qsa_compress_ratio=4,
+            )
+        )
+        # Tail starts at 8192 (multiple of 4) -> split allowed.
+        self.assertTrue(
+            should_split_prefill_draft_extend(
+                _batch([8193]),
+                mm_input_embeds=None,
+                draft_prefill_graph_max_tokens=0,
+                target_prefill_graph_max_tokens=0,
+                qsa_compress_ratio=4,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=3)

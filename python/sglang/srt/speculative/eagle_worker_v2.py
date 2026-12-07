@@ -1142,6 +1142,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             target_prefill_graph_max_tokens=_prefill_graph_max_tokens(
                 self.target_worker.model_runner.prefill_cuda_graph_runner
             ),
+            qsa_compress_ratio=getattr(
+                self.draft_runner.token_to_kv_pool, "qsa_compress_ratio", 1
+            ),
         ):
             return self._draft_extend_for_prefill_split(
                 batch,
