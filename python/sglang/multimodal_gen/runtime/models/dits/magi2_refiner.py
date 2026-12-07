@@ -19,6 +19,9 @@ from sglang.kernels.ops.diffusion.common.magi2_cuda import can_use_magi2_refiner
 from sglang.kernels.ops.diffusion.norm.magi2_residual_rmsnorm_jit import (
     try_magi2_residual_rmsnorm,
 )
+from sglang.kernels.ops.diffusion.rope.magi2_qk_norm_rope_jit import (
+    try_magi2_qk_norm_rope,
+)
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerArchConfig,
     Magi2RefinerConfig,
@@ -236,12 +239,25 @@ class Magi2RefinerAttention(nn.Module):
 
         # KNOWN DEVIATION: the reference carries q and k in fp32 from the norm through
         # the rotary. The norms still reduce in fp32 internally.
-        q = self.q_norm(q, modality_ids)
-        k = self.k_norm(k, modality_ids)
-
-        sin, cos = rope.tensor_split(2, -1)
-        q = apply_partial_rope(q, cos, sin)
-        k = apply_partial_rope(k, cos, sin)
+        fused_qk = None
+        if self.num_heads == 32 and self.num_kv_heads == 8 and self.head_dim == 128:
+            fused_qk = try_magi2_qk_norm_rope(
+                qkv,
+                rope,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                modality_ids if self.q_norm.num_modality > 1 else None,
+                self.q_norm.eps,
+                self.k_norm.eps,
+            )
+        if fused_qk is None:
+            q = self.q_norm(q, modality_ids)
+            k = self.k_norm(k, modality_ids)
+            sin, cos = rope.tensor_split(2, -1)
+            q = apply_partial_rope(q, cos, sin)
+            k = apply_partial_rope(k, cos, sin)
+        else:
+            q, k = fused_qk
 
         out = self.attention(q, k, v, grid=grid)
         out = out * torch.sigmoid(gate).unsqueeze(-1)
