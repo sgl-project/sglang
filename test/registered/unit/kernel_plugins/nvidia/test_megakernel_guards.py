@@ -51,7 +51,7 @@ class TestMegakernelGuards(CustomTestCase):
         )
         with (
             patch.object(binding, "plugin_reasons", return_value=[]),
-            patch.object(binding, "device_isa", return_value=ISA),
+            patch.object(binding, "get_device_target", return_value=ISA),
             patch.object(binding, "model_config_of", return_value=model_config),
             self.assertRaises(ValueError) as error,
         ):
@@ -95,7 +95,7 @@ class TestFlagSetsEnv(CustomTestCase):
         model_config = SimpleNamespace(hf_config=hf_config, dtype="bfloat16")
         with (
             patch.object(binding, "plugin_reasons", return_value=[]),
-            patch.object(binding, "device_isa", return_value=ISA),
+            patch.object(binding, "get_device_target", return_value=ISA),
             patch.object(binding, "model_config_of", return_value=model_config),
         ):
             binding.handle_nvidia_megakernel(

@@ -846,7 +846,7 @@ PLUGIN_URL = "https://github.com/sgl-project/sgl-nvidia-mega"
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
 
 
-def device_isa(gpu_id: Optional[int] = None) -> Optional[str]:
+def get_device_target(gpu_id: Optional[int] = None) -> Optional[str]:
     """Return the supplied CUDA device target, defaulting to the current device."""
     if not torch.cuda.is_available():
         return None
@@ -1025,12 +1025,12 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     reasons = plugin_reasons()
     if not reasons:
         model_config = model_config_of(server_args)
-        hf_config, isa = model_config.hf_config, device_isa()
+        hf_config, target = model_config.hf_config, get_device_target()
         env_set = set_flag_env(
-            find_spec(architectures=hf_config.architectures, isa=isa)[0]
+            find_spec(architectures=hf_config.architectures, isa=target)[0]
         )
         spec, reasons = megakernel_disable_reasons(
-            cfg=cfg, hf_config=hf_config, isa=isa
+            cfg=cfg, hf_config=hf_config, isa=target
         )
         reasons += _dtype_reasons(spec, model_config)
     if cfg.enable_amd_monokernel:
@@ -1044,7 +1044,7 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
             f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
         )
     logger.warning("%s is experimental. Its kernels and coverage may change.", FLAG)
-    logger.info("%s: %s on %s", FLAG, spec.name, device_isa())
+    logger.info("%s: %s on %s", FLAG, spec.name, get_device_target())
     for name in env_set:
         logger.info(
             "%s: set %s=%s for %s", FLAG, name, getattr(envs, name).get(), spec.name
@@ -1418,12 +1418,12 @@ def _find_spec_on_every_rank(
     """The spec every rank found; for a draft model, None when no rank has one
     registered; else raise on every rank."""
     archs = hf_config.architectures
-    isa = device_isa(get_device().gpu_id)
-    spec, why = find_spec(architectures=archs, isa=isa)
+    target = get_device_target(get_device().gpu_id)
+    spec, why = find_spec(architectures=archs, isa=target)
     # Ranks branch together; one skipping the collectives below would hang its peers.
     lookups = _gather_tp(
         (
-            spec_registered(archs, target=isa) or spec_registered(archs),
+            spec_registered(archs, target=target) or spec_registered(archs),
             why,
             None if spec is None else (spec.name, spec.api_version),
         )
