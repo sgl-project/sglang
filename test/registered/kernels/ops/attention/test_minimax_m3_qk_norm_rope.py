@@ -474,13 +474,9 @@ def test_sparse_cache_kernel_matches_the_per_head_kernel_on_a_prefill_chunk():
 )
 @torch.inference_mode()
 def test_sparse_cache_kernel_compiles_once_across_batch_shapes():
-    """A new token count, or positions and cache slots sliced at an odd token as a
-    two-batch-overlap child slices them, must not compile another variant: a
-    compile while serving stalls the batch for seconds."""
+    """New token counts and odd slice offsets reuse one compiled variant."""
     torch.manual_seed(6)
-    # With 64 query heads (one TP1 rank) a program covers 64 head rows on four
-    # waves at both 17 and 272 tokens, so the launches below differ only in what
-    # Triton could specialize on: the token count and pointer alignment.
+    # 64 query heads: same num_warps at 17 and 272 tokens.
     q_heads, k_heads, idx_q_heads, head_dim, rotary_dim = 64, 4, 4, 128, 64
     widths = [q_heads * head_dim, k_heads * head_dim, k_heads * head_dim]
     widths += [idx_q_heads * head_dim, head_dim]
