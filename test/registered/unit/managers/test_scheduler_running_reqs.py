@@ -91,6 +91,17 @@ class _PassSeen(Exception):
     pass
 
 
+def _seat_by_rows(s, free_rows):
+    """Let the row gate of ``s`` seat requests on ``free_rows()`` free rows
+    and the rows they already hold, with no microbatch limit."""
+    s._row_budgets = (
+        lambda running_bs, running_batch=None, num_held_rows=0, admitted_reqs=(): (
+            1 << 30,
+            free_rows() + num_held_rows,
+        )
+    )
+
+
 def _prepare_preempting_pass(s, adder_class, waiting):
     """Let `_get_new_batch_prefill_raw` of ``s`` offer ``waiting`` to
     ``adder_class`` with priority preemption on."""
@@ -478,9 +489,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
         s = _scheduler()
         _prepare_preempting_pass(s, _Adder, [_waiting_req(), _waiting_req()])
-        s.get_num_allocatable_reqs = lambda *_, num_held_rows=0, **__: (
-            rows["free"] + num_held_rows
-        )
+        _seat_by_rows(s, lambda: rows["free"])
         running = _req("r")
         move([running], s.running_reqs)
 
@@ -526,9 +535,7 @@ class TestRunningReqsHooks(CustomTestCase):
                     session.slots["s"] = SessionSlot(kv=SimpleNamespace(holds_kv=True))
                 s.tree_cache = SimpleNamespace(buffer_pipeline=None, session=session)
                 # No row is free: only rows requests already hold count.
-                s.get_num_allocatable_reqs = lambda *_, num_held_rows=0, **__: (
-                    num_held_rows
-                )
+                _seat_by_rows(s, lambda: 0)
                 running = _req("r")
                 move([running], s.running_reqs)
 
@@ -575,7 +582,7 @@ class TestRunningReqsHooks(CustomTestCase):
                 return AddReqResult.NO_TOKEN
 
         _prepare_preempting_pass(s, _Adder, [waiting])
-        s.get_num_allocatable_reqs = lambda *args, **kwargs: 0
+        _seat_by_rows(s, lambda: 0)
 
         s._get_new_batch_prefill_raw(None, running_batch)
 
@@ -633,7 +640,7 @@ class TestRunningReqsHooks(CustomTestCase):
             events.append(("batch", take(2), list(s.waiting_queue)))
 
         _prepare_preempting_pass(s, _Adder, [waiting])
-        s.get_num_allocatable_reqs = lambda *args, **kwargs: 0
+        _seat_by_rows(s, lambda: 0)
         s.tree_cache = SimpleNamespace(
             buffer_pipeline=None, storage_prefetch_retries=None
         )
@@ -691,7 +698,7 @@ class TestRunningReqsHooks(CustomTestCase):
         _prepare_preempting_pass(s, _Adder, [first, second])
         s._drop_unadmitted_match = Mock()
         # No row is free; a leaving request gives one back.
-        s.get_num_allocatable_reqs = lambda *_, num_held_rows=0, **__: num_held_rows
+        _seat_by_rows(s, lambda: 0)
         move([running], s.running_reqs)
 
         new_batch, _ = s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[running]))
@@ -701,28 +708,124 @@ class TestRunningReqsHooks(CustomTestCase):
         s._drop_unadmitted_match.assert_called_once_with(first)
         self.assertEqual(list(s.waiting_queue), [first, second])
 
-    def test_rows_short_of_the_gate_count_the_requests_that_must_leave(self):
-        """Each leaving request gives one row back, so the count is how far the
-        gate is from letting one more request in; with rows promised to beam
-        members or a beam leader to seat, that is more than one."""
+    def test_rows_short_count_the_requests_that_must_leave(self):
+        """Each leaving request gives one row back, so the count is how many
+        rows the pass is short of once the candidate joins the requests it
+        already admitted: one row for each of those, the beam width for a beam
+        candidate, beside the rows promised to beam members."""
         s = _scheduler()
-        s.req_to_token_pool = SimpleNamespace(available_size=lambda: 0)
-        override = get_context().override_server_args(pp_max_micro_batch_size=8)
+        running_bs = 4
+        leader = SimpleNamespace(member_rows=2)  # the members of a width of three
+        for case in (
+            # Nothing free: one row, or the rows promised, or the beam's.
+            dict(expected=1),
+            dict(promised=2, expected=3),
+            dict(beam_width=3, expected=3),
+            dict(admitted=[None], expected=2),
+            dict(promised=9, expected=5),  # more than the four running: none does
+            # The gate prices the admitted requests at the candidate's beam
+            # width; the rows seat them at one each.
+            dict(free=3, admitted=[None], beam_width=2, gate_full=True, expected=0),
+            dict(free=8, admitted=[None] * 3, beam_width=3, gate_full=True, expected=0),
+            dict(free=2, admitted=[None], beam_width=2, gate_full=True, expected=1),
+            dict(free=3, admitted=[None], expected=0),
+            # A leader already admitted keeps its members' rows.
+            dict(free=4, admitted=[leader], expected=0),
+            dict(free=4, admitted=[leader], beam_width=2, gate_full=True, expected=1),
+            # A continuing chunk holds the row it is counted for.
+            dict(free=1, held=1, admitted=[None], expected=0),
+            dict(held=1, admitted=[None], gate_full=True, expected=1),
+            # The microbatch takes no more requests until one leaves.
+            dict(free=8, pp=4, gate_full=True, expected=1),
+            dict(free=8, pp=5, admitted=[None], gate_full=True, expected=1),
+        ):
+            with self.subTest(**{k: v for k, v in case.items() if k != "admitted"}):
+                admitted = case.get("admitted", [])
+                beam_width = case.get("beam_width")
+                s.req_to_token_pool = SimpleNamespace(
+                    available_size=lambda: case.get("free", 0)
+                )
+                s.beam_coordinator = SimpleNamespace(
+                    pending_member_rows=lambda batch: case.get("promised", 0),
+                    pending_member_rows_of=lambda reqs: sum(
+                        r.member_rows for r in reqs if r is not None
+                    ),
+                )
+                override = get_context().override_server_args(
+                    pp_max_micro_batch_size=case.get("pp", 64)
+                )
+                override.install()
+                try:
+                    gate = dict(
+                        num_held_rows=case.get("held", 0), admitted_reqs=admitted
+                    )
+                    victims = s.victims_for_a_row(
+                        running_bs, len(admitted), beam_width, **gate
+                    )
+                    allocatable = s.get_num_allocatable_reqs(
+                        running_bs, beam_width, **gate
+                    )
+                finally:
+                    override.restore()
+                self.assertEqual(victims, case["expected"])
+                if "free" in case or "held" in case:
+                    self.assertEqual(
+                        len(admitted) >= allocatable, case.get("gate_full", False)
+                    )
+
+    def test_a_beam_request_the_free_rows_seat_releases_no_one(self):
+        """The row gate calls the batch full for a beam request that follows
+        an admitted one, pricing both at the beam width. With rows for both,
+        preemption is asked to release no one for a row."""
+        asked = []
+
+        class _Adder(PrefillAdder):
+            preempts_by_demand = True
+
+            def __init__(self, *_, **__):
+                self.can_run_list = []
+                self.preempt_list = []
+                self.preempt_aborted = []
+
+            def budget_state(self):
+                return AddReqResult.CONTINUE
+
+            def preempt_before_matching(self, req, request_retirer):
+                asked.append("full")
+                return True
+
+            def preempt_after_matching(self, req, request_retirer, *, min_victims, **_):
+                asked.append(min_victims)
+                if len(self.can_run_list) == 1:
+                    raise _PassSeen
+                return True
+
+            def add_one_req(self, req, **_):
+                self.can_run_list.append(req)
+                return AddReqResult.CONTINUE
+
+        override = get_context().override_server_args(pp_max_micro_batch_size=64)
         override.install()
         self.addCleanup(override.restore)
-        for promised, beam_width, admitted, expected in (
-            (0, None, 0, 1),
-            (2, None, 0, 3),
-            (0, 3, 0, 3),
-            (0, None, 1, 2),
-            (9, None, 0, 5),  # more than the four running: no number does
-        ):
-            with self.subTest(promised=promised, beam_width=beam_width):
+        for free_rows, expected in ((3, [0, "full", 0]), (2, [0, "full", 1])):
+            with self.subTest(free_rows=free_rows):
+                asked.clear()
+                s = _scheduler()
+                ordinary, beam = _waiting_req(), _waiting_req()
+                beam.beam_group = SimpleNamespace(beam_width=2)
+                _prepare_preempting_pass(s, _Adder, [ordinary, beam])
+                s.req_to_token_pool = SimpleNamespace(available_size=lambda: free_rows)
                 s.beam_coordinator = SimpleNamespace(
-                    pending_member_rows=lambda batch: promised,
+                    pending_member_rows=lambda batch: 0,
                     pending_member_rows_of=lambda reqs: 0,
                 )
-                self.assertEqual(s.victims_for_a_row(4, admitted, beam_width), expected)
+                running = _req("r")
+                move([running], s.running_reqs)
+
+                with self.assertRaises(_PassSeen):
+                    s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[running]))
+
+                self.assertEqual(asked, expected)
 
     def _assert_preempted_victim_requeued(self, *, free_rows):
         s = _scheduler()
@@ -755,7 +858,7 @@ class TestRunningReqsHooks(CustomTestCase):
                 return AddReqResult.NO_TOKEN
 
         _prepare_preempting_pass(s, _Adder, [waiting])
-        s.get_num_allocatable_reqs = lambda *args, **kwargs: free_rows
+        _seat_by_rows(s, lambda: free_rows)
 
         new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
 

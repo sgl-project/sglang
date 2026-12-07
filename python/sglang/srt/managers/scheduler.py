@@ -5070,14 +5070,16 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
-    def get_num_allocatable_reqs(
+    def _row_budgets(
         self,
         running_bs: int,
-        beam_width: Optional[int] = None,
         running_batch: Optional[ScheduleBatch] = None,
         num_held_rows: int = 0,
         admitted_reqs: Sequence[Req] = (),
-    ) -> int:
+    ) -> Tuple[int, int]:
+        """What a prefill pass may still seat beside ``running_bs`` running
+        requests: how many requests the microbatch takes, and how many request
+        rows the requests it counts may occupy."""
         pp_budget = get_parallel().pp_max_micro_batch_size - running_bs
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
@@ -5091,6 +5093,19 @@ class Scheduler(
             - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
             0,
         )
+        return pp_budget, row_budget
+
+    def get_num_allocatable_reqs(
+        self,
+        running_bs: int,
+        beam_width: Optional[int] = None,
+        running_batch: Optional[ScheduleBatch] = None,
+        num_held_rows: int = 0,
+        admitted_reqs: Sequence[Req] = (),
+    ) -> int:
+        pp_budget, row_budget = self._row_budgets(
+            running_bs, running_batch, num_held_rows, admitted_reqs
+        )
         res = min(pp_budget, row_budget)
         if beam_width is not None:
             # A beam candidate owns beam_width rows once decoding.
@@ -5102,20 +5117,30 @@ class Scheduler(
         self,
         running_bs: int,
         num_admitted: int,
-        *gate_args,
+        beam_width: Optional[int] = None,
+        running_batch: Optional[ScheduleBatch] = None,
         num_held_rows: int = 0,
-        **gate,
+        admitted_reqs: Sequence[Req] = (),
     ) -> int:
-        """How many running requests must leave before the row gate
-        (`get_num_allocatable_reqs`) lets one more request join the
-        ``num_admitted`` of this pass: each gives its row back. More than
-        ``running_bs`` when no number does."""
+        """How many running requests must leave before one more request joins
+        the ``num_admitted`` of this pass: each gives its row back. More than
+        ``running_bs`` when no number does.
+
+        It counts the rows really short. The row gate
+        (`get_num_allocatable_reqs`) prices every request of the pass at the
+        candidate's beam width, so it can call the batch full for a beam
+        candidate that the free rows seat beside the requests already
+        admitted; those take one row each, and only the candidate takes
+        ``beam_width``. Such a candidate needs no one to leave."""
         for leaving in range(running_bs + 1):
-            if num_admitted < self.get_num_allocatable_reqs(
+            pp_budget, row_budget = self._row_budgets(
                 running_bs - leaving,
-                *gate_args,
-                num_held_rows=num_held_rows + leaving,
-                **gate,
+                running_batch,
+                num_held_rows + leaving,
+                admitted_reqs,
+            )
+            if num_admitted < pp_budget and num_admitted + (beam_width or 1) <= (
+                row_budget
             ):
                 return leaving
         return running_bs + 1
@@ -5510,7 +5535,8 @@ class Scheduler(
                 ):
                     break
                 # A fixed pool has preempted by now; a demand-priced one
-                # releases at least the rows the gate is short of.
+                # releases at least the rows the request is short of, which is
+                # none when the gate is full only by its beam-width pricing.
                 min_victims = (
                     self.victims_for_a_row(
                         running_bs,
