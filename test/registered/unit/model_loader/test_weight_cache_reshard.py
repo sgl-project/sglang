@@ -1,0 +1,341 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Resharding cached weights between TP layouts.
+
+What matters is numerical: after a reshard, every target fragment must equal
+the shard that layout is defined to hold, taken independently from the full
+tensor. A plan that moves the right *number* of bytes to the wrong offsets
+passes a byte count and fails that comparison, which is why every test here
+ends in an exact tensor equality rather than a size assertion.
+
+Values are small integers in bfloat16 and float32, so equality is exact and a
+difference means a misplaced region rather than rounding.
+
+Needs Mooncake's reshard planner (``mooncake.reshard.weight``), which is an
+optional dependency; these skip without it.
+"""
+
+import unittest
+
+import torch
+
+from sglang.srt.weight_cache.reshard import (
+    ReshardError,
+    TensorSpec,
+    allocate_target_fragments,
+    build_placement,
+    execute_reshard,
+    fragments_by_rank,
+    plan_tp_reshard,
+    require_reshard_planner,
+    shard_reference,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(__file__)
+
+try:
+    require_reshard_planner()
+    _PLANNER_REASON = None
+except Exception as exc:  # noqa: BLE001
+    _PLANNER_REASON = str(exc)
+
+requires_planner = unittest.skipIf(
+    _PLANNER_REASON is not None,
+    f"Mooncake reshard planner unavailable: {_PLANNER_REASON}",
+)
+
+CPU = torch.device("cpu")
+RESOURCE = "test/dense-bf16"
+
+
+def _full(spec: TensorSpec) -> torch.Tensor:
+    """A deterministic full tensor whose every element is distinguishable.
+
+    Element i is i % 101, so two different rows cannot be confused and a
+    swapped or shifted region shows up immediately.
+    """
+    count = 1
+    for extent in spec.global_shape:
+        count *= extent
+    flat = torch.arange(count, dtype=torch.float32) % 101
+    return flat.reshape(spec.global_shape).to(spec.dtype)
+
+
+def _source_fragments(specs, fulls, tp_size):
+    return {
+        (spec.name, rank): shard_reference(spec, fulls[spec.name], rank=rank, tp_size=tp_size)
+        for spec in specs
+        for rank in range(tp_size)
+    }
+
+
+@requires_planner
+class TestDenseTpReshard(CustomTestCase):
+    """The smallest complete case first: dense, BF16, no layout conversion."""
+
+    def _reshard(self, specs, source_tp, target_tp):
+        fulls = {spec.name: _full(spec) for spec in specs}
+        sources = _source_fragments(specs, fulls, source_tp)
+        plan = plan_tp_reshard(
+            specs=specs,
+            source_tp=source_tp,
+            target_tp=target_tp,
+            resource_id=RESOURCE,
+        )
+        targets = allocate_target_fragments(specs, tp_size=target_tp, device=CPU)
+        # Fill with a value the data cannot contain, so an untouched byte is
+        # not mistaken for a correctly transferred one.
+        for tensor in targets.values():
+            tensor.fill_(-1)
+        summary = execute_reshard(
+            plan,
+            source_of=fragments_by_rank(plan.source, sources),
+            target_of=fragments_by_rank(plan.target, targets),
+        )
+        return plan, targets, fulls, summary
+
+    def _assert_targets_match(self, specs, targets, fulls, target_tp):
+        for spec in specs:
+            for rank in range(target_tp):
+                expected = shard_reference(
+                    spec, fulls[spec.name], rank=rank, tp_size=target_tp
+                )
+                got = targets[(spec.name, rank)]
+                with self.subTest(tensor=spec.name, rank=rank):
+                    self.assertEqual(tuple(got.shape), tuple(expected.shape))
+                    self.assertTrue(
+                        torch.equal(got, expected),
+                        f"{spec.name} rank {rank} does not match its shard",
+                    )
+
+    def test_tp2_to_tp4_reconstructs_every_target_shard(self):
+        specs = [
+            TensorSpec("mlp.gate_proj.weight", (1024, 512), torch.bfloat16, 0)
+        ]
+        plan, targets, fulls, summary = self._reshard(specs, 2, 4)
+        self._assert_targets_match(specs, targets, fulls, 4)
+        # The whole tensor had to move, once.
+        self.assertEqual(summary["bytes"], 1024 * 512 * 2)
+        self.assertEqual(len(plan.operations), 4)
+
+    def test_tp4_to_tp2_reconstructs_every_target_shard(self):
+        specs = [TensorSpec("mlp.up_proj.weight", (1024, 256), torch.bfloat16, 0)]
+        _, targets, fulls, summary = self._reshard(specs, 4, 2)
+        self._assert_targets_match(specs, targets, fulls, 2)
+        self.assertEqual(summary["bytes"], 1024 * 256 * 2)
+
+    def test_tp2_to_tp8_and_back_round_trips(self):
+        """Fanning out and back in must return the original shards."""
+        specs = [TensorSpec("w", (512, 128), torch.bfloat16, 0)]
+        fulls = {"w": _full(specs[0])}
+        wide = allocate_target_fragments(specs, tp_size=8, device=CPU)
+        out = plan_tp_reshard(
+            specs=specs, source_tp=2, target_tp=8, resource_id=RESOURCE
+        )
+        execute_reshard(
+            out,
+            source_of=fragments_by_rank(out.source, _source_fragments(specs, fulls, 2)),
+            target_of=fragments_by_rank(out.target, wide),
+        )
+        back = allocate_target_fragments(specs, tp_size=2, device=CPU)
+        home = plan_tp_reshard(
+            specs=specs, source_tp=8, target_tp=2, resource_id=RESOURCE
+        )
+        execute_reshard(
+            home,
+            source_of=fragments_by_rank(home.source, wide),
+            target_of=fragments_by_rank(home.target, back),
+        )
+        for rank in range(2):
+            expected = shard_reference(specs[0], fulls["w"], rank=rank, tp_size=2)
+            self.assertTrue(torch.equal(back[("w", rank)], expected))
+
+    def test_an_uneven_split_places_the_remainder_rows(self):
+        """1000 rows over TP=3 is 334/333/333, so no target shard is a clean
+        multiple of a source shard and the regions have to straddle."""
+        specs = [TensorSpec("w", (1000, 64), torch.bfloat16, 0)]
+        _, targets, fulls, summary = self._reshard(specs, 2, 3)
+        self._assert_targets_match(specs, targets, fulls, 3)
+        self.assertEqual(summary["bytes"], 1000 * 64 * 2)
+        self.assertEqual(tuple(targets[("w", 0)].shape), (334, 64))
+        self.assertEqual(tuple(targets[("w", 2)].shape), (333, 64))
+
+    def test_a_column_parallel_tensor_reshards_on_its_own_dimension(self):
+        """Splitting dim 1 makes every row contribute a strided run, so this is
+        the case where a contiguous-copy shortcut would be wrong."""
+        specs = [TensorSpec("attn.o_proj.weight", (256, 512), torch.bfloat16, 1)]
+        plan, targets, fulls, summary = self._reshard(specs, 2, 4)
+        self._assert_targets_match(specs, targets, fulls, 4)
+        self.assertEqual(summary["bytes"], 256 * 512 * 2)
+        self.assertEqual(tuple(targets[("attn.o_proj.weight", 0)].shape), (256, 128))
+        # Every row contributes its own run, so a column split cannot be one
+        # contiguous copy per region the way a row split is.
+        self.assertGreater(summary["segments"], len(plan.operations))
+
+    def test_a_replicated_tensor_is_copied_to_every_target_rank(self):
+        specs = [TensorSpec("input_layernorm.weight", (512,), torch.bfloat16, None)]
+        _, targets, fulls, _summary = self._reshard(specs, 2, 4)
+        self._assert_targets_match(specs, targets, fulls, 4)
+        for rank in range(4):
+            self.assertTrue(
+                torch.equal(
+                    targets[("input_layernorm.weight", rank)], fulls["input_layernorm.weight"]
+                )
+            )
+
+    def test_several_tensors_reshard_together(self):
+        specs = [
+            TensorSpec("mlp.gate_proj.weight", (512, 128), torch.bfloat16, 0),
+            TensorSpec("attn.o_proj.weight", (128, 512), torch.bfloat16, 1),
+            TensorSpec("input_layernorm.weight", (128,), torch.bfloat16, None),
+            TensorSpec("lm_head.weight", (300, 64), torch.float32, 0),
+        ]
+        _, targets, fulls, summary = self._reshard(specs, 2, 4)
+        self._assert_targets_match(specs, targets, fulls, 4)
+        # A replicated tensor goes to every target rank, so it accounts for
+        # tp_size copies of itself rather than one.
+        expected_bytes = 0
+        for spec in specs:
+            count = 1
+            for extent in spec.global_shape:
+                count *= extent
+            whole = count * torch.empty(0, dtype=spec.dtype).element_size()
+            expected_bytes += whole * (4 if spec.shard_dim is None else 1)
+        self.assertEqual(summary["bytes"], expected_bytes)
+
+    def test_the_same_degree_is_a_no_op_that_still_copies_correctly(self):
+        specs = [TensorSpec("w", (256, 64), torch.bfloat16, 0)]
+        _, targets, fulls, summary = self._reshard(specs, 4, 4)
+        self._assert_targets_match(specs, targets, fulls, 4)
+        self.assertEqual(summary["bytes"], 256 * 64 * 2)
+
+
+@requires_planner
+class TestReshardRefusals(CustomTestCase):
+    """What must be refused rather than resharded into wrong weights."""
+
+    def _plan(self, specs, source_tp=2, target_tp=4):
+        return plan_tp_reshard(
+            specs=specs,
+            source_tp=source_tp,
+            target_tp=target_tp,
+            resource_id=RESOURCE,
+        )
+
+    def test_a_dtype_change_is_refused(self):
+        """Resharding moves bytes; converting dtype is a different operation
+        and doing it implicitly would silently change the weights."""
+        spec = TensorSpec("w", (256, 64), torch.bfloat16, 0)
+        plan = self._plan([spec])
+        sources = _source_fragments([spec], {"w": _full(spec)}, 2)
+        # float16 is the same width as bfloat16, so the fragment size check
+        # cannot catch this and the dtype check is the only thing that can.
+        targets = {
+            key: value.to(torch.float16)
+            for key, value in allocate_target_fragments(
+                [spec], tp_size=4, device=CPU
+            ).items()
+        }
+        with self.assertRaisesRegex(ReshardError, "does not convert dtypes"):
+            execute_reshard(
+                plan,
+                source_of=fragments_by_rank(plan.source, sources),
+                target_of=fragments_by_rank(plan.target, targets),
+            )
+
+    def test_a_missing_source_fragment_is_named(self):
+        spec = TensorSpec("w", (256, 64), torch.bfloat16, 0)
+        plan = self._plan([spec])
+        targets = allocate_target_fragments([spec], tp_size=4, device=CPU)
+        with self.assertRaisesRegex(ReshardError, "no tensor was given"):
+            execute_reshard(
+                plan,
+                source_of=fragments_by_rank(plan.source, {}),
+                target_of=fragments_by_rank(plan.target, targets),
+            )
+
+    def test_a_fragment_of_the_wrong_size_is_refused(self):
+        spec = TensorSpec("w", (256, 64), torch.bfloat16, 0)
+        plan = self._plan([spec])
+        sources = _source_fragments([spec], {"w": _full(spec)}, 2)
+        sources[("w", 0)] = torch.zeros(8, dtype=torch.bfloat16)
+        targets = allocate_target_fragments([spec], tp_size=4, device=CPU)
+        with self.assertRaisesRegex(ReshardError, "bytes where the placement says"):
+            execute_reshard(
+                plan,
+                source_of=fragments_by_rank(plan.source, sources),
+                target_of=fragments_by_rank(plan.target, targets),
+            )
+
+    def test_a_non_contiguous_fragment_is_refused(self):
+        """The planner's offsets describe a contiguous fragment, so a strided
+        one would send every region to the wrong place."""
+        spec = TensorSpec("w", (256, 64), torch.bfloat16, 0)
+        plan = self._plan([spec])
+        sources = _source_fragments([spec], {"w": _full(spec)}, 2)
+        targets = allocate_target_fragments([spec], tp_size=4, device=CPU)
+        # Right dtype and right byte count, wrong layout: 64x64 taken out of a
+        # 64x128 buffer is 8192 bytes like the target shard, but strided.
+        strided = torch.zeros(64, 128, dtype=torch.bfloat16)[:, :64]
+        self.assertFalse(strided.is_contiguous())
+        self.assertEqual(strided.numel() * strided.element_size(), 64 * 64 * 2)
+        targets[("w", 0)] = strided
+        with self.assertRaisesRegex(ReshardError, "not contiguous"):
+            execute_reshard(
+                plan,
+                source_of=fragments_by_rank(plan.source, sources),
+                target_of=fragments_by_rank(plan.target, targets),
+            )
+
+    def test_a_spec_with_a_shard_dim_outside_its_shape_is_refused(self):
+        with self.assertRaisesRegex(ReshardError, "outside a 2-dimensional"):
+            TensorSpec("w", (16, 16), torch.bfloat16, 5)
+
+    def test_an_empty_shape_is_refused(self):
+        with self.assertRaisesRegex(ReshardError, "is empty"):
+            TensorSpec("w", (), torch.bfloat16, None)
+
+    def test_a_zero_tp_degree_is_refused(self):
+        with self.assertRaisesRegex(ReshardError, "tp_size must be positive"):
+            build_placement(
+                specs=[TensorSpec("w", (8, 8), torch.bfloat16, 0)],
+                tp_size=0,
+                resource_id=RESOURCE,
+                revision="",
+                placement_set_id="x",
+            )
+
+
+@requires_planner
+class TestPlanShape(CustomTestCase):
+    def test_the_plan_reports_the_bytes_it_will_move(self):
+        spec = TensorSpec("w", (512, 128), torch.bfloat16, 0)
+        plan = plan_tp_reshard(
+            specs=[spec], source_tp=2, target_tp=4, resource_id=RESOURCE
+        )
+        self.assertEqual(plan.total_bytes(), 512 * 128 * 2)
+        self.assertIn("TP2 -> TP4", plan.describe())
+
+    def test_a_target_placement_differs_from_its_source(self):
+        spec = TensorSpec("w", (512, 128), torch.bfloat16, 0)
+        plan = plan_tp_reshard(
+            specs=[spec], source_tp=2, target_tp=4, resource_id=RESOURCE
+        )
+        self.assertNotEqual(
+            plan.source.topology.topology_id, plan.target.topology.topology_id
+        )
+        self.assertEqual(plan.source.topology.tp_size, 2)
+        self.assertEqual(plan.target.topology.tp_size, 4)
+
+
+class TestPlannerAvailability(CustomTestCase):
+    """The planner is optional and its absence has to say so clearly."""
+
+    @unittest.skipIf(_PLANNER_REASON is None, "the planner is installed here")
+    def test_the_error_names_what_is_missing(self):
+        self.assertIn("mooncake.reshard.weight", _PLANNER_REASON)
+
+
+if __name__ == "__main__":
+    unittest.main()

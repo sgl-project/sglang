@@ -59,7 +59,7 @@ class CudaVmmDriver:
             )
         )
 
-    def import_fd(self, fd, size=None):
+    def import_fd(self, fd, size=None, device_id=None):
         return self.cuda.check_drv(
             self.cuda._get_cuda_driver().cuMemImportFromShareableHandle(
                 fd, self.handle_type()
@@ -137,7 +137,7 @@ class HipVmmDriver:
     def export_fd(self, handle):
         return self.hip.export_hip_posix_fd(handle)
 
-    def import_fd(self, fd, size=None):
+    def import_fd(self, fd, size=None, device_id=None):
         return self.hip.import_hip_posix_fd(fd)
 
     def release(self, handle):
@@ -297,10 +297,19 @@ class XpuVmmDriver:
     def export_fd(self, handle):
         return handle.export_dma_buf()
 
-    def import_fd(self, fd, size=None):
+    def import_fd(self, fd, size=None, device_id=None):
+        # The device matters here, unlike on CUDA and HIP: zePhysicalMemCreate
+        # binds the imported allocation to a device, and the default would bind
+        # every import to device 0 while the reservation that maps it belongs to
+        # this rank's device. A kernel on any other device then faults
+        # (UR_RESULT_ERROR_DEVICE_LOST) rather than returning wrong numbers.
         if size is None:
             raise ValueError("Level Zero import needs the allocation size")
-        return self.xpu.PhysicalMemory.from_dma_buf(fd, size)
+        if device_id is None:
+            raise ValueError("Level Zero import needs the importing device")
+        return self.xpu.PhysicalMemory.from_dma_buf(
+            fd, size, device_index=int(device_id)
+        )
 
     def release(self, handle):
         # Closing only drops this process's reference; the driver keeps the

@@ -11,7 +11,7 @@ import socket
 import struct
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -241,6 +241,25 @@ class WeightCacheTransportBackend(ABC):
             f"range is not registerable through this transport"
         )
 
+    def export_region(self, address: int, nbytes: int) -> Tuple[int, int, int]:
+        """Export the allocation owning ``[address, address + nbytes)``.
+
+        Returns ``(fd, base, size)``; the fd becomes the caller's to close. The
+        peer transfer path wants one allocation rather than the whole packed
+        layout, which is what makes this narrower than
+        ``send_fetch_state_response``.
+
+        Only a transport whose memory the driver can hand out as a POSIX file
+        descriptor can answer this. torch_ipc cannot: a CUDA IPC handle is
+        bound to the exporting process and is not a descriptor, which is why
+        this is not a hard requirement of the base class.
+        """
+        raise NotImplementedError(
+            f"{self.name} cannot export an allocation as a file descriptor, so "
+            f"it cannot serve a peer daemon. Run the daemons with "
+            f"--weight-cache-transport vmm_fd."
+        )
+
 
 def _vmm_driver():
     """The POSIX-fd VMM driver for the active device.
@@ -421,6 +440,67 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             f"reservation starts at {base} with {self.num_allocations} "
             f"allocation(s)"
         )
+
+    def export_region(self, address: int, nbytes: int) -> Tuple[int, int, int]:
+        """Export the packed allocation that owns this range. See the base."""
+        base, size = self.registerable_region(address, nbytes)
+        offset = base - self._reservation.base
+        try:
+            alloc_index = self._alloc_offsets.index(offset)
+        except ValueError:
+            raise ValueError(
+                f"{self.name}: no allocation starts at offset {offset}"
+            ) from None
+        if alloc_index >= len(self._handles):
+            # Only the packing side retains handles. An engine's imported
+            # mappings cannot be exported onward: Level Zero and CUDA both
+            # hand out descriptors for allocations this process created.
+            raise ValueError(
+                f"{self.name}: allocation {alloc_index} has no retained handle, "
+                f"so this process cannot export it. Only the daemon that packed "
+                f"an allocation can serve it to a peer."
+            )
+        return (self._driver.export_fd(self._handles[alloc_index]), base, size)
+
+    def export_entry(self, entry: Mapping[str, Any]) -> Tuple[int, int, int]:
+        """Export the allocation holding ``entry``'s storage.
+
+        Returns ``(fd, allocation_size, offset_in_allocation)``, which is what a
+        peer needs to map this one allocation and find the storage inside it.
+        The address arithmetic lives here because only the backend knows where
+        its reservation and allocations are.
+        """
+        if self._reservation is None:
+            raise ValueError(f"{self.name}: nothing is exported yet")
+        alloc_index = entry["alloc_index"]
+        if not 0 <= alloc_index < len(self._alloc_offsets):
+            raise ValueError(
+                f"{self.name}: entry names allocation {alloc_index}, which this "
+                f"backend does not have"
+            )
+        address = (
+            self._reservation.base
+            + self._alloc_offsets[alloc_index]
+            + entry["offset"]
+        )
+        fd, alloc_base, alloc_size = self.export_region(
+            address, entry["storage_nbytes"]
+        )
+        return (fd, alloc_size, address - alloc_base)
+
+    @classmethod
+    def for_peer_import(cls, fd: int, size: int) -> VmmFdTransportBackend:
+        """Map one allocation received from a peer daemon as a POSIX fd.
+
+        The engine path maps a whole layout; a peer fetch wants a single
+        allocation, so the imported allocation is index 0 of this backend and a
+        caller rewrites the entry's ``alloc_index`` accordingly. Mapping,
+        lifetime and ``mapping_holds_reference`` are the shared ones, so a peer
+        import is not a second implementation of any of that.
+        """
+        backend = cls()
+        backend._map_imported([fd], [size])
+        return backend
 
     @classmethod
     def for_export(cls, device_id: int) -> VmmFdTransportBackend:
@@ -641,7 +721,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         handles = []
         try:
             for fd, size in zip(fds, sizes):
-                handles.append(driver.import_fd(fd, size))
+                handles.append(driver.import_fd(fd, size, device_id=device_id))
             prop = driver.imported_prop(handles[0], device_id)
             granularity = driver.granularity(prop)
             if any(size % granularity for size in sizes):

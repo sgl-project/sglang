@@ -1494,9 +1494,11 @@ class _StubDriver:
     def __init__(self, mapping_holds_reference, fail_at=None):
         self.mapping_holds_reference = mapping_holds_reference
         self.released = []
+        self.imported_on = []
         self.reservation = _StubReservation(fail_at)
 
-    def import_fd(self, fd, size=None):
+    def import_fd(self, fd, size=None, device_id=None):
+        self.imported_on.append(device_id)
         return f"handle-{fd}"
 
     def imported_prop(self, handle, device_id):

@@ -79,6 +79,13 @@ from .protocol import (
     recv_msg,
     send_msg,
 )
+from .peer import (
+    PEER_FETCH_SHARD_REQUEST,
+    PEER_IDENTITY_REQUEST,
+    PeerIdentity,
+    serve_peer_identity,
+    serve_peer_shard,
+)
 from .transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
@@ -231,9 +238,9 @@ class WeightCacheDaemon:
         self.dist_init_method = dist_init_method
         self.transport_name = resolve_daemon_transport(cfg.weight_cache_transport)
 
-        device_uuid = current_platform.get_device_uuid(gpu_id)
-        self.socket_path = get_socket_path(device_uuid)
-        self.ready_path = get_ready_path(device_uuid)
+        self.device_uuid = current_platform.get_device_uuid(gpu_id)
+        self.socket_path = get_socket_path(self.device_uuid)
+        self.ready_path = get_ready_path(self.device_uuid)
 
         self.model = None
         self.config: Optional[CacheConfig] = None
@@ -241,6 +248,7 @@ class WeightCacheDaemon:
         self.state_entries: Dict[str, Dict[str, Any]] = {}
         self.preloaded_weights_bytes = 0
         self.transport_backend = None
+        self._peer_identity: Optional[PeerIdentity] = None
 
     def _init_distributed(self, server_args, model_config):
         """Initialize the distributed backend required for model loading.
@@ -682,6 +690,27 @@ class WeightCacheDaemon:
                 os.unlink(self.ready_path)
             logger.info(f"[WeightCacheDaemon gpu={self.gpu_id}] Shutdown complete")
 
+    @property
+    def peer_identity(self) -> PeerIdentity:
+        """Who this daemon is, for a peer deciding whether to fetch from it.
+
+        Built on first use rather than in ``__init__`` because it needs the
+        loaded config, and the identity of a daemon with no weights yet would
+        not mean anything.
+        """
+        if self._peer_identity is None:
+            if self.config is None or self.transport_backend is None:
+                raise RuntimeError(
+                    "[weight_cache] peer identity is only defined once the "
+                    "daemon has loaded its weights"
+                )
+            self._peer_identity = PeerIdentity.for_daemon(
+                config=self.config,
+                device_uuid=self.device_uuid,
+                transport_backend=self.transport_backend.name,
+            )
+        return self._peer_identity
+
     def _handle_connection(self, conn: socket.socket):
         """Handle a single client connection."""
         req = recv_msg(conn)
@@ -753,6 +782,20 @@ class WeightCacheDaemon:
                 # addresses) dangle.
                 pid=os.getpid(),
                 preloaded_weights_bytes=self.preloaded_weights_bytes,
+            )
+
+        elif req.get("type") == PEER_IDENTITY_REQUEST:
+            serve_peer_identity(conn, self.peer_identity)
+
+        elif req.get("type") == PEER_FETCH_SHARD_REQUEST:
+            # A peer daemon, not an engine: it gets one allocation rather than
+            # the whole layout, and its own layout need not match this one.
+            serve_peer_shard(
+                conn,
+                req,
+                identity=self.peer_identity,
+                entries=self.state_entries,
+                backend=self.transport_backend,
             )
 
         elif req.get("type") == "ping":

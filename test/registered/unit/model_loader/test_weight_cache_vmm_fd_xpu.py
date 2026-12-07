@@ -472,6 +472,36 @@ def _exported_allocations(count=2, **kwargs):
 
 
 class TestEngineImport(CustomTestCase):
+    def test_the_import_lands_on_the_device_that_maps_it(self):
+        """Level Zero binds an imported allocation to a device.
+
+        Unlike cuMemImportFromShareableHandle, zePhysicalMemCreate takes the
+        device, and letting it default would bind every import to device 0
+        while the reservation mapping it belongs to this rank's device. A
+        kernel on any other device then faults with DEVICE_LOST instead of
+        returning wrong numbers, so nothing downstream would catch it.
+        """
+        for device_index in (0, 1):
+            with self.subTest(device_index=device_index):
+                with _exported_allocations(1) as (fake, sizes, fds):
+                    with mock.patch.object(
+                        torch.accelerator,
+                        "current_device_index",
+                        return_value=device_index,
+                    ):
+                        client = _backend(fake)
+                        client._map_imported(fds, sizes)
+                    try:
+                        self.assertEqual(len(fake.imported), 1)
+                        self.assertEqual(
+                            fake.imported[0].device_index, device_index
+                        )
+                        self.assertEqual(
+                            fake.reservations[-1].device_index, device_index
+                        )
+                    finally:
+                        client.close()
+
     def test_misaligned_allocation_sizes_are_refused_before_any_import(self):
         with _exported_allocations(1) as (fake, sizes, fds):
             client = _backend(fake)
