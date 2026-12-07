@@ -791,7 +791,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states)
 
         # Act: (M, N) -> (M, N/2)
-        if not _is_musa:
+        if not _is_musa or self.config.gemm1_clamp_limit is not None:
             down_input = torch.empty(
                 (
                     all_tokens,
@@ -800,7 +800,12 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=gateup_output.device,
                 dtype=torch.bfloat16,
             )
-            _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+            if self.config.gemm1_clamp_limit is not None:
+                _silu_and_mul_clamp(
+                    gateup_output.view(-1, N), down_input, self.config.gemm1_clamp_limit
+                )
+            else:
+                _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
         else:
             down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
         del gateup_output
@@ -1078,7 +1083,12 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         )
 
         # Act
-        silu_and_mul_masked_fwd(gateup_output, down_input, masked_m)
+        silu_and_mul_masked_fwd(
+            gateup_output,
+            down_input,
+            masked_m,
+            gemm1_clamp_limit=self.config.gemm1_clamp_limit,
+        )
         del gateup_output
 
         # GroupGemm-1

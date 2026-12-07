@@ -319,6 +319,12 @@ def resolve_namespaced_dspark_draft_config(config: Any) -> Optional[Any]:
     if isinstance(draft_fields.get("attention_type"), str):
         text.full_attention_type = draft_fields["attention_type"]
         text.attention_type = 1
+    if draft_fields.get("attention_type") == "mla" and draft_fields[
+        "architectures"
+    ] == ["LingV3ForCausalLMDSparkMLA"]:
+        # Native MLA drafts do not inherit the target's hybrid layer schedule.
+        text.layer_group_size = 1
+        text.use_kda = False
     text.dspark_bundle_format = isolated.dspark_bundle_format
     text.dspark_bundle_version = isolated.dspark_bundle_version
     text.dspark_config = draft_fields

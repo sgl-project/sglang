@@ -257,5 +257,99 @@ def test_deep_gemm_limit_only_clamp_matches_triton():
     torch.testing.assert_close(out, _swiglu_silu_clamp_mul.__wrapped__(x, 7.0))
 
 
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("limit", [None, 4.0])
+def test_bf16_deep_gemm_dispatch_preserves_swiglu_clamp(masked, limit):
+    from triton.runtime.interpreter import InterpretedFunction
+
+    from sglang.kernels.ops.moe import ep_moe_kernels
+
+    gateup = torch.tensor(
+        [
+            [8, -8, 9, -9],
+            [0.5, 6, -7, 2],
+            [12, -0.5, -3, 10],
+            [-16, 16, 8, -8],
+            [2, 10, 6, -6],
+            [7, -7, -12, 12],
+        ],
+        dtype=torch.bfloat16,
+    )
+    if masked:
+        gateup = gateup.reshape(2, 3, 4)
+    hidden = torch.zeros((*gateup.shape[:-1], 2), dtype=torch.bfloat16)
+    quant = deep_gemm.DeepGemmMoeQuantInfo(
+        w13_weight=torch.empty(2, 4, 2, dtype=torch.bfloat16),
+        w2_weight=torch.eye(2, dtype=torch.bfloat16).repeat(2, 1, 1),
+    )
+    counts = torch.tensor([2, 1], dtype=torch.int32)
+    payload = deep_gemm.DeepGemmRunnerInput(
+        hidden,
+        None,
+        masked,
+        masked_m=counts,
+        expected_m=2,
+        m_indices=torch.zeros(6, dtype=torch.int32),
+    )
+    core = deep_gemm.DeepGemmRunnerCore.__new__(deep_gemm.DeepGemmRunnerCore)
+    core.config = MoeRunnerConfig(gemm1_clamp_limit=limit)
+
+    def gemm(inputs, weights, output, *args):
+        if weights is quant.w13_weight:
+            output.copy_(gateup)
+        elif masked:
+            output.fill_(99)
+            for expert, count in enumerate(counts.tolist()):
+                output[expert, :count].copy_(inputs[expert, :count])
+        else:
+            output.copy_(inputs)
+
+    def plain_silu(inputs, output):
+        gate, up = inputs.float().chunk(2, dim=-1)
+        output.copy_(torch.nn.functional.silu(gate) * up)
+
+    with (
+        patch.object(
+            deep_gemm_wrapper, "grouped_gemm_nt_bf16_contig", side_effect=gemm
+        ),
+        patch.object(
+            deep_gemm_wrapper, "grouped_gemm_nt_bf16_masked", side_effect=gemm
+        ),
+        patch.object(deep_gemm, "dispose_tensor"),
+        patch.object(deep_gemm, "_legacy_silu_and_mul", plain_silu),
+        patch.object(deep_gemm, "_is_musa", False),
+        patch.object(deep_gemm, "use_symmetric_memory", return_value=nullcontext()),
+        patch.object(deep_gemm, "is_allocation_symmetric", return_value=False),
+        patch.object(
+            deep_gemm, "get_parallel", return_value=SimpleNamespace(tp_group=None)
+        ),
+        patch.object(
+            ep_moe_kernels,
+            "_silu_and_mul_kernel",
+            InterpretedFunction(ep_moe_kernels._silu_and_mul_kernel.fn),
+        ),
+    ):
+        result = core.run(
+            payload,
+            quant,
+            {
+                "all_tokens": 6,
+                "hidden_states_device": "cpu",
+                "hidden_states_shape": (6, 2),
+            },
+        ).hidden_states
+    gate, up = gateup.float().chunk(2, dim=-1)
+    gate = torch.nn.functional.silu(gate)
+    if limit is not None:
+        gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
+    expected = (gate * up).to(torch.bfloat16)
+    if masked:
+        for expert, count in enumerate(counts.tolist()):
+            torch.testing.assert_close(result[expert, :count], expected[expert, :count])
+            assert (result[expert, count:] == 99).all()
+    else:
+        torch.testing.assert_close(result, expected)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

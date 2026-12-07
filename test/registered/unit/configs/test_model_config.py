@@ -17,7 +17,11 @@ from transformers import (
 )
 
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig, BailingMoeV3VLConfig
-from sglang.srt.configs.hybrid_arch import hybrid_kda_config, hybrid_lightning_config
+from sglang.srt.configs.hybrid_arch import (
+    hybrid_kda_config,
+    hybrid_lightning_config,
+    mambaish_config,
+)
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
@@ -172,11 +176,15 @@ class TestDraftModelConfig(CustomTestCase):
                 config.speculative_algorithm = "DSPARK"
                 config.is_draft_quantization_explicit = False
                 config.quantization = "fp8"
-                text_config = SimpleNamespace(
+                text_config = BailingHybridConfig(
                     architectures=["BailingMoeV3ForCausalLM"],
                     num_attention_heads=64,
+                    num_hidden_layers=42,
+                    layer_group_size=6,
+                    short_conv_kernel_size=4,
                     quantization_config=None,
                 )
+                target_before = text_config.to_dict()
                 config.hf_config = SimpleNamespace(
                     architectures=["BailingMoeV3VLForConditionalGeneration"],
                     text_config=text_config,
@@ -186,6 +194,7 @@ class TestDraftModelConfig(CustomTestCase):
                     dspark_config={
                         "architectures": [draft_arch],
                         "attention_type": "mla",
+                        "num_hidden_layers": 2,
                     },
                 )
                 config.hf_text_config = text_config
@@ -196,7 +205,7 @@ class TestDraftModelConfig(CustomTestCase):
                 self.assertEqual(config.hf_config.architectures, [draft_arch])
                 self.assertEqual(config.hf_config.attention_type, 1)
                 self.assertEqual(config.hf_config.full_attention_type, "mla")
-                self.assertFalse(hasattr(text_config, "attention_type"))
+                self.assertEqual(text_config.to_dict(), target_before)
                 if keeps_target_quantization:
                     self.assertEqual(config.quantization, "fp8")
                     self.assertEqual(
@@ -205,6 +214,10 @@ class TestDraftModelConfig(CustomTestCase):
                 else:
                     self.assertIsNone(config.quantization)
                     self.assertIsNone(config.hf_config.quantization_config)
+                    self.assertEqual(config.hf_config.full_attention_layer_ids, [0, 1])
+                    self.assertEqual(config.hf_config.linear_layer_ids, [])
+                    self.assertFalse(config.hf_config.use_kda)
+                    self.assertIsNone(mambaish_config(config))
 
 
 class TestExternalModelConfig(CustomTestCase):

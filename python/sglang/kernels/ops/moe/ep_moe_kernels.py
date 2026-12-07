@@ -1141,6 +1141,7 @@ def _silu_and_mul_kernel(
     size_n,
     BLOCK_N: tl.constexpr,
     NUM_STAGE: tl.constexpr,
+    GEMM1_CLAMP_LIMIT: tl.constexpr,
 ):
     expert_id = tl.program_id(2)
     token_id = tl.program_id(1)
@@ -1173,6 +1174,9 @@ def _silu_and_mul_kernel(
             other=0.0,
         ).to(tl.float32)
         gate = gate / (1 + tl.exp(-gate))
+        if GEMM1_CLAMP_LIMIT is not None:
+            gate = tl.minimum(gate, GEMM1_CLAMP_LIMIT)
+            up = tl.clamp(up, -GEMM1_CLAMP_LIMIT, GEMM1_CLAMP_LIMIT)
         gate_up = up * gate
         # Compute SiLU in fp32 for better precision, then cast back to the
         # input dtype.
@@ -1188,6 +1192,7 @@ def silu_and_mul_masked_fwd(
     input: torch.Tensor,
     output: torch.Tensor,
     masked_m: torch.Tensor,
+    gemm1_clamp_limit: Optional[float] = None,
 ):
     """
     input shape [expert_num, token_num_padded, hidden_dim], dtype bf16
@@ -1232,6 +1237,7 @@ def silu_and_mul_masked_fwd(
         size_n,
         BLOCK_N=BLOCK_N,
         NUM_STAGE=NUM_STAGES,
+        GEMM1_CLAMP_LIMIT=gemm1_clamp_limit,
         num_warps=num_warps,
     )
     return output
