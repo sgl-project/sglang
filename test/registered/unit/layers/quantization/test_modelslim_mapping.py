@@ -3,6 +3,7 @@
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -147,6 +148,52 @@ class TestModelSlimMapping(CustomTestCase):
             config.get_linear_scheme(
                 SimpleNamespace(output_sizes=[8, 4]), parent + "index_qkv_proj"
             )
+
+    def test_qwen_vision_receives_mapped_copy_only_for_opt_in_configs(self):
+        """Vision-capable configs use vision names without changing the language config."""
+        from sglang.srt.configs.qwen3_vl import Qwen3VLConfig
+        from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
+        from sglang.srt.models import qwen3_vl
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        class VisionOptInConfig(W8A8Int8Config):
+            def quantizes_vision_encoder(self) -> bool:
+                return True
+
+            def apply_weight_name_mapper(self, mapper):
+                self.quant_description = mapper.apply_dict(self.quant_description)
+
+        config = Qwen3VLConfig(vision_config={"deepstack_visual_indexes": []})
+        config.encoder_only = True
+        config.rope_scaling = {}
+        config.vocab_size = config.text_config.vocab_size
+        checkpoint_name = "model.visual.blocks.0.attn.qkv.weight"
+        runtime_name = "visual.blocks.0.attn.qkv_proj.weight"
+        description = {checkpoint_name: "W8A8"}
+
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(pp_group=None),
+            patch.object(
+                qwen3_vl, "Qwen3VLMoeVisionModel", return_value=torch.nn.Identity()
+            ) as vision,
+        ):
+            qwen3_vl.Qwen3VLForConditionalGeneration(config, W8A8Int8Config({}))
+            self.assertIsNone(vision.call_args.kwargs["quant_config"])
+
+            for quant_config in (
+                VisionOptInConfig(dict(description)),
+                ModelSlimConfig(dict(description)),
+            ):
+                with self.subTest(config_type=type(quant_config).__name__):
+                    qwen3_vl.Qwen3VLForConditionalGeneration(config, quant_config)
+                    vision_config = vision.call_args.kwargs["quant_config"]
+                    self.assertIsInstance(vision_config, type(quant_config))
+                    self.assertIsNot(vision_config, quant_config)
+                    self.assertEqual(
+                        vision_config.quant_description[runtime_name], "W8A8"
+                    )
+                    self.assertEqual(quant_config.quant_description, description)
 
 
 if __name__ == "__main__":

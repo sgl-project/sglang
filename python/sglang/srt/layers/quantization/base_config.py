@@ -312,6 +312,10 @@ class QuantizationConfig(ABC):
         """
         raise NotImplementedError()
 
+    def quantizes_vision_encoder(self) -> bool:
+        """Whether this method also quantizes a multimodal model's vision encoder."""
+        return False
+
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):  # noqa: B027
         """
         Interface for models to update module names referenced in
