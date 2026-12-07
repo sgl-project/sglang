@@ -224,6 +224,19 @@ class TestStopStrSkipsReasoning(unittest.TestCase):
         _step(req, [THINK_END_ID, 70])
         self.assertTrue(req.check_match_stop_str_prefix())
 
+    def test_stop_applies_when_reasoning_end_untracked(self):
+        # No think_end_ids (e.g. no reasoning parser): the scheduler skips
+        # update_reasoning_tokens, so the reasoning end is never seen and stop
+        # strings must still apply.
+        req = self._req()
+        for tok in [10, STOP_ID, 11]:
+            req.output_ids.append(tok)
+            req.update_finish_state(1)
+            if req.finished():
+                break
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_reason.matched, "STOP")
+
 
 if __name__ == "__main__":
     unittest.main()
