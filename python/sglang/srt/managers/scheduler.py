@@ -3347,6 +3347,7 @@ class Scheduler(
                 tp_group=self.dp_tp_cpu_group,
                 tree_cache=self.tree_cache,
                 request_retirer=self.request_retirer,
+                kv_cache_scale_fingerprint=self.tp_worker.model_runner.kv_cache_scale_fingerprint,
             )
 
     def maybe_init_hbm_lender(self) -> None:

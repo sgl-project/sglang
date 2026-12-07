@@ -71,6 +71,8 @@ class DecodeKVCacheOffloadManager:
         tp_group: torch.distributed.ProcessGroup,
         tree_cache: BasePrefixCache,
         request_retirer: RequestRetirer,
+        *,
+        kv_cache_scale_fingerprint: Optional[str] = None,
     ) -> None:
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -113,6 +115,7 @@ class DecodeKVCacheOffloadManager:
                 token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
                 page_size=self.page_size,
                 tp_cache_group=tp_group,
+                kv_cache_scale_fingerprint=kv_cache_scale_fingerprint,
             )
             stack = build_unified_host_stack(
                 storage=self.token_to_kv_pool_allocator.storage,
@@ -138,6 +141,7 @@ class DecodeKVCacheOffloadManager:
                 page_size=self.page_size,
                 tp_group=tp_group,
                 io_backend=get_memory().hicache_io_backend,
+                kv_cache_scale_fingerprint=kv_cache_scale_fingerprint,
                 load_cache_event=threading.Event(),
                 storage_backend=get_memory().hicache_storage_backend,
                 model_name=get_serving().served_model_name,

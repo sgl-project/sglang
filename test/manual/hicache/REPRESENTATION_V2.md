@@ -1,15 +1,20 @@
 # HiCache representation identity v2 (experimental)
 
-Base commit: `17a58cd1086bd4e2fbbf4835d888560556333133`.
+PR synchronization base: `8c64c435cdcc5aba98bf384ae1a36c8ddb31eb67`.
+The original experiment used `17a58cd1086bd4e2fbbf4835d888560556333133`.
 The original user prototype is preserved at commit `201f271ce1`.
 
 ## Behavior
 
 The shared HiCache model namespace gains a `crep-v2-<128-bit digest>` tag:
 
-- Ordinary `fp8_e4m3` with HiCache: collect the model's resolved per-layer K/V
+- Ordinary `fp8_e4m3` with HiCache or decode KV offload: collect the model's resolved per-layer K/V
   calibration, after scale loading and tensor conversion. Both the device-scalar
   and host-float representations are encoded; no file names are used.
+- Decode-only offload does not require `enable_hierarchical_cache`. The scheduler
+  passes the target runner's calibration to both the unified-window host stack
+  and the direct MHA/MLA controller, so offload writers and compatible prefill
+  readers compose the same namespace. A draft worker's identity is not used.
 - Native `MambaPoolHost` checkpoints: collect the actual temporal, convolution,
   and extra checkpoint buffer dtypes, shapes per slot, strides, page span, pool
   role, and global target layer IDs. No checkpoint values or device addresses
@@ -48,7 +53,7 @@ static numerical configuration; they do not replace dynamic scale payloads.
 Use a clean checkout of the base commit, not an arbitrary installed SGLang tag:
 
 ```bash
-git checkout --detach 17a58cd1086bd4e2fbbf4835d888560556333133
+git checkout --detach 8c64c435cdcc5aba98bf384ae1a36c8ddb31eb67
 git switch -c experiment/hicache-representation-v2
 git apply --check /path/to/hicache-representation-v2.patch
 git apply /path/to/hicache-representation-v2.patch
@@ -59,6 +64,7 @@ export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
 python -c 'import sglang.srt.managers.cache_controller as c; print(c.__file__)'
 python test/manual/hicache/test_representation_v2_portable.py
 python -m pytest test/registered/unit/mem_cache/test_hicache_storage_format_tag.py -v
+python -m pytest test/registered/unit/disaggregation/test_decode_offload_storage_identity.py -v
 python -m sglang.launch_server --help
 ```
 
