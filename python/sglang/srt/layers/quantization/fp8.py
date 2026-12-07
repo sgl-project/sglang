@@ -1853,12 +1853,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             and self.block_quant
             and not self.is_fp4_expert
         )
-        # Dense FP8 survives on pre-Ada GPUs through the weight-only Marlin
-        # fallback, and the Marlin MoE runners keep the experts in Marlin tiles
-        # too (W8A16 through lora_marlin, W4A16 for FP4 experts). Every other
-        # runner quantizes the activations as well and reduces with an FP8
-        # ``tl.dot`` that cannot be compiled without native FP8 tensor cores, so
-        # it only fails later, after weight loading and CUDA-graph capture.
+        # Dense FP8 and the Marlin MoE runners (W8A16 through lora_marlin, W4A16
+        # for FP4 experts) keep working on pre-Ada GPUs. Every other runner
+        # quantizes the activations and reduces with an FP8 ``tl.dot`` that
+        # cannot be compiled without native FP8 tensor cores, so it would only
+        # fail later, after weight loading and CUDA-graph capture.
         marlin_w8a16 = self.use_marlin
         marlin_w4a16 = self.is_fp4_expert and (
             self._configured_runner_backend.is_marlin()

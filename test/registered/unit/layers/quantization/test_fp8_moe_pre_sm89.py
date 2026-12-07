@@ -32,12 +32,17 @@ def _runner_backend(*, lora_marlin: bool, marlin: bool) -> mock.MagicMock:
     return backend
 
 
+def _plain_backend() -> mock.MagicMock:
+    return _runner_backend(lora_marlin=False, marlin=False)
+
+
 class TestFp8MoEPreSm89Guard(CustomTestCase):
     def test_rejects_pre_ada_cuda_device(self):
         with (
             patch.object(fp8, "_is_cuda", True),
             patch.object(fp8, "cutlass_fp8_supported", return_value=False),
             patch.object(fp8, "get_device_capability", return_value=(8, 0)),
+            patch.object(fp8, "get_moe_runner_backend", return_value=_plain_backend()),
         ):
             with self.assertRaises(ValueError) as ctx:
                 Fp8MoEMethod(_block_fp8_config())
@@ -51,11 +56,15 @@ class TestFp8MoEPreSm89Guard(CustomTestCase):
         with (
             patch.object(fp8, "_is_cuda", True),
             patch.object(fp8, "cutlass_fp8_supported", return_value=True),
+            patch.object(fp8, "get_moe_runner_backend", return_value=_plain_backend()),
         ):
             Fp8MoEMethod(_block_fp8_config())
 
     def test_leaves_non_cuda_devices_alone(self):
-        with patch.object(fp8, "_is_cuda", False):
+        with (
+            patch.object(fp8, "_is_cuda", False),
+            patch.object(fp8, "get_moe_runner_backend", return_value=_plain_backend()),
+        ):
             Fp8MoEMethod(_block_fp8_config())
 
     def test_accepts_marlin_w8a16_lora_experts(self):
