@@ -225,8 +225,17 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
-        self._hosts_draft = get_parallel().pp_group.is_last_rank
+        pp = get_parallel().pp_group
+        if pp.world_size > 1 and "LingV3ForCausalLMDSparkMLA" in (
+            self.model_runner.spec_aux_config.draft_model_config.hf_config.architectures
+        ):
+            raise ValueError(
+                "Native Ling DSpark requires --pp-size 1; "
+                "target hidden-state captures are not relayed across pipeline stages."
+            )
+        self._hosts_draft = pp.is_last_rank
         if not self._hosts_draft:
+            self._publish_draft_weight_update_restriction()
             return
 
         self._draft_is_moe = draft_uses_compressed_kv_attention()
@@ -639,6 +648,24 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self._is_pd_prefill and not self._draft_is_moe:
             with draft_model_scope():
                 self.draft_model.prune_to_ctx_kv_injection()
+        self._publish_draft_weight_update_restriction()
+
+    def _publish_draft_weight_update_restriction(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+
+        pp = get_parallel().pp_group
+        if pp.world_size == 1:
+            return
+        error = (
+            _unsupported_derived_weight_cache_error(self.draft_model)
+            if self._hosts_draft
+            else None
+        )
+        error = pp.broadcast_object(error, src=pp.world_size - 1)
+        if error is not None:
+            self.model_runner.model._derived_weight_cache_error = error
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)

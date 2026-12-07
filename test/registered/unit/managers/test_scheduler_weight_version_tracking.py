@@ -342,6 +342,61 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         return manager
 
 
+class TestPipelineDraftWeightRestriction(_WeightUpdaterManagerTestBase):
+    def test_first_stage_rejects_disk_update_before_loading_or_version_change(self):
+        from sglang.srt.speculative.dspark_components import (
+            dspark_worker_v2 as worker_module,
+        )
+
+        reason = "Draft derived weights require restart"
+        draft = nn.Module()
+        draft.cache = nn.Module()
+        draft.cache._derived_weight_cache_error = reason
+        last = worker_module.DSparkWorkerV2.__new__(worker_module.DSparkWorkerV2)
+        last._hosts_draft = True
+        last.draft_model = draft
+        last.model_runner = SimpleNamespace(model=nn.Module())
+        broadcast = Mock(side_effect=lambda error, src: error)
+        with get_parallel().override(
+            pp_group=SimpleNamespace(world_size=2, broadcast_object=broadcast)
+        ):
+            last._publish_draft_weight_update_restriction()
+        broadcast.assert_called_once_with(reason, src=1)
+
+        target = _runner()
+        target.model = target.weight_updater.get_model()
+        target.spec_aux_config = SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["DSparkDraftModel"])
+            )
+        )
+        receiver = Mock(return_value=reason)
+        pp = SimpleNamespace(
+            world_size=2, is_last_rank=False, broadcast_object=receiver
+        )
+        with (
+            get_parallel().override(pp_group=pp),
+            patch.object(
+                worker_module, "get_schedule", return_value=SimpleNamespace(page_size=1)
+            ),
+        ):
+            first = worker_module.DSparkWorkerV2(
+                SimpleNamespace(),
+                0,
+                0,
+                SimpleNamespace(model_runner=target, device="cpu"),
+            )
+        receiver.assert_called_once_with(None, src=1)
+        self.assertEqual(first.weight_update_runners(), [])
+        manager = self._manager(target, session=False)
+        manager.draft_worker = first
+        result = manager.update_weights_from_disk(_request())
+        self.assertFalse(result.success)
+        self.assertEqual(result.message, reason)
+        target.weight_updater.update_weights_from_disk.assert_not_called()
+        self.assertEqual(self.recorded, [])
+
+
 class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
     def test_successful_update_records_the_version(self):
         """A refit that reports success advances the scheduler-side version."""

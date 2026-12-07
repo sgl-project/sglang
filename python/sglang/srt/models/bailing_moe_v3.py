@@ -92,6 +92,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -2222,6 +2223,9 @@ class BailingMoeV3ForCausalLM(nn.Module):
         kv_cache_device,
         create_chunked_prefix_cache_kv_indices_fn,
     ):
+        backend = get_attn_backend()
+        backend = getattr(backend, "full_attn_backend", backend)
+        backend = getattr(backend, "prefill_backend", backend)
         return prepare_decode_context_parallel_metadata(
             seq_lens=seq_lens,
             extend_prefix_lens=extend_prefix_lens,
@@ -2234,6 +2238,7 @@ class BailingMoeV3ForCausalLM(nn.Module):
             kv_cache_dtype=kv_cache_dtype,
             kv_cache_device=kv_cache_device,
             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
+            allocate_kv_buffer=getattr(backend, "fa_impl_ver", None) != 3,
         )
 
     def __init__(

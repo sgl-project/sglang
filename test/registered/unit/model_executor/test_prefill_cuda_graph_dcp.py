@@ -10,6 +10,7 @@ so prefix hits replay too.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -113,7 +114,145 @@ class TestDcpReplayMetadata(unittest.TestCase):
         self.assertIs(static.attn_dcp_metadata, planned[0])
 
 
+class TestKdaReplayReductionRoute(unittest.TestCase):
+    def test_short_extend_does_not_cross_the_captured_reduction_route(self):
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+        from sglang.srt.layers.attention.linear.kda_flashinfer_prefill_graph import (
+            FlashInferKDAPrefillGraph,
+        )
+
+        backend = KDAAttnBackend.__new__(KDAAttnBackend)
+        backend.device = "cuda"
+        backend.kernel_dispatcher = SimpleNamespace(
+            extend_kernel=SimpleNamespace(prefill_graph_wrapper_cls=object)
+        )
+        backend.state_pool = SimpleNamespace(
+            mamba_cache=SimpleNamespace(
+                temporal=SimpleNamespace(shape=(1, 16, 128, 128))
+            )
+        )
+        runner = _runner(dcp_active=False)
+        runner._backend_prefill_graph_replay_matches_eager = (
+            backend.prefill_graph_replay_matches_eager
+        )
+        with patch(
+            "torch.cuda.get_device_properties",
+            return_value=SimpleNamespace(multi_processor_count=148),
+        ) as properties:
+            for tokens, batch_size, bucket, admitted in (
+                (2, 1, 8, False),
+                (5, 1, 8, True),
+                (23, 1, 24, True),
+                (2, 1, 2, True),
+                (4, 4, 8, False),
+            ):
+                with self.subTest(tokens=tokens, bucket=bucket, batch_size=batch_size):
+                    runner.capture_num_tokens = [bucket]
+                    decision = runner.can_replay_locally(
+                        batch_size=batch_size,
+                        num_tokens=tokens,
+                        input_embeds=None,
+                        replace_embeds=None,
+                        prefix_lens=[8] * batch_size,
+                        is_target_verify=False,
+                        capture_hidden_mode=None,
+                        return_logprob=False,
+                    )
+                    self.assertEqual(decision, admitted)
+                    graph = FlashInferKDAPrefillGraph(
+                        wrapper_cls=object,
+                        num_tokens=bucket,
+                        max_seqs=min(bucket, 4),
+                        num_heads=16,
+                        track=False,
+                        device="cpu",
+                    )
+                    eager_rows = max(batch_size, min(tokens, 5))
+                    if admitted:
+                        self.assertEqual(eager_rows >= 5, graph.route_seqs >= 5)
+                    if tokens == 2 and bucket == 8:
+                        self.assertEqual((eager_rows, graph.route_seqs), (2, 5))
+            # The backend's boundary is cached; the other calls construct graph plans.
+            self.assertEqual(properties.call_count, 6)
+
+
 class TestDcpExtendGatherBreak(unittest.TestCase):
+    def test_bailing_fa3_allocates_latent_kv_only_when_absorbed_mla_gathers(self):
+        from sglang.srt.layers.dcp import planner
+        from sglang.srt.models import bailing_moe_v3
+        from sglang.srt.models.deepseek_common.attention_forward_methods import (
+            forward_mla,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        class Kernel:
+            def __getitem__(self, grid):
+                return lambda *args: None
+
+        backend = SimpleNamespace(
+            fa_impl_ver=3,
+            runner_ids=SimpleNamespace(translate_dcp_read_ids=lambda ids: ids),
+        )
+        pool = SimpleNamespace(
+            dtype=torch.float32,
+            get_kv_buffer_shape=lambda: (torch.Size([64, 1, 6]), None),
+        )
+        model = bailing_moe_v3.BailingMoeV3ForCausalLM.__new__(
+            bailing_moe_v3.BailingMoeV3ForCausalLM
+        )
+        with (
+            get_parallel().override(
+                dcp_enabled=True,
+                attn_dcp_size=2,
+                attn_dcp_rank=0,
+                dcp_size=2,
+                dcp_rank=0,
+            ),
+            patch.object(
+                planner, "get_device", return_value=SimpleNamespace(device="cpu")
+            ),
+            patch.object(planner, "get_attn_backend", return_value=backend),
+            patch.object(bailing_moe_v3, "get_attn_backend", return_value=backend),
+            patch.object(planner, "create_dcp_kv_indices", Kernel()),
+        ):
+            for prefix in (0, 2):
+                with self.subTest(prefix=prefix):
+                    batch = _batch(5, [prefix])
+                    batch.attn_dcp_metadata = (
+                        model.prepare_context_parallel_metadata_for_dcp(
+                            batch.seq_lens,
+                            torch.tensor([prefix]),
+                            [prefix],
+                            torch.tensor([5 - prefix]),
+                            batch.req_pool_indices,
+                            torch.zeros((1, 8), dtype=torch.int64),
+                            5,
+                            torch.Size([64, 1, 6]),
+                            pool.dtype,
+                            "cpu",
+                            Kernel(),
+                        )
+                    )
+                    self.assertIsNone(batch.attn_dcp_metadata.dcp_kv_buffer)
+                    with patch.object(
+                        forward_mla, "all_gather_kv_cache_for_mla_extend"
+                    ) as gather:
+                        forward_mla.bcg_dcp_extend_kv_gather(
+                            pool,
+                            None,
+                            batch,
+                            KV_LORA_RANK,
+                            torch.ones(5 - prefix, 1, 4),
+                            torch.ones(5 - prefix, 1, 2),
+                        )
+                    buffer = batch.attn_dcp_metadata.dcp_kv_buffer
+                    self.assertEqual(buffer.shape, (5, 1, 6))
+                    if prefix:
+                        self.assertIs(gather.call_args.args[5], buffer)
+                    else:
+                        torch.testing.assert_close(buffer, torch.ones_like(buffer))
+                        gather.assert_not_called()
+
     def test_gather_writes_the_forward_context_batch(self):
         from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
             bcg_dcp_extend_kv_gather,

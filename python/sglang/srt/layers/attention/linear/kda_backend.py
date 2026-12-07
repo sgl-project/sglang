@@ -1,4 +1,5 @@
 import importlib.util
+from functools import cached_property
 from typing import Optional, Tuple, Union
 
 import torch
@@ -688,6 +689,30 @@ class KDAAttnBackend(MambaAttnBackendBase):
             metadata.fused_accept_state_indices,
             metadata.fused_accept_num_accepted,
         )
+
+    @cached_property
+    def _prefill_graph_min_engine_seqs(self):
+        from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
+            flashinfer_kda_min_engine_seqs,
+        )
+
+        if (
+            getattr(
+                self.kernel_dispatcher.extend_kernel, "prefill_graph_wrapper_cls", None
+            )
+            is None
+        ):
+            return None
+        return flashinfer_kda_min_engine_seqs(
+            self.state_pool.mamba_cache.temporal.shape[-3], self.device
+        )
+
+    def prefill_graph_replay_matches_eager(self, batch_size, num_tokens, bucket_tokens):
+        boundary = self._prefill_graph_min_engine_seqs
+        if boundary is None or num_tokens == 0:
+            return True
+        # One token per sequence uses Triton eagerly; otherwise match FlashInfer's reduction.
+        return num_tokens > batch_size and not (num_tokens < boundary <= bucket_tokens)
 
     def supports_prefill_graph_extend(self) -> bool:
         return (

@@ -323,6 +323,41 @@ _SINGLE_GROUP = DraftParallelSpec(tp_execution=DraftTPExecution.SINGLE_GROUP)
 
 
 class TestDSparkDPDraftContracts(CustomTestCase):
+    def test_native_draft_rejects_pp2_on_every_stage(self):
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        runner = SimpleNamespace(
+            spec_aux_config=SimpleNamespace(
+                draft_model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(
+                        architectures=["LingV3ForCausalLMDSparkMLA"],
+                        target_layer_ids=[1, 11, 23, 29, 35],
+                    )
+                )
+            )
+        )
+        for last in (False, True):
+            with (
+                self.subTest(last=last),
+                get_parallel().override(
+                    pp_group=SimpleNamespace(world_size=2, is_last_rank=last)
+                ),
+                patch(
+                    f"{MODULE}.get_schedule", return_value=SimpleNamespace(page_size=1)
+                ),
+                self.assertRaisesRegex(
+                    ValueError, "Native Ling DSpark requires --pp-size 1"
+                ),
+            ):
+                DSparkWorkerV2(
+                    SimpleNamespace(),
+                    0,
+                    0,
+                    SimpleNamespace(model_runner=runner, device="cpu"),
+                )
+
     def test_draft_dp_sync_requires_attention_dp(self):
         """Gathered-buffer layouts without attention DP keep unsynced drafts."""
         with patch(

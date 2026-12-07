@@ -57,6 +57,7 @@ def _bailing_moe_v3_vl_nextn_overrides(server_args: Any, hf_config: Any) -> dict
     cfg = resolving_view(server_args)
     if (
         cfg.speculative_algorithm not in ("NEXTN", "EAGLE")
+        or cfg.speculative_draft_model_path not in (None, cfg.model_path)
         or cfg.speculative_draft_attention_backend is not None
         or cfg.page_size is not None
         or not get_platform().is_sm100

@@ -138,6 +138,7 @@ def _batch(extend_lens, prefix_lens, track=None):
     return batch
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestKDAPrefillGraph(CustomTestCase):
     prefill_backend = LinearAttnKernelBackend.TRITON
 
@@ -253,8 +254,20 @@ class TestKDAPrefillGraph(CustomTestCase):
             self.b[:, :total],
         )
 
-        self._fill(meta, batch)
-        graph.replay()
+        if self.backend.prefill_graph_replay_matches_eager(
+            len(lens), total, meta.num_tokens
+        ):
+            self._fill(meta, batch)
+            graph.replay()
+        else:
+            self.backend.init_forward_metadata(batch)
+            out = self.backend.forward_extend(
+                self.layer,
+                batch,
+                self.mixed[:total],
+                self._gate(total),
+                self.b[:, :total],
+            )
         torch.cuda.synchronize()
 
         different_kernel_schedule = (
@@ -350,6 +363,25 @@ class TestKDAPrefillGraph(CustomTestCase):
 
 class TestFlashInferKDAPrefillGraph(TestKDAPrefillGraph):
     prefill_backend = LinearAttnKernelBackend.FLASHINFER
+
+    def test_two_token_extend_uses_eager_output_and_recurrent_state(self):
+        with (
+            patch(f"{__name__}.HEADS", 16),
+            patch(f"{__name__}.DIM", 3 * 16 * HEAD_DIM),
+        ):
+            self.setUp()
+            meta, graph, out = self._capture(track=False, num_tokens=8, max_seqs=4)
+            self.assertFalse(self.backend.prefill_graph_replay_matches_eager(1, 2, 8))
+            self._check_replay(
+                meta,
+                graph,
+                out,
+                lens=[2],
+                prefixes=[448],
+                track=None,
+                seed=425,
+                bitwise=True,
+            )
 
     def test_padded_plan_matches_eager_at_route_boundary(self):
         with (
