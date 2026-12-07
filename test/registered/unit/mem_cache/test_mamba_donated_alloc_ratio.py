@@ -616,6 +616,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                     layers=[0, 1, 2, 3],
                     mamba_cache_per_req=4 << 20,
                     replayssm_ring_bytes_per_req=lambda record_len: 0,
+                    is_mamba2_ssd=False,
                 )
             ),
             extra_mamba_cache_bytes_per_req=extra_bytes,
