@@ -143,6 +143,16 @@ def test_server_warmup_uses_synthetic_media_not_custom_resolutions(variant):
 @pytest.mark.parametrize("avatar", [False, True])
 def test_synthetic_warmup_request_is_admitted_like_a_request(avatar):
     task = ModelTaskType.S2V if avatar else ModelTaskType.V2V
+    from sglang.multimodal_gen.runtime.server_warmup import (
+        should_run_synthetic_server_warmup,
+    )
+
+    args = SimpleNamespace(
+        pipeline_config=ViduS3PipelineConfig(task_type=task), warmup_mode="server"
+    )
+    assert should_run_synthetic_server_warmup(args)
+    args.warmup_mode = "off"
+    assert not should_run_synthetic_server_warmup(args)
     params = ViduS3SamplingParams(task_type=task)
     req = SimpleNamespace(extra={}, prompt=None)
     params.prepare_synthetic_warmup_request_for_queue(req, None)

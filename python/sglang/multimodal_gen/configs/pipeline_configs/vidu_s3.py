@@ -50,6 +50,10 @@ class ViduS3PipelineConfig(PipelineConfig):
     # The Mini Editing backbone captures each window step on its second sighting.
     bcg_captures_on_repeat = True
 
+    @property
+    def supports_realtime_variant(self) -> bool:
+        return self.task_type == ModelTaskType.S2V
+
     def validate_server_args(self, server_args):
         variant = server_args.model_variant
         if variant not in ("avatar-mini", "avatar-pro", "editing-mini", "editing-pro"):

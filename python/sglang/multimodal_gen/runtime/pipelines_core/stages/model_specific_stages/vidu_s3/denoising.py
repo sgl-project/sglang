@@ -87,6 +87,8 @@ class ViduS3BackboneStage(PipelineStage):
         return batch
 
     def forward(self, batch, server_args):
+        if isinstance(self.model, torch.nn.Module):
+            toggle_quality_fusions([self.model], batch.quality)
         if getattr(batch, "session", None) is not None and self.avatar:
             return self._forward_realtime(batch)
         extra = batch.extra
@@ -114,8 +116,6 @@ class ViduS3BackboneStage(PipelineStage):
         intervals = extra["caption_intervals"]
         last = None
         idx = 0
-        if isinstance(self.model, torch.nn.Module):
-            toggle_quality_fusions([self.model], batch.quality)
         with self.use_declared_component(
             component_name="transformer", module=self.model
         ):
@@ -218,6 +218,8 @@ class ViduS3RefineDecodeStage(PipelineStage):
 
         from .presentation import marked_video
 
+        if isinstance(self.model, torch.nn.Module):
+            toggle_quality_fusions([self.model], batch.quality)
         if getattr(batch, "session", None) is not None and self.avatar:
             return self._forward_realtime(batch, marked_video)
         extra = batch.extra
@@ -259,8 +261,6 @@ class ViduS3RefineDecodeStage(PipelineStage):
             remaining -= run.size(2)
 
         start = 0
-        if isinstance(self.model, torch.nn.Module):
-            toggle_quality_fusions([self.model], batch.quality)
         with self.use_declared_component(
             component_name="transformer_2", module=self.model
         ):

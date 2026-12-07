@@ -247,9 +247,9 @@ The Mini backbone uses INT8 weights with grouped scales. Pro uses a W4A8 mixture
 
 Use the root model directory containing `model_index.json`. The variant selects the quantized backbone and the matching refiner. A fully offline snapshot also contains `local/text_encoder/`, `local/video_vae/Wan2.2_VAE.pth`, and, for Avatar, `local/wav2vec/`. Download these components following the [Vidu S3 model instructions](https://huggingface.co/GensPI/Vidu-S3). The Vidu and third-party checkpoint terms apply separately.
 
-For Avatar, pass the portrait to `--image-path` and the driving audio to `--audio-path`. Without `--num-frames`, Avatar renders the whole driving audio rounded down to a half-second. A two-second audio interval produces 49 video frames, including the initial portrait. For a 30-second soundtrack, use `--num-frames 721` and a prompt or timeline covering each half-second sample from 0 through 29.5 seconds. Ranges include their start and exclude their end. For example, a range ending at 1.75 seconds followed by one starting at 2 seconds covers both the 1.5- and 2-second samples. Choose at least one second and increase duration in half-second increments. You can pass a longer soundtrack and set the requested frame count to use its beginning. The loader reads the required audio prefix at 48 kHz and preserves the original interpolation grid when resampling. The CLI and server check the rounded sample count at 48 kHz. For a one-second Avatar request, a 96 kHz recording with 95,999 samples rounds to 48,000 and is accepted. With 95,998 samples it rounds to 47,999 and is too short. For Editing, pass the source to `--video-path` and optionally supply images in order with `--image-path first.png second.png`. Editing reads the source at 24 fps, taking the source frame at or before each output timestamp, and resizes it like the reference implementation. Omit `--num-frames` to edit the full input, or specify a frame count up to the number available at 24 fps. The default output follows the displayed orientation of the source and aligns the backbone dimensions to multiples of 16.
+For Avatar, pass the portrait to `--image-path` and the driving audio to `--audio-path`. Without `--num-frames`, Avatar renders the whole driving audio rounded down to a half-second. A two-second audio interval produces 49 video frames, including the initial portrait. For a 30-second soundtrack, use `--num-frames 721` and a prompt or timeline covering each half-second sample from 0 through 29.5 seconds. Ranges include their start and exclude their end. For example, a range ending at 1.75 seconds followed by one starting at 2 seconds covers both the 1.5- and 2-second samples. Choose at least one second and increase duration in half-second increments. You can pass a longer soundtrack and set the requested frame count to use its beginning. The loader reads the required audio prefix at 48 kHz and preserves the original interpolation grid when resampling. The CLI and server check the rounded sample count at 48 kHz. For a one-second Avatar request, a 96 kHz recording with 95,999 samples rounds to 48,000 and is accepted. With 95,998 samples it rounds to 47,999 and is too short. For Editing, pass the source to `--video-path` and optionally supply images in order with `--image-path first.png second.png`. Editing samples the source at 24 fps. The native default uses FFmpeg’s bicubic RGB-byte resize. With reference preprocessing enabled, Editing takes the source frame at or before each output timestamp and applies antialiased bilinear resizing in floating point. Omit `--num-frames` to edit the full input, or specify a frame count up to the number available at 24 fps. The default output follows the displayed orientation of the source and aligns the backbone dimensions to multiples of 16.
 
-Write the prompt in the six-section format of the official [Editing prompt-writing guide](https://github.com/shengshu-ai/Vidu-S3/blob/main/.agents/skills/s3-editing-prompt-writing/SKILL.md), labeling the source `<Video1>` and the references `<Image1>` and `<Image2>` in the order they are passed. Mini in particular follows that format: a one-sentence instruction such as "make the jacket green" can return the source almost unchanged.
+For an Editing prompt, label the source `<Video1>` and the references `<Image1>` and `<Image2>` in upload order. Describe what each reference supplies, which subject to change, and what motion, framing, and background to preserve. For example, “In <Video1>, give the moving object the striped surface shown in <Image1>. Keep its outline, speed, and trajectory. Preserve the background and the fixed camera.” The contributor observed that a short prompt could leave the source nearly unchanged on Mini. [Editing prompt and quality observations](https://github.com/mickqian/sglang/pull/18)
 
 Avatar selects the active prompt at body times 0, 0.5, 1.0 seconds, and so on. Segments include their start time and exclude their end time. A segment that falls entirely between two selection times is skipped. To change the prompt at exactly one second, pass this JSON as `--prompt` or read it from a file:
 
@@ -300,11 +300,11 @@ To test whether a prompt change affects only subsequent windows, repeat with the
 
 The video VAE defaults to BF16. Set `--vae-precision` to `bf16`, `fp16`, or `fp32` for both encoding and decoding. Set `--vae-decode-precision` to override decoding separately.
 
-With either a JSON request or a multipart upload, omit `num_frames` and `seconds` to edit the full source clip. To edit only the beginning, set `num_frames` or `seconds`. Avatar defaults to 49 frames (two seconds of driving audio plus the initial portrait).
+With either a JSON request or a multipart upload, omit `num_frames` and `seconds` to edit the full source clip. To edit only the beginning, set `num_frames` or `seconds`. For Avatar, omitting both fields renders the driving audio to the last whole half-second. Two seconds produce 49 frames including the portrait.
 
 All four variants include their own high-resolution refiner. Leave the optional SGLang postprocessing flags `--enable-frame-interpolation` and `--enable-upscaling` off for Vidu S3.
 
-Use eager execution for this recipe. Vidu S3 requires task media for warmup, and its rolling backbone and refiner stages have no validated Breakable CUDA Graph capture or replay path.
+The picker uses eager execution and sets `--warmup-mode off`. For synthetic server warmup, use `--warmup-mode server` and omit `--warmup-resolutions`. Editing prepares a two-second source video and reference image. Avatar prepares a portrait and two seconds of audio. Editing Mini also supports opt-in Breakable CUDA Graphs for its rolling backbone.
 
 The default recipe runs the text and audio encoders on the CPU. Multiple GPUs exchange video token shards across the replica. To stream transformer blocks from host memory, use `--layerwise-offload-components dit` and omit `--dit-cpu-offload`. Use `all` to stream the encoders and VAE as well. This moves conditioning to the GPU and can change the output at a fixed seed.
 
@@ -314,23 +314,58 @@ On four GPUs, Mini also supports `--tp-size 2 --sp-degree 2 --ulysses-degree 2` 
 
 For the low-latency H200 encoder placement reported by the contributor, pass `--encoder-parallel fold` on multiple GPUs and, for Avatar, `--component-residency audio_vae=resident audio_encoder=resident`. Compare this placement separately from the native CPU conditioning baseline.
 
-An Avatar server also streams over `ws://HOST:PORT/v1/realtime_video/generate`. Messages are msgpack maps. The first message starts the session with the portrait and caption; after that the client sends driving speech as 24 kHz mono little-endian int16 PCM. Every 0.5 s of audio becomes one chunk of 12 frames at 24 fps, and the first chunk adds the portrait frame. A `prompt` event replaces the caption from the next chunk, and `end` renders any partial audio and closes the session. Frames return as `frame_batch` messages; the client plays its own audio against them.
+An Avatar server also streams over `ws://HOST:PORT/v1/realtime_video/generate`. Messages are msgpack maps. The first message starts the session with the portrait and caption; after that the client sends driving speech as 24 kHz mono little-endian int16 PCM. Every 0.5 s of audio becomes one chunk of 12 frames at 24 fps, and the first chunk adds the portrait frame. A `prompt` event replaces the caption from the next chunk, and `end` renders any partial audio and closes the session. The client plays its own audio against the returned frames. A small batch arrives as one `frame_batch` message with a `payload` field. For a `frame_batch_header`, read the next binary WebSocket message as its payload.
 
 ```python Stream Avatar Mini
-import asyncio, msgspec, websockets
+import asyncio
+import os
+import subprocess
+from pathlib import Path
 
-async def stream(portrait: bytes, caption: str, pcm: bytes):
-    async with websockets.connect("ws://127.0.0.1:30000/v1/realtime_video/generate",
-                                  max_size=1 << 30) as ws:
-        await ws.send(msgspec.msgpack.encode({"type": "init", "prompt": caption,
-                                              "first_frame": portrait, "seed": 42,
-                                              "realtime_output_format": "raw"}))
-        for i in range(0, len(pcm), 24000):  # 0.5 s per message
-            await ws.send(msgspec.msgpack.encode({"type": "event", "kind": "audio",
-                                                  "payload": {"pcm": pcm[i:i + 24000]}}))
-        await ws.send(msgspec.msgpack.encode({"type": "event", "kind": "end"}))
-        async for message in ws:
-            ...  # frame_batch headers and RGB payloads, one chunk at a time
+import msgspec
+import websockets
+
+
+async def stream(assets):
+    pcm = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(assets / "avatar_example_audio.wav"),
+        "-t", "0.75", "-ac", "1", "-ar", "24000", "-f", "s16le", "-",
+    ])
+    pack = msgspec.msgpack.encode
+    async with websockets.connect(
+        "ws://127.0.0.1:30000/v1/realtime_video/generate", max_size=1 << 29
+    ) as ws:
+        await ws.send(pack({
+            "type": "init", "prompt": "The subject speaks.",
+            "first_frame": (assets / "avatar_example_image.png").read_bytes(),
+            "seed": 42, "realtime_output_format": "raw",
+        }))
+        for i in range(0, len(pcm), 24000):
+            await ws.send(pack({"type": "event", "kind": "audio",
+                                "payload": {"pcm": pcm[i:i + 24000]}}))
+        await ws.send(pack({"type": "event", "kind": "end"}))
+        expected_frames = 1 + 12 * ((len(pcm) + 23999) // 24000)
+        frames = 0
+        with open("avatar.rgb", "wb") as output:
+            async for message in ws:
+                info = msgspec.msgpack.decode(message)
+                if info["type"] == "error":
+                    raise RuntimeError(info)
+                if info["type"] not in ("frame_batch", "frame_batch_header"):
+                    continue
+                data = await ws.recv() if info["type"] == "frame_batch_header" else info["payload"]
+                width, height, count = info["width"], info["height"], info["num_frames"]
+                if len(data) != width * height * count * 3:
+                    raise ValueError("Incomplete RGB24 frame batch")
+                output.write(data)
+                frames += count
+                if frames == expected_frames:
+                    print(f"{frames} RGB24 frames, {width}x{height}, 24 fps, saved to avatar.rgb")
+                    return
+        raise RuntimeError(f"Stream ended after {frames} of {expected_frames} frames")
+
+
+asyncio.run(stream(Path(os.environ["ASSETS"])))
 ```
 
 Add `--async-output-save` to the serve command for streaming. The server keeps two chunks queued, and with this flag the output GPU converts each chunk to RGB24 bytes and sends it on a background thread while the next chunk runs. Without the flag, the GPUs wait about 40 ms per chunk for that transfer. On four H200s with FlashAttention 3, Avatar Mini at 768×1376 produced 2.60 chunks per second with the flag and 2.44 without it; real time needs 2.0. The frames were identical in both cases. With speech sent at its own pace, each chunk arrived 0.5–0.7 s after its audio and the delay did not grow. Streaming follows the reference live engine, which sees only the previous 0.5 s of speech per chunk, so its frames differ from an offline request on the same inputs.

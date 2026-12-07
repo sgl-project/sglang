@@ -2,6 +2,7 @@
 """Vidu S3 Avatar realtime contracts: adapter events, audio chunks, admission."""
 
 import asyncio
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -22,6 +23,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.generate_session 
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     get_realtime_model_adapter,
+    has_realtime_model_adapter,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.realtime import (
     VIDU_REALTIME_CHUNK_BYTES,
@@ -49,8 +51,17 @@ def _event(session, kind, payload=None):
 
 
 def test_adapter_events_become_half_second_chunks():
-    server_args = type("Args", (), {"pipeline_config": ViduS3PipelineConfig()})()
+    server_args = SimpleNamespace(
+        pipeline_config=ViduS3PipelineConfig(task_type=ModelTaskType.S2V)
+    )
+    assert has_realtime_model_adapter(server_args)
     assert get_realtime_model_adapter(server_args).max_inflight_chunks == 2
+    editing = SimpleNamespace(
+        pipeline_config=ViduS3PipelineConfig(task_type=ModelTaskType.V2V)
+    )
+    assert not has_realtime_model_adapter(editing)
+    with pytest.raises(ValueError, match="not supported"):
+        get_realtime_model_adapter(editing)
 
     session = _session()
     state = session.adapter_state
@@ -129,3 +140,27 @@ def test_pcm_chunks_satisfy_the_avatar_audio_admission():
     )
     with pytest.raises(ValueError, match="audio_path"):
         offline._validate_with_pipeline_config(config)
+
+
+@pytest.mark.parametrize("component", ["backbone", "refiner"])
+def test_realtime_restores_request_quality_before_running_chunk(component, monkeypatch):
+    from sglang.kernels.ops.diffusion.sites.vidu_s3_fused_site import VIDU_S3_FUSED_OPS
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3 import (
+        denoising,
+    )
+
+    model = torch.nn.Module()
+    VIDU_S3_FUSED_OPS.mark(model)
+    stage = (
+        denoising.ViduS3BackboneStage(model, avatar=True)
+        if component == "backbone"
+        else denoising.ViduS3RefineDecodeStage(model, None, avatar=True)
+    )
+    monkeypatch.setattr(
+        stage, "_forward_realtime", lambda *_: VIDU_S3_FUSED_OPS.is_enabled(model)
+    )
+    # Each new chunk must respect its request even after an offline or live
+    # request on the same worker mounted a different set of fusions.
+    for quality, expected in (("lossless", True), ("exact", False), ("high", True)):
+        batch = SimpleNamespace(session=object(), quality=quality)
+        assert stage.forward(batch, None) is expected

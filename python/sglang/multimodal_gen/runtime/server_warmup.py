@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable
 from tqdm.auto import tqdm
 
 from sglang.multimodal_gen.configs.pipeline_configs.nomas import NomasPipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import ViduS3PipelineConfig
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
 )
@@ -95,6 +96,10 @@ def should_run_synthetic_server_warmup(server_args: ServerArgs) -> bool:
         should_run_server_warmup(server_args) and supports_synthetic_warmup(server_args)
     ):
         return False
+    # Vidu Avatar serves independent offline requests and generates its own
+    # portrait and audio for warmup before any live session starts.
+    if isinstance(server_args.pipeline_config, ViduS3PipelineConfig):
+        return True
     if not is_realtime_serving(server_args):
         return True
     # The same Nomas server accepts independent offline event requests.

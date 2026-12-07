@@ -119,6 +119,7 @@ class ViduS3SamplingParams(SamplingParams):
         Vidu S3 cannot run without task media. Generate a two-second 720p
         source (or portrait and tone for Avatar) and admit it like a request.
         """
+        import atexit
         import subprocess
         import tempfile
         from pathlib import Path
@@ -127,7 +128,10 @@ class ViduS3SamplingParams(SamplingParams):
             resolve_ffmpeg_exe,
         )
 
-        root = Path(tempfile.mkdtemp(prefix="vidu_s3_warmup_"))
+        media = tempfile.TemporaryDirectory(prefix="vidu_s3_warmup_")
+        # Queued warmup and any replicas need these paths after this method returns.
+        atexit.register(media.cleanup)
+        root = Path(media.name)
         ffmpeg = [resolve_ffmpeg_exe(), "-v", "error", "-y"]
         if self.task_type == ModelTaskType.S2V:
             portrait, audio = root / "portrait.png", root / "speech.wav"
