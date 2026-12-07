@@ -331,6 +331,7 @@ if TYPE_CHECKING:
     )
     from sglang.srt.model_executor.pool_configurator import (
         MemoryPoolConfig,
+        MemoryPoolConfigurator,
     )
 
 
@@ -3681,6 +3682,40 @@ class KVCacheConfigurator:
             )
         return max_num_reqs
 
+    def _estimate_req_to_token_pool_bytes(
+        self, available_bytes: int, *, configurator: MemoryPoolConfigurator
+    ) -> tuple[int, int, int]:
+        """Estimate ``(bytes, rows, row_width)`` for the req_to_token map.
+
+        ``_init_pools`` allocates ``req_to_token`` before the KV pools out of
+        the same free GPU memory that ``available_bytes`` was profiled against,
+        yet ``rows * row_width * int32`` is not part of any per-token
+        ``cell_size``. At a 1M context the default 2048-row floor costs ~8 GiB,
+        so sizing KV pools against the undeducted budget overcommits by that
+        amount and eats into activation / CUDA-graph headroom.
+
+        One-pass fixed point: provisional token capacity from the undeducted
+        budget is an upper bound, and ``resolve_max_num_reqs`` is monotone
+        non-decreasing in token capacity, so deducting once and re-sizing yields
+        a final request count whose table never exceeds what was reserved.
+        """
+        provisional = configurator.calculate_pool_sizes(
+            available_bytes, get_schedule().page_size
+        )
+        provisional_tokens = self._apply_token_constraints(
+            provisional.max_total_num_tokens
+        )
+        if provisional_tokens <= 0:
+            return 0, 0, 0
+        max_num_reqs = self.resolve_max_num_reqs(provisional_tokens)
+        rows = (
+            self._req_pool_rows(max_num_reqs)
+            + (self._req_pool_pre_alloc_size() or 0)
+            + 1
+        )
+        row_width = get_req_to_token_row_width(self.model_config.context_len)
+        return rows * row_width * 4, rows, row_width  # torch.int32
+
     def _resolve_memory_pool_config(
         self, pre_model_load_memory: int
     ) -> tuple[MemoryPoolConfig, Optional[SparseKVHBMSizing]]:
@@ -3696,11 +3731,46 @@ class KVCacheConfigurator:
         if replayed is not None:
             return replayed, None
         available_bytes = self._profile_available_bytes(pre_model_load_memory)
-        config = self.config_from_budget(available_bytes)
         if get_memory().enable_unified_memory and not self.is_draft_worker:
+            # Unified sizing (`size_plan`) already prices request_table in its
+            # fixed terms; do not deduct it a second time here.
+            config = self.config_from_budget(available_bytes)
             config.mem_fraction_static = get_schedule().mem_fraction_static
             get_foundry_adapter().record_memory_pool_config(config)
             return config, None
+
+        configurator = create_memory_pool_configurator(self)
+        kv_budget_bytes = available_bytes
+        if self.req_to_token_pool is None and not getattr(
+            configurator, "_fused_sparse_kv", False
+        ):
+            req_pool_bytes, req_rows, row_width = (
+                self._estimate_req_to_token_pool_bytes(
+                    available_bytes, configurator=configurator
+                )
+            )
+            if req_pool_bytes > 0:
+                if req_pool_bytes >= available_bytes:
+                    raise ValueError(
+                        f"The req_to_token pool requires "
+                        f"{req_pool_bytes / (1 << 30):.2f} GB "
+                        f"({req_rows} rows x {row_width} cols x 4 B), which leaves "
+                        f"no GPU memory for the KV cache within the available "
+                        f"{available_bytes / (1 << 30):.2f} GB budget under "
+                        f"--mem-fraction-static={get_schedule().mem_fraction_static}. "
+                        f"Raise --mem-fraction-static, reduce "
+                        f"--max-running-requests, or lower --context-length."
+                    )
+                logger.info(
+                    "Reserving %.2f GB of the KV cache budget for the "
+                    "req_to_token pool (%d rows x %d cols).",
+                    req_pool_bytes / (1 << 30),
+                    req_rows,
+                    row_width,
+                )
+                kv_budget_bytes = available_bytes - req_pool_bytes
+
+        config = self.config_from_budget(kv_budget_bytes)
         config.max_running_requests = self.resolve_max_num_reqs(
             config.max_total_num_tokens
         )
@@ -3710,12 +3780,11 @@ class KVCacheConfigurator:
             config.max_running_requests = min(
                 config.max_running_requests, budget.request_rows - prealloc_rows - 1
             )
-        configurator = create_memory_pool_configurator(self)
         config = configurator.finalize_with_max_running_requests(config)
         sparse_kv_hbm_sizing = None
         if isinstance(configurator, DefaultPoolConfigurator):
             sparse_kv_hbm_sizing = configurator.get_sparse_kv_hbm_sizing(
-                available_bytes, config.max_total_num_tokens
+                kv_budget_bytes, config.max_total_num_tokens
             )
         config.mem_fraction_static = get_schedule().mem_fraction_static
         # Foundry SAVE records the resolved config for LOAD.
