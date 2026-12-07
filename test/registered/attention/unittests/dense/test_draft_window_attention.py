@@ -14,7 +14,7 @@ from sglang.test.kits.attention_unittest.runner_modes.speculative_draft_window_r
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=40, stage="nightly", runner_config="1-gpu-large")
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
