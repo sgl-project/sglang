@@ -10,7 +10,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     TreeLock,
 )
-from sglang.srt.mem_cache.kv.advance import tracking_rewind
+from sglang.srt.mem_cache.kv.advance import tracking_up_to
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils.common import ceil_align
@@ -135,9 +135,9 @@ class StreamingSession:
         # can exceed len(token_ids) by 1.
         prefix_len = min(slot.kv.kv_committed_len, len(params.key))
 
-        restores_state = self._restores_tracked_state(slot.kv)
-        if restores_state and slot.kv.mamba_last_track_seqlen != prefix_len:
-            # No tracked state where the record ends: fully prefill.
+        resumes_from_checkpoint = self._resumes_from_checkpoint(slot.kv)
+        if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != prefix_len:
+            # No checkpoint where the record ends: fully prefill.
             self.release_session(req.session.session_id)
             return None
 
@@ -145,7 +145,7 @@ class StreamingSession:
         # request matches again next cycle and borrows the same record. The
         # row stays parked until `take`: a match is not admission.
         req.kv = slot.kv
-        if restores_state and params.cow_mamba:
+        if resumes_from_checkpoint and params.cow_mamba:
             # The turn's first forward copies it into the working slot.
             position = self.cache.req_to_token_pool.get_mamba_ping_pong_keep_idx(req)
             req.kv.mamba_cow_src_index = (
@@ -208,8 +208,8 @@ class StreamingSession:
         )
         target = len(req.origin_input_ids) + finished_len
         self._trim_overshoot(req, finished_len)
-        if self._restores_tracked_state(req.kv):
-            self._rewind_to_tracked_state(req)
+        if self._resumes_from_checkpoint(req.kv):
+            self._end_at_checkpoint(req)
 
         req.detach_kv()
         req.swa_branching_seqlen = None
@@ -319,27 +319,27 @@ class StreamingSession:
         slot.lock, req.lock = req.lock, None
         req.last_node = slot.virtual_node
 
-    def _restores_tracked_state(self, kv: ReqKvInfo) -> bool:
-        """Whether a turn starts from the record's tracked recurrent state
-        instead of its working one. A speculative verify writes the working
+    def _resumes_from_checkpoint(self, kv: ReqKvInfo) -> bool:
+        """Whether a turn starts from the record's latest state checkpoint
+        instead of its working state. A speculative verify writes the working
         state at the depth it accepted, which is not where the turn ends: the
         bonus token is not in it, and a draft accepted past the stop, or by
         the step in flight at the finish, is."""
         return kv.holds_mamba and get_spec().speculative_algorithm is not None
 
-    def _rewind_to_tracked_state(self, req: Req) -> None:
-        """The record ends at its latest tracked state within the turn; the
-        next turn recomputes the tokens after it. With no such state the
+    def _end_at_checkpoint(self, req: Req) -> None:
+        """The record ends at its latest state checkpoint within the turn; the
+        next turn recomputes the tokens after it. With no such checkpoint the
         record keeps its end and names none."""
         self._storage().advance(
             req,
-            tracking=tracking_rewind(
+            tracking=tracking_up_to(
                 self.cache.req_to_token_pool, req.kv, req.kv.kv_allocated_len
             ),
         )
-        state_len = req.kv.mamba_last_track_seqlen
-        if state_len is not None:
-            self._free_tail(req.kv, state_len)
+        checkpoint_len = req.kv.mamba_last_track_seqlen
+        if checkpoint_len is not None:
+            self._free_tail(req.kv, checkpoint_len)
 
     def _free_tail(self, kv: ReqKvInfo, prefix_len: int) -> None:
         """Free [prefix_len, allocated) before alloc_for_extend overwrites it:

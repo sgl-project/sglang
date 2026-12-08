@@ -48,23 +48,23 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
         kv.mamba_prev_track_seqlen = None
 
 
-def tracking_rewind(table: ReqToTokenPool, kv, end: int) -> TrackingAdvance:
-    """The tracking of a record that stops at ``end`` while a forward may still
-    be in flight: its latest checkpoint at or before ``end``, or none. That
-    forward may write the slot the next checkpoint goes to, so only the kept
-    checkpoint stays named, and the next one goes to the other slot."""
+def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
+    """The tracking of a record cut at ``up_to`` while a forward may still be in
+    flight: its latest checkpoint at or before ``up_to``, or none. That forward
+    may write the slot the next checkpoint goes to, so only the kept checkpoint
+    stays named, and the next one goes to the other slot."""
     position = kv.mamba_last_track_idx
     if kv.mamba_ping_pong_track_buffer is None or position is None:
         return TrackingAdvance()
     other = table.get_mamba_ping_pong_other_idx(position)
     last_len = kv.mamba_last_track_seqlen
-    if last_len is not None and last_len > end:
+    if last_len is not None and last_len > up_to:
         prev_len = kv.mamba_prev_track_seqlen
         if (
             other == position
             or kv.mamba_ping_pong_empty[other]
             or prev_len is None
-            or prev_len > end
+            or prev_len > up_to
         ):
             return TrackingAdvance(boundary=None, forget_previous=True)
         return TrackingAdvance(
