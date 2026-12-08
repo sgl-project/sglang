@@ -883,3 +883,55 @@ def _transfer_hicache_all_layer_staged_page_unified(
             num_groups,
             page_size,
         )
+
+
+@cache_once
+def _jit_page_unified_relayout(group_bytes: int) -> Module:
+    args = make_cpp_args(group_bytes, False)
+    return load_jit(
+        "hicache_page_unified_relayout",
+        *args,
+        cuda_files=["kvcacheio/staged_write_back.cuh"],
+        cuda_wrappers=[("launch", f"&HiCachePageUnifiedRelayoutKernel<{args}>::run")],
+    )
+
+
+@debug_kernel_api
+def relayout_page_unified_lf(
+    k_ptr_src: torch.Tensor,
+    v_ptr_src: torch.Tensor,
+    src_pages: torch.Tensor,
+    staging: torch.Tensor,
+) -> None:
+    """Gather full GPU KV pages into GPU ``staging`` in page_unified order.
+
+    ``staging`` is a contiguous CUDA tensor with layout
+    (page, head_group, layer, 2, page_size, head_in_group, dim); K=0, V=1.
+    Staging page ``i`` receives physical page ``src_pages[i]``, a CUDA
+    int32/int64 page ID, so ``src_pages`` may be shorter than the staging.
+    Pointer tables and source requirements match
+    ``transfer_hicache_all_layer_staged_lf_page_unified``.
+
+    Runs on the current CUDA stream. Keep the inputs alive and staging
+    exclusive until that stream completes.
+    """
+    if staging.ndim != 7 or staging.shape[3] != 2 or any(d <= 0 for d in staging.shape):
+        raise ValueError(
+            "Expected (page, head_group, layer, 2, page_size, head_in_group, dim)"
+        )
+    if not staging.is_cuda or not staging.is_contiguous():
+        raise ValueError("Staging must be a contiguous CUDA tensor")
+    if src_pages.ndim != 1 or src_pages.numel() > staging.shape[0]:
+        raise ValueError("Source page IDs must be a vector that fits the staging")
+    group_bytes = staging.shape[5] * staging.shape[6] * staging.element_size()
+    if group_bytes % 16:
+        raise ValueError("Each copied token row must be 16-byte aligned")
+    pages = src_pages.numel()
+    _jit_page_unified_relayout(group_bytes).launch(
+        staging.view(staging.shape[0], -1)[:pages],
+        k_ptr_src,
+        v_ptr_src,
+        src_pages,
+        staging.shape[1],
+        staging.shape[4],
+    )
