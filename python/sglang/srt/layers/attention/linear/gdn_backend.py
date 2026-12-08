@@ -1451,6 +1451,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
             track_state=h_track,
+            needs_track_state=meta.track,
             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
         )
         if h_track is not None:
