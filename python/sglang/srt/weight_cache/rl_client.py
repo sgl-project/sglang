@@ -283,35 +283,131 @@ class WeightCacheRLClient:
                 zero_copy_ipc=zero_copy_ipc,
             )
 
-        # Multi-rank local daemon fan-out: materialize once & stream concurrently
-        buckets = list(_lazy_buckets())
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=len(self.daemon_sockets)
-        ) as ex:
-            futs = [
-                ex.submit(
-                    self._sync_single_socket,
-                    sp,
-                    buckets,
-                    op_id=op_id,
-                    expected_keys=expected_keys,
-                    parent_version=parent_version,
-                    role=role,
-                    direct_vmm=direct_vmm,
-                    zero_copy_ipc=zero_copy_ipc,
-                )
-                for sp in self.daemon_sockets
-            ]
-            rank_results = [f.result() for f in futs]
+        # Multi-rank local daemon fan-out: open all verified sockets and stream
+        # ONE bucket at a time across all sockets (bounds client extra HBM to
+        # 1 bucket instead of cloning the full model before sending).
+        from sglang.srt.utils import MultiprocessingSerializer
+        from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
-        versions = {r.get("version") for r in rank_results}
-        if len(versions) != 1:
-            raise RuntimeError(
-                f"multi-rank sync_weights version divergence across sockets: {versions}"
-            )
-        merged = dict(rank_results[0])
-        merged["per_socket"] = rank_results
-        return merged
+        patched_cuda_ipc = False
+        tic = time.perf_counter()
+        socks = [_connect_daemon_or_raise(sp, self.timeout) for sp in self.daemon_sockets]
+        all_keys: List[str] = []
+        retained_tensors: List[torch.Tensor] = []
+        num_buckets = 0
+        sent_any_bucket = False
+        try:
+            init_req = {
+                "type": "ingest_stream",
+                "protocol_version": PROTOCOL_VERSION,
+                "op_id": op_id,
+                "parent_version": parent_version,
+                "role": role,
+                "direct_vmm": bool(direct_vmm),
+                "zero_copy_ipc": bool(zero_copy_ipc),
+            }
+            for s in socks:
+                send_msg(s, init_req)
+            for idx, s in enumerate(socks):
+                ready = recv_msg(s)
+                if ready.get("status") != "ready":
+                    raise RuntimeError(
+                        f"daemon[{idx}] rejected ingest_stream: {ready}"
+                    )
+
+            for bid, batch in enumerate(_lazy_buckets()):
+                num_buckets += 1
+                payload = []
+                for name, tensor in batch:
+                    all_keys.append(name)
+                    t = tensor.detach()
+                    if zero_copy_ipc:
+                        retained_tensors.append(t)
+                    if t.is_cuda:
+                        if not patched_cuda_ipc:
+                            monkey_patch_torch_reductions()
+                            patched_cuda_ipc = True
+                        payload.append((name, MultiprocessingSerializer.serialize(t)))
+                    else:
+                        payload.append((name, t))
+                frame = {
+                    "type": "bucket",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "bucket_id": bid,
+                    "weights": payload,
+                }
+                for s in socks:
+                    send_msg(s, frame)
+                sent_any_bucket = True
+                if not zero_copy_ipc:
+                    for idx, s in enumerate(socks):
+                        ack = recv_msg(s)
+                        if ack.get("type") != "bucket_ack":
+                            raise RuntimeError(
+                                f"daemon[{idx}] unexpected response to bucket {bid}: {ack}"
+                            )
+
+            eos_keys = list(expected_keys) if expected_keys is not None else all_keys
+            eos_frame = {
+                "type": "end_of_stream",
+                "protocol_version": PROTOCOL_VERSION,
+                "bucket_id": num_buckets,
+                "expected_keys": eos_keys,
+            }
+            for s in socks:
+                send_msg(s, eos_frame)
+
+            def _await_final(s):
+                while True:
+                    msg = recv_msg(s)
+                    if msg.get("type") == "bucket_ack":
+                        continue
+                    if msg.get("status") != "ok":
+                        raise RuntimeError(f"daemon ingest_stream failed: {msg}")
+                    res = dict(msg)
+                    if isinstance(msg.get("result"), dict):
+                        res.update(msg["result"])
+                    return res
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(socks)) as ex:
+                rank_results = list(ex.map(_await_final, socks))
+
+            versions = {r.get("version") for r in rank_results}
+            if len(versions) != 1:
+                raise RuntimeError(
+                    f"multi-rank sync_weights version divergence across sockets: {versions}"
+                )
+            merged = dict(rank_results[0])
+            merged["client_elapsed_ms"] = round((time.perf_counter() - tic) * 1000.0, 2)
+            merged["buckets"] = num_buckets
+            merged["per_socket"] = rank_results
+            return merged
+        except BaseException:
+            if zero_copy_ipc and sent_any_bucket:
+                for s in socks:
+                    try:
+                        send_msg(
+                            s,
+                            {
+                                "type": "abort",
+                                "protocol_version": PROTOCOL_VERSION,
+                                "op_id": op_id,
+                            },
+                        )
+                        while True:
+                            msg = recv_msg(s)
+                            if msg.get("type") != "bucket_ack":
+                                break
+                    except Exception:
+                        pass
+            raise
+        finally:
+            retained_tensors.clear()
+            for s in socks:
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
     def evict_unleased(
         self,

@@ -1521,6 +1521,7 @@ class WeightCacheDaemon:
         new_manifest = msgspec.structs.replace(new_manifest, version=new_version)
         stage_error: Optional[str] = None
         staged_ok = False
+        entered_stage = False
         try:
             if self.registry.has_version(target_tag, new_version):
                 raise RuntimeError(
@@ -1535,12 +1536,14 @@ class WeightCacheDaemon:
                 raise RuntimeError(
                     f"version {new_version[:12]} is already registered in VmmAllocationPool"
                 )
+            entered_stage = True
             self.registry.stage(target_tag, new_manifest, new_transport)
             staged_ok = True
         except BaseException as exc:
             stage_error = f"direct_vmm registry.stage failed: {exc}"
             if (
-                self.allocation_pool is not None
+                entered_stage
+                and self.allocation_pool is not None
                 and self.allocation_pool.version_alloc_ids((target_tag, new_version))
                 is not None
             ):
