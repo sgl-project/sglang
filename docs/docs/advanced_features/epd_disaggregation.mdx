@@ -30,7 +30,7 @@ PP=1 and one DP rank.
 
 For each request with media, the router does two things:
 
-1. It sends the encoder its native `/encode` request, one per modality, with
+1. It sends the encoder an HTTP `/encode` request, one per modality, with
    `req_id` set to `{rid}_local_part_{index}` and `num_parts` set to the number
    of modalities. `/encode` returns after the embedding has been delivered, so
    the router keeps the call open.
@@ -49,6 +49,20 @@ For each request with media, the router does two things:
 worker registers its receive address with that encoder and receives the
 embeddings over the existing ZMQ path. The router must use a unique `rid` per
 request, because the encoder keys its work by it.
+
+To use native `api.v1` gRPC for the encoder calls, start the HTTP encoder
+with `--encoder-only --grpc-port <port>` and call `EncoderService.Encode`
+on that port. Keep the same replica's HTTP address in `encoder_handoff`
+for receive registration. Send the original `rid` and the same part
+count and indices. Each part's `media` names an image, video, or audio
+modality supported by the model and lists its sources in prompt order
+within that modality. A picture-only part can also use `image_data` in
+place of `media`. Send the encoder calls and Generate concurrently.
+
+For a prompt with image A, video B, and image C, send one image part
+with sources A and C and one video part with source B. Put the matching
+counts in `encoder_handoff.parts` and keep the prompt's placeholders in
+image, video, image order.
 
 If `--encoder-urls` is set on the language worker, `encoder_handoff` may only
 name an encoder from that list. Without it, any address is accepted, so expose

@@ -19,15 +19,15 @@ async def serve_encoder_grpc(address, encode):
     tasks = set()
     closing = False
 
-    async def dispatch(rid, images, count, index, completion):
+    async def dispatch(rid, modality, sources, count, index, completion):
         try:
             # Same in-process handler as /encode, including DP dispatch, transfer
             # and its error classification. No additional HTTP call or GPU worker.
             response = await encode(
                 {
                     "req_id": create_part_req_id(rid, index),
-                    "modality": "image",
-                    "mm_items": images,
+                    "modality": modality,
+                    "mm_items": sources,
                     "num_parts": count,
                     "part_idx": index,
                 }
@@ -43,12 +43,14 @@ async def serve_encoder_grpc(address, encode):
             logger.exception("Native encode failed for %s", rid)
             completion.finish(500, "encoder request failed")
 
-    def schedule(rid, images, count, index, completion):
+    def schedule(rid, modality, sources, count, index, completion):
         if closing:
             completion.finish(503, "encoder is stopping")
             return
         # A disconnected caller does not cancel an active TP collective.
-        task = loop.create_task(dispatch(rid, images, count, index, completion))
+        task = loop.create_task(
+            dispatch(rid, modality, sources, count, index, completion)
+        )
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 

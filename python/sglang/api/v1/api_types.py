@@ -4070,6 +4070,22 @@ class LoraUpdateResponse(msgspec.Struct, kw_only=True, frozen=True):
         return encode_LoraUpdateResponse(self)
 
 
+class EncoderMediaPart(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.EncoderMediaPart: JSON object (unknown keys ignored)."""
+
+    modality: str = ""
+    sources: List[str] = []
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "EncoderMediaPart":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_EncoderMediaPart(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_EncoderMediaPart(self)
+
+
 class EncodeRequest(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.EncodeRequest: JSON object (unknown keys ignored)."""
 
@@ -4077,6 +4093,7 @@ class EncodeRequest(msgspec.Struct, kw_only=True, frozen=True):
     image_data: List[str] = []
     num_parts: Optional[int] = None
     part_idx: int = 0
+    media: Optional[EncoderMediaPart] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "EncodeRequest":
@@ -11959,6 +11976,25 @@ def encode_LoraUpdateResponse(v: LoraUpdateResponse) -> Dict[str, Any]:
     return d
 
 
+def decode_EncoderMediaPart(value: Any) -> EncoderMediaPart:
+    m = _expect_map(value, expected="struct EncoderMediaPart")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "modality":
+            kw["modality"] = _expect_str(x, expected="a string")
+        elif key == "sources":
+            kw["sources"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
+    return EncoderMediaPart(**kw)
+
+
+def encode_EncoderMediaPart(v: EncoderMediaPart) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["modality"] = v.modality
+    if v.sources:
+        d["sources"] = list(v.sources)
+    return d
+
+
 def decode_EncodeRequest(value: Any) -> EncodeRequest:
     m = _expect_map(value, expected="struct EncodeRequest")
     kw: Dict[str, Any] = {}
@@ -11971,6 +12007,8 @@ def decode_EncodeRequest(value: Any) -> EncodeRequest:
             kw["num_parts"] = None if x is None else _expect_uint(x, expected="u32")
         elif key == "part_idx":
             kw["part_idx"] = _expect_uint(x, expected="u32")
+        elif key == "media":
+            kw["media"] = None if x is None else decode_EncoderMediaPart(x)
     return EncodeRequest(**kw)
 
 
@@ -11982,6 +12020,8 @@ def encode_EncodeRequest(v: EncodeRequest) -> Dict[str, Any]:
     if v.num_parts is not None:
         d["num_parts"] = v.num_parts
     d["part_idx"] = v.part_idx
+    if v.media is not None:
+        d["media"] = encode_EncoderMediaPart(v.media)
     return d
 
 

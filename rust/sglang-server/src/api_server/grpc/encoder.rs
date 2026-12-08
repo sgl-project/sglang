@@ -48,12 +48,21 @@ impl EncoderService for Encoder {
     ) -> Result<Response<EncodeResponse>, Status> {
         let req = req.into_inner();
         let count = req.num_parts.unwrap_or(1);
-        if req.rid.is_empty()
-            || req.image_data.is_empty()
-            || req.image_data.iter().any(String::is_empty)
-        {
+        let (modality, sources) = match req.media {
+            None => ("image".to_owned(), req.image_data),
+            Some(media) if req.image_data.is_empty() => {
+                if !matches!(media.modality.as_str(), "image" | "video" | "audio") {
+                    return Err(Status::invalid_argument(
+                        "media.modality must be image, video, or audio",
+                    ));
+                }
+                (media.modality, media.sources)
+            }
+            Some(_) => return Err(Status::invalid_argument("set either image_data or media")),
+        };
+        if req.rid.is_empty() || sources.is_empty() || sources.iter().any(String::is_empty) {
             return Err(Status::invalid_argument(
-                "rid and nonempty image sources are required",
+                "rid and nonempty media sources are required",
             ));
         }
         if req.part_idx >= count {
@@ -67,7 +76,8 @@ impl EncoderService for Encoder {
                 py,
                 (
                     req.rid,
-                    req.image_data,
+                    modality,
+                    sources,
                     count,
                     req.part_idx,
                     Completion(Some(tx)),

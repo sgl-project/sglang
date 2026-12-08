@@ -5186,9 +5186,9 @@ pub mod encoder_service_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
-        /// Encode this request part's images using the replica's configured vision
-        /// encoder. With zmq_to_scheduler the send can wait for Prefill to register:
-        /// submit Prefill's matching Generate concurrently. The reply carries no tensors.
+        /// Encode one modality on the addressed replica. With zmq_to_scheduler the
+        /// send can wait for Prefill to register. Submit the matching Generate
+        /// concurrently. The reply carries no tensors.
         pub async fn encode(
             &mut self,
             request: impl tonic::IntoRequest<super::EncodeRequest>,
@@ -5218,9 +5218,9 @@ pub mod encoder_service_server {
     /// Generated trait containing gRPC methods that should be implemented for use with EncoderServiceServer.
     #[async_trait]
     pub trait EncoderService: std::marker::Send + std::marker::Sync + 'static {
-        /// Encode this request part's images using the replica's configured vision
-        /// encoder. With zmq_to_scheduler the send can wait for Prefill to register:
-        /// submit Prefill's matching Generate concurrently. The reply carries no tensors.
+        /// Encode one modality on the addressed replica. With zmq_to_scheduler the
+        /// send can wait for Prefill to register. Submit the matching Generate
+        /// concurrently. The reply carries no tensors.
         async fn encode(
             &self,
             request: tonic::Request<super::EncodeRequest>,

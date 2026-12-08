@@ -176,20 +176,32 @@ service SglangService {
 
 // Served by the addressed --encoder-only replica, alongside its HTTP port.
 service EncoderService {
-  // Encode this request part's images using the replica's configured vision
-  // encoder. With zmq_to_scheduler the send can wait for Prefill to register:
-  // submit Prefill's matching Generate concurrently. The reply carries no tensors.
+  // Encode one modality on the addressed replica. With zmq_to_scheduler the
+  // send can wait for Prefill to register. Submit the matching Generate
+  // concurrently. The reply carries no tensors.
   rpc Encode(EncodeRequest) returns (EncodeResponse);
+}
+
+message EncoderMediaPart {
+  // One of "image", "video", or "audio", supported by the encoder's model.
+  // Uses the same names as Generate's encoder_handoff.parts.
+  string modality = 1;
+  // One source per occurrence, in prompt order within this modality.
+  // Source formats follow the encoder's media loader.
+  repeated string sources = 2;
 }
 
 message EncodeRequest {
   // Logical request ID shared with Prefill. Do not append a part suffix.
   string rid = 1;
-  // Image sources accepted by the encoder, in prompt order within this part.
+  // Shorthand for an image part. Set either image_data or media.
   repeated string image_data = 2;
   // Defaults to one part. The index is zero-based.
   optional uint32 num_parts = 3;
   uint32 part_idx = 4;
+  // An explicit modality and its ordered sources. The index matches the
+  // position of this modality in Generate's encoder_handoff.parts.
+  EncoderMediaPart media = 5;
 }
 
 message EncodeResponse {}
