@@ -7,10 +7,11 @@ makes the first repeat fall back to an older checkpoint despite a Full-KV hit.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from sglang.srt.mem_cache.kv.advance import retire_window_rows
 from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -86,6 +87,33 @@ class TestReplayRetention(unittest.TestCase):
         self.assertEqual(retire(32576, retain_floor=30000), 29952)
         # Freed rows stay freed.
         self.assertEqual(retire(32576, previous=32256), 32256)
+
+    def test_cp_sharded_aligns_replay_boundary_to_window_page_size(self):
+        # page_size=64, cp_size=4 -> window_page_size=256; for length=1279,
+        # logical match ends at 1024 and [768, 1024) must stay retained.
+        with (
+            patch("sglang.srt.layers.cp.base.is_cp_sharded_padded", return_value=True),
+            patch(
+                "sglang.srt.layers.cp.utils.get_cp_strategy",
+                return_value=SimpleNamespace(cp_size=4),
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.get_cp_sharded_padded_cache_indices",
+                side_effect=lambda x: x,
+            ),
+        ):
+            self.assertEqual(retire(1279, window=64, page=64, replay=128), 768)
+
+    def test_window_reprefill_tail_tokens_gated_on_prefix_sharing(self):
+        cache = object.__new__(UnifiedRadixCache)
+        cache.supports_prefix_sharing = lambda: False
+        cache.decoder_swa_bounded_replay = True
+        cache.window_slots = lambda: (0,)
+        cache.components = {0: SimpleNamespace(sliding_window_size=128)}
+        cache.session = SimpleNamespace(will_lend_record=lambda req: False)
+        self.assertEqual(cache.window_reprefill_tail_tokens(), 0)
+        cache.supports_prefix_sharing = lambda: True
+        self.assertEqual(cache.window_reprefill_tail_tokens(), 128)
 
 
 class TestComponentPassesReplayTail(unittest.TestCase):

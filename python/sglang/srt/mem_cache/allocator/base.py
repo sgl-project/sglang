@@ -146,6 +146,7 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         decode_retire_lag: int = 0,
         reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
+        shares_prefixes: bool = True,
     ) -> int | None:
         """Clip generation to the empty-pool budget; None means prompt cannot fit.
 

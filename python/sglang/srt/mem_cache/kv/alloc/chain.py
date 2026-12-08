@@ -1168,6 +1168,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         decode_retire_lag: int = 0,
         reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
+        shares_prefixes: bool = True,
     ) -> int | None:
         """The most new tokens, at most ``max_new_tokens``, a lone request of
         ``input_tokens`` can be admitted with in an empty pool; None when even
@@ -1197,6 +1198,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             checkpoint_interval,
             decode_retire_lag,
             reprefill_tail_tokens,
+            shares_prefixes,
         )
         memo = self._max_new_tokens_memo
         if key in memo:
@@ -1224,6 +1226,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                     reprefill_tail_tokens=reprefill_tail_tokens,
                     state_slots=state_slots,
                     request_rows=int(bool(self.request_allocators)),
+                    shares_prefixes=shares_prefixes,
                 ).demand(),
                 empty_pool=True,
             )

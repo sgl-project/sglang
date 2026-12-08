@@ -118,12 +118,14 @@ def test_decode_topk_adversarial(kind):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("early_release", [False, True])
 @pytest.mark.parametrize("nb", [300, 512, 2000, 3000, 9000])
 @pytest.mark.parametrize("levels", [2, 4, 1])
-def test_decode_topk_ties_pick_lowest_ids(nb, levels):
+def test_decode_topk_ties_pick_lowest_ids(nb, levels, early_release):
     """Exactly equal scores are broken by block id (lower id wins), the same rule as
     the small-row path, so repeated calls select the same blocks: one-element-per-
-    thread rows (nb <= 512) and register-bucket rows (nb > 512)."""
+    thread rows (nb <= 512) and register-bucket rows (nb > 512). The early-release
+    instantiation (PDL trigger moved, same selection) must select identically."""
     torch.manual_seed(nb + levels)
     block_size = 128
     H, B, topk = 2, 3, 16
@@ -133,22 +135,26 @@ def test_decode_topk_ties_pick_lowest_ids(nb, levels):
     want = torch.sort(
         torch.argsort(-score, dim=-1, stable=True)[..., :topk], dim=-1
     ).values.to(torch.int32)
-    first = minimax_decode_topk(score, seq_lens, block_size, topk)
+    kw = dict(early_release=early_release)
+    first = minimax_decode_topk(score, seq_lens, block_size, topk, **kw)
     assert torch.equal(first, want), (first, want)
     for _ in range(20):
         assert torch.equal(
-            minimax_decode_topk(score, seq_lens, block_size, topk), first
+            minimax_decode_topk(score, seq_lens, block_size, topk, **kw), first
         )
 
 
+@pytest.mark.parametrize("early_release", [False, True])
 @pytest.mark.parametrize("seq_len", [1, 128, 129, 2048, 2049])
-def test_decode_topk_small_num_blocks(seq_len):
+def test_decode_topk_small_num_blocks(seq_len, early_release):
     # num_blocks around / below topk -> naive identity path and boundary.
     block_size = 128
     H, B, S, topk = 1, 1, 64, 16
     score = torch.randn(H, B, S, dtype=torch.float32, device="cuda")
     seq_lens = torch.tensor([seq_len], device="cuda", dtype=torch.int32)
-    out = minimax_decode_topk(score, seq_lens, block_size, topk)
+    out = minimax_decode_topk(
+        score, seq_lens, block_size, topk, early_release=early_release
+    )
     _check_contract(out, seq_lens, block_size, topk, S)
     nb = min((seq_len + block_size - 1) // block_size, S)
     if nb <= topk:
