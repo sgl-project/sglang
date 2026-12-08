@@ -85,7 +85,7 @@ SGL_DEVICE float fold(float const (&a)[N][M], int32_t const j) {
 }
 
 /**
- * One row per cluster of kCluster CTAs (a lone CTA when 1), each owning D / kCluster contiguous columns at 8 per
+ * One row per cluster of kCluster CTAs, each owning D / kCluster contiguous columns at 8 per
  * thread. Every source row is read once into registers and serves all N_Q queries, the softmax and the weighted
  * sum. Stats of source n: [n * (1 + N_Q)] sum of squares, [n * (1 + N_Q) + 1 + q] dot with query q.
  */
@@ -106,29 +106,27 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
   constexpr int32_t kPerSrc = 1 + N_Q;
   constexpr int32_t kStats = N_SRC * kPerSrc;
   constexpr int32_t kChunk = 8;  // stats per reduce_scatter; picked to hold 8 live sums, other sizes not measured
-  static_assert(D % (kCluster * kVec * 32) == 0 && kStats <= 64);
+  static_assert(kCluster > 1 && D % (kCluster * kVec * 32) == 0 && kStats <= 64);
   __shared__ float s_part[kWarps][kStats];
   __shared__ float s_stats[kCluster][kStats];
   __shared__ float s_w[N_Q][N_SRC];
   __shared__ float s_sq[kWarps][N_Q];
   __shared__ float s_sq_all[kCluster][N_Q];
-  __shared__ uint64_t s_bar[2];  // kCluster > 1: [0] s_stats, [1] s_sq_all hold every CTA's row
+  __shared__ uint64_t s_bar[2];  // [0] s_stats, [1] s_sq_all hold every CTA's row
 
   int32_t const tid = static_cast<int32_t>(threadIdx.x);
   int32_t const lane = tid % 32;
   int32_t const warp = tid / 32;
-  uint32_t const rank = kCluster > 1 ? ptx::cluster_ctarank() : 0;
-  if constexpr (kCluster > 1) {
-    if (tid == 0) {
-      ptx::mbar_init(&s_bar[0], 1);
-      ptx::mbar_arrive_expect_tx(&s_bar[0], kCluster * kStats * sizeof(float));
-      ptx::mbar_init(&s_bar[1], 1);
-      ptx::mbar_arrive_expect_tx(&s_bar[1], kCluster * N_Q * sizeof(float));
-      ptx::fence_barrier_init();
-    }
-    // Waited on before the first st.async: every CTA of the cluster has set up its barriers.
-    ptx::bar_cluster_arrive_relaxed();
+  uint32_t const rank = ptx::cluster_ctarank();
+  if (tid == 0) {
+    ptx::mbar_init(&s_bar[0], 1);
+    ptx::mbar_arrive_expect_tx(&s_bar[0], kCluster * kStats * sizeof(float));
+    ptx::mbar_init(&s_bar[1], 1);
+    ptx::mbar_arrive_expect_tx(&s_bar[1], kCluster * N_Q * sizeof(float));
+    ptx::fence_barrier_init();
   }
+  // Waited on before the first st.async: every CTA of the cluster has set up its barriers.
+  ptx::bar_cluster_arrive_relaxed();
   int32_t const col = static_cast<int32_t>(rank) * (D / kCluster) + tid * kVec;
   int64_t const row = static_cast<int64_t>(blockIdx.x / kCluster) * D + col;
 
@@ -189,19 +187,12 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
   __syncthreads();
   device::PDLTriggerSecondary<true>();
 
-  if constexpr (kCluster > 1) ptx::bar_cluster_wait_acquire();
+  ptx::bar_cluster_wait_acquire();
   if (warp == 0) {
 #pragma unroll
-    for (int32_t s = lane; s < kStats; s += 32) {
-      if constexpr (kCluster == 1)
-        s_stats[0][s] = fold(s_part, s);
-      else
-        push<kCluster>(&s_stats[rank][s], &s_bar[0], fold(s_part, s));
-    }
-    if constexpr (kCluster == 1)
-      __syncwarp();
-    else
-      ptx::mbar_wait_parity_cluster(&s_bar[0], 0);
+    for (int32_t s = lane; s < kStats; s += 32)
+      push<kCluster>(&s_stats[rank][s], &s_bar[0], fold(s_part, s));
+    ptx::mbar_wait_parity_cluster(&s_bar[0], 0);
     if (lane < N_Q) {
       float inv_rms[N_SRC], logit[N_SRC];
       float max_logit = -std::numeric_limits<float>::infinity();
@@ -270,14 +261,12 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
     if (lane % (32 / M) == 0 && lane / (32 / M) < N_Q) s_sq[warp][lane / (32 / M)] = sum;
   }
   __syncthreads();
-  if constexpr (kCluster > 1) {
-    if (warp == 0 && lane < N_Q) push<kCluster>(&s_sq_all[rank][lane], &s_bar[1], fold(s_sq, lane));
-    ptx::mbar_wait_parity_cluster(&s_bar[1], 0);
-  }
+  if (warp == 0 && lane < N_Q) push<kCluster>(&s_sq_all[rank][lane], &s_bar[1], fold(s_sq, lane));
+  ptx::mbar_wait_parity_cluster(&s_bar[1], 0);
 
 #pragma unroll
   for (int32_t q = 0; q < N_Q; ++q) {
-    float const sq = kCluster == 1 ? fold(s_sq, q) : fold(s_sq_all, q);  // rank order, as the weights
+    float const sq = fold(s_sq_all, q);  // rank order, as the weights
     float const rstd = rsqrtf(fmaf(sq, 1.0f / D, norm_eps));
     bf16x8_t wv, y;
     wv.load(norm_w + q * D + col);
@@ -301,7 +290,7 @@ auto pick_kernel(int32_t const n_stack) {
 /**
  * \brief Block attention residual over normalized values, then RMSNorm to BF16, on SM90.
  * \tparam D Hidden size.
- * \tparam kCluster CTAs that share one row, as a thread block cluster when above 1.
+ * \tparam kCluster CTAs that share one row as a thread block cluster, at least 2.
  * \param b0..b7 Completed blocks [T, D] BF16, packed in slots 0..n_stack-1.
  * \param partial Current partial block [T, D] BF16.
  * \param addend Optional [T, D] BF16 added to partial in FP32 (only with one query).
@@ -364,9 +353,7 @@ void attn_res_norm(
                                    : pick_kernel<D, kCluster, 1, false>(n_stack);
   host::LaunchKernel(
       static_cast<uint32_t>(tokens * kCluster), static_cast<uint32_t>(D / kCluster / kVec), device.unwrap())
-      .config(
-          {.use_pdl = true,
-           .cluster_dim = kCluster > 1 ? std::optional{dim3(static_cast<uint32_t>(kCluster))} : std::nullopt})(
+      .config({.use_pdl = true, .cluster_dim = std::optional{dim3(static_cast<uint32_t>(kCluster))}})(
           kernel,
           stack,
           partial_ptr,

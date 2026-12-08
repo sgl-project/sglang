@@ -12,7 +12,7 @@ from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 MAX_BLOCKS = 8
-# CTAs per row (a thread block cluster above 1), the fastest on 1x H100 of 1, 2, 3 and 6.
+# CTAs per row, as a thread block cluster: 2 was the fastest on 1x H100 (also tried 1, 3 and 6).
 CLUSTER = {4608: 2}
 HIDDEN_SIZES = tuple(CLUSTER)
 
