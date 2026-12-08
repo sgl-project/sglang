@@ -30,6 +30,8 @@ _PROC_MOUNTINFO = "/proc/self/mountinfo"
 class _PinnedStaging(threading.local):
     def __init__(self):
         self.buffer = None
+        # Once pinning fails, this thread copies plainly until then (monotonic s).
+        self.retry_at = 0.0
 
 
 _staging = _PinnedStaging()
@@ -37,7 +39,14 @@ _staging = _PinnedStaging()
 
 def copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
     """Same values as ``tensor.cpu()``; staged copies come back contiguous."""
-    if tensor.device.type != "cuda" or tensor.nbytes <= _STAGING_BYTES:
+    if (
+        tensor.device.type != "cuda"
+        # Measured on NVIDIA GPUs only.
+        or torch.version.cuda is None
+        or tensor.nbytes <= _STAGING_BYTES
+        # Measured: one thread copies no faster than tensor.cpu().
+        or _workers.get()[1] == 1
+    ):
         return tensor.cpu()
     staging = _pinned_staging()
     if staging is None:
@@ -54,12 +63,18 @@ def copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
 
 def _pinned_staging() -> Optional[torch.Tensor]:
     """This thread's staging buffer, or None when pinned memory is unavailable."""
-    if _staging.buffer is None and is_pin_memory_available():
+    if (
+        _staging.buffer is None
+        and time.monotonic() >= _staging.retry_at
+        and is_pin_memory_available()
+    ):
         try:
             _staging.buffer = torch.empty(
                 _STAGING_BYTES, dtype=torch.uint8, pin_memory=True
             )
         except RuntimeError:
+            # Not again on every copy: a failed pin only adds to the plain copy.
+            _staging.retry_at = time.monotonic() + _CopyWorkers.retry_delay_s
             return None
     return _staging.buffer
 

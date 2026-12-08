@@ -50,6 +50,7 @@ class TestCopyToHost(CustomTestCase):
     @staticmethod
     def _reset():
         host_copy._staging.buffer = None
+        host_copy._staging.retry_at = 0.0
         host_copy._reset_copy_workers()
 
     @staticmethod
@@ -120,6 +121,25 @@ class TestCopyToHost(CustomTestCase):
             queued.append(pool._work_queue.get_nowait())
         self.assertEqual([item for item in queued if item is not None], [])
 
+    def test_plain_copy_where_staging_was_not_measured_faster(self):
+        """With one copy thread, or off NVIDIA, a copy must be tensor.cpu() itself."""
+        gpu = torch.randn(1024).cuda()
+        cases = {
+            "one copy thread": patch.object(
+                host_copy, "_available_cpus", return_value=1
+            ),
+            "not an NVIDIA build": patch.object(torch.version, "cuda", None),
+        }
+        for name, condition in cases.items():
+            self._reset()
+            with (
+                self.subTest(name),
+                condition,
+                patch.object(host_copy, "_pinned_staging") as staging,
+            ):
+                self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
+                staging.assert_not_called()
+
     def test_falls_back_to_pageable_copy_without_pinned_memory(self):
         """No pinned staging buffer must mean a plain copy, not a failed request."""
         empty = torch.empty
@@ -136,6 +156,9 @@ class TestCopyToHost(CustomTestCase):
             with self.subTest("pinned allocation fails"):
                 self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
                 self.assertIsNone(host_copy._staging.buffer)
+                # A failed pin is not paid again by the next copies.
+                self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
+                self.assertEqual(len(pin_attempts), 1)
             pin_attempts.clear()
             with (
                 self.subTest("pinning disabled"),
