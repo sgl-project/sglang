@@ -91,6 +91,64 @@ class StreamingSessionKitMixin:
         )
         self.assertEqual(ret.status_code, 200)
 
+    def test_namespace_change_drops_inherited_kv(self, gen_len=8):
+        """A turn under another cache salt or extra key (which also carries the
+        LoRA adapter) must not read KV computed in the session's earlier
+        namespace: it matches the tree like a first turn, and later turns
+        inherit from it."""
+        chunks = [
+            "Let me tell you something about France.",
+            "The capital of France is",
+            "The population of the city is",
+            "The river through the city is",
+        ]
+        # Each turn's namespace and whether it inherits the previous turn's KV.
+        turns = [
+            ({}, False),
+            ({"cache_salt": "tenant-b"}, False),
+            ({"cache_salt": "tenant-b"}, True),
+            ({"cache_salt": "tenant-b", "extra_key": "adapter-b"}, False),
+        ]
+        requests.post(self.base_url + "/flush_cache")
+        session_id = requests.post(
+            self.base_url + "/open_session",
+            json={"capacity_of_str_len": 1000, "streaming": True},
+        ).json()
+        try:
+            prev_kv_len = 0
+            for turn_idx, (chunk, (namespace, inherits)) in enumerate(
+                zip(chunks, turns)
+            ):
+                ids = self.tokenizer.encode(chunk)
+                if turn_idx and ids[0] == self.tokenizer.bos_token_id:
+                    ids = ids[1:]
+                response = requests.post(
+                    self.base_url + "/generate",
+                    json={
+                        "input_ids": ids,
+                        "session_params": {"id": session_id, "rid": None},
+                        "sampling_params": {
+                            "temperature": 0,
+                            "max_new_tokens": gen_len,
+                        },
+                        **namespace,
+                    },
+                    timeout=60,
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                meta = response.json()["meta_info"]
+                cached = meta["cached_tokens"]
+                if inherits:
+                    allowed = {prev_kv_len + off for off in self.kv_inherit_offsets}
+                    self.assertIn(cached, allowed, f"Turn {turn_idx + 1}")
+                else:
+                    self.assertEqual(cached, 0, f"Turn {turn_idx + 1}: {namespace}")
+                prev_kv_len = meta["prompt_tokens"] + meta["completion_tokens"]
+        finally:
+            requests.post(
+                self.base_url + "/close_session", json={"session_id": session_id}
+            )
+
     def test_leak_logprob_concurrent(self) -> None:
         """Concurrent multi-session × 3 logprob modes (output / input / none),
         watch for KV leak."""

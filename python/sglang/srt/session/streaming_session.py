@@ -47,11 +47,22 @@ class SessionSlot:
     # Until the first turn finishes or is retracted, its checkpoints publish
     # the prompt into the tree and move the lock onto the deepest published node.
     publishes_prompt: bool = False
+    # The namespace the record's KV was computed under (`_request_namespace`);
+    # the default is a request's with no extra key or cache salt.
+    request_namespace: tuple[Optional[str], Optional[str]] = (None, None)
 
 
 def is_virtual_node(node: Any) -> bool:
     """A slot's stand-in node: locking it is a no-op."""
     return isinstance(node, _VirtualNode)
+
+
+def _request_namespace(req: Req) -> tuple[Optional[str], Optional[str]]:
+    """The namespace a turn's history KV depends on: the extra key (LoRA
+    adapter, elastic EP size) and the caller's cache salt. The engine salt also
+    folds in the session's media, which a turn that appends media changes
+    without changing the history's KV."""
+    return (req.extra_key, req._user_cache_salt)
 
 
 def _is_streaming(req: Optional[Req]) -> bool:
@@ -100,7 +111,11 @@ class StreamingSession:
         if not _is_streaming(req) or req.to_finish is not None:
             return False
         slot = self.slots.get(req.session.session_id)
-        return slot is not None and slot.kv.holds_kv
+        return (
+            slot is not None
+            and slot.kv.holds_kv
+            and slot.request_namespace == _request_namespace(req)
+        )
 
     def try_match_prefix(self, params: MatchPrefixParams) -> Optional[MatchResult]:
         """Returns a MatchResult iff the request hits an active session slot;
@@ -114,6 +129,12 @@ class StreamingSession:
             return None
 
         req = params.req
+
+        if slot.request_namespace != _request_namespace(req):
+            # The record's KV belongs to the namespace it was computed under;
+            # a turn in another one matches the tree like a first turn.
+            self.release_session(req.session.session_id)
+            return None
 
         # [NPU] Below one aligned page, drop the slot's KV and fully prefill.
         if is_npu() and self.cache.page_size > 1:
@@ -258,7 +279,11 @@ class StreamingSession:
             return
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
-        slot = SessionSlot(kv=req.kv, publishes_prompt=True)
+        slot = SessionSlot(
+            kv=req.kv,
+            publishes_prompt=True,
+            request_namespace=_request_namespace(req),
+        )
         self._lock_to_slot(req, slot)
         self.slots[session_id] = slot
 

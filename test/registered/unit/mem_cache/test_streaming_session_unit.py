@@ -105,6 +105,7 @@ class _FakeReq:
         self.output_ids = []
         self.extra_key = None
         self.cache_salt = None
+        self._user_cache_salt = None
         self.media_prefix_identity = None
         self.last_node = None
         self.swa_branching_seqlen = None
@@ -279,6 +280,54 @@ def test_session_rewind_keeps_component_cursors_page_aligned(operation, componen
         if component == "swa"
         else [list(range(32, 64))]
     )
+
+
+@pytest.mark.parametrize(
+    "field, value, borrows",
+    [
+        ("extra_key", "adapter-b", False),
+        ("_user_cache_salt", "tenant-b", False),
+        # Appended media change only the engine salt; the history keeps its KV.
+        ("cache_salt", "sglang-mm-v1:more-media", True),
+    ],
+)
+def test_turn_borrows_the_record_only_in_its_namespace(field, value, borrows):
+    """A turn in another key namespace releases the record and matches the
+    tree like a first turn; one in the record's namespace borrows it."""
+    req_to_token = torch.arange(128, dtype=torch.int32).reshape(1, 128)
+    req_to_token_pool = _FakeReqToTokenPool(req_to_token)
+    allocator = _FakeAllocator()
+    tree_miss = MatchResult(
+        device_prefix_len=0,
+        last_device_node=None,
+        last_host_node=None,
+        best_match_node=None,
+    )
+    tree_cache = _FakeInnerCache(
+        req_to_token_pool, allocator, page_size=1, match_results=[tree_miss]
+    )
+    first = _FakeReq("session-a", req_pool_idx=0, committed=8, allocated=8)
+    first.extra_key = "adapter-a"
+    first._user_cache_salt = first.cache_salt = "tenant-a"
+    record = _finished_turn(tree_cache, first).kv
+
+    turn = _FakeReq("session-a", req_pool_idx=0, committed=0, allocated=0)
+    turn.extra_key = "adapter-a"
+    turn._user_cache_salt = turn.cache_salt = "tenant-a"
+    setattr(turn, field, value)
+    assert tree_cache.session.will_lend_record(turn) is borrows
+
+    result = tree_cache.match_prefix(SimpleNamespace(req=turn, key=list(range(12))))
+
+    if borrows:
+        assert turn.kv is record
+        assert result.device_prefix_len == 8
+    else:
+        assert result is tree_miss
+        assert turn.kv is not record
+        assert "session-a" not in tree_cache.session.slots
+        assert [t.tolist() for t in allocator.freed] == [list(range(8))]
+        assert req_to_token_pool.free_slots == [0]
 
 
 if __name__ == "__main__":
