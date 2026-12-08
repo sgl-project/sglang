@@ -1283,7 +1283,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         self.assertEqual(reqs[0].image_path, ["/tmp/warmup.png"])
 
-    def test_server_based_warmup_keeps_image_input_count(self):
+    def test_server_based_warmup_keeps_configured_images_without_bcg(self):
         server_args = MagicMock()
         server_args.warmup_steps = 1
         server_args.enable_cfg_parallel = False
@@ -1307,7 +1307,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         self.assertEqual(
             reqs[0].image_path,
-            ["/tmp/warmup.png", "/tmp/warmup.png"],
+            ["first.png", "second.png"],
         )
 
     def test_breakable_warmup_uses_configured_references(self):
