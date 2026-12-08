@@ -508,7 +508,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 elif "zeros" in weight_name:
                     # add 1 to gptq qzeros to align with awq
                     loaded_weight = loaded_weight.view(torch.uint8)
-                    full_config = layer.quant_config.full_config
+                    full_config = getattr(layer.quant_config, "full_config", None) or {}
                     offset = int(full_config.get("checkpoint_format") != "gptq_v2")
                     if layer.quant_config.weight_bits == 4:
                         loaded_weight = convert_gptq_int4_qzeros(

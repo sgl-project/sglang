@@ -118,6 +118,7 @@ class TestMoeWNA16AwqWithoutDeviceCapability(CustomTestCase):
         }
         with (
             patch.object(moe_wna16, "get_device_capability", return_value=(None, None)),
+            patch.object(moe_wna16, "is_xpu", return_value=False),
             self.assertRaisesRegex(ValueError, "not supported for the current GPU"),
         ):
             MoeWNA16Config.from_config(config)
