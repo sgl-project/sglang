@@ -102,6 +102,11 @@ class TokenizerManagerScoreMixin:
         delimiter_indices = []
 
         for item in items:
+            if not item:
+                raise ValueError(
+                    "Multi-item scoring (--enable-mis) does not support empty items; "
+                    "each item must contain at least one token."
+                )
             delimiter_indices.append(len(combined_sequence))
             combined_sequence.append(delimiter_token_id)  # Add delimiter
             combined_sequence.extend(item)  # Add item tokens
@@ -140,7 +145,6 @@ class TokenizerManagerScoreMixin:
         items: List,
         label_token_ids: Optional[List[List[int]]],
         apply_softmax: bool,
-        batch_request=None,
         return_pooled_hidden_states: bool = False,
         temperature: float = 1.0,
         return_token_logprobs: bool = False,
@@ -497,37 +501,6 @@ class TokenizerManagerScoreMixin:
             for idx, tok in enumerate(token_ids)
             if tok == embed_override_token_id
         ]
-
-    def _resolve_embed_overrides_for_request(
-        self,
-        query: List[int],
-        item: List[int],
-        embed_override_token_id: int,
-        query_embed_overrides: Optional[List[torch.Tensor]],
-        item_embeds: Optional[List[torch.Tensor]],
-        item_position_offset: int,
-        item_label: str,
-    ) -> Optional[PositionalEmbeds]:
-        """Resolve embed overrides for a query+item pair; None when no overrides exist."""
-        q_embeds, q_positions = self._resolve_overrides_for_sequence(
-            query,
-            query_embed_overrides,
-            embed_override_token_id,
-            position_offset=0,
-            label="query",
-        )
-        i_embeds, i_positions = self._resolve_overrides_for_sequence(
-            item,
-            item_embeds,
-            embed_override_token_id,
-            position_offset=item_position_offset,
-            label=item_label,
-        )
-        all_embeds = q_embeds + i_embeds
-        all_positions = q_positions + i_positions
-        if not all_embeds:
-            return None
-        return PositionalEmbeds(embeds=all_embeds, positions=all_positions)
 
     # ------------------------------------------------------------------
     # Input preparation (tokenization + input_ids construction)
@@ -965,7 +938,9 @@ class TokenizerManagerScoreMixin:
             )
         if items is None:
             raise ValueError("items must be provided")
-        if not items:
+        if not items and not (
+            isinstance(items, str) and get_exec().features.enable_mis
+        ):
             return ScoreResult(
                 scores=[], token_logprobs=[] if return_token_logprobs else None
             )
@@ -1087,6 +1062,10 @@ class TokenizerManagerScoreMixin:
                 input_ids = [combined_input_ids]
             else:
                 # Single-item scoring: create separate prompts for each item
+                if not all(isinstance(item, str) for item in items_list):
+                    raise ValueError(
+                        "Invalid combination of query/items types for score_request."
+                    )
                 if item_first:
                     text_prompts = [f"{item}{query}" for item in items_list]
                 else:
@@ -1251,7 +1230,6 @@ class TokenizerManagerScoreMixin:
                 items,
                 label_token_ids,
                 apply_softmax,
-                batch_request,
                 return_pooled_hidden_states,
                 temperature,
                 return_token_logprobs,

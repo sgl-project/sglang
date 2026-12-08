@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -13,7 +13,10 @@ from safetensors import safe_open
 from torch import nn
 from torch.distributed.fsdp import MixedPrecisionPolicy
 
-from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.pi05 import (
+    Pi05PipelineConfig,
+    _DefaultTokenizerName,
+)
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
     tensor_model_parallel_all_gather,
@@ -53,6 +56,10 @@ from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_tensor_from_rank,
     get_vla_split_group,
 )
+from sglang.multimodal_gen.runtime.vla.pi05_ragged import (
+    VLARaggedDenoiseRunner,
+    ragged_attention_available,
+)
 from sglang.multimodal_gen.runtime.vla.prefix_cache import (
     PrefixContext,
     VLADensePrefixCache,
@@ -71,7 +78,6 @@ logger = init_logger(__name__)
 class Pi05CheckpointManifest:
     model_path: str
     safetensor_files: list[str] = field(default_factory=list)
-    component_keys: dict[str, list[str]] = field(default_factory=dict)
     skipped_lm_head_keys: list[str] = field(default_factory=list)
 
 
@@ -160,22 +166,12 @@ class Pi05PolicyModel(nn.Module):
             )
 
             components = validate_quantization_config(quantization_config)
-            if (
-                self.runtime_role != "all"
-                or prefix_tensor_parallel
-                or (
-                    model_parallel_is_initialized()
-                    and get_sequence_parallel_world_size() > 1
-                )
-                or any(
-                    value
-                    for key, value in vars(config).items()
-                    if key.startswith("offload_") and not key.endswith("empty_cache")
-                )
-                or device.type != "cuda"
-                or current_platform.is_rocm()
-                or torch.cuda.get_device_capability(device) < (8, 9)
-                or dtype != torch.bfloat16
+            if not self._supports_resident_quantization(
+                config=config,
+                device=device,
+                dtype=dtype,
+                prefix_tensor_parallel=prefix_tensor_parallel,
+                min_capability=(8, 9),
             ):
                 raise ValueError(
                     "Pi0.5 ModelOpt FP8 requires single-GPU resident BF16 inference"
@@ -205,6 +201,12 @@ class Pi05PolicyModel(nn.Module):
             )
 
             finalize_fp8_weights(self.core_model, self._fp8_projection_names)
+        self._w8a8_projection_names = self._quantize_w8a8_projections(
+            config=config,
+            device=device,
+            dtype=dtype,
+            prefix_tensor_parallel=prefix_tensor_parallel,
+        )
         if self.runtime_role != "all":
             logger.info("Pi05 split runtime role on rank: %s", self.runtime_role)
         self.action_expert = Pi05ActionExpert(config, self.core_model)
@@ -219,6 +221,81 @@ class Pi05PolicyModel(nn.Module):
             max_entries=config.action_cuda_graph_max_entries,
             evict_on_miss=evict_graphs_on_miss,
         )
+        self._ragged_runner: VLARaggedDenoiseRunner | None = None
+
+    def _supports_resident_quantization(
+        self,
+        *,
+        config: Pi05PipelineConfig,
+        device: torch.device,
+        dtype: torch.dtype,
+        prefix_tensor_parallel: bool,
+        min_capability: tuple[int, int],
+    ) -> bool:
+        return not (
+            self.runtime_role != "all"
+            or prefix_tensor_parallel
+            or (
+                model_parallel_is_initialized()
+                and get_sequence_parallel_world_size() > 1
+            )
+            or any(
+                value
+                for key, value in vars(config).items()
+                if key.startswith("offload_") and not key.endswith("empty_cache")
+            )
+            or device.type != "cuda"
+            or current_platform.is_rocm()
+            or torch.cuda.get_device_capability(device) < min_capability
+            or dtype != torch.bfloat16
+        )
+
+    def _quantize_w8a8_projections(
+        self,
+        *,
+        config: Pi05PipelineConfig,
+        device: torch.device,
+        dtype: torch.dtype,
+        prefix_tensor_parallel: bool,
+    ) -> list[str]:
+        if config.fp8_components:
+            label, components, min_capability = "FP8", config.fp8_components, (8, 9)
+        elif config.int8_components:
+            label, components, min_capability = "INT8", config.int8_components, (8, 0)
+        else:
+            return []
+        if self._fp8_projection_names:
+            raise ValueError(
+                f"Pi0.5 online {label} cannot be combined with a ModelOpt FP8 checkpoint"
+            )
+        if not self._supports_resident_quantization(
+            config=config,
+            device=device,
+            dtype=dtype,
+            prefix_tensor_parallel=prefix_tensor_parallel,
+            min_capability=min_capability,
+        ):
+            raise ValueError(
+                f"Pi0.5 online {label} requires single-GPU resident BF16 inference "
+                f"on sm{min_capability[0]}{min_capability[1]}+"
+            )
+        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+            quantize_projections_fp8,
+            quantize_projections_int8,
+        )
+
+        quantize = (
+            quantize_projections_fp8 if label == "FP8" else quantize_projections_int8
+        )
+        names = quantize(self.core_model, components)
+        torch.cuda.empty_cache()
+        logger.info(
+            "Pi05 %s W8A8: quantized %d projections in %s",
+            label,
+            len(names),
+            components,
+        )
+        return names
 
     def _should_use_prefix_tensor_parallel(self) -> bool:
         if self.runtime_role not in ("all", "prefix"):
@@ -476,19 +553,23 @@ class Pi05PolicyModel(nn.Module):
         *,
         dtype: torch.dtype | None = None,
     ) -> Pi05PolicyModel:
+        dtype = dtype or cls._dtype_from_config(config.materialize_dtype)
+        if dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError(f"Pi05 supports bf16 or fp32 weights, got {dtype}")
         local_path = maybe_download_model(
             model_path,
             force_diffusers_model=False,
             allow_patterns=["*.json", "*.model", "*.safetensors", "*.txt"],
         )
-        cls._apply_checkpoint_config(local_path, config)
+        cls._apply_checkpoint_tokenizer(local_path, config)
         config_path = Path(local_path) / "config.json"
         quantization_config = None
         if config_path.exists():
             with config_path.open(encoding="utf-8") as f:
-                quantization_config = json.load(f).get("quantization_config")
+                checkpoint_config = json.load(f)
+            config.load_checkpoint_config(checkpoint_config)
+            quantization_config = checkpoint_config.get("quantization_config")
         device = torch.device(current_platform.device_type)
-        dtype = dtype or cls._dtype_from_config(config.materialize_dtype)
         manifest = cls._inspect_checkpoint(local_path, config)
         logger.info(
             "Loaded Pi05 checkpoint manifest from %s (%d safetensors, %d skipped lm_head tensors)",
@@ -516,63 +597,58 @@ class Pi05PolicyModel(nn.Module):
             return torch.float32
         raise ValueError(f"Unsupported Pi05 dtype: {dtype_name}")
 
+    _TOKENIZER_ARTIFACT_FILES = (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "tokenizer.model",
+        "spiece.model",
+        "vocab.json",
+        "sentencepiece.bpe.model",
+    )
+
     @staticmethod
-    def _apply_checkpoint_config(
+    def _apply_checkpoint_tokenizer(
         model_path: str,
         config: Pi05PipelineConfig,
     ) -> None:
-        config_path = Path(model_path) / "config.json"
-        if not config_path.exists():
-            return
-        with open(config_path, encoding="utf-8") as f:
-            payload = json.load(f)
-
-        config.paligemma_variant = payload.get(
-            "paligemma_variant", config.paligemma_variant
-        )
-        config.action_expert_variant = payload.get(
-            "action_expert_variant", config.action_expert_variant
-        )
-        config.action_horizon = int(payload.get("chunk_size", config.action_horizon))
-        config.n_action_steps = int(
-            payload.get("n_action_steps", config.n_action_steps)
-        )
-        config.action_dim = int(payload.get("max_action_dim", config.action_dim))
-        config.state_dim = int(payload.get("max_state_dim", config.state_dim))
-        config.default_num_inference_steps = int(
-            payload.get("num_inference_steps", config.default_num_inference_steps)
-        )
-        config.max_token_len = int(
-            payload.get("tokenizer_max_length", config.max_token_len)
-        )
-        config.time_embedding_min_period = float(
-            payload.get("min_period", config.time_embedding_min_period)
-        )
-        config.time_embedding_max_period = float(
-            payload.get("max_period", config.time_embedding_max_period)
-        )
-        if "image_resolution" in payload:
-            resolution = tuple(payload["image_resolution"])
-            config.image_size = (int(resolution[0]), int(resolution[1]))
-        input_features = payload.get("input_features") or {}
-        image_keys = []
-        for key, feature in input_features.items():
-            if feature.get("type") == "VISUAL":
-                image_keys.append(key.rsplit(".", 1)[-1])
-            elif feature.get("type") == "STATE":
-                shape = feature.get("shape") or []
-                if shape:
-                    config.state_dim = int(shape[0])
-        config.empty_cameras = int(payload.get("empty_cameras", 0) or 0)
-        image_keys.extend(f"empty_camera_{i}" for i in range(config.empty_cameras))
-        if image_keys:
-            config.image_keys = tuple(image_keys)
-
-        output_features = payload.get("output_features") or {}
-        action_feature = output_features.get("action") or {}
-        action_shape = action_feature.get("shape") or []
-        if action_shape:
-            config.output_action_dim = int(action_shape[0])
+        if isinstance(config.tokenizer_name, _DefaultTokenizerName):
+            processor_path = Path(model_path) / "policy_preprocessor.json"
+            try:
+                if processor_path.is_file():
+                    with processor_path.open(encoding="utf-8") as f:
+                        payload = json.load(f)
+                    steps = payload.get("steps") if isinstance(payload, dict) else None
+                    if isinstance(steps, list):
+                        model_root: Path | None = None
+                        for step in steps:
+                            if not isinstance(step, dict):
+                                continue
+                            artifacts = step.get("artifacts")
+                            if not isinstance(artifacts, dict):
+                                continue
+                            name = artifacts.get("tokenizer_name")
+                            if not isinstance(name, str) or not name or "\x00" in name:
+                                continue
+                            rel = Path(name)
+                            if rel.is_absolute():
+                                continue
+                            if model_root is None:
+                                model_root = Path(model_path).resolve()
+                            candidate = (model_root / rel).resolve()
+                            if (
+                                candidate.is_relative_to(model_root)
+                                and candidate.is_dir()
+                                and any(
+                                    (candidate / fname).is_file()
+                                    for fname in Pi05PolicyModel._TOKENIZER_ARTIFACT_FILES
+                                )
+                            ):
+                                config.tokenizer_name = str(candidate)
+                                break
+            except Exception as e:
+                logger.warning(
+                    "Ignoring LeRobot processor config %s: %s", processor_path, e
+                )
 
     @staticmethod
     def _inspect_checkpoint(
@@ -580,18 +656,37 @@ class Pi05PolicyModel(nn.Module):
         config: Pi05PipelineConfig,
     ) -> Pi05CheckpointManifest:
         path = Path(model_path)
-        safetensor_files = sorted(str(p) for p in path.glob("*.safetensors"))
-        component_keys = {name: [] for name in config.loader_component_map}
+        weight_files = set(path.glob("*.safetensors"))
+        default = Pi05PipelineConfig()
+        for name in ("policy_preprocessor.json", "policy_postprocessor.json"):
+            processor_path = path / name
+            try:
+                if processor_path.is_file():
+                    with processor_path.open(encoding="utf-8") as f:
+                        processor = json.load(f)
+                    state_files = weight_files & {
+                        path / step["state_file"]
+                        for step in processor.get("steps", [])
+                        if step.get("state_file")
+                    }
+                    for state_file in state_files:
+                        with safe_open(state_file, framework="pt", device="cpu") as f:
+                            keys = f.keys()
+                        if any(
+                            Pi05PolicyModel._component_for_source_key(key, default)
+                            is not None
+                            for key in keys
+                        ):
+                            raise ValueError(f"{state_file.name} holds model weights")
+                    weight_files -= state_files
+            except Exception as e:
+                logger.warning(
+                    "Ignoring LeRobot processor config %s: %s", processor_path, e
+                )
+        # LeRobot stores normalization state beside the neural network weights.
+        # Its pre/postprocessor files can contain the same tensor names.
+        safetensor_files = sorted(str(p) for p in weight_files)
         skipped_lm_head_keys: list[str] = []
-
-        try:
-            from safetensors import safe_open
-        except ImportError:
-            return Pi05CheckpointManifest(
-                model_path=model_path,
-                safetensor_files=safetensor_files,
-                component_keys=component_keys,
-            )
 
         for filename in safetensor_files:
             with safe_open(filename, framework="pt", device="cpu") as f:
@@ -601,16 +696,10 @@ class Pi05PolicyModel(nn.Module):
                         and key == "paligemma_with_expert.gemma_expert.lm_head.weight"
                     ):
                         skipped_lm_head_keys.append(key)
-                        continue
-                    for component, prefixes in config.loader_component_map.items():
-                        if any(key.startswith(prefix) for prefix in prefixes):
-                            component_keys[component].append(key)
-                            break
 
         return Pi05CheckpointManifest(
             model_path=model_path,
             safetensor_files=safetensor_files,
-            component_keys=component_keys,
             skipped_lm_head_keys=skipped_lm_head_keys,
         )
 
@@ -654,16 +743,17 @@ class Pi05PolicyModel(nn.Module):
             )
         return list(dict.fromkeys(candidates))
 
-    def _component_for_source_key(self, key: str) -> str | None:
+    @staticmethod
+    def _component_for_source_key(key: str, config: Pi05PipelineConfig) -> str | None:
         if key in {
             "paligemma_with_expert.paligemma.lm_head.weight",
             "paligemma_with_expert.paligemma.model.lm_head.weight",
         }:
             return "paligemma"
-        candidates = self._candidate_weight_keys(key)
+        candidates = Pi05PolicyModel._candidate_weight_keys(key)
         if not candidates:
             return None
-        for component, prefixes in self.config.loader_component_map.items():
+        for component, prefixes in config.loader_component_map.items():
             if any(
                 candidate.startswith(prefix)
                 for candidate in candidates
@@ -676,7 +766,7 @@ class Pi05PolicyModel(nn.Module):
         components = self._ROLE_COMPONENTS[self.runtime_role]
         if components is None:
             return True
-        component = self._component_for_source_key(key)
+        component = self._component_for_source_key(key, self.config)
         return component in components
 
     def _should_read_source_key(self, key: str) -> bool:
@@ -999,7 +1089,7 @@ class Pi05PolicyModel(nn.Module):
             current_image_masks = list(current_inputs[image_count : 2 * image_count])
             current_tokens = current_inputs[-2]
             current_token_masks = current_inputs[-1]
-            past_key_values, prefix_pad_masks, full_attention = (
+            past_key_values, prefix_pad_masks, full_attention, camera_token_counts = (
                 self.core_model.encode_prefix(
                     current_images,
                     current_image_masks,
@@ -1007,6 +1097,7 @@ class Pi05PolicyModel(nn.Module):
                     current_token_masks,
                     prefix_full_attention_hint=prefix_full_attention_hint,
                     tokens_trimmed=preserve_token_shape,
+                    return_camera_token_counts=True,
                 )
             )
             past_key_values = self._materialize_prefix_kv_for_action(past_key_values)
@@ -1018,6 +1109,7 @@ class Pi05PolicyModel(nn.Module):
                     "full_attention": full_attention,
                     "prompt_token_bucket": prompt_bucket,
                     "cuda_graph_eligible": not prompt_bucket_miss,
+                    "camera_token_counts": camera_token_counts,
                 },
             )
 
@@ -1221,6 +1313,80 @@ class Pi05PolicyModel(nn.Module):
         end = start + local_len
         return x_t[:, start:end].contiguous(), start
 
+    def _compact_action_prefix(
+        self,
+        observation: VLAObservationBatch,
+        context: PrefixContext,
+    ) -> PrefixContext:
+        camera_tokens = context.layout.get("camera_token_counts", ())
+        cache = context.past_key_values
+        if (
+            len(camera_tokens) < 3
+            or not isinstance(cache, VLADensePrefixCache)
+            or not cache
+            or not cache[0][0].is_cuda
+            or not current_platform.is_cuda()
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return context
+
+        camera_order = observation.metadata["camera_order"]
+        third_camera_mask = observation.image_masks[camera_order[2]]
+        if not third_camera_mask.is_cpu or third_camera_mask.any().item():
+            return context
+
+        # Retain partial tiles so the surviving tokens keep their positions in
+        # the key tiles used by the fused attention kernels.
+        tile_size = 128
+        camera_start = sum(camera_tokens[:2])
+        camera_end = camera_start + camera_tokens[2]
+        start = (camera_start + tile_size - 1) // tile_size * tile_size
+        end = camera_end // tile_size * tile_size
+        length = context.prefix_len
+        if start >= end:
+            return context
+
+        def retain_tokens(tensor: torch.Tensor, dim: int) -> torch.Tensor:
+            return torch.cat(
+                (tensor.narrow(dim, 0, start), tensor.narrow(dim, end, length - end)),
+                dim=dim,
+            )
+
+        removed = end - start
+        remaining_camera_tokens = (
+            *camera_tokens[:2],
+            camera_tokens[2] - removed,
+            *camera_tokens[3:],
+        )
+        prompt_len = length - sum(camera_tokens)
+        prompt_mask = observation.token_masks[:, :prompt_len]
+        masks = [
+            observation.image_masks[camera]
+            for camera, count in zip(camera_order, remaining_camera_tokens, strict=True)
+            if count
+        ]
+        masks.append(prompt_mask)
+
+        # Only false entries are removed, so action positions still start
+        # after the same number of visible prefix tokens.
+        return replace(
+            context,
+            past_key_values=VLADensePrefixCache(
+                (retain_tokens(key, -2), retain_tokens(value, -2), window)
+                for key, value, window in cache
+            ),
+            prefix_pad_masks=retain_tokens(context.prefix_pad_masks, -1),
+            prefix_len=length - removed,
+            layout={
+                **context.layout,
+                "camera_token_counts": remaining_camera_tokens,
+                # A prompt bucket can extend beyond the host mask.
+                "full_attention": prompt_mask.shape[1] == prompt_len
+                and all(mask.is_cpu and mask.all().item() for mask in masks),
+            },
+        )
+
     def sample_actions(
         self,
         observation: VLAObservationBatch,
@@ -1256,6 +1422,9 @@ class Pi05PolicyModel(nn.Module):
         action_position_offset = 0
         if action_sp_enabled:
             x_t, action_position_offset = self._shard_action_sequence(x_t)
+
+        if split is None and observation is not None:
+            prefix_context = self._compact_action_prefix(observation, prefix_context)
 
         full_attention = bool(prefix_context.layout.get("full_attention", False))
         graph_enabled = (
@@ -1298,6 +1467,110 @@ class Pi05PolicyModel(nn.Module):
             self._move_action_modules_to_device(torch.device("cpu"))
             torch.cuda.empty_cache()
         return x_t
+
+    def ragged_actions_supported(self, prefix_context: PrefixContext) -> bool:
+        """Whether a batch can denoise over ragged prefixes without padding."""
+        key = next(iter(prefix_context.past_key_values))[0]
+        return (
+            self.runtime_role == "all"
+            and get_vla_split_group() is None
+            and not self._offload_action_expert_between_requests()
+            and key.dtype in (torch.bfloat16, torch.float16)
+            and ragged_attention_available(key.device)
+        )
+
+    def _ragged_denoise_runner(self, batch_size: int) -> VLARaggedDenoiseRunner:
+        runner = self._ragged_runner
+        if runner is None or runner.max_batch_size < batch_size:
+            vision = (
+                self.core_model.paligemma_with_expert.paligemma.config.vision_config
+            )
+            tokens_per_camera = (vision.image_size // vision.patch_size) ** 2
+            longest = (
+                len(self.config.image_keys) * tokens_per_camera
+                + self.config.max_token_len
+                + self.config.action_horizon
+            )
+            expert = self.core_model.paligemma_with_expert.gemma_expert.model.config
+            runner = VLARaggedDenoiseRunner(
+                num_layers=expert.num_hidden_layers,
+                kv_heads=expert.num_key_value_heads,
+                head_dim=expert.head_dim,
+                stride=-(-longest // 64) * 64,
+                action_len=self.config.action_horizon,
+                # The default grouped batch cap; a larger group reallocates once.
+                max_batch_size=max(batch_size, 8),
+                dtype=self.dtype,
+                device=self.device,
+                use_cuda_graph=self.graph_runner.enabled,
+            )
+            self._ragged_runner = runner
+        return runner
+
+    @torch.inference_mode()
+    def ragged_denoise(
+        self,
+        prefix_context: PrefixContext,
+        x_t: torch.Tensor,
+        timesteps: list[torch.Tensor],
+        dts: list[float],
+        *,
+        use_cuda_graph: bool = True,
+    ) -> torch.Tensor:
+        """Run one Euler step per entry of ``timesteps`` (each ``[batch]``) on ``x_t`` in place."""
+        batch_size = x_t.shape[0]
+        runner = self._ragged_denoise_runner(batch_size)
+        cache = runner.cache(batch_size)
+        cache.load(prefix_context)
+        position_ids = cache.action_position_ids()
+
+        def step(current_cache, current_positions, current_x, current_t):
+            return self.core_model.denoise_step(
+                None,
+                current_cache,
+                current_x,
+                current_t,
+                denoise_layout=(None, current_positions),
+            )
+
+        uniform_dt = dts[0] if all(dt == dts[0] for dt in dts) else None
+        for timestep in timesteps:
+            if use_cuda_graph:
+                velocity = runner.step(step, cache, position_ids, x_t, timestep)
+            else:
+                velocity = step(cache, position_ids, x_t, timestep)
+            if uniform_dt is not None:
+                x_t.add_(velocity, alpha=uniform_dt)
+            else:
+                for row, dt in enumerate(dts):
+                    x_t[row : row + 1].add_(velocity[row : row + 1], alpha=dt)
+        return x_t
+
+    def sample_actions_ragged(
+        self,
+        prefix_context: PrefixContext,
+        *,
+        noise: torch.Tensor | None,
+        num_steps: int,
+        use_cuda_graph: bool = True,
+    ) -> torch.Tensor:
+        """Denoise a grouped batch whose rows keep their own prefix lengths."""
+        batch_size = prefix_context.prefix_pad_masks.shape[0]
+        x_t = (
+            self.sample_noise(batch_size)
+            if noise is None
+            else noise.to(device=self.device, dtype=torch.float32).clone()
+        )
+        timesteps = torch.linspace(
+            1.0, 1.0 / num_steps, num_steps, dtype=torch.float32, device=self.device
+        )
+        return self.ragged_denoise(
+            prefix_context,
+            x_t,
+            [t.expand(batch_size) for t in timesteps],
+            [-1.0 / num_steps] * batch_size,
+            use_cuda_graph=use_cuda_graph,
+        )
 
     def warmup_actions(self, batch_size: int = 1) -> torch.Tensor:
         return torch.zeros(

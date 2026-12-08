@@ -30,9 +30,8 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh && \
     mv /root/.local/bin/uv /root/.local/bin/uvx /usr/local/bin/ && \
     uv venv --python 3.12
 
-RUN echo -e '[[index]]\nname = "torch"\nurl = "https://download.pytorch.org/whl/cpu"\n\n[[index]]\nname = "torchvision"\nurl = "https://download.pytorch.org/whl/cpu"\n\n[[index]]\nname = "torchaudio"\nurl = "https://download.pytorch.org/whl/cpu"\n\n[[index]]\nname = "triton"\nurl = "https://download.pytorch.org/whl/cpu"' > .venv/uv.toml
-
-ENV UV_CONFIG_FILE=/opt/.venv/uv.toml
+# Only resolve PyTorch packages from the CPU wheel index.
+ENV UV_TORCH_BACKEND=cpu
 
 WORKDIR /sgl-workspace
 RUN source /opt/.venv/bin/activate && \
@@ -48,7 +47,6 @@ RUN source /opt/.venv/bin/activate && \
     uv pip install . && \
     uv pip install "sgl-eval==0.1.0"
 
-ENV SGLANG_USE_CPU_ENGINE=1
 ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4:/usr/lib/x86_64-linux-gnu/libtbbmalloc.so:/opt/.venv/lib/libiomp5.so
 ENV PATH="/opt/.venv/bin:$PATH"
 RUN echo 'source /opt/.venv/bin/activate' >> /root/.bashrc

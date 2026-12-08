@@ -14,6 +14,7 @@
 """Unit tests for sglang/srt/model_executor/weight_checker.py."""
 
 import unittest
+from types import SimpleNamespace
 from typing import Iterable, List
 from unittest.mock import patch
 
@@ -45,7 +46,7 @@ from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
-register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
 register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
 
 
@@ -618,6 +619,18 @@ class TestResetTensors(_WeightCheckerTestBase):
         self.checker._reset_tensors()
         self.assertEqual(self.model.gate_proj_weight_fp32_cache.data_ptr(), before_ptr)
         self.assertFalse(torch.equal(self.model.gate_proj_weight_fp32_cache, before))
+
+    def test_refuses_weight_cache_weights(self):
+        """Cached weights are the daemon's shared copy, read-only under HIP vmm_fd,
+        so a reset must refuse before writing any of them."""
+        before = self.model.w.clone()
+        with patch(
+            "sglang.srt.model_executor.weight_checker.get_model",
+            return_value=SimpleNamespace(weight_cache_mode="client"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "weight cache is active"):
+                self.checker._reset_tensors()
+        torch.testing.assert_close(self.model.w, before)
 
 
 class TestCompare(_WeightCheckerTestBase):

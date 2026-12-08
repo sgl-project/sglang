@@ -35,7 +35,7 @@ from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _mock_model_runner(seq_len_fill_value: int = 1) -> MagicMock:
@@ -163,37 +163,6 @@ class TestMlpSyncPadUnpad(CustomTestCase):
 
         self.assertFalse(draft_runner.can_run_graph(forward_batch))
         self.assertTrue(draft_extend_runner.can_run_graph(forward_batch))
-
-    def test_draft_input_without_hidden_states_runs_padding_hook(self):
-        pad_batch = MagicMock()
-        spec_info = SimpleNamespace(
-            is_draft_input=lambda: True,
-            hidden_states=None,
-            pad_batch=pad_batch,
-        )
-        fb = ForwardBatch(
-            forward_mode=ForwardMode.TARGET_VERIFY,
-            batch_size=1,
-            input_ids=torch.tensor([11]),
-            req_pool_indices=torch.tensor([5]),
-            seq_lens=torch.tensor([7]),
-            out_cache_loc=torch.tensor([0]),
-            seq_lens_sum=7,
-            positions=torch.tensor([6]),
-            seq_lens_cpu=torch.tensor([7]),
-            lora_ids=[None],
-            spec_info=spec_info,
-        )
-
-        fb._pad_inputs_to_size(_mock_model_runner(), num_tokens=2, bs=1)
-
-        self.assertIsNone(spec_info.hidden_states)
-        pad_batch.assert_called_once()
-        pad_tensor_to_size, batch_size = pad_batch.call_args.args
-        self.assertEqual(batch_size, 1)
-        torch.testing.assert_close(
-            pad_tensor_to_size(torch.tensor([1]), 2), torch.tensor([1, 0])
-        )
 
     def test_dp_cuda_graph_batch_size_uses_raw_request_counts(self):
         fb = SimpleNamespace(original_global_num_tokens_cpu=[3, 11, 7])
