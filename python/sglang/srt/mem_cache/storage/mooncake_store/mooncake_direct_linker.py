@@ -1021,24 +1021,26 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         """Route each page's ranges to the object that holds them, cutting a
         range that crosses the boundary. ``keys`` holds two keys per page."""
         head = self.page_pack_head
-        result = ([], [], [], [])
-        for page, row in enumerate(zip(ptrs, sizes, offsets)):
-            parts = ([], [], []), ([], [], [])
-            for ptr, size, offset in zip(*row):
-                first = min(size, max(0, head - offset))
-                if first:
-                    for column, value in zip(parts[0], (ptr, first, offset)):
-                        column.append(value)
-                if size > first:
-                    rest = (ptr + first, size - first, offset + first - head)
-                    for column, value in zip(parts[1], rest):
-                        column.append(value)
-            for part, columns in enumerate(parts):
-                if columns[0]:
-                    result[0].append(keys[2 * page + part])
-                    for out, column in zip(result[1:], columns):
-                        out.append(column)
-        return result
+        ptrs, sizes, offsets = (
+            np.asarray(column, dtype=np.int64) for column in (ptrs, sizes, offsets)
+        )
+        # Bytes of each range that fall in the first object.
+        first = np.clip(head - offsets, 0, sizes)
+        # Indexed by page, object, range: selecting flattens in key order.
+        mask = np.stack((first > 0, sizes > first), axis=1)
+        counts = mask.sum(axis=2).ravel()
+        ends = np.cumsum(counts[counts > 0]).tolist()
+        starts = [0] + ends[:-1]
+        columns = (
+            (ptrs, ptrs + first),
+            (first, sizes - first),
+            (offsets, offsets + first - head),
+        )
+        result = [[key for key, count in zip(keys, counts.tolist()) if count]]
+        for column in columns:
+            flat = np.stack(column, axis=1)[mask].tolist()
+            result.append([flat[start:end] for start, end in zip(starts, ends)])
+        return tuple(result)
 
     def _range_get_reads(
         self, name: PoolName, keys: list[str], locations: np.ndarray, group: range
