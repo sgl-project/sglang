@@ -18,6 +18,12 @@ register_cuda_ci(est_time=39, stage="base-b", runner_config="4-gpu-b200")
 
 _HIDDEN_SIZE = 2048
 _INTERMEDIATE_SIZE = 2048
+# What DualGemm reads from the exec config at construction: serving defaults.
+_EXECUTION = SimpleNamespace(
+    deterministic=SimpleNamespace(
+        enable_deterministic_inference=False, rl_on_policy_target=None
+    )
+)
 
 
 def _initialize_mlp_weights(mlp, dtype):
@@ -44,13 +50,16 @@ def _initialize_mlp_weights(mlp, dtype):
     return mlp, generator
 
 
-def _make_llama_mlp(quant_config=None, dtype=torch.bfloat16):
+def _make_llama_mlp(quant_config=None, dtype=torch.bfloat16, execution=_EXECUTION):
     from sglang.srt.models.llama import LlamaMLP
 
     original_dtype = torch.get_default_dtype()
     torch.set_default_dtype(dtype)
     try:
-        with get_parallel().override(tp_rank=0, tp_size=1):
+        with (
+            get_parallel().override(tp_rank=0, tp_size=1),
+            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=execution),
+        ):
             mlp = LlamaMLP(
                 _HIDDEN_SIZE,
                 _INTERMEDIATE_SIZE,
@@ -63,13 +72,16 @@ def _make_llama_mlp(quant_config=None, dtype=torch.bfloat16):
     return _initialize_mlp_weights(mlp, dtype)
 
 
-def _make_qwen2_mlp(dtype=torch.bfloat16):
+def _make_qwen2_mlp(dtype=torch.bfloat16, execution=_EXECUTION):
     from sglang.srt.models.qwen2 import Qwen2MLP
 
     original_dtype = torch.get_default_dtype()
     torch.set_default_dtype(dtype)
     try:
-        with get_parallel().override(tp_rank=0, tp_size=1):
+        with (
+            get_parallel().override(tp_rank=0, tp_size=1),
+            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=execution),
+        ):
             mlp = Qwen2MLP(
                 _HIDDEN_SIZE,
                 _INTERMEDIATE_SIZE,
@@ -205,18 +217,8 @@ class TestDualGemm(CustomTestCase):
 
     def test_quack_swiglu_prefill_token_gate(self):
         """SM100 / SM90 QuACK SwiGLU takes batches at/above the token gate only."""
-        from sglang.srt.environ import envs
 
-        execution = SimpleNamespace(
-            deterministic=SimpleNamespace(
-                enable_deterministic_inference=False, rl_on_policy_target=None
-            )
-        )
-        with (
-            envs.SGLANG_USE_QUACK_SWIGLU_GEMM.override(True),
-            envs.SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS.override(64),
-            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=execution),
-        ):
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
             mlp, generator = _make_llama_mlp()
         self.assertEqual(mlp.dual_gemm.mode, DualGemmQuantMode.UNQUANT)
         x = torch.randn(
@@ -228,13 +230,13 @@ class TestDualGemm(CustomTestCase):
             _forward_mode(ForwardMode.EXTEND),
         ):
             self.assertFalse(
-                mlp.dual_gemm._quack_prefill_applies(x[:63], mlp.gate_up_proj)
+                mlp.dual_gemm._select(x[:63], mlp.gate_up_proj) == "prefill"
             )
             self.assertFalse(
-                mlp.dual_gemm._quack_prefill_applies(x[:16], mlp.gate_up_proj)
+                mlp.dual_gemm._select(x[:16], mlp.gate_up_proj) == "prefill"
             )
             self.assertTrue(mlp.dual_gemm.can_run(x[:16], mlp.gate_up_proj))
-            self.assertTrue(mlp.dual_gemm._quack_prefill_applies(x, mlp.gate_up_proj))
+            self.assertTrue(mlp.dual_gemm._select(x, mlp.gate_up_proj) == "prefill")
             gate_up, _ = mlp.gate_up_proj(x)
             expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
             with patch(
@@ -246,34 +248,25 @@ class TestDualGemm(CustomTestCase):
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2.5e-1)
 
     def test_quack_swiglu_prefill_skips_non_extend_modes(self):
-        """A batch above the token gate takes QuACK only in an extend forward."""
-        from sglang.srt.environ import envs
+        """A batch above the token gate takes QuACK only in an EXTEND or MIXED forward."""
 
-        execution = SimpleNamespace(
-            deterministic=SimpleNamespace(
-                enable_deterministic_inference=False, rl_on_policy_target=None
-            )
-        )
-        with (
-            envs.SGLANG_USE_QUACK_SWIGLU_GEMM.override(True),
-            envs.SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS.override(64),
-            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=execution),
-        ):
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
             mlp, generator = _make_llama_mlp()
         x = torch.randn(
             (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
         )
         with torch.inference_mode(), get_parallel().override(tp_group=object()):
             # No published batch, as in decode CUDA-graph capture.
-            self.assertFalse(mlp.dual_gemm._quack_prefill_applies(x, mlp.gate_up_proj))
+            self.assertFalse(mlp.dual_gemm._select(x, mlp.gate_up_proj) == "prefill")
             for mode in (
                 ForwardMode.DECODE,
                 ForwardMode.TARGET_VERIFY,
                 ForwardMode.IDLE,
+                ForwardMode.DLLM_EXTEND,
             ):
                 with self.subTest(mode=mode.name), _forward_mode(mode):
                     self.assertFalse(
-                        mlp.dual_gemm._quack_prefill_applies(x, mlp.gate_up_proj)
+                        mlp.dual_gemm._select(x, mlp.gate_up_proj) == "prefill"
                     )
                     self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
             with _forward_mode(ForwardMode.DECODE):
@@ -288,8 +281,47 @@ class TestDualGemm(CustomTestCase):
             for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
                 with self.subTest(mode=mode.name), _forward_mode(mode):
                     self.assertTrue(
-                        mlp.dual_gemm._quack_prefill_applies(x, mlp.gate_up_proj)
+                        mlp.dual_gemm._select(x, mlp.gate_up_proj) == "prefill"
                     )
+
+    def test_disable_turns_off_quack_prefill(self):
+        """disable() (Inkling's interleaved gate/up) also keeps prefill off QuACK."""
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+            mlp, generator = _make_llama_mlp()
+        mlp.dual_gemm.disable()
+        x = torch.randn(
+            (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        with (
+            torch.inference_mode(),
+            get_parallel().override(tp_group=object()),
+            _forward_mode(ForwardMode.EXTEND),
+        ):
+            self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+            self.assertIsNone(mlp.dual_gemm._choice)  # a False keeps no reference to x
+            gate_up, _ = mlp.gate_up_proj(x)
+            expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
+            with patch(
+                "sglang.kernels.ops.gemm.dual_gemm_swiglu_quack_prefill",
+                side_effect=AssertionError("QuACK prefill GEMM used after disable()"),
+            ):
+                actual = mlp(x)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_quack_prefill_off_for_deterministic_and_rl(self):
+        for deterministic in (
+            SimpleNamespace(
+                enable_deterministic_inference=True, rl_on_policy_target=None
+            ),
+            SimpleNamespace(
+                enable_deterministic_inference=False, rl_on_policy_target="fsdp"
+            ),
+        ):
+            with self.subTest(deterministic=deterministic):
+                mlp, _ = _make_llama_mlp(
+                    execution=SimpleNamespace(deterministic=deterministic)
+                )
+            self.assertIsNone(mlp.dual_gemm.quack_prefill_min_tokens)
 
     def test_fp8_handoff_skips_down_quantization(self):
         from sglang.srt.layers.quantization.fp8 import Fp8Config
@@ -410,18 +442,7 @@ class TestQuackSwigluSm90(CustomTestCase):
             raise unittest.SkipTest("NVIDIA SM90 required")
 
     def _make(self, mlp_fn):
-        from sglang.srt.environ import envs
-
-        execution = SimpleNamespace(
-            deterministic=SimpleNamespace(
-                enable_deterministic_inference=False, rl_on_policy_target=None
-            )
-        )
-        with (
-            envs.SGLANG_USE_QUACK_SWIGLU_GEMM.override(True),
-            envs.SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS.override(64),
-            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=execution),
-        ):
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
             return mlp_fn()
 
     def test_token_gate_and_parity(self):
@@ -452,10 +473,15 @@ class TestQuackSwigluSm90(CustomTestCase):
                         mlp(x[:m]), expected, rtol=2e-2, atol=2.5e-1
                     )
 
-    def test_off_by_default(self):
+    def test_on_by_default(self):
+        """No env flag: bf16 prefill takes QuACK at the default gate."""
+        from sglang.srt.layers.dual_gemm import QUACK_PREFILL_MIN_TOKENS
+
         mlp, _ = _make_llama_mlp()
         self.assertIsNone(mlp.dual_gemm.mode)
-        self.assertIsNone(mlp.dual_gemm.quack_prefill_min_tokens)
+        self.assertEqual(
+            mlp.dual_gemm.quack_prefill_min_tokens, QUACK_PREFILL_MIN_TOKENS
+        )
 
 
 if __name__ == "__main__":
