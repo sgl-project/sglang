@@ -1,0 +1,78 @@
+"""The scheduler's own gate on admission while its KV cache is released.
+
+`/pause_generation` holds new requests back in the tokenizer, but only in the
+tokenizer process that received the pause. With `--tokenizer-worker-num > 1`
+a request from another worker, or one let through by a `/continue_generation`
+that worker did not refuse, still reaches the scheduler after
+`release_memory_occupation` or `/checkpoint/prepare` unmapped the KV cache.
+In `abort` mode the scheduler itself is not paused, so it would schedule that
+request over unmapped memory and the process would die.
+
+So the scheduler holds the work it receives while the KV cache is released,
+in arrival order, and dispatches it once the KV cache is back. Control
+requests pass, since the release and the resume are among them.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import deque
+from typing import Iterator, List, Set
+
+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.managers.io_struct import AbortReq, tokenized_requests
+from sglang.srt.managers.utils import is_health_check_generate_req
+
+logger = logging.getLogger(__name__)
+
+
+class KVReleaseGate:
+    def __init__(self, *, offload_tags: Set[str]) -> None:
+        # Live view of the memory regions released through the admin API.
+        self._offload_tags = offload_tags
+        # Work received while the KV cache was released, in arrival order.
+        self._held: List = []
+
+    @property
+    def closed(self) -> bool:
+        """Whether the KV cache is released, so no request may be scheduled."""
+        return GPU_MEMORY_TYPE_KV_CACHE in self._offload_tags
+
+    def holds_inputs(self) -> bool:
+        return bool(self._held)
+
+    def admit(self, recv_reqs: List) -> Iterator:
+        """The inputs to dispatch, in order, consulting the KV cache before
+        each one: a release or resume among them takes effect on the next.
+        With the KV cache in place, the held inputs go first. While it is
+        released, generation and embedding requests are held, and an abort
+        runs now and again behind the held requests it may name."""
+        pending = deque(recv_reqs)
+        while pending or (self._held and not self.closed):
+            if self._held and not self.closed:
+                logger.info(
+                    "The KV cache is back: dispatching the %d inputs held while "
+                    "it was released",
+                    len(self._held),
+                )
+                pending.extendleft(reversed(self._held))
+                self._held = []
+            req = pending.popleft()
+            if not self.closed:
+                yield req
+            elif reqs := tokenized_requests(req):
+                # A canary would run over the released KV cache. Unanswered, it
+                # times out at the server, which then reports unhealthy.
+                if is_health_check_generate_req(req):
+                    continue
+                if not self._held:
+                    logger.warning(
+                        "Holding a request received while the KV cache is "
+                        "released until it is resumed: rid=%s",
+                        [r.rid for r in reqs],
+                    )
+                self._held.append(req)
+            else:
+                if isinstance(req, AbortReq) and self._held:
+                    self._held.append(req)
+                yield req

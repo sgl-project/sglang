@@ -313,6 +313,7 @@ from sglang.srt.managers.scheduler_components.ipc_channels import SchedulerIpcCh
 from sglang.srt.managers.scheduler_components.kv_events_publisher import (
     SchedulerKvEventsPublisher,
 )
+from sglang.srt.managers.scheduler_components.kv_release_gate import KVReleaseGate
 from sglang.srt.managers.scheduler_components.load_inquirer import SchedulerLoadInquirer
 from sglang.srt.managers.scheduler_components.load_publisher import (
     SchedulerLoadPublisher,
@@ -820,6 +821,7 @@ class Scheduler(
 
         self.init_weight_updater()
         self.init_checkpoint_manager()
+        self.init_kv_release_gate()
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -2699,7 +2701,9 @@ class Scheduler(
             [] if linker is not None and linker.supports_ingress_batching else None
         )
         try:
-            for recv_req in recv_reqs:
+            # Every rank and pipeline stage releases and resumes the KV cache in
+            # the same iteration, so each holds and dispatches the same inputs.
+            for recv_req in self.kv_release_gate.admit(recv_reqs):
                 self._process_input_request(recv_req)
             self._flush_linker_ingress_batch()
         finally:
@@ -2909,6 +2913,11 @@ class Scheduler(
             all_gather_object=control_request_all_gather_object,
             send_output=self.send_control_output,
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
+        )
+
+    def init_kv_release_gate(self) -> None:
+        self.kv_release_gate = KVReleaseGate(
+            offload_tags=self.weight_updater.offload_tags
         )
 
     def init_lora_drainer(self) -> None:
@@ -7536,6 +7545,15 @@ class Scheduler(
         self.kv_events_publisher.publish_kv_events()
 
     def continue_generation(self, recv_req: ContinueGenerationReqInput):
+        if self.kv_release_gate.closed:
+            # Resuming would schedule the waiting requests over unmapped memory.
+            # The tokenizer refuses this with a 400, but only in the process
+            # that ran the prepare; another tokenizer worker's continue lands here.
+            logger.warning(
+                "Ignoring continue_generation while the KV cache is released: "
+                "resume it first (/resume_memory_occupation or /checkpoint/restore)"
+            )
+            return
         if recv_req.torch_empty_cache:
             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
             current_platform.empty_cache()

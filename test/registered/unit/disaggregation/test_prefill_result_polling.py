@@ -39,6 +39,7 @@ from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.kv_release_gate import KVReleaseGate
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -205,6 +206,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.waiting_queue = IndexedReqList(ListKind.WAITING)
         self.cur_batch_for_debug = None
         self.pause_state = PauseState()
+        self.kv_release_gate = KVReleaseGate(offload_tags=set())
         self.gracefully_exit = False
         self.enable_staging = False
         self.enable_hierarchical_cache = False

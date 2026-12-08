@@ -18,6 +18,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.kv_release_gate import KVReleaseGate
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -430,6 +431,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         )
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
+        scheduler.kv_release_gate = KVReleaseGate(offload_tags=set())
         scheduler._sched_idled = False
         scheduler._prev_step = None
         scheduler._prev_prefill_end_ts = None

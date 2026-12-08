@@ -19,6 +19,9 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     FreezeGCReq,
     PauseGenerationReqInput,
 )
+from sglang.srt.managers.scheduler_components.kv_release_gate import (  # noqa: E402
+    KVReleaseGate,
+)
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 
@@ -42,6 +45,7 @@ def _scheduler(rust_server):
     scheduler._request_dispatcher = MagicMock(return_value=None)
     scheduler.flush_wrapper = SimpleNamespace(check_pending=MagicMock())
     scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
+    scheduler.kv_release_gate = KVReleaseGate(offload_tags=set())
     scheduler.external_corpus_manager = None
     scheduler.enable_unified_cache_external_linker = False
     scheduler.rust_server = rust_server

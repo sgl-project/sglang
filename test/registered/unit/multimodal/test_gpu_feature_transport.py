@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, call, patch
 
 import torch
 
+from sglang.srt.managers.scheduler_components.kv_release_gate import KVReleaseGate
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -360,6 +361,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             check_pending=MagicMock(return_value=False)
         )
         scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
+        scheduler.kv_release_gate = KVReleaseGate(offload_tags=set())
         scheduler.external_corpus_manager = None
         scheduler.enable_unified_cache_external_linker = False
 
