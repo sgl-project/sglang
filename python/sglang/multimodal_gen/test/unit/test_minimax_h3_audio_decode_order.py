@@ -55,7 +55,6 @@ def decoder_setup(monkeypatch):
         disable_autocast=True,
         pipeline_config=SimpleNamespace(
             light_decoder_path=None,
-            default_vae_decoder="full",
             vae_config=SimpleNamespace(
                 arch_config=SimpleNamespace(
                     latents_mean=[0, 0, 0], latents_std=[1, 1, 1]
@@ -63,6 +62,7 @@ def decoder_setup(monkeypatch):
             ),
             trim_audio_to_video=False,
             post_decoding=lambda x, _args: x,
+            default_vae_decoder="full",
         ),
     )
     batch = SimpleNamespace(
