@@ -409,6 +409,11 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/OpenPI/Pi0.5",
     },
     {
+      name: "LingBot-VLA-2.0",
+      modelIds: ["robbyant/lingbot-vla-v2-6b", "robbyant/lingbot-vla-v2-6b-robotwin"],
+      cookbook: "/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0",
+    },
+    {
       name: "Motubrain 2.0",
       modelIds: [
         "GensPI/Motubrain2.0-Base",

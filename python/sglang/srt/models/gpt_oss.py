@@ -76,10 +76,6 @@ from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
 )
-from sglang.srt.models.utils import (
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -92,14 +88,13 @@ from sglang.srt.utils import (
     is_cuda,
     is_flashinfer_available,
     is_gfx1250_supported,
-    is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_is_hip = is_hip()
 _is_cuda = is_cuda()
 _is_tinygemm_supported = (
     _is_cuda
@@ -180,7 +175,7 @@ def _resolve_moe_input_pad_multiple(
         return 0
     if not envs.SGLANG_AITER_FUSE_RMSNORM_PAD.get():
         return 0
-    if not (_is_hip and envs.SGLANG_USE_AITER.get()):
+    if not use_aiter():
         return 0
     # Only the MXFP4 path needs the 256-multiple pad on hidden_size; other
     # quant methods (or unquantized bf16) consume the unpadded layernorm
@@ -465,6 +460,7 @@ class GptOssAttention(nn.Module):
             layer_id=layer_id,
             prefix=add_prefix("attn", prefix),
             sliding_window_size=(sliding_window_size if use_sliding_window else -1),
+            rotary_emb=self.rotary_emb,
         )
         self.layer_id = layer_id
 
@@ -478,33 +474,15 @@ class GptOssAttention(nn.Module):
             return hidden_states, forward_batch, None
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-
-        extra_args = {}
-        if not _is_npu:
-            extra_args = {
-                "fused_set_kv_buffer_arg": (
-                    create_fused_set_kv_buffer_arg(
-                        value=v,
-                        layer=self.attn,
-                        forward_batch=forward_batch,
-                    )
-                    if enable_fused_set_kv_buffer(forward_batch)
-                    else None
-                ),
-            }
-        q, k = self.rotary_emb(positions, q, k, **extra_args)
-        inner_state = q, k, v, forward_batch
+        inner_state = q, k, v, forward_batch, positions
         return None, forward_batch, inner_state
 
     def forward_core(self, intermediate_state):
-        hidden_states, forward_batch, inner_state = intermediate_state
+        hidden_states, _, inner_state = intermediate_state
         if inner_state is None:
             return hidden_states
-        attn_output = self.attn(
-            *inner_state,
-            sinks=self.sinks,
-            save_kv_cache=not enable_fused_set_kv_buffer(forward_batch),
-        )
+        q, k, v, fb, positions = inner_state
+        attn_output = self.attn(q, k, v, fb, positions=positions, sinks=self.sinks)
         output, _ = self.o_proj(attn_output)
         return output
 
