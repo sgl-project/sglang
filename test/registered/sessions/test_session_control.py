@@ -780,7 +780,7 @@ class TestSessionControlMrope(CustomTestCase):
                     requests.get(self.base_url + "/health", timeout=10).status_code, 200
                 )
 
-    def test_publish_across_a_new_image(self):
+    def test_share_history_across_a_new_image(self):
         """A new image changes a streaming session's cache namespace. A turn
         publishes only under the namespace its session's prefix is in: its KV
         is that path's too, and a second path over it would own it twice."""
@@ -801,7 +801,7 @@ class TestSessionControlMrope(CustomTestCase):
                     "/generate",
                     text=text,
                     image_data=turn_images or None,
-                    session_params={"id": sid, "rid": rid, "publish": True},
+                    session_params={"id": sid, "rid": rid, "share_history": True},
                     cache_salt=salt,
                     sampling_params=self.SAMPLING,
                 )

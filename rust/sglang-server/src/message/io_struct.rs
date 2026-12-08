@@ -1257,7 +1257,7 @@ mod tests {
                 offset: None,
                 replace: None,
                 drop_previous_output: Some(true),
-                publish: Some(true),
+                share_history: Some(true),
             }),
             ..Default::default()
         };

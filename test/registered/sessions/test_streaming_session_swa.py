@@ -9,7 +9,7 @@ import unittest
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.streaming_session_kit import (
     AbortLeakReproKitMixin,
-    SessionKvPublishKitMixin,
+    SessionShareHistoryKitMixin,
     StreamingSessionKitMixin,
 )
 from sglang.test.server_fixtures.streaming_session_fixture import (
@@ -25,7 +25,7 @@ register_cuda_ci(est_time=438, stage="extra-a", runner_config="1-gpu-small")
 
 
 class TestStreamingSessionSWA(
-    StreamingSessionServerBase, StreamingSessionKitMixin, SessionKvPublishKitMixin
+    StreamingSessionServerBase, StreamingSessionKitMixin, SessionShareHistoryKitMixin
 ):
     """Baseline streaming session on a hybrid-SWA model."""
 

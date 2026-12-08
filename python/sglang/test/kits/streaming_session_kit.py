@@ -7,8 +7,8 @@ the fixture only launches the server; the kit owns the `test_*` methods.
 - `StreamingSessionKitMixin`: KV-inheritance + chunked-prefill + abort-recovery
   + concurrent-logprob/stress test methods.
 - `AbortLeakReproKitMixin`: single test method for abort-heavy chunked-prefill leak repro.
-- `SessionKvPublishKitMixin`: a session that publishes its KV on every turn
-  (`SessionParams.publish`) serves other requests exactly.
+- `SessionShareHistoryKitMixin`: a session that shares its history on every turn
+  (`SessionParams.share_history`) serves other requests exactly.
 """
 
 import asyncio
@@ -449,11 +449,11 @@ class AbortLeakReproKitMixin:
         )
 
 
-class SessionKvPublishKitMixin:
-    """A streaming session that sets `SessionParams.publish` puts its KV into the
+class SessionShareHistoryKitMixin:
+    """A streaming session that sets `SessionParams.share_history` puts its KV into the
     prefix cache on every turn, and another request with its context reuses it.
     On a `--enable-deterministic-inference` server it must also answer as a fresh
-    prefill: the same tokens, and logprobs within `PUBLISHED_LOGPROB_ATOL`."""
+    prefill: the same tokens, and logprobs within `SHARED_LOGPROB_ATOL`."""
 
     # Whether the server is deterministic, so a reused prefix must match.
     exact_answers = True
@@ -461,8 +461,8 @@ class SessionKvPublishKitMixin:
     # for bit as a prefill does, even deterministically. The stock prefix cache
     # reusing a finished request's decoded KV differs as much: up to 0.12
     # measured (Llama-3.2-1B, triton).
-    PUBLISHED_LOGPROB_ATOL = 0.25
-    publish_turns = 6
+    SHARED_LOGPROB_ATOL = 0.25
+    shared_turns = 6
 
     def _session_generate(
         self, input_ids, max_new_tokens: int = 8, **payload
@@ -514,17 +514,17 @@ class SessionKvPublishKitMixin:
         gap = max(abs(a - b) for a, b in zip(got, want))
         self.assertLessEqual(gap, atol, f"{label}: max logprob gap {gap}")
 
-    def test_published_session_kv_serves_a_request_with_the_same_context(self):
+    def test_shared_history_serves_a_request_with_the_same_context(self):
         requests.post(self.base_url + "/flush_cache")
         session_id = self._open_streaming_session()
         context: list = []
         rid = None
         first_turn_len = 0
-        for turn in range(self.publish_turns):
+        for turn in range(self.shared_turns):
             turn_ids = self._turn_ids(turn)
             resp = self._session_generate(
                 turn_ids,
-                session_params={"id": session_id, "rid": rid, "publish": True},
+                session_params={"id": session_id, "rid": rid, "share_history": True},
             )
             self.assertEqual(resp.status_code, 200, resp.text)
             result = resp.json()
@@ -538,7 +538,7 @@ class SessionKvPublishKitMixin:
         self._close_session(session_id)
 
         self.assertEqual(scratch["meta_info"]["cached_tokens"], 0)
-        # Without publish only the first prompt would be in the prefix cache.
+        # Without share_history only the first prompt would be in the prefix cache.
         self.assertGreater(
             reused["meta_info"]["cached_tokens"], first_turn_len, reused["meta_info"]
         )
@@ -547,5 +547,5 @@ class SessionKvPublishKitMixin:
                 "published KV vs from scratch",
                 scratch,
                 reused,
-                atol=self.PUBLISHED_LOGPROB_ATOL,
+                atol=self.SHARED_LOGPROB_ATOL,
             )

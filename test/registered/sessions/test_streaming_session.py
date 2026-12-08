@@ -11,7 +11,7 @@ from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.streaming_session_kit import (
     AbortLeakReproKitMixin,
-    SessionKvPublishKitMixin,
+    SessionShareHistoryKitMixin,
     StreamingSessionKitMixin,
 )
 from sglang.test.server_fixtures.streaming_session_fixture import (
@@ -38,10 +38,10 @@ class TestStreamingSession(StreamingSessionServerBase, StreamingSessionKitMixin)
 @unittest.skipIf(
     is_hip(), "Deterministic triton with the radix cache is not verified on ROCm."
 )
-class TestStreamingSessionKvPublish(
-    StreamingSessionServerBase, SessionKvPublishKitMixin
+class TestStreamingSessionShareHistory(
+    StreamingSessionServerBase, SessionShareHistoryKitMixin
 ):
-    """SessionParams.publish on a deterministic server; turns end off the page grid."""
+    """SessionParams.share_history on a deterministic server; turns end off the page grid."""
 
     extra_args = [
         "--enable-deterministic-inference",

@@ -59,8 +59,10 @@ def exact_track_seqlen(boundary: int) -> int:
 def track_window_ends(
     *, track_seqlens: torch.Tensor, prefix_lens: torch.Tensor, chunk_size: int
 ) -> torch.Tensor:
-    """Where each tracked short-conv window ends, in tokens into its extend;
-    the CPU twin of `fill_track_conv_indices`, which must compute the same."""
+    """Where each tracked state ends, in tokens into its extend: the last
+    complete ``chunk_size`` chunk, or the exact depth a track seqlen below -1
+    names (`exact_track_seqlen`). The CPU twin of `fill_track_conv_indices`,
+    which must compute the same."""
     ends = (track_seqlens - prefix_lens) // chunk_size * chunk_size
     return torch.where(track_seqlens < -1, -track_seqlens - 2 - prefix_lens, ends)
 

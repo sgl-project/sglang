@@ -1189,7 +1189,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             min(seq_end, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else seq_end
         )
         track_extend_len = max(0, track_end - prefix_len)
-        if req.publish_session_kv and prefix_len % checkpoint_grid != 0:
+        if req.shares_history and prefix_len % checkpoint_grid != 0:
             return self._streaming_turn_track_entry(
                 req=req,
                 checkpoint_grid=checkpoint_grid,

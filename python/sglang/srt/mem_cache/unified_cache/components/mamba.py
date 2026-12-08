@@ -995,7 +995,7 @@ class MambaComponent(TreeComponent):
         if (
             self.checkpoints_level >= 3
             or self.cache.is_swa_enabled
-            or req.publish_session_kv
+            or req.shares_history
         ):
             return False
         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only

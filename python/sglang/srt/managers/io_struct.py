@@ -168,9 +168,9 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     drop_previous_output: Optional[bool] = None
     # Streaming sessions only: every turn, not just the first, puts the
     # session's KV into the prefix cache for other requests with the same history.
-    # Hybrid models with a recurrent state abort the request, except Inkling's
-    # short-conv (`hybrid_arch.tracks_exact_state_depth`).
-    publish: Optional[bool] = None
+    # A hybrid model whose recurrent state cannot be saved at an exact depth
+    # aborts the request (`hybrid_arch.tracks_exact_state_depth`).
+    share_history: Optional[bool] = None
 
 
 # Type definitions for multimodal input data

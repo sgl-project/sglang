@@ -1562,7 +1562,7 @@ class Scheduler(
             self.tree_cache,
             # A streaming turn starts off the page grid, so publishing it needs any
             # recurrent state saved at an exact depth there.
-            kv_publish_supported=not self.is_hybrid_ssm
+            share_history_supported=not self.is_hybrid_ssm
             or tracks_exact_state_depth(self.model_config),
         )
         self.forward_sleep_time = None

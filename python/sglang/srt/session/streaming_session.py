@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from array import array
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
@@ -10,6 +11,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     TreeLock,
 )
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_npu
@@ -55,15 +57,11 @@ def is_virtual_node(node: Any) -> bool:
 
 
 def _tree_namespace(req: Req) -> tuple:
-    """What a request's radix keys are scoped by besides its tokens, as
-    `_req_radix_key` builds them; media set the cache salt
-    (`Req.bind_multimodal_cache_namespace`)."""
-    return (
-        req.extra_key,
-        req.cache_salt,
-        req._user_cache_salt,
-        req.media_prefix_identity,
-    )
+    """What a request's radix keys are scoped by besides their tokens, read off
+    `RadixKey.from_req` so it follows the keys the tree stores; media set the
+    cache salt (`Req.bind_multimodal_cache_namespace`)."""
+    key = RadixKey.from_req(req, array("q"))
+    return (key.extra_key, key.cache_salt, key.media_identity)
 
 
 def _is_streaming(req: Optional[Req]) -> bool:
@@ -146,6 +144,12 @@ class StreamingSession:
         # request matches again next cycle and borrows the same record. The
         # row stays parked until `take`: a match is not admission.
         req.kv = slot.kv
+        # A turn publishes only under the key namespace its session's prefix is
+        # in the tree under (new media or another cache salt move it): its KV is
+        # that path's too, which a second path would then own twice.
+        req.shares_history = req.shares_history and (
+            _tree_namespace(req) == slot.tree_namespace
+        )
 
         # token_ids = get_fill_ids()[:input_len-1] (1-token logit reserve
         # already applied). min handles retract retry where committed_len
@@ -169,6 +173,10 @@ class StreamingSession:
             req.kv.truncate_committed(prefix_len)
 
         self._free_tail(req.kv, prefix_len)
+        if req.shares_history and (req.kv.mamba_last_track_seqlen or 0) > prefix_len:
+            # A state tracked past the prefix (a decode overshoot the last turn
+            # trimmed) is not over this turn's tokens: never share it.
+            req.kv.mamba_last_track_seqlen = None
 
         return MatchResult(
             device_prefix_len=prefix_len,
@@ -226,16 +234,10 @@ class StreamingSession:
     def checkpoints_into_tree(self, req: Req) -> bool:
         """Whether a checkpoint of ``req`` inserts into the tree: always outside
         a streaming turn, and in a turn only while its slot publishes the first
-        prompt (`try_checkpoint`) or when the turn asks to publish the session's
-        KV. A turn under another key namespace than the session's path (new
-        media, another cache salt) does not: its KV is that path's too, which
-        would then be owned twice. Reads only; callers may ask ahead."""
+        prompt (`try_checkpoint`) or when the turn publishes the session's KV
+        (`Req.shares_history`, settled at match). Reads only; callers may ask ahead."""
         slot = self.borrowed_slot(req)
-        return (
-            slot is None
-            or slot.publishes_prompt
-            or (req.publish_session_kv and _tree_namespace(req) == slot.tree_namespace)
-        )
+        return slot is None or slot.publishes_prompt or req.shares_history
 
     def try_checkpoint(self, req: Req, *, up_to: int, **kwargs) -> bool:
         # A turn publishes nothing of its own, except the first prompt: the slot
