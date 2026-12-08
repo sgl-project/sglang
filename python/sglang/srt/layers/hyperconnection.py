@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_fused_available,
@@ -149,6 +150,16 @@ class GatedResidual(nn.Module):
                 and self.hidden_size % 8 == 0
                 and lowrank > 0
                 and lowrank % 8 == 0
+            )
+            self._sm120_mix_ok = (
+                not _is_npu
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability() == (12, 0)
+                and self.hc_count == 4
+                and self.hidden_size == 2048
+                and lowrank == 256
+                and config.hc_per_branch_norm
+                and config.params_dtype == torch.bfloat16
             )
             self._mix_up_weight_padded = None
             # Resolved on the first mix(), once the weights are final.
@@ -330,6 +341,51 @@ class GatedResidual(nn.Module):
             and flydsl_hc_mix_supported(hyper_input, True)
         ):
             return self._fused_mix(hyper_input, sumsq=prepared_norm)
+
+        # Past 16 rows the generic mix rounds differently, so batch-invariant mode stays on it.
+        if (
+            self._sm120_mix_ok
+            and hyper_input.ndim == 2
+            and hyper_input.shape[0] <= 16
+            and not is_batch_invariant_mode_enabled()
+        ):
+            from sglang.kernels.ops.gemm.hc_mix_sm120 import (
+                can_use_hc_mix_sm120,
+                hc_mix_sm120,
+                hc_norm_mix_sm120,
+            )
+
+            down = self.input_mix_weight_down.weight
+            up = self.input_mix_weight_up.weight
+            if prepared_norm is None:
+                if can_use_hc_mix_sm120(
+                    hyper_input,
+                    down,
+                    up,
+                    self.hc_count,
+                    self.hidden_size,
+                    self.hc_norm.weight,
+                ):
+                    mixed_input, hyper_input_normed = hc_norm_mix_sm120(
+                        hyper_input,
+                        self.hc_norm.weight,
+                        down,
+                        up,
+                        self.hc_norm.variance_epsilon,
+                    )
+                    return mixed_input, (hyper_input, hyper_input_normed, None)
+            else:
+                assert self.config.hc_per_branch_norm
+                assert prepared_norm.shape == hyper_input.shape
+                if can_use_hc_mix_sm120(
+                    prepared_norm,
+                    down,
+                    up,
+                    self.hc_count,
+                    self.hidden_size,
+                ):
+                    mixed_input = hc_mix_sm120(prepared_norm, down, up)
+                    return mixed_input, (hyper_input, prepared_norm, None)
 
         if prepared_norm is not None:
             assert self.config.hc_per_branch_norm
