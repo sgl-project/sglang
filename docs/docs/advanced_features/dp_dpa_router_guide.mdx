@@ -432,7 +432,7 @@ sgl-router \
 
 1. **Start with `cache_aware` policy** - It provides the best balance between cache locality and load distribution for most workloads
 2. **Use sgl-router for production** - Prefer separate servers behind `sgl-router` over a single `sglang.launch_server --dp-size` for better reliability and observability
-3. **Enable retries and keep the circuit breaker** - `--retry-max-attempts` resends a request that failed before any response to another worker, and a worker leaves routing after `--cb-threshold` consecutive failures until it recovers
+3. **Tune retries and keep the circuit breaker** - `sgl-router` retries once by default: `--retry-max-attempts` defaults to `2`, the first attempt plus one retry on a worker the request has not tried, and only for a request that failed before any response reached the client. Raise it for more retries, or set it to `1` to disable them. A worker leaves routing after `--cb-threshold` consecutive failures until it recovers
 
 **Recommended command with best practices applied:**
 
