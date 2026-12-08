@@ -21,9 +21,11 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.srt.mem_cache.unified_cache.draft_store_tail import (
     DraftStoreTail,
+    check_draft_tail_tokens,
     draft_sliding_window,
 )
 from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -97,6 +99,20 @@ class TestDraftStoreTail(CustomTestCase):
                 json.dump({"text_config": {"sliding_window": 4096}}, f)
             self.assertEqual(draft_sliding_window(path), 4096)
         self.assertIsNone(draft_sliding_window(None))
+
+    def test_tail_is_checked_against_the_configured_draft_model(self):
+        with tempfile.TemporaryDirectory() as path:
+            with open(f"{path}/config.json", "w") as f:
+                json.dump({"text_config": {"sliding_window": 4096}}, f)
+            with get_context().override_server_args(speculative_draft_model_path=path):
+                self.assertEqual(check_draft_tail_tokens(4096), 4096)
+                with self.assertRaisesRegex(ValueError, "sliding window of 4096"):
+                    check_draft_tail_tokens(2048)
+        # No window to compare with: said in the log, not passed over silently.
+        with get_context().override_server_args(speculative_draft_model_path=None):
+            with self.assertLogs(level="WARNING") as logs:
+                self.assertIsNone(check_draft_tail_tokens(4096))
+        self.assertIn("not checked", logs.output[0])
 
     def test_switch_is_validated(self):
         _, _, _, backend = parse_linker_load_options(
