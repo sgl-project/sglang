@@ -217,8 +217,13 @@ def safetensors_weights_iterator(
     key_filter: Callable[[str], bool] | None = None,
     clone_streamed_tensors: bool = True,
     weight_load_plan: WeightLoadPlan | None = None,
+    load_group: torch.distributed.ProcessGroup | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model safetensor files."""
+    """Iterate over the weights in the model safetensor files.
+
+    `load_group` names ranks that all load these files now; a reader may split the
+    reads across them.
+    """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -267,6 +272,7 @@ def safetensors_weights_iterator(
         key_filter=key_filter,
         clone_tensors=clone_streamed_tensors,
         show_progress=enable_tqdm,
+        load_group=load_group,
     )
 
 

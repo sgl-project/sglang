@@ -14,6 +14,7 @@ memory at a fraction of the bandwidth (see readonly_safetensors).
 from typing import Callable, ClassVar, Iterator
 
 import torch
+import torch.distributed as dist
 from safetensors.torch import safe_open
 from tqdm.auto import tqdm
 
@@ -45,6 +46,7 @@ class SafetensorsMmapReader:
         key_filter: Callable[[str], bool] | None = None,
         clone_tensors: bool = True,
         show_progress: bool = True,
+        load_group: dist.ProcessGroup | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         for path in tqdm(
             files,
