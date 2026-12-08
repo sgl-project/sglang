@@ -109,6 +109,11 @@ class InsertParams:
     # Prepare held the running request's state back from the tree; the request
     # keeps its tracked checkpoint for a later insert.
     mamba_checkpoint_deferred: bool = False
+    # Prepare found no free state slot to publish the running request's
+    # checkpoint: the tree takes nothing, and retirement measures from the
+    # request's own frontier. Cleanup then clears the request's checkpoint
+    # (`mamba_last_track_seqlen`), as it does after a publication.
+    mamba_checkpoint_dropped: bool = False
 
     # DSV4 NPU C128 sidecar pages, one page id per physical C128 page group.
     c128_value: Optional[torch.Tensor] = None
@@ -601,9 +606,17 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         state slots it needs from one take made ahead; nothing here."""
         return nullcontext()
 
-    def free_kv_row(self, kv: Any, ranges: list[tuple[int, int]]) -> None:
+    def free_kv_row(
+        self,
+        kv: Any,
+        ranges: list[tuple[int, int]],
+        *,
+        rotation_base: Optional[int] = None,
+    ) -> None:
         """Give back ascending, disjoint, half-open row-position ranges
         of the ``kv`` record's row; one call keeps a shared page freed once.
+        ``rotation_base`` is the row's rotation base under logical-page KV
+        sharding; with it the allocator frees the pages without a host sync.
         """
         from sglang.srt.mem_cache.common import free_kv_row_segments
         from sglang.srt.mem_cache.kv.advance import coalesce_ranges
@@ -618,6 +631,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             [(row[start:end], start) for start, end in coalesce_ranges(ranges)],
             window_evicted_seqlen=kv.get_evicted_seqlen(window_sub_pool_of(allocator)),
             window_dead_lo=kv.window_dead_lo(global_page_size),
+            rotation_base=rotation_base,
         )
 
     @abstractmethod
