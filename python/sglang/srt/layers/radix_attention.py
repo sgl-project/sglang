@@ -59,6 +59,10 @@ class AttentionType(Enum):
     ENCODER_ONLY = "encoder_only"
 
 
+def _note_attention_break(layer: RadixAttention, *_args, **_kwargs) -> None:
+    note_prefill_attention_break(layer, get_forward_batch())
+
+
 class RadixAttention(nn.Module):
     def __init__(
         self,
@@ -210,7 +214,6 @@ class RadixAttention(nn.Module):
             and (breakable_cg or full_cg)
         )
         if use_eager_attention:
-            note_prefill_attention_break(self, forward_batch)
             # `head_cls` identifies DASH: its 2D router inputs return one
             # tensor, unlike MiniMax-M3's 3D dual-output path.
             is_sparse = (
@@ -260,7 +263,7 @@ class RadixAttention(nn.Module):
             q, k, v, self, forward_batch, save_kv_cache, **kwargs
         )
 
-    @eager_on_graph
+    @eager_on_graph(on_capture=_note_attention_break)
     def _eager_attention(
         self,
         q,

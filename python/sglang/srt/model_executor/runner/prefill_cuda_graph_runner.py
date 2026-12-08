@@ -416,10 +416,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _dcp_extend_active = False
     _kimi_k31_rocm_bcg = False
     _is_breakable_backend = False
-    # The eager attention breaks BCG capture saw, per graph.
+    # The BCG graphs whose replay restores attention state at its breaks, with
+    # the state each break saw at capture. A graph absent here replays directly.
     _attention_breaks: Mapping[ShapeKey, PrefillAttentionBreaks] = MappingProxyType({})
-    # Graphs where one layer broke in different states; they stay eager.
-    _ambiguous_attention_shapes: frozenset[ShapeKey] = frozenset()
     _captured_mha_companion = False
     dllm_attention = None
 
@@ -1633,7 +1632,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ):
                 return False
         if num_tokens is None:
-            return not self._ambiguous_attention_shapes
+            return True
         if num_tokens > self.max_num_tokens:
             return False
         # No exact-shape check: load_batch bucket-pads; only reject
@@ -1643,12 +1642,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if (
             not is_below_minimum_capture
             and padded_num_tokens > num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR
-        ):
-            return False
-        # CP picks its own replay bucket, so there every graph counts.
-        if self._ambiguous_attention_shapes and (
-            getattr(self, "enable_cp_bcg_capture", False)
-            or ShapeKey(size=padded_num_tokens) in self._ambiguous_attention_shapes
         ):
             return False
         return True
@@ -1973,27 +1966,27 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             )
 
     def _publish_attention_breaks(self) -> None:
-        all_breaks = list(self._attention_breaks.values())
-        self._ambiguous_attention_shapes = frozenset(
-            shape_key
-            for shape_key, breaks in self._attention_breaks.items()
-            if breaks.ambiguous_layers
-        )
+        captured = self._attention_breaks
+        restoring = {
+            shape_key: breaks
+            for shape_key, breaks in captured.items()
+            if breaks.needs_restore()
+        }
+        self._attention_breaks = MappingProxyType(restoring)
         companion_layers = [
             layer
             for layer in self.mha_companion_layers
             if layer is not None
-            and any(layer in breaks.states for breaks in all_breaks)
+            and any(layer in breaks.states for breaks in captured.values())
         ]
         self._captured_mha_companion = bool(companion_layers)
-        if self._ambiguous_attention_shapes:
-            logger.warning(
-                "Breakable prefill graphs of token shapes %s had an attention "
-                "layer break in different batch states, so those shapes run "
-                "eagerly.",
-                sorted(
-                    shape_key.size for shape_key in self._ambiguous_attention_shapes
-                ),
+        if restoring:
+            logger.info(
+                "Breakable prefill: %d of %d captured graphs restore attention "
+                "state (mha_one_shot, mha_return_lse, attn_attend_prefix_cache) "
+                "at their attention breaks on replay.",
+                len(restoring),
+                len(captured),
             )
         if companion_layers:
             logger.info(
@@ -2610,8 +2603,18 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     ).slice_for(1, static_num_tokens),
                     deepstack_embeds=layer_kwargs.get("input_deepstack_embeds"),
                 )
-            with replay_prefill_attention_breaks(self._attention_breaks.get(shape_key)):
+            # Full graphs record no breaks, and neither need graphs whose breaks
+            # all saw the default state; both replay without the restore.
+            attention_breaks = (
+                self._attention_breaks.get(shape_key)
+                if self._attention_breaks
+                else None
+            )
+            if attention_breaks is None:
                 hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
+            else:
+                with replay_prefill_attention_breaks(attention_breaks, shape_key):
+                    hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
             hs = self._restore_qwen_bcg_hc_output(hs)
             return _slice_output_rows(hs, raw_num_tokens) if full_path else hs
 

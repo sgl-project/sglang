@@ -11,7 +11,6 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
-from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -51,14 +50,10 @@ class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
             bidir_blocks=None,
         )
 
-    def _can_run_after_capture(
-        self, *, prefix_len, num_tokens=4, ambiguous_shapes=(), mha_companion=False
-    ):
+    def _can_run_after_capture(self, *, prefix_len, mha_companion=False):
         runner = self._make_prefill_runner(Backend.BREAKABLE)
-        runner._ambiguous_attention_shapes = frozenset(ambiguous_shapes)
         runner._captured_mha_companion = mha_companion
         forward_batch = self._make_multimodal_forward_batch()
-        forward_batch.input_ids = list(range(num_tokens))
         forward_batch.extend_prefix_lens_cpu = [prefix_len]
         return runner.can_run_graph(forward_batch)
 
@@ -70,19 +65,6 @@ class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
         """A captured MHA companion break replays only prefix-free batches."""
         self.assertFalse(self._can_run_after_capture(prefix_len=1, mha_companion=True))
         self.assertTrue(self._can_run_after_capture(prefix_len=0, mha_companion=True))
-
-    def test_breakable_prefill_keeps_only_ambiguous_shapes_eager(self):
-        """A graph whose capture saw one layer break in two states runs eagerly;
-        the other graphs still replay."""
-        ambiguous = {ShapeKey(size=4)}
-        self.assertFalse(
-            self._can_run_after_capture(prefix_len=0, ambiguous_shapes=ambiguous)
-        )
-        self.assertTrue(
-            self._can_run_after_capture(
-                prefix_len=0, num_tokens=16, ambiguous_shapes=ambiguous
-            )
-        )
 
 
 if __name__ == "__main__":
