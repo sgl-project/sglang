@@ -57,6 +57,17 @@ def _mock_dynamic_mx_quant(**kwargs):
 
 
 class TestFP4MethodGate(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        # NPU dispatch tests may run on a pre-Ada CUDA host; do not let the
+        # unrelated FP8 tensor-core guard reject the borrowed FP8 method.
+        self.enterContext(
+            patch(
+                "sglang.srt.layers.quantization.fp8.cutlass_fp8_supported",
+                return_value=True,
+            )
+        )
+
     def test_pre_arch35_keeps_fp8_moe_method(self):
         config = Fp8Config(is_fp4_experts=True)
         layer = FusedMoE.__new__(FusedMoE)
@@ -713,6 +724,12 @@ class TestRunnerDelegation(CustomTestCase):
         context = get_context().override_server_args(model_path="dummy")
         context.install()
         self.addCleanup(context.restore)
+        self.enterContext(
+            patch(
+                "sglang.srt.layers.quantization.fp8.cutlass_fp8_supported",
+                return_value=True,
+            )
+        )
 
     @staticmethod
     def _methods():
