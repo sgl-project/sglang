@@ -283,14 +283,10 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
         # q/k/v arrive as views into the packed qkv projection, whose token
         # stride spans all three, and this kernel path reads them as contiguous.
         q_fi = (
-            q.reshape(1, seq_len, num_heads, head_k_dim)
-            .to(torch.bfloat16)
-            .contiguous()
+            q.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16).contiguous()
         )
         k_fi = (
-            k.reshape(1, seq_len, num_heads, head_k_dim)
-            .to(torch.bfloat16)
-            .contiguous()
+            k.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16).contiguous()
         )
         v_fi = (
             v.reshape(1, seq_len, num_v_heads, head_v_dim)
