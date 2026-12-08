@@ -28,7 +28,11 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models import mixtral
-from sglang.srt.models.granite import build_attention_sinks, granite_layer_attn_params
+from sglang.srt.models.granite import (
+    build_attention_sinks,
+    granite_layer_attn_params,
+    granite_sliding_layer_window_size,
+)
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
 
@@ -534,7 +538,10 @@ class GraniteMoeSharedForCausalLM(GraniteMoeForCausalLM):
 
 
 class GraniteMoeSWAForCausalLM(GraniteMoeForCausalLM):
-    pass
+    sliding_layer_window_size = staticmethod(granite_sliding_layer_window_size)
+
+    def get_attention_sliding_window_size(self) -> Optional[int]:
+        return self.sliding_layer_window_size(self.config)
 
 
 EntryClass = [
