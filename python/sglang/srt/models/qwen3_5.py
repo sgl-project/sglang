@@ -519,7 +519,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             prefix=add_prefix("out_proj", prefix),
         )
 
-        if _gdn_online_mxfp4 and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
+        # A BF16 checkpoint keeps BF16 projections: RL weight sync reloads them
+        # and compares log-probs with a BF16 trainer.
+        if (
+            _gdn_online_mxfp4
+            and quant_config is not None
+            and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
+        ):
             from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
                 AiterMxfp4OnlineLinearMethod,
             )
