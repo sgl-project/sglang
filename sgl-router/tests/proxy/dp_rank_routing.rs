@@ -12,11 +12,13 @@ use serde_json::json;
 use sgl_router::config::{Config, DpRankPolicy, PolicyKind, StickyConfig, StickyFallbackKind};
 use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
 use sgl_router::policies::factory::build_registry;
+use sgl_router::policies_reorg::factory::build_resolver;
 use sgl_router::proxy::Proxy;
 use sgl_router::server::app::build_router;
-use sgl_router::server::app_context::AppContext;
+use sgl_router::server::app_context::{AppContext, ChatRouting};
 use sgl_router::state::kv_events::{
-    compute_block_hashes, BlockSizeOracle, HashTree, KvWorkerId, RadixTreePrefixProvider,
+    compute_block_hashes, BlockSizeOracle, HashTree, KvEventIndex, KvWorkerId,
+    RadixTreePrefixProvider,
 };
 use sgl_router::state::load_monitor::engine_reported_load::{EngineReportedLoadTable, LoadStat};
 use sgl_router::state::load_monitor::router_inflight_load::{
@@ -63,6 +65,16 @@ fn router_with_load(
     tree: Arc<HashTree>,
     load: Arc<EngineReportedLoadTable>,
 ) -> axum::Router {
+    build_router(Arc::new(context(cfg, workers, tree, load)))
+}
+
+/// The context behind [`router_with_load`], on the legacy routing path.
+fn context(
+    cfg: Config,
+    workers: &[(&MockWorker, WorkerMode, u32)],
+    tree: Arc<HashTree>,
+    load: Arc<EngineReportedLoadTable>,
+) -> AppContext {
     let registry = Arc::new(WorkerRegistry::default());
     for &(worker, mode, dp_ranks) in workers {
         let spec = WorkerSpec {
@@ -95,7 +107,15 @@ fn router_with_load(
         AppContext::with_router_inflight_load(cfg, tokenizers, proxy, registry, policies, inflight);
     ctx.dp_rank_prefix_provider = Some(RadixTreePrefixProvider::new(tree, oracle));
     ctx.engine_reported_load = load;
-    build_router(Arc::new(ctx))
+    ctx
+}
+
+/// Switches `ctx` to the default bucket routing path.
+fn reorg(mut ctx: AppContext) -> AppContext {
+    let state = KvEventIndex::new();
+    let (resolver, _) = build_resolver(&ctx.config.model, &state, None).unwrap();
+    ctx.chat_routing = ChatRouting::Reorg([(ModelId(MODEL.into()), resolver)].into());
+    ctx
 }
 
 fn body() -> serde_json::Value {
@@ -458,23 +478,34 @@ async fn least_tokens_charges_in_flight_requests_to_their_rank() {
 
 #[tokio::test]
 async fn any_policy_picks_the_rank_with_the_deepest_prefix() {
-    let worker = MockWorker::start(vec![]).await;
-    let mut cfg = config();
-    cfg.model.dp_aware = true;
-    // Neither the policy nor input_ids forwarding asks for tokens.
-    cfg.model.policy = PolicyKind::PowerOfTwo;
-    cfg.model.cache_aware = None;
-    cfg.model.disable_input_ids_forwarding = true;
-    let tokenizers = TokenizerRegistry::load_from_config(&cfg).unwrap();
-    let tokens = request_tokens_for(&tokenizers, &ModelId(MODEL.into()), &body()).unwrap();
-    let hashes = compute_block_hashes(&tokens.ids, 1);
-    let tree = Arc::new(HashTree::new());
-    tree.insert(&KvWorkerId::new(worker.url.clone(), 1), None, &hashes[..1]);
-    tree.insert(&KvWorkerId::new(worker.url.clone(), 3), None, &hashes);
+    for bucket_routing in [false, true] {
+        let worker = MockWorker::start(vec![]).await;
+        let mut cfg = config();
+        cfg.model.dp_aware = true;
+        // Neither the policy nor input_ids forwarding asks for tokens.
+        cfg.model.policy = PolicyKind::PowerOfTwo;
+        cfg.model.cache_aware = None;
+        cfg.model.disable_input_ids_forwarding = true;
+        let tokenizers = TokenizerRegistry::load_from_config(&cfg).unwrap();
+        let tokens = request_tokens_for(&tokenizers, &ModelId(MODEL.into()), &body()).unwrap();
+        let hashes = compute_block_hashes(&tokens.ids, 1);
+        let tree = Arc::new(HashTree::new());
+        tree.insert(&KvWorkerId::new(worker.url.clone(), 1), None, &hashes[..1]);
+        tree.insert(&KvWorkerId::new(worker.url.clone(), 3), None, &hashes);
 
-    let app = router(cfg, &[(&worker, WorkerMode::Plain, 4)], tree);
-    for _ in 0..3 {
-        assert_eq!(send(&app, &worker, &[]).await.as_deref(), Some("3"));
+        let workers = [(&worker, WorkerMode::Plain, 4)];
+        let mut ctx = context(cfg, &workers, tree, EngineReportedLoadTable::new());
+        if bucket_routing {
+            ctx = reorg(ctx);
+        }
+        let app = build_router(Arc::new(ctx));
+        for _ in 0..3 {
+            assert_eq!(
+                send(&app, &worker, &[]).await.as_deref(),
+                Some("3"),
+                "bucket_routing={bucket_routing}"
+            );
+        }
     }
 }
 
