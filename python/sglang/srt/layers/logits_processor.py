@@ -272,7 +272,7 @@ class RequestCustomizedInfo(_TypedCustomizedInfo):
 class LogitsProcessorOutput:
     ## Part 1: This part will be assigned in python/sglang/srt/layers/logits_processor.py::LogitsProcessor
     # The logits of the next tokens.       shape: [#seq, vocab_size]
-    # Can be None for prefill-only requests or after a deferred greedy sample.
+    # None for prefill-only requests, while deferred, or after deferred sampling.
     next_token_logits: Optional[torch.Tensor]
     # Deferred decode vocabulary storage; ordinary logits stay None until resolved.
     next_token_logits_shard: Optional[torch.Tensor] = dataclasses.field(
@@ -400,6 +400,7 @@ class LogitsProcessorOutput:
         return self.next_token_logits
 
     def gather_vocab_shard(self) -> Optional[torch.Tensor]:
+        """Compatibility alias; new consumers use resolve_next_token_logits."""
         return self.resolve_next_token_logits()
 
     def logits_for_dump(self) -> dict:
@@ -409,10 +410,15 @@ class LogitsProcessorOutput:
             group = get_parallel().tp_group
             width = self.next_token_logits_shard.shape[1]
             result["next_token_logits_shard"] = self.next_token_logits_shard
+            # Contiguous padded ranges: only clamp(vocab_size - offset, 0, width)
+            # columns are real vocabulary; remaining columns are padding.
+            offset = group.rank_in_group * width
+            vocab = self.next_token_logits_deferred_processor.vocab_size
             result["next_token_logits_shard_layout"] = {
+                "valid_width": max(0, min(width, vocab - offset)),
                 "tp_rank": group.rank_in_group,
                 "tp_size": group.world_size,
-                "column_offset": group.rank_in_group * width,
+                "column_offset": offset,
                 "padded_width": width,
                 "vocab_size": self.next_token_logits_deferred_processor.vocab_size,
                 "logit_softcap": self.next_token_logits_deferred_processor.final_logit_softcapping,
