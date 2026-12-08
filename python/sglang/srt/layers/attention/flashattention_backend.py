@@ -355,9 +355,7 @@ class FlashAttentionBackend(AttentionBackend):
         self._anchor_first_layer = {}
         device_capability = get_device_capability()
         self.device_capability = device_capability
-        # These guard the FA4 build; custom kernels are their own.
-        checks_fa4_build = self.fa3_upgrades_to_fa4 and kernels is None
-        if checks_fa4_build and device_capability[0] < 9:
+        if self.fa3_upgrades_to_fa4 and device_capability[0] < 9:
             raise ValueError(
                 f"The fa3 backend runs head_dim {model_head_dim} layers on FA4, "
                 "which requires SM90 or newer for paged KV cache. "
@@ -373,7 +371,6 @@ class FlashAttentionBackend(AttentionBackend):
         )
         if (
             self.fa_impl_ver == 4
-            and kernels is None
             and self.fa4_casts_fp8_kv
             and model_head_dim not in (256, 512)
         ):
@@ -383,7 +380,7 @@ class FlashAttentionBackend(AttentionBackend):
                 "KV cache or the fa3 backend."
             )
         if (
-            checks_fa4_build
+            self.fa3_upgrades_to_fa4
             and self.kv_cache_dtype != torch.bfloat16
             and not self.fa4_casts_fp8_kv
         ):
@@ -452,7 +449,7 @@ class FlashAttentionBackend(AttentionBackend):
             and not self.use_mla
         )
         # FA4 varlen at head_dim 512 is not validated on that path.
-        if checks_fa4_build and self.fa_skip_kv_cache:
+        if self.fa3_upgrades_to_fa4 and self.fa_skip_kv_cache:
             raise ValueError(
                 f"The fa3 backend runs head_dim {model_head_dim} layers on FA4, "
                 "which the embedding no-KV-cache path does not support. Enable "

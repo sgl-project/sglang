@@ -41,11 +41,8 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 ATTENTION_BACKENDS = {}
-# Registered backends that read the page-major KV layout's per-layer views by
-# their strides; `handle_page_major_kv_layout` admits them with its allow-list.
+# Filled by register_attention_backend's flags.
 PAGE_MAJOR_KV_LAYOUT_BACKENDS = set()
-# Registered backends that build full prefill CUDA graph metadata;
-# `handle_unified_memory_pool` keeps FULL prefill graphs for them.
 FULL_PREFILL_CUDA_GRAPH_BACKENDS = set()
 OOT_LINEAR_ATTENTION_BACKENDS = {}
 HYBRID_GDN_SM100_BACKENDS = {"triton", "trtllm_mha", "fa4", "flashinfer"}
