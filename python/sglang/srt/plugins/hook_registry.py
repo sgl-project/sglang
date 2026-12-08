@@ -316,6 +316,36 @@ class HookRegistry:
         cls._hooks.clear()
         cls._patched.clear()
 
+    @classmethod
+    def is_applied(cls, target: str, hook: Callable) -> bool:
+        """Whether ``hook`` is live in ``target``'s current wrapper chain.
+
+        ``_patched`` alone can be stale after a later plugin replaces a hook,
+        so this resolves the live attribute and walks the AROUND wrapper chain
+        (``__closure__`` cells then ``__wrapped__`` links) looking for the
+        registered hook object. Public so plugins can fail closed without
+        reaching into ``_hooks`` / ``_patched`` or reading ``__closure__``.
+        Only AROUND function/method targets are supported; class-level REPLACE
+        and classmethod/staticmethod targets always return False.
+        """
+        if target not in cls._patched:
+            return False
+        try:
+            current = pkgutil.resolve_name(target)
+        except (ImportError, AttributeError, ValueError):
+            return False
+        seen = set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            for cell in getattr(current, "__closure__", None) or ():
+                try:
+                    if cell.cell_contents is hook:
+                        return True
+                except ValueError:
+                    continue
+            current = getattr(current, "__wrapped__", None)
+        return False
+
 
 def _propagate_patch(original: object, wrapped: object, source_module: object) -> int:
     """Propagate a monkey-patch to all modules holding a stale ``from X import Y`` binding.

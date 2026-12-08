@@ -161,6 +161,13 @@ class SchedulerRequestReceiver:
         return self._apply_mm_receiver(recv_reqs)
 
     def _pull_raw_reqs(self) -> Optional[List]:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().pull_raw_reqs(
+            self, lambda: SchedulerRequestReceiver._pull_raw_reqs_native(self)
+        )
+
+    def _pull_raw_reqs_native(self) -> Optional[List]:
         if get_parallel().pp_rank == 0:
             if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
                 recv_reqs = []
@@ -203,6 +210,22 @@ class SchedulerRequestReceiver:
         return recv_reqs
 
     def _broadcast_reqs_across_ranks(
+        self, recv_reqs: Optional[List], local_reqs: Optional[List] = None
+    ) -> List:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().broadcast_reqs(
+            self,
+            recv_reqs,
+            local_reqs,
+            lambda recv, local: (
+                SchedulerRequestReceiver._broadcast_reqs_across_ranks_native(
+                    self, recv, local
+                )
+            ),
+        )
+
+    def _broadcast_reqs_across_ranks_native(
         self, recv_reqs: Optional[List], local_reqs: Optional[List] = None
     ) -> List:
         """local_reqs ride the work channel, which is scoped to the ranks

@@ -352,7 +352,13 @@ class NonCudaDecoderMixin:
             forward_batch,
             input_ids,
             input_ids_global,
-            cp_return_contiguous=self.config.model_type == "deepseek_v41",
+            cp_return_contiguous=(
+                self.config.model_type == "deepseek_v41"
+                or (
+                    self.config.model_type == "deepseek_v4"
+                    and get_parallel().requires_rank_local_token_rows()
+                )
+            ),
         )
         with prepared.scope():
             return_moe_output = (

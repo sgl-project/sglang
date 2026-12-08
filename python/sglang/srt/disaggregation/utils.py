@@ -450,17 +450,22 @@ def answered_by_prefill(
 
     Distinct from ``Req.is_prefill_only`` (max_new_tokens == 0, no sampling):
     this is true for a one-token request as well."""
-    if not lacks_decode_peer(
-        req,
-        disaggregation_mode=disaggregation_mode,
-        transfer_backend=transfer_backend,
-    ):
-        return False
-    assert req.sampling_params.max_new_tokens in (0, 1), (
-        f"{req.rid=} has no decode peer but asks for "
-        f"{req.sampling_params.max_new_tokens} tokens"
-    )
-    return True
+    from sglang.srt.disaggregation.role_switch import extension
+
+    def native() -> bool:
+        if not lacks_decode_peer(
+            req,
+            disaggregation_mode=disaggregation_mode,
+            transfer_backend=transfer_backend,
+        ):
+            return False
+        assert req.sampling_params.max_new_tokens in (0, 1), (
+            f"{req.rid=} has no decode peer but asks for "
+            f"{req.sampling_params.max_new_tokens} tokens"
+        )
+        return True
+
+    return extension.active().answered_by_prefill(req, native)
 
 
 def pre_alloc_fill_len(req: Req) -> int:

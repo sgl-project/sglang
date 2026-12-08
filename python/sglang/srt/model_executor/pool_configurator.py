@@ -2043,6 +2043,16 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 def create_memory_pool_configurator(
     kvc: KVCacheConfigurator,
 ) -> MemoryPoolConfigurator:
+    from sglang.srt.disaggregation.role_switch import extension
+
+    return extension.active().memory_pool_configurator(
+        kvc, _create_memory_pool_configurator_native
+    )
+
+
+def _create_memory_pool_configurator_native(
+    kvc: KVCacheConfigurator,
+) -> MemoryPoolConfigurator:
     if uses_compressed_kv_attention(kvc.model_config.hf_config) and kvc.is_hybrid_swa:
         if kvc.model_config.mla_layer_ids:
             from sglang.srt.mem_cache.ernie55_memory_pool import (

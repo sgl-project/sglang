@@ -492,6 +492,9 @@ def run_detokenizer_process(
     kill_itself_when_parent_died()
     setproctitle.setproctitle("sglang::detokenizer")
     load_plugins()
+    from sglang.srt.disaggregation.role_switch import bootstrap as role_switch_bootstrap
+
+    role_switch_bootstrap.install()
     configure_logger(server_args)
     publish(server_args, role="detokenizer")
     parent_process = psutil.Process().parent()

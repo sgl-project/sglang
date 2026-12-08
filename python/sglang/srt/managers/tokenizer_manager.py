@@ -922,7 +922,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def is_healthy(self) -> bool:
         """Return whether startup completed and the server is neither unhealthy nor shutting down."""
-        return not self.gracefully_exit and self.server_status == ServerStatus.Up
+        from sglang.srt.disaggregation.role_switch import extension
+
+        native = not self.gracefully_exit and self.server_status == ServerStatus.Up
+        return extension.active().tokenizer_is_healthy(self, native)
 
     def is_ready(self) -> bool:
         """Return whether this server should receive new requests."""
@@ -2065,6 +2068,30 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         mm_inputs=None,
         token_type_ids: Optional[List[int]] = None,
     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().create_tokenized_object(
+            self,
+            obj,
+            lambda: self._create_tokenized_object_native(
+                obj,
+                input_text,
+                input_ids,
+                input_embeds=input_embeds,
+                mm_inputs=mm_inputs,
+                token_type_ids=token_type_ids,
+            ),
+        )
+
+    def _create_tokenized_object_native(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        input_text: str,
+        input_ids: Optional[List[int]],
+        input_embeds: Optional[List[List[float]]] = None,
+        mm_inputs=None,
+        token_type_ids: Optional[List[int]] = None,
+    ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
         """Create a tokenized request object from common parameters."""
         input_ids_arr: Optional[array[int]] = (
             array("q", input_ids) if input_ids is not None else None
@@ -2414,6 +2441,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
     ):
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return await extension.active().tokenizer_dispatch(
+            self,
+            TokenizerManager._send_one_request_native,
+            tokenized_obj,
+        )
+
+    async def _send_one_request_native(
+        self,
+        tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
+    ):
         prepared_mm_items = []
         prepared_embeds = []
         pending_handles = []
@@ -2619,6 +2658,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ],
     ):
         """Send a batch of tokenized requests as a single batched request to the scheduler."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return await extension.active().tokenizer_dispatch(
+            self,
+            TokenizerManager._send_batch_request_native,
+            tokenized_objs,
+        )
+
+    async def _send_batch_request_native(
+        self,
+        tokenized_objs: List[
+            Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]
+        ],
+    ):
         prepared_mm_items = []
         prepared_embeds = []
         dispatched = False
@@ -3400,6 +3453,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.asyncio_tasks.add(
             loop.create_task(print_exception_wrapper(self.sigterm_watchdog))
         )
+        from sglang.srt.disaggregation.role_switch import extension
+
+        extension.active().after_tokenizer_handle_loop(self)
 
     async def handle_loop(self):
         """The event loop that handles requests"""

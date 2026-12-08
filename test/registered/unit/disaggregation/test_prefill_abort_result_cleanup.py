@@ -109,6 +109,53 @@ def _free_req(req, _tree_cache, *, checkpoint):
     req.kv.mamba_pool_idx = None
 
 
+class TestDefaultPrefillCompletionOrder(CustomTestCase):
+    def test_native_checkpoint_and_queue_move_precede_output_metadata(self):
+        """Local metadata ownership must not reorder ordinary PD completion."""
+        scheduler = _Scheduler()
+        req = _Req()
+        req.to_finish = req.finished_reason = None
+        req.pending_bootstrap = False
+        req.return_logprob = req.return_sampling_mask = True
+        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        move([req], scheduler.prefill_launched_reqs)
+        events = []
+
+        def checkpoint(r):
+            self.assertIs(r.owner_list, scheduler.prefill_launched_reqs)
+            events.append("checkpoint")
+
+        def logprob(*args):
+            self.assertIs(req.owner_list, scheduler.disagg_prefill_transfer_queue)
+            events.append("logprob")
+
+        scheduler.checkpoint_disagg_prefill = checkpoint
+        processor = scheduler.batch_result_processor
+        processor.logprob_result_processor = SimpleNamespace(
+            add_logprob_return_values=logprob
+        )
+        processor.materialize_sampling_mask_output = lambda *args: None
+        processor.get_sampling_mask_finish_reason = lambda **kw: None
+        processor.add_sampling_mask_return_values = lambda *args: events.append("mask")
+        scheduler.send_kv = lambda r: events.append("send")
+        req.disagg_kv_sender.mark_prefill_complete.side_effect = lambda: events.append(
+            "mark"
+        )
+        result = _result()
+        result.extend_input_len_per_req = [0]
+        result.extend_logprob_start_len_per_req = [0]
+        result.logits_output = SimpleNamespace(
+            sampling_mask_output=None, next_token_sampling_mask_status=None
+        )
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_complete"
+        ):
+            scheduler.process_batch_result_disagg_prefill(_batch(req), result)
+        self.assertEqual(events, ["checkpoint", "logprob", "mask", "mark", "send"])
+        self.assertEqual(req.output_ids, [11])
+        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+
+
 @pytest.mark.parametrize(
     "capacity,customized_info,error",
     [

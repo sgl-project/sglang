@@ -49,6 +49,13 @@ class MooncakeTransport(Transport):
     """
 
     def __init__(self, *, engine):
+        from sglang.srt.disaggregation.role_switch import extension
+
+        extension.active().mooncake_transport_init(
+            self, engine, lambda engine: self._init_native(engine=engine)
+        )
+
+    def _init_native(self, *, engine):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
         # (ptr, length) each key is registered with. Keys sharing a region share
@@ -67,6 +74,15 @@ class MooncakeTransport(Transport):
     def register_all(self, registrations: Sequence[Registration]) -> None:
         """Register in one batch_register call: Ascend's MemFabric merges
         overlapping 2 MiB aligned ranges only within one batch."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().mooncake_transport_register(
+            self,
+            registrations,
+            lambda registrations: self._register_all_native(registrations),
+        )
+
+    def _register_all_native(self, registrations: Sequence[Registration]) -> None:
         self.deregister(
             [
                 r.key
@@ -93,6 +109,13 @@ class MooncakeTransport(Transport):
 
     def deregister(self, keys: Sequence[BufferKey]) -> None:
         """Unregister `keys`, preserving regions still held by other keys."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().mooncake_transport_deregister(
+            self, keys, lambda keys: self._deregister_native(keys)
+        )
+
+    def _deregister_native(self, keys: Sequence[BufferKey]) -> None:
         released_regions = {
             self._registrations.pop(key) for key in keys if key in self._registrations
         }

@@ -103,6 +103,9 @@ class SchedulerInternalStateController:
         state["decode_cuda_graph_memory_gb"] = round(
             sum(graph_memory[phase] for phase in _DECODE_GRAPH_PHASES), 3
         )
+        from sglang.srt.disaggregation.role_switch import extension
+
+        extension.active().internal_state_disaggregation(self, state)
 
     def _add_elastic_ep(self, state: Dict[str, Any]) -> None:
         if get_exec().moe.elastic_ep_backend is None:

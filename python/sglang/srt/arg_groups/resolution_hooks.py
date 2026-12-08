@@ -7,7 +7,7 @@ changes the implementation at that step's existing pipeline position.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, FrozenSet, List
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 # Names must match run_hook call sites in pipeline.py. An override applies
 # to every invocation of that name, including repeated steps.
@@ -114,14 +114,24 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
 
 # Step name -> wrappers in registration order.
 _HOOKS: Dict[str, List[Callable[[Any, Callable[[Any], None]], None]]] = {}
+_HOOK_METADATA: Dict[
+    Tuple[str, Callable], Tuple[Optional[str], Mapping[str, Callable[[Any], bool]]]
+] = {}
 
 
-def register_resolution_hook(name: str):
+def register_resolution_hook(
+    name: str,
+    *,
+    provider: Optional[str] = None,
+    capabilities: Optional[Mapping[str, Callable[[Any], bool]]] = None,
+):
     """Register ``fn(server_args, previous)`` for a pipeline step.
 
     ``previous(server_args)`` calls the previously registered wrapper, or the
     built-in step for the first registration. Omitting it replaces the step.
     The last registration runs outermost, so plugin import order matters.
+    Optional provider identity and capability predicates describe that wrapper;
+    predicates validate the actual resolving configuration, not just presence.
     """
     if name not in _OVERRIDABLE_HOOKS:
         raise ValueError(
@@ -133,6 +143,7 @@ def register_resolution_hook(name: str):
 
     def decorator(fn):
         _HOOKS.setdefault(name, []).append(fn)
+        _HOOK_METADATA[(name, fn)] = (provider, dict(capabilities or {}))
         return fn
 
     return decorator
@@ -148,6 +159,45 @@ def run_hook(builtin: Callable[[Any], None], server_args: Any) -> None:
     for fn in _HOOKS.get(builtin.__name__, ()):
         step = _bind(fn, step)
     step(server_args)
+
+
+def has_resolution_hook(
+    name: str, fn: Optional[Callable] = None, *, provider: Optional[str] = None
+) -> bool:
+    """Whether a plugin registered a wrapper for the named step.
+
+    With ``fn``, check that this exact wrapper is registered, so a plugin can
+    verify its own manifest without reaching into the private ``_HOOKS``
+    registry. ``provider`` additionally requires that provider's registration;
+    without either filter, only presence is checked.
+    """
+    registered = _HOOKS.get(name, ())
+    return any(
+        (fn is None or entry is fn)
+        and (
+            provider is None
+            or _HOOK_METADATA.get((name, entry), (None, {}))[0] == provider
+        )
+        for entry in registered
+    )
+
+
+def resolution_hook_supports(
+    name: str, capability: str, server_args: Any, *, provider: Optional[str] = None
+) -> bool:
+    """Whether a registered provider supports a capability for this config.
+
+    This is a declaration/validation extension, not a security boundary. Missing
+    predicates fail closed; exceptions from a provider's validation propagate.
+    """
+    for entry in _HOOKS.get(name, ()):
+        identity, capabilities = _HOOK_METADATA.get((name, entry), (None, {}))
+        if provider is not None and identity != provider:
+            continue
+        predicate = capabilities.get(capability)
+        if predicate is not None and predicate(server_args):
+            return True
+    return False
 
 
 def _bind(fn, previous):

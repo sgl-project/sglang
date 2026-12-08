@@ -2131,6 +2131,20 @@ class PrefillAdder:
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
+        extension = getattr(self, "_role_switch_ext", None)
+        if extension is None:
+            return self._add_one_req_native(req, has_chunked_req, truncation_align_size)
+        return extension.admit_one_req(
+            self,
+            req,
+            self._add_one_req_native,
+            has_chunked_req,
+            truncation_align_size,
+        )
+
+    def _add_one_req_native(
+        self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
+    ):
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             return AddReqResult.OTHER
 

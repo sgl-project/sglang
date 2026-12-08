@@ -226,6 +226,9 @@ class TokenizerControlMixin:
             (ElasticControlOutput, self._handle_elastic_control_reply)
         )
         self._result_dispatcher += TypeBasedDispatcher(dispatch_pairs)
+        from sglang.srt.disaggregation.role_switch import extension
+
+        extension.active().init_tokenizer_communicators(self)
 
     def _handle_elastic_control_reply(
         self: TokenizerManager, reply: ElasticControlOutput
@@ -242,6 +245,20 @@ class TokenizerControlMixin:
     ):
         """``keep_scale_fan_out``: leave scale_elastic_ep wide, as it still needs the
         retirees' acks while every other control call stops waiting on them."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().update_control_fan_out(
+            self,
+            worker_count,
+            keep_scale_fan_out,
+            lambda: self._update_control_communicator_fan_out_native(
+                worker_count, keep_scale_fan_out=keep_scale_fan_out
+            ),
+        )
+
+    def _update_control_communicator_fan_out_native(
+        self: TokenizerManager, worker_count: int, *, keep_scale_fan_out: bool = False
+    ):
         primary_group_control = (
             get_parallel().attn_dp_enabled and not is_control_broadcast_local()
         )
@@ -973,6 +990,20 @@ class TokenizerControlMixin:
         obj: PdRoleSwitchReqInput,
         request: Optional[fastapi.Request] = None,
     ) -> PdRoleSwitchReqOutput:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return await extension.active().tokenizer_pd_role_switch(
+            self,
+            obj,
+            request,
+            TokenizerControlMixin._pd_role_switch_native,
+        )
+
+    async def _pd_role_switch_native(
+        self: TokenizerManager,
+        obj: PdRoleSwitchReqInput,
+        request: Optional[fastapi.Request] = None,
+    ) -> PdRoleSwitchReqOutput:
         self.auto_create_handle_loop()
         if not self.server_args.enable_pd_role_switch:
             return PdRoleSwitchReqOutput(
@@ -1016,6 +1047,14 @@ class TokenizerControlMixin:
         )
 
     async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        states = await self._get_internal_state_native()
+        return await extension.active().tokenizer_internal_state(self, states)
+
+    async def _get_internal_state_native(
+        self: TokenizerManager,
+    ) -> List[Dict[Any, Any]]:
         self.auto_create_handle_loop()
         req = GetInternalStateReq()
         responses: List[

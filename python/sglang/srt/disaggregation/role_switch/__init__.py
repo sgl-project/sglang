@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -23,6 +22,9 @@ from sglang.srt.utils import get_available_gpu_memory
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
+
+# CommonKVReceiver pulls in the optional transfer backends (zmq/aiohttp), so it
+# is imported only where teardown actually needs it.
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +257,16 @@ def _current_kv_manager(scheduler: Scheduler):
 def teardown_disaggregation(scheduler: Scheduler) -> None:
     """Release the current role's disaggregation structures (queues, metadata
     buffers, KV transfer manager) so the other role can be rebuilt."""
+    from sglang.srt.disaggregation.role_switch import extension
+
+    return extension.active().teardown_disaggregation(
+        scheduler, lambda: _teardown_disaggregation_native(scheduler)
+    )
+
+
+def _teardown_disaggregation_native(scheduler: Scheduler) -> None:
+    from sglang.srt.disaggregation.common.conn import CommonKVReceiver
+
     assert_empty(scheduler.request_lists(), PD_KINDS)
     mode = scheduler.disaggregation_mode
     if mode == DisaggregationMode.PREFILL:
@@ -295,6 +307,10 @@ def _release_prefix_cache_for_role_switch(scheduler: Scheduler) -> None:
     (the instance is already fully idle, checked before teardown) and, for
     hicache, best-effort clears the storage backend so it is released completely.
     """
+    from sglang.srt.disaggregation.role_switch import extension
+
+    if extension.active().preserve_carry(scheduler):
+        return
     if scheduler.disable_radix_cache:
         return
     tree_cache = scheduler.tree_cache

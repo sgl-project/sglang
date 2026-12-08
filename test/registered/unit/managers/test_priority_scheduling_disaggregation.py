@@ -497,6 +497,32 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         self._abort(scheduler, "req-retract1")
         self.assertTrue(scheduler.is_fully_idle())
 
+    def test_idle_exclusion_only_allows_parked_core_queues(self):
+        """A plugin may exclude unstarted queues, not running or retracting ones,
+        and excluding WAITING must still honor a transferred-KV row."""
+        req = self._abortable_req("req-wait")
+        req.kv.holds_kv = True
+        scheduler = self._prefill_abort_scheduler(waiting_queue=[req], room_waiters=[])
+        scheduler.running_batch = ScheduleBatch(reqs=[])
+        scheduler.last_batch = None
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
+        scheduler._pp_microbatches_drained = MagicMock(return_value=True)
+        scheduler.pause_state = PauseState()
+        scheduler.request_receiver = MagicMock()
+        scheduler.request_receiver.has_pending.return_value = False
+        scheduler.enable_hierarchical_cache = False
+        scheduler.enable_lmcache = False
+        scheduler.enable_unified_cache_external_linker = False
+
+        self.assertFalse(scheduler.is_fully_idle(exclude_busy_kinds={ListKind.WAITING}))
+        req.kv.holds_kv = False
+        self.assertTrue(scheduler.is_fully_idle(exclude_busy_kinds={ListKind.WAITING}))
+        for kind in (ListKind.CHUNKED, ListKind.PD_RETRACTED):
+            with self.assertRaises(ValueError):
+                scheduler.is_fully_idle(exclude_busy_kinds={kind})
+
 
 class TestDecodePreallocQueuePriority(CustomTestCase):
     def setUp(self):

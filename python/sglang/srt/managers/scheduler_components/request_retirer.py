@@ -116,6 +116,9 @@ class RequestRetirer:
 
     def retract(self, req: Req, *, offload_kv: bool) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        extension.active().on_retract(self, req)
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 

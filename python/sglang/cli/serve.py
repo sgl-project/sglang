@@ -223,6 +223,9 @@ def serve(args, extra_argv):
     from sglang.srt.plugins import load_plugins
 
     load_plugins()
+    from sglang.srt.disaggregation.role_switch import bootstrap as role_switch_bootstrap
+
+    role_switch_bootstrap.install()
 
     try:
         if backend_name == "auto":

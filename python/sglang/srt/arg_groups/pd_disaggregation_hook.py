@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.arg_groups.resolution_hooks import resolution_hook_supports
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of, num_dp_ranks_of
 
@@ -23,6 +24,29 @@ logger = logging.getLogger(__name__)
 def handle_pd_disaggregation(server_args: ServerArgs) -> None:
     """Validate and normalize PD-disaggregation server args."""
     cfg = resolving_view(server_args)
+    if (
+        cfg.pd_role_switch_local
+        or cfg.pd_role_switch_config is not None
+        or cfg.pd_role_switch_controller_config is not None
+    ):
+        # Enabled local mode requires a resolution provider to declare that it
+        # takes responsibility for the feature; the built-in legacy PD path
+        # cannot. Capabilities are opt-in declarations, not provider identities.
+        if not resolution_hook_supports(
+            "handle_pd_disaggregation", "local_role_switch", server_args
+        ):
+            flags = []
+            if cfg.pd_role_switch_local:
+                flags.append("--pd-role-switch-local")
+            if cfg.pd_role_switch_config is not None:
+                flags.append("--pd-role-switch-config")
+            if cfg.pd_role_switch_controller_config is not None:
+                flags.append("--pd-role-switch-controller-config")
+            raise ValueError(
+                f"{', '.join(flags)} require a resolution provider that "
+                "declares local role-switch support; start the server through "
+                "an entry point that installs it"
+            )
 
     # "mooncake_tcp" is mooncake with the TCP transport forced: set MC_FORCE_TCP
     # so mooncake installs TcpTransport instead of RDMA, rewrite the backend to
@@ -183,12 +207,19 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
         if cfg.enable_pd_role_switch:
             view = resolved_view(server_args)
             unsupported = []
-            if view.ep_size > 1:
-                unsupported.append(f"expert parallelism (--ep-size {view.ep_size})")
-            if view.moe_a2a_backend != "none":
-                unsupported.append(
-                    f"MoE all-to-all (--moe-a2a-backend {view.moe_a2a_backend})"
-                )
+            if not resolution_hook_supports(
+                "handle_pd_disaggregation",
+                "fixed_ep_role_switch",
+                server_args,
+            ):
+                # Providers validate the actual fixed-resource configuration;
+                # registration alone cannot waive the legacy relayout guards.
+                if view.ep_size > 1:
+                    unsupported.append(f"expert parallelism (--ep-size {view.ep_size})")
+                if view.moe_a2a_backend != "none":
+                    unsupported.append(
+                        f"MoE all-to-all (--moe-a2a-backend {view.moe_a2a_backend})"
+                    )
             if view.pp_size > 1:
                 unsupported.append(f"pipeline parallelism (--pp-size {view.pp_size})")
             if (
@@ -200,7 +231,11 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 unsupported.append(
                     f"decode context parallelism (--dcp-size {view.dcp_size})"
                 )
-            if view.speculative_algorithm is not None:
+            if view.speculative_algorithm is not None and not resolution_hook_supports(
+                "handle_pd_disaggregation",
+                "speculative_role_switch",
+                server_args,
+            ):
                 unsupported.append(
                     "speculative decoding "
                     f"(--speculative-algorithm {view.speculative_algorithm})"

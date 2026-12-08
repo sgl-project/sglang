@@ -146,6 +146,22 @@ class Disagg(msgspec.Struct):
         bool,
         "Allow runtime prefill<->decode role switch via /pd_role_switch (PD mode).",
     ] = False
+    pd_role_switch_local: A[
+        bool,
+        "Keep prefilled KV in this instance and switch locally to decode. Requires --enable-pd-role-switch and --tokenizer-worker-num 1; currently supports single-node DeepSeek-V4 PCP4/DP4 only.",
+    ] = False
+    pd_role_switch_controller_config: A[
+        Optional[str],
+        Arg(
+            help="Configure local P/D control with typed JSON settings: policy=prefill_first (default) or manual, carry batch/token/age thresholds, pending-first return to P, bounded pending queues/deadlines, cached all-rank snapshots, expiring leases and retry cooldown. Requires --pd-role-switch-local and an explicit measured decode_cuda_graph_memory_gb. Default: automatic control disabled.",
+        ),
+    ] = None
+    pd_role_switch_config: A[
+        Optional[str],
+        Arg(
+            help='Per-role startup settings as JSON, e.g. \'{"prefill":{"attn_cp_size":4,"attn_dp_size":1},"decode":{"attn_cp_size":1,"attn_dp_size":4}}\'. Uses supported ServerArgs names and requires the opt-in DSV4 PCP4/DP4 adapter. Unspecified tuning inherits public flags; model, TP/EP and KV pools remain shared.',
+        ),
+    ] = None
     optimistic_prefill_attempts: A[
         int, "Number of optimistic prefill forward passes that skip the bootstrap wait."
     ] = 0

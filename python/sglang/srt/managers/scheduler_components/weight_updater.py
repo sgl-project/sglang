@@ -180,6 +180,16 @@ class SchedulerWeightUpdaterManager:
         self.scheduler.record_weight_version_change(new_version=weight_version)
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().weight_update(
+            self,
+            recv_req,
+            lambda: self._update_weights_from_disk_native(recv_req),
+            "UpdateWeightFromDiskReqOutput",
+        )
+
+    def _update_weights_from_disk_native(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
@@ -230,6 +240,19 @@ class SchedulerWeightUpdaterManager:
         return runners
 
     def update_weights_from_distributed(
+        self,
+        recv_req: UpdateWeightsFromDistributedReqInput,
+    ) -> Tuple[bool, str]:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().weight_update(
+            self,
+            recv_req,
+            lambda: self._update_weights_from_distributed_native(recv_req),
+            "UpdateWeightsFromDistributedReqOutput",
+        )
+
+    def _update_weights_from_distributed_native(
         self,
         recv_req: UpdateWeightsFromDistributedReqInput,
     ) -> Tuple[bool, str]:
@@ -285,6 +308,18 @@ class SchedulerWeightUpdaterManager:
         return success, message
 
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().weight_update(
+            self,
+            recv_req,
+            lambda: self._update_weights_from_tensor_native(recv_req),
+            "UpdateWeightsFromTensorReqOutput",
+        )
+
+    def _update_weights_from_tensor_native(
+        self, recv_req: UpdateWeightsFromTensorReqInput
+    ):
         """Update the online model parameter from tensors on the selected runners."""
         if self._session is None:
             return UpdateWeightsFromTensorReqOutput(
@@ -327,6 +362,16 @@ class SchedulerWeightUpdaterManager:
             return UpdateWeightsFromTensorReqOutput(success=success, message=message)
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().weight_update(
+            self,
+            recv_req,
+            lambda: self._update_weights_from_ipc_native(recv_req),
+            "UpdateWeightsFromIPCReqOutput",
+        )
+
+    def _update_weights_from_ipc_native(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
@@ -372,6 +417,16 @@ class SchedulerWeightUpdaterManager:
             )
 
     def begin_weight_update(self, recv_req: BeginWeightUpdateReqInput):
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().weight_update(
+            self,
+            recv_req,
+            lambda: self._begin_weight_update_native(recv_req),
+            "BeginWeightUpdateReqOutput",
+        )
+
+    def _begin_weight_update_native(self, recv_req: BeginWeightUpdateReqInput):
         """Open the session: restore in-place-packed weights on the selected runners."""
         if self._session is not None:
             return BeginWeightUpdateReqOutput(
@@ -401,6 +456,16 @@ class SchedulerWeightUpdaterManager:
         return BeginWeightUpdateReqOutput(success=True, message="Success")
 
     def end_weight_update(self, recv_req: EndWeightUpdateReqInput):
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().weight_update(
+            self,
+            recv_req,
+            lambda: self._end_weight_update_native(recv_req),
+            "EndWeightUpdateReqOutput",
+        )
+
+    def _end_weight_update_native(self, recv_req: EndWeightUpdateReqInput):
         """Finalize the runners begin opened; post_load_weights only if no load ran (P2P/RDMA)."""
         if self._session is None:
             return EndWeightUpdateReqOutput(
@@ -428,6 +493,16 @@ class SchedulerWeightUpdaterManager:
         )
 
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().weight_update(
+            self,
+            recv_req,
+            lambda: self._plugin_weight_update_native(recv_req),
+            "PluginWeightUpdateReqOutput",
+        )
+
+    def _plugin_weight_update_native(self, recv_req: PluginWeightUpdateReqInput):
         """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""
         if self._session is None:
             return PluginWeightUpdateReqOutput(

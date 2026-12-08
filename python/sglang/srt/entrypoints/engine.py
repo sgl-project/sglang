@@ -295,6 +295,11 @@ class Engine(EngineScoreMixin, EngineBase):
         # Ensure plugins are loaded before ServerArgs construction,
         # so hooks on ServerArgs.__post_init__ fire correctly.
         load_plugins()
+        from sglang.srt.disaggregation.role_switch import (
+            bootstrap as role_switch_bootstrap,
+        )
+
+        role_switch_bootstrap.install()
 
         # Parse server_args
         if "server_args" in kwargs:
@@ -1206,6 +1211,11 @@ class Engine(EngineScoreMixin, EngineBase):
         # Defensive: ensure plugins loaded (may already be loaded by
         # Engine.__init__ or CLI entry).
         load_plugins()
+        from sglang.srt.disaggregation.role_switch import (
+            bootstrap as role_switch_bootstrap,
+        )
+
+        role_switch_bootstrap.install()
 
         # Not read-only: the LoRA checks normalize adapter paths through late
         # resolution, which a published config refuses. Hence before publish --

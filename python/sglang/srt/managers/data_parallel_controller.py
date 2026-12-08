@@ -1062,6 +1062,9 @@ def run_data_parallel_controller_process(
     parent_process = psutil.Process().parent()
 
     load_plugins()
+    from sglang.srt.disaggregation.role_switch import bootstrap as role_switch_bootstrap
+
+    role_switch_bootstrap.install()
     # This process reads the config namespaces before spawning schedulers.
     publish(server_args, role="dp_controller")
     configure_logger(server_args)

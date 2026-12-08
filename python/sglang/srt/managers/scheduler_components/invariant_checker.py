@@ -380,13 +380,13 @@ class SchedulerInvariantChecker:
         return owners
 
     def _get_total_uncached_sizes(
-        self, windows: Sequence[str] = ()
+        self, windows: Sequence[str] = (), *, owners=None
     ) -> Tuple[int, Dict[str, int]]:
         """The full footprint of the KV rows requests own, and each window
         slot's in ``windows``."""
         full_uncached = 0
         window_uncached = {sub_pool: 0 for sub_pool in windows}
-        for req in self._requests_owning_rows():
+        for req in self._requests_owning_rows() if owners is None else owners:
             if req.kv.cache_protected_len % self.page_size != 0:
                 self.reporter.report(
                     Severity.CORRUPTION,
@@ -404,6 +404,14 @@ class SchedulerInvariantChecker:
                 full_uncached += req.beam_group.extra_uncached_tokens()
 
         return full_uncached, window_uncached
+
+    def _uncached_for_owners(self, ps: PoolStats, owners=None):
+        """Full and per-window uncached bytes for ``owners``; zero when empty."""
+        if not owners:
+            return 0, {}
+        return self._get_total_uncached_sizes(
+            tuple(window.sub_pool for window in ps.windows), owners=owners
+        )
 
     def _check_busy_pools(self):
         ps = self.pool_stats_observer.get_pool_stats()
@@ -538,15 +546,56 @@ class SchedulerInvariantChecker:
                 f"the free pool, sample pages={torch.unique(stale)[:8].tolist()}.",
             )
 
+    def idle_pool_owners(self):
+        """Additional live request owners allowed while execution is idle.
+
+        Each owner must hold exactly one ACTIVE request-table row and appear
+        once. This is a request-owner seam, not a general resource exemption: it
+        only offsets KV full/window uncached bytes and request-table ACTIVE
+        rows; other pool checks (for example Mamba/SSM) still run with their
+        native accounting.
+        """
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().idle_pool_owners(self, ())
+
+    def _validated_idle_pool_owners(self):
+        owners = tuple(self.idle_pool_owners())
+        if len({id(req) for req in owners}) != len(owners):
+            self.reporter.report(
+                Severity.CORRUPTION, "idle_pool_owners returned duplicate owners"
+            )
+        if isinstance(self.req_to_token_pool, RequestTable):
+            for req in owners:
+                row = getattr(req.kv, "req_pool_idx", None)
+                try:
+                    valid = (
+                        row is not None
+                        and self.req_to_token_pool.state_of(row) == RowState.ACTIVE
+                    )
+                except (IndexError, TypeError):
+                    valid = False
+                if not valid:
+                    self.reporter.report(
+                        Severity.CORRUPTION,
+                        f"idle pool owner {req.rid} does not hold one ACTIVE row",
+                    )
+        return owners
+
     def _check_idle_pools(self):
+        owners = self._validated_idle_pool_owners()
+        ps = self.pool_stats_observer.get_pool_stats()
+        full_uncached, window_uncached = self._uncached_for_owners(ps, owners)
         has_leak, messages = self._check_all_pools(
-            self.pool_stats_observer.get_pool_stats(),
+            ps,
+            uncached=full_uncached,
+            window_uncached=window_uncached,
         )
         if has_leak:
             self.reporter.report(
                 Severity.LEAK, "pool memory leak detected! " + "\n".join(messages)
             )
-        self._check_req_pool()
+        self._check_req_pool(extra_active_rows=len(owners))
         # Byte-conservation diagnostic (static pools return [] -- the token
         # identity above can't see byte leaks).
         byte_violations = self.pool_stats_observer.storage.accounting_violations()
@@ -556,19 +605,19 @@ class SchedulerInvariantChecker:
                 "pool-bytes memory leak detected! " + "\n".join(byte_violations),
             )
 
-    def _check_req_pool(self):
+    def _check_req_pool(self, *, extra_active_rows=0):
         pool = self.req_to_token_pool
         session_req_count = self.pool_stats_observer.session_held_req_count()
         if isinstance(pool, RequestTable):
-            msg = self._row_state_violation(pool, session_req_count)
+            msg = self._row_state_violation(pool, session_req_count, extra_active_rows)
         else:
-            msg = self._row_count_violation(pool, session_req_count)
+            msg = self._row_count_violation(pool, session_req_count, extra_active_rows)
         if msg is not None:
             self.reporter.report(Severity.LEAK, msg)
 
     @staticmethod
     def _row_state_violation(
-        table: RequestTable, session_req_count: int
+        table: RequestTable, session_req_count: int, extra_active_rows: int = 0
     ) -> Optional[str]:
         """Idle, every row is FREE, PARKED by a session or HELD by a retained
         window, and PARKED + HELD is what sessions hold."""
@@ -576,8 +625,12 @@ class SchedulerInvariantChecker:
         problems = []
         if table.count(RowState.FREE) != len(table.free_slots):
             problems.append("FREE differs from the free list")
-        if table.count(RowState.ACTIVE) != 0:
-            problems.append("ACTIVE rows while idle")
+        if table.count(RowState.ACTIVE) != extra_active_rows:
+            problems.append(
+                "ACTIVE rows while idle"
+                if extra_active_rows == 0
+                else "ACTIVE rows differ from idle owners"
+            )
         if (
             table.count(RowState.PARKED) + table.count(RowState.HELD)
             != session_req_count
@@ -593,14 +646,17 @@ class SchedulerInvariantChecker:
 
     @staticmethod
     def _row_count_violation(
-        pool: ReqToTokenPool, session_req_count: int
+        pool: ReqToTokenPool, session_req_count: int, extra_active_rows: int = 0
     ) -> Optional[str]:
         # Account for pre-alloc headroom whenever the pool has it. The decode
         # pool always does; with runtime P<->D role switching a prefill instance
         # may also hold a decode-flavored (pre-alloc) pool, so key off the pool
         # itself rather than the current role.
         req_total_size = pool.size + pool.pre_alloc_size
-        if len(pool.free_slots) + session_req_count == req_total_size:
+        if (
+            len(pool.free_slots) + session_req_count + extra_active_rows
+            == req_total_size
+        ):
             return None
         return (
             "req_to_token_pool memory leak detected!"
@@ -610,7 +666,7 @@ class SchedulerInvariantChecker:
         )
 
     def _check_all_pools(
-        self, ps: PoolStats, uncached: int = 0
+        self, ps: PoolStats, uncached: int = 0, *, window_uncached=None
     ) -> Tuple[bool, List[str]]:
         """Check memory invariant across all pools. Returns (has_leak, messages)."""
         has_leak = False
@@ -621,7 +677,9 @@ class SchedulerInvariantChecker:
         messages.append(full_msg)
 
         for window in ps.windows:
-            window_leak, window_msg = self._check_window_pool(window)
+            window_leak, window_msg = self._check_window_pool(
+                window, uncached=(window_uncached or {}).get(window.sub_pool, 0)
+            )
             has_leak |= window_leak
             messages.append(window_msg)
 
@@ -778,8 +836,13 @@ def create_scheduler_watchdog(
         if (registration := describe_registration_in_progress()) is not None:
             parts.append(f"symmetric-memory registration in progress: {registration}")
         if not scheduler.is_initializing:
-            _, messages = scheduler.invariant_checker._check_all_pools(
-                scheduler.pool_stats_observer.get_pool_stats(),
+            checker = scheduler.invariant_checker
+            # Diagnostics must not raise: use owners as reported, unvalidated.
+            owners = tuple(checker.idle_pool_owners())
+            ps = scheduler.pool_stats_observer.get_pool_stats()
+            full_uncached, window_uncached = checker._uncached_for_owners(ps, owners)
+            _, messages = checker._check_all_pools(
+                ps, uncached=full_uncached, window_uncached=window_uncached
             )
             parts += [
                 f"{scheduler.cur_batch_for_debug.batch_size()=}",

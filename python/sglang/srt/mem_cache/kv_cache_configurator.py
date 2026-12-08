@@ -3510,6 +3510,13 @@ class KVCacheConfigurator:
     def resolve_max_num_reqs(self, token_capacity: int) -> int:
         """Compute max concurrent requests (per dp worker) from the finalized
         token capacity."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().resolve_max_num_reqs(
+            self, token_capacity, KVCacheConfigurator._resolve_max_num_reqs_native
+        )
+
+    def _resolve_max_num_reqs_native(self, token_capacity: int) -> int:
         if get_memory().enable_unified_memory and self._unified_sized is not None:
             return min(self._unified_sized.max_running_requests, token_capacity // 2)
         # Estimate pool size (used as upper bound when user specifies max_running_requests)

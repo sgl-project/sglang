@@ -607,5 +607,8 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_delayer_kv_high_watermark",
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
+    "pd_role_switch_config",
+    "pd_role_switch_local",
+    "pd_role_switch_controller_config",
 )
 # fmt: on

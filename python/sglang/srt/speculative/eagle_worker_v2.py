@@ -259,10 +259,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self._maybe_share_embed_before_pool_sizing()
 
     def _maybe_share_embed_before_pool_sizing(self):
-        """Under embedding replication the draft loads its own full embedding table on
-        every rank. Share the target's now, so that copy is freed before the scheduler
-        sizes the KV pool instead of after."""
-        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get():
+        """Free transient draft weights before the scheduler profiles its KV budget.
+
+        Rank-local DSV4 EAGLE retains one pool across startup roles; charging a
+        temporary draft table would make that pool depend on the initial role.
+        Other configurations keep the existing late-sharing budget, unless the
+        embedding-replication opt-in already requests early sharing.
+        """
+        from sglang.srt.configs.model_config import is_deepseek_v4
+
+        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get() or (
+            self.speculative_algorithm == SpeculativeAlgorithm.EAGLE
+            and is_deepseek_v4(self.target_worker.model_runner.model_config.hf_config)
+            and get_parallel().requires_rank_local_token_rows()
+        ):
             self._share_target_embed_and_head()
 
     def _share_target_embed_and_head(self):
@@ -549,6 +559,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
     def _capture_cuda_graphs(self):
         """Capture the draft worker's own cuda graphs (decode + draft-extend)."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().capture_draft_graphs(
+            self, self._capture_cuda_graphs_native
+        )
+
+    def _capture_cuda_graphs_native(self):
         self.cuda_graph_runner = None
         self.cuda_graph_runner_for_draft_extend = None
 

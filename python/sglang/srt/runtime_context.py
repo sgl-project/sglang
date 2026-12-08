@@ -362,6 +362,17 @@ class ParallelContext:
 
     __slots__ = ("_overrides", "_stamp", "_config")
 
+    def requires_rank_local_token_rows(self) -> bool:
+        """Keep embedding and CP return rows independent across ranks.
+
+        The active role-switch layout may override this. The answer must be
+        process-stable and True for any process that may later enter a
+        rank-local role: embedding geometry is fixed at construction.
+        """
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().requires_rank_local_token_rows()
+
     def __init__(self):
         self._overrides = {}  # scoped, restored when the `with` block exits
         self._stamp = {}  # permanent for the process, dropped by clear_stamp

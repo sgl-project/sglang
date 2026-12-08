@@ -3978,7 +3978,11 @@ class DeepseekV4Model(nn.Module):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
-                enable_tp=not is_dp_attention_enabled(),
+                # Local D consumes different IDs per rank; replicate embedding.
+                enable_tp=(
+                    not is_dp_attention_enabled()
+                    and not get_parallel().requires_rank_local_token_rows()
+                ),
                 quant_config=embedding_quant_config,
                 prefix=add_prefix("embed_tokens", prefix),
             )
