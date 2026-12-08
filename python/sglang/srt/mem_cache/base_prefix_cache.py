@@ -942,6 +942,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def release_session(self, session_id: str) -> None:
         pass
 
+    def drop_aborted_turn(self, req: Req) -> None:
+        """A streaming turn aborted: a cache that kept the turn's progress for
+        its retry after a retraction releases it."""
+
     def release_radix_session(self, session_id: str) -> None:
         pass
 

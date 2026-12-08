@@ -175,13 +175,16 @@ class RequestRetirer:
 
     def _detach(self, req: Req) -> None:
         """Drop an aborted request from the components tracking it and free its
-        media, but no KV or rows. `release` runs it before the KV goes: uOCR's
-        drop tells unadmitted prefix slots from row-owned ones by `holds_kv`."""
+        media. The request's own KV and row stay; a streaming session releases
+        the record a retracted turn left in it. `release` runs it before the KV
+        goes: uOCR's drop tells unadmitted prefix slots from row-owned ones by
+        `holds_kv`."""
         # Counted before the media goes: the output sent after still reports it.
         req.get_mm_token_counts()
         req.release_mm_inputs_on_abort()
         if req.session is not None:
             if req.session.streaming:
+                self.tree_cache.drop_aborted_turn(req)
                 req.session.abort_req()
             elif req.dllm_config is not None and req.session.turns.get(req.rid) is req:
                 req.session.turns.pop(req.rid, None)

@@ -13,8 +13,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance, tracking_up_to
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.session.invariants import ONE_TURN_PER_RECORD
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.invariants import expect_host
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -47,6 +49,9 @@ class SessionSlot:
     # Until the first turn finishes or is retracted, its checkpoints publish
     # the prompt into the tree and move the lock onto the deepest published node.
     publishes_prompt: bool = False
+    # The turn that took the record and has not finished: the record holds its
+    # progress past the last finished turn, also while the turn is retracted.
+    unfinished_turn: Optional[Req] = None
 
 
 def is_virtual_node(node: Any) -> bool:
@@ -81,7 +86,8 @@ class StreamingSession:
 
     def find_active_slot(self, req: Req) -> Optional[SessionSlot]:
         """A pre-aborted req (to_finish set) is detached from the session and
-        gets None; the slot stays for the next request."""
+        gets None; the slot stays for the next request unless it holds the
+        req's own progress (`drop_aborted_turn`)."""
         if not _is_streaming(req):
             return None
         slot = self.slots.get(req.session.session_id)
@@ -89,6 +95,7 @@ class StreamingSession:
             return None
         if req.to_finish is not None:
             req.release_mm_inputs_on_abort()
+            self.drop_aborted_turn(req)
             req.session.abort_req()
             req.session = None
             return None
@@ -145,6 +152,13 @@ class StreamingSession:
         # Lend the record; the slot keeps the tree lock. A rejected chunked
         # request matches again next cycle and borrows the same record. The
         # row stays parked until `take`: a match is not admission.
+        unfinished_turn = slot.unfinished_turn
+        if unfinished_turn is not None and unfinished_turn is not req:
+            expect_host(
+                ONE_TURN_PER_RECORD,
+                False,
+                msg=f"{req.rid} borrows the record of unfinished {unfinished_turn.rid}",
+            )
         req.kv = slot.kv
         if resumes_from_checkpoint and params.cow_mamba:
             # The turn's first forward copies it into the working slot.
@@ -181,9 +195,10 @@ class StreamingSession:
 
     def try_cache_finished_req(self, req: Req) -> bool:
         """Keeps a finished or retracted turn's record in the session slot.
-        An aborted turn gets the record and the tree lock back and is released
-        like any request (returns False); the session re-prefills from its
-        last finished request next turn."""
+        A retracted turn stays the session's turn in flight and borrows the
+        record again when it resumes. An aborted turn gets the record and the
+        tree lock back and is released like any request (returns False); the
+        session re-prefills from its last finished request next turn."""
         if (
             self.uocr_doc_reuse is not None
             and self.uocr_doc_reuse.on_cache_finished_req(req)
@@ -221,8 +236,10 @@ class StreamingSession:
         # The slot keeps its row until the next turn, with nothing running.
         self._storage().park_row(slot)
 
-        # Update turns to this successfully finished request.
-        req.session.finish_req(req)
+        if req.finished():
+            # Update turns to this successfully finished request.
+            slot.unfinished_turn = None
+            req.session.finish_req(req)
 
         return True
 
@@ -255,12 +272,24 @@ class StreamingSession:
         slot = self.borrowed_slot(req)
         if slot is not None:
             self._storage().unpark_row(slot)
+            slot.unfinished_turn = req
             return
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
-        slot = SessionSlot(kv=req.kv, publishes_prompt=True)
+        slot = SessionSlot(kv=req.kv, publishes_prompt=True, unfinished_turn=req)
         self._lock_to_slot(req, slot)
         self.slots[session_id] = slot
+
+    def drop_aborted_turn(self, req: Req) -> None:
+        """An aborted turn ends unfinished; the session continues from its last
+        finished turn. A retracted turn that has not borrowed the record again
+        left its progress in the slot past that point: release the record, as
+        an aborted turn running on it does (`try_cache_finished_req`)."""
+        if not _is_streaming(req):
+            return
+        slot = self.slots.get(req.session.session_id)
+        if slot is not None and slot.unfinished_turn is req and slot.kv is not req.kv:
+            self.release_session(req.session.session_id)
 
     def borrowed_slot(self, req: Req) -> Optional[SessionSlot]:
         """The slot whose record the request runs on, if any."""
