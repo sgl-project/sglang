@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.attention.dsa.dsa_fused_front_mxfp4 import (
+    Mxfp4DsMlaRows,
+    dsa_fused_front_mxfp4,
+)
 from sglang.kernels.ops.attention.dsa.fp4_index_hip import indexer_q_fp4_head_gate
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.runtime_context import get_exec
 
 
@@ -29,12 +36,39 @@ def make_rocm_nope_prologue(indexer) -> Optional[RocmNoPEPrologue]:
     return None
 
 
+class FusedFrontToken:
+    __slots__ = ("k_nope", "k_pe", "layer_id", "stream", "consumed")
+
+    def __init__(self, k_nope, k_pe, layer_id):
+        self.k_nope = k_nope
+        self.k_pe = k_pe
+        self.layer_id = layer_id
+        self.stream = (
+            torch.cuda.current_stream(k_nope.device) if k_nope.is_cuda else None
+        )
+        self.consumed = False
+
+
+@contextmanager
+def arm_mxfp4_fused_front(indexer, k_nope, k_pe, layer_id):
+    """Allow this indexer call to write the MLA rows on the arming stream."""
+    prologue = indexer.rocm_nope_prologue
+    previous = prologue._armed_mxfp4_front
+    front = FusedFrontToken(k_nope, k_pe, layer_id)
+    prologue._armed_mxfp4_front = front
+    try:
+        yield front
+    finally:
+        prologue._armed_mxfp4_front = previous
+
+
 class RocmNoPEPrologue:
     def __init__(self, mono_k_norm: bool = False) -> None:
         # [wk | weights_proj] after merge_k_gate; the two weights become its views
         self.k_gate_weight: Optional[torch.Tensor] = None
         # the monokernel's index-K store may apply k_norm itself (fuse_index_k_norm)
         self.mono_k_norm = mono_k_norm
+        self._armed_mxfp4_front: Optional[FusedFrontToken] = None
 
     def merge_k_gate(self, indexer) -> None:
         if not (
@@ -57,6 +91,73 @@ class RocmNoPEPrologue:
             and (isinstance(x, torch.Tensor) or len(x) == 3)
             and not is_cp_active(forward_batch)
         )
+
+    def _try_mxfp4_fused_front(
+        self, indexer, key, gate, query, forward_batch, layer_id
+    ):
+        front = self._armed_mxfp4_front
+        if front is None or front.consumed or front.layer_id != layer_id:
+            return None
+        if indexer.fp4_index_k:
+            return None
+        if query.is_cuda and front.stream != torch.cuda.current_stream(query.device):
+            return None
+        if not (
+            aiter_can_use_preshuffle_paged_mqa()
+            and dsa_indexer_hip.fuse_index_k_norm(indexer, forward_batch)
+        ):
+            return None
+        pool = get_token_to_kv_pool()
+        if not getattr(pool, "dsa_kv_cache_store_mxfp4", False) or getattr(
+            pool, "requires_physical_write_loc", False
+        ):
+            return None
+        is_layer_owned = getattr(pool, "_is_layer_owned", None)
+        if is_layer_owned is not None and not is_layer_owned(layer_id):
+            return None
+        kv_cache = pool.get_key_buffer(layer_id)
+        if not (
+            kv_cache.dtype == torch.uint8
+            and kv_cache.shape[1:] == (1, 400)
+            and kv_cache.is_contiguous()
+        ):
+            return None
+        loc = forward_batch.out_cache_loc
+        tokens = key.shape[0]
+        if not (
+            loc.shape == (tokens,)
+            and loc.dtype in (torch.int32, torch.int64)
+            and front.k_nope.shape == (tokens, 1, 512)
+            and front.k_pe.shape == (tokens, 1, 64)
+            and front.k_nope.dtype == front.k_pe.dtype == torch.bfloat16
+        ):
+            return None
+        index_cache = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
+        if not (
+            fp8_dtype == torch.float8_e4m3fn
+            and index_cache.dtype == torch.uint8
+            and index_cache.ndim == 2
+            and index_cache.shape[1] == 64 * 132
+            and index_cache.is_contiguous()
+        ):
+            return None
+        if hasattr(pool, "invalidate_index_buffer_for_layer"):
+            pool.invalidate_index_buffer_for_layer(layer_id)
+        kn = indexer.k_norm
+        result = dsa_fused_front_mxfp4(
+            query,
+            gate,
+            key,
+            kn.weight,
+            kn.bias,
+            kn.variance_epsilon,
+            index_cache.view(fp8_dtype).view(-1, 64, 132),
+            Mxfp4DsMlaRows(front.k_nope, front.k_pe, kv_cache, loc),
+            indexer.softmax_scale,
+            indexer.scale_fmt,
+        )
+        front.consumed = True
+        return result
 
     def forward(
         self,
@@ -88,6 +189,12 @@ class RocmNoPEPrologue:
                     [indexer.head_dim, indexer.n_heads], dim=-1
                 )
             query = indexer.wq_b(q_lora)[0]
+        query = query.view(-1, indexer.n_heads, indexer.head_dim)
+        fused = self._try_mxfp4_fused_front(
+            indexer, key, gate, query, forward_batch, layer_id
+        )
+        if fused is not None:
+            return fused
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm
             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)
@@ -97,12 +204,12 @@ class RocmNoPEPrologue:
             )
         if indexer.fp4_index_k:
             return indexer_q_fp4_head_gate(
-                query.view(-1, indexer.n_heads, indexer.head_dim),
+                query,
                 gate,
                 indexer.softmax_scale,
             )
         return indexer_q_quant_head_gate(
-            query.view(-1, indexer.n_heads, indexer.head_dim),
+            query,
             gate,
             indexer.softmax_scale,
             indexer.scale_fmt,
