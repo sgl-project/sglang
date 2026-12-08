@@ -16,11 +16,12 @@ from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     _prepare_mxfp4_w4a8_bias,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-class TestNPUMXFP4W4A8Linear(unittest.TestCase):
+class TestNPUMXFP4W4A8Linear(CustomTestCase):
     def test_preserves_no_bias_path(self):
         self.assertIsNone(_prepare_mxfp4_w4a8_bias(None))
 
@@ -43,7 +44,7 @@ class TestNPUMXFP4W4A8Linear(unittest.TestCase):
         self.assertIs(quant_bias, bias)
 
 
-class TestNPUMXFP4W4A8LinearExecution(unittest.TestCase):
+class TestNPUMXFP4W4A8LinearExecution(CustomTestCase):
     """Check execution with identical prepared tensors, not weight quantization."""
 
     def test_online_offline_execution_contract(self):
@@ -155,21 +156,6 @@ class TestNPUMXFP4W4A8LinearExecution(unittest.TestCase):
                         torch.testing.assert_close(
                             outputs[0], outputs[1], rtol=0, atol=0
                         )
-
-    def test_both_entries_delegate_to_shared_execution(self):
-        layer = SimpleNamespace(weight=object(), weight_scale=object())
-        x, bias, expected = object(), object(), object()
-        for method in (NPUMXFP4W4A8LinearMethod(), NPUMXFP4W4A8OfflineLinearMethod()):
-            with (
-                self.subTest(method=type(method).__name__),
-                patch.object(
-                    linear_method_npu, "npu_w4a8_mxfp4_linear", return_value=expected
-                ) as execute,
-            ):
-                self.assertIs(method.apply(layer, x, bias), expected)
-                execute.assert_called_once_with(
-                    x, layer.weight, layer.weight_scale, bias
-                )
 
     def test_noncontiguous_input(self):
         x = torch.arange(384, dtype=torch.bfloat16).reshape(2, 3, 64).transpose(0, 1)

@@ -183,6 +183,29 @@ class NPUW8A8Int8DynamicLinearMethod(_NPULinearMethodBase):
         return out
 
 
+def _npu_w8a8_mxfp8_quant_matmul(
+    quantized_x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    input_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Execute the shared Ascend 950 W8A8 MXFP8 quantized matmul."""
+    e8m0_dtype = _get_float8_e8m0fnu_dtype()
+    return npu_matmul_ops.quant_matmul(
+        quantized_x,
+        weight,
+        scale=weight_scale,
+        scale_dtype=e8m0_dtype,
+        pertoken_scale=input_scale,
+        pertoken_scale_dtype=e8m0_dtype,
+        bias=bias,
+        output_dtype=output_dtype,
+        group_sizes=(1, 1, MXFP8_BLOCK_SIZE),
+    )
+
+
 class NPUMXFP8LinearMethod(_NPULinearMethodBase):
     """NPU MXFP8 linear method for LLM (SRT) models.
 
@@ -302,17 +325,13 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         # to per-call conversion if the cache was bypassed (e.g. dynamic bias).
         quant_bias = get_linear_bias_fp32(layer, bias)
 
-        e8m0_dtype = _get_float8_e8m0fnu_dtype()
-        output = npu_matmul_ops.quant_matmul(
+        output = _npu_w8a8_mxfp8_quant_matmul(
             qx,
             layer.weight,
             layer.weight_scale_inv,
-            scale_dtype=e8m0_dtype,
-            pertoken_scale=input_scale,
-            pertoken_scale_dtype=e8m0_dtype,
-            bias=quant_bias,
+            input_scale,
             output_dtype=original_dtype,
-            group_sizes=[1, 1, MXFP8_BLOCK_SIZE],
+            bias=quant_bias,
         )
 
         # Restore original shape (replace last dim with output features)
@@ -352,22 +371,18 @@ def npu_w8a8_mxfp8_linear(
     x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(
         input_2d, dst_type=torch.float8_e4m3fn
     )
-    e8m0_dtype = _get_float8_e8m0fnu_dtype()
     quant_bias = (
         bias.to(torch.float32)
         if bias is not None and bias.dtype != torch.float32
         else bias
     )
-    output_2d = npu_matmul_ops.quant_matmul(
+    output_2d = _npu_w8a8_mxfp8_quant_matmul(
         x_fp8,
         weight,
-        scale=weight_scale,
-        scale_dtype=e8m0_dtype,
-        pertoken_scale=x_scale,
-        pertoken_scale_dtype=e8m0_dtype,
-        bias=quant_bias,
+        weight_scale,
+        x_scale,
         output_dtype=original_dtype,
-        group_sizes=(1, 1, MXFP8_BLOCK_SIZE),
+        bias=quant_bias,
     )
 
     return output_2d.reshape(*orig_shape[:-1], output_2d.shape[-1])

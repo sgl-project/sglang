@@ -12,6 +12,7 @@ register_npu_ci(est_time=1, suite="extra-a-test-npu")
 # Initialize the quantization registry as in model-config loading.
 import sglang.srt.layers.quantization  # noqa: F401
 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+    NPUMXFP8LinearMethod,
     npu_w8a8_mxfp8_linear,
 )
 from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
@@ -176,6 +177,95 @@ class TestNPUW8A8BlockFP8Linear(CustomTestCase):
         quant_bias = npu_ops.quant_matmul.call_args.kwargs["bias"]
         self.assertEqual(quant_bias.dtype, torch.float32)
         torch.testing.assert_close(quant_bias, bias.float())
+
+    def test_mxfp8_linear_method_apply_dynamic_input(self):
+        input_tensor = torch.randn(2, 3, 128, dtype=torch.bfloat16)
+        weight = torch.empty(128, 64, dtype=torch.float8_e4m3fn)
+        weight_scale = torch.empty(2, 64, 2, dtype=torch.uint8)
+        bias = torch.randn(64, dtype=torch.bfloat16)
+        bias_fp32 = bias.to(torch.float32)
+        layer = SimpleNamespace(
+            weight=weight,
+            weight_scale_inv=weight_scale,
+            bias=bias,
+            bias_fp32=bias_fp32,
+        )
+        quantized = torch.empty(6, 128, dtype=torch.float8_e4m3fn)
+        input_scale = torch.empty(6, 2, 2, dtype=torch.uint8)
+        matmul_output = torch.randn(6, 64, dtype=torch.bfloat16)
+        e8m0_dtype = object()
+
+        npu_ops = MagicMock()
+        npu_ops.dynamic_mx_quant.return_value = (quantized, input_scale)
+        npu_ops.quant_matmul.return_value = matmul_output
+        with (
+            patch.multiple(
+                "sglang.srt.hardware_backend.npu.quantization.linear_method_npu",
+                npu_quant_ops=npu_ops,
+                npu_matmul_ops=npu_ops,
+                create=True,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.quantization.linear_method_npu._get_float8_e8m0fnu_dtype",
+                return_value=e8m0_dtype,
+            ),
+        ):
+            output = NPUMXFP8LinearMethod().apply(layer, input_tensor, bias=bias)
+
+        self.assertEqual(output.shape, (2, 3, 64))
+        quant_call = npu_ops.dynamic_mx_quant.call_args
+        self.assertEqual(quant_call.args[0].shape, (6, 128))
+        self.assertEqual(quant_call.kwargs["dst_type"], torch.float8_e4m3fn)
+
+        matmul_call = npu_ops.quant_matmul.call_args
+        self.assertIs(matmul_call.args[0], quantized)
+        self.assertIs(matmul_call.args[1], weight)
+        self.assertIs(matmul_call.kwargs["scale"], weight_scale)
+        self.assertIs(matmul_call.kwargs["scale_dtype"], e8m0_dtype)
+        self.assertIs(matmul_call.kwargs["pertoken_scale"], input_scale)
+        self.assertIs(matmul_call.kwargs["pertoken_scale_dtype"], e8m0_dtype)
+        self.assertIs(matmul_call.kwargs["bias"], bias_fp32)
+        self.assertEqual(matmul_call.kwargs["output_dtype"], torch.bfloat16)
+        self.assertEqual(matmul_call.kwargs["group_sizes"], (1, 1, 32))
+
+    def test_mxfp8_linear_method_apply_prequantized_mla_tuple(self):
+        qx = torch.empty(4, 128, dtype=torch.float8_e4m3fn)
+        raw_scale = torch.arange(16, dtype=torch.uint8).reshape(4, 4)
+        weight = torch.empty(128, 64, dtype=torch.float8_e4m3fn)
+        weight_scale = torch.empty(2, 64, 2, dtype=torch.uint8)
+        layer = SimpleNamespace(weight=weight, weight_scale_inv=weight_scale)
+        matmul_output = torch.randn(4, 64, dtype=torch.bfloat16)
+        e8m0_dtype = getattr(torch, "float8_e8m0fnu", torch.uint8)
+
+        npu_ops = MagicMock()
+        npu_ops.quant_matmul.return_value = matmul_output
+        with (
+            patch.multiple(
+                "sglang.srt.hardware_backend.npu.quantization.linear_method_npu",
+                npu_quant_ops=npu_ops,
+                npu_matmul_ops=npu_ops,
+                create=True,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.quantization.linear_method_npu._get_float8_e8m0fnu_dtype",
+                return_value=e8m0_dtype,
+            ),
+        ):
+            output = NPUMXFP8LinearMethod().apply(layer, (qx, raw_scale))
+
+        npu_ops.dynamic_mx_quant.assert_not_called()
+        self.assertEqual(output.shape, (4, 64))
+        matmul_call = npu_ops.quant_matmul.call_args
+        self.assertIs(matmul_call.args[0], qx)
+        self.assertIs(matmul_call.args[1], weight)
+        self.assertIs(matmul_call.kwargs["scale"], weight_scale)
+        self.assertIs(matmul_call.kwargs["scale_dtype"], e8m0_dtype)
+        self.assertEqual(matmul_call.kwargs["pertoken_scale"].shape, (4, 2, 2))
+        self.assertEqual(matmul_call.kwargs["pertoken_scale"].dtype, e8m0_dtype)
+        self.assertIs(matmul_call.kwargs["pertoken_scale_dtype"], e8m0_dtype)
+        self.assertIsNone(matmul_call.kwargs["bias"])
+        self.assertEqual(matmul_call.kwargs["output_dtype"], torch.bfloat16)
+        self.assertEqual(matmul_call.kwargs["group_sizes"], (1, 1, 32))
 
 
 if __name__ == "__main__":
