@@ -262,6 +262,7 @@ fn router_ctx_with(
             grpc_port,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            supernode_domain: None,
         };
         registry
             .add_with_cb(spec, Some(Default::default()), profile)

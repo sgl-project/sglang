@@ -721,3 +721,30 @@ async fn remembered_media_placement_is_a_hit_below_the_token_floor() {
         .unwrap();
     assert!(Arc::ptr_eq(&pick.engine, &other), "{}", pick.engine.id.0);
 }
+
+#[tokio::test]
+async fn remote_indexer_uses_storage_namespace_hashes_for_cache_salt() {
+    use sgl_router::state::kv_events::CacheNamespace;
+
+    let engines = [engine("a", 0)];
+    let model = ModelId("m".into());
+    let o = BlockSizeOracle::new();
+    o.try_set(4).unwrap();
+    let (source, index) = remote(Ok(PrefixOutcome::Empty), o);
+    let policy = CacheAwarePolicy::new(source, EngineReportedLoadTable::new(), config()).unwrap();
+    let ns = CacheNamespace {
+        cache_salt: Some("tenant-a".into()),
+        lora_name: None,
+        ambiguous: false,
+    };
+    let req = PickRequest {
+        token_ids: Some(&[1, 2, 3, 4, 5]),
+        cache_namespace: &ns,
+        ..PickRequest::new(&model, Stage::Plain, 5)
+    };
+    policy.pick(&engines, &req).await.unwrap();
+    assert_eq!(
+        index.hashes.lock().unwrap()[0],
+        ns.storage_block_hashes(&[1, 2, 3, 4, 5], 4, false)
+    );
+}

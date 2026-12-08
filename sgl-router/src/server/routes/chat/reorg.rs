@@ -92,10 +92,16 @@ pub(super) async fn select_workers(
                     &picks.prefill.engine.url,
                 );
                 // Dispatch only after this bucket supplies the entire plain or PD selection.
+                let supernode_prefetch = prefix.supernode_prefill_plan(&picks.prefill.engine);
+                if supernode_prefetch.is_some() {
+                    ctx.metrics
+                        .record_policy_decision("cache_aware", picks.prefill.reason);
+                }
                 return Ok(SelectedWorkers {
                     prefill: picks.prefill.engine,
                     decode: picks.decode.map(|pick| pick.engine),
                     track_dispatch_timestamps: false,
+                    supernode_prefetch,
                 });
             }
             Err((stage, error)) => {

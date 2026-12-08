@@ -62,13 +62,38 @@ impl CacheNamespace {
     /// Canonical prompt lookup keys. Base keys match the legacy publisher;
     /// LoRA keys use the public adapter name, independently of worker block IDs.
     pub fn block_hashes(&self, token_ids: &[u32], block_size: usize, bigram: bool) -> Vec<i64> {
-        if self.ambiguous {
-            return Vec::new();
-        }
         let prior = self
             .cache_salt
             .as_deref()
             .map(|salt| sha256_parts(&[b"sglang-cache-salt-v1\0", salt.as_bytes()]));
+        self.block_hashes_with_prior(token_ids, block_size, bigram, prior)
+    }
+
+    /// Storage-namespace prompt lookup keys matching SGLang's
+    /// `mem_cache.utils.storage_namespace_seed` (`sglang-cache-namespace-v1`),
+    /// which `UnifiedRadixCache` and Supernode `ReadyEvents` publish to the
+    /// external KV Indexer. Unsalted requests produce identical hashes to
+    /// [`Self::block_hashes`].
+    pub fn storage_block_hashes(
+        &self,
+        token_ids: &[u32],
+        block_size: usize,
+        bigram: bool,
+    ) -> Vec<i64> {
+        let prior = storage_namespace_seed(None, self.cache_salt.as_deref());
+        self.block_hashes_with_prior(token_ids, block_size, bigram, prior)
+    }
+
+    fn block_hashes_with_prior(
+        &self,
+        token_ids: &[u32],
+        block_size: usize,
+        bigram: bool,
+        prior: Option<[u8; 32]>,
+    ) -> Vec<i64> {
+        if self.ambiguous {
+            return Vec::new();
+        }
         let hashes = if bigram {
             chain_bigram(token_ids, block_size, prior)
         } else {
@@ -83,6 +108,30 @@ impl CacheNamespace {
             .map(|hash| sha256_to_i64(&sha256_parts(&[&seed, &hash.to_be_bytes()])))
             .collect()
     }
+}
+
+/// Mirror `python/sglang/srt/mem_cache/utils.py::storage_namespace_seed`.
+pub fn storage_namespace_seed(
+    extra_key: Option<&str>,
+    cache_salt: Option<&str>,
+) -> Option<[u8; 32]> {
+    if extra_key.is_none() && cache_salt.is_none() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"sglang-cache-namespace-v1");
+    for part in [extra_key, cache_salt] {
+        match part {
+            None => hasher.update([0u8]),
+            Some(value) => {
+                let bytes = value.as_bytes();
+                hasher.update([1u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+        }
+    }
+    Some(hasher.finalize().into())
 }
 
 fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
@@ -459,6 +508,36 @@ mod tests {
                 -8033692805846017938_i64,
                 835415944263129316_i64,
             ]
+        );
+    }
+
+    #[test]
+    fn cross_language_golden_storage_namespace_salted() {
+        // Python: storage_namespace_seed(None, "tenant-a") chained on [1,2,3,4,5], bs=4
+        //   -> [3445345426406831790, -3095682588392185957]
+        let ns = CacheNamespace {
+            cache_salt: Some("tenant-a".into()),
+            lora_name: None,
+            ambiguous: false,
+        };
+        assert_eq!(
+            ns.storage_block_hashes(&[1, 2, 3, 4, 5], 4, false),
+            vec![3445345426406831790_i64, -3095682588392185957_i64]
+        );
+        // Empty salt differs from None and matches Python storage_namespace_seed(None, "")
+        let empty_salt = CacheNamespace {
+            cache_salt: Some(String::new()),
+            lora_name: None,
+            ambiguous: false,
+        };
+        assert_eq!(
+            empty_salt.storage_block_hashes(&[1, 2, 3, 4], 4, false),
+            vec![-6752365218363428948_i64]
+        );
+        // Unsalted matches base block_hashes identically.
+        assert_eq!(
+            CacheNamespace::NONE.storage_block_hashes(&[1, 2, 3, 4, 5], 4, false),
+            CacheNamespace::NONE.block_hashes(&[1, 2, 3, 4, 5], 4, false)
         );
     }
 }

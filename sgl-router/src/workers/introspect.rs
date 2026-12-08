@@ -87,6 +87,9 @@ pub struct ServerInfo {
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
+    /// Same-domain NVLink/supernode peer sharing group advertised by the engine
+    /// when `SupernodeLinker` has an active peer tier.
+    pub supernode_domain: Option<String>,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -186,21 +189,25 @@ impl WorkerIntrospector {
             );
         }
 
-        // EAGLE-family speculative decoding ⇒ the worker hashes KV blocks over
-        // token bigrams, except on hybrid (Mamba/linear-attention) models.
-        let is_bigram = crate::state::kv_events::classify_bigram(
-            parsed.speculative_algorithm.as_deref(),
-            worker_url,
-        ) && !parsed.uses_mamba_radix_cache;
-        let event_config = parsed
-            .kv_events
-            .map(|block| resolve_event_config(block, worker_url, is_bigram));
-
         let disaggregation_role = resolve_disaggregation_role(
             parsed.disaggregation_mode.as_deref(),
             parsed.disaggregation_bootstrap_port,
             worker_url,
         );
+
+        // EAGLE-family speculative decoding ⇒ the worker hashes KV blocks over
+        // token bigrams, except on hybrid (Mamba/linear-attention) models.
+        // Workers with `disable_radix_cache=true` (such as default PD decode
+        // engines) do not publish KV prefix blocks and keep only their load
+        // stream so they never poison the KV bigram oracle.
+        let is_bigram = crate::state::kv_events::classify_bigram(
+            parsed.speculative_algorithm.as_deref(),
+            worker_url,
+        ) && !parsed.uses_mamba_radix_cache;
+        let publishes_kv_events = !parsed.disable_radix_cache;
+        let event_config = parsed
+            .kv_events
+            .map(|block| resolve_event_config(block, worker_url, is_bigram, publishes_kv_events));
 
         ServerInfo {
             served_model_name,
@@ -220,6 +227,7 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
+            supernode_domain: parsed.supernode_domain.and_then(non_empty),
         }
     }
 
@@ -350,6 +358,7 @@ pub(crate) fn resolve_event_config(
     block: KvEventsBlock,
     worker_url: &str,
     is_bigram: bool,
+    publishes_kv_events: bool,
 ) -> EventConfig {
     let host = if matches!(
         block.endpoint_host.as_str(),
@@ -381,6 +390,7 @@ pub(crate) fn resolve_event_config(
         block_size: block.block_size,
         dp_size: block.dp_size,
         is_bigram,
+        publishes_kv_events,
     }
 }
 
@@ -413,6 +423,10 @@ struct ServerInfoBody {
     /// under EAGLE.
     #[serde(default)]
     uses_mamba_radix_cache: bool,
+    /// `ServerArgs.disable_radix_cache`. Workers without a radix cache (such
+    /// as PD decode engines) only publish load snapshots, not KV prefix blocks.
+    #[serde(default)]
+    disable_radix_cache: bool,
     /// Carries the value of `ServerArgs.disaggregation_mode`
     /// (`"null"` | `"prefill"` | `"decode"`). Absent on older SGLang
     /// versions that predate the field.
@@ -451,6 +465,9 @@ struct ServerInfoBody {
     /// Set by engines that answer a hostless one-token PD prefill request.
     #[serde(default)]
     prefill_answers_alone: bool,
+    /// Active `SupernodeLinker` peer-tier domain advertised in `scheduler_info`.
+    #[serde(default)]
+    supernode_domain: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -611,6 +628,56 @@ mod tests {
         .await;
         let cfg = fast_introspector().fetch(&url).await.event_config.unwrap();
         assert!(!cfg.is_bigram);
+    }
+
+    #[tokio::test]
+    async fn fetch_marks_radix_cache_disabled_worker_without_kv_events_preserving_load_stream() {
+        let (url, _shutdown) = spawn_fake_worker(json!({
+            "served_model_name": "m",
+            "speculative_algorithm": "EAGLE",
+            "disable_radix_cache": true,
+            "uses_mamba_radix_cache": false,
+            "disaggregation_mode": "decode",
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "*",
+                "endpoint_port_base": 31504,
+                "topic": "kv-events",
+                "load_endpoint_port_base": 31604,
+                "load_topic": "load",
+                "block_size": 256,
+                "dp_size": 1,
+            }
+        }))
+        .await;
+        let cfg = fast_introspector().fetch(&url).await.event_config.unwrap();
+        assert_eq!(cfg.port_base, 31504);
+        assert!(!cfg.publishes_kv_events);
+        assert_eq!(cfg.load_port_base, Some(31604));
+        assert_eq!(cfg.load_topic.as_deref(), Some("load"));
+    }
+
+    #[tokio::test]
+    async fn fetch_keeps_kv_events_enabled_for_decode_worker_with_radix_cache() {
+        let (url, _shutdown) = spawn_fake_worker(json!({
+            "served_model_name": "m",
+            "disable_radix_cache": false,
+            "disaggregation_mode": "decode",
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "*",
+                "endpoint_port_base": 31504,
+                "topic": "kv-events",
+                "load_endpoint_port_base": 31604,
+                "load_topic": "load",
+                "block_size": 256,
+                "dp_size": 1,
+            }
+        }))
+        .await;
+        let cfg = fast_introspector().fetch(&url).await.event_config.unwrap();
+        assert_eq!(cfg.port_base, 31504);
+        assert!(cfg.publishes_kv_events);
     }
 
     /// A non-speculative worker (no `speculative_algorithm`) must NOT be bigram.
@@ -912,6 +979,19 @@ mod tests {
             let (url, _shutdown) = spawn_fake_worker(body).await;
             let info = fast_introspector().fetch(&url).await;
             assert_eq!(info.prefill_answers_alone, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_supernode_domain() {
+        for (body, want) in [
+            (json!({"supernode_domain": "node0"}), Some("node0")),
+            (json!({"supernode_domain": ""}), None),
+            (json!({}), None),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.supernode_domain.as_deref(), want);
         }
     }
 
