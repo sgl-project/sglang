@@ -334,6 +334,7 @@ class GatedResidual(nn.Module):
         if not hc_mix_sm100_weights_supported(
             w_down, w_up, w_inject, self.hc_count, self.hidden_size
         ):
+            self._sm100_hc_weight_key = None
             return False
         key = self._sm100_weight_cache_key()
         ready = (
@@ -390,14 +391,16 @@ class GatedResidual(nn.Module):
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         ):
             return
-        if (
-            getattr(self, "_jit_mix_ok", False)
-            and hasattr(self, "input_mix_weight_up")
-            and self.input_mix_weight_up.weight.is_cuda
-            and self.input_mix_weight_up.weight.dtype in (torch.bfloat16, torch.float16)
-            and (not refresh_only or self._mix_up_weight_padded is not None)
-        ):
-            self._get_mix_up_weight_padded(force_refresh=True)
+        if getattr(self, "_jit_mix_ok", False) and hasattr(self, "input_mix_weight_up"):
+            w_up = self.input_mix_weight_up.weight
+            if (
+                w_up.is_cuda
+                and w_up.dtype in (torch.bfloat16, torch.float16)
+                and (not refresh_only or self._mix_up_weight_padded is not None)
+            ):
+                self._get_mix_up_weight_padded(force_refresh=True)
+            elif self._mix_up_weight_padded is not None:
+                self._mix_up_weight_padded_key = None
         if not refresh_only or (
             self._sm100_w_down_packed is not None
             or self._sm100_w_up_interleaved is not None
