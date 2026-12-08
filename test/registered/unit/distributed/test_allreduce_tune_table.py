@@ -4,6 +4,7 @@ import logging
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from sglang.srt.distributed.device_communicators import allreduce_tune_table
 from sglang.srt.distributed.device_communicators.allreduce_tune_table import (
@@ -21,6 +22,7 @@ AITER_CAR = "aiter.dist.device_communicators.custom_all_reduce.CustomAllreduce"
 PYNCCL = "sglang.srt.distributed.device_communicators.pynccl.PyNcclCommunicator"
 FLY = "aiter.ops.flydsl.quick_allreduce.FlyQuickAllReduce"
 HEADER = "size,champion,timing_champion,runner_up,timing_runner_up\n"
+SETUP_HEADER = HEADER.rstrip() + ",gain_pct,tp_size,gfx,partition,aiter_pin,qr_quant,qr_cast_bf16_to_fp16,fly_algorithm\n"
 
 
 class TestAllreduceTuneTable(CustomTestCase):
@@ -73,6 +75,38 @@ class TestAllreduceTuneTable(CustomTestCase):
             table = load_allreduce_tune_table(path, 8, "eager")
         self.assertEqual(table.mode, "graph")
         self.assertEqual(len(table.rows), 1)
+
+    def setup_row(self, tp="8", gfx="gfx950", quant="INT4", cast="0", fly="ring"):
+        return f"1024,{FLY},1,{AITER_CAR},2,50,{tp},{gfx},SPX,90596736,{quant},{cast},{fly}\n"
+
+    def test_the_recorded_setup_is_kept_beside_the_class_names(self):
+        path = self.write(SETUP_HEADER + self.setup_row())
+        with mock.patch.object(allreduce_tune_table, "_current_gfx", return_value="gfx950"):
+            table = load_allreduce_tune_table(path, 8, "eager")
+        self.assertEqual(
+            (table.tp_size, table.qr_quant, table.qr_cast_bf16_to_fp16, table.fly_algorithm), (8, "INT4", False, "ring")
+        )
+
+    def test_a_table_for_another_tp_size_or_gpu_architecture_is_refused(self):
+        with mock.patch.object(allreduce_tune_table, "_current_gfx", return_value="gfx950"):
+            self.assertIsNone(load_allreduce_tune_table(self.write(SETUP_HEADER + self.setup_row(tp="4")), 8, "eager"))
+            allreduce_tune_table._LOAD_CACHE.clear()
+            other = self.write(SETUP_HEADER + self.setup_row(gfx="gfx942"), name="champions_graph.csv")
+            self.assertIsNone(load_allreduce_tune_table(other, 8, "graph"))
+        allreduce_tune_table._LOAD_CACHE.clear()
+        with mock.patch.object(allreduce_tune_table, "_current_gfx", return_value=""):  # unknown here: not checked
+            self.assertIsNotNone(load_allreduce_tune_table(other, 8, "graph"))
+
+    def test_a_table_without_the_setup_columns_uses_the_defaults(self):
+        table = load_allreduce_tune_table(self.write(HEADER + f"1024,{FLY},1,,\n"), 8, "eager")
+        self.assertEqual((table.tp_size, table.qr_quant, table.qr_cast_bf16_to_fp16, table.fly_algorithm), (None, None, None, "mesh"))
+
+    def test_an_unknown_fly_schedule_opens_as_mesh_and_a_bad_number_refuses_the_table(self):
+        with mock.patch.object(allreduce_tune_table, "_current_gfx", return_value=""):
+            table = load_allreduce_tune_table(self.write(SETUP_HEADER + self.setup_row(fly="spiral")), 8, "eager")
+            self.assertEqual(table.fly_algorithm, "mesh")
+            allreduce_tune_table._LOAD_CACHE.clear()
+            self.assertIsNone(load_allreduce_tune_table(self.write(SETUP_HEADER + self.setup_row(tp="eight")), 8, "eager"))
 
 
 class TestCollectiveMethod(CustomTestCase):
