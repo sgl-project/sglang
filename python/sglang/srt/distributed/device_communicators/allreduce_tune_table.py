@@ -19,11 +19,17 @@ Message sizes at runtime are not the handful of sizes that were measured, so
 a call uses the largest measured size that does not exceed the tensor. A
 tensor smaller than every row uses the smallest row.
 
-The CSV does not record the tensor-parallel size, the QuickReduce codec or the
-FlyDSL schedule it was measured with. ``QuickAllReduce`` reads its codec from
-``ROCM_QUICK_REDUCE_QUANTIZATION`` / ``AITER_QUICK_REDUCE_QUANTIZATION`` at
-construction, so export the same value the tuner ran with. FlyDSL opens as
-``mesh``.
+The tuner also writes the setup it measured in, as constant columns after
+``gain_pct``: ``tp_size``, ``gfx``, ``partition``, ``aiter_pin``, ``qr_quant``,
+``qr_cast_bf16_to_fp16`` and ``fly_algorithm``. When they are there, a table for
+another ``tp_size`` or another ``gfx`` arch is refused, and ``qr_quant``,
+``qr_cast_bf16_to_fp16`` and ``fly_algorithm`` are kept beside the class name:
+``QuickAllReduce`` reads its codec from the environment at construction, and
+the class name does not carry the codec, nor the FlyDSL schedule (``mesh`` or
+``ring``) that ``QuickAllReduceInt4`` and ``FlyQuickAllReduce`` take. A CSV
+without them is still read: QuickReduce then uses the codec the server's
+environment sets, and FlyDSL opens as ``mesh``. ``partition`` and ``aiter_pin``
+are logged, not checked.
 """
 
 from __future__ import annotations
@@ -95,7 +101,34 @@ class AllreduceTuneTable:
 
 
 _REQUIRED_COLUMNS = ("size", "champion")
+_SETUP_KEYS = (
+    "tp_size",
+    "gfx",
+    "partition",
+    "aiter_pin",
+    "qr_quant",
+    "qr_cast_bf16_to_fp16",
+    "fly_algorithm",
+)
 _MODE_SUFFIX = re.compile(r"_(eager|graph)\.csv$")
+
+
+def _current_gfx() -> str:
+    """GPU architecture of this process, for example ``gfx950``. Empty when it cannot be told."""
+    try:
+        import torch
+
+        if torch.version.hip is None or not torch.cuda.is_available():
+            return ""
+        return torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
+    except (ImportError, RuntimeError):
+        return ""
+
+
+def _setup(entry: Dict[str, str], key: str) -> Optional[str]:
+    """One column of the setup the tuner recorded, None when the CSV has no such column or it is empty."""
+    value = (entry.get(key) or "").strip()
+    return value or None
 
 
 def load_allreduce_tune_table(
@@ -117,6 +150,7 @@ def load_allreduce_tune_table(
         return None
 
     rows: List[TuneRow] = []
+    setup: Dict[str, str] = {}
     try:
         with open(path, newline="") as fh:
             reader = csv.DictReader(fh)
@@ -129,6 +163,8 @@ def load_allreduce_tune_table(
                 )
                 return None
             for entry in reader:
+                if not setup:
+                    setup = {key: value for key in _SETUP_KEYS if (value := _setup(entry, key))}
                 try:
                     champion = (entry["champion"] or "").strip()
                     if not champion:
@@ -156,6 +192,40 @@ def load_allreduce_tune_table(
         )
         return None
 
+    try:
+        tp_size = int(setup["tp_size"]) if "tp_size" in setup else None
+        qr_cast = None if "qr_cast_bf16_to_fp16" not in setup else bool(int(setup["qr_cast_bf16_to_fp16"]))
+    except ValueError as exc:
+        logger.warning("[AR] Tune table %s has a bad setup column: %s. Using the built-in order.", path, exc)
+        return None
+    if tp_size is not None and tp_size != world_size:
+        logger.warning(
+            "[AR] Tune table %s is for tp=%s, this group has world size %s. "
+            "Using the built-in order.",
+            path,
+            tp_size,
+            world_size,
+        )
+        return None
+    gfx = _current_gfx()
+    if "gfx" in setup and gfx and setup["gfx"] != gfx:
+        logger.warning(
+            "[AR] Tune table %s was measured on %s, this GPU is %s. "
+            "Using the built-in order.",
+            path,
+            setup["gfx"],
+            gfx,
+        )
+        return None
+    fly_algorithm = setup.get("fly_algorithm", "mesh")
+    if fly_algorithm not in ("mesh", "ring"):
+        logger.warning(
+            "[AR] Tune table %s has fly_algorithm=%s. FlyDSL opens as mesh.",
+            path,
+            fly_algorithm,
+        )
+        fly_algorithm = "mesh"
+
     named = _MODE_SUFFIX.search(os.path.basename(path))
     mode = named.group(1) if named else None
     if mode is not None and mode != expected_mode:
@@ -169,11 +239,20 @@ def load_allreduce_tune_table(
             expected_mode,
         )
 
-    table = AllreduceTuneTable(rows, None, mode, path)
+    table = AllreduceTuneTable(
+        rows,
+        tp_size,
+        mode,
+        path,
+        qr_quant=setup.get("qr_quant"),
+        qr_cast_bf16_to_fp16=qr_cast,
+        fly_algorithm=fly_algorithm,
+    )
     logger.info(
-        "[AR] %s tune table %s: %s",
+        "[AR] %s tune table %s (setup: %s): %s",
         expected_mode,
         path,
+        ", ".join(f"{key}={value}" for key, value in setup.items()) or "not recorded",
         ", ".join(f"{row.size_bytes}B->{row.class_name}" for row in table.rows),
     )
     _LOAD_CACHE[key] = table
