@@ -335,6 +335,33 @@ What this buys (see the
   and tensor shapes/dtypes, giving an accurate inventory of what a model
   actually exercises.
 
+## Caches that hold weights
+
+A kernel may cache an object built from a weight, such as a TMA descriptor or
+a prepared (repacked) copy. The cache entry keeps the weight's device memory
+alive, which is only safe for weights that stay resident.
+
+Offloaded weights do not stay resident. `--cpu-offload-gb` and
+`--offload-group-size` (`sglang/srt/layers/offloader.py`) stage a new device
+copy of each offloaded weight for every forward. The diffusion layerwise
+offload (`multimodal_gen/runtime/managers/memory_managers/layerwise_offload.py`)
+streams layer parameters on and off the device. Both mark these tensors with
+the attribute `_sglang_layerwise_offloaded = True`.
+
+A cache keyed on a weight must not store an entry for a marked tensor. Build
+the object for the current call only, or take an uncached path. A stored entry
+keeps the device copy alive after the offloader releases it.
+
+Kernels read the marker from the tensor,
+`getattr(weight, "_sglang_layerwise_offloaded", False)`, so they need no
+import from the runtimes. Two caches that do this:
+
+- `_get_b_tma_desc_cached` in `ops/moe/fused_moe_triton_kernels.py` checks the
+  marker on its cache-miss path, so a hit on a resident weight costs nothing
+  extra.
+- The prepared NVFP4 linears in `ops/diffusion/gemm/flux3_nvfp4_prims_ts.py`
+  use the one-shot kernel for a marked weight.
+
 ## Review rule (RFC #29630)
 
 > SGLang runtime code and tests should import callable kernels from
