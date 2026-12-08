@@ -5647,13 +5647,15 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     validate_kv_shard_attention_backend(args, view)
 
-    def test_xpu_admits_only_intel_xpu_plain_tp_mla(self):
-        # (prefill backend, is_mla, attn_cp_size, expected error or None)
+    def test_xpu_admits_intel_xpu_tp_mla_and_cp_gqa(self):
+        # (prefill backend, is_mla, attn_cp_size, expected error or None).
+        # GQA's own CP requirement is checked later in handle_kv_cache_sharding.
         cases = (
             ("intel_xpu", True, 1, None),
-            ("intel_xpu", False, 1, "supports MLA models only"),
+            ("intel_xpu", False, 2, None),
             ("intel_xpu", True, 2, "supports plain-TP MLA only"),
             ("fa3", True, 1, "requires the intel_xpu prefill"),
+            ("intel_xpu", "dsa", 1, "DSA KV sharding is not supported on XPU"),
         )
         for backend, is_mla, attn_cp_size, error in cases:
             with self.subTest(backend=backend, is_mla=is_mla, cp=attn_cp_size):
@@ -5661,6 +5663,10 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 args._model_config.attention_arch = (
                     AttentionArch.MLA if is_mla else AttentionArch.MHA
                 )
+                if is_mla == "dsa":
+                    args._model_config.hf_config = SimpleNamespace(
+                        architectures=["DeepseekV32ForCausalLM"], index_topk=2048
+                    )
                 view = SimpleNamespace(
                     attn_cp_size=attn_cp_size,
                     disable_chunked_prefix_cache=False,

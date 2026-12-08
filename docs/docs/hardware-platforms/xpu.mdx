@@ -664,12 +664,18 @@ curl http://127.0.0.1:8000/v1/completions \
 
 `--enable-kv-cache-sharding` on a PD prefill server stripes KV pages across the
 prefill ranks, so each rank stores and sends only its own pages and a request's KV
-can exceed one rank's pool. On XPU it supports MLA models over attention TP
-(`--attention-backend intel_xpu`, no attention CP). Each layer's prefix is
-all-gathered over XCCL into a scratch buffer that attention reads, one layer ahead
-on a side stream and on a process group of its own. To measure that gather's
-bandwidth and how much of it hides behind compute on your cards, run
+can exceed one rank's pool. On XPU, with `--attention-backend intel_xpu`, it
+supports:
+
+- MLA models, striped over attention TP (no attention CP).
+- GQA models, striped over zigzag prefill CP ranks (see
+  [Prefill Context Parallel (PCP) on Intel XPU](#prefill-context-parallel-pcp-on-intel-xpu-experimental)).
+
+Each layer's prefix is all-gathered over XCCL into a scratch buffer that attention
+reads, one layer ahead on a side stream and on a process group of its own. To
+measure that gather's bandwidth and how much of it hides behind compute on your
+cards, run
 `torchrun --nproc-per-node 2 benchmark/kernels/all_gather/bench_kv_shard_gather.py --device xpu`.
-GQA models are refused. DSA models are refused too. Use the Mooncake or NIXL
-transfer backend, and set `SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python` on the
-prefill server. It has not been validated on XPU hardware yet.
+DSA models are refused. Use the Mooncake or NIXL transfer backend, and set
+`SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python` on the prefill server. It has not
+been validated on XPU hardware yet.
