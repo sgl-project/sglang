@@ -168,22 +168,42 @@ class AscendRunnerCore(MoeRunnerCore):
         kernel = config.layer.w2_kernel
         self._fused_int8_swiglu_limit: Optional[float] = None
         swiglu_limit = config.swiglu_limit
-        if (
-            envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get()
-            and isinstance(w13_kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
-            and isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
-            and config.activation == "silu"
-            and config.is_gated
-            and config.gemm1_alpha is None
-            and config.gemm1_clamp_limit is None
-            and not config.use_tp_all_gather_activation
-            and (swiglu_limit is None or 0 < swiglu_limit < float("inf"))
-            # The W4A8 integration was validated with clipped SwiGLU.
-            and (
-                swiglu_limit is not None or isinstance(w13_kernel, NPUW8A8Int8MoEMethod)
-            )
+        int8_methods = (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
+        if envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get() and isinstance(
+            w13_kernel, int8_methods
         ):
+            if get_moe_a2a_backend().is_ascend_fuseep():
+                raise RuntimeError(
+                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 is incompatible "
+                    "with ascend_fuseep, which executes its own expert GEMMs"
+                )
+            if not (
+                isinstance(kernel, int8_methods)
+                and config.activation == "silu"
+                and config.is_gated
+                and config.gemm1_alpha is None
+                and config.gemm1_clamp_limit is None
+                and not config.use_tp_all_gather_activation
+            ):
+                raise RuntimeError(
+                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 requires an INT8 "
+                    "GMM2 and gated SiLU without custom GEMM1 parameters or TP "
+                    f"activation all-gather. Got w2={type(kernel).__name__}, "
+                    f"{config.activation=}, {config.is_gated=}, {config.gemm1_alpha=}, "
+                    f"{config.gemm1_clamp_limit=}, {config.use_tp_all_gather_activation=}"
+                )
+            if swiglu_limit is None and isinstance(w13_kernel, NPUW4A8Int8MoEMethod):
+                raise RuntimeError(
+                    "W4A8 grouped_matmul_swiglu_quant requires swiglu_limit"
+                )
+            if swiglu_limit is not None and not 0 < swiglu_limit < float("inf"):
+                raise RuntimeError(
+                    "grouped_matmul_swiglu_quant requires a finite positive "
+                    f"swiglu_limit when specified, got {swiglu_limit}"
+                )
             self._fused_int8_swiglu_limit = swiglu_limit or 0.0
+            self.activation = None
+            return
 
         # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
         # Leave the A5 MX and existing unclipped activation paths unchanged.
@@ -302,6 +322,11 @@ class AscendRunnerCore(MoeRunnerCore):
         """
         x = runner_input.hidden_states
         if runner_input.mega_moe is not None:
+            if self._fused_int8_swiglu_limit is not None:
+                raise RuntimeError(
+                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 is incompatible "
+                    "with MegaMoE, which executes its own expert GEMMs"
+                )
             return AscendRunnerOutput(
                 run_mega_moe(x, self.config, runner_input.mega_moe)
             )
@@ -311,10 +336,9 @@ class AscendRunnerCore(MoeRunnerCore):
 
         w13_kernel = self.config.layer.w13_kernel
 
-        fused_int8 = None
         swiglu_limit = self._fused_int8_swiglu_limit
         if swiglu_limit is not None:
-            fused_int8 = w13_kernel.try_apply_fused_gmm1_swiglu(
+            hidden_states, pertoken_scale = w13_kernel.apply_fused_int8_gmm1_swiglu(
                 quant_info,
                 x,
                 expert_tokens,
@@ -322,9 +346,6 @@ class AscendRunnerCore(MoeRunnerCore):
                 group_list_type=group_list_type,
                 swiglu_limit=swiglu_limit,
             )
-
-        if fused_int8 is not None:
-            hidden_states, pertoken_scale = fused_int8
         elif _uses_fused_gmm1(w13_kernel, self.config):
             # --- w13 projection + activation, fused into one kernel ---
             # The fused gmm1 returns activations already requantised for gmm2,
