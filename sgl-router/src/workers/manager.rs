@@ -923,6 +923,7 @@ async fn register_one(
         grpc_port: info.grpc_port,
         supports_inline_system: info.supports_inline_system,
         prefill_answers_alone: info.prefill_answers_alone,
+        supernode_domain: info.supernode_domain,
     };
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration

@@ -10,6 +10,7 @@ pub mod cache_aware;
 pub mod factory;
 pub mod power_of_two;
 pub mod session_aware;
+pub(crate) mod supernode_balance;
 
 use std::fmt::Debug;
 use std::sync::Arc;

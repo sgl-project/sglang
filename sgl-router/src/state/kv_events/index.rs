@@ -558,11 +558,15 @@ impl KvEventIndex {
             );
             return;
         }
-        // Establish the bigram flag alongside block_size. EAGLE-family workers
-        // hash KV blocks over token bigrams, so the policy must use the bigram
-        // hasher for its query hashes to match the worker's stored hashes.
-        self.block_size_oracle.set_bigram(cfg.is_bigram);
-        let kv_dp_ranks = if self.maintain_tree {
+        // Establish the bigram flag alongside block_size, but only from workers
+        // that actually publish KV events. Load-only workers (e.g. default PD
+        // decode engines with `disable_radix_cache=true`) report
+        // `uses_mamba_radix_cache=false` and must not poison the oracle's
+        // bigram mode before prefill workers register.
+        if cfg.publishes_kv_events {
+            self.block_size_oracle.set_bigram(cfg.is_bigram);
+        }
+        let kv_dp_ranks = if self.maintain_tree && cfg.publishes_kv_events {
             subscribable_ranks(cfg.port_base, cfg.dp_size)
         } else {
             Vec::new()
@@ -594,7 +598,7 @@ impl KvEventIndex {
             );
             return;
         }
-        if self.maintain_tree {
+        if self.maintain_tree && cfg.publishes_kv_events {
             info!(
                 worker_url = %worker_url,
                 dp_size = cfg.dp_size,
@@ -603,6 +607,14 @@ impl KvEventIndex {
                 block_size = cfg.block_size,
                 is_bigram = cfg.is_bigram,
                 "kv-events: subscribing",
+            );
+        } else if self.maintain_tree {
+            info!(
+                worker_url = %worker_url,
+                dp_size = cfg.dp_size,
+                load_port_base = ?cfg.load_port_base,
+                block_size = cfg.block_size,
+                "kv-events: worker does not publish KV events; subscribing only to engine load",
             );
         } else {
             info!(
