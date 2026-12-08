@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 import torch_npu
 
@@ -16,42 +18,70 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_key_lens,
     get_dsa_token_shard_plan,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
-def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices):
-    manager = backend.sparse_kv_manager
+class _FP8PrefillPlan(NamedTuple):
+    total_pages: int
+    source: torch.Tensor
+    destination: torch.Tensor
+    valid: torch.Tensor
+    block_table: torch.Tensor
+
+
+def _build_fp8_prefill_plan(manager, batch) -> _FP8PrefillPlan:
     page = manager.page_size
     batch_size = batch.batch_size
     requests = batch.req_pool_indices[:batch_size].long()
-    lengths = batch.seq_lens[:batch_size].to(torch.int32)
+    lengths = batch.seq_lens[:batch_size]
     lengths_cpu = batch.seq_lens_cpu[:batch_size].tolist()
     page_counts = [(length + page - 1) // page for length in lengths_cpu]
     total_pages = sum(page_counts)
-    counts = torch.tensor(page_counts, dtype=torch.int64, device=q.device)
+    device = requests.device
+    counts = torch.tensor(page_counts, dtype=torch.int64, device=device)
     starts = counts.cumsum(0) - counts
     row_sizes = counts * page
-    packed = torch.zeros(
-        (max(1, total_pages), page, 1, FP8_KV_ROW_BYTES),
-        dtype=torch.int8,
-        device=q.device,
-    )
-    destinations = torch.arange(total_pages * page, dtype=torch.int64, device=q.device)
+    destinations = torch.arange(total_pages * page, dtype=torch.int64, device=device)
     offsets = torch.repeat_interleave(
         starts * page, row_sizes, output_size=total_pages * page
     )
     positions = destinations - offsets
     rows = torch.repeat_interleave(requests, row_sizes, output_size=total_pages * page)
     limits = torch.repeat_interleave(lengths, row_sizes, output_size=total_pages * page)
-    if total_pages:
+    pages = torch.arange(max(1, max(page_counts, default=0)), device=device)
+    table = torch.where(pages[None, :] < counts[:, None], starts[:, None] + pages, 0)
+    return _FP8PrefillPlan(
+        total_pages,
+        manager.host_source_indices(rows, positions),
+        destinations,
+        positions < limits,
+        table.to(torch.int32),
+    )
+
+
+def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices):
+    manager = backend.sparse_kv_manager
+    metadata = backend.forward_metadata
+    reuse_plan = not backend.graph_mode and batch.forward_mode == ForwardMode.EXTEND
+    plan = metadata.sparse_kv_fused_prefill_plan if reuse_plan else None
+    if plan is None:
+        plan = _build_fp8_prefill_plan(manager, batch)
+        if reuse_plan:
+            metadata.sparse_kv_fused_prefill_plan = plan
+
+    packed = torch.zeros(
+        (max(1, plan.total_pages), manager.page_size, 1, FP8_KV_ROW_BYTES),
+        dtype=torch.int8,
+        device=q.device,
+    )
+    if plan.total_pages:
         _copy_fp8_kv_rows(
             manager.host_kv_buffer[layer.layer_id - manager.start_layer],
             packed,
-            manager.host_source_indices(rows, positions),
-            destinations,
-            positions < limits,
+            plan.source,
+            plan.destination,
+            plan.valid,
         )
-    pages = torch.arange(max(1, max(page_counts, default=0)), device=q.device)
-    table = torch.where(pages[None, :] < counts[:, None], starts[:, None] + pages, 0)
     heads = layer.tp_q_head_num
     query = torch.cat(
         (q.reshape(-1, heads, 512), q_rope.reshape(-1, heads, 64)), dim=-1
@@ -65,12 +95,13 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
         ends = dsa_token_shard_cumulative_query_lens(batch, shard, q.device)
         visible_lengths = dsa_token_shard_key_lens(batch, shard, q.device)
     else:
-        ends = backend.forward_metadata.actual_seq_lengths_q
+        batch_size = batch.batch_size
+        ends = metadata.actual_seq_lengths_q
         if ends is None:
             ends = batch.extend_seq_lens[:batch_size].cumsum(0)
         else:
             ends = ends[:batch_size]
-        visible_lengths = lengths
+        visible_lengths = batch.seq_lens[:batch_size].to(torch.int32)
     cache = packed.view(torch.float8_e4m3fn)
     result = torch_npu.npu_kv_quant_sparse_flash_attention(
         query=query.contiguous(),
@@ -84,7 +115,7 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
         value_dequant_scale=None,
         actual_seq_lengths_query=ends.to(device=q.device, dtype=torch.int32),
         actual_seq_lengths_kv=visible_lengths,
-        block_table=table.to(torch.int32),
+        block_table=plan.block_table,
         sparse_block_size=1,
         layout_query="TND",
         layout_kv="PA_BSND",

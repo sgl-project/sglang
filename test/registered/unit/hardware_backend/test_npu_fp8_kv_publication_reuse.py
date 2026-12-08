@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
@@ -173,7 +174,16 @@ def fp8_prefill():
         / "python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload"
         / "fp8_prefill_attention.py"
     )
-    copy_fp8_kv_rows = Mock()
+
+    def copy_fp8_kv_rows_impl(
+        source, destination, source_rows, destination_rows, valid
+    ):
+        source = source.reshape(-1, 656)
+        destination = destination.reshape(-1, 656)
+        valid = valid.bool()
+        destination[destination_rows[valid]] = source[source_rows[valid]]
+
+    copy_fp8_kv_rows = Mock(side_effect=copy_fp8_kv_rows_impl)
     quant_attention = Mock(
         side_effect=lambda **kwargs: torch.zeros(
             (kwargs["query"].shape[0], kwargs["query"].shape[1], 512)
@@ -203,20 +213,28 @@ def fp8_prefill():
     with patch.dict(sys.modules, stubs):
         spec.loader.exec_module(module)
 
+    host_rows = 3 * 256
+    layer_0 = torch.zeros((host_rows, 656), dtype=torch.int8)
+    layer_1 = torch.zeros((host_rows, 656), dtype=torch.int8)
+    row_ids = torch.arange(host_rows, dtype=torch.int64)
+    layer_0[:, 0] = (row_ids % 100).to(torch.int8)
+    layer_1[:, 0] = -(row_ids % 100).to(torch.int8) - 1
     manager = SimpleNamespace(
         page_size=128,
         start_layer=0,
         sparse_topk=3,
         budget=SimpleNamespace(copy_sfa_query_heads=2),
-        host_kv_buffer=[torch.zeros((3, 128, 1, 656), dtype=torch.int8)],
+        host_kv_buffer=[layer_0, layer_1],
         host_source_indices=Mock(
-            side_effect=lambda rows, positions: rows * 1024 + positions
+            side_effect=lambda rows, positions: rows * 256 + positions
         ),
     )
     backend = SimpleNamespace(
+        graph_mode=False,
         sparse_kv_manager=manager,
         forward_metadata=SimpleNamespace(
-            actual_seq_lengths_q=torch.tensor([1, 2, 999])
+            actual_seq_lengths_q=torch.tensor([1, 2, 999]),
+            sparse_kv_fused_prefill_plan=None,
         ),
     )
     return module, backend, quant_attention, copy_fp8_kv_rows, shard
@@ -232,6 +250,7 @@ def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
         seq_lens=torch.tensor([1, 129, 0]),
         seq_lens_cpu=torch.tensor([1, 129, 0]),
         extend_seq_lens=torch.tensor([1, 1, 0]),
+        forward_mode=ForwardMode.EXTEND,
     )
     result = module.forward_fp8_prefill_attention(
         backend,
@@ -260,6 +279,7 @@ def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
         req_pool_indices=torch.tensor([0]),
         seq_lens=torch.tensor([8]),
         seq_lens_cpu=torch.tensor([8]),
+        forward_mode=ForwardMode.EXTEND,
     )
     backend.forward_metadata.actual_seq_lengths_q = torch.tensor([8])
     shard.get_dsa_token_shard_plan.return_value = object()
@@ -280,6 +300,75 @@ def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
     torch.testing.assert_close(args["sparse_indices"], indices[:, None])
     assert args["actual_seq_lengths_query"].tolist() == [1]
     assert args["actual_seq_lengths_kv"].tolist() == [7]
+
+
+@pytest.mark.parametrize(
+    ("graph_mode", "mode", "reuse"),
+    [
+        (False, ForwardMode.EXTEND, True),
+        (True, ForwardMode.EXTEND, False),
+        (False, ForwardMode.MIXED, False),
+    ],
+)
+def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
+    fp8_prefill, graph_mode, mode, reuse
+):
+    module, backend, quant_attention, copy_fp8_kv_rows, _ = fp8_prefill
+    backend.graph_mode = graph_mode
+    q = torch.zeros((2, 1, 512))
+    q_rope = torch.zeros((2, 1, 64))
+    indices = torch.zeros((2, 3), dtype=torch.int32)
+    cases = [
+        ([1, 2], [1, 129], [[0, 0], [1, 2]]),
+        ([2, 1], [129, 1], [[0, 1], [2, 0]]),
+    ]
+
+    for forward_index, (requests, lengths, expected_table) in enumerate(cases):
+        backend.forward_metadata = SimpleNamespace(
+            actual_seq_lengths_q=torch.tensor([1, 2]),
+            sparse_kv_fused_prefill_plan=None,
+        )
+        batch = SimpleNamespace(
+            batch_size=2,
+            req_pool_indices=torch.tensor(requests),
+            seq_lens=torch.tensor(lengths),
+            seq_lens_cpu=torch.tensor(lengths),
+            extend_seq_lens=torch.tensor([1, 1]),
+            forward_mode=mode,
+        )
+        for layer_id in (0, 1):
+            module.forward_fp8_prefill_attention(
+                backend,
+                q,
+                q_rope,
+                SimpleNamespace(layer_id=layer_id, tp_q_head_num=1, scaling=0.1),
+                batch,
+                indices,
+            )
+        builds_per_forward = 1 if reuse else 2
+        assert backend.sparse_kv_manager.host_source_indices.call_count == (
+            (forward_index + 1) * builds_per_forward
+        )
+        copies = copy_fp8_kv_rows.call_args_list[-2:]
+        calls = quant_attention.call_args_list[-2:]
+        assert (copies[0].args[2] is copies[1].args[2]) == reuse
+        table = calls[0].kwargs["block_table"]
+        assert (table is calls[1].kwargs["block_table"]) == reuse
+        assert table.dtype == torch.int32
+        assert table.tolist() == expected_table
+        for layer_id, call in enumerate(calls):
+            expected_segments = []
+            source = backend.sparse_kv_manager.host_kv_buffer[layer_id]
+            for request, length in zip(requests, lengths):
+                padded_length = (length + 127) // 128 * 128
+                expected_segments.append(
+                    source[request * 256 : request * 256 + length, 0]
+                )
+                expected_segments.append(
+                    torch.zeros(padded_length - length, dtype=torch.int8)
+                )
+            actual_rows = call.kwargs["key"].view(torch.int8).reshape(-1, 656)[:, 0]
+            torch.testing.assert_close(actual_rows, torch.cat(expected_segments))
 
 
 if __name__ == "__main__":
