@@ -17,6 +17,7 @@
 // https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/fusedQKNormRopeKernel.cu
 
 #include <ATen/cuda/Exceptions.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
@@ -27,6 +28,7 @@
 #include <torch/cuda.h>
 
 #include <cmath>
+#include <cstdint>
 
 #define CHECK_TYPE(x, st) \
   TORCH_CHECK(x.scalar_type() == st, #x " dtype is ", x.scalar_type(), ", while ", st, " is expected")
@@ -384,6 +386,10 @@ void fused_qk_norm_rope(
   TORCH_CHECK(k_weight.dim() == 1, "Key weights must be 1D: [head_dim]");
   TORCH_CHECK(q_weight.size(0) == head_dim, "Query weights size must match head dimension");
   TORCH_CHECK(k_weight.size(0) == head_dim, "Key weights size must match head dimension");
+  TORCH_CHECK(
+      head_dim == 64 || head_dim == 128 || head_dim == 256,
+      "Unsupported head dimension for fusedQKNormRope: ",
+      head_dim);
   TORCH_CHECK(rotary_dim % (head_dim / 32) == 0, "rotary_dim must be divisible by numElemsPerThread");
   if (is_neox) {
     int64_t half_rotary_lanes = rotary_dim / (head_dim / 32) / 2;
@@ -403,6 +409,14 @@ void fused_qk_norm_rope(
   int64_t total_heads = num_heads_q + num_heads_k + num_heads_v;
   TORCH_CHECK(
       qkv.size(1) == total_heads * head_dim, "QKV tensor size must match total number of heads and head dimension");
+
+  if (num_tokens == 0) {
+    return;
+  }
+
+  const int64_t align_bytes = head_dim / 32 * static_cast<int64_t>(sizeof(__nv_bfloat16));
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(qkv.data_ptr()) % align_bytes == 0, "QKV must be ", align_bytes, "-byte aligned");
 
   auto stream = at::cuda::getCurrentCUDAStream(qkv.get_device());
 
@@ -425,4 +439,5 @@ void fused_qk_norm_rope(
       static_cast<float>(attention_factor),
       static_cast<int>(rotary_dim),
       stream);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
