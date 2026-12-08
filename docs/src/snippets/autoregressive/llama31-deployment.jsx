@@ -66,9 +66,8 @@ export const Llama31Deployment = () => {
       next.optimization = 'basic';
     }
     if (next.hardware === 'xeon') next.modelsize = '8b';
-    if (next.hardware === 'arc_b') {
-      if (next.modelsize === '405b') next.modelsize = '70b';
-      if (next.modelsize === '8b') next.category = 'instruct';
+    if (next.hardware === 'arc_b' && next.modelsize === '405b') {
+      next.modelsize = '70b';
     }
     return next;
   };
@@ -88,7 +87,7 @@ export const Llama31Deployment = () => {
         ...options.category,
         items: options.category.items.map(item => ({
           ...item,
-          disabled: isArcB && item.id !== 'instruct' && values.modelsize !== '70b'
+          disabled: false
         }))
       },
       quantization: {
