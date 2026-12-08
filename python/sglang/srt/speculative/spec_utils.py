@@ -46,6 +46,10 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
     max_speculative_num_draft_tokens,
 )
+from sglang.srt.speculative.token_frequency import (
+    is_token_frequency_record,
+    token_map_from_record,
+)
 from sglang.srt.utils import (
     is_cuda,
     is_npu,
@@ -757,6 +761,10 @@ def load_token_map(token_map_path: str) -> List[int]:
 
         token_map_path = os.path.join(cache_dir, file_name)
     hot_token_id = torch.load(token_map_path, weights_only=True)
+    if is_token_frequency_record(hot_token_id):
+        return token_map_from_record(
+            hot_token_id, get_spec().speculative_token_map_size
+        )
     return torch.tensor(hot_token_id, dtype=torch.int64)
 
 

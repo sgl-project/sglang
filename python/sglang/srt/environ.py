@@ -1938,6 +1938,7 @@ class Envs:
     # ===================================================================
     # Speculative decoding
     # ===================================================================
+    SGLANG_TOKEN_FREQUENCY_RECORDER_DIR = EnvStr("/tmp")
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints

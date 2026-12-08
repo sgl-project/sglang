@@ -373,6 +373,24 @@ print(response.choices[0].message.content)
 
 ---
 
+#### Recording the token map from served traffic
+
+A published table was counted over someone else's corpus. To fit the table to what your model actually generates on your traffic, record it from a running server, the same way EPLB records expert usage:
+
+```bash Command
+# Launch once with the recorder on (or start it later with /start_token_frequency_record).
+python3 -m sglang.launch_server ... --enable-token-frequency-recorder
+
+# After serving representative traffic, write the record into SGLANG_TOKEN_FREQUENCY_RECORDER_DIR (default /tmp).
+curl -X POST http://localhost:30000/dump_token_frequency_record
+# {"path": "/tmp/token_frequency_record_<time>.pt", "recorded_tokens": ..., "distinct_tokens": ...}
+
+# Relaunch with the record as the token map; the table keeps every special token, then the most frequent ids.
+python3 -m sglang.launch_server ... --speculative-token-map /tmp/token_frequency_record_<time>.pt --speculative-token-map-size 32768
+```
+
+`/stop_token_frequency_record` ends a recording window and `/start_token_frequency_record` clears and restarts it. Records from several servers can be merged, and a record counted over a corpus can be blended in so tokens your window never produced still qualify: `python -m sglang.srt.speculative.token_frequency --records a.pt b.pt --output merged.pt [--prior corpus.pt --prior-weight 0.5]`.
+
 ### EAGLE-3 Decoding
 
 You can enable EAGLE-3 decoding by setting `--speculative-algorithm EAGLE3` and choosing an appropriate model.

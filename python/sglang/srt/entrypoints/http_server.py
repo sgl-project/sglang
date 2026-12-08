@@ -1369,17 +1369,12 @@ async def stop_token_frequency_record_async():
     return Response(content="Stop recording token frequencies.\n", status_code=200)
 
 
-@app.post("/dump_token_frequency_record")
-async def dump_token_frequency_record_async(obj: Annotated[dict, Body()]):
-    """Write raw counts and a --speculative-token-map of the top ``map_size`` ids.
-
-    Body: {"output_path": "<file>.pt", "map_size": 65536}.
-    """
+@app.api_route("/dump_token_frequency_record", methods=["GET", "POST"])
+async def dump_token_frequency_record_async():
+    """Write the record into SGLANG_TOKEN_FREQUENCY_RECORDER_DIR; pass it to --speculative-token-map."""
     try:
-        info = _global_state.tokenizer_manager.dump_token_frequency_record(
-            obj["output_path"], int(obj.get("map_size", 65536))
-        )
-    except (KeyError, RuntimeError, ValueError) as e:
+        info = _global_state.tokenizer_manager.dump_token_frequency_record()
+    except RuntimeError as e:
         return ORJSONResponse({"error": str(e)}, status_code=HTTPStatus.BAD_REQUEST)
     return ORJSONResponse(info)
 

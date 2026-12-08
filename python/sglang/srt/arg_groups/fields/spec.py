@@ -129,8 +129,20 @@ class Spec(msgspec.Struct):
     ] = False
     speculative_token_map: A[
         Optional[str],
-        "The path of the draft model's small vocab table.",
+        "The path of the draft model's small vocab table, or a token frequency record "
+        "dumped by /dump_token_frequency_record (the table is then built from it).",
     ] = None
+    speculative_token_map_size: A[
+        int,
+        "Number of token ids in the table built from a token frequency record "
+        "passed as --speculative-token-map.",
+    ] = 65536
+    enable_token_frequency_recorder: A[
+        bool,
+        "Record the frequencies of generated token ids from launch. Dump them with "
+        "/dump_token_frequency_record into SGLANG_TOKEN_FREQUENCY_RECORDER_DIR and "
+        "pass the record to --speculative-token-map.",
+    ] = False
     speculative_attention_mode: A[
         str,
         Arg(

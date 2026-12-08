@@ -1,35 +1,43 @@
-"""Profile-guided ``--speculative-token-map`` generation.
+"""Profile-guided ``--speculative-token-map``.
 
-The tokenizer manager counts the token ids the server emits while recording is
-on, so the count never touches the GPU step. A dump writes the raw counts (to
-merge across servers) and a ready map: the most frequent ids plus every special
-and added token, sorted, in the format ``--speculative-token-map`` loads.
+Mirrors the expert distribution recorder used by EPLB. The tokenizer manager
+counts the token ids the server emits, off the GPU step path. Recording starts
+at launch with ``--enable-token-frequency-recorder`` or with
+``/start_token_frequency_record``; ``/dump_token_frequency_record`` writes the
+record into ``SGLANG_TOKEN_FREQUENCY_RECORDER_DIR``. Passing that record file
+to ``--speculative-token-map`` builds the map at load time: every special and
+added token, then the most frequent ids, ``--speculative-token-map-size`` in all.
 
-Offline merge / rebuild::
+Merge records from several servers, or blend in a corpus record, offline::
 
     python -m sglang.srt.speculative.token_frequency \\
-        --counts a.counts.pt b.counts.pt --size 65536 \\
-        --model-path <model> --output hot_64k.pt [--prior corpus.counts.pt]
+        --records a.pt b.pt --output merged.pt [--prior corpus.pt --prior-weight 0.5]
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
-import os
+import time
+from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
-COUNTS_SUFFIX = ".counts.pt"
+_RECORD_KEY = "token_frequency"
 
 
 class TokenFrequencyRecorder:
-    def __init__(self, vocab_size: int):
+    def __init__(self, vocab_size: int, special_ids: Iterable[int] = ()):
         self.vocab_size = vocab_size
+        self.special_ids = sorted(
+            {int(i) for i in special_ids if 0 <= int(i) < vocab_size}
+        )
         self.counts = np.zeros(vocab_size, dtype=np.int64)
         self.recording = False
 
@@ -47,63 +55,82 @@ class TokenFrequencyRecorder:
         ids = ids[(ids >= 0) & (ids < self.vocab_size)]
         np.add.at(self.counts, ids, 1)
 
-    def dump(self, output_path: str, size: int, special_ids: Iterable[int]) -> dict:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        counts = torch.from_numpy(self.counts.copy())
-        save_counts(counts_path(output_path), counts)
-        token_map = build_token_map(counts, size, special_ids)
-        torch.save(token_map, output_path)
+    def record(self) -> dict:
+        return make_record(torch.from_numpy(self.counts.copy()), self.special_ids)
+
+    def dump(self) -> dict:
+        save_dir = Path(envs.SGLANG_TOKEN_FREQUENCY_RECORDER_DIR.get())
+        save_dir.mkdir(parents=True, exist_ok=True)
+        path = save_dir / f"token_frequency_record_{time.time()}.pt"
+        record = self.record()
+        torch.save(record, str(path))
+        counts = record["counts"]
         info = dict(
-            output_path=output_path,
-            counts_path=counts_path(output_path),
-            map_size=int(token_map.numel()),
+            path=str(path),
             recorded_tokens=int(counts.sum()),
             distinct_tokens=int((counts > 0).sum()),
-            coverage=map_coverage(counts, token_map),
         )
-        logger.info("Dumped token frequency record: %s", info)
+        logger.info("Write token frequency record: %s", info)
         return info
 
 
-def counts_path(output_path: str) -> str:
-    root = output_path[:-3] if output_path.endswith(".pt") else output_path
-    return root + COUNTS_SUFFIX
+def maybe_create_recorder(
+    enabled: bool, vocab_size: int, tokenizer
+) -> Optional[TokenFrequencyRecorder]:
+    if not enabled:
+        return None
+    recorder = TokenFrequencyRecorder(vocab_size, tokenizer_special_ids(tokenizer))
+    recorder.start()
+    return recorder
 
 
-def save_counts(path: str, counts: torch.Tensor) -> None:
-    torch.save({"counts": counts.to(torch.int64), "vocab_size": counts.numel()}, path)
+def make_record(counts: torch.Tensor, special_ids: Iterable[int]) -> dict:
+    return {
+        _RECORD_KEY: 1,
+        "counts": counts.to(torch.int64),
+        "special_ids": torch.tensor(
+            sorted({int(i) for i in special_ids}), dtype=torch.int64
+        ),
+    }
 
 
-def load_counts(path: str) -> torch.Tensor:
+def is_token_frequency_record(obj) -> bool:
+    return isinstance(obj, dict) and _RECORD_KEY in obj
+
+
+def load_record(path: str) -> dict:
     obj = torch.load(path, weights_only=True)
-    counts = obj["counts"] if isinstance(obj, dict) else obj
+    if not is_token_frequency_record(obj):
+        raise ValueError(f"{path} is not a token frequency record")
+    counts = obj["counts"]
     if counts.dim() != 1 or counts.is_floating_point():
         raise ValueError(f"{path}: expected a 1-D integer count tensor")
-    return counts.to(torch.int64)
+    return obj
 
 
-def merge_counts(all_counts: Sequence[torch.Tensor]) -> torch.Tensor:
-    size = max(c.numel() for c in all_counts)
-    total = torch.zeros(size, dtype=torch.int64)
-    for c in all_counts:
-        total[: c.numel()] += c
-    return total
+def merge_records(records: Sequence[dict]) -> dict:
+    size = max(r["counts"].numel() for r in records)
+    counts = torch.zeros(size, dtype=torch.int64)
+    special: set[int] = set()
+    for r in records:
+        counts[: r["counts"].numel()] += r["counts"]
+        special.update(r["special_ids"].tolist())
+    return make_record(counts, special)
+
+
+def token_map_from_record(record: dict, size: int) -> torch.Tensor:
+    return build_token_map(record["counts"], size, record["special_ids"].tolist())
 
 
 def build_token_map(
     counts: torch.Tensor,
     size: int,
     special_ids: Iterable[int] = (),
-    prior: Optional[torch.Tensor] = None,
-    prior_weight: float = 0.0,
 ) -> torch.Tensor:
     """Sorted int64 ids: every special id, then ids by recorded frequency.
 
-    ``prior`` (counts over the same vocabulary, e.g. from a corpus) is mixed in
-    as ``share + prior_weight * prior_share`` so tokens the recording window
-    never saw but a corpus says are common can still enter the map. Slots left
-    after every seen id fall back to the lowest unused ids (BPE ranks, roughly
-    most common first).
+    Ties go to the lower id. Slots left after every seen id fall back to the
+    lowest unused ids (BPE ranks, roughly most common first).
     """
     vocab = counts.numel()
     if not 0 < size <= vocab:
@@ -112,18 +139,13 @@ def build_token_map(
     if len(special) > size:
         raise ValueError(f"{len(special)} special ids do not fit in a map of {size}")
 
-    score = counts.double() / max(int(counts.sum()), 1)
-    if prior is not None and prior_weight > 0:
-        p = torch.zeros(vocab, dtype=torch.float64)
-        n = min(vocab, prior.numel())
-        p[:n] = prior[:n].double()
-        score += prior_weight * p / max(float(p.sum()), 1.0)
+    score = counts
 
     chosen = torch.zeros(vocab, dtype=torch.bool)
     chosen[special] = True
     remaining = size - len(special)
     # Stable sort: equal scores keep id order, so ties go to lower ids.
-    order = torch.sort(-score, stable=True).indices
+    order = torch.sort(-score.to(torch.float64), stable=True).indices
     seen = order[(score[order] > 0) & ~chosen[order]]
     take = seen[:remaining]
     chosen[take] = True
@@ -147,30 +169,33 @@ def tokenizer_special_ids(tokenizer) -> list[int]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--counts", nargs="+", required=True)
-    parser.add_argument("--size", type=int, default=65536)
+    parser = argparse.ArgumentParser(description="Merge token frequency records.")
+    parser.add_argument("--records", nargs="+", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--model-path", help="Tokenizer whose special tokens are kept")
-    parser.add_argument("--prior", help="Counts file to blend in (e.g. a corpus)")
-    parser.add_argument("--prior-weight", type=float, default=0.0)
+    parser.add_argument(
+        "--prior", help="Record to blend in, e.g. counted over a corpus"
+    )
+    parser.add_argument("--prior-weight", type=float, default=0.5)
     args = parser.parse_args(argv)
 
-    counts = merge_counts([load_counts(p) for p in args.counts])
-    special: list[int] = []
-    if args.model_path:
-        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
-
-        special = tokenizer_special_ids(
-            get_tokenizer(args.model_path, trust_remote_code=True)
+    record = merge_records([load_record(p) for p in args.records])
+    if args.prior:
+        prior = load_record(args.prior)
+        counts = record["counts"].double()
+        counts = counts / max(float(counts.sum()), 1.0)
+        p = torch.zeros_like(counts)
+        n = min(p.numel(), prior["counts"].numel())
+        p[:n] = prior["counts"][:n].double()
+        counts += args.prior_weight * p / max(float(p.sum()), 1.0)
+        # Integer counts keep the record format; 1e9 keeps the shares' precision.
+        record = make_record(
+            torch.round(counts * 1e9).to(torch.int64),
+            record["special_ids"].tolist() + prior["special_ids"].tolist(),
         )
-    prior = load_counts(args.prior) if args.prior else None
-    token_map = build_token_map(counts, args.size, special, prior, args.prior_weight)
-    torch.save(token_map, args.output)
+    torch.save(record, args.output)
+    c = record["counts"]
     print(
-        f"{args.output}: {token_map.numel()} ids ({len(special)} special), "
-        f"covers {100 * map_coverage(counts, token_map):.2f}% of "
-        f"{int(counts.sum())} recorded tokens"
+        f"{args.output}: {int((c > 0).sum())} distinct ids, {len(record['special_ids'])} special"
     )
 
 

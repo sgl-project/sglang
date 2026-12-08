@@ -244,6 +244,9 @@ from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.token_frequency import (
+    maybe_create_recorder as maybe_create_token_frequency_recorder,
+)
 from sglang.srt.utils import (
     configure_gc_logging,
     freeze_gc,
@@ -953,8 +956,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.rid_to_state: Dict[str, ReqState] = {}
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
-        # Created by the first /start_token_frequency_record.
-        self.token_frequency_recorder = None
+        # With --enable-token-frequency-recorder; else created by /start_token_frequency_record.
+        self.token_frequency_recorder = maybe_create_token_frequency_recorder(
+            get_spec().enable_token_frequency_recorder,
+            self.model_config.token_id_vocab_size,
+            self.tokenizer,
+        )
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
