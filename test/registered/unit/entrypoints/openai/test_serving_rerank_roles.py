@@ -4,6 +4,7 @@ import asyncio
 import unittest
 from unittest.mock import Mock
 
+from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.entrypoints.openai.protocol import V1RerankReqInput
 from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -41,6 +42,9 @@ USER_ROLE_TEMPLATE = (
 
 
 class _DummyModelConfig:
+    embedding_model_spec = resolve_embedding_model_spec(
+        [], is_embedding_requested=False, is_embedding_gemma=False
+    )
     is_generation = True
     model_path = "Qwen/Qwen3-Reranker-0.6B"
 
