@@ -1,16 +1,19 @@
 """The scheduler's own gate on admission while its KV cache is released.
 
-`/pause_generation` holds new requests back in the tokenizer, but only in the
-tokenizer process that received the pause. With `--tokenizer-worker-num > 1`
-a request from another worker, or one let through by a `/continue_generation`
-that worker did not refuse, still reaches the scheduler after
+`/pause_generation` holds new requests back in the tokenizer. With
+`--tokenizer-worker-num > 1` the pause reaches the other workers as a
+broadcast, after the worker that received it has returned, and a request one
+of them was already tokenizing still reaches the scheduler after
 `release_memory_occupation` or `/checkpoint/prepare` unmapped the KV cache.
-In `abort` mode the scheduler itself is not paused, so it would schedule that
-request over unmapped memory and the process would die.
+A `/continue_generation` through a worker other than the one that prepared is
+not refused either. In `abort` mode the scheduler itself is not paused, so it
+would schedule that request over unmapped memory and the process would die.
 
 So the scheduler holds the work it receives while the KV cache is released,
 in arrival order, and dispatches it once the KV cache is back. Control
-requests pass, since the release and the resume are among them.
+requests pass, since the release and the resume are among them. A held
+request is in no scheduler list: it counts as neither load nor work, and its
+queue timeout starts when it is dispatched.
 """
 
 from __future__ import annotations

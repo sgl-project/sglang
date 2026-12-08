@@ -2916,6 +2916,7 @@ class Scheduler(
         )
 
     def init_kv_release_gate(self) -> None:
+        """Hold generation and embedding inputs while the KV cache is released."""
         self.kv_release_gate = KVReleaseGate(
             offload_tags=self.weight_updater.offload_tags
         )
@@ -7547,8 +7548,8 @@ class Scheduler(
     def continue_generation(self, recv_req: ContinueGenerationReqInput):
         if self.kv_release_gate.closed:
             # Resuming would schedule the waiting requests over unmapped memory.
-            # The tokenizer refuses this with a 400, but only in the process
-            # that ran the prepare; another tokenizer worker's continue lands here.
+            # The tokenizer refuses this with a 400 only in the process that
+            # ran the prepare; another tokenizer worker's continue lands here.
             logger.warning(
                 "Ignoring continue_generation while the KV cache is released: "
                 "resume it first (/resume_memory_occupation or /checkpoint/restore)"

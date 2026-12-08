@@ -1,11 +1,8 @@
 """The scheduler must not schedule a request while its KV cache is released.
 
-/pause_generation holds requests back only in the tokenizer process that
-received it. With --tokenizer-worker-num > 1 a request from another worker,
-or one let through by a /continue_generation that worker did not refuse,
-still reaches the scheduler after /release_memory_occupation or
-/checkpoint/prepare unmapped the KV cache, and in abort mode the scheduler
-is not paused.
+With --tokenizer-worker-num > 1 the pause reaches the other workers late and
+the continue refusal is per worker, so a request or a continue still reaches
+a scheduler that, in abort mode, is not paused (#45773).
 """
 
 import unittest
@@ -90,9 +87,8 @@ class TestKVReleaseGate(CustomTestCase):
     def test_requests_received_while_the_kv_cache_is_released_wait_for_the_resume(
         self,
     ):
-        """A request dispatched over the released KV cache runs over unmapped
-        memory and kills the scheduler. It must wait, in order, and a control
-        request such as the resume must still get through."""
+        """A request dispatched over the released KV cache kills the scheduler;
+        it must wait, in order, while control requests still get through."""
         offload_tags = set()
         scheduler = _scheduler(offload_tags)
         release = ReleaseMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
@@ -124,9 +120,8 @@ class TestKVReleaseGate(CustomTestCase):
         )
 
     def test_a_held_request_can_still_be_aborted(self):
-        """A client that gives up on a held request must not have it run after
-        the resume: the abort applies now to the live requests and again behind
-        the held request it names, in arrival order."""
+        """An abort applies now to the live requests and again behind the held
+        request it names, so a request given up on does not run after the resume."""
         offload_tags = {GPU_MEMORY_TYPE_KV_CACHE}
         gate = KVReleaseGate(offload_tags=offload_tags)
         held = _generate("held")
@@ -141,9 +136,8 @@ class TestKVReleaseGate(CustomTestCase):
         self.assertFalse(gate.holds_inputs())
 
     def test_a_health_check_is_not_held(self):
-        """A canary replayed after the resume answers a check that already timed
-        out, and one run over the released KV cache crashes. It is dropped, so
-        the check times out and reports the server unhealthy."""
+        """A canary is dropped, not held: replayed after the resume it would
+        answer a check that already timed out."""
         gate = KVReleaseGate(offload_tags={GPU_MEMORY_TYPE_KV_CACHE})
 
         canary = _generate(f"{HEALTH_CHECK_RID_PREFIX}_1")
@@ -151,9 +145,8 @@ class TestKVReleaseGate(CustomTestCase):
         self.assertFalse(gate.holds_inputs())
 
     def test_continue_generation_is_ignored_while_the_kv_cache_is_released(self):
-        """The tokenizer refuses a continue mid-checkpoint only in the process
-        that ran the prepare. One from another tokenizer worker would resume the
-        waiting requests over the released KV cache."""
+        """A continue from a tokenizer worker that did not run the prepare is not
+        refused there; resuming would schedule the waiting requests without KV."""
         offload_tags = {GPU_MEMORY_TYPE_KV_CACHE}
         scheduler = _scheduler(offload_tags)
         scheduler.pause_state.pause()
