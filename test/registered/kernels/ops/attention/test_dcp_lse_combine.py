@@ -107,12 +107,12 @@ class TestLSECombineTritonVsCPU(CustomTestCase):
         recv_lse = raw_lse.transpose(1, 2)
         assert not recv_lse.is_contiguous()
 
-        cpu_out, cpu_lse = lse_weighted_combine_cpu(
+        cpu_out = lse_weighted_combine_cpu(
             partial_outputs.cpu(),
             recv_lse.cpu(),
             is_lse_base_on_e=True,
-            return_lse=True,
         )
+        cpu_lse = torch.logsumexp(recv_lse.cpu().float(), dim=0)
         triton_out, triton_lse = dcp_lse_combine_triton(
             partial_outputs,
             recv_lse,
