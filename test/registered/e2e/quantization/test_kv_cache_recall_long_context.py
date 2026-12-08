@@ -24,7 +24,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=600, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-large")
 
 MODEL = "Qwen/Qwen3-4B"
 LENGTHS = (8192, 32768)
