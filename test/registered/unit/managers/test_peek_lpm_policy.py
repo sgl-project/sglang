@@ -1295,7 +1295,9 @@ class TestPeekOrder(CustomTestCase):
         with patch.object(spm.time, "perf_counter", return_value=1200.0):
             for step in range(10):
                 q = sp.calc_priority(q)
-                admitted.append(q.pop(0).rid)
+                head = q.pop(0)
+                sp.note_admitted([head])
+                admitted.append(head.rid)
                 if admitted[-1] == "cold":
                     break
                 q.append(_req(f"n{step}", warm + [8000 + step], 1199.0))
@@ -1315,6 +1317,75 @@ class TestPeekOrder(CustomTestCase):
             sp.calc_priority(q)
             sp.peek_fairness_credit = 1.0
             self.assertEqual(sp.calc_priority([]), [])
+            self.assertEqual(sp.peek_fairness_credit, 1.0)
+
+    def _credit_queue(self):
+        warm = list(range(300, 360))
+        self._insert(warm)
+        q = [_req("cold", [9000 + j for j in range(40)], 100.0)]
+        q += [_req(f"w{i}", warm + [7000 + i], 1199.0 + i * 0.01) for i in range(10)]
+        return q
+
+    def test_credit_counts_admissions_not_departures(self):
+        # Aborted requests leave the queue without being admitted: no credit.
+        sp = self._peek()
+        q = self._credit_queue()
+        with patch.object(spm.time, "perf_counter", return_value=1200.0):
+            q = sp.calc_priority(q)
+            q = [r for r in q if r.rid not in {"w5", "w6", "w7", "w8"}]
+            sp.calc_priority(q)
+            self.assertEqual(sp.peek_fairness_credit, 0.0)
+            # Admissions add the share each.
+            share = sp.peek_fairness_share
+            sp.note_admitted(q[:2])
+            self.assertAlmostEqual(sp.peek_fairness_credit, 2 * share)
+
+    def test_credit_ignores_passes_peek_did_not_order(self):
+        # A salted request makes the pass lpm's; what lpm admits adds nothing.
+        sp = self._peek(native=False)
+        q = self._credit_queue()
+        salted = _req("salted", [5, 6, 7], 1199.5)
+        salted.cache_salt = "t"
+        with patch.object(spm.time, "perf_counter", return_value=1200.0):
+            q = sp.calc_priority(q)
+            for _ in range(4):
+                q = sp.calc_priority(q + [salted])
+                q.remove(salted)
+                self.assertFalse(sp.pending_tree.walkable())
+                sp.note_admitted([q.pop(0)])
+            sp.calc_priority(q)
+            self.assertEqual(sp.peek_fairness_credit, 0.0)
+
+    def test_led_request_pays_once_by_identity(self):
+        # The led request is tracked by object: its admission pays 1, and a new
+        # request reusing its rid is a different request.
+        sp = self._peek()
+        q = self._credit_queue()
+        with patch.object(spm.time, "perf_counter", return_value=1200.0):
+            sp.peek_fairness_credit = 1.0
+            q = sp.calc_priority(q)
+            self.assertEqual(q[0].rid, "cold")
+            share = sp.peek_fairness_share
+            sp.note_admitted([q[0]])
+            self.assertAlmostEqual(sp.peek_fairness_credit, share)
+            sp.peek_fairness_credit = 1.0
+            q = sp.calc_priority(q[1:] + [_req("cold", [1, 2, 3], 1199.9)])
+            sp.note_admitted([r for r in q if r.rid == "cold"])
+            self.assertEqual(sp.peek_fairness_credit, 1.0)
+
+    def test_unset_arrival_is_not_led(self):
+        # peek-kv treats arrival 0 as unset, never aged; so must the credit.
+        warm = list(range(300, 360))
+        self._insert(warm)
+        sp = self._peek()
+        q = [_req("z", warm + [1])]
+        q += [_req(f"w{i}", warm + [7000 + i], 1199.0 + i * 0.01) for i in range(5)]
+        with patch.object(spm.time, "perf_counter", return_value=1200.0):
+            sp.peek_fairness_credit = 1.0
+            q = sp.calc_priority(q)
+            self.assertEqual(q[0].rid, "z")
+            sp.note_admitted([q[0]])
+            sp.calc_priority(q[1:])
             self.assertEqual(sp.peek_fairness_credit, 1.0)
 
     def test_random_queues_are_permutations_and_deterministic(self):

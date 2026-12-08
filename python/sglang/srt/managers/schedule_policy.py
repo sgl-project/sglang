@@ -329,15 +329,16 @@ class SchedulePolicy:
         # Carried across passes. Under TP/PP the lane's clock is processed prefill
         # tokens, as uniboost's, so every rank admits the same batch.
         self.peek_fairness_share = PEEK_INITIAL_FAIRNESS_SHARE
-        # The fairness lane's credit across passes: each admitted request adds
-        # the share; at 1 the oldest request past the age budget goes first, and
-        # its admission pays 1. The share then holds when a pass admits one
-        # request (the share of one pass's order gives position 0 to the cluster
-        # lane at shares up to 0.5). Rank-invariant: it counts rids leaving the
-        # queue, and the lead uses the order's clock.
+        # The fairness lane's credit across passes: each request admitted from a
+        # pass peek ordered adds the share; at 1 the oldest request past the age
+        # budget goes first, and its admission pays 1. The share then holds when
+        # a pass admits one request (the share of one pass's order gives
+        # position 0 to the cluster lane at shares up to 0.5). The scheduler
+        # reports admissions (note_admitted), identical on every rank; aborts and
+        # passes peek did not order add nothing.
         self.peek_fairness_credit = 0.0
-        self._peek_candidates: Set[str] = set()
-        self._peek_led: Optional[str] = None
+        self._peek_ordered = False
+        self._peek_led: Optional[Req] = None
         self.peek_rank_invariant = peek_rank_invariant
         self._peek_logged_fallback = False
 
@@ -371,6 +372,8 @@ class SchedulePolicy:
     ) -> List[Req]:
         """The waiting requests in the order the policy admits them."""
         waiting_queue = list(waiting)
+        self._peek_ordered = False
+        self._peek_led = None
         # peek-lpm syncs its tree every pass, but the co-walk runs only when
         # this pass will use its order: the cutoff is checked first, so an
         # oversized queue falls back to FCFS without paying for the walk.
@@ -1060,15 +1063,6 @@ class SchedulePolicy:
         else:
             arrival = [r.time_stats.wait_queue_entry_time for r in waiting_queue]
             now = time.perf_counter()
-        # Last pass's candidates that left the queue were admitted (or aborted).
-        in_queue = {r.rid for r in waiting_queue}
-        left = self._peek_candidates - in_queue
-        credit = self.peek_fairness_credit + self.peek_fairness_share * len(left)
-        if self._peek_led in left:
-            credit -= 1.0
-        self.peek_fairness_credit = min(max(credit, 0.0), 1.0)
-        self._peek_candidates = in_queue
-        self._peek_led = None
         lead = self.peek_fairness_credit >= 1.0
         out = self.pending_tree.cluster_order(
             waiting_queue,
@@ -1102,10 +1096,29 @@ class SchedulePolicy:
             return
         order, share = out
         self.peek_fairness_share = share
-        # An empty queue gives an empty order; the credit stays due.
-        if lead and order and now - arrival[order[0]] >= PEEK_AGE_BUDGET_S:
-            self._peek_led = waiting_queue[order[0]].rid
+        self._peek_ordered = True
+        # An empty queue gives an empty order; the credit stays due. Aged as
+        # peek-kv judges it: an unset (0) or NaN arrival is never aged.
+        if lead and order:
+            a = arrival[order[0]]
+            if a == a and a != 0.0 and now - a >= PEEK_AGE_BUDGET_S:
+                self._peek_led = waiting_queue[order[0]]
         waiting_queue[:] = [waiting_queue[i] for i in order]
+
+    def note_admitted(self, admitted: List[Req]) -> None:
+        """Requests the scheduler admitted from the queue calc_priority ordered.
+
+        Only for a pass peek's cluster order ranked; the list is the same on
+        every rank, so the credit is too."""
+        if not self._peek_ordered or not admitted:
+            return
+        self._peek_ordered = False
+        credit = self.peek_fairness_credit + self.peek_fairness_share * len(admitted)
+        led = self._peek_led
+        if led is not None and any(r is led for r in admitted):
+            credit -= 1.0
+        self._peek_led = None
+        self.peek_fairness_credit = min(max(credit, 0.0), 1.0)
 
     @staticmethod
     def _sort_by_longest_prefix(
