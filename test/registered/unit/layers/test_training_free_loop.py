@@ -11,7 +11,6 @@ import torch
 from torch import nn
 
 from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
-from sglang.srt.eplb.expert_distribution import set_global_expert_distribution_recorder
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.access import from_pp
@@ -40,7 +39,6 @@ from sglang.srt.layers.utils.training_free_loop import (
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.common import Withable
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -84,16 +82,13 @@ class ToyLayer(nn.Module):
     The layer's "K/V" is its input x, kept in forward_batch.kv_cache[idx]. A
     paged layer attends to what the cache holds after its write, as fa3 and
     the decode kernels do; otherwise it uses the fresh x, like a ragged prefill
-    kernel. With a recorder, every call logs the recorder's current layer.
-    With owed, the output owes a sum the next boundary completes, as under
+    kernel. With owed, the output owes a sum the next boundary completes, as under
     tensor parallelism, so the layer returns an OwedOutput handle."""
 
-    def __init__(
-        self, idx, log, in_place=False, paged=False, recorder=None, owed=False
-    ):
+    def __init__(self, idx, log, in_place=False, paged=False, owed=False):
         super().__init__()
         self.idx, self.log, self.in_place, self.paged = idx, log, in_place, paged
-        self.recorder, self.owed = recorder, owed
+        self.owed = owed
         self.weight = nn.Parameter(torch.tensor(1.0))
 
     def _stage(self, hidden_states, stream, update):
@@ -126,8 +121,6 @@ class ToyLayer(nn.Module):
 
     def forward(self, positions, hidden_states, forward_batch, capture_output=None):
         self.log.append(self.idx)
-        if self.recorder is not None:
-            self.recorder.recorded.append((self.idx, self.recorder.layer.value))
         stream = residual_batch.stream_of(forward_batch)
         if not self.in_place:
             return self._attend(hidden_states, stream, forward_batch)
@@ -158,9 +151,7 @@ def _layer_list(layers, *, loop, num_hidden_layers, start_layer, end_layer):
 
 class ToyModel(nn.Module):
     """A base model holding layers ``[start_layer, end_layer)`` of ``n`` (the
-    rest are PPMissingLayer), whose forward is the plain index loop; with
-    ``model_scope``, it opens an expert-recorder scope around each layer call,
-    like GptOssModel.forward. A rank that does not start the stack takes a
+    rest are PPMissingLayer), whose forward is the plain index loop. A rank that does not start the stack takes a
     to_pp handoff; one that does not end it returns one."""
 
     def __init__(
@@ -171,21 +162,18 @@ class ToyModel(nn.Module):
         end_layer=None,
         in_place=False,
         paged=False,
-        recorder=None,
-        model_scope=False,
         by_keyword=False,
         owed=False,
     ):
         super().__init__()
         end_layer = n if end_layer is None else end_layer
         self.n, self.start_layer, self.end_layer = n, start_layer, end_layer
-        self.recorder = recorder if model_scope else None
         self.by_keyword = by_keyword
         self.log = []
         self.layers = _layer_list(
             [
                 (
-                    ToyLayer(i, self.log, in_place, paged, recorder, owed)
+                    ToyLayer(i, self.log, in_place, paged, owed)
                     if start_layer <= i < end_layer
                     else PPMissingLayer()
                 )
@@ -221,11 +209,7 @@ class ToyModel(nn.Module):
                 hidden, residual, PLAIN_ADD
             )
         for i in range(self.start_layer, self.end_layer):
-            if self.recorder is None:
-                hidden_states = self._call(i, positions, hidden_states, forward_batch)
-                continue
-            with self.recorder.with_current_layer(i):
-                hidden_states = self._call(i, positions, hidden_states, forward_batch)
+            hidden_states = self._call(i, positions, hidden_states, forward_batch)
         if self.end_layer < self.n:
             return residual_batch.to_pp(hidden_states, forward_batch)
         out = residual_batch.snapshot(hidden_states, forward_batch)
@@ -618,51 +602,6 @@ class TestLoop(CustomTestCase):
                     )
 
 
-class _Recorder:
-    """The real recorder's layer scopes, on a Withable that refuses nesting
-    except through with_layer_call."""
-
-    def __init__(self):
-        self.layer = Withable()
-        self.recorded = []
-
-    def with_current_layer(self, layer_idx):
-        return self.layer.with_value(layer_idx)
-
-    def with_layer_call(self, layer_idx):
-        return self.layer.with_replaced_value(layer_idx)
-
-
-class TestExpertRecorderScope(CustomTestCase):
-    def test_every_call_counts_toward_its_physical_layer(self):
-        # Inside a window, each physical call runs in its own layer's scope,
-        # under the model's call-site scope or with none, and the outer scope
-        # comes back afterwards.
-        recorder = _Recorder()
-        set_global_expert_distribution_recorder(recorder)
-        self.addCleanup(set_global_expert_distribution_recorder, None)
-        positions, x = _inputs()
-        for loop_mode in ("block", "layer"):
-            for model_scope in (True, False):
-                with self.subTest(mode=loop_mode, model_scope=model_scope):
-                    recorder.recorded.clear()
-                    model = ToyModel(
-                        _config(mode=loop_mode),
-                        recorder=recorder,
-                        model_scope=model_scope,
-                    )
-                    model(positions, x.clone(), _batch())
-                    window_calls = [i for i in model.calls() if 2 <= i < 5]
-                    recorded = [
-                        (idx, layer)
-                        for idx, layer in recorder.recorded
-                        if model_scope or 2 <= idx < 5
-                    ]
-                    expected = model.calls() if model_scope else window_calls
-                    self.assertEqual(recorded, [(idx, idx) for idx in expected])
-                    self.assertIsNone(recorder.layer.value)
-
-
 class TestLayerList(CustomTestCase):
     def _layers(self, n=4, start_layer=0, end_layer=4):
         return [
@@ -931,6 +870,10 @@ class TestStartupValidation(CustomTestCase):
                 "--enable-mixed-chunk",
             ),
             (dict(enable_eplb=True), "--enable-eplb"),
+            (
+                dict(expert_distribution_recorder_mode="stat"),
+                "--expert-distribution-recorder-mode",
+            ),
             (dict(enable_torch_compile=True), "--enable-torch-compile"),
             (dict(model_impl="transformers"), "--model-impl transformers"),
             (dict(model_impl="mindspore"), "--model-impl mindspore"),

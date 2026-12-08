@@ -287,6 +287,10 @@ def validate_training_free_loop(server_args: Any) -> None:
                 cfg.enable_mixed_chunk and chunk is not None and chunk > 0,
             ),
             ("--enable-eplb", cfg.enable_eplb),
+            (
+                "--expert-distribution-recorder-mode",
+                cfg.expert_distribution_recorder_mode is not None,
+            ),
             ("--enable-torch-compile", cfg.enable_torch_compile),
             # Only the SGLang implementations build their stack with make_layers.
             (

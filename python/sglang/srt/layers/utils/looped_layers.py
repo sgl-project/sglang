@@ -318,21 +318,12 @@ class LoopedLayerList(torch.nn.ModuleList):
     def _pass_runner(
         self, window: LoopWindow, signature: _CallSignature, args: tuple, kwargs: dict
     ) -> RunPass:
-        from sglang.srt.eplb.expert_distribution import (
-            get_global_expert_distribution_recorder,
-        )
-
-        recorder = get_global_expert_distribution_recorder()
-
         def run_pass(hidden_states: torch.Tensor) -> torch.Tensor:
             for index in range(window.start, window.end):
                 call_args, call_kwargs = signature.with_hidden_states(
                     args, kwargs, hidden_states
                 )
-                # Every physical call counts toward its own layer, inside the
-                # scope the model opened for the window's call site.
-                with recorder.with_layer_call(index):
-                    hidden_states = self.physical(index)(*call_args, **call_kwargs)
+                hidden_states = self.physical(index)(*call_args, **call_kwargs)
                 # The output may be an owed handle the residual stream
                 # completes; a tuple means the layer returns more than that.
                 if isinstance(hidden_states, (tuple, list)):
