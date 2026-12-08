@@ -99,7 +99,7 @@ tests belong in `test/registered/unit/kernels/`.
 When moving an operator, update its callers, lazy `KernelSpec` targets and op
 ids, tests, benchmark imports, and tuning-data paths together. Preserve CI
 stage/runner registrations and test cases when splitting files. See the
-[kernel organization skill](../../../.claude/skills/kernel-organization/SKILL.md)
+[kernel organization skill](../../../.agents/skills/kernel-organization/SKILL.md)
 for the review checklist.
 
 ## Agent-generated kernel backends: `kda_kernels/` and `cake_kernels/`
