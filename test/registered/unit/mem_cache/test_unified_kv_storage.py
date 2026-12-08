@@ -426,17 +426,17 @@ class TestHostStack(CustomTestCase):
                 self.assertEqual(seen, set(storage.sub_pool_names()))
 
 
-def _table(rows: int) -> HybridReqToTokenPool:
-    """The request table's rows and slot columns, with two tracking slots per
-    request (the extra buffer, not lazy)."""
+def _table(rows: int, *, lazy: bool = False) -> HybridReqToTokenPool:
+    """The request table's rows and slot columns, with a pair of tracking slots
+    per request (the extra buffer): both taken at acquire, or one when lazy."""
     table = object.__new__(HybridReqToTokenPool)
     ReqToTokenPool.__init__(
         table, size=rows, row_width=8, device="cpu", enable_memory_saver=False
     )
     table.enable_mamba_extra_buffer = True
-    table.enable_mamba_extra_buffer_lazy = False
+    table.enable_mamba_extra_buffer_lazy = lazy
     table.mamba_ping_pong_track_buffer_size = 2
-    table.mamba_initial_tracking_slots = 2
+    table.mamba_initial_tracking_slots = 1 if lazy else 2
     table.req_index_to_mamba_index_mapping = torch.zeros(rows + 1, dtype=torch.int32)
     table.req_index_to_mamba_ping_pong_track_buffer_mapping = torch.zeros(
         (rows + 1, 2), dtype=torch.int64
@@ -475,6 +475,24 @@ class TestStateAcquire(CustomTestCase):
             self.assertIsNone(req.kv.req_pool_idx)
             self.assertIsNone(req.kv.mamba_pool_idx)
             self.assertIsNone(req.kv.mamba_ping_pong_track_buffer)
+
+    def test_held_slots_are_what_a_release_frees(self):
+        """Preemption credits a victim's held slots, so a lazy request counts the
+        second tracking slot it holds around a boundary."""
+        for second_tracking_slot in (False, True):
+            with self.subTest(second_tracking_slot=second_tracking_slot):
+                table, state = _table(rows=4, lazy=True), _state(slots=5)
+                req = SimpleNamespace(kv=ReqKvInfo())
+                (req.kv.req_pool_idx,) = acquire_rows(table, state, [req])
+                if second_tracking_slot:
+                    table.set_mamba_ping_pong_slot(req, 1, state.slots.alloc(1)[0])
+
+                held = state.held_request_slots(table, req)
+                free = state.slots.available_size()
+                state.release(table, req)
+
+                self.assertEqual(held, 2 + second_tracking_slot)
+                self.assertEqual(state.slots.available_size() - free, held)
 
     def test_a_request_keeps_the_state_slot_it_holds(self):
         """A radix hit arrives holding its state slot: acquire binds a row and

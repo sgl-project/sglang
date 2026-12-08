@@ -156,6 +156,8 @@ class IndexedReqList(ReqList):
         self._abort = abort
         self._req_of = req_of
         self._on_leave = on_leave
+        self._leave_observers: List[Callable[[List[Req]], None]] = []
+        self._on_join: Optional[Callable[[List[Req]], None]] = None
         # May still hold items whose request left: a leave only clears the
         # owner; the next iteration, index, join or reorder drops them in one
         # pass.
@@ -164,6 +166,15 @@ class IndexedReqList(ReqList):
 
     def set_on_leave(self, callback: Optional[Callable[[List[Req]], None]]) -> None:
         self._on_leave = callback
+
+    def add_on_leave(self, callback: Callable[[List[Req]], None]) -> None:
+        """Add a leave observer without replacing the owner's callback."""
+        self._leave_observers.append(callback)
+
+    def set_on_join(self, callback: Optional[Callable[[List[Req]], None]]) -> None:
+        """Call ``callback`` with the requests of every later join: the one
+        way a request comes into the list."""
+        self._on_join = callback
 
     def _compact(self) -> None:
         if self._num_left:
@@ -177,7 +188,10 @@ class IndexedReqList(ReqList):
         items = list(items)
         # Before the adopt: a request rejoining would keep its old item.
         self._compact()
-        self._adopt([self._req_of(item) for item in items])
+        reqs = [self._req_of(item) for item in items]
+        self._adopt(reqs)
+        if self._on_join is not None:
+            self._on_join(reqs)
         if at is None:
             self._items.extend(items)
         else:
@@ -195,9 +209,13 @@ class IndexedReqList(ReqList):
 
     def _leave(self, reqs: Iterable[Req]) -> None:
         """Drop the items of the given requests; ones not in are ignored."""
-        if self._on_leave is not None:
+        if self._on_leave is not None or self._leave_observers:
             reqs = list(reqs)
-            self._on_leave([req for req in reqs if req.owner_list is self])
+            leaving = [req for req in reqs if req.owner_list is self]
+            if self._on_leave is not None:
+                self._on_leave(leaving)
+            for observer in self._leave_observers:
+                observer(leaving)
         for req in reqs:
             if req.owner_list is self:
                 req.owner_list = None

@@ -5189,6 +5189,16 @@ class UnifiedRadixCache(BasePrefixCache):
 
         return 0, last_best_match_device_node_id
 
+    def load_back_unpredictable(self, req: Req) -> bool:
+        """Whether only `init_load_back` itself tells if ``req``'s load runs:
+        in buffer mode, on an external-linker hit, or when a host-only state
+        checkpoint's anchor may still have a load in flight."""
+        return (
+            self.buffer_pipeline is not None
+            or (self.linker is not None and self.linker.has_hit(req.rid))
+            or self._mamba_host_only_checkpoint()
+        )
+
     def load_back_is_cache_owned(self) -> bool:
         # Linker-loaded slots stay request-owned until the load succeeds.
         # Keep cache_protected_len unchanged so failed loads can be freed.
