@@ -621,6 +621,9 @@ std::tuple<at::Tensor, at::Tensor> topk_sigmoid_cpu(
       case 256:
         LAUNCH_TOPK_SIGMOID_KERNEL(256);
         break;
+      case 288:
+        LAUNCH_TOPK_SIGMOID_KERNEL(288);
+        break;
       case 384:
         LAUNCH_TOPK_SIGMOID_KERNEL(384);
         break;
@@ -689,6 +692,9 @@ std::tuple<at::Tensor, at::Tensor> topk_softmax_cpu(
         break;
       case 256:
         LAUNCH_TOPK_SOFTMAX_KERNEL(256);
+        break;
+      case 288:
+        LAUNCH_TOPK_SOFTMAX_KERNEL(288);
         break;
       case 384:
         LAUNCH_TOPK_SOFTMAX_KERNEL(384);
