@@ -28,8 +28,7 @@ export const GLMGlyphDeployment = () => {
           id: 'fp8',
           label: 'FP8',
           default: false,
-          disabled: values.hardware === 'xeon',
-          disabledReason: values.hardware === 'xeon' ? 'FP8 is not available on XEON' : ''
+          disabled: values.hardware === 'xeon'
         }
       ]
     },
