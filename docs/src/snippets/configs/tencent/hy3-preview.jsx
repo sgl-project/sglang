@@ -44,6 +44,7 @@ export const config = {
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
   dockerImages: { a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051" },
   runModes: ["python"],
+  showPlaygroundLink: false,
   github: { cookbookModel: model },
 
 

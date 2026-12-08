@@ -1,130 +1,9 @@
 ---
 title: Hy3 preview
 metatags:
-    description: "Deploy Tencent Hy3 preview BF16 (~276B / ~20B active MoE) with SGLang on NVIDIA GPUs or try the Ascend A3 recipe — hybrid thinking, native tool calling, 256K context, and built-in MTP speculative decoding."
+    description: "Deploy Tencent Hy3 preview BF16 (~276B / ~20B active MoE) on NVIDIA GPUs with SGLang — hybrid thinking, native tool calling, 256K context, and built-in MTP speculative decoding."
 modalities: [text]
 ---
-
-## Deployment
-
-<a id="3-model-deployment" />
-<a id="3-1-basic-configuration" />
-<a id="2-sglang-installation" />
-<a id="install" />
-
-<Accordion title="Install SGLang">
-
-<Tabs>
-
-<Tab title="NVIDIA and CPU">
-
-SGLang offers multiple installation methods. You can choose the most suitable installation method based on your hardware platform and requirements.
-
-Please refer to the [official SGLang installation guide](../../../docs/get-started/install) for installation instructions.
-
-**Docker Images by Hardware Platform:**
-
-<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
-  <thead>
-    <tr style={{borderBottom: "2px solid #d55816"}}>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Hardware Platform</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Docker Image</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>NVIDIA H200 / B200 / B300 / GB300</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`lmsysorg/sglang:latest`</td>
-    </tr>
-  </tbody>
-</table>
-
-`lmsysorg/sglang:latest` bundles the HYV3 model code, the `hunyuan` tool-call / reasoning parsers, and the MTP draft-module runtime.
-
-For SGLang CPU installation, please refer to the [CPU version installation guide](../../../docs/hardware-platforms/cpu_server#installation).
-
-</Tab>
-
-<Tab title="Ascend A3">
-
-Use a Linux Atlas 800I A3 server with an installed Ascend driver and firmware. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) for the CANN, TorchNPU, and SGLang component versions.
-
-For Docker, pull the image used by the Ascend Hy3 deployment tutorial:
-
-```bash
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
-```
-
-Set `MODEL_PATH` to the model directory on the host and open a container shell. The command exposes all 16 logical devices, mounts the driver and model directory, and allocates 64 GiB of shared memory:
-
-```bash
-MODEL_PATH="/path/to/Hy3-preview"
-
-docker run --rm -it --privileged --network host --shm-size=64g \
-  --device=/dev/davinci0 --device=/dev/davinci1 --device=/dev/davinci2 --device=/dev/davinci3 \
-  --device=/dev/davinci4 --device=/dev/davinci5 --device=/dev/davinci6 --device=/dev/davinci7 \
-  --device=/dev/davinci8 --device=/dev/davinci9 --device=/dev/davinci10 --device=/dev/davinci11 \
-  --device=/dev/davinci12 --device=/dev/davinci13 --device=/dev/davinci14 --device=/dev/davinci15 \
-  --device=/dev/davinci_manager --device=/dev/hisi_hdc \
-  -v /etc/ascend_install.info:/etc/ascend_install.info \
-  -v /usr/local/sbin:/usr/local/sbin \
-  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-  -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
-  -v /var/queue_schedule:/var/queue_schedule \
-  -v "$MODEL_PATH:$MODEL_PATH:ro" \
-  --entrypoint bash \
-  swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
-```
-
-Initialize the CANN and Ascend Transformer Boost environments inside the container, then run the **Python** output from the command panel:
-
-```bash
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/nnal/atb/set_env.sh
-npu-smi info
-```
-
-Adjust the installation paths to your environment. Confirm that all 16 logical devices are available before starting the server.
-
-</Tab>
-
-</Tabs>
-
-</Accordion>
-
-Pick your hardware and options to generate the launch command.
-
-import { Deployment } from "/src/snippets/_deployment.jsx";
-import { config as previewConfig } from "/src/snippets/configs/tencent/hy3-preview.jsx";
-
-<Deployment config={previewConfig} />
-
-<div style={{fontSize: "0.85em", lineHeight: "1.55", color: "#6b7280", margin: "0.5rem 0 1rem 0"}}>
-  <p style={{margin: "0 0 0.3rem 0"}}><strong>Panel controls</strong> (top of the command box):</p>
-  <ul style={{margin: 0, paddingLeft: "1.25rem"}}>
-    <li style={{marginBottom: "0.2rem"}}><strong>Python</strong> — run the generated command in a prepared environment. For A3, use the container from <a href="#install">Install SGLang → Ascend A3</a>.</li>
-    <li style={{marginBottom: "0.2rem"}}><strong>⧉ Copy</strong> — copies the current command (with whichever framing is active) to your clipboard.</li>
-    <li style={{marginBottom: "0.2rem"}}><strong>$ cURL</strong> — a sample request against <code>localhost:30000</code> to confirm the server is up.</li>
-    <li style={{marginBottom: "0.2rem"}}><strong>⚙ Env</strong> — edits placeholder values for the current command panel, including the model path, bind address, port, and cURL endpoint. Use <strong>Env</strong> in each panel you work with. Values persist in browser storage for future visits.</li>
-    <li><strong>Verified / Not Verified</strong> badge — shows whether the <code>(hw, variant, quant, strategy, nodes)</code> combination has completed verification on real hardware.</li>
-  </ul>
-</div>
-
-### Ascend setup
-
-Download the complete [Hy3 preview BF16 checkpoint](https://huggingface.co/tencent/Hy3-preview) to a local directory. This example uses one Atlas 800I A3 server with 16 logical devices. Runtime validation for the preview checkpoint is pending.
-
-
-
-In the deployment panel, open **Env** and set **MODEL_PATH** to the mounted directory. Run the generated **Python** command inside the container, then send the **cURL** request once the server is ready.
-
-## Playground
-
-The Playground shows the command for your current Deployment selection.
-
-import { Playground } from "/src/snippets/_playground.jsx";
-
-<Playground config={previewConfig} />
 
 ## 1. Model Introduction
 
@@ -170,9 +49,96 @@ Hy3 preview is Tencent's preview of its third-generation flagship MoE language m
 
 **License:** TODO — verify on HuggingFace model card.
 
-## 2. Configuration Tips
+## 2. SGLang Installation
 
-<a id="3-2-configuration-tips" />
+SGLang offers multiple installation methods. You can choose the most suitable installation method based on your hardware platform and requirements.
+
+Please refer to the [official SGLang installation guide](../../../docs/get-started/install) for installation instructions.
+
+**Docker Images by Hardware Platform:**
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Hardware Platform</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Docker Image</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>NVIDIA H200 / B200 / B300 / GB300</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`lmsysorg/sglang:latest`</td>
+    </tr>
+  </tbody>
+</table>
+
+`lmsysorg/sglang:latest` bundles the HYV3 model code, the `hunyuan` tool-call / reasoning parsers, and the MTP draft-module runtime.
+
+For SGLang CPU installation, please refer to the [CPU version installation guide](../../../docs/hardware-platforms/cpu_server#installation).
+
+## 3. Model Deployment
+
+This section provides deployment configurations optimized for different hardware platforms and use cases.
+
+### 3.1 Basic Configuration
+
+**Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, quantization, and feature capabilities.
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config as previewConfig } from "/src/snippets/configs/tencent/hy3-preview.jsx";
+
+<Deployment config={previewConfig} />
+
+<a id="ascend-setup" />
+
+<Accordion title="Ascend A3 setup">
+
+Use a Linux Atlas 800I A3 server with an installed Ascend driver and firmware. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) for the CANN, TorchNPU, and SGLang component versions.
+
+For Docker, pull the image used by the Ascend Hy3 deployment tutorial:
+
+```bash
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
+```
+
+Set `MODEL_PATH` to the model directory on the host and open a container shell. The command exposes all 16 logical devices, mounts the driver and model directory, and allocates 64 GiB of shared memory:
+
+```bash
+MODEL_PATH="/path/to/Hy3-preview"
+
+docker run --rm -it --privileged --network host --shm-size=64g \
+  --device=/dev/davinci0 --device=/dev/davinci1 --device=/dev/davinci2 --device=/dev/davinci3 \
+  --device=/dev/davinci4 --device=/dev/davinci5 --device=/dev/davinci6 --device=/dev/davinci7 \
+  --device=/dev/davinci8 --device=/dev/davinci9 --device=/dev/davinci10 --device=/dev/davinci11 \
+  --device=/dev/davinci12 --device=/dev/davinci13 --device=/dev/davinci14 --device=/dev/davinci15 \
+  --device=/dev/davinci_manager --device=/dev/hisi_hdc \
+  -v /etc/ascend_install.info:/etc/ascend_install.info \
+  -v /usr/local/sbin:/usr/local/sbin \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+  -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+  -v /var/queue_schedule:/var/queue_schedule \
+  -v "$MODEL_PATH:$MODEL_PATH:ro" \
+  --entrypoint bash \
+  swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
+```
+
+Initialize the CANN and Ascend Transformer Boost environments inside the container, then run the **Python** output from the command panel:
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+npu-smi info
+```
+
+Adjust the installation paths to your environment. Confirm that all 16 logical devices are available before starting the server.
+
+Download the complete [Hy3 preview BF16 checkpoint](https://huggingface.co/tencent/Hy3-preview) to a local directory. This example uses one Atlas 800I A3 server with 16 logical devices. Runtime validation for the preview checkpoint is pending.
+
+In the deployment panel, open **Env** and set **MODEL_PATH** to the mounted directory. Run the generated **Python** command inside the container, then send the **cURL** request once the server is ready.
+
+</Accordion>
+
+### 3.2 Configuration Tips
 
 **Key Parameters:**
 
@@ -247,17 +213,13 @@ sglang serve \
   --mem-fraction-static 0.85
 ```
 
-Select **Enabled** under **Speculative Decoding (MTP)** for NVIDIA hardware in the deployment panel to add these flags automatically. Tune `num-steps` / `num-draft-tokens` based on acceptance rate in your workload.
+Toggle the "Speculative Decoding (MTP)" option in the generator above to add these flags automatically. Tune `num-steps` / `num-draft-tokens` based on acceptance rate in your workload.
 
 **Xeon CPU service configuration:** Please refer to the `Notes` part in the serving engine launching section in [the SGLang CPU server document](../../../docs/hardware-platforms/cpu_server#launch-of-the-serving-engine) to better understand how to configure the arguments, especially for TP (tensor parallel) and NUMA binding settings.
 
-## 3. Advanced Usage
+## 4. Model Invocation
 
-<a id="4-model-invocation" />
-
-### Basic Usage
-
-<a id="4-1-basic-usage" />
+### 4.1 Basic Usage
 
 For basic API usage and request examples, please refer to:
 
@@ -323,11 +285,9 @@ Content:   The Los Angeles Dodgers won the 2020 World Series. They defeated the 
 
 When `reasoning_effort` is not set, the server defaults to instant mode (no thinking, `reasoning_content=None`). To opt into thinking, pass `reasoning_effort="high" / "medium" / "low"` on the request — see the Hybrid Thinking section below.
 
-<a id="4-2-advanced-usage" />
+### 4.2 Advanced Usage
 
-### 3.1 Reasoning (Hybrid Thinking)
-
-<a id="4-2-1-reasoning-parser-hybrid-thinking" />
+#### 4.2.1 Reasoning Parser (Hybrid Thinking)
 
 Hy3-preview is a hybrid-thinking model. Control the thinking budget via the OpenAI-standard `reasoning_effort`:
 
@@ -419,9 +379,7 @@ print("Content:", response.choices[0].message.content)
 Content: Relativity is Einstein's theory that space, time, mass, and gravity are interconnected and relative, not fixed, fundamentally changing our understanding of the universe.
 ```
 
-### 3.2 Tool Calling
-
-<a id="4-2-2-tool-calling" />
+#### 4.2.2 Tool Calling
 
 Hy3-preview supports streaming OpenAI-compatible tool calls. Enable both parsers together — the reasoning parser strips thinking tokens before the tool-call parser runs:
 
@@ -522,13 +480,9 @@ I'll check the current weather in Beijing for you using Fahrenheit.
 Tool[0] get_weather({"city": "Beijing", "unit": "fahrenheit"})
 ```
 
-## 4. Benchmark
+## 5. Benchmark
 
-<a id="5-benchmark" />
-
-### Accuracy Benchmark
-
-<a id="5-1-accuracy-benchmark" />
+### 5.1 Accuracy Benchmark
 
 **Test Environment:**
 
@@ -538,9 +492,7 @@ Tool[0] get_weather({"city": "Beijing", "unit": "fahrenheit"})
 - Tensor Parallelism: 8
 - SGLang version: latest `main`
 
-#### GSM8K
-
-<a id="511-gsm8k" />
+#### 5.1.1 GSM8K
 
 - Benchmark Method: GSM8K on 200 questions using sgl-eval
 - Benchmark Command:
@@ -560,9 +512,7 @@ The command above uses sgl-eval. Historical scores from other harnesses are not 
 TODO — replace with real GSM8K accuracy after benchmark run on Hy3-preview (BF16).
 ```
 
-#### MMLU
-
-<a id="512-mmlu" />
+#### 5.1.2 MMLU
 
 - Benchmark Method: zero-shot Chat API evaluation via sgl-eval, all 57 subjects
 - Benchmark Command:
@@ -579,9 +529,7 @@ sgl-eval run mmlu \
 TODO — replace with real MMLU accuracy after benchmark run on Hy3-preview (BF16).
 ```
 
-#### Tool-Call Accuracy (MiniMax-Provider-Verifier)
-
-<a id="513-tool-call-accuracy-minimax-provider-verifier" />
+#### 5.1.3 Tool-Call Accuracy (MiniMax-Provider-Verifier)
 
 - Benchmark Tool: [MiniMax-Provider-Verifier](https://github.com/MiniMax-AI/MiniMax-Provider-Verifier)
 - Metric: function-call schema validity, argument match, and end-to-end response correctness
@@ -591,13 +539,9 @@ TODO — replace with real MMLU accuracy after benchmark run on Hy3-preview (BF1
 TODO — replace with real tool-call accuracy after benchmark run on Hy3-preview (BF16).
 ```
 
-### Speed Benchmark
+### 5.2 Speed Benchmark
 
-<a id="5-2-speed-benchmark" />
-
-#### Low Concurrency
-
-<a id="521-low-concurrency" />
+#### 5.2.1 Low Concurrency
 
 - Benchmark Command:
 
@@ -618,9 +562,7 @@ python3 -m sglang.benchmark.serving \
 TODO — replace with real low-concurrency output on Hy3-preview (BF16).
 ```
 
-#### High Concurrency
-
-<a id="522-high-concurrency" />
+#### 5.2.2 High Concurrency
 
 - Benchmark Command:
 
