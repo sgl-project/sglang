@@ -60,7 +60,6 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
-    is_fp8_fnuz,
     saturate_to_fp8_range,
 )
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
@@ -103,6 +102,7 @@ from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.async_probe import (
     maybe_detect_oob,
 )
+from sglang.srt.utils.device import get_device_sm
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -126,10 +126,23 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
+
+
+# The fused FP8 prefix-valid commit kernel (set_kv_buffer_prefix_valid_tiled_fp8)
+# compiles fp8e4nv in Triton, which only lowers on SM89+ (Ada/Hopper). sm_86
+# (Ampere, e.g. RTX 3090) cannot build it and must fall back to the eager
+# quantization path below instead of crashing. ROCm's fp8 types are unaffected,
+# so gate by HIP first and apply the SM89+ threshold only on CUDA. Evaluated
+# lazily (at first dispatch, not at import) so we never initialize CUDA at
+# import time and poison fork() startup (see get_device_sm's comment).
+@lru_cache(maxsize=1)
+def _fp8_fused_prefix_valid_supported() -> bool:
+    return _is_hip or get_device_sm() >= 89
+
+
 _cpu_has_amx_support = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
-_is_fp8_fnuz = is_fp8_fnuz()
 # `SGLANG_AITER_KV_CACHE_LAYOUT` is only meaningful on the ROCm AITER backend
 # (HIP + --enable-aiter / SGLANG_USE_AITER=1). On any other platform / backend
 # the SHUFFLE 5D pool layout has no consumer kernels, so the env var is
@@ -2419,6 +2432,7 @@ def _set_mha_kv_buffer_prefix_valid(
         and pool.dtype == fp8_dtype
         and fused_k_scale is not None
         and fused_v_scale is not None
+        and _fp8_fused_prefix_valid_supported()
     ):
         _set_kv_buffer_prefix_valid_impl_fp8(
             cache_k,
@@ -5507,6 +5521,9 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         tgt_loc_flat = tgt_loc.view(-1).long()
         src_loc_flat = src_loc.view(-1).long()
         for kv_cache in self.kv_buffer:
+            # Layers that read another layer's latent rows hold 0-row placeholders.
+            if kv_cache.shape[0] == 0:
+                continue
             kv_cache[tgt_loc_flat] = kv_cache[src_loc_flat]
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
@@ -5751,6 +5768,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         tail_extra_slots: int = 0,
         max_running_requests: Optional[int] = None,
         skip_topk_layers: Optional[List[bool]] = None,
+        skip_kv_layers: Optional[List[bool]] = None,
         dcp_replicated: bool = False,
         kv_scale_ue8m0: bool = False,
         fp8_cast_on_write: bool = False,
@@ -5759,6 +5777,11 @@ class DSATokenToKVPool(MLATokenToKVPool):
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
         )
+        # Set before super().__init__, which allocates the latent buffers.
+        self.skip_kv_layers = (
+            list(skip_kv_layers) if skip_kv_layers is not None else [False] * layer_num
+        )
+        assert len(self.skip_kv_layers) == layer_num
 
         super().__init__(
             size,
@@ -5857,6 +5880,28 @@ class DSATokenToKVPool(MLATokenToKVPool):
             max_running_requests=max_running_requests,
         )
         self._finalize_allocation_log(size)
+
+    def _create_buffers(self):
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            with (
+                torch.cuda.use_mem_pool(self.custom_mem_pool)
+                if self.custom_mem_pool
+                else nullcontext()
+            ):
+                # KV-sharing consumers read their provider's latent rows, so they
+                # get a 0-row placeholder that keeps kv_buffer index-aligned by layer.
+                self.kv_buffer = [
+                    torch.zeros(
+                        (
+                            0 if skip else self.layer_buffer_rows(i),
+                            1,
+                            self.kv_cache_dim,
+                        ),
+                        dtype=self.store_dtype,
+                        device=self.device,
+                    )
+                    for i, skip in enumerate(self.skip_kv_layers)
+                ]
 
     def _create_index_key_cache(self) -> IndexKeyCache:
         if self.index_k_fp4:
