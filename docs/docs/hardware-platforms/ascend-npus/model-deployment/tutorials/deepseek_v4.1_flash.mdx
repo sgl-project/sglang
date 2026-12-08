@@ -827,8 +827,6 @@ Run the Router on a host that can reach both workers. Replace `<PREFILL_IP>` and
 ```bash
 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
 unset ALL_PROXY all_proxy
-export NO_PROXY=127.0.0.1,localhost
-export no_proxy=127.0.0.1,localhost
 
 sgl-router \
     --model-id dsv41 \
