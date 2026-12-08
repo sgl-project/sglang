@@ -305,6 +305,40 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
     if bs == 0:
         return
     launch_kwargs = {} if seq_lens.device.type == "npu" else {"num_warps": 1}
+    clamped_pad = max(0, min(int(num_padding or 0), bs))
+    try:
+        _triton_ver = tuple(int(x) for x in triton.__version__.split(".")[:2])
+    except Exception:
+        _triton_ver = (3, 6)
+    if _triton_ver < (3, 3):
+        grid = (bs, triton.cdiv(max_pages, 128))
+        for step, buf in enumerate(buffers):
+            _qsa_graph_row_metadata_kernel[grid](
+                buf[0],
+                buf[1],
+                buf[2],
+                buf[3],
+                buf[4],
+                buf[5],
+                buf[6],
+                buf[7],
+                req_to_token,
+                row_stride,
+                max_pages,
+                RATIO=ratio,
+                FULL_PAGE=full_page,
+                PAGE_BLOCK=128,
+                seq_lens_ptr=seq_lens,
+                req_pool_ptr=req_pool_indices,
+                row_prefix_lens_ptr=buf[8],
+                bs=bs,
+                num_padding=clamped_pad,
+                extend_len=0,
+                seq_offset=step + 1,
+                MODE=0,
+                **launch_kwargs,
+            )
+        return
     _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](
         buffers,
         seq_lens,
