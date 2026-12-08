@@ -744,6 +744,8 @@ class MiniMaxM3MoE(nn.Module):
             torch.cuda.current_stream().wait_stream(self.alt_stream)
         return output + shared if shared is not None else output
 
+    _fused_routing_logged = False
+
     def _route_and_stage_mega_moe(
         self,
         hidden_states: torch.Tensor,
@@ -823,6 +825,14 @@ class MiniMaxM3MoE(nn.Module):
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=buf.topk_idx[: hidden_states.shape[0]]
         )
+        if not MiniMaxM3MoE._fused_routing_logged:
+            MiniMaxM3MoE._fused_routing_logged = True
+            logger.info(
+                "MiniMax-M3 MegaMoE routes and stages its inputs in one launch "
+                "(first: layer %s, %d rows)",
+                self.layer_id,
+                hidden_states.shape[0],
+            )
         return True
 
     def _forward_trtllm_decode(
