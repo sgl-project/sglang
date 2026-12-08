@@ -2,6 +2,7 @@
 title: Mistral Small 4
 metatags:
     description: "Deploy Mistral Small 4 with SGLang - unified hybrid model combining instruct, reasoning, and agentic capabilities with multimodal support."
+modalities: [text]
 ---
 
 import { MistralSmall4Deployment } from '/src/snippets/autoregressive/mistral-small-4-deployment.jsx';

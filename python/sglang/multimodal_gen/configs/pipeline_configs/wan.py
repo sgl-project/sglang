@@ -175,7 +175,8 @@ class WanT2V480PConfig(PipelineConfig):
     precision: str = "bf16"
     vae_precision: str = "fp32"
     vae_decode_precision: str = "bf16"
-    text_encoder_precisions: tuple[str, ...] = field(default_factory=lambda: ("fp32",))
+    # The reference Wan code runs UMT5 in bf16, even where a checkpoint stores fp32.
+    text_encoder_precisions: tuple[str, ...] = field(default_factory=lambda: ("bf16",))
 
     def __post_init__(self):
         self.vae_config.load_encoder = False
@@ -358,6 +359,7 @@ class Wan2_2_T2V_A14B_Config(WanT2V480PConfig):
     vae_decode_precision: str = "fp32"
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         self.dit_config.boundary_ratio = self.boundary_ratio
         self.dit_config.torch_compile_mode = "default"
 
@@ -533,7 +535,6 @@ class Wan2_2_S2V_14B_Config(WanT2V480PConfig, WanI2VCommonConfig):
     text_encoder_configs: tuple[EncoderConfig, ...] = field(
         default_factory=lambda: (_make_wan_s2v_text_encoder_config(),)
     )
-    text_encoder_precisions: tuple[str, ...] = field(default_factory=lambda: ("bf16",))
     preprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (_wan_whitespace_clean,)
     )
@@ -624,19 +625,6 @@ class Wan2_2_S2V_14B_Config(WanT2V480PConfig, WanI2VCommonConfig):
         self.vae_config.use_feature_cache = True
         self.vae_config.use_parallel_encode = False
         self.vae_config.use_parallel_decode = True
-
-
-# =============================================
-# ============= Causal Self-Forcing =============
-# =============================================
-@dataclass
-class SelfForcingWanT2V480PConfig(WanT2V480PConfig):
-    is_causal: bool = True
-    flow_shift: float | None = 5.0
-    dmd_denoising_steps: list[int] | None = field(
-        default_factory=lambda: [1000, 750, 500, 250]
-    )
-    warp_denoising_step: bool = True
 
 
 def _is_wan_animate_2_path(p: str) -> bool:
