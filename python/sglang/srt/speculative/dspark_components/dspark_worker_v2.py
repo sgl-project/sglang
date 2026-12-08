@@ -7,6 +7,7 @@ import torch
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
 )
+from sglang.kernels.ops.speculative.dspark.dspark_accept import prewarm_top_p_accept
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
@@ -112,7 +113,10 @@ from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
-    from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.model_executor.model_runner import (
+        ModelRunner,
+        SamplingPrewarmResult,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -727,6 +731,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+
+    def prewarm_sampling(self) -> "SamplingPrewarmResult":
+        # The startup warmup requests are greedy and never reach the sampling accept.
+        if self._hosts_draft and is_cuda():
+            prewarm_top_p_accept()
+        return super().prewarm_sampling()
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:

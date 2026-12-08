@@ -31,6 +31,12 @@ def _jit_module() -> Module:
     )
 
 
+def prewarm_top_p_probs() -> None:
+    """Build or load the kernel module now. Without this the first call does it, and
+    with an empty JIT cache that call waits for the compile."""
+    _jit_module()
+
+
 # The chain's scratch memory per (device, rows, vocab). One buffer serves every call:
 # the kernels of a call run in order on the caller's stream and nothing outlives them.
 _WORKSPACES: dict[tuple[torch.device, int, int], torch.Tensor] = {}
