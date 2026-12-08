@@ -2877,10 +2877,11 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             documentation="External-store KV tokens successfully restored by load "
             "mode: layer_wise counts tokens after all ranks confirm loading "
             "succeeded; prefetch counts tokens successfully published into "
-            "the cache. Cancelled and failed loads are excluded.",
+            "the cache; owned counts tokens landed in their request's slots. "
+            "Cancelled and failed loads are excluded.",
             labelnames=list(labels.keys()) + ["mode"],
         )
-        for mode in ("layer_wise", "prefetch"):
+        for mode in ("layer_wise", "prefetch", "owned"):
             self.linker_load_tokens.labels(**labels, mode=mode)
         self.linker_offload_tokens = Counter(
             name="sglang:linker_offload_tokens_total",
