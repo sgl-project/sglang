@@ -619,40 +619,61 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             )
             del gateup_output
         else:
-            from sglang.kernels.ops.quantization.fp8_kernel import (
-                sglang_per_token_group_quant_fp8,
-            )
-
-            if not _is_musa:
-                down_input = torch.empty(
-                    (all_tokens, N // 2),
-                    device=gateup_output.device,
-                    dtype=torch.bfloat16,
+            if (
+                _is_cuda
+                and not _is_hip
+                and not _is_musa
+                and all_tokens > 0
+                and gateup_output.dtype in (torch.bfloat16, torch.float16)
+                and self.swiglu_limit is None
+                and scale_block_size in (16, 32, 64, 128, 256)
+            ):
+                down_input_fp8, down_input_scale = per_token_group_quant(
+                    gateup_output.view(-1, N),
+                    group_size=scale_block_size,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    fuse_silu_and_mul=True,
+                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    silu_and_mul_mode=(
+                        "dense" if scale_block_size == 128 else "legacy"
+                    ),
                 )
-                if self.swiglu_limit is not None:
-                    # Fuse the SwiGLU limit with the activation. The quantizing
-                    # sibling only supports a group size of 128.
-                    silu_and_mul_clamp(
-                        gateup_output.view(-1, N), down_input, self.swiglu_limit
-                    )
-                else:
-                    _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+                del gateup_output
             else:
-                if self.swiglu_limit is not None:
-                    gateup_output = _apply_swiglu_limit(
-                        gateup_output, swiglu_limit=self.swiglu_limit
-                    )
-                down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
-            del gateup_output
+                from sglang.kernels.ops.quantization.fp8_kernel import (
+                    sglang_per_token_group_quant_fp8,
+                )
 
-            down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
-                down_input,
-                scale_block_size,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-            )
-            del down_input
+                if not _is_musa:
+                    down_input = torch.empty(
+                        (all_tokens, N // 2),
+                        device=gateup_output.device,
+                        dtype=torch.bfloat16,
+                    )
+                    if self.swiglu_limit is not None:
+                        # Fuse the SwiGLU limit with the activation. The quantizing
+                        # sibling only supports a group size of 128.
+                        silu_and_mul_clamp(
+                            gateup_output.view(-1, N), down_input, self.swiglu_limit
+                        )
+                    else:
+                        _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+                else:
+                    if self.swiglu_limit is not None:
+                        gateup_output = _apply_swiglu_limit(
+                            gateup_output, swiglu_limit=self.swiglu_limit
+                        )
+                    down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
+                del gateup_output
+
+                down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
+                    down_input,
+                    scale_block_size,
+                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                )
+                del down_input
         if trace_deepep_v2_contig:
             torch.cuda.synchronize()
             logger.warning("DeepEP v2 expanded contig activation returned")
