@@ -52,6 +52,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.attention.graph_variants import (
     AttentionGraphVariants,
+    KpoolSplitTopkGraphVariants,
     create_attention_graph_variants,
     create_dsv41_candidate_graph_variants,
 )
@@ -416,6 +417,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.attention_graph_variants = megakernel_tensor_graph_variants(
             self.model_runner.model, self.attention_graph_variants
         )
+        if isinstance(self.attention_graph_variants, KpoolSplitTopkGraphVariants):
+            self.attention_variant_sizes = (
+                self.attention_graph_variants.capture_batch_sizes
+            )
 
         if (
             self.dllm_attention is not None
