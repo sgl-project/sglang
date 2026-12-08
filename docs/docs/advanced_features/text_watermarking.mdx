@@ -347,9 +347,11 @@ A detector written from scratch instead of reusing this package must implement t
 | Token-oracle sampling backend | Rejected | Startup validation fails closed because oracle-selected tokens bypass the watermark selector. |
 | Beam search | Rejected | Request validation rejects watermarked beam-search requests. |
 | Diffusion LLM | Rejected | Startup validation fails closed. |
-| PD disaggregation | Rejected | Startup validation fails closed because watermark state is not transferred between workers. |
+| PD disaggregation | Supported with PP1 | Configure both workers with the same watermark algorithm and settings. Decode validates the policy and restores the watermark state before sampling the next token. |
 | Embedded Rust API server | Rejected | Startup validation fails closed. |
 | Non-CUDA devices | Rejected | Startup validation fails closed. |
+
+For a rolling PD upgrade, update all decode workers before enabling watermarking on prefill. When rolling back, disable watermarking on prefill before downgrading any decode workers. Older decoders ignore the watermark header.
 
 In speculative decoding, verification clones the target logits before forcing, so target-model log-probability computation still sees the pre-watermark distribution. Each draft node gets its own context, rebuilt from its ancestors in the verify tree. Repeated-context admission is conservative across the whole tree: once a context hash appears in an earlier row, later rows with the same hash are not forced, even on sibling branches. This keeps duplicate entries out of the history, but reconvergent wide trees may carry less signal.
 

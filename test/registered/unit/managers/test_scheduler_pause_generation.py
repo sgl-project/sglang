@@ -813,6 +813,20 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertEqual(frees, [("run", True)])
         self.assertEqual(scheduler.decode_offload_manager.ongoing_offload, {})
 
+    def test_pd_watermark_retract_drains_pending_commit(self):
+        scheduler = self._new_scheduler()
+        get_context().override("test", disaggregation_mode="decode")
+        req, frees = self._decode_req_with_pending_offload(scheduler)
+        scheduler.pd_watermark = MagicMock()
+        req.pd_watermark_history = []
+        req.inflight_steps = 1
+        self._retract_by_kv_full(scheduler, req)
+        self.assertEqual(frees, [])
+
+        req.inflight_steps = 0
+        self._retract_by_kv_full(scheduler, req)
+        self.assertEqual(frees, [("run", True)])
+
     def test_kv_full_retract_completes_offload_before_free(self):
         """A KV-full retract that aborts the last decode request must not free KV an
         offload copy is still reading."""

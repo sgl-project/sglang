@@ -47,6 +47,7 @@ class RequestRetirer:
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
     ):
+        self.save_watermark_for_retraction: Optional[Callable[[Req], None]] = None
         self.tree_cache = tree_cache
         self.beam_coordinator = beam_coordinator
         self.hisparse_coordinator = hisparse_coordinator
@@ -118,6 +119,9 @@ class RequestRetirer:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
+
+        if self.save_watermark_for_retraction is not None and req.kv.holds_kv:
+            self.save_watermark_for_retraction(req)
 
         # PD decode backs the KV up to host to restore it without recompute; a caller
         # that will rebootstrap passes offload_kv=False to skip the copy.

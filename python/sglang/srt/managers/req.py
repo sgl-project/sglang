@@ -27,6 +27,7 @@ from functools import cached_property
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 
@@ -594,6 +595,10 @@ class Req(ReqDllmMixin):
         self.is_retracted = False
         # Indicates if the req has ever been retracted.
         self.retracted_stain = False
+        # None for unmarked PD requests. Retraction preserves the committed
+        # context hashes separately from the KV slot released for reuse.
+        self.pd_watermark_history: Optional[list[int]] = None
+        self.pd_watermark_seeded = False
 
         self.weight_version_events: List[WeightVersionEvent] = []
         self.prefill_weight_versions: Optional[WeightVersionSpans] = None
@@ -1635,6 +1640,7 @@ class Req(ReqDllmMixin):
                 "skip_special_tokens": sp.skip_special_tokens,
                 "spaces_between_special_tokens": sp.spaces_between_special_tokens,
                 "no_stop_trim": sp.no_stop_trim,
+                "watermark": msgspec.to_builtins(sp.watermark),
             },
             "return_logprob": False,
             "stream": False,

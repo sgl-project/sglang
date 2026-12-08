@@ -37,7 +37,7 @@ from sglang.srt.disaggregation.common.utils import (
     group_concurrent_contiguous,
 )
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
@@ -54,6 +54,7 @@ from sglang.srt.disaggregation.mooncake.wire.v1 import MooncakeExport
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
+    _apply_metadata_gate,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     get_qsa_pending_state_indices,
@@ -2981,6 +2982,17 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         buffers.set_buf(req)
         self.assertEqual(int(buffers.output_ids[0][0]), 101)
 
+    def test_first_token_override_with_watermark_header(self):
+        buffers = self._make_buffers()
+        req = self._make_req(None)
+        req.output_ids = []
+        header = (1, 2, 3, 1, 5)
+        buffers.watermark_handoff = Mock()
+        buffers.watermark_handoff.encode.return_value = header
+        buffers.set_buf(req, first_output_id=7)
+        self.assertEqual(buffers.output_ids[0, :6].tolist(), [7, *header])
+        buffers.watermark_handoff.encode.assert_called_once_with(req)
+
     def test_customized_info_capacity_override_and_overflow(self):
         with patch.dict(os.environ, SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES="8192"):
             buffers = self._make_buffers()
@@ -3114,13 +3126,13 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
                 )
 
-                queue._commit_transfer_to_req(
-                    DecodeRequest(
-                        req=req,
-                        kv_receiver=SimpleNamespace(clear=lambda: None),
-                        metadata_buffer_index=0,
-                    )
+                transfer = DecodeRequest(
+                    req=req, kv_receiver=Mock(), metadata_buffer_index=0
                 )
+                polls = [KVPoll.Success]
+                _apply_metadata_gate(polls, [transfer], buffers)
+                self.assertEqual(polls, [KVPoll.Success])
+                queue._commit_transfer_to_req(transfer)
 
                 self.assertEqual(req.output_ids, [101])
                 self.assertEqual(
@@ -3129,6 +3141,33 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     ),
                     ([[7, 8, 9]], expected),
                 )
+
+    def test_fake_health_transfer_ignores_stale_watermark_header(self):
+        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+        queue.metadata_buffers = MetadataBuffers(
+            size=1,
+            hidden_size=2,
+            hidden_states_dtype=torch.float32,
+            max_sampling_mask_tokens=1,
+        )
+        # No prefill writes this slot for a synthetic health request.
+        queue.metadata_buffers.output_ids[0, 1:6] = torch.tensor([1, 23, 45, 1, 67])
+        queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+        queue.scheduler = Mock(kv_checksum_computer=None)
+        req = Mock(
+            rid="health",
+            bootstrap_room=0,
+            bootstrap_host=FAKE_BOOTSTRAP_HOST,
+            vocab_size=10,
+            return_logprob=False,
+            return_sampling_mask=False,
+        )
+        transfer = DecodeRequest(req=req, kv_receiver=Mock(), metadata_buffer_index=0)
+        polls = [KVPoll.Success]
+        _apply_metadata_gate(polls, [transfer], queue.metadata_buffers)
+        self.assertEqual(polls, [KVPoll.Success])
+        queue._commit_transfer_to_req(transfer)
+        queue.scheduler.batch_result_processor.commit_handoff_token.assert_called_once()
 
     def test_rebootstrap_commit_keeps_emitted_output(self):
         """A PD rebootstrap with output keeps its output ids and their sampling-mask

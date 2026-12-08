@@ -1387,6 +1387,20 @@ class TestWatermarkServerArgs(CustomTestCase):
 
         self.assertEqual(sorted(runtime._ADAPTERS), sorted(WATERMARK_ALGORITHM_CHOICES))
 
+    def test_disaggregated_watermark_requires_pp1(self):
+        for role in ("prefill", "decode"):
+            args = dict(
+                model_path="dummy",
+                device="cuda",
+                enable_watermark=True,
+                disaggregation_mode=role,
+            )
+            validation_hook.check_watermark_server_args(ServerArgs(**args))
+            with self.assertRaisesRegex(ValueError, "requires --pp-size 1"):
+                validation_hook.check_watermark_server_args(
+                    ServerArgs(**args, pp_size=2)
+                )
+
 
 class TestMmEncoderDataParallelLogging(CustomTestCase):
     def test_logs_when_encoder_dp_has_no_parallelism(self):

@@ -160,6 +160,7 @@ class TestPdNgramPromptSeeding(CustomTestCase):
         scheduler = SimpleNamespace(
             spec_algorithm=spec_algorithm,
             draft_worker=draft_worker,
+            pd_watermark=None,
             chunked_req=None,
             future_map=None,
             ngram_embedding_manager=MagicMock(),

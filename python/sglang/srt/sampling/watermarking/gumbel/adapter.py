@@ -258,6 +258,24 @@ class GumbelEngine:
     def __init__(self, state: WatermarkState) -> None:
         self.state = state
 
+    def snapshot_history(self, req: Req) -> list[int]:
+        slot = req.kv.req_pool_idx
+        n = int(self.state.num_watermarked_contexts[slot].item())
+        return self.state.watermarked_context_hashes[slot, :n].tolist()
+
+    def restore_handoff(self, reqs: Sequence[Req]) -> None:
+        width = self.state.context_window
+        slots = torch.tensor(
+            [req.kv.req_pool_idx for req in reqs], device=self.state.token_ids.device
+        )
+        tails = [
+            (req.origin_input_ids[-width:] + req.output_ids[-width:])[-width:]
+            for req in reqs
+        ]
+        self.state.init_from_prompt(
+            slots, tails, [req.pd_watermark_history for req in reqs]
+        )
+
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[GumbelSample]:
         rows = forward_batch.sampling_info.watermark
         if rows is None:

@@ -101,6 +101,12 @@ class WatermarkPrefill(Protocol):
 class WatermarkEngine(Protocol):
     """Per-server device state, owned by the target ModelRunner (``model_runner.watermark``)."""
 
+    def snapshot_history(self, req: Req) -> list[int]:
+        """Committed history that decode cannot reconstruct from token IDs."""
+
+    def restore_handoff(self, reqs: Sequence[Req]) -> None:
+        """Initialize newly admitted decode slots before their first forward."""
+
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[SampleWatermark]:
         """The batch's sampling watermark, or None when it has no watermark rows."""
         ...

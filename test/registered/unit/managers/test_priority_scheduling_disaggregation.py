@@ -788,6 +788,7 @@ class TestDecodePreallocQueueRebootstrapPayload(unittest.TestCase):
             skip_special_tokens=True,
             spaces_between_special_tokens=True,
             no_stop_trim=False,
+            watermark=None,
         )
 
     def _new_req(self):
@@ -824,6 +825,17 @@ class TestDecodePreallocQueueRebootstrapPayload(unittest.TestCase):
         self.assertNotIn("pd_rebootstrap_prefill_url", payload)
         # Must be JSON-serializable (numpy scalars would raise here).
         json.dumps(payload)
+
+    def test_rebootstrap_preserves_watermark_override(self):
+        from sglang.srt.sampling.watermarking.config import WatermarkRequestConfig
+
+        req = self._new_req()
+        req.sampling_params.watermark = WatermarkRequestConfig(
+            key="123", context_window=2
+        )
+        payload = Req.build_rebootstrap_payload(req)
+        self.assertEqual(payload["sampling_params"]["watermark"]["key"], "123")
+        self.assertEqual(payload["sampling_params"]["watermark"]["context_window"], 2)
 
     def test_rebootstrap_lengths_match_prefill_input(self):
         """The decode KV preallocation and admission length must equal the

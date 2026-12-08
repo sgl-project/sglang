@@ -124,6 +124,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.sampling.watermarking.handoff import WatermarkHandoffError
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import async_d2h
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
@@ -2228,8 +2229,7 @@ class SchedulerDisaggregationPrefillMixin:
                         self.disagg_metadata_buffers.set_buf(req, first_output_id)
                     else:
                         self.disagg_metadata_buffers.set_buf(req)
-            except CustomizedInfoError as exc:
-                # customized_info may be unserializable or exceed the transfer buffer.
+            except (CustomizedInfoError, WatermarkHandoffError) as exc:
                 req.customized_info = None
                 prepare_abort(
                     req, str(exc), status_code=HTTPStatus.INTERNAL_SERVER_ERROR

@@ -176,6 +176,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.sampling.watermarking.handoff import WatermarkHandoff
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.network import NetworkAddress
@@ -487,6 +488,9 @@ class DecodeRequest:
     hicache_restore_lock: Optional[TreeLock] = None
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
+    # Cached after the local readiness check and before the existing TP vote.
+    handoff_token: Optional[int] = None
+    metadata_error: Optional[str] = None
 
 
 class _PendingPublish(msgspec.Struct, frozen=True):
@@ -3550,7 +3554,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 digest if self._kv_checksum_comparable(signature) else 0
             )
         (
-            output_id,
+            _,
             cached_tokens,
             output_token_logprobs_val,
             output_token_logprobs_idx,
@@ -3563,56 +3567,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             output_topk_index,
             output_hidden_states,
             output_dsa_topk_indices,
-            output_bootstrap_room,
+            _,
         ) = self.metadata_buffers.get_buf(idx)
-
-        # Validate bootstrap_room to detect context corruption
-        actual_room = output_bootstrap_room[0].item()
-        expected_room = (
-            decode_req.req.bootstrap_room
-            if decode_req.req.bootstrap_room is not None
-            else 0
-        )
-
-        if _is_fake_transfer(decode_req.req):
-            pass
-        elif actual_room == 0:
-            # Should never happen: _poll_with_metadata_gate already confirmed
-            # readiness on all TP ranks. Abort deterministically to avoid
-            # cross-rank queue divergence.
-            logger.error(
-                f"Metadata unexpectedly not ready after readiness gate: "
-                f"request {decode_req.req.rid}, bootstrap_room={expected_room}, "
-                f"metadata_buffer_index={idx}"
-            )
-            prepare_abort(
-                decode_req.req,
-                "Metadata unexpectedly not ready after readiness gate "
-                "(bootstrap_room=0)",
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            )
-            decode_req.kv_receiver.clear()
-            decode_req.kv_receiver = None
-            return
-        elif actual_room != expected_room:
-            # Real corruption detected (mismatch)
-            # Abort the request and remove from the queue
-            error_msg = (
-                f"Context corruption detected: Request {decode_req.req.rid} "
-                f"(bootstrap_room={expected_room}) received metadata from "
-                f"bootstrap_room={actual_room}. "
-                f"Metadata buffer index: {idx}. "
-                f"This indicates metadata buffer index collision."
-            )
-            logger.error(error_msg)
-            prepare_abort(
-                decode_req.req,
-                "Metadata corruption detected - bootstrap_room mismatch",
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            )
-            decode_req.kv_receiver.clear()
-            decode_req.kv_receiver = None
-            return
 
         self._commit_hicache_local_restore_to_req(decode_req)
 
@@ -3628,7 +3584,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     decode_req.req
                 )
             else:
-                committed_output_id = output_id[0].item()
+                committed_output_id = decode_req.handoff_token
+                assert committed_output_id is not None
                 customized_info = self.metadata_buffers.get_customized_info(idx)
                 if customized_info is not None:
                     if decode_req.req.customized_info is None:
@@ -3848,6 +3805,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     is_propagated = False
                     failure_reason = "HiCache restore failed"
                     error_message += " (HiCache local restore failed on this rank)"
+                if decode_req.metadata_error is not None:
+                    is_propagated = False
+                    failure_reason = decode_req.metadata_error
+                    error_message += f" ({failure_reason})"
                 self._clean_hicache_prefetch_resources(decode_req)
                 # Mute error message for propagated exceptions to avoid duplicate logging
                 if is_propagated:
@@ -4195,6 +4156,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
 
 class SchedulerDisaggregationDecodeMixin:
+    pd_watermark: Optional[WatermarkHandoff] = None
+
     @torch.no_grad()
     def event_loop_normal_disagg_decode(self: Scheduler):
         """A normal scheduler loop for decode worker in disaggregation mode."""
@@ -4375,8 +4338,9 @@ class SchedulerDisaggregationDecodeMixin:
         if running_batch.is_empty():
             ret = None
         else:
-            running_batch = self.update_running_batch(running_batch)
-            ret = running_batch if not running_batch.is_empty() else None
+            ret = self.update_running_batch(running_batch)
+            if ret is not None and ret.is_empty():
+                ret = None
 
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
@@ -4401,6 +4365,8 @@ class SchedulerDisaggregationDecodeMixin:
         self.ngram_embedding_manager.prepare_for_forward(
             batch, chunked_req=self.chunked_req
         )
+        if self.pd_watermark is not None:
+            self.pd_watermark.restore(batch.reqs)
         if nonblocking:
             # Reused FutureMap rows are seeded after the previous forward and
             # before the next one, without parking the host behind that forward.
@@ -4431,6 +4397,7 @@ class SchedulerDisaggregationDecodeMixin:
             and get_disagg().disaggregation_decode_host_receive_threshold == 1
             and all(
                 req.grammar is None
+                and (self.pd_watermark is None or req.pd_watermark_history is None)
                 and req.output_dsa_topk_indices is None
                 and req.kv.retraction_backup is None
                 and req.hidden_states_tensor is not None

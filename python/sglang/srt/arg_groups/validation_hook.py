@@ -80,8 +80,10 @@ def check_watermark_server_args(server_args: Any) -> None:
         )
     if cfg.dllm_algorithm is not None:
         raise ValueError("--enable-watermark is not supported with diffusion LLM")
-    if cfg.disaggregation_mode != "null":
-        raise ValueError("--enable-watermark is not supported with PD disaggregation")
+    if cfg.disaggregation_mode in ("prefill", "decode") and cfg.pp_size > 1:
+        raise ValueError(
+            "--enable-watermark with PD disaggregation requires --pp-size 1"
+        )
     if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
         raise ValueError(
             "--enable-watermark supports speculative algorithms NGRAM, EAGLE, "

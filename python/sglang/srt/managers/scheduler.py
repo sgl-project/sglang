@@ -428,6 +428,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.watermarking.runtime import make_watermark_handoff
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -1778,6 +1779,20 @@ class Scheduler(
         return current_disaggregation_mode()
 
     def init_disaggregation(self):
+        self.pd_watermark = None
+        if (
+            self.disaggregation_mode
+            in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE)
+            and get_exec().features.enable_watermark
+        ):
+            self.pd_watermark = make_watermark_handoff(
+                self.tp_worker.model_runner.watermark, self.req_to_token_pool.row_width
+            )
+            self.request_retirer.save_watermark_for_retraction = (
+                self.pd_watermark.save_for_retraction
+                if self.disaggregation_mode == DisaggregationMode.DECODE
+                else None
+            )
         self.mm_receiver = None
         self.disagg_prefill_bootstrap_queue = None
         self.disagg_prefill_transfer_queue = IndexedReqList(
@@ -1863,6 +1878,7 @@ class Scheduler(
                 max_top_logprobs_num=get_disagg().disaggregation_max_top_logprobs_num,
                 output_dsa_topk_indices_dim=output_dsa_topk_indices_dim,
                 kv_checksum_enabled=get_disagg().disaggregation_enable_kv_checksum,
+                watermark_handoff=self.pd_watermark,
             )
 
             # The decode requests polling kv cache
@@ -1910,6 +1926,7 @@ class Scheduler(
                 max_top_logprobs_num=get_disagg().disaggregation_max_top_logprobs_num,
                 output_dsa_topk_indices_dim=output_dsa_topk_indices_dim,
                 kv_checksum_enabled=get_disagg().disaggregation_enable_kv_checksum,
+                watermark_handoff=self.pd_watermark,
             )
 
             self.disagg_prefill_bootstrap_queue = PrefillBootstrapQueue(
@@ -5885,6 +5902,18 @@ class Scheduler(
         if kv_full_retract_flag or (
             TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
         ):
+            if (
+                self.pd_watermark is not None
+                and self.disaggregation_mode == DisaggregationMode.DECODE
+                and any(
+                    req.pd_watermark_history is not None and req.inflight_steps
+                    for req in batch.reqs
+                )
+            ):
+                # Drain the outstanding step before snapshotting its slot. Its
+                # committed GPU history and host output IDs must end at the same token.
+                batch.batch_is_full = False
+                return None
             if self.decode_offload_manager is not None:
                 # Pending offload copies may still read the device KV that retraction frees.
                 self.decode_offload_manager.drain_before_retraction()

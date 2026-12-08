@@ -13,7 +13,9 @@ import numpy as np
 import torch
 
 from sglang.srt.runtime_context import get_exec
+from sglang.srt.sampling.watermarking.config import MAX_WATERMARKED_CONTEXTS_PER_REQUEST
 from sglang.srt.sampling.watermarking.gumbel import adapter as gumbel_adapter
+from sglang.srt.sampling.watermarking.handoff import WatermarkHandoff
 from sglang.srt.sampling.watermarking.synthid import adapter as synthid_adapter
 
 if TYPE_CHECKING:
@@ -50,6 +52,19 @@ def make_watermark_engine(
         vocab_size=vocab_size,
         device=device,
     )
+
+
+def make_watermark_handoff(
+    engine: WatermarkEngine, max_contexts: int
+) -> WatermarkHandoff:
+    features = get_exec().features
+    algorithm = features.watermark_algorithm
+    budget = (
+        min(max_contexts, MAX_WATERMARKED_CONTEXTS_PER_REQUEST)
+        if algorithm == "gumbel"
+        else 0
+    )
+    return WatermarkHandoff(features, engine, _ADAPTERS[algorithm], budget)
 
 
 def num_watermark_fields() -> int:
