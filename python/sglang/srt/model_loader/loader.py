@@ -567,6 +567,8 @@ class DefaultModelLoader(BaseModelLoader):
         fall_back_to_pt: bool,
         allow_patterns_overrides: Optional[list[str]] = None,
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+        *,
+        verify_checksum: bool = True,
     ) -> Tuple[str, List[str], bool]:
         """Prepare weights for the model.
 
@@ -622,8 +624,11 @@ class DefaultModelLoader(BaseModelLoader):
         else:
             hf_folder = model_name_or_path
 
-        server_args = get_server_args()
-        if server_args and get_model().model_checksum is not None:
+        if (
+            verify_checksum
+            and get_server_args()
+            and get_model().model_checksum is not None
+        ):
             from sglang.srt.utils.model_file_verifier import verify
 
             checksums_source = get_model().model_checksum or model_name_or_path
@@ -4174,6 +4179,8 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         revision: Optional[str],
         allow_patterns_overrides: Optional[list[str]] = None,
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+        *,
+        verify_checksum: bool = True,
     ) -> Tuple[str, List[str]]:
         """Resolve weight files, preserving object-storage URIs for streaming."""
         from sglang.srt.utils.runai_utils import (
@@ -4211,8 +4218,11 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             )
         )
 
-        server_args = get_server_args()
-        if server_args and get_model().model_checksum is not None:
+        if (
+            verify_checksum
+            and get_server_args()
+            and get_model().model_checksum is not None
+        ):
             from sglang.srt.utils.model_file_verifier import verify
 
             checksums_source = get_model().model_checksum or model_name_or_path
