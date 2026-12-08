@@ -111,6 +111,16 @@ class ModelSlimW4A8Int8MoE(ModelSlimMoEScheme):
 
         # ---- per‑group second scale/offset (when not per‑channel) ----
         if not self.is_per_channel_weight:
+            if in_features % self.group_size != 0:
+                if prefix == "w13":
+                    raise ValueError(
+                        f"w13 hidden size {in_features} must be divisible by "
+                        f"group_size {self.group_size}."
+                    )
+                raise ValueError(
+                    f"w2 input partition size {in_features} must be divisible by "
+                    f"group_size {self.group_size}. Check the MoE TP size."
+                )
             scale_second = torch.nn.Parameter(
                 torch.empty(
                     num_experts,
