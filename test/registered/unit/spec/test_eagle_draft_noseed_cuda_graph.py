@@ -101,7 +101,9 @@ class TestEagleDraftNoSeedCudaGraph(CustomTestCase):
     def test_sampling_variant_matrix_and_bare_new_default(self):
         bare_runner = EAGLEDraftCudaGraphRunner.__new__(EAGLEDraftCudaGraphRunner)
         bare_runner.buffers = SimpleNamespace(dsa_seed_topk=None)
-        fb_minimal = SimpleNamespace(sampling_info=None, spec_info=SimpleNamespace())
+        fb_minimal = SimpleNamespace(
+            sampling_info=None, spec_info=SimpleNamespace(dsa_topk_indices=None)
+        )
         with patch.object(
             draft_graph,
             "get_spec",
@@ -270,6 +272,29 @@ class TestEagleDraftNoSeedCudaGraph(CustomTestCase):
         fake_fused_mod = types.ModuleType(fused_mod_name)
         fake_fused_mod.fused_metadata_copy_multi_cuda = MagicMock()
 
+        for flag, cuda_avail, expected in (
+            (False, False, False),
+            (False, True, False),
+            (True, False, False),
+            (True, True, True),
+        ):
+            with self.subTest(init_flag=flag, cuda_avail=cuda_avail):
+                with (
+                    patch.object(dsa_backend, "is_cuda", return_value=cuda_avail),
+                    patch.object(
+                        dsa_backend,
+                        "DeepseekSparseAttnBackend",
+                        return_value=MagicMock(),
+                    ),
+                    envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.override(flag),
+                ):
+                    initialized = DeepseekSparseAttnMultiStepBackend(
+                        model_runner=SimpleNamespace(runner_ids=None),
+                        topk=1,
+                        speculative_num_steps=2,
+                    )
+                self.assertEqual(initialized._refresh_step0_without_seed, expected)
+
         for flag, seed_tensor, expect_refresh in (
             (False, None, False),
             (True, torch.zeros((bs, 3), dtype=torch.int32), False),
@@ -279,6 +304,8 @@ class TestEagleDraftNoSeedCudaGraph(CustomTestCase):
                 multi = DeepseekSparseAttnMultiStepBackend.__new__(
                     DeepseekSparseAttnMultiStepBackend
                 )
+                self.assertFalse(multi._refresh_step0_without_seed)
+                multi._refresh_step0_without_seed = flag
                 multi.speculative_num_steps = 5
                 multi.attn_backends = [_make_sub_backend() for _ in range(4)]
                 multi.attn_backends[
@@ -293,11 +320,7 @@ class TestEagleDraftNoSeedCudaGraph(CustomTestCase):
                     spec_info=SimpleNamespace(dsa_topk_indices=seed_tensor),
                 )
 
-                with (
-                    patch.dict(sys.modules, {fused_mod_name: fake_fused_mod}),
-                    patch.object(dsa_backend, "is_cuda", return_value=True),
-                    envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.override(flag),
-                ):
+                with patch.dict(sys.modules, {fused_mod_name: fake_fused_mod}):
                     multi._init_forward_metadata_replay(fb)
 
                 for idx in range(3):
