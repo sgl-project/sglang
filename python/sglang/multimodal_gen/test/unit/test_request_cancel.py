@@ -31,8 +31,10 @@ from sglang.multimodal_gen.runtime.managers import scheduler as scheduler_module
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.request_cancel import (
     CancelListener,
-    RequestCancelledError,
     raise_if_cancelled,
+)
+from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
+    RequestCancelledError,
 )
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 from sglang.multimodal_gen.runtime.pipelines_core.executors import (
@@ -50,6 +52,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     StageParallelismType,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation import (
+    control_clip,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -321,19 +326,36 @@ def test_executor_cancellation_skips_later_stages_and_unwinds(
     cancel_state, terminal, grouped
 ):
     executor, args = _checkpoint_executor(SyncExecutor)
-    requests = [_req()]
+    requests = [_req(), _req()] if grouped else [_req()]
     payload = requests if grouped else requests[0]
     stages = [_Stage()] if terminal else [_Stage(), _Stage()]
     executed = []
+    reader_closed = threading.Event()
+
+    def frames(path, max_frames):
+        try:
+            while True:
+                yield torch.zeros((1, 1, 3), dtype=torch.uint8).numpy()
+        finally:
+            reader_closed.set()
+
+    with patch.object(control_clip, "iter_video_frames", frames):
+        decode = control_clip.ControlClipDecode("clip.mp4", max_frames=1 << 20)
+        decode.wait(1)
 
     def run_stage(stage, batch):
         executed.append(stage)
+        requests[-1].extra["control_decode"] = decode
         cancel_state("job")
         # the terminal stage need not return Req: keep the original cancel identity
         return OutputBatch() if terminal else batch
 
-    with pytest.raises(RequestCancelledError):
-        executor._run_profile_all_stages(stages, payload, args, run_stage)
+    try:
+        with pytest.raises(RequestCancelledError):
+            executor._run_profile_all_stages(stages, payload, args, run_stage)
+        assert reader_closed.is_set()
+    finally:
+        decode.close()
     assert executed == stages[:1]
     executor.component_residency_manager.end_stage.assert_called_once()
     executor.component_residency_manager.finish_request.assert_called_once()
@@ -855,10 +877,10 @@ def test_cancel_publisher_failures(monkeypatch):
 
 
 def test_cancel_backpressure_does_not_drop_accepted_commands():
-    endpoint = _cancel_endpoint()
+    # inproc has no OS socket buffer that can absorb the burst
+    endpoint = f"inproc://cancel-backpressure-{uuid.uuid4().hex}"
     publisher = video_cancel.CancelPublisher(endpoint)
-    context = zmq.Context()
-    listener = CancelListener(context, endpoint)
+    listener = CancelListener(publisher._context, endpoint)
     try:
         _deliver_cancel(publisher.publish, listener, "ready")
         accepted = set()
@@ -881,7 +903,6 @@ def test_cancel_backpressure_does_not_drop_accepted_commands():
             _deliver_cancel(publisher.publish, listener, request_id)
         assert all(listener._is_cancelled(f"job-{i}") for i in range(3500))
     finally:
-        context.destroy(linger=0)
         publisher.close()
 
 
@@ -923,7 +944,7 @@ def test_idle_scheduler_drains_cancellations(monkeypatch):
     scheduler.receiver.recv_multipart.side_effect = zmq.Again
     scheduler._socket_lock = threading.Lock()
     scheduler.server_args = SimpleNamespace(
-        comfyui_mode=False, sp_degree=1, enable_cfg_parallel=False, tp_size=1
+        comfyui_mode=False, sp_degree=1, enable_cfg_parallel=False, tp_size=1, pp_size=1
     )
     try:
         _deliver_cancel(publisher.publish, listener, "ready")
@@ -968,7 +989,9 @@ def test_merged_batch_is_cancellable_only_when_each_member_is(
 def test_queued_cancel_is_filtered_before_dynamic_batch(cancel_state, cancelled):
     scheduler = object.__new__(Scheduler)
     scheduler._async_output_save = False
-    scheduler.server_args = SimpleNamespace(pipeline_config=WanT2V480PConfig())
+    scheduler.server_args = SimpleNamespace(
+        pipeline_config=WanT2V480PConfig(), batching_mode="dynamic"
+    )
     scheduler._batching_max_size = 3
     scheduler._batching_delay_s = 0
     reqs = [_req(name) for name in ("a", "b", "c")]
@@ -1092,6 +1115,9 @@ def test_lifespan_starts_and_stops_the_cancel_publisher(monkeypatch):
         probe.unbind(probe.last_endpoint)
     args = SimpleNamespace(
         enable_metrics=False,
+        media_gateway_key_file=None,
+        api_key=None,
+        admin_api_key=None,
         warmup_mode="off",
         progress_endpoint=None,
         cancel_endpoint="ipc:///tmp/sglang-cancel-lifespan",

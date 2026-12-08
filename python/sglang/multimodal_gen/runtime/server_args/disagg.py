@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import fields
 from typing import ClassVar
 
@@ -22,6 +23,27 @@ class DisaggServerArgsMixin:
         RoleType.PROMPT_ENCODER: 4,
         RoleType.IMAGE_ENCODER: 5,
     }
+
+    def for_stage_role(self, role: str, **overrides):
+        """resolve each worker independently, without copying auto-tuned parent defaults"""
+        values = vars(self)
+        if "model_path" in overrides:
+            # a different checkpoint owns its config; inherit only transport settings
+            kwargs = {k: v for k, v in values.items() if k.startswith("disagg_")}
+        else:
+            kwargs = {k: values[k] for k in self._explicit_arg_names if k in values}
+            kwargs.update(
+                model_path=self.model_path, pipeline_config=self.pipeline_config
+            )
+        kwargs.update(overrides)
+        kwargs = copy.deepcopy(kwargs)
+        kwargs.update(
+            stage_deployment=self.stage_deployment,
+            stage_role=role,
+            stage_node=None,
+            warmup_mode="off",
+        )
+        return type(self).from_kwargs(**kwargs)
 
     def get_role_parallelism(self, role_type: RoleType) -> dict[str, int | None]:
         _none = {
@@ -99,6 +121,30 @@ class DisaggServerArgsMixin:
 
     @classmethod
     def add_disagg_cli_args(cls, parser: FlexibleArgumentParser) -> None:
+        parser.add_argument(
+            "--stage-node",
+            type=str,
+            default=None,
+            help="Launch every stage worker assigned to this node in --stage-deployment.",
+        )
+        parser.add_argument(
+            "--stage-deployment",
+            type=str,
+            default=None,
+            help="JSON stage contracts and role placement; omit --stage-role to launch the coordinator.",
+        )
+        parser.add_argument(
+            "--stage-role",
+            type=str,
+            default=None,
+            help="Named stage group to execute from --stage-deployment.",
+        )
+        parser.add_argument(
+            "--stage-endpoint",
+            type=str,
+            default=None,
+            help="This stage worker's private TCP endpoint, as listed in the deployment.",
+        )
         role_default = (
             cls.disagg_role.value
             if isinstance(cls.disagg_role, RoleType)
@@ -119,11 +165,10 @@ class DisaggServerArgsMixin:
             f"Default: {cls.disagg_timeout}.",
         )
         parser.add_argument(
-            "--disagg-downstream-wait-timeout",
+            "--disagg-max-slots-per-instance",
             type=int,
-            default=cls.disagg_downstream_wait_timeout,
-            help="Timeout in seconds while waiting for a downstream role slot. "
-            f"Default: {cls.disagg_downstream_wait_timeout}.",
+            default=cls.disagg_max_slots_per_instance,
+            help="Retained results per stage worker and coordinator request capacity.",
         )
         parser.add_argument(
             "--disagg-dispatch-policy",
@@ -133,52 +178,10 @@ class DisaggServerArgsMixin:
             help="Dispatch policy for pool mode disagg routing.",
         )
         parser.add_argument(
-            "--disagg-instance-id",
-            type=int,
-            default=cls.disagg_instance_id,
-            help="Stable per-role instance ID used by DiffusionServer registration.",
-        )
-        parser.add_argument(
-            "--disagg-max-slots-per-instance",
-            type=int,
-            default=cls.disagg_max_slots_per_instance,
-            help="Maximum concurrent transfer/computation slots tracked per instance.",
-        )
-        parser.add_argument(
-            "--disagg-transfer-redundancy",
-            type=float,
-            default=cls.disagg_transfer_redundancy,
-            help="Redundancy factor used when sizing transfer buffers from warmup.",
-        )
-        parser.add_argument(
-            "--disagg-role-device",
-            type=str,
-            default=cls.disagg_role_device,
-            choices=["auto", "cpu", "cuda"],
-            help=(
-                "Per-role device override. 'cpu' is intended for same-machine "
-                "encoder roles."
-            ),
-        )
-        parser.add_argument(
-            "--disagg-transfer-backend",
-            type=str,
-            default=cls.disagg_transfer_backend,
-            choices=["auto", "mock", "mooncake"],
-            help="Transfer backend for multimodal diffusion disaggregation.",
-        )
-        parser.add_argument(
             "--disagg-transfer-pool-size",
             type=int,
             default=cls.disagg_transfer_pool_size,
             help="Size of the P2P transfer buffer pool in bytes.",
-        )
-        parser.add_argument(
-            "--disagg-transfer-pin-memory",
-            type=str,
-            default=cls.disagg_transfer_pin_memory,
-            choices=["auto", "off", "required"],
-            help="CUDA host-register same-host shared-memory transfer buffers.",
         )
         parser.add_argument(
             "--disagg-p2p-hostname",
