@@ -389,8 +389,15 @@ The Atlas A3 recipes use `swr.cn-southwest-2.myhuaweicloud.com/base_image/docker
 - **397B-A17B**: 8 cards / 16 dies, W4A8, TP16. Weights: [Eco-Tech W4A8 MTP](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp).
 - **122B-A10B**: 4 cards / 8 dies, BF16, TP8. Weights: [Qwen/Qwen3.5-122B-A10B](https://www.modelscope.cn/models/Qwen/Qwen3.5-122B-A10B).
 - **35B-A3B**: 4 cards / 8 dies, BF16, TP8 (tutorial also validates a 1-card / 2-die startup). Weights: [Qwen/Qwen3.5-35B-A3B](https://www.modelscope.cn/models/Qwen/Qwen3.5-35B-A3B).
+- **27B**: 1 card / 2 dies, BF16, TP2. Weights: [Qwen/Qwen3.5-27B](https://www.modelscope.cn/models/Qwen/Qwen3.5-27B).
+- **9B**: 1 card / 2 dies, BF16, TP2. Weights: [Qwen/Qwen3.5-9B](https://www.modelscope.cn/models/Qwen/Qwen3.5-9B).
+- **4B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-4B](https://www.modelscope.cn/models/Qwen/Qwen3.5-4B).
+- **2B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-2B](https://www.modelscope.cn/models/Qwen/Qwen3.5-2B).
+- **0.8B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-0.8B](https://www.modelscope.cn/models/Qwen/Qwen3.5-0.8B).
 
-Select the size and **Atlas A3** in the [command generator](#3-1-basic-configuration), set `MODEL_PATH`, and run the generated command inside that image. Host setup and verification are in the [397B-A17B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b), [122B-A10B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_122b), and [35B-A3B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_35b_a3b) tutorials. See the matching [397B-A17B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b), [122B-A10B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b), and [35B-A3B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_35b_a3b) best-practice pages for tuning and benchmarks.
+The five dense recipes keep multimodal input enabled, matching the validated NPU test configurations. The **Speculative Decoding (MTP)** selector also applies to Atlas A3, and every A3 recipe defaults to NEXTN on.
+
+Select the size and **Atlas A3** in the [command generator](#3-1-basic-configuration), set `MODEL_PATH`, and run the generated command inside that image. Host setup and verification are in the [397B-A17B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b), [122B-A10B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_122b), and [35B-A3B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_35b_a3b) tutorials; the dense recipes use the same image and host setup. See the matching [397B-A17B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b), [122B-A10B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b), and [35B-A3B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_35b_a3b) best-practice pages for tuning and benchmarks.
 
 ## 4. Model Invocation
 

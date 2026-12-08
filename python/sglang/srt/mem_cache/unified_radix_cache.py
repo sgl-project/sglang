@@ -1365,15 +1365,13 @@ class UnifiedRadixCache(BasePrefixCache):
 
         for ct in self.tree_components:
             request_cnt = request_by_type[ct]
-            # An allocation-driven FULL request names the allocator's
-            # shortfall, not what the walk must free: an allocator can hide
-            # headroom behind a clamp (a reserve it refills before raw
-            # allocation sees a page again) or page rounding, so freeing
-            # exactly the shortfall can leave its target unmet. Such a walk
-            # runs to the target; the check after every victim still stops it
-            # at the first sufficient one.
+            # FULL reserves and peer-pinned state can delay reuse after an
+            # eviction. For allocation requests, stop once the pool has room.
             to_target = (
-                ct == self.slot_id(TREE_TOKEN)
+                (
+                    ct == self.slot_id(TREE_TOKEN)
+                    or (ct == self.slot_id(TREE_STATE) and self.has_pinned_device_slots)
+                )
                 and request_cnt > 0
                 and demand is not None
                 and ct in demand
@@ -1385,7 +1383,8 @@ class UnifiedRadixCache(BasePrefixCache):
             walk_quota = request_cnt
             if to_target:
                 walk_quota = max(
-                    request_cnt, tracker[ct] + self.tree_core.full_evictable_size()
+                    request_cnt,
+                    tracker[ct] + self.tree_core.component_evictable_size(ct),
                 )
             self._evict_device_walk(
                 ct,
@@ -5590,8 +5589,21 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         return self.tree_core.component_evictable_size(component)
 
-    def mamba_evictable_size(self) -> int:
-        return self.tree_core.mamba_evictable_size()
+    @property
+    def has_pinned_device_slots(self) -> bool:
+        """Whether an attached external linker may pin resident device slots."""
+        linker = getattr(self, "linker", None)
+        cache_linker = getattr(linker, "cache_linker", None)
+        return getattr(cache_linker, "publishes_inserted_kv", False) is True
+
+    def mamba_evictable_size(self, include_pinned: bool = True) -> int:
+        evictable = self.tree_core.mamba_evictable_size()
+        if not include_pinned:
+            linker = getattr(self, "linker", None)
+            cache_linker = getattr(linker, "cache_linker", None)
+            if cache_linker is not None:
+                evictable -= cache_linker.pinned_slots(PoolName.MAMBA)
+        return max(0, evictable)
 
     def window_protected_size(self, sub_pool: str) -> int:
         try:
