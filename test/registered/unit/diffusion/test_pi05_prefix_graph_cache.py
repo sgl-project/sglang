@@ -27,7 +27,9 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=45, stage="base-b", runner_config="diffusion-unit-1-gpu-h100")
+register_cuda_ci(
+    est_time=45, stage="base-b-diffusion-unit", runner_config="1-gpu-large"
+)
 
 
 @pytest.fixture(autouse=True)

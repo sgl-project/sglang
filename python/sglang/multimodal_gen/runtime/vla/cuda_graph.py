@@ -58,6 +58,9 @@ class _CapturedDenoiseGraph:
     static_output: torch.Tensor
     current_context_ref: ReferenceType[PrefixContext] | None = None
     current_context_revision: int = 0
+    # The K/V object last copied into static_prefix_context. Holding it keeps its
+    # address from being reused by a later request's object.
+    current_past_key_values: Any = None
     current_context_digest: str | None = None
 
 
@@ -341,6 +344,7 @@ class VLADenoiseGraphRunner:
         captured: _CapturedDenoiseGraph,
         prefix_context: PrefixContext,
     ) -> None:
+        past_key_values = prefix_context.past_key_values
         context_digest = prefix_context.cache_key_digest
         mutable_graph_output = bool(
             prefix_context.layout.get("mutable_graph_output", False)
@@ -350,20 +354,24 @@ class VLADenoiseGraphRunner:
             and captured.current_context_digest == context_digest
         ):
             captured.current_context_ref = ref(prefix_context)
+            captured.current_past_key_values = past_key_values
             return
         same_context = (
             captured.current_context_ref is not None
             and captured.current_context_ref() is prefix_context
         )
-        if same_context and (
+        same_kv = captured.current_past_key_values is past_key_values
+        if same_kv and (
             not mutable_graph_output
             or (
-                prefix_context.revision > 0
+                same_context
+                and prefix_context.revision > 0
                 and captured.current_context_revision == prefix_context.revision
             )
         ):
             return
         _copy_prefix_context_(captured.static_prefix_context, prefix_context)
+        captured.current_past_key_values = past_key_values
         captured.current_context_ref = ref(prefix_context)
         captured.current_context_revision = prefix_context.revision
         captured.current_context_digest = context_digest
@@ -421,6 +429,7 @@ class VLADenoiseGraphRunner:
             static_output=static_output,
             current_context_ref=ref(prefix_context),
             current_context_revision=prefix_context.revision,
+            current_past_key_values=prefix_context.past_key_values,
             current_context_digest=prefix_context.cache_key_digest,
         )
         logger.info(
