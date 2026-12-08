@@ -76,6 +76,9 @@ _REQUESTS = [
     ("/metrics", {"Accept": "application/openmetrics-text; version=1.0.0"}),
     ("/metrics", {"Accept-Encoding": "gzip"}),
     ("/metrics?name[]=sglang:demo_running", {}),
+    ("/metrics?name[]=sglang%3Ademo_running&name[]=sglang%3Ademo_requests_total", {}),
+    ("/metrics?name[]=sglang:demo_latency_seconds_count", {}),
+    ("/metrics?name[]=does_not_exist", {}),
 ]
 
 
@@ -90,7 +93,7 @@ class TestPrometheusExposition(CustomTestCase):
         subprocess.run([sys.executable, "-c", _WRITER], check=True)
 
     def test_responses_match_make_asgi_app(self):
-        registry = CollectorRegistry()
+        registry = CollectorRegistry(support_collectors_without_names=True)
         multiprocess.MultiProcessCollector(registry, path=self.dir)
         # The route as it was before the offload.
         expected_app = FastAPI()
@@ -118,6 +121,26 @@ class TestPrometheusExposition(CustomTestCase):
                 'sglang:demo_requests_total{model="m",phase="decode"} 7.0', body
             )
             self.assertIn('sglang:demo_running{model="m"} 4.0', body)
+            # name[] must return matching multiprocess samples (not an empty body).
+            filtered = client.get("/metrics?name[]=sglang:demo_running").text
+            self.assertIn('sglang:demo_running{model="m"} 4.0', filtered)
+            self.assertNotIn("sglang:demo_requests_total", filtered)
+            multi = client.get(
+                "/metrics?name[]=sglang%3Ademo_running&name[]=sglang%3Ademo_requests_total"
+            ).text
+            self.assertIn('sglang:demo_running{model="m"} 4.0', multi)
+            self.assertIn(
+                'sglang:demo_requests_total{model="m",phase="decode"} 7.0', multi
+            )
+            self.assertNotIn("sglang:demo_latency_seconds", multi)
+            hist_count = client.get(
+                "/metrics?name[]=sglang:demo_latency_seconds_count"
+            ).text
+            self.assertIn(
+                'sglang:demo_latency_seconds_count{model="m"} 4.0', hist_count
+            )
+            self.assertNotIn("sglang:demo_latency_seconds_bucket", hist_count)
+            self.assertEqual(client.get("/metrics?name[]=does_not_exist").text, "")
             # httpx decodes the body; the header shows it was sent compressed.
             gz = client.get("/metrics", headers={"Accept-Encoding": "gzip"})
             self.assertEqual(gz.headers.get("content-encoding"), "gzip")
