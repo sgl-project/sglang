@@ -1948,10 +1948,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             vc = layer_kv.value()
         else:
             kc, vc = kv_views
+        q_3d = q if q.ndim == 3 else q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
         if fp8_decode_supported is None:
-            fp8_decode_supported = is_qsa_fp8_decode_supported(
-                q.reshape(-1, layer.tp_q_head_num, layer.head_dim), kc, vc
-            )
+            fp8_decode_supported = is_qsa_fp8_decode_supported(q_3d, kc, vc)
         if fp8_decode_supported:
             # Blackwell FP8 int16-pair decode reads straight from the KV
             # pool without packing scratch; let caller store new KV only.
@@ -1999,7 +1998,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if metadata.sequence_lengths.numel() != rows:
             return None
         return self._forward_trtllm_sparse(
-            q.reshape(rows, layer.tp_q_head_num, layer.head_dim),
+            q_3d,
             kc,
             vc,
             layer,
@@ -2183,7 +2182,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         # DP attention may pad q beyond the indexer's query rows.
         # The kernels see only valid rows; the output is zero-padded to q's row count.
-        q_valid = q_3d[:num_valid_rows]
+        q_valid = q_3d if num_valid_rows == num_output_rows else q_3d[:num_valid_rows]
         spec_paged = layout is None and self._is_speculative_paged_mode(
             forward_batch.forward_mode
         )
@@ -2195,7 +2194,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if save_kv_cache:
             if not use_fp8_decode:
                 fused_output = self._try_fused_kv_attention(
-                    q,
+                    q_3d,
                     k,
                     v,
                     layer,
@@ -2887,7 +2886,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if save_kv_cache:
             if not use_fp8_decode:
                 fused_output = self._try_fused_kv_attention(
-                    q,
+                    q_3d,
                     k,
                     v,
                     layer,
