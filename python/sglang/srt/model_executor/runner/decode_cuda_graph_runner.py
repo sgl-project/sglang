@@ -1617,11 +1617,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         self.backend.capture_one,
                         shape_key,
                         run_once,
-                        capture_inputs=(
-                            forward_batch
-                            if getattr(self.backend, "uses_capture_batch", False)
-                            else None
-                        ),
+                        capture_inputs=None,
                         post_warmup_hook=post_warmup_hook,
                     ),
                     run_once,
