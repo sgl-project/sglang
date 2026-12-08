@@ -1,0 +1,81 @@
+"""The raw results of the all-reduce timed benchmark: where they are written and how they are read back.
+
+One run of ``timed_benchmark`` times one backend in one mode and writes one CSV with the ``iterations`` frame of all
+its ranks. The layout is
+
+    <raw results dir>/<backend>_<mode>/<backend>_<timestamp>.csv
+
+``backend`` is the full class name the scan returns, for example
+``aiter.dist.device_communicators.custom_all_reduce.CustomAllreduce``, and ``mode`` is ``eager`` or ``graph``.
+Repeated runs of the same backend and mode add files to the same directory. The frame has one row per timed
+iteration and rank:
+
+    it     iteration number, from 0
+    rank   the rank that timed it
+    size   the message size in bytes
+    t0     time.perf_counter() seconds before the call, with the device idle
+    t1     time.perf_counter() seconds after the call, once the device finished
+    calls  all-reduces between t0 and t1: 1 eager, ``--ingraph-calls`` for a graph replay
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+from typing import Iterator, List, Optional, Tuple
+
+import pandas as pd
+
+from sglang.auto_tune.allreduce_tuner import MODES
+
+COLUMNS = ("it", "rank", "size", "t0", "t1", "calls")
+_BACKEND_NAME = re.compile(r"[\w.\-]+")
+
+
+class RawResults:
+    """The layout of the raw results on disk."""
+
+    @staticmethod
+    def directory(raw_dir: str | Path, backend: str, mode: str) -> Path:
+        if mode not in MODES:
+            raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+        if not _BACKEND_NAME.fullmatch(backend):
+            raise ValueError(f"backend {backend!r} is not a class name that can name a directory")
+        return Path(raw_dir) / f"{backend}_{mode}"
+
+    @staticmethod
+    def write(
+        iterations: pd.DataFrame,
+        raw_dir: str | Path,
+        backend: str,
+        mode: str,
+        now: Optional[float] = None,
+    ) -> Path:
+        """Write ``iterations`` as ``<raw_dir>/<backend>_<mode>/<backend>_<timestamp>.csv`` and return the path."""
+        missing = [column for column in COLUMNS if column not in iterations.columns]
+        if missing:
+            raise ValueError(f"the iterations frame lacks the columns {missing}")
+        folder = RawResults.directory(raw_dir, backend, mode)
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(now))
+        path = folder / f"{backend}_{stamp}.csv"
+        # mode "x": two runs in the same second must not overwrite each other's data
+        iterations.loc[:, list(COLUMNS)].to_csv(path, index=False, mode="x")
+        return path
+
+    @staticmethod
+    def read(paths: List[str | Path]) -> Iterator[Tuple[str, str, Path, pd.DataFrame]]:
+        """(backend, mode, csv path, frame) of every raw CSV under ``paths``.
+
+        A path is a ``<backend>_<mode>`` directory, or a directory of such directories, for example the raw results
+        dir itself. A directory whose name does not end in ``_eager`` or ``_graph`` is not a result and is skipped.
+        """
+        for path in map(Path, paths):
+            folders = [path] if any(path.glob("*.csv")) else sorted(p for p in path.iterdir() if p.is_dir())
+            for folder in folders:
+                backend, _, mode = folder.name.rpartition("_")
+                if mode not in MODES or not backend:
+                    continue
+                for csv in sorted(folder.glob("*.csv")):
+                    yield backend, mode, csv, pd.read_csv(csv)
