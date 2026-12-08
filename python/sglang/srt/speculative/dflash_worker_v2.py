@@ -892,7 +892,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             is_cuda()
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             and self.lilicorr is None
-            and envs.SGLANG_OPT_DFLASH_AUX_GRAPH.get()
         )
         self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
         # A megakernel's decode round (kimi_k31_dflash_binding.py), or None for the stock
