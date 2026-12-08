@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import time
 import types
@@ -70,6 +71,20 @@ CANDIDATES = {
         "torch._forward_hot_reload_test_patch = True\n"
         "def teardown():\n"
         "    torch._forward_hot_reload_test_patch = False\n"
+        "def make_forward(orig):\n    return lambda x: orig(x) + 1\n"
+    ),
+    "teardown_not_callable": (
+        "import torch\n"
+        "torch._forward_hot_reload_test_patch = True\n"
+        "def teardown():\n"
+        "    torch._forward_hot_reload_test_patch = False\n"
+        "def make_forward(orig):\n    return 3\n"
+    ),
+    "teardown_fails_on_rank_1": (
+        "import torch.distributed as dist\n"
+        "def teardown():\n"
+        "    if dist.get_rank() == 1:\n"
+        "        raise RuntimeError('teardown failed')\n"
         "def make_forward(orig):\n    return lambda x: orig(x) + 1\n"
     ),
 }
@@ -234,6 +249,19 @@ def rank_main(rank, root):
             assert torch._forward_hot_reload_test_patch is False
             assert runner.replay(x).item() == 6
 
+            # So does it when the candidate is refused, or its capture rejected on
+            # one rank, before the previous forward serves again.
+            with case.assertRaisesRegex(RuntimeError, "must return a callable"):
+                load(scheduler, "teardown_not_callable")
+            assert torch._forward_hot_reload_test_patch is False
+            runner.fail_once = rank == 1
+            with case.assertRaisesRegex(RuntimeError, "kept the previous forward"):
+                load(scheduler, "teardown")
+            assert torch._forward_hot_reload_test_patch is False
+            digest = hashlib.sha256((root / "teardown.py").read_bytes()).hexdigest()
+            assert fhr._module_name(digest) not in sys.modules
+            assert runner.replay(x).item() == 6
+
             # Refusals that leave the engine serving its forward.
             path = root / "plain.py"
             with case.assertRaisesRegex(RuntimeError, "does not match sha256"):
@@ -293,6 +321,28 @@ def rank_main(rank, root):
             runner, scheduler = engine()
             with case.assertRaisesRegex(SystemExit, "make_forward changed the weights"):
                 load(scheduler, "weights")
+
+            # A teardown that fails on one rank leaves the ranks in different
+            # states, so the engine stops.
+            runner, scheduler = engine()
+            load(scheduler, "teardown_fails_on_rank_1")
+            with case.assertRaisesRegex(
+                SystemExit, r"restoring the original forward, and its teardown\(\)"
+            ):
+                fhr.restore_forward(scheduler)
+            assert runner.forward_hot_reload_slot.broken
+
+            # Once the restore's teardown has run the candidate cannot serve
+            # again, so a capture rejected on one rank stops the engine.
+            runner, scheduler = engine()
+            load(scheduler, "teardown")
+            runner.fail_once = rank == 1
+            with case.assertRaisesRegex(
+                SystemExit, r"teardown\(\) ran, but capturing the original forward"
+            ):
+                fhr.restore_forward(scheduler)
+            assert torch._forward_hot_reload_test_patch is False
+            assert runner.forward_hot_reload_slot.broken
 
             # A prefill CUDA graph would skip the swapped forward.
             runner, scheduler = engine()

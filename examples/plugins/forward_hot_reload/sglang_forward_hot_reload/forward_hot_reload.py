@@ -22,8 +22,11 @@ restoring the original callable cannot undo:
   forward is back, whether it was restored or kept after a refused candidate.
 
 Anything else a candidate changes outside the callable it returns survives the
-restore unless its module defines ``teardown()``, which ``restore_forward``
-calls on every rank before the original forward is captured again.
+restore unless its module defines ``teardown()``. It runs on every rank before
+an earlier forward is captured again: at ``restore_forward``, and when the
+candidate is refused at build or its capture is rejected. A teardown that
+raises on any rank stops the engine, and so does a failed capture once a
+restore's teardown has run.
 
 A recapture captures custom all-reduce through its init-time input buffer (see
 ``custom_allreduce``), so an engine can recapture without a limit.
@@ -237,9 +240,25 @@ def _every_rank(scheduler, value) -> list:
     return values
 
 
-def _teardown(slot):
-    module = sys.modules.get(_module_name(slot.active))
+def _teardown(name):
+    module = sys.modules.get(_module_name(name))
     return getattr(module, "teardown", None) if module is not None else None
+
+
+def _unwind(scheduler, name, what: str) -> None:
+    """Run candidate ``name``'s teardown() on every rank that loaded it, so that
+    what its module and make_forward changed does not outlive it."""
+
+    def run():
+        teardown = _teardown(name)
+        if teardown is not None:
+            teardown()
+
+    try:
+        _all_ranks(scheduler, run)
+    except RuntimeError as exc:
+        # The ranks are left in unknown, possibly different states.
+        raise SystemExit(f"{what}, and its teardown() failed: {exc}") from exc
 
 
 def _report(scheduler, status_dir, result: dict) -> str:
@@ -290,7 +309,7 @@ def _verify_original(scheduler, slot, what: str) -> None:
         raise SystemExit(f"{what} but {exc}") from exc
 
 
-def _swap(scheduler, runner, slot, forward, name) -> float:
+def _swap(scheduler, runner, slot, forward, name, *, rollback=True) -> float:
     def drain():
         if not scheduler.flush_cache():
             raise RuntimeError("could not flush the KV cache")
@@ -314,14 +333,19 @@ def _swap(scheduler, runner, slot, forward, name) -> float:
     try:
         _all_ranks(scheduler, recapture, collective=True)
     except Exception as rejected:
+        if not rollback:
+            raise
         runner.model.forward = previous
+        if name != previous_name:
+            _unwind(scheduler, name, f"the capture was rejected ({rejected})")
+            sys.modules.pop(_module_name(name), None)
         try:
             _all_ranks(scheduler, recapture, collective=True)
-        except Exception as rollback:
+        except Exception as failed:
             # SystemExit escapes handle_rpc_request's handler: a rank without a
             # captured graph for its forward must not return to generation.
             raise SystemExit(
-                f"forward swap and rollback both failed: {rollback}"
+                f"forward swap and rollback both failed: {failed}"
             ) from rejected
         slot.broken = False
         if previous_name == ORIGINAL:
@@ -358,7 +382,7 @@ def hot_reload_forward(
             # The engine has served on its original state and is about to leave
             # it: this is the state a later restore must find again.
             slot.guard.reference()
-        elif _teardown(slot) is not None:
+        elif _teardown(active) is not None:
             # Its teardown would run before a candidate that may not load.
             raise RuntimeError(
                 "restore the active candidate first: it defines teardown()"
@@ -380,6 +404,8 @@ def hot_reload_forward(
         _all_ranks(scheduler, build)
     except Exception:
         if sha256 != slot.active:
+            # make_forward may have run on some ranks.
+            _unwind(scheduler, sha256, "the candidate was refused")
             sys.modules.pop(_module_name(sha256), None)
         if slot.active == ORIGINAL:
             _verify_original(
@@ -415,14 +441,22 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
     if slot.active != ORIGINAL:
         custom_ar_capture = custom_allreduce.capture_mode()
         calls = _every_rank(scheduler, dict(slot.calls))
-        teardown = _teardown(slot)
-        if teardown is not None:
-
-            def run_teardown():
-                teardown()
-
-            _all_ranks(scheduler, run_teardown)
-        capture_s = _swap(scheduler, runner, slot, slot.original, ORIGINAL)
+        if _teardown(slot.active) is None:
+            capture_s = _swap(scheduler, runner, slot, slot.original, ORIGINAL)
+        else:
+            # Once teardown() has run the candidate cannot serve again: the
+            # original forward is captured or the engine stops.
+            slot.broken = True
+            _unwind(scheduler, slot.active, "restoring the original forward")
+            try:
+                capture_s = _swap(
+                    scheduler, runner, slot, slot.original, ORIGINAL, rollback=False
+                )
+            except Exception as exc:
+                # SystemExit escapes handle_rpc_request's handler.
+                raise SystemExit(
+                    f"teardown() ran, but capturing the original forward failed: {exc}"
+                ) from exc
         slot.calls = _no_calls()
     _verify_original(scheduler, slot, "original forward restored")
     moved = slot.guard.moved()
