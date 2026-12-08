@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     _page_pack_layout,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.srt.mem_cache.unified_cache.draft_store_tail import DraftStoreTail
 from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
@@ -72,7 +73,7 @@ class MemoryStore:
         return [0] * len(keys)
 
     def batch_put_from(self, keys, ptrs, sizes, config=None):
-        # An object that is a single buffer.
+        # An object that is a single buffer, e.g. a draft pool stored apart.
         return self.batch_put_from_multi_buffers(
             keys, [[ptr] for ptr in ptrs], [[size] for size in sizes], config
         )
@@ -164,8 +165,11 @@ def make_linker(
     seed=0,
     scale=1,
     staging_bytes=0,
+    lease=False,
+    draft_tail=False,
 ):
-    """A direct linker over CPU pools; only the Mooncake transport is fake."""
+    """A direct linker over CPU pools; only the Mooncake transport is fake.
+    ``draft_tail`` keeps the draft pool for the last page of a prompt only."""
     linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
     entries = make_pools(scale)
     linker.pools = {entry.name: entry for entry in entries}
@@ -183,7 +187,8 @@ def make_linker(
     linker.load_queue, linker.offload_queue, linker.offload_results = (
         Queue() for _ in range(3)
     )
-    linker.stats = {"lookup": 0, "load": 0, "offload": 0}
+    linker.stats = {"lookup": 0, "load": 0, "offload": 0, "renew": 0}
+    linker.draft_tail = DraftStoreTail(PAGE, PAGE) if draft_tail else None
     linker.pp_stage_suffixes, linker.pp_rank = None, 0
     linker.staging = None
     if staging_bytes:
@@ -207,6 +212,8 @@ def make_linker(
     storage._use_group_semantics = groups
     storage._supports_session_ids = False
     storage._replicate_config_cls = SimpleNamespace
+    storage.lease_on_put = lease
+    storage.tail_pools = (PoolName.DRAFT,) if draft_tail else ()
     if packed:
         (
             storage.page_pack_pools,
@@ -214,7 +221,9 @@ def make_linker(
             linker.page_pack_offsets,
             linker.page_pack_bytes,
             storage.page_pack_head,
-        ) = _page_pack_layout(linker.pools, {}, "cp0_pp0", split=split)
+        ) = _page_pack_layout(
+            linker.pools, {}, "cp0_pp0", split=split, apart=storage.tail_pools
+        )
 
     generator = torch.Generator().manual_seed(seed)
     for buffer in buffers(linker):
@@ -254,14 +263,21 @@ def page_bytes(linker, pages):
     ]
 
 
-def page_transfer(keys, pages=None, index_base=0):
+def page_transfer(keys, pages=None, index_base=0, tail_from=None):
     """The tree's one logical transfer: keys plus token-level device indices."""
     indices = None
     if pages is not None:
         indices = torch.tensor(
             [index_base + p * PAGE + i for p in pages for i in range(PAGE)]
         )
-    return [PoolTransfer(name=PoolName.KV, keys=list(keys), device_indices=indices)]
+    return [
+        PoolTransfer(
+            name=PoolName.KV,
+            keys=list(keys),
+            device_indices=indices,
+            tail_from=tail_from,
+        )
+    ]
 
 
 def offload(linker, keys, pages, index_base=0):
@@ -601,6 +617,79 @@ class TestPagePackedSplit(CustomTestCase):
         self.assertTrue(offload(single, self.KEYS, self.SRC))
         self.assertEqual(len(store.objects), 6 + 3)
         self.assertEqual(linker.lookup("rid", page_transfer(self.KEYS)), [1, 2, 3])
+
+
+class TestPagePackedDraftTail(CustomTestCase):
+    """With a draft tail the draft pool keeps its own object per page, stored
+    for the tail pages only; the page object holds the other pools."""
+
+    KEYS = ["a", "b", "c"]
+    SRC = [3, 5, 1]
+    DST = [2, 6, 9]
+    PAGE_SUFFIX = "_cp0_pp0_pack1_k10-indexer3"
+    DRAFT_SUFFIX = "_cp0_pp0_draft"
+
+    def _stored(self, tail_from, **kwargs):
+        store = MemoryStore()
+        linker = make_linker(self, store, packed=True, draft_tail=True, **kwargs)
+        assert linker.offload(page_transfer(self.KEYS, self.SRC, tail_from=tail_from))
+        self.assertTrue(linker.offload_results.get(timeout=5))
+        return store, linker
+
+    def test_draft_pool_is_not_a_member_of_the_page_object(self):
+        pools = {entry.name: entry for entry in make_pools()}
+        members, suffix, offsets, total, head = _page_pack_layout(
+            pools, {}, "cp0_pp0", split=True, apart=(PoolName.DRAFT,)
+        )
+        self.assertEqual(members, (PoolName.KV, PoolName.INDEXER))
+        self.assertEqual(offsets, {PoolName.KV: 0, PoolName.INDEXER: 10})
+        # The cut follows the bytes that are left: 13 is a size bin itself.
+        self.assertEqual((total, head, suffix), (13, 0, self.PAGE_SUFFIX))
+        scaled = {entry.name: entry for entry in make_pools(scale=3)}
+        _, suffix, _, total, head = _page_pack_layout(
+            scaled, {}, "cp0_pp0", split=True, apart=(PoolName.DRAFT,)
+        )
+        self.assertEqual((total, head), (39, _largest_size_bin(39)))
+        self.assertEqual(suffix, f"_cp0_pp0_pack1s{head}_k30-indexer9")
+
+    def test_tail_pages_only_get_a_draft_object(self):
+        store, _ = self._stored(2)
+        self.assertEqual(
+            sorted(store.objects),
+            sorted(
+                [f"{key}{self.PAGE_SUFFIX}" for key in self.KEYS]
+                + [f"c{self.DRAFT_SUFFIX}"]
+            ),
+        )
+        self.assertEqual(len(store.objects[f"a{self.PAGE_SUFFIX}"]), 13)
+        self.assertEqual(len(store.objects[f"c{self.DRAFT_SUFFIX}"]), 4)
+
+    def test_pre_window_pages_restore_without_a_draft_object(self):
+        store, source = self._stored(2)
+        target = make_linker(self, store, packed=True, draft_tail=True, seed=1)
+        before = page_bytes(target, self.DST)
+        # A request whose window is the last page: every page is a hit.
+        self.assertEqual(
+            target.lookup("rid", page_transfer(self.KEYS, tail_from=2)), [1, 2, 3]
+        )
+        future = target.prefetch(page_transfer(self.KEYS, self.DST, tail_from=2))
+        self.assertTrue(future.result(timeout=5))
+        want, got = page_bytes(source, self.SRC), page_bytes(target, self.DST)
+        # Two KV layers and the indexer: all three pages, byte for byte.
+        for index in range(3):
+            self.assertTrue(torch.equal(got[index], want[index]))
+        # Draft: the tail page is restored, the other rows are left alone.
+        self.assertTrue(torch.equal(got[3][2], want[3][2]))
+        self.assertTrue(torch.equal(got[3][:2], before[3][:2]))
+        self.assertFalse(torch.equal(got[3][:2], want[3][:2]))
+
+    def test_a_window_that_reaches_further_back_gets_no_hit_past_the_gap(self):
+        store, _ = self._stored(2)
+        target = make_linker(self, store, packed=True, draft_tail=True, seed=1)
+        # Needs draft KV from page "b" on, which was never stored.
+        self.assertEqual(
+            target.lookup("rid", page_transfer(self.KEYS, tail_from=1)), [1]
+        )
 
 
 class TestPagePackLayout(CustomTestCase):
