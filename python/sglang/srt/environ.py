@@ -1281,6 +1281,8 @@ class Envs:
     # the SHUFFLE KV layout that enables pa_decode_gluon for full-attn
     # decode without runtime permutes.
     SGLANG_AITER_KV_CACHE_LAYOUT = EnvStr("nhd")
+    # Reuse a single LDS tile for long Kimi-K3.1 TP8 sparse prefill on gfx950.
+    SGLANG_OPT_K31_SPARSE_MLA_PREFILL_SINGLE_TILE = EnvBool(False)
     SGLANG_ROCM_FUSED_DECODE_MLA = EnvBool(False)
     # Apply RoPE inside the ROCm fused MLA decode kernel instead of before it.
     SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION = EnvBool(True)
