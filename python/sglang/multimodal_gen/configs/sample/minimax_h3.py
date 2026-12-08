@@ -309,8 +309,7 @@ class MiniMaxH3SamplingParams(SamplingParams):
             )
         if not isinstance(self.pin_reference_audio, bool):
             raise ValueError(
-                "pin_reference_audio must be a bool, "
-                f"got {self.pin_reference_audio!r}"
+                f"pin_reference_audio must be a bool, got {self.pin_reference_audio!r}"
             )
 
     def build_request_extra(self, *, _seed_override: int | None = None) -> dict:

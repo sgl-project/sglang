@@ -544,4 +544,3 @@ def test_pinned_audio_rows_replace_generated_audio(renoise):
 
     expected = minimax_h3_fit_reference_audio_rows(pinned, num_frames=target_frames)
     assert torch.allclose(audio[branch.audio_target_slice], expected)
-
