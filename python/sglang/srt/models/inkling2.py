@@ -103,6 +103,7 @@ class Inkling2DecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_local = layer_id in config.local_layer_ids
         self.fused_norms = get_platform().is_hip
+        self.fused_attn_res_norm = _fused_attn_res_norm()
         # ROCm: the routed decode epilogue sums in another order than prefill
         self.routed_epilogue = not (
             self.fused_norms and get_exec().deterministic.enable_deterministic_inference
@@ -203,7 +204,7 @@ class Inkling2DecoderLayer(nn.Module):
         )
 
     def _attention_input_cuda(self, state, messages):
-        fused = _fused_attn_res_norm()
+        fused = self.fused_attn_res_norm
         if fused is None or not state.blocks:
             return None, None
         pre_w = (
@@ -215,17 +216,14 @@ class Inkling2DecoderLayer(nn.Module):
         norm_eps = self.attn_norm.eps if self.is_local else self.q_input_norm.eps
         attn_q = self._scaled_attn_res_query(state, "attn")
         if messages is not None:
-            if (
-                not get_platform().is_sm120
-                or not norm_ctrl_sm120.can_use_loop_ctrl_sm120(
-                    state.blocks,
-                    state.partial,
-                    messages.blocks,
-                    self.controller_weights,
-                    norm_w,
-                    self.config.loop_config["gate_rank"],
-                    normalize_values=state.attn_res.normalize_values,
-                )
+            if not norm_ctrl_sm120.can_use_loop_ctrl_sm120(
+                state.blocks,
+                state.partial,
+                messages.blocks,
+                self.controller_weights,
+                norm_w,
+                self.config.loop_config["gate_rank"],
+                normalize_values=state.attn_res.normalize_values,
             ):
                 return None, None
             out, mlp_msg = norm_ctrl_sm120.loop_pre_attn_rmsnorm(
@@ -265,7 +263,7 @@ class Inkling2DecoderLayer(nn.Module):
         return AttentionSources(*out.unbind(0)), None
 
     def _mlp_input_cuda(self, state, attention, messages, mlp_msg):
-        fused = _fused_attn_res_norm()
+        fused = self.fused_attn_res_norm
         if fused is None or self.mlp_norm.pre_weight is not None:
             return None
         is_boundary = state.attn_res.is_block_boundary(self.layer_id)
@@ -462,6 +460,7 @@ class Inkling2CausalLLM(nn.Module):
         self.config = config
         self.hidden_size = config.hidden_size
         self.start_layer, self.end_layer = 0, config.num_attention_layers
+        self.fused_attn_res_norm = _fused_attn_res_norm()
         self.layers_to_capture: list[int] = []
         self.embed_tokens = VocabParallelEmbedding(
             config.padded_vocab_size,
@@ -544,7 +543,7 @@ class Inkling2CausalLLM(nn.Module):
         else:
             state = self._run_loop(state, positions, forward_batch, captures)
         hidden = None
-        fused = _fused_attn_res_norm()
+        fused = self.fused_attn_res_norm
         if fused is not None:
             can_use, attn_res_norm = fused
             out_q = self.attn_res.scaled_query("output", 0)
@@ -579,7 +578,7 @@ class Inkling2CausalLLM(nn.Module):
         (each param becomes a row), for the fused attn_res + RMSNorm;
         then stack the message controllers and scale their queries.
         Reloads update both in place, so captured graphs keep their pointers."""
-        if _fused_attn_res_norm() is not None:
+        if self.fused_attn_res_norm is not None:
             for layer in self.layers:
                 if not layer.is_local and layer._qkv_norm_weight is None:
                     params = (

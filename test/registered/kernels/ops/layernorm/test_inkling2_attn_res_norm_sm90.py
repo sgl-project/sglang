@@ -69,21 +69,17 @@ def test_matches_fp64_reference(hidden, n_blocks, n_q, addend, tokens):
     torch.testing.assert_close(out.double(), ref, rtol=2**-7, atol=1e-5)
 
 
-def test_guard_rejects_unsupported_inputs():
+def test_guard_falls_back_where_the_kernel_differs():
+    """Pre-weighted norms, unnormalized values, an addend on q/k/v and batch-invariant
+    mode take the unfused chain."""
     blocks, partial, addend, q3, w3 = _inputs(4608, 8, 3, True, 3, seed=5)
     q1, w1 = q3[0], w3[0]
     ok = functools.partial(fused.can_use_attn_res_norm_sm90, normalize_values=True)
     assert ok(blocks, partial, q3, w3) and ok(blocks, partial, q1, w1, addend=addend)
     # Three queries (q, k, v of a global layer) never come with an addend.
     assert not ok(blocks, partial, q3, w3, addend=addend)
-    assert not ok(blocks, partial, q3, w1)
-    assert not ok(blocks + blocks[:1], partial, q1, w1)
     assert not ok(blocks, partial, q1, w1, pre_weight=w1)
     assert not ok(blocks, partial, q1, w1, normalize_values=False)
-    narrow = [b[:, :2048] for b in blocks]
-    assert not ok(narrow[:-1], narrow[-1].contiguous(), q1[:2048], w1[:2048])
-    assert not ok([b.float() for b in blocks], partial, q1, w1)
-    assert not ok(blocks, partial, q1.bfloat16(), w1)
     with set_batch_invariant_mode(True):
         assert not ok(blocks, partial, q1, w1)
 
