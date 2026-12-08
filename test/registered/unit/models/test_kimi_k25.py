@@ -687,6 +687,69 @@ def test_kimi_k3_gpu_oom_redoes_only_the_eager_images_of_a_batch():
     assert DEFERRED_PREPROCESSING_KEY not in eager.model_specific_data
 
 
+def test_kimi_k3_inline_cache_miss_casts_one_image_at_a_time():
+    """With one processor worker, an inline cache miss cast every resized image
+    before building any artifact, so the GPU held all the cast copies at once.
+    Where it fits one at a time, that redid every eager image on the CPU."""
+    hf = _CheckpointProcessor()
+    hf.tokenizer = _AnySizeTokenizer()
+    hf.media_processor.preprocess = lambda medias, return_tensors: {
+        "pixel_values": torch.ones(8 * len(medias), 588),
+        "grid_thws": torch.tensor([[1, 2, 4]] * len(medias)),
+    }
+    request = SimpleNamespace(video_data=None, mm_content_hashes=None)
+    attempts, on_gpu, cast_on_gpu = [], set(), []
+    hash_feature = resolve_multimodal_item_hash
+
+    with (
+        _k3_processor(hf, mm_preprocess_cache_size_mb=1) as processor,
+        patch.object(processor, "_should_defer_gpu_preprocessing", return_value=False),
+    ):
+        prepare = processor._processor.prepare_image_features
+
+        def prepare_on_gpu(images, *, allow_gpu=True, retry_on_cpu=True):
+            attempts.append(allow_gpu)
+            features, *rest = prepare(images, allow_gpu=False)
+            if allow_gpu:
+                on_gpu.update(id(feature) for feature in features)
+            return features, *rest
+
+        def cast(value):
+            if id(value) in on_gpu:
+                if cast_on_gpu:
+                    raise torch.OutOfMemoryError("CUDA out of memory")
+                cast_on_gpu.append(value)
+            return value.to(torch.bfloat16) if value.dtype == torch.float32 else value
+
+        def hash_then_move_to_host(*, feature, namespace):
+            cast_on_gpu.clear()
+            return hash_feature(feature=feature, namespace=namespace)
+
+        with (
+            patch.object(
+                processor._processor,
+                "prepare_image_features",
+                side_effect=prepare_on_gpu,
+            ),
+            patch.object(processor, "_cast_pixel_values", side_effect=cast),
+            patch(
+                "sglang.srt.multimodal.processors.kimi_k3.resolve_multimodal_item_hash",
+                side_effect=hash_then_move_to_host,
+            ),
+        ):
+            output = asyncio.run(
+                processor.process_mm_data_async(
+                    [_png_image_data(56, 28, (1, 1, 1)), _png_image_data(56, 28)],
+                    [1, 42, 2, 42, 3],
+                    request,
+                )
+            )
+
+    assert processor.mm_processor_executor is None
+    assert attempts == [True]
+    assert [item.feature.dtype for item in output.mm_items] == [torch.bfloat16] * 2
+
+
 def test_kimi_k3_expands_image_placeholders_with_original_dimensions():
     actual = _expand_k3_image_prompt_token_ids(
         [1, 99, 2, 99, 3],
@@ -1119,24 +1182,40 @@ def test_kimi_k3_rank_uses_ready_and_raw_images_after_a_partial_cache_hit():
 
 
 @pytest.mark.parametrize("keep_on_device", [False, True])
-def test_kimi_k3_artifact_hash_oom_reuses_resized_pixels(keep_on_device):
+@pytest.mark.parametrize("failing_step", ["cast", "hash"])
+def test_kimi_k3_artifact_gpu_oom_reuses_resized_pixels(failing_step, keep_on_device):
+    """A cache-miss artifact casts and hashes one image on the GPU. When either
+    allocation fails, that image finishes on the CPU instead of failing the request."""
     processor = object.__new__(KimiK3ImageProcessor)
     processor._feature_transport = SimpleNamespace(
         keep_mm_features_on_device=keep_on_device
     )
     host = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    expected = host.to(torch.bfloat16)
     feature = Mock(device=torch.device("cuda"))
     feature.cpu.return_value = host
+    cast_on_gpu = Mock(device=torch.device("cuda"))
+    cast_on_gpu.cpu.return_value = expected
     key = "sha256:" + "01" * 32
+
+    def cast(value):
+        if value.device.type != "cuda":
+            return value.to(torch.bfloat16)
+        if failing_step == "cast":
+            raise torch.OutOfMemoryError("GPU cast")
+        return cast_on_gpu
 
     def hash_feature(*, feature, namespace):
         if feature.device.type == "cuda":
             raise torch.OutOfMemoryError("GPU hash scratch")
         return resolve_multimodal_item_hash(feature=feature, namespace=namespace)
 
-    with patch(
-        "sglang.srt.multimodal.processors.kimi_k3.resolve_multimodal_item_hash",
-        side_effect=hash_feature,
+    with (
+        patch.object(processor, "_cast_pixel_values", side_effect=cast),
+        patch(
+            "sglang.srt.multimodal.processors.kimi_k3.resolve_multimodal_item_hash",
+            side_effect=hash_feature,
+        ),
     ):
         artifact = processor._make_artifact(
             content_digest="sha256:" + "ab" * 32,
@@ -1148,10 +1227,14 @@ def test_kimi_k3_artifact_hash_oom_reuses_resized_pixels(keep_on_device):
                 num_tokens=1, new_width=2, new_height=2, pad_width=0, pad_height=0
             ),
         )
-    feature.cpu.assert_called_once_with()
-    assert artifact.feature is (feature if keep_on_device else host)
+    (feature if failing_step == "cast" else cast_on_gpu).cpu.assert_called_once_with()
+    if failing_step == "hash" and keep_on_device:
+        assert artifact.feature is cast_on_gpu
+    else:
+        assert torch.equal(artifact.feature, expected)
+        assert artifact.feature.dtype == torch.bfloat16
     assert artifact.feature_hash == resolve_multimodal_item_hash(
-        feature=host, namespace=key
+        feature=expected, namespace=key
     )
 
 

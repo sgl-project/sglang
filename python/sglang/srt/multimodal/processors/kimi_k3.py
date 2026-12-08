@@ -703,23 +703,27 @@ class KimiK3ImageProcessor(
         deferred: Optional[KimiK3DeferredPreprocessing] = None,
     ) -> KimiK3ImagePreprocessArtifact:
         """Freeze one image's prompt-independent preprocessing result."""
-        feature = self._cast_pixel_values(feature)
+        cast = None
         # Use the same feature-hash contract as MultimodalDataItem.
         try:
+            cast = self._cast_pixel_values(feature)
             feature_hash = resolve_multimodal_item_hash(
-                feature=feature, namespace=artifact_key
+                feature=cast, namespace=artifact_key
             )
         except RuntimeError as error:
             if feature.device.type != "cuda" or not is_cuda_out_of_memory(error):
                 raise
-            # CPU and GPU use the same typed BLAKE3 identity. Keep the resized
-            # pixels and retry only the hash whose GPU scratch allocation failed.
-            host_feature = feature.cpu()
+            # The cast and the typed BLAKE3 identity match on the CPU. Keep the
+            # resized pixels and redo only the step whose GPU allocation failed.
+            host_feature = self._cast_pixel_values(
+                (feature if cast is None else cast).cpu()
+            )
             feature_hash = resolve_multimodal_item_hash(
                 feature=host_feature, namespace=artifact_key
             )
-            if not self.keep_mm_features_on_device:
-                feature = host_feature
+            if cast is None or not self.keep_mm_features_on_device:
+                cast = host_feature
+        feature = cast
         if not self.keep_mm_features_on_device and feature.device.type != "cpu":
             feature = feature.cpu()
         return KimiK3ImagePreprocessArtifact(
@@ -1040,26 +1044,30 @@ class KimiK3ImageProcessor(
         )
 
     def _prepare_image_features(
-        self, images, *, processor=None, allow_gpu=True, retry_on_cpu=True
+        self, images, *, processor=None, allow_gpu=True, retry_on_cpu=True, cast=True
     ):
         processor = processor or self._processor
         features, *rest = processor.prepare_image_features(
             unwrap_kimi_images(images), allow_gpu=allow_gpu, retry_on_cpu=retry_on_cpu
         )
-        return [self._cast_pixel_values(feature) for feature in features], *rest
+        if cast:
+            features = [self._cast_pixel_values(feature) for feature in features]
+        return features, *rest
 
     async def _run_preprocess_and_build_artifact_batch(self, entries):
         if self.mm_processor_executor is not None:
             return await super()._run_preprocess_and_build_artifact_batch(entries)
         artifacts, eager = self._stage_deferred_artifacts(entries)
+        # Each artifact casts its feature and moves it to the host before the next
+        # one is cast, so the GPU never holds every cast copy at once.
         features = await self._preprocess_inline(
-            [entries[index].media for index in eager]
+            [entries[index].media for index in eager], cast=False
         )
         return self._complete_artifacts(artifacts, entries, eager, features)
 
-    async def _preprocess_inline(self, images):
+    async def _preprocess_inline(self, images, *, cast=True):
         try:
-            return self._prepare_image_features(images, retry_on_cpu=False)
+            return self._prepare_image_features(images, retry_on_cpu=False, cast=cast)
         except RuntimeError as error:
             if not is_cuda_out_of_memory(error):
                 raise
@@ -1069,7 +1077,9 @@ class KimiK3ImageProcessor(
         # The CPU redo takes seconds; on the event loop it would stall every stream.
         return await asyncio.get_running_loop().run_in_executor(
             _CPU_REDO_POOL,
-            functools.partial(self._prepare_image_features, images, allow_gpu=False),
+            functools.partial(
+                self._prepare_image_features, images, allow_gpu=False, cast=cast
+            ),
         )
 
     async def process_mm_data_async(
