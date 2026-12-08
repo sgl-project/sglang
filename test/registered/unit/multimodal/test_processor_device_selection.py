@@ -296,8 +296,8 @@ class TestCpuDecode(CustomTestCase):
         ).build(None)
         image = SimpleNamespace(mode="RGB", load=lambda: None)
         for cls in (_StubProcessor, EmbeddingGemma2SGLangProcessor):
-            for path in ("fast_load_mm_data", "legacy_load_mm_data"):
-                with self.subTest(cls=cls.__name__, path=path):
+            for load in (cls.fast_load_mm_data, cls.legacy_load_mm_data):
+                with self.subTest(cls=cls.__name__, path=load.__name__):
                     processor = _make(cls, mm_preprocessing_device="cpu")
                     processor.gpu_image_decode = False
                     processor._gpu_image_decode_override = False
@@ -313,7 +313,8 @@ class TestCpuDecode(CustomTestCase):
                         ) as load_video,
                     ):
                         asyncio.run(
-                            getattr(processor, path)(
+                            load(
+                                processor,
                                 prompt="<image><video>",
                                 multimodal_tokens=tokens,
                                 image_data=["img"],
@@ -344,14 +345,18 @@ class TestCpuDecode(CustomTestCase):
                 return image
 
         tokens = MultimodalSpecialTokens(image_token="<image>").build(None)
-        for path in ("fast_load_mm_data", "legacy_load_mm_data"):
-            with self.subTest(path=path):
+        for load in (
+            _LegacyLoaderProcessor.fast_load_mm_data,
+            _LegacyLoaderProcessor.legacy_load_mm_data,
+        ):
+            with self.subTest(path=load.__name__):
                 loaded.clear()
                 processor = _make(_LegacyLoaderProcessor)
                 processor.io_executor = ThreadPoolExecutor(max_workers=1)
                 self.addCleanup(processor.io_executor.shutdown)
                 asyncio.run(
-                    getattr(processor, path)(
+                    load(
+                        processor,
                         prompt="<image>",
                         multimodal_tokens=tokens,
                         image_data=["img"],
