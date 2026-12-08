@@ -3523,20 +3523,29 @@ class KVCacheConfigurator:
         # buffers) for the full-attention layers, same as the SWA branch.
         if self.kv_cache_dtype_str == "mxfp8":
             return MHATokenToKVPoolMXFP8
+        if self.kv_cache_dtype_str.startswith("manifold_"):
+            from sglang.srt.mem_cache.manifold_kv_pool import MHATokenToKVPoolManifold
+
+            return MHATokenToKVPoolManifold
         return mha_pool_class
 
     def _build_mha_kv_pool(
         self, *, max_total_num_tokens: int, mha_pool_class: type, quant_method=None
     ) -> KVCache:
+        pool_kwargs: dict[str, Any] = {}
         if self.kv_cache_dtype_str == "mxfp8":
             pool_cls = MHATokenToKVPoolMXFP8
+        elif self.kv_cache_dtype_str.startswith("manifold_"):
+            from sglang.srt.mem_cache.manifold_kv_pool import MHATokenToKVPoolManifold
+
+            pool_cls = MHATokenToKVPoolManifold
+            pool_kwargs["manifold_dtype"] = self.kv_cache_dtype_str
         else:
             pool_cls = (
                 NoOpMHATokenToKVPool
                 if get_schedule().prefill_only_disable_kv_cache
                 else mha_pool_class
             )
-        pool_kwargs = {}
         if quant_method is not None:
             pool_kwargs["quant_method"] = quant_method
         else:

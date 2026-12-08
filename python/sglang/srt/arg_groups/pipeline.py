@@ -193,6 +193,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_indexer_kv_cache_compatibility,
         handle_int8_kv_cache_compatibility,
         handle_kv4_compatibility,
+        handle_manifold_kv_cache_compatibility,
         handle_mxfp8_kv_cache_compatibility,
         handle_nvfp4_prefill_kv_dequant_dtype,
         handle_page_major_kv_layout,
@@ -306,6 +307,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(handle_deterministic_inference, server_args)
     run_hook(handle_nvfp4_prefill_kv_dequant_dtype, server_args)
+    run_hook(handle_manifold_kv_cache_compatibility, server_args)
     run_hook(handle_attention_backend_compatibility, server_args)
     # Platform fallbacks must settle before Mamba chooses its cache strategy.
     from sglang.srt.arg_groups.model_hook import handle_mamba_radix_cache

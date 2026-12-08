@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
-
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
@@ -790,6 +789,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 cell_size += _int8_kv_overhead(
                     kv_row_elements, 2 * n, effective_num_layers
                 )
+            elif kvc.kv_cache_dtype_str.startswith("manifold_"):
+                from sglang.srt.layers.attention.manifold.format import (
+                    slot_size as manifold_slot_size,
+                )
+
+                eff_blk = max(64, int(kvc.page_size))
+                ss = manifold_slot_size(
+                    model_config.head_dim,
+                    kvc.kv_cache_dtype_str,
+                    block_size=eff_blk,
+                )
+                cell_size = n * ss * effective_num_layers
             elif self.kv_cache_dtype_str == "mxfp8":
                 scale_block_size = 32
                 cell_size += (
