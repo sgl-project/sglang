@@ -27,6 +27,9 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
+from sglang.kernels.ops.attention.dflash_causal_block_gfx950 import (
+    dflash_causal_block_gfx950,
+)
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
@@ -56,6 +59,11 @@ _use_dflash_block_splitkv = (
     _is_gfx95 or _gfx1250_try_gfx95()
 ) and envs.SGLANG_ROCM_MUSE_DFLASH_SPLITKV.get()
 _dflash_block_splitkv_logged: set = set()
+# Causal DFlash draft blocks (Qwen4-35B-A3B's DFlash2 draft) take their own split-KV kernel on gfx950.
+_use_dflash_causal_block_gfx950 = (
+    _is_gfx95 and envs.SGLANG_ROCM_MUSE_DFLASH_SPLITKV.get()
+)
+_dflash_causal_block_logged: set = set()
 
 try:
     _triton_version_parts = tuple(
@@ -962,40 +970,6 @@ def _fwd_kernel(
         )
 
 
-def _dflash_block_launch_gfx950(batch_size, kv_heads, group, fp8_dot):
-    """(splits, block_m, block_n) for dflash_block_splitkv on gfx950: ``kv_heads`` KV heads per rank, ``group`` Q
-    heads per KV head, ``fp8_dot`` when Q.K runs in FP8 (a non-causal block over an FP8 cache).
-
-    The launch follows the KV streams (requests x KV heads), since it cannot follow the prefix length under CUDA
-    graphs. A few streams spread the window over many workgroups: 32 splits and 16-row tiles. As the batch fills
-    the GPU the split count falls, which also cuts the FP32 partials the merge reads, and each stream moves to one
-    tile with its whole block (8 tokens x ``group`` heads), so the KV is read once. The thresholds are measured per
-    shape: 8 heads per KV head at 2 KV heads (a 16Q/2KV draft at TP1) and at 1 (TP2), and 4 or 2 heads (TP4, TP8).
-    With ``fp8_dot``, 2 KV heads keep 8 splits of 16-row, 128-key tiles at 4 to 11 requests (the whole-block tile
-    is slower there), and 1 KV head keeps 16 splits of them.
-    """
-    if fp8_dot:
-        if kv_heads == 1:
-            return 16, 16, 128
-        if 4 <= batch_size < 12:
-            return 8, 16, 128
-        many_splits, small_tiles, mid_splits = 2, 6, 16
-    elif group < 8:
-        many_splits, small_tiles, mid_splits = 8, 48, 24
-    elif kv_heads == 1:
-        many_splits, small_tiles, mid_splits = 4, 12, 32
-    else:
-        many_splits, small_tiles, mid_splits = 2, 6, 24
-    streams = batch_size * kv_heads
-    if streams <= many_splits:
-        splits = 32
-    elif streams <= mid_splits:
-        splits = 16
-    else:
-        splits = 8 if streams <= 64 else 4
-    return splits, 16 if streams <= small_tiles else 8 * group, 64
-
-
 def extend_attention_fwd(
     q_extend,
     k_extend,
@@ -1046,8 +1020,8 @@ def extend_attention_fwd(
     ``bf16_dot``: with an FP8 cache and BF16 q, upcast the cached K/V and run the
     prefix dots in BF16 instead of casting q and the probabilities to FP8 (no FP8
     prefix or zero-prefix kernel). No effect on a BF16 cache. Only the gfx95
-    DFlash-family draft backend sets it (triton_draft_hip.init_draft_backend); it
-    also lets that draft's causal or BF16-cache blocks take the split-KV kernel.
+    DFlash-family draft backend sets it (triton_draft_hip.init_draft_backend); on
+    gfx950 it also sends that draft's causal 8-row blocks to their split-KV kernel.
     ``block_boundaries``: [num_seqs, 2] int32, absolute (state end, question end),
     (-1, -1) = causal; ignored with a custom mask or ``is_causal=False``.
     """
@@ -1061,38 +1035,23 @@ def extend_attention_fwd(
     batch_size, head_num = qo_indptr.shape[0] - 1, q_extend.shape[1]
 
     # DFlash draft block: up to 64 requests x 8 query rows, 8 heads per KV head
-    # (1 or 2 KV heads), head_dim 128, against an FP8 or BF16 prefix cache. The generic
+    # (1 or 2 KV heads), head_dim 128, non-causal, against an FP8 prefix cache. The generic
     # kernel walks the whole window prefix in one program per (block, head);
     # split-KV spreads it across workgroups, with BF16 probabilities for P.V.
-    # A non-causal block over an FP8 cache (Muse-Spark's draft) takes it from any caller, with Q.K in FP8. Causal
-    # blocks and BF16 caches take it only with bf16_dot, which only the gfx95 DFlash-family draft backend sets, so
-    # a target's 8-token extends keep their path. Those blocks may also have 4 or 2 heads per KV head (a 16Q/2KV
-    # draft at TP4 / TP8), and over an FP8 cache they keep Q.K in BF16, as bf16_dot asks.
     # 2048-token window at 2 KV heads (TP4): 15.5 / 24.3 / 27.1 / 49.2 us at 8 / 12 / 16 / 32
     # requests with 8 splits vs 87 / 97 / 91 / 192 us generic (16 splits: 17.9 / 24.4 / 30.7 / 55.9).
-    dflash_kv_heads = k_extend.shape[1]
-    dflash_group = head_num // dflash_kv_heads if dflash_kv_heads in (1, 2) else 0
-    dflash_fp8_cache = k_buffer.dtype == torch.float8_e4m3fn
     if (
         _use_dflash_block_splitkv
         and 1 <= batch_size <= 64
         and Lq == Lk == Lv == 128
-        and head_num == dflash_group * dflash_kv_heads
+        and k_extend.shape[1] in (1, 2)
+        and head_num == 8 * k_extend.shape[1]
         and max_len_extend == 8
         and q_extend.shape[0] == batch_size * 8
+        and not is_causal
         and (sliding_window_size < 0 or sliding_window_size >= 8)
         and q_extend.dtype == k_extend.dtype == v_extend.dtype == torch.bfloat16
-        and k_buffer.dtype == v_buffer.dtype
-        and (
-            (not is_causal and dflash_fp8_cache and dflash_group == 8)
-            or (
-                bf16_dot
-                and dflash_group in (2, 4, 8)
-                and (
-                    (is_causal and dflash_fp8_cache) or k_buffer.dtype == torch.bfloat16
-                )
-            )
-        )
+        and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
         and k_buffer.ndim == v_buffer.ndim == 3
         and o_extend.is_contiguous()
         and custom_mask is None
@@ -1115,20 +1074,9 @@ def extend_attention_fwd(
                 sliding_window_size,
                 k_buffer.data_ptr(),
             )
-        if _is_gfx1250:
-            # gfx1250, 1 KV head (TP8), 2048-token window, from 16 requests: one 64-row tile per request (8 tokens
-            # x 8 heads, KV read once), 64-key tiles, 8 splits; faster than the default split-KV launch at these
-            # batches.
-            wide = dflash_kv_heads == 1 and batch_size >= 16
-            splits = 8 if dflash_kv_heads == 2 or wide else 16
-            block_m, block_n = (64, 64) if wide else (16, 128)
-        else:
-            splits, block_m, block_n = _dflash_block_launch_gfx950(
-                batch_size,
-                dflash_kv_heads,
-                dflash_group,
-                dflash_fp8_cache and not is_causal,
-            )
+        # gfx1250, 1 KV head (TP8), 2048-token window, from 16 requests: one 64-row tile per request (8 tokens x
+        # 8 heads, KV read once), 64-key tiles, 8 splits; faster than the default split-KV launch at these batches.
+        wide = _is_gfx1250 and k_extend.shape[1] == 1 and batch_size >= 16
         dflash_block_splitkv(
             q_extend,
             k_extend,
@@ -1141,14 +1089,74 @@ def extend_attention_fwd(
             kscale=k_scale,
             vscale=v_scale,
             softmax_scale=sm_scale,
-            splits=splits,
+            splits=8 if k_extend.shape[1] == 2 or wide else 16,
             pv_bf16=True,
-            qk_bf16=is_causal,
             out=o_extend,
             window_left=sliding_window_size,
-            block_m=block_m,
-            block_n=block_n,
-            causal=is_causal,
+            block_m=64 if wide else 16,
+            block_n=64 if wide else 128,
+        )
+        return
+
+    # Causal DFlash draft block on gfx950 (Qwen4-35B-A3B's DFlash2 draft): up to 64 requests x 8 query rows, 8, 4
+    # or 2 heads per KV head (1 or 2 KV heads: a 16Q/2KV draft at TP1 to TP8), head_dim 128, over an FP8 or BF16
+    # prefix cache. The block above is non-causal only, so the generic kernel took these: 151 us a layer at one
+    # request with a full 2048-token window, 9 us here. Taken only with bf16_dot, which only the gfx95
+    # DFlash-family draft backend sets, so a target's 8-token extends keep their path.
+    dflash_kv_heads = k_extend.shape[1]
+    if (
+        _use_dflash_causal_block_gfx950
+        and bf16_dot
+        and is_causal
+        and 1 <= batch_size <= 64
+        and Lq == Lk == Lv == 128
+        and dflash_kv_heads in (1, 2)
+        and head_num in (8 * dflash_kv_heads, 4 * dflash_kv_heads, 2 * dflash_kv_heads)
+        and max_len_extend == 8
+        and q_extend.shape[0] == batch_size * 8
+        and (sliding_window_size < 0 or sliding_window_size >= 8)
+        and q_extend.dtype == k_extend.dtype == v_extend.dtype == torch.bfloat16
+        and k_buffer.dtype == v_buffer.dtype
+        and k_buffer.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+        and k_buffer.ndim == v_buffer.ndim == 3
+        and kv_indices.dtype == torch.int64
+        and o_extend.is_contiguous()
+        and custom_mask is None
+        and block_boundaries is None
+        and sinks is None
+        and logit_cap <= 0
+        and xai_temperature_len <= 0
+        and score_mod is None
+        and aux_tensors is None
+        and lse_extend is None
+        and not skip_prefix
+        and not skip_extend
+        and not identity_kv_indices
+    ):
+        if k_buffer.data_ptr() not in _dflash_causal_block_logged:
+            _dflash_causal_block_logged.add(k_buffer.data_ptr())
+            logger.info(
+                "DFlash causal split-KV active (gfx950): Q=%s, window=%d, "
+                "prefix_cache=%d (%s)",
+                tuple(q_extend.shape),
+                sliding_window_size,
+                k_buffer.data_ptr(),
+                k_buffer.dtype,
+            )
+        dflash_causal_block_gfx950(
+            q_extend,
+            k_extend,
+            v_extend,
+            k_buffer,
+            v_buffer,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kscale=k_scale,
+            vscale=v_scale,
+            softmax_scale=sm_scale,
+            out=o_extend,
+            window_left=sliding_window_size,
         )
         return
 
