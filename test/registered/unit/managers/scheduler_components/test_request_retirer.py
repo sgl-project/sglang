@@ -154,8 +154,6 @@ class TestStreamThenRelease(CustomTestCase):
         self.assertEqual(ops, [])
 
     def test_releases_see_the_finished_len_from_before_the_send(self):
-        """A release frees the KV range finished_len bounds (lookahead, abort);
-        the send's fill must not reach it, and stays for later readers."""
         log = []
         filled, preset = FakeReq(rid="a"), FakeReq(rid="b", finished_len=2)
         self._run([filled, preset], log)

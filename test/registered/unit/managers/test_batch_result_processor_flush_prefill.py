@@ -193,7 +193,6 @@ class TestFlushPrefill(CustomTestCase):
         self.assertLess(log.index("consume"), log.index(SEND))
 
     def test_decode_sends_before_the_finished_release(self):
-        # An abort leaves finished_len to the send.
         for to_finish in (None, FINISH_ABORT()):
             with self.subTest(to_finish=to_finish):
                 reqs = [_decode_req("r0", 2, to_finish), _decode_req("r1", 8)]
@@ -208,7 +207,6 @@ class TestFlushPrefill(CustomTestCase):
                 )
 
     def test_decode_releases_before_an_auxiliary_consumer(self):
-        # A consumer defers only released requests.
         log = _run(
             SchedulerBatchResultProcessor,
             decode_reqs=[_decode_req("r0", 2)],

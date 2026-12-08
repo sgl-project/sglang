@@ -782,8 +782,6 @@ class TestAllocationIntegration(CustomTestCase):
         return scheduler.process_disagg_prefill_transfer_queue()
 
     def test_concluded_transfers_are_sent_before_their_release(self):
-        """A concluded transfer's final output is enqueued before its KV and
-        sender state are released, all within the same poll."""
         log = []
         done = self.mm_req("done", sent=True)
         failed = self.mm_req("failed", sent=False)

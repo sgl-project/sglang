@@ -36,7 +36,6 @@ class FakeReq(SimpleNamespace):
     exit_via = None
     send_via = None
     kv_sent_on_transfer_info = False
-    # Saved and restored around the send by `stream_then_release`.
     finished_len = None
 
 

@@ -1616,7 +1616,6 @@ class SchedulerDisaggregationPrefillMixin:
             return []
 
         done_reqs = []
-        # Concluded transfers' releases, run after their outputs are sent.
         release_ops: List[Callable[[], None]] = []
 
         parallel = get_parallel()
@@ -1794,8 +1793,7 @@ class SchedulerDisaggregationPrefillMixin:
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req, requested_abort: bool = False
     ) -> None:
-        """Conclude an inflight request whose KV transfer failed; the caller
-        releases it."""
+        """Conclude an inflight request whose KV transfer failed."""
         error_message = (
             f"Prefill transfer failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"

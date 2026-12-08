@@ -414,14 +414,6 @@ class SchedulerBatchResultProcessor:
         kv_ops: List[Callable[[], None]],
         skip_stream_req: Optional[Req],
     ) -> None:
-        """Send the outputs of ``stream_reqs``, the requests still in the batch, then
-        run the batch's queued KV calls in order and end the free group.
-
-        The loop queues each row's KV work (HiSparse finish, release, checkpoint,
-        staging admit) in row order. The send and the KV calls are coupled both
-        ways: stream_output sets finished_output and fills finished_len where it is
-        None, and release_kv_cache reads finished_len; see stream_then_release.
-        """
         stream_then_release(
             stream=lambda: self.output_streamer.stream_output(
                 stream_reqs, batch.return_logprob, skip_stream_req
@@ -439,7 +431,7 @@ class SchedulerBatchResultProcessor:
         skip_stream_req = None
         still_in_batch_rows = self._rows_still_in_batch(batch)
         self.token_to_kv_pool_allocator.free_group_begin()
-        # Each row's KV work, queued in row order for _flush_prefill.
+        # Each generation row's KV work, queued in row order for _flush_prefill.
         kv_ops: List[Callable[[], None]] = []
         checkpoint_reqs: List[Req] = []
 
@@ -1381,7 +1373,7 @@ class SchedulerBatchResultProcessor:
             )
 
         self.token_to_kv_pool_allocator.free_group_begin()
-        # Finished rows' KV releases, run after their outputs are sent.
+        # Releases of the requests finishing in this step, run after their send.
         release_ops: List[Callable[[], None]] = []
 
         # Folds the relay point's selection into the DAG and sets the finish
@@ -1765,7 +1757,6 @@ class SchedulerBatchResultProcessor:
             prepare_release(req)
 
     def _release_finished_req(self, req: Req, *, cache: bool) -> None:
-        """Release a finished request's KV; ``cache`` offloads or checkpoints it."""
         if get_disagg().disaggregation_decode_enable_offload_kvcache:
             if cache:
                 # The release waits for every Device->Host copy of the request to land.
