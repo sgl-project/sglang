@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CMO helpers — stream state lives in stream_management."""
+"""CMO helpers — stream state lives in stream_management; prefetch stays here."""
+
+import torch
 
 from sglang.srt.hardware_backend.npu.stream_management import (
     get_cmo_stream,
-    prepare_weight_cache,
     set_cmo_stream,
     wait_cmo_stream,
 )
@@ -14,3 +15,40 @@ __all__ = [
     "prepare_weight_cache",
     "wait_cmo_stream",
 ]
+
+
+def prepare_weight_cache(handle, cache, PREFETCH_MAX_SIZE=1000000000):
+    """
+    PREFETCH_MAX_SIZE: maximum size (bytes) for each prefetch operation.
+    This affects the time spent in prefetch:
+        time ≈ PREFETCH_MAX_SIZE / system_bandwidth
+    """
+    if cache is None:
+        return
+
+    from sgl_kernel_npu.operators import data_move as npu_data_move_ops
+
+    from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
+
+    if not is_npu_op_supported(npu_data_move_ops.prefetch):
+        return
+
+    stream = get_cmo_stream()
+    if stream is None:
+        stream = torch.npu.Stream()
+        set_cmo_stream(stream)
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        if isinstance(cache, list):
+            for weight in cache:
+                npu_data_move_ops.prefetch(
+                    weight,
+                    handle,
+                    PREFETCH_MAX_SIZE,
+                )
+        else:
+            npu_data_move_ops.prefetch(
+                cache,
+                handle,
+                PREFETCH_MAX_SIZE,
+            )
