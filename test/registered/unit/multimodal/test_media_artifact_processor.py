@@ -8,7 +8,11 @@ from typing import Optional
 
 from PIL import Image
 
-from sglang.srt.multimodal.cache import MultimodalPreprocessCache, snapshot_media
+from sglang.srt.multimodal.cache import (
+    MissAbandoned,
+    MultimodalPreprocessCache,
+    snapshot_media,
+)
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
@@ -149,14 +153,68 @@ class _HeldMissProcessor(_Processor):
         await super()._compute_cache_misses(*args)
 
 
-async def _fail_owner_while_waiting(processor, owner_inputs, waiter_inputs):
+_HANDSHAKE_TIMEOUT_S = 30
+
+
+async def _reach(step, event, task):
+    """Wait for ``event``, failing if ``task`` ends first or the step stalls."""
+    reached = asyncio.create_task(event.wait())
+    done, _ = await asyncio.wait(
+        {reached, task},
+        timeout=_HANDSHAKE_TIMEOUT_S,
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    if reached in done:
+        return
+    reached.cancel()
+    if task in done:
+        outcome = "cancelled" if task.cancelled() else task.exception() or "a result"
+        raise AssertionError(f"{step}: the request ended first with {outcome!r}")
+    raise AssertionError(f"{step}: timed out after {_HANDSHAKE_TIMEOUT_S} s")
+
+
+async def _fail_owner_while_waiting(
+    processor, owner_inputs, waiter_inputs, before_release=None
+):
     """Fail a request that owns its misses while a second one waits on them."""
     owner = asyncio.create_task(processor.prepare_media_artifacts(owner_inputs))
-    await processor.claimed.wait()
-    waiter = asyncio.create_task(processor.prepare_media_artifacts(waiter_inputs))
-    await processor.mm_preprocess_cache.joined.wait()
-    processor.release.set()
-    return await asyncio.gather(owner, waiter, return_exceptions=True)
+    tasks = [owner]
+    try:
+        await _reach("owner claims its misses", processor.claimed, owner)
+        waiter = asyncio.create_task(processor.prepare_media_artifacts(waiter_inputs))
+        tasks.append(waiter)
+        await _reach(
+            "waiter joins the owner's claim",
+            processor.mm_preprocess_cache.joined,
+            waiter,
+        )
+        if before_release is not None:
+            before_release()
+    finally:
+        processor.release.set()
+    return await asyncio.wait_for(
+        asyncio.gather(*tasks, return_exceptions=True), _HANDSHAKE_TIMEOUT_S
+    )
+
+
+class _AbandoningCache(MultimodalPreprocessCache):
+    """Every key a caller would join is owned by a request that abandons it."""
+
+    def __init__(self, max_size_bytes):
+        super().__init__(max_size_bytes)
+        self.abandoned_joins = 0
+
+    def lookup_or_claim_many(self, keys, **kwargs):
+        if not kwargs.get("join", True):
+            return super().lookup_or_claim_many(keys, **kwargs)
+        results = []
+        for key in keys:
+            (owner,) = super().lookup_or_claim_many([key])
+            (waiter,) = super().lookup_or_claim_many([key], **kwargs)
+            self.fail_miss(owner, MissAbandoned("another input failed"))
+            self.abandoned_joins += 1
+            results.append(waiter)
+        return results
 
 
 class TestMediaArtifactProcessor(CustomTestCase):
@@ -392,6 +450,47 @@ class TestMediaArtifactProcessor(CustomTestCase):
                     [artifact.content_digest for artifact in waiter],
                     [snapshot_media(b"fine").content_digest],
                 )
+
+    def test_waiter_computes_its_input_after_every_shared_claim_is_abandoned(self):
+        """A request whose input is abandoned by one owner after another stops
+        waiting after a bounded number of claims and processes its own copy."""
+        processor = _Processor()
+        processor.mm_preprocess_cache = _AbandoningCache(1024 * 1024)
+        try:
+            artifacts = asyncio.run(processor.prepare_media_artifacts([b"fine"]))
+        finally:
+            processor.close()
+
+        self.assertEqual(
+            [artifact.content_digest for artifact in artifacts],
+            [snapshot_media(b"fine").content_digest],
+        )
+        self.assertEqual(processor.mm_preprocess_cache.abandoned_joins, 3)
+        self.assertEqual(len(processor.batches), 1)
+
+    def test_reclaim_after_a_flush_does_not_repopulate_the_cache(self):
+        """A request that joined a claim before a flush still gets its input when
+        the claim is abandoned after the flush, but does not cache it."""
+        processor = _HeldMissProcessor(fail_in="decode")
+        try:
+            owner, waiter = asyncio.run(
+                _fail_owner_while_waiting(
+                    processor,
+                    [_CORRUPT, b"fine"],
+                    [b"fine"],
+                    before_release=processor.mm_preprocess_cache.clear,
+                )
+            )
+        finally:
+            processor.close()
+
+        self.assertIsInstance(owner, ValueError)
+        self.assertIsInstance(waiter, list, f"waiter failed: {waiter!r}")
+        self.assertEqual(
+            [artifact.content_digest for artifact in waiter],
+            [snapshot_media(b"fine").content_digest],
+        )
+        self.assertEqual(len(processor.mm_preprocess_cache), 0)
 
     def test_waiter_shares_the_decode_failure_of_its_own_input(self):
         """A request waiting on a corrupt input gets the owner's decode error,

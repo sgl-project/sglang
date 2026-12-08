@@ -50,7 +50,8 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality
 
-# Arbitrary; each retry needs a new owner whose other input fails too.
+# Arbitrary; each retry needs a new owner whose other input fails too. After
+# these, a request computes what is left itself.
 _MISS_CLAIM_ATTEMPTS = 3
 
 
@@ -399,9 +400,12 @@ class MediaArtifactCacheMixin:
         # claim again the ones another request abandoned
         resolved_by_key: dict[str, MediaArtifact] = {}
         pending_keys = list(first_index_by_key)
-        for _ in range(_MISS_CLAIM_ATTEMPTS):
-            abandoned = await self._claim_and_resolve_misses(
+        abandoned_generation: Optional[int] = None
+        for attempt in range(_MISS_CLAIM_ATTEMPTS + 1):
+            pending_keys, abandoned_generation = await self._claim_and_resolve_misses(
                 pending_keys,
+                abandoned_generation=abandoned_generation,
+                join=attempt < _MISS_CLAIM_ATTEMPTS,
                 first_index_by_key=first_index_by_key,
                 featureless_hit_mask=featureless_hit_mask,
                 snapshots=snapshots,
@@ -409,11 +413,8 @@ class MediaArtifactCacheMixin:
                 resolved_by_key=resolved_by_key,
                 modality=modality,
             )
-            if not abandoned:
+            if not pending_keys:
                 break
-            pending_keys = list(abandoned)
-        else:
-            raise next(iter(abandoned.values()))
 
         # 6. restore the original processor-input order
         for index, artifact in enumerate(artifacts):
@@ -429,16 +430,20 @@ class MediaArtifactCacheMixin:
         self,
         keys: Sequence[str],
         *,
+        abandoned_generation: Optional[int],
+        join: bool,
         first_index_by_key: Mapping[str, int],
         featureless_hit_mask: Sequence[bool],
         snapshots: Sequence[Optional[MediaSnapshot]],
         previous_metadata: Mapping[str, MediaArtifact],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
-    ) -> dict[str, MissAbandoned]:
+    ) -> tuple[list[str], Optional[int]]:
         """Compute the misses this request claims and wait for the others.
 
-        Returns the keys whose owner gave up because another input failed.
+        Returns the keys whose owner gave up because another input failed, and
+        the cache generation of their claims. With ``join=False`` this request
+        computes every miss itself, so it waits on no other request.
         """
         cache_results = self.mm_preprocess_cache.lookup_or_claim_many(
             list(keys),
@@ -446,6 +451,8 @@ class MediaArtifactCacheMixin:
                 artifact,
                 allow_featureless=featureless_hit_mask[first_index_by_key[key]],
             ),
+            abandoned_generation=abandoned_generation,
+            join=join,
         )
         misses_to_compute: list[CacheMiss[str, MediaArtifact]] = []
         for key, result in zip(keys, cache_results):
@@ -468,16 +475,17 @@ class MediaArtifactCacheMixin:
             # shared work outlives cancellation of this request
             await asyncio.shield(missed_task)
 
-        abandoned: dict[str, MissAbandoned] = {}
+        abandoned_keys: list[str] = []
         for key, result in zip(keys, cache_results):
             if isinstance(result, CacheMiss) and not result.should_compute:
                 try:
                     resolved_by_key[key] = await self.mm_preprocess_cache.wait_for_miss(
                         result
                     )
-                except MissAbandoned as error:
-                    abandoned[key] = error
-        return abandoned
+                except MissAbandoned:
+                    abandoned_keys.append(key)
+                    abandoned_generation = result.generation
+        return abandoned_keys, abandoned_generation
 
     async def prepare_media_artifacts_without_cache(
         self,
@@ -644,5 +652,5 @@ class MediaArtifactCacheMixin:
                 if missed.key == failing_key or not isinstance(error, Exception):
                     self.mm_preprocess_cache.fail_miss(missed, error)
                 else:
-                    self.mm_preprocess_cache.abandon_miss(missed, error)
+                    self.mm_preprocess_cache.abandon_miss(missed)
             raise
