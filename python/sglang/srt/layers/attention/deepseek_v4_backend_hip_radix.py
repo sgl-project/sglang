@@ -56,6 +56,7 @@ from sglang.kernels.ops.attention.dsv4.opus_sparse_prefill_hip import (
     combined_to_csr,
     opus_sparse_prefill,
 )
+from sglang.kernels.ops.attention.dsv4.q_rope_quant_hip import rope_q_inplace
 from sglang.kernels.ops.attention.dsv4.swapab_gluon_hip import swapab_attention
 from sglang.kernels.plugin_kernels.amd.spec import StepMetadata
 from sglang.srt.environ import envs
@@ -101,12 +102,16 @@ from sglang.srt.layers.attention.hip_flash_mla import (
     _apply_inverse_rope,
     flash_mla_with_kvcache_entrypoint,
     hip_attn_kv_splits,
+    hip_kv_layout_interleaved,
     resolve_hip_flashmla_backend,
 )
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.srt.mem_cache.dsv41_request_window import window_layout
+from sglang.srt.mem_cache.dsv41_request_window import (
+    direct_window_layout,
+    window_layout,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -889,6 +894,10 @@ class DeepseekV4HipRadixBackend(
 
     forward = DeepseekV4AttnBackend.forward
 
+    @property
+    def folds_encoder_swa_replay(self) -> bool:
+        return envs.SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY.get()
+
     # the ratio-1/2 compressor and indexer orchestration is the CUDA backend's, taken
     # unbound; HIP differs only in the paged top-k (_low_ratio_index_topk below)
     forward_low_ratio_sources = DeepseekV4AttnBackend.forward_low_ratio_sources
@@ -992,6 +1001,7 @@ class DeepseekV4HipRadixBackend(
         # exit_late_layer_tail.
         self.tail_source_kv_layer_id: Optional[int] = None
         self.encoder_replay = False
+        self.encoder_row_floor = None
         self.topk = get_spec().speculative_eagle_topk or 0
         assert self.topk in [0, 1], "MTP Topk > 1 not supported for DeepSeek V4"
         self.mtp_enabled = self.topk > 0
@@ -1019,6 +1029,10 @@ class DeepseekV4HipRadixBackend(
             # DSpark draft workers verify gamma rows; the server arg keeps the
             # CUDA-side convention gamma + 1.
             self.target_verify_num_draft_tokens = self.speculative_num_draft_tokens - 1
+        if self.token_to_kv_pool.swa_valid_from is not None:
+            assert self._uses_dspark_draft_window(), (
+                "the draft SWA ring is addressed only by the V4.1 DSpark block window"
+            )
         self._fp8_decode_num_heads = (
             model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size
         )
@@ -1220,6 +1234,7 @@ class DeepseekV4HipRadixBackend(
             num_tokens=num_tokens if cp_active else None,
             swa_replay_start=swa_replay_start,
             num_groups=len(req_pool_indices),
+            direct_window=attach_decode_streams,
         )
         # Normal prefill starts with a conservative exact_num_tokens=False.
         # Its CPU length mirror proves the exact query count without a D2H sync.
@@ -1523,6 +1538,7 @@ class DeepseekV4HipRadixBackend(
             out_loc=out_cache_loc,
             need_compress=need_compress,
             num_groups=bs,
+            direct_window=True,
         )
         # extend_seq_lens is uniform here (seq_lens already carries the draft
         # block, so the minimum above cannot trim it), hence an exact token count.
@@ -1597,6 +1613,7 @@ class DeepseekV4HipRadixBackend(
             max_seq_len=self.max_kv_len,
             out_loc=out_cache_loc,
             need_compress=need_compress,
+            direct_window=True,
         )
         self._attach_unified_kv_decode_streams(core_attn_metadata, req_pool_indices)
         indexer_metadata = (
@@ -1707,6 +1724,7 @@ class DeepseekV4HipRadixBackend(
             isinstance(metadata, DSV4Metadata)
             and forward_batch.out_cache_loc is not None
             and window is None
+            and self.token_to_kv_pool.swa_valid_from is None
         ):
             out_cache_loc = forward_batch.out_cache_loc
             if (
@@ -2105,6 +2123,7 @@ class DeepseekV4HipRadixBackend(
         use_prefill_cuda_graph: bool = False,
     ):
         self.encoder_replay = forward_batch.encoder_swa_replay
+        self.encoder_row_floor = forward_batch.encoder_swa_row_floor
         req_pool_indices = forward_batch.req_pool_indices
         seq_lens = forward_batch.seq_lens.to(torch.int32)
         seq_lens_cpu = forward_batch.seq_lens_cpu
@@ -2267,6 +2286,14 @@ class DeepseekV4HipRadixBackend(
             device=device,
             whole_extend=late_layer_whole_extend(forward_batch, dspark=self.is_dspark),
         )
+        if self.encoder_row_floor is not None:
+            # Folded hits: a tail row never reads below its request's replay start.
+            row_floor = _cuda_backend._pad_rows(
+                self.encoder_row_floor, num_rows=forward_batch.out_cache_loc.shape[0]
+            )
+            swa_replay_start = torch.maximum(
+                swa_replay_start, row_floor[token_indices].to(swa_replay_start.dtype)
+            )
         contiguous_start = (
             extend_lens_cpu[0] - tail_lens_cpu[0] if len(extend_lens_cpu) == 1 else None
         )
@@ -2801,7 +2828,6 @@ class DeepseekV4HipRadixBackend(
 
         if q.ndim == 4:
             q = q.squeeze(1)
-        device = q.device
         positions = forward_batch.positions.to(torch.int64)
         T = q.shape[0]
         positions = positions[:T]
@@ -3294,10 +3320,13 @@ class DeepseekV4HipRadixBackend(
         k_rope: Optional[torch.Tensor] = None,
         inv_rope: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         wo_a_quant_freqs: Optional[torch.Tensor] = None,
+        q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """inv_rope=(freqs_real, positions) has the kernel apply the inverse RoPE
-        to the last freqs_real.shape[-1] dims of every output head."""
+        to the last freqs_real.shape[-1] dims of every output head. q_rope_freqs, the same
+        pair: q arrives unroped; the V4.1 interleaved aiter_sparse route ropes it inside its
+        q quant, any other route ropes it in place first."""
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
             return q.new_empty(q.shape[0], q.shape[1], layer.v_head_dim)
 
@@ -3313,6 +3342,16 @@ class DeepseekV4HipRadixBackend(
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_triton,
         )
+
+        if q_rope_freqs is not None and not (
+            not is_unified_kv_triton()
+            and isinstance(core_attn_metadata, DSV4AttnMetadata)
+            and not self._opus_prefill_applies(q, forward_batch, compress_ratio)
+            and resolve_hip_flashmla_backend() == "aiter_sparse"
+            and hip_kv_layout_interleaved()
+        ):
+            rope_q_inplace(q, *q_rope_freqs)
+            q_rope_freqs = None
 
         if is_unified_kv_triton():
             o = self._forward_unified_kv(
@@ -3417,6 +3456,7 @@ class DeepseekV4HipRadixBackend(
             backend = resolve_hip_flashmla_backend()
             if (
                 backend == "aiter_sparse"
+                and q_rope_freqs is None
                 and 0 < q.shape[0] <= SWAPAB_MAX_BATCH
                 and q.shape[1:] == (1, SWAPAB_NUM_HEADS, SWAPAB_HEAD_DIM)
                 and q.dtype == torch.bfloat16
@@ -3476,6 +3516,14 @@ class DeepseekV4HipRadixBackend(
             )
             if inv_rope is not None:
                 input_dict["inv_rope"] = inv_rope
+            if q_rope_freqs is not None:
+                input_dict["q_rope_freqs"] = q_rope_freqs
+            if backend == "aiter_sparse" and hip_kv_layout_interleaved():
+                if core_attn_metadata._aiter_sparse_masked_indices is None:
+                    core_attn_metadata._aiter_sparse_masked_indices = {}
+                input_dict["csr_cache"] = (
+                    core_attn_metadata._aiter_sparse_masked_indices
+                )
             o = flash_mla_with_kvcache_entrypoint(**input_dict, backend=backend)[0]
 
             o = o.squeeze(1)
@@ -3493,9 +3541,17 @@ class DeepseekV4HipRadixBackend(
         forward_batch,
         *,
         rows_per_request=None,  # NOTE: only used in CP
+        index_q=None,
     ) -> None:
         """FlyDSL fp4 paged logits for decode, target-verify and ragged prefill;
-        target-verify takes the decode body (one-token rows)."""
+        target-verify takes the decode body (one-token rows).
+
+        Takes ``index_q`` because the borrowed ``forward_low_ratio_sources`` always
+        passes it, but HIP has no DeepGEMM decode path to project queries ahead, so
+        ``low_ratio_decode_index_positions`` returns None here and nothing is sent."""
+        assert index_q is None, (
+            "HIP paged top-k scores its own queries; index_q has no HIP path"
+        )
         # every body below rewrites the ratio's page indices in place
         self.forward_metadata.core_metadata.drop_folded_sparse_indices(
             layer.compress_ratio
@@ -3551,12 +3607,16 @@ class DeepseekV4HipRadixBackend(
         dspark_block_size: Optional[int] = None,
         swa_replay_start: Optional[torch.Tensor] = None,
         num_groups: Optional[int] = None,
+        direct_window: bool = False,
     ) -> DSV4AttnMetadata:
-        """swa_replay_start floors every row's window at that absolute position."""
+        """swa_replay_start floors every row's window at that absolute position.
+        direct_window: the rows are each request's newest positions (decode,
+        target-verify), so a request window addresses its ring in place."""
         seq_lens_casual = seq_lens_casual.to(torch.int32)
         raw_positions = seq_lens_casual - 1
 
         request_layout = None
+        swa_out_cache_loc = None
         window = self.token_to_kv_pool.request_window
         if window is not None:
             if self.encoder_replay:
@@ -3569,14 +3629,38 @@ class DeepseekV4HipRadixBackend(
                 )
                 group_first = torch.cummax(torch.where(starts, offset, 0), dim=0).values
                 swa_replay_start = raw_positions - (offset - group_first)
-            request_layout = window_layout(
-                req_pool_indices_repeated,
-                raw_positions,
-                zero_row=window.zero_row,
-                capacity=window.capacity,
-                floor=swa_replay_start,
-                num_groups=num_groups,
-            )
+            elif swa_replay_start is None and self.encoder_row_floor is not None:
+                # Folded replay: hits floor every row at their replay start;
+                # MLP-sync padding rows follow the real ones with floor 0.
+                swa_replay_start = _cuda_backend._pad_rows(
+                    self.encoder_row_floor, num_rows=raw_positions.shape[0]
+                )
+            if (
+                direct_window
+                and not self.encoder_replay
+                and envs.SGLANG_HIP_REQUEST_WINDOW_DIRECT.get()
+            ):
+                rows_per_request = max(1, self.target_verify_num_draft_tokens or 1)
+                assert window.capacity >= SWA_WINDOW + rows_per_request - 1, (
+                    f"ring capacity {window.capacity} cannot hold a {SWA_WINDOW}-row "
+                    f"window plus {rows_per_request} rows written in place"
+                )
+                request_layout = direct_window_layout(
+                    req_pool_indices_repeated,
+                    raw_positions,
+                    capacity=window.capacity,
+                    window=SWA_WINDOW,
+                    floor=swa_replay_start,
+                )
+            else:
+                request_layout = window_layout(
+                    req_pool_indices_repeated,
+                    raw_positions,
+                    zero_row=window.zero_row,
+                    capacity=window.capacity,
+                    floor=swa_replay_start,
+                    num_groups=num_groups,
+                )
             swa_page_indices = _pad_last_dim(
                 request_layout.indices, multiples_of=PAGE_INDEX_ALIGNED_SIZE
             )
@@ -3595,6 +3679,11 @@ class DeepseekV4HipRadixBackend(
                 out_loc=out_loc,
                 block_size=dspark_block_size,
             )
+            if self.token_to_kv_pool.swa_valid_from is not None:
+                swa_out_cache_loc = self._dspark_swa_ring_out_cache_loc(
+                    seq_lens_casual=seq_lens_casual,
+                    req_pool_indices_repeated=req_pool_indices_repeated,
+                )
         elif swa_replay_start is None:
             swa_page_indices = self.get_swa_page_indices(
                 seq_lens_casual=seq_lens_casual,
@@ -3637,6 +3726,7 @@ class DeepseekV4HipRadixBackend(
             index_topk=self.index_topk,
             low_ratios=self.low_ratios,
             request_window_layout=request_layout,
+            swa_out_cache_loc=swa_out_cache_loc,
         )
 
         if need_compress:
@@ -3677,6 +3767,9 @@ class DeepseekV4HipRadixBackend(
         return swa_indices.to(torch.int32)
 
     get_dspark_swa_page_indices = DeepseekV4AttnBackend.get_dspark_swa_page_indices
+    _dspark_swa_ring_out_cache_loc = (
+        DeepseekV4AttnBackend._dspark_swa_ring_out_cache_loc
+    )
 
 
 class DeepseekV4MultiStepBackend(DeepseekV4HipRadixBackend):
