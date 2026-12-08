@@ -135,6 +135,9 @@ def build_fixture(
         enable_int8_mamba_checkpoint=cfg.enable_int8_mamba_checkpoint,
         int8_mamba_ckpt_size=cfg.int8_mamba_ckpt_size,
         hybrid_cache_checkpoints_level=cfg.hybrid_cache_checkpoints_level,
+        enable_hybrid_cache_prompt_end_checkpoint=(
+            cfg.enable_hybrid_cache_prompt_end_checkpoint
+        ),
     )
     # The dummy HF config cannot supply mamba_cache_chunk_size, so preset
     # FLA_CHUNK_SIZE.

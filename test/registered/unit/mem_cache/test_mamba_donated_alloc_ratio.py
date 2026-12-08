@@ -10,6 +10,7 @@ skip_mamba leaves the matched prefix evictable, even ratio 2 recovers via
 eviction -- which is why the peak, not the decode steady state, sets the floor.
 """
 
+import itertools
 import unittest
 from array import array
 from types import MethodType, SimpleNamespace
@@ -109,6 +110,7 @@ def _build_peak(pool_size: int, lock_prefixes: bool):
     component.component_type = ComponentType.MAMBA
     component.host_only_checkpoint = False
     component.checkpoints_level = 3
+    component.publishes_prompt_end = False
 
     owned = [cache.allocator.alloc(1) for _ in range(N)]
     assert all(s is not None for s in owned)
@@ -319,11 +321,16 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
         self.assertEqual(cache.alloc_evict_params, [KVDemand(state_slots=1)] * 2)
 
     def test_unfinished_checkpoint_skips_donation_when_all_states_locked(self):
-        for extra_buffer, quantized in ((True, False), (True, True), (False, False)):
-            with self.subTest(extra_buffer=extra_buffer, quantized=quantized):
+        for prompt_end, (extra_buffer, quantized) in itertools.product(
+            (False, True), ((True, False), (True, True), (False, False))
+        ):
+            with self.subTest(
+                prompt_end=prompt_end, extra_buffer=extra_buffer, quantized=quantized
+            ):
                 component, cache, owned = _build_peak(
                     pool_size=2 * N, lock_prefixes=True
                 )
+                component.publishes_prompt_end = prompt_end
                 cache.enable_mamba_extra_buffer = extra_buffer
                 req = SimpleNamespace(
                     kv=SimpleNamespace(
@@ -356,6 +363,12 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
                     )
 
                 self.assertIsNone(params.mamba_value)
+                # With the prompt-end checkpoint on and a tracking slot, the
+                # request keeps its tracked state for a later checkpoint or its
+                # finish to publish; otherwise the checkpoint is dropped.
+                kept = prompt_end and extra_buffer
+                self.assertEqual(params.mamba_checkpoint_deferred, kept)
+                self.assertEqual(params.mamba_checkpoint_dropped, not kept)
                 self.assertEqual(req.kv.mamba_last_track_seqlen, 8)
                 self.assertTrue(torch.equal(req.kv.mamba_pool_idx, owned[0]))
                 self.assertEqual(len(cache.prefix_nodes), N)

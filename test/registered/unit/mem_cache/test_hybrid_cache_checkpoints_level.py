@@ -138,8 +138,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     req.mamba_branching_seqlen = branching_seqlen
                     if not extra_buffer:
                         self.assertIsNone(req.kv.mamba_last_track_seqlen)
-                    # Short of the prompt end, which publishes on its own.
-                    cache.checkpoint(req, up_to=12 if extra_buffer else 8)
+                    cache.checkpoint(req, up_to=16 if extra_buffer else 8)
                     self.assertEqual(
                         _cached_len(cache, PROMPT),
                         8 if branching_seqlen == 8 else 0,
@@ -147,32 +146,52 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     cache.unlock(req.lock)
                     cache.sanity_check()
 
-    def test_level2_publishes_complete_prompt(self):
+    def test_level2_publishes_complete_prompt_on_prefill_worker(self):
+        cache, allocator, pool = _build(2)
+        with get_disagg().override(disaggregation_mode="prefill"):
+            partial = _running_req(cache, allocator, pool, up_to=8)
+            cache.checkpoint(partial, up_to=8)
+            self.assertEqual(_cached_len(cache, PROMPT), 0)
+
+            req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+            cache.checkpoint(req, up_to=len(PROMPT))
+        self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_level2_publishes_complete_prompt_only_when_enabled(self):
         """A multi-turn conversation's next turn resumes from the previous prompt's
-        end, so a running request whose tracking reached the prompt end publishes
-        that state, on an aggregated worker as on a PD prefill worker."""
-        for mode in ("null", "prefill"):
-            # Building the cache publishes the runtime config the override needs.
-            cache, allocator, pool = _build(2)
-            with (
-                self.subTest(mode=mode),
-                get_disagg().override(disaggregation_mode=mode),
-            ):
+        end. An aggregated worker publishes that state while the request runs only
+        with --enable-hybrid-cache-prompt-end-checkpoint; without it the state
+        waits for the request's finish."""
+        for prompt_end in (False, True):
+            with self.subTest(prompt_end=prompt_end):
+                cache, allocator, pool = _build(
+                    2, enable_hybrid_cache_prompt_end_checkpoint=prompt_end
+                )
                 partial = _running_req(cache, allocator, pool, up_to=8)
                 cache.checkpoint(partial, up_to=8)
                 self.assertEqual(_cached_len(cache, PROMPT), 0)
 
                 req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
                 cache.checkpoint(req, up_to=len(PROMPT))
-                self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
-                cache.unlock(req.lock)
+                self.assertEqual(
+                    _cached_len(cache, PROMPT), len(PROMPT) if prompt_end else 0
+                )
+                if prompt_end:
+                    cache.unlock(req.lock)
+                else:
+                    self.assertIsNone(req.lock)
+                    self.assertEqual(req.kv.mamba_last_track_seqlen, len(PROMPT))
                 cache.sanity_check()
 
     def test_level2_pd_decode_prebuilt_publishes_no_prompt_end(self):
-        """A PD decode worker receives the prompt's live state but no tracked
-        snapshot of it, so the prebuilt request's checkpoint publishes nothing.
-        The prefill worker publishes the prompt end."""
-        cache, allocator, pool = _build(2)
+        """With the prompt-end checkpoint on, a PD decode worker's prebuilt request
+        still publishes nothing: it receives the prompt's live state but no
+        tracked snapshot of it. The prefill worker publishes the prompt end."""
+        cache, allocator, pool = _build(
+            2, enable_hybrid_cache_prompt_end_checkpoint=True
+        )
         with get_disagg().override(disaggregation_mode="decode"):
             req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
             req.kv.mamba_last_track_seqlen = None
@@ -183,9 +202,12 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.sanity_check()
 
     def test_level2_prompt_end_without_a_free_state_slot_publishes_at_finish(self):
-        """A prompt end that finds no free state slot keeps its state, so a
-        short answer that tracks nothing new still caches the prompt."""
-        cache, allocator, pool = _build(2)
+        """With the prompt-end checkpoint on, a prompt end that finds no free
+        state slot keeps its state, so a short answer that tracks nothing new
+        still caches the prompt."""
+        cache, allocator, pool = _build(
+            2, enable_hybrid_cache_prompt_end_checkpoint=True
+        )
         req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
         held = pool.mamba_allocator.alloc(pool.mamba_allocator.available_size())
         cache.checkpoint(req, up_to=len(PROMPT))
@@ -200,8 +222,9 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.sanity_check()
 
     def test_level2_finishes_when_running_requests_lock_every_int8_checkpoint(self):
-        """A request whose prompt-end checkpoint holds the only int8 slot still
-        finishes, and the tree keeps that checkpoint."""
+        """With the prompt-end checkpoint on, a request whose prompt-end checkpoint
+        holds the only int8 slot still finishes, and the tree keeps that
+        checkpoint."""
         for extra_buffer in (False, True):
             with self.subTest(extra_buffer=extra_buffer):
                 cache, allocator, pool = _build(
@@ -210,6 +233,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     enable_mamba_extra_buffer=extra_buffer,
                     enable_int8_mamba_checkpoint=True,
                     int8_mamba_ckpt_size=1,
+                    enable_hybrid_cache_prompt_end_checkpoint=True,
                 )
                 req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
                 cache.checkpoint(req, up_to=len(PROMPT))
@@ -258,7 +282,7 @@ class _SpecRequest:
     spec verifies, and a stop inside the last accepted run. ``written`` models the
     device: how many tokens the state in each tracking slot has consumed."""
 
-    def __init__(self, level, strategy, overlap, prompt_len):
+    def __init__(self, level, strategy, overlap, prompt_len, prompt_end=False):
         self.lazy = strategy == "extra_buffer_lazy"
         self.overlap = overlap
         cfg = CacheConfig(
@@ -271,6 +295,7 @@ class _SpecRequest:
             max_context_len=128,
             mamba_cache_size=8,
             hybrid_cache_checkpoints_level=level,
+            enable_hybrid_cache_prompt_end_checkpoint=prompt_end,
         )
         with patch(
             "sglang.test.kits.unified_radix_cache.fixtures.get_device",
@@ -336,7 +361,8 @@ class _SpecRequest:
 
     def prefill(self):
         """Track the prompt's aligned end as ScheduleBatch's extend does, then cache
-        the request as the prefill result does, which donates the state."""
+        the request as the prefill result does: level 3 donates the state, level 2
+        keeps it in the request."""
         req = self.req
         boundary = len(self.prompt) // SPEC_GRID * SPEC_GRID
         position = req.kv.mamba_next_track_idx
@@ -451,8 +477,10 @@ class _SpecRequest:
         return states
 
 
-def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop_at):
-    req = _SpecRequest(level, strategy, overlap, prompt_len)
+def _spec_request_states(
+    level, strategy, overlap, prompt_len, accept_lens, stop_at, prompt_end=False
+):
+    req = _SpecRequest(level, strategy, overlap, prompt_len, prompt_end)
     with get_context().override_server_args(
         mamba_radix_cache_strategy=strategy,
         mamba_track_interval=SPEC_GRID,
@@ -467,20 +495,31 @@ def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop
 
 
 class TestSpecDecodeRequestEndState(CustomTestCase):
-    """Level 2 keeps decode checkpoints in the request through every verify until
-    it finishes, and a stop inside a verify's accepted run finishes it mid-run.
-    A state the tree keeps under one length but written at another resumes the
-    next turn from the wrong state, with no error."""
+    """Level 2 keeps the prompt's checkpoint in the request through every verify
+    until it finishes, and a stop inside a verify's accepted run finishes it
+    mid-run. A state the tree keeps under one length but written at another
+    resumes the next turn from the wrong state, with no error."""
 
     def test_every_kept_state_holds_its_key(self):
-        for level, strategy, overlap in SPEC_CONFIGS:
-            with self.subTest(level=level, strategy=strategy, overlap=overlap):
+        configs = [config + (False,) for config in SPEC_CONFIGS] + [
+            config + (True,) for config in SPEC_CONFIGS if config[0] == 2
+        ]
+        for level, strategy, overlap, prompt_end in configs:
+            with self.subTest(
+                level=level, strategy=strategy, overlap=overlap, prompt_end=prompt_end
+            ):
                 for prompt_len, accept_lens in itertools.product(
                     (5, 8, 11), itertools.product((1, 3, 4), repeat=3)
                 ):
                     for stop_at in range(accept_lens[-1]):
                         states = _spec_request_states(
-                            level, strategy, overlap, prompt_len, accept_lens, stop_at
+                            level,
+                            strategy,
+                            overlap,
+                            prompt_len,
+                            accept_lens,
+                            stop_at,
+                            prompt_end,
                         )
                         wrong = [(key, got) for key, got in states if key != got]
                         self.assertFalse(
@@ -494,13 +533,38 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                 states = _spec_request_states(2, strategy, overlap, 11, (1, 1, 1), 0)
                 self.assertEqual(states, [(8, 8)])
 
-    def test_finish_adds_the_latest_decode_state(self):
+    def test_level2_finish_keeps_the_latest_decode_state(self):
+        # The second verify runs 15 -> 19 past 16; the finish keeps that state
+        # and drops the prompt's at 8 (one state per path).
+        for strategy in ("extra_buffer", "extra_buffer_lazy"):
+            with self.subTest(strategy=strategy):
+                states = _spec_request_states(2, strategy, True, 11, (4, 4, 1), 0)
+                self.assertEqual(states, [(16, 16)])
+
+    def test_level3_finish_adds_the_latest_decode_state(self):
         # The prefill donated the prompt's state at 8; the finish adds the state the
         # second verify tracked at 16 and keeps both on the path.
-        for level, strategy, overlap in SPEC_CONFIGS:
-            with self.subTest(level=level, strategy=strategy, overlap=overlap):
+        for strategy, overlap in (
+            ("extra_buffer", True),
+            ("extra_buffer", False),
+            ("extra_buffer_lazy", True),
+        ):
+            with self.subTest(strategy=strategy, overlap=overlap):
+                states = _spec_request_states(3, strategy, overlap, 11, (4, 4, 1), 0)
+                self.assertEqual(states, [(16, 16), (8, 8)])
+
+    def test_level2_prompt_end_checkpoint_keeps_the_prompt_state(self):
+        # With the prompt-end checkpoint on, the prefill publishes the prompt's
+        # state at 8 and the finish adds the state the second verify tracked at
+        # 16, as at level 3.
+        for strategy, overlap in (
+            ("extra_buffer", True),
+            ("extra_buffer", False),
+            ("extra_buffer_lazy", True),
+        ):
+            with self.subTest(strategy=strategy, overlap=overlap):
                 states = _spec_request_states(
-                    level, strategy, overlap, 11, (4, 4, 1), 0
+                    2, strategy, overlap, 11, (4, 4, 1), 0, prompt_end=True
                 )
                 self.assertEqual(states, [(16, 16), (8, 8)])
 

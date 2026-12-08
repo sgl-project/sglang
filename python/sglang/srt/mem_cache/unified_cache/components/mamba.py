@@ -50,7 +50,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_disagg, get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -103,6 +103,9 @@ class MambaComponent(TreeComponent):
         )
         self.mamba_max_states_per_path = get_exec().mamba.mamba_path_state_cap
         self.checkpoints_level = get_exec().mamba.hybrid_cache_checkpoints_level
+        self.publishes_prompt_end = (
+            get_exec().mamba.enable_hybrid_cache_prompt_end_checkpoint
+        )
         # --radix-eviction-policy state_cost: None keeps the LRU walk.
         self.state_cost = (
             StateCostStrategy(**(params.eviction_policy_config or {}))
@@ -946,15 +949,15 @@ class MambaComponent(TreeComponent):
             storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
         return ckpt_slot
 
-    def _keep_unpublished_state(self, insert_params: InsertParams) -> int:
-        # No slot to publish into: the request keeps its state and tracked
-        # length, so a later checkpoint or its finish can still publish it.
-        # A checkpoint keeps window rows behind it, so a tree with window slots
-        # drops it instead, and retirement measures from the request's frontier.
-        if self.cache.window_slots():
-            insert_params.mamba_checkpoint_dropped = True
-        else:
+    def _skip_checkpoint_without_slot(self, insert_params: InsertParams) -> int:
+        # With the prompt-end checkpoint on, the request keeps its state and
+        # tracked length, so its finish can still publish the prompt end. A
+        # checkpoint keeps window rows behind it, so a tree with window slots
+        # drops it, and retirement measures from the request's frontier.
+        if self.publishes_prompt_end and not self.cache.window_slots():
             insert_params.mamba_checkpoint_deferred = True
+        else:
+            insert_params.mamba_checkpoint_dropped = True
         return 0
 
     def _free_mamba_value(self, mamba_value: torch.Tensor) -> None:
@@ -1002,9 +1005,10 @@ class MambaComponent(TreeComponent):
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
         """Below checkpoint level 3 a running request publishes a state only at
-        its branching point and at its prompt end, where a conversation's next
-        turn resumes. A sliding-window tree keeps every chunk: prefill frees
-        window rows only behind a checkpoint the tree takes."""
+        its branching point or once its prompt is complete: on a PD prefill
+        worker, and with --enable-hybrid-cache-prompt-end-checkpoint on any
+        worker that tracked it. A sliding-window tree keeps every chunk: prefill
+        frees window rows only behind a checkpoint the tree takes."""
         if self.checkpoints_level >= 3 or self.cache.is_swa_enabled:
             return False
         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
@@ -1015,7 +1019,15 @@ class MambaComponent(TreeComponent):
             return False
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
         prompt_len = len(req.origin_input_ids)
-        return not (completed_len >= prompt_len and checkpoint_len <= prompt_len)
+        if get_disagg().disaggregation_mode == "prefill":
+            return completed_len < prompt_len
+        # A conversation's next turn resumes at the prompt end; decode
+        # checkpoints still wait for the finish.
+        return not (
+            self.publishes_prompt_end
+            and completed_len >= prompt_len
+            and checkpoint_len <= prompt_len
+        )
 
     # A state-only block-bidirectional prefill ends where its key ends,
     # so keeping its exact state spares later questions a recompute.
@@ -1132,12 +1144,12 @@ class MambaComponent(TreeComponent):
                 if self.cache.enable_mamba_extra_buffer:
                     new_slot = self._try_alloc_mamba_slot(req)
                     if new_slot is None:
-                        return self._keep_unpublished_state(insert_params)
+                        return self._skip_checkpoint_without_slot(insert_params)
                     storage, sub_pool = self._state()
                     ckpt_slot = self._try_alloc_int8_ckpt_slot()
                     if ckpt_slot is None:
                         storage.free_state_slots(sub_pool, new_slot)
-                        return self._keep_unpublished_state(insert_params)
+                        return self._skip_checkpoint_without_slot(insert_params)
                     src_active = storage.donate_tracking_slot(sub_pool, req, new_slot)
                     storage.store_checkpoint(sub_pool, src_active, ckpt_slot)
                     storage.free_state_slots(sub_pool, src_active)
@@ -1147,11 +1159,11 @@ class MambaComponent(TreeComponent):
                         req.kv.mamba_pool_idx.view(-1)
                     )
                     if mamba_value_donated is None:
-                        return self._keep_unpublished_state(insert_params)
+                        return self._skip_checkpoint_without_slot(insert_params)
             elif self.cache.enable_mamba_extra_buffer:
                 new_slot = self._try_alloc_mamba_slot(req)
                 if new_slot is None:
-                    return self._keep_unpublished_state(insert_params)
+                    return self._skip_checkpoint_without_slot(insert_params)
                 storage, sub_pool = self._state()
                 mamba_value_donated = storage.donate_tracking_slot(
                     sub_pool, req, new_slot
