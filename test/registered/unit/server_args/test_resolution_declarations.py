@@ -422,6 +422,34 @@ class TestResolutionDeclarations(CustomTestCase):
             "normalization is a declaration; the record keeps what was passed",
         )
 
+    def test_disabled_lora_clears_resolved_lora_paths_for_registry(self):
+        """Explicit `enable_lora=False` ignores supplied `lora_paths` by
+        clearing the resolved value before publishing to `LoRARegistry`."""
+        from sglang.srt.lora.lora_registry import LoRARegistry
+        from sglang.srt.runtime_context import get_lora, publish, reset_context
+
+        for supplied in (
+            ["sample=/unused/adapter"],
+            {"sample": "/unused/adapter"},
+        ):
+            with self.subTest(supplied=supplied):
+                server_args = self._resolve(
+                    {
+                        "enable_lora": False,
+                        "lora_paths": supplied,
+                    }
+                )
+                self.addCleanup(reset_context)
+                server_args.check_server_args()
+                publish(server_args, role="tokenizer")
+                self.assertFalse(get_lora().enable_lora)
+                self.assertIsNone(resolution_result(server_args, "lora_paths"))
+                self.assertIsNone(get_lora().lora_paths)
+                self.assertEqual(server_args.lora_paths, supplied)
+                registry = LoRARegistry(get_lora().lora_paths)
+                self.assertEqual(registry.get_all_adapters(), {})
+                reset_context()
+
     def test_an_undeclared_field_still_holds_the_raw_input(self):
         """Nothing writes a field behind the stash's back.
 
