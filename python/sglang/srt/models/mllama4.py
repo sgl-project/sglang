@@ -524,15 +524,28 @@ class Llama4ForConditionalGeneration(nn.Module):
                 filename="model.safetensors.index.json",
                 cache_dir=None,
             )
-            if index_file_path and os.path.exists(index_file_path):
+            if isinstance(index_file_path, str) and os.path.exists(index_file_path):
                 return self._check_vision_weights_in_index(index_file_path)
 
+            # Not cached yet: model init runs before the weights are downloaded,
+            # so on a cold cache the index is simply missing. Fetch just the
+            # (small) index file instead of wrongly assuming text-only.
+            from huggingface_hub import hf_hub_download
+
+            index_file_path = hf_hub_download(
+                repo_id=model_path,
+                filename="model.safetensors.index.json",
+                revision=getattr(config, "_commit_hash", None),
+            )
+            if isinstance(index_file_path, str) and os.path.exists(index_file_path):
+                return self._check_vision_weights_in_index(index_file_path)
         except Exception:
-            # If we can't access the cache, fall back to config-based detection
+            # If we can't access the cache or the Hub, fall back to config-based detection
             pass
 
-        # Fallback, assume text-only
-        return False
+        # Fallback: trust the config. Text-only checkpoints (e.g. modelopt fp8)
+        # are detected above via the index whenever it is reachable.
+        return getattr(config, "vision_config", None) is not None
 
     def _check_vision_weights_in_index(self, index_file: str) -> bool:
         """Check if the model.safetensors.index.json contains vision weights."""
