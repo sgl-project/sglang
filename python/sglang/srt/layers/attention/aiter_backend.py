@@ -187,11 +187,10 @@ logger = logging.getLogger(__name__)
 
 @functools.lru_cache(maxsize=1)
 def _log_inactive_fp8_prefill_q_once() -> None:
-    """One startup explanation per server, including multiple backend instances."""
     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
         logger.info(
             "SGLANG_ENABLE_AITER_FP8_PREFILL_Q is inactive for this backend configuration: "
-            "requires generic non-MLA unified extend with FP8 KV and a 4D cache; "
+            "requires a target backend with generic non-MLA unified extend, FP8 KV and a 4D cache; "
             "Muse models retain their existing Q policy, including generic fallbacks."
         )
 
@@ -1090,7 +1089,8 @@ class AiterAttnBackend(AttentionBackend):
         ):
             self.needs_cpu_seq_lens = False
         self._configure_fp8_prefill_q(
-            getattr(model_runner.model_config.hf_config, "model_type", None)
+            model_type=model_runner.model_config.hf_config.model_type,
+            is_draft_worker=model_runner.is_draft_worker,
         )
         self.muse_extend_fp8_q = (
             self.use_muse_attention_paths and envs.SGLANG_ROCM_MUSE_EXTEND_FP8_Q.get()
@@ -1366,11 +1366,13 @@ class AiterAttnBackend(AttentionBackend):
             return "auto"
         return "fp8_e4m3"
 
-    def _configure_fp8_prefill_q(self, model_type: Optional[str]) -> None:
-        """Read the startup option; preserve Muse policy on generic fallbacks too."""
+    def _configure_fp8_prefill_q(
+        self, *, model_type: str, is_draft_worker: bool
+    ) -> None:
         requested = envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.get()
         self._fp8_prefill_q_enabled = (
             requested
+            and not is_draft_worker
             and model_type not in ("muse_spark", "muse_spark_text")
             and not self.use_mla
             and not self.kv_cache_is_vectorized_5d
@@ -2127,13 +2129,12 @@ class AiterAttnBackend(AttentionBackend):
                 window=uni_window[0] + 1 if swa_gluon else 0,
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
-        # Static Q belongs only to generic unified attention. Keep Muse's
-        # dynamic quantizer, minimum-Q envelope, and dispatches unchanged.
+        # Startup excludes Muse, including generic fallbacks; per-call gates
+        # preserve already prepared Q and speculative/diffusion modes.
         if (
             self._fp8_prefill_q_enabled
-            and not self.use_muse_attention_paths
             and q_descale is None
-            and self.kv_cache_dtype == fp8_dtype
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         ):
             q_u, q_descale = self._quantize_q_fp8(q_u)
         unified_attention(

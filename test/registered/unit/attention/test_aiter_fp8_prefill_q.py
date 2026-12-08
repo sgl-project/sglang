@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import sglang.srt.layers.attention.aiter_backend as aiter_backend
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -17,7 +18,6 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 @pytest.fixture
 def case(monkeypatch):
     backend = object.__new__(aiter_backend.AiterAttnBackend)
-    backend._fp8_prefill_q_enabled = False
     backend.use_mla = False
     backend.kv_cache_is_vectorized_5d = False
     backend.use_triton_unified_attention = True
@@ -77,6 +77,13 @@ def case(monkeypatch):
     return backend, layer, batch, q, caches, quant, attention
 
 
+def configure(backend, *, enabled, model_type="gpt_oss", is_draft_worker=False):
+    with envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.override(enabled):
+        backend._configure_fp8_prefill_q(
+            model_type=model_type, is_draft_worker=is_draft_worker
+        )
+
+
 def run(case, sinks=None):
     backend, layer, batch, q, _, _, _ = case
     return backend._forward_extend_unified(
@@ -106,7 +113,6 @@ def test_prefill_opt_in_keeps_scales_and_output_buffer(
     case, enabled, fp8_kv, window, layout
 ):
     backend, layer, batch, q, caches, quant, attention = case
-    backend._fp8_prefill_q_enabled = enabled
     layer.sliding_window_size = window
     if not fp8_kv:
         backend.kv_cache_dtype = torch.bfloat16
@@ -114,6 +120,7 @@ def test_prefill_opt_in_keeps_scales_and_output_buffer(
     if layout == "heads":
         q = q.view(5, 4, 64)
         case = (*case[:3], q, *case[4:])
+    configure(backend, enabled=enabled)
     before = q.clone()
     sinks = torch.zeros(4)
     output = run(case, sinks=sinks)
@@ -147,7 +154,7 @@ def test_prefill_opt_in_keeps_scales_and_output_buffer(
 @pytest.mark.parametrize("enabled", [False, True])
 def test_existing_muse_dynamic_scale_is_preserved(case, monkeypatch, enabled):
     backend, _, _, q, _, quant, attention = case
-    backend._fp8_prefill_q_enabled = enabled
+    configure(backend, enabled=enabled, model_type="muse_spark")
     backend.use_muse_attention_paths = True
     backend.muse_extend_fp8_q = True
     monkeypatch.setattr(aiter_backend, "_MUSE_EXTEND_FP8_MIN_Q", 1)
@@ -168,7 +175,7 @@ def test_muse_specialized_consumers_keep_dynamic_q_descale(
     case, monkeypatch, enabled, route, window
 ):
     backend, layer, batch, q, _, quant, attention = case
-    backend._fp8_prefill_q_enabled = enabled
+    configure(backend, enabled=enabled, model_type="muse_spark")
     backend.use_muse_attention_paths = True
     backend.muse_extend_fp8_q = True
     backend.muse_extend_swa_gluon = True
@@ -217,7 +224,7 @@ def test_muse_specialized_consumers_keep_dynamic_q_descale(
 )
 def test_muse_fallback_q_is_unchanged(case, monkeypatch, enabled, route, unsupported):
     backend, layer, batch, q, _, quant, attention = case
-    backend._fp8_prefill_q_enabled = enabled
+    configure(backend, enabled=enabled, model_type="muse_spark")
     backend.use_muse_attention_paths = True
     backend.muse_extend_fp8_q = True
     monkeypatch.setattr(aiter_backend, "_MUSE_EXTEND_FP8_MIN_Q", 1)
@@ -261,34 +268,32 @@ def test_muse_fallback_q_is_unchanged(case, monkeypatch, enabled, route, unsuppo
     assert observed["q"].data_ptr() == q.data_ptr()
 
 
-def test_startup_option_default_enable_and_rollback(case, monkeypatch):
+def test_startup_option_default_enable_and_rollback(case):
     backend, _, _, _, _, quant, attention = case
-    monkeypatch.delenv("SGLANG_ENABLE_AITER_FP8_PREFILL_Q", raising=False)
-    backend._configure_fp8_prefill_q("gpt_oss")
-    run(case)
-    quant.assert_not_called()
-    assert attention.call_args.kwargs["q_descale"] is None
-    monkeypatch.setenv("SGLANG_ENABLE_AITER_FP8_PREFILL_Q", "1")
-    backend._configure_fp8_prefill_q("gpt_oss")
-    monkeypatch.setenv("SGLANG_ENABLE_AITER_FP8_PREFILL_Q", "0")
-    # A later environment change does not change this backend's decision.
-    run(case)
-    quant.assert_called_once()
-    assert attention.call_args.kwargs["q_descale"] is backend.q_scale
-    quant.reset_mock()
-    backend._configure_fp8_prefill_q("gpt_oss")
-    run(case)
-    quant.assert_not_called()
-    assert attention.call_args.kwargs["q_descale"] is None
+    with envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.override(False):
+        envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.clear()
+        backend._configure_fp8_prefill_q(model_type="gpt_oss", is_draft_worker=False)
+        run(case)
+        quant.assert_not_called()
+        assert attention.call_args.kwargs["q_descale"] is None
+        configure(backend, enabled=True)
+        # A later environment change does not change this backend's decision.
+        run(case)
+        quant.assert_called_once()
+        assert attention.call_args.kwargs["q_descale"] is backend.q_scale
+        quant.reset_mock()
+        configure(backend, enabled=False)
+        run(case)
+        quant.assert_not_called()
+        assert attention.call_args.kwargs["q_descale"] is None
 
 
 @pytest.mark.parametrize("model_type", ["muse_spark", "muse_spark_text"])
 def test_muse_generic_fallback_retains_original_q_policy(case, monkeypatch, model_type):
     backend, _, _, q, _, quant, attention = case
-    monkeypatch.setenv("SGLANG_ENABLE_AITER_FP8_PREFILL_Q", "1")
     # Specialized dispatch is unavailable; startup exclusion must still apply.
     assert not backend.use_muse_attention_paths
-    backend._configure_fp8_prefill_q(model_type)
+    configure(backend, enabled=True, model_type=model_type)
     run(case)
     quant.assert_not_called()
     assert attention.call_args.kwargs["q"].data_ptr() == q.data_ptr()
@@ -300,7 +305,6 @@ def test_unavailable_configuration_logs_once_and_keeps_q(
     case, monkeypatch, caplog, unavailable
 ):
     backend, _, _, q, caches, quant, attention = case
-    monkeypatch.setenv("SGLANG_ENABLE_AITER_FP8_PREFILL_Q", "1")
     if unavailable == "mla":
         backend.use_mla = True
     elif unavailable == "vectorized":
@@ -313,8 +317,8 @@ def test_unavailable_configuration_logs_once_and_keeps_q(
     aiter_backend._log_inactive_fp8_prefill_q_once.cache_clear()
     try:
         with caplog.at_level("INFO", logger=aiter_backend.__name__):
-            backend._configure_fp8_prefill_q("gpt_oss")
-            backend._configure_fp8_prefill_q("gpt_oss")
+            configure(backend, enabled=True)
+            configure(backend, enabled=True)
             run(case)
         messages = [
             r
@@ -331,8 +335,7 @@ def test_unavailable_configuration_logs_once_and_keeps_q(
 
 def test_generic_mixed_wide_softcap_uses_static_q(case, monkeypatch):
     backend, layer, batch, _, caches, quant, attention = case
-    monkeypatch.setenv("SGLANG_ENABLE_AITER_FP8_PREFILL_Q", "1")
-    backend._configure_fp8_prefill_q("gpt_oss")
+    configure(backend, enabled=True)
     layer.qk_head_dim = layer.v_head_dim = 512
     layer.scaling = 512**-0.5
     layer.logit_cap = 2.0
@@ -352,6 +355,37 @@ def test_generic_mixed_wide_softcap_uses_static_q(case, monkeypatch):
     assert observed["q_descale"] is backend.q_scale
     assert observed["softcap"] == 2.0
     torch.testing.assert_close(q, before)
+    assert output.data_ptr() == batch._attn_output.data_ptr()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [ForwardMode.TARGET_VERIFY, ForwardMode.DRAFT_EXTEND_V2, ForwardMode.DLLM_EXTEND],
+)
+def test_generic_speculative_and_diffusion_modes_preserve_original_q(case, mode):
+    """Target verify and draft/diffusion extend must not acquire static FP8 Q."""
+    backend, _, batch, q, _, quant, attention = case
+    configure(backend, enabled=True)
+    batch.forward_mode = mode
+    before = q.clone()
+    output = run(case)
+    quant.assert_not_called()
+    assert attention.call_args.kwargs["q"].data_ptr() == q.data_ptr()
+    assert attention.call_args.kwargs["q_descale"] is None
+    torch.testing.assert_close(q, before, rtol=0, atol=0)
+    assert output.data_ptr() == batch._attn_output.data_ptr()
+
+
+@pytest.mark.parametrize("mode", [ForwardMode.EXTEND, ForwardMode.MIXED])
+def test_draft_backend_preserves_q_even_in_prefill_modes(case, mode):
+    """Draft backends can prefill in EXTEND/MIXED; mode alone cannot exclude them."""
+    backend, _, batch, q, _, quant, attention = case
+    configure(backend, enabled=True, is_draft_worker=True)
+    batch.forward_mode = mode
+    output = run(case)
+    quant.assert_not_called()
+    assert attention.call_args.kwargs["q"].data_ptr() == q.data_ptr()
+    assert attention.call_args.kwargs["q_descale"] is None
     assert output.data_ptr() == batch._attn_output.data_ptr()
 
 

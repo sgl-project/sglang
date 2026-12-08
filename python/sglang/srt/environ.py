@@ -1293,9 +1293,8 @@ class Envs:
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
     SGLANG_USE_AITER_FP8_PER_TOKEN = EnvBool(False)
-    # Static FP8 Q for generic unified prefill/extend over FP8 KV changes
-    # numerics; enable only with model accuracy validation. Muse keeps its
-    # existing dynamic Q policy and fallbacks.
+    # Static FP8 Q enables FP8-by-FP8 QK in generic unified extend/mixed;
+    # validate long-context accuracy. Muse and speculative modes retain Q policy.
     SGLANG_ENABLE_AITER_FP8_PREFILL_Q = EnvBool(False)
     SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR = EnvInt(8192)
     # Smaller MegaMoEV2 capacity for decode steps; a step with an extend on any
