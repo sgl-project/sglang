@@ -283,11 +283,45 @@ class WeightCacheRLClient:
             )
         return results
 
+    def evict_unleased(
+        self,
+        *,
+        keep_visible: bool = True,
+        version: Optional[str] = None,
+        socket_index: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Evict old unleased weight versions from local daemon(s) to reclaim
+        GPU VMM physical pages between RL training steps."""
+        indices = (
+            [socket_index]
+            if socket_index is not None
+            else list(range(len(self.daemon_sockets)))
+        )
+        results = []
+        for idx in indices:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            sock.connect(self.daemon_sockets[idx])
+            try:
+                handshake_with_daemon(sock)
+                req: Dict[str, Any] = {
+                    "type": "evict",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "keep_visible": bool(keep_visible),
+                }
+                if version is not None:
+                    req["version"] = version
+                send_msg(sock, req)
+                results.append(recv_msg(sock))
+            finally:
+                sock.close()
+        return results
+
     @staticmethod
     def wake_engines(
         engine_urls: Union[str, Sequence[str]],
         *,
-        target_version: Optional[str] = None,
+        weight_version: Optional[str] = None,
         tags: Sequence[str] = ("weights", "kv_cache"),
         admin_api_key: Optional[str] = None,
         timeout: float = 120.0,
@@ -295,8 +329,8 @@ class WeightCacheRLClient:
         """Mode A colocated Wake (matches ``verl`` SGLangRollout.resume())."""
         urls = [engine_urls] if isinstance(engine_urls, str) else list(engine_urls)
         body: Dict[str, Any] = {"tags": list(tags)}
-        if target_version is not None:
-            body["target_version"] = target_version
+        if weight_version is not None:
+            body["weight_version"] = weight_version
         results = []
         for base in urls:
             t0 = time.perf_counter()
