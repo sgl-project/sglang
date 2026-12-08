@@ -283,6 +283,16 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             )
 
     def validate_server_args(self, server_args) -> None:
+        quantization = (server_args.quantization or "").lower()
+        if quantization in ("none", "bf16"):
+            server_args.quantization = None
+        elif (
+            (getattr(server_args, "num_gpus", None) or 1) == 1
+            and (current_platform.is_blackwell() or current_platform.is_sm120())
+        ) and quantization == "fp8":
+            # Block-scaled MXFP8 is the measured TP1 FP8 backend on these GPUs.
+            # Keep the per-channel fallback elsewhere, including TP > 1.
+            server_args.quantization = "mxfp8"
         # Reject known-inexact VAE modes before any large component download.
         self.vae_config.resolved_parallel_decode_mode()
         if server_args.performance_mode == "memory":
