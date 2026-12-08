@@ -230,6 +230,9 @@ class PoolTransfer:
     group_pages: int = 0
     # Logical-page KV sharding: owner class of the first page; owners cycle.
     start_owner: Optional[int] = None
+    # Tail-only pools (the store's `tail_pools`) are kept for keys[tail_from:]
+    # only; the pages before it are neither probed, written nor read.
+    tail_from: Optional[int] = None
 
     def __post_init__(self):
         self.name = host_pool_name(self.name)

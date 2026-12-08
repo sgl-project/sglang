@@ -114,6 +114,39 @@ Options:
 * `SGLANG_LINKER_OWNED_LOG_INTERVAL_S` (default `10`): period of the
   `Linker owned state` log line (reads in flight, reserved tokens, counters).
 
+### Draft KV for the last window only (`draft_tail_tokens`)
+
+```bash
+--unified-cache-external-linker-config '{"load_mode":"owned","draft_tail_tokens":4096,"master_server_address":"HOST:50051","metadata_server":"P2PHANDSHAKE","protocol":"rdma"}'
+```
+
+With a speculative draft model whose layers all use a sliding window, the draft
+reads the last window of positions and nothing before it. `draft_tail_tokens`
+(default `0`: off) keeps a page's draft KV in the store only when the prompt that
+inserted the page had it in its last `draft_tail_tokens` tokens:
+
+* **Write.** A request's inserted pages get a draft object from the first page of
+  its window on. Target KV is written for every page, as before.
+* **Hit.** A stored prefix is usable when the draft objects of the request's
+  window pages below the hit exist; the hit is cut back to the first missing one.
+  Pages before the window are not asked about.
+* **Read.** Draft objects are read for the window pages only.
+
+A page read without draft KV sits in the device cache with draft rows that hold
+no data. The linker remembers those pages until a request inserts a page it
+computed into the same slots. A later request whose window covers one has its
+device prefix capped at that page, on every rank alike, and computes from there.
+
+Requirements and limits:
+
+* `load_mode` `owned`; `prefetch` and `layer_wise` reject the option.
+* A sidecar draft KV pool (the linker fails at start without one).
+* `draft_tail_tokens` must be at least the draft model's `sliding_window`; the
+  linker checks it against the draft model's `config.json` when the value is
+  there. Do not enable it for a draft model with a full-attention layer.
+* The `Linker owned state` log line gains `draft_tail_*` counters (pages loaded
+  and written with and without draft KV, device prefixes capped).
+
 ### Staged loads
 
 Each load reads every page object's layers as separate ranges, one transfer per

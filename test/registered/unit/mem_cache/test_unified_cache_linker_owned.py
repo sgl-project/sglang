@@ -43,6 +43,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.draft_store_tail import DraftStoreTail
 from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -1142,6 +1143,135 @@ def test_owned_is_a_valid_load_mode_and_prefetch_layer_wise_are_untouched():
         pass
     else:
         raise AssertionError("an unknown load mode was accepted")
+
+    # ---- draft tail: draft KV kept for the last window of a prompt ----
+
+    def _tail_fixture(self):
+        cache, backend, allocator = self._fixture()
+        # A window of one page: a prompt of L tokens needs draft KV from page
+        # (L - 2) // 2 on.
+        backend.draft_tail = DraftStoreTail(PAGE, PAGE)
+        return cache, backend, allocator
+
+    def test_draft_tail_rides_the_lookup_and_the_load(self):
+        cache, backend, allocator = self._tail_fixture()
+        req = self._request("a")  # 7 tokens: pages 0-2 in the store, tail = page 2
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        (_, lookups), _ = backend.lookup.call_args
+        assert [t.tail_from for t in lookups] == [2]
+        ((transfers,), _) = backend.prefetch.call_args
+        kv = transfers[0]
+        assert kv.name == PoolName.KV and kv.tail_from == 2
+        # The two pages read without draft KV are remembered by their slots.
+        kv_pages = (kv.device_indices[::PAGE] // PAGE).tolist()
+        assert backend.draft_tail.missing == set(kv_pages[:2])
+        state = cache.linker.owned.state()
+        assert state["draft_tail_pages_without_draft"] == 2
+        assert state["draft_tail_loaded_pages"] == 3
+        assert state["draft_tail_loaded_draft_pages"] == 1
+
+    def test_draft_tail_is_off_without_the_switch(self):
+        cache, backend, allocator = self._fixture()
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        (_, lookups), _ = backend.lookup.call_args
+        ((transfers,), _) = backend.prefetch.call_args
+        assert [t.tail_from for t in lookups + transfers] == [None, None]
+        assert not any(
+            key.startswith("draft_tail") for key in cache.linker.owned.state()
+        )
+
+    def test_device_page_without_draft_caps_the_prefix_of_a_request_that_needs_it(
+        self,
+    ):
+        cache, backend, allocator = self._tail_fixture()
+        hit = self._request("h", 5, start=400)  # window = page 1
+        self._publish_prefix(cache, backend, allocator, hit, 4)
+        long = self._request("l", 9, start=400)  # window = page 3: past the device
+        node = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(hit.origin_input_ids[:4]))
+        ).last_device_node
+        slots = cache.path_device_indices(node)
+        # Page 1 of the prefix was read from the store without its draft KV.
+        backend.draft_tail.missing = {int(slots[PAGE]) // PAGE}
+        ops = []
+        reduce = cache._all_reduce_attn_groups
+        cache._all_reduce_attn_groups = lambda value, op: (
+            ops.append(op),
+            reduce(value, op),
+        )[1]
+        self._enqueue(cache, hit, long)
+        self._load_admission(cache, [hit, long])
+        owned = cache.linker.owned
+        assert hit.draft_tail_prefix_cap == PAGE
+        assert torch.distributed.ReduceOp.MIN in ops
+        # The request computes from the cap on (the cap bounds its key too).
+        assert owned.plain[hit.cache_request_handle] == PAGE
+        assert hit.cache_request_handle not in owned.loads
+        assert owned.counters["draft_tail_device_caps"] == 1
+        assert owned.counters["draft_tail_capped_tokens"] == PAGE
+        # The cap holds when the request is matched again.
+        hit.init_next_round_input(cache, cow_mamba=False)
+        assert hit.prefix_len == PAGE
+        # A request whose window lies past that page keeps the whole prefix.
+        assert getattr(long, "draft_tail_prefix_cap", None) is None
+        assert owned.loads[long.cache_request_handle].start == 2 * PAGE
+
+    def test_insert_writes_draft_for_the_inserting_prompt_s_tail_only(self):
+        cache, backend, allocator = self._tail_fixture()
+        backend.offload = MagicMock(return_value=True)
+        req = self._request("a")  # 7 tokens: tail = page 2
+        req.full_untruncated_fill_ids = req.origin_input_ids
+        cache.linker.insert_req = req
+        self._publish_prefix(cache, backend, allocator, req, 6)
+        (transfers,), _ = backend.offload.call_args
+        kv = next(t for t in transfers if t.name == PoolName.KV)
+        assert len(kv.keys) == 3 and kv.tail_from == 2
+        assert backend.draft_tail.stats["offload_draft_pages"] == 1
+        # No inserting request known: every page keeps its draft KV.
+        cache.linker.insert_req = None
+        other = self._request("b", start=300)
+        self._publish_prefix(cache, backend, allocator, other, 6)
+        (transfers,), _ = backend.offload.call_args
+        assert next(t for t in transfers if t.name == PoolName.KV).tail_from == 0
+
+    def test_insert_never_writes_draft_from_rows_that_hold_none(self):
+        cache, backend, allocator = self._tail_fixture()
+        backend.offload = MagicMock(return_value=True)
+        req = self._request("a", 5)  # tail = page 1
+        req.full_untruncated_fill_ids = req.origin_input_ids
+        cache.linker.insert_req = req
+        # Every slot is marked: whichever the insert takes holds no draft KV.
+        backend.draft_tail.missing = set(range(KV // PAGE))
+        self._publish_prefix(cache, backend, allocator, req, 4)
+        (transfers,), _ = backend.offload.call_args
+        kv = next(t for t in transfers if t.name == PoolName.KV)
+        assert kv.tail_from == len(kv.keys) == 2
+        assert backend.draft_tail.stats["offload_pages_without_draft"] == 1
+
+    def test_pages_a_request_computed_carry_draft_again(self):
+        cache, backend, allocator = self._tail_fixture()
+        tail = backend.draft_tail
+        tail.missing = {5, 6, 7, 8}
+        values = torch.arange(5 * PAGE, 9 * PAGE)  # KV pages 5..8
+        req = SimpleNamespace(
+            kv=SimpleNamespace(cache_protected_len=0),
+            storage_hit_start=0,
+            storage_hit_length=2 * PAGE,  # pages 5, 6 were loaded
+        )
+        cache.linker.begin_insert(req, values)
+        assert cache.linker.insert_req is req
+        assert tail.missing == {5, 6}
+        cache.linker.end_insert()
+        assert cache.linker.insert_req is None
+        # A device prefix the request did not compute keeps its marks.
+        req = SimpleNamespace(
+            kv=SimpleNamespace(cache_protected_len=PAGE), storage_hit_start=None
+        )
+        cache.linker.begin_insert(req, values[: 2 * PAGE])
+        assert tail.missing == {5}
 
 
 class TestMooncakeOwnedRead(CustomTestCase):

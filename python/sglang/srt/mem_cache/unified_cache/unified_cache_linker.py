@@ -444,6 +444,8 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids: list[str] = []
         # Loaded tails stay outside the tree until their forward completes.
         self.private_load_indices: dict[str, torch.Tensor] = {}
+        # The request whose insert is walking the tree (draft tail only).
+        self.insert_req: Optional[Req] = None
         self.inflight_load_index = -1
         # PP loads the backend refused to queue, reported as failed after the forward.
         self.rejected_pp_loads: set[str] = set()
@@ -1044,6 +1046,99 @@ class UnifiedCacheLinkerWrapper:
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
 
+    # ---- draft tail: draft KV kept for the last window of a prompt ----
+
+    @property
+    def draft_tail(self):
+        return getattr(self.cache_linker, "draft_tail", None)
+
+    def set_draft_tail(
+        self,
+        transfers: Sequence[PoolTransfer],
+        prompt_len: Optional[int],
+        first_token: int,
+    ) -> int:
+        """Tell the store which pages of these transfers, a span starting at
+        ``first_token``, need draft KV for a prompt of ``prompt_len`` tokens
+        (None: all of them); returns the first one."""
+        tail = self.draft_tail
+        if tail is None:
+            return 0
+        first = 0
+        for transfer in transfers:
+            if transfer.name == PoolName.KV and transfer.keys:
+                first = tail.tail_from(prompt_len, first_token, len(transfer.keys))
+                transfer.tail_from = first
+        return first
+
+    def _kv_pages(self, device_indices: torch.Tensor) -> list[int]:
+        page = self.cache.page_size
+        return (device_indices[::page] // page).tolist()
+
+    def begin_insert(self, req: Req, values: torch.Tensor) -> None:
+        """An insert of ``req``'s record ``values`` (slot per token, from the
+        prompt's start) is about to walk the tree."""
+        tail = self.draft_tail
+        if tail is None:
+            return
+        self.insert_req = req
+        if not tail.missing:
+            return
+        # The pages this request computed carry their draft KV; the ones it
+        # took from the tree or loaded keep what they had.
+        page = self.cache.page_size
+        loaded_end = 0
+        if getattr(req, "storage_hit_start", None) is not None:
+            loaded_end = req.storage_hit_start + (req.storage_hit_length or 0)
+        first = -(-max(req.kv.cache_protected_len, loaded_end) // page) * page
+        if first < len(values):
+            tail.mark_computed(self._kv_pages(values[first:]))
+
+    def end_insert(self) -> None:
+        self.insert_req = None
+
+    def draft_tail_device_cap(self, req: Req, device_len: int) -> Optional[int]:
+        """Where ``req``'s device prefix has to stop because a page of its
+        draft window was read without draft KV; None when it is whole."""
+        tail = self.draft_tail
+        if tail is None or not tail.missing:
+            return None
+        page = self.cache.page_size
+        first = tail.first_page(len(req.full_untruncated_fill_ids))
+        if first * page >= device_len:
+            return None
+        slots = self.cache.path_device_indices(req.last_node)
+        window = slots[first * page : device_len // page * page]
+        missing = tail.first_missing(self._kv_pages(window))
+        return None if missing is None else (first + missing) * page
+
+    def _set_offload_draft_tail(
+        self, node_id: NodeId, transfers: list[PoolTransfer]
+    ) -> None:
+        """Draft KV is written for the pages of the node that lie in the
+        inserting request's last window, and never from rows that hold none."""
+        tail = self.draft_tail
+        kv = next((t for t in transfers if t.name == PoolName.KV), None)
+        if tail is None or kv is None or not kv.keys:
+            return
+        page = self.cache.page_size
+        info = self.cache.tree_core.collect_path_info([node_id])[0][-1]
+        req = self.insert_req
+        first = self.set_draft_tail(
+            transfers,
+            len(req.full_untruncated_fill_ids) if req is not None else None,
+            info.path_end - len(kv.keys) * page,
+        )
+        if tail.missing and first < len(kv.keys):
+            kv_pages = self._kv_pages(kv.device_indices[first * page :])
+            holes = [i for i, kv_page in enumerate(kv_pages) if kv_page in tail.missing]
+            if holes:
+                tail.stats["offload_pages_without_draft"] += len(holes)
+                first += holes[-1] + 1
+                kv.tail_from = first
+        tail.stats["offload_pages"] += len(kv.keys)
+        tail.stats["offload_draft_pages"] += len(kv.keys) - first
+
     def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
         if self.metrics is not None:
             self.metrics.increment_linker_lookup_tokens(lookup_tokens, hit_tokens)
@@ -1088,7 +1183,14 @@ class UnifiedCacheLinkerWrapper:
         return pages if leased.item() else 0
 
     def _lease_agreed_prefix(
-        self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
+        self,
+        *,
+        rid: str,
+        hashes: list[str],
+        restorable: list[int],
+        pages: int,
+        prompt_len: Optional[int] = None,
+        first_token: int = 0,
     ) -> bool:
         """Re-look up an agreed prefix shorter than this rank's longest hit, which its lookup did not lease."""
         if pages >= max(restorable, default=0):
@@ -1101,6 +1203,7 @@ class UnifiedCacheLinkerWrapper:
         ]
         if any(transfer is None for transfer in lookups):
             return False
+        self.set_draft_tail(lookups, prompt_len, first_token)
         return pages in self.cache_linker.lookup(rid=rid, transfers=lookups)
 
     def _tail_hashes(
@@ -1367,6 +1470,7 @@ class UnifiedCacheLinkerWrapper:
 
     def _offload_node(self, node_id: NodeId, transfers: list[PoolTransfer]) -> None:
         cache = self.cache
+        self._set_offload_draft_tail(node_id, transfers)
         lock_params = cache.inc_lock_ref(node_id).to_dec_params()
         try:
             queued = self.cache_linker.offload(
