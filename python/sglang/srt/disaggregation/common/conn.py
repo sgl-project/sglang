@@ -3939,7 +3939,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             self._loop.run_until_complete(self._runner.setup())
 
             site = web.TCPSite(
-                self._runner, host=self.host, port=self.port, backlog=4096
+                self._runner,
+                host=self.host,
+                port=self.port,
+                backlog=envs.SGLANG_DISAGGREGATION_BOOTSTRAP_LISTEN_BACKLOG.get(),
             )
             self._loop.run_until_complete(site.start())
             logger.info(
