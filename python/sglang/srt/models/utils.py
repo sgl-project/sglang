@@ -66,7 +66,7 @@ def compute_cu_seqlens_from_grid_numpy(grid_thw: torch.Tensor) -> torch.Tensor:
 
 
 @lru_cache(maxsize=1024)
-def _merge_block_positions(h: int, w: int, spatial_merge_size: int) -> torch.Tensor:
+def merge_block_positions(h: int, w: int, spatial_merge_size: int) -> torch.Tensor:
     hpos_ids = np.broadcast_to(np.arange(h).reshape(h, 1), (h, w))
     h_div = h // spatial_merge_size
     w_div = w // spatial_merge_size
@@ -104,7 +104,7 @@ def vision_position_ids(
         grid_thw = grid_thw.tolist()
     pos_ids = []
     for t, h, w in grid_thw:
-        base = _merge_block_positions(h, w, spatial_merge_size)
+        base = merge_block_positions(h, w, spatial_merge_size)
         pos_ids.append(base if t == 1 else base.repeat(t, 1))
     return torch.cat(pos_ids, dim=0)
 

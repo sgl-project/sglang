@@ -5,8 +5,8 @@ import unittest
 import torch
 
 from sglang.srt.models.utils import (
-    _merge_block_positions,
     compute_cu_seqlens_from_grid_numpy,
+    merge_block_positions,
     vision_position_ids,
     vision_window_index,
 )
@@ -68,13 +68,13 @@ class TestVisionGridLayout(CustomTestCase):
         )
 
     def test_tensor_grids_hit_the_position_cache(self):
-        _merge_block_positions.cache_clear()
+        merge_block_positions.cache_clear()
         grid_thw = torch.tensor([[1, 28, 28]])
         first = vision_position_ids(grid_thw, 2)
         first.zero_()
         second = vision_position_ids(grid_thw, 2)
 
-        self.assertEqual(_merge_block_positions.cache_info().hits, 1)
+        self.assertEqual(merge_block_positions.cache_info().hits, 1)
         self.assertNotEqual(second.abs().sum().item(), 0)
 
     @unittest.skipIf(
