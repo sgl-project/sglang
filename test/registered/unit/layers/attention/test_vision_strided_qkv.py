@@ -143,28 +143,66 @@ def test_inline_path_hands_the_backend_what_the_general_path_does(
     monkeypatch, single_rank, backend, num_kv_heads
 ):
     monkeypatch.setitem(vision.QKV_BACKEND_IMPL, backend, _RecordingBackend)
+    # both paths call the module's rotary; keep it off the compiled op on CPU
+    monkeypatch.setattr(
+        vision, "apply_rotary_pos_emb", apply_rotary_pos_emb_native_eager
+    )
     torch.manual_seed(0)
-    layer = _build(backend, num_kv_heads=num_kv_heads, eager_rotary=True)
-    assert layer._fast_qkv_parallel
+    layer = _build(backend, num_kv_heads=num_kv_heads)
+    assert layer._fast_qkv_parallel and not layer._fast_needs_host_bounds
     angles = torch.randn(TOKENS, EMBED_DIM // NUM_HEADS // 2)
     cos, sin = angles.cos(), angles.sin()
     x = torch.randn(1, TOKENS, EMBED_DIM)
 
-    with torch.no_grad():
-        inline = layer(
+    def run():
+        out = layer(
             x, cu_seqlens=CU_SEQLENS, rotary_pos_emb_cos=cos, rotary_pos_emb_sin=sin
         )
-        inline_qkv = layer.qkv_backend.received
-        general = layer._forward_general(
-            x, CU_SEQLENS, None, cos, sin, None, None, True, {}
-        )
-        general_qkv = layer.qkv_backend.received
+        return out, layer.qkv_backend.received
+
+    with torch.no_grad():
+        inline, inline_qkv = run()
+        monkeypatch.setattr(layer, "_fast_qkv_parallel", False)
+        general, general_qkv = run()
 
     assert torch.equal(inline, general)
     for inline_tensor, general_tensor in zip(inline_qkv, general_qkv):
         assert inline_tensor.stride() == general_tensor.stride()
         assert inline_tensor.storage_offset() == general_tensor.storage_offset()
         assert torch.equal(inline_tensor, general_tensor)
+
+
+def test_sdpa_calls_that_read_bounds_on_the_host_keep_the_general_path(
+    monkeypatch, single_rank
+):
+    layer = _build("sdpa")
+    assert isinstance(layer.qkv_backend, vision.VisionSdpaAttention)
+    assert layer._fast_qkv_parallel and layer._fast_needs_host_bounds
+    inline_calls = []
+    fast = layer._forward_fast
+
+    def recording_fast(*args):
+        inline_calls.append(args[1] is not None)
+        return fast(*args)
+
+    monkeypatch.setattr(layer, "_forward_fast", recording_fast)
+    host_bounds = vision.VisionAttentionMetadata(
+        cu_seqlens=CU_SEQLENS,
+        seq_lens=CU_SEQLENS[1:] - CU_SEQLENS[:-1],
+        max_seqlen=TOKENS,
+        actual_seq_lengths_cpu=[TOKENS],
+    )
+    x = torch.randn(1, TOKENS, EMBED_DIM)
+
+    with torch.no_grad():
+        general = layer(x, cu_seqlens=CU_SEQLENS)
+        assert inline_calls == []
+        inline = layer(x, cu_seqlens=CU_SEQLENS, forward_metadata=host_bounds)
+        assert inline_calls == [True]
+        layer(x)
+        assert inline_calls == [True, False]
+
+    assert torch.equal(inline, general)
 
 
 class _StridedRecordingBackend(_RecordingBackend):
