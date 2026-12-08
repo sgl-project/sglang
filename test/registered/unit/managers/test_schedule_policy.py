@@ -450,6 +450,54 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
         self.assertIsNone(limit(join_slots=0))
         self.assertIsNone(limit(kv_admits=lambda reqs: False))
 
+    def test_hard_aged_chunk_keeps_half_the_pass_without_a_floor(self):
+        """Unset, the floor is one page; a hard-aged prompt then keeps half of
+        each pass, or a stream of small requests holds it to one page a pass."""
+        now = 1000.0
+        planner = self.make_planner(share_min_tokens=0)
+        planner.ranker.clock_now = now
+        small = [self.make_req("small", 8000, entered=now)]
+        fits = [self.make_req("fits", 2000, entered=now)]
+
+        def limit(chunk, waiting):
+            return planner.continuing_chunk_limit(
+                chunk,
+                waiting,
+                8192,
+                64,
+                processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda reqs: True,
+            )
+
+        hard = self.make_req("hard", 300000, entered=now - 300)
+        self.assertIsNone(limit(hard, small))
+        self.assertEqual(limit(hard, fits), 8192 - 2048)
+        # A chunk the small class outranks keeps one page, as before.
+        fresh = self.make_req("fresh", 300000, entered=now)
+        self.assertEqual(limit(fresh, small), 192)
+
+    def test_shared_prefix_leader_is_the_member_admitted_first(self):
+        """Of requests sharing a prefix only the leader runs; a hard-aged member
+        must lead, or it waits behind the whole queue for a newer, shorter one."""
+        now = 1000.0
+        shared = list(range(64))
+        aged = _make_req("aged", "", shared + list(range(1000, 61000)))
+        newer = _make_req("newer", "", shared + list(range(100000, 140000)))
+        other = _make_req("other", "", list(range(200000, 250000)))
+        small = _make_req("small", "", list(range(300000, 300512)))
+        for req, entered in ((aged, now - 400), (newer, now - 5)):
+            req.prefill_queue_clock = entered
+        for arrived, req in enumerate([aged, newer, other, small]):
+            req.full_untruncated_fill_ids = req.origin_input_ids[:]
+            req.time_stats.wait_queue_entry_time = arrived
+        queue = self.planner.calc_priority(
+            [aged, newer, other, small], consensus_now=now
+        )
+        self.assertEqual(
+            [req.rid for req in queue], ["aged", "small", "other", "newer"]
+        )
+
     def test_rejected_where_it_does_not_apply(self):
         with self.assertRaises(ValueError):
             self.make_planner(schedule_policy="fcfs")
