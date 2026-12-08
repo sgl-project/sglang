@@ -2235,7 +2235,10 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
-            if self.pause_state.paused or self.weight_updater.is_serving_blocked():
+            if (
+                self.pause_state.paused
+                and not self.weight_updater.has_pending_dp_vmm_control
+            ) or self.weight_updater.is_serving_blocked():
                 self.weight_updater.drain_pending_dp_vmm_controls()
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2285,7 +2288,10 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
-            if self.pause_state.paused or self.weight_updater.is_serving_blocked():
+            if (
+                self.pause_state.paused
+                and not self.weight_updater.has_pending_dp_vmm_control
+            ) or self.weight_updater.is_serving_blocked():
                 self.weight_updater.drain_pending_dp_vmm_controls()
                 self._record_scheduler_state_for_paused_engine()
                 continue

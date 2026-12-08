@@ -244,13 +244,13 @@ class SchedulerWeightUpdaterManager:
     @staticmethod
     def _dp_vmm_req_identity(kind: str, recv_req: Any) -> Tuple[Any, ...]:
         if kind == "hotswap":
-            tv_map = getattr(recv_req, "target_versions", None) or {}
+            tv_map = getattr(recv_req, "target_versions", None)
             return (
                 "hotswap",
                 getattr(recv_req, "op_id", None) or "",
                 getattr(recv_req, "selector", "all"),
                 getattr(recv_req, "target_version", None),
-                tuple(sorted(tv_map.items())),
+                None if tv_map is None else tuple(sorted(tv_map.items())),
             )
         if kind == "release":
             tags = getattr(recv_req, "tags", None)
@@ -261,12 +261,12 @@ class SchedulerWeightUpdaterManager:
             )
         if kind == "resume":
             tags = getattr(recv_req, "tags", None)
-            wv_map = getattr(recv_req, "weight_versions", None) or {}
+            wv_map = getattr(recv_req, "weight_versions", None)
             return (
                 "resume",
                 tuple(sorted(tags)) if tags else tuple(sorted(GPU_MEMORY_ALL_TYPES)),
                 getattr(recv_req, "weight_version", None),
-                tuple(sorted(wv_map.items())),
+                None if wv_map is None else tuple(sorted(wv_map.items())),
             )
         return (kind,)
 
@@ -621,8 +621,9 @@ class SchedulerWeightUpdaterManager:
             for _, runner in runners
         )
 
-    def _vmm_topology_rejection(self) -> Optional[str]:
-        """Reject topologies not yet coordinated across all stages."""
+    def _vmm_static_topology_rejection(self) -> Optional[str]:
+        """Static launch-time topology checks (guaranteed uniform across all
+        ranks so they can safely reject locally before any collective)."""
         from sglang.srt.distributed.communication_op import is_control_broadcast_local
 
         try:
@@ -679,6 +680,14 @@ class SchedulerWeightUpdaterManager:
                         )
         except (ValueError, RuntimeError):
             pass
+        return None
+
+    def _vmm_topology_rejection(self) -> Optional[str]:
+        """Static topology + dynamic runtime state checks (evaluated inside
+        voted preflight so partial-DP dynamic state like HiCache L3 never splits ranks)."""
+        static_err = self._vmm_static_topology_rejection()
+        if static_err is not None:
+            return static_err
         scheduler = self.scheduler
         if scheduler is not None:
             tree_cache = getattr(scheduler, "tree_cache", None)
@@ -900,7 +909,7 @@ class SchedulerWeightUpdaterManager:
         # and queue ALL release requests (including kv_cache-only) through the
         # rendezvous FIFO so ranks never diverge on offload_tags or reorder.
         if self._all_runners_vmm_hotswap(self._select_runners()):
-            topo_err = self._vmm_topology_rejection()
+            topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
                 return ReleaseMemoryOccupationReqOutput(
                     success=False, message=topo_err
@@ -913,7 +922,7 @@ class SchedulerWeightUpdaterManager:
     def _release_memory_occupation_impl(self, recv_req: ReleaseMemoryOccupationReqInput):
         use_vmm_group = self._all_runners_vmm_hotswap(self._select_runners())
         if use_vmm_group:
-            topo_err = self._vmm_topology_rejection()
+            topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
                 return ReleaseMemoryOccupationReqOutput(
                     success=False, message=topo_err
@@ -1287,7 +1296,7 @@ class SchedulerWeightUpdaterManager:
         self, recv_req: UpdateWeightsFromCacheReqInput
     ) -> Optional[UpdateWeightsFromCacheReqOutput]:
         """Mode B live RL hot-swap: remap VMM weights in place at the exact same VA."""
-        topo_err = self._vmm_topology_rejection()
+        topo_err = self._vmm_static_topology_rejection()
         if topo_err is not None:
             return UpdateWeightsFromCacheReqOutput(
                 success=False, message=topo_err, op_id=recv_req.op_id or ""
@@ -1300,7 +1309,7 @@ class SchedulerWeightUpdaterManager:
     def _update_weights_from_cache_impl(
         self, recv_req: UpdateWeightsFromCacheReqInput
     ) -> UpdateWeightsFromCacheReqOutput:
-        topo_err = self._vmm_topology_rejection()
+        topo_err = self._vmm_static_topology_rejection()
         if topo_err is not None:
             return UpdateWeightsFromCacheReqOutput(
                 success=False, message=topo_err, op_id=recv_req.op_id or ""
@@ -1369,7 +1378,7 @@ class SchedulerWeightUpdaterManager:
         # Enforce static topology gates BEFORE any collective or memory op,
         # and keep strict FIFO ordering with any queued release/hotswap on VMM runners.
         if self._all_runners_vmm_hotswap(self._select_runners()):
-            topo_err = self._vmm_topology_rejection()
+            topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
                 return ResumeMemoryOccupationReqOutput(
                     success=False, message=topo_err
@@ -1382,7 +1391,7 @@ class SchedulerWeightUpdaterManager:
     def _resume_memory_occupation_impl(self, recv_req: ResumeMemoryOccupationReqInput):
         use_vmm_group = self._all_runners_vmm_hotswap(self._select_runners())
         if use_vmm_group:
-            topo_err = self._vmm_topology_rejection()
+            topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
                 return ResumeMemoryOccupationReqOutput(
                     success=False, message=topo_err
@@ -1419,6 +1428,28 @@ class SchedulerWeightUpdaterManager:
                 pre_wake_err = f"Pre-VMM-wake memory resume failed: {exc}"
             gathered_pre_errs = self._vmm_all_gather_object(pre_wake_err)
             errs = list(dict.fromkeys(e for e in gathered_pre_errs if e is not None))
+            if errs:
+                return ResumeMemoryOccupationReqOutput(
+                    success=False, message=" | ".join(errs)
+                )
+        elif use_vmm_group and (
+            GPU_MEMORY_TYPE_CUDA_GRAPH in req_tags_set
+            or GPU_MEMORY_TYPE_KV_CACHE in req_tags_set
+        ):
+            # Standalone kv_cache / cuda_graph resume on VMM runners: gather
+            # per-rank errors uniformly so single-rank failure never diverges.
+            standalone_err: Optional[str] = None
+            try:
+                if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+                    self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                    self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                if GPU_MEMORY_TYPE_KV_CACHE in tags:
+                    self._resume_kv_cache_region()
+                    kv_resumed_early = True
+            except BaseException as exc:
+                standalone_err = f"Memory resume failed: {exc}"
+            gathered_errs = self._vmm_all_gather_object(standalone_err)
+            errs = list(dict.fromkeys(e for e in gathered_errs if e is not None))
             if errs:
                 return ResumeMemoryOccupationReqOutput(
                     success=False, message=" | ".join(errs)
