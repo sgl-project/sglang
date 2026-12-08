@@ -44,7 +44,6 @@ class _DummyModelConfig:
     )
     # Keep consistent with TokenizerManager.model_config usage
     is_generation = False
-    hf_config = SimpleNamespace(architectures=["XLMRobertaForSequenceClassification"])
 
 
 class _DummyTokenizer:
@@ -236,7 +235,6 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
                 self.server_args = object()
                 self.model_config = Mock()
                 self.model_config.is_generation = True
-                self.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
                 self.model_config.model_path = "qwen/qwen3"
                 self.tokenizer = Mock()
                 self.tokenizer.chat_template = (
@@ -301,7 +299,11 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
                 self.model_config = SimpleNamespace(
                     is_generation=False,
                     model_path="jinaai/jina-reranker-v3.5",
-                    hf_config=SimpleNamespace(architectures=["JinaForRanking"]),
+                    embedding_model_spec=resolve_embedding_model_spec(
+                        ["JinaForRanking"],
+                        is_embedding_requested=False,
+                        is_embedding_gemma=False,
+                    ),
                 )
                 self.tokenizer = _DummyTokenizer()
                 self.prompts = []
@@ -411,7 +413,6 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
                 self.server_args = object()
                 self.model_config = Mock()
                 self.model_config.is_generation = True
-                self.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
                 self.model_config.model_path = "qwen/qwen3-vl"
                 self.tokenizer = Mock()
                 # Mock VL template detection
