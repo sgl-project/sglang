@@ -87,6 +87,7 @@ def resolve_boundary_reduction(view):
                 trust_remote_code=view.trust_remote_code,
                 revision=view.speculative_draft_model_revision,
                 model_override_args=json.loads(view.json_model_override_args),
+                allow_legacy_dspine=view._allow_legacy_dspine,
                 **kwargs,
             )
             draft = model_boundary_reduction(config)
