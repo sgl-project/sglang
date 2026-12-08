@@ -11,7 +11,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
-from sglang.srt.utils.device import async_h2d, is_pin_memory_available
+from sglang.srt.utils.device import async_h2d, is_hip, is_pin_memory_available
 
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -110,6 +110,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_is_hip = is_hip()
+
 
 def get_batch_return_hidden_states_mode(reqs: List[Req]) -> CaptureHiddenMode:
     mode = CaptureHiddenMode.NULL
@@ -169,6 +171,27 @@ def _gather_mamba_track_indices(
     """Each request's ping-pong slot id at its track position, read on the device.
     A negative position has no slot and gives the reserved slot 0, which a
     forward may write but nothing reads."""
+    if (
+        # backend-specific: one launch instead of clamp, index and where; the same
+        # integers, only verified on ROCm so far
+        _is_hip
+        and ping_pong_mapping.is_cuda
+        and ping_pong_mapping.dim() == 2
+        and ping_pong_mapping.stride(1) == 1
+        and track_positions.dim() == 1
+        and track_positions.numel() == req_pool_indices.numel()
+        and req_pool_indices.is_cuda
+        and req_pool_indices.is_contiguous()
+        and track_positions.is_cuda
+        and track_positions.is_contiguous()
+    ):
+        from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
+            gather_mamba_track_indices,
+        )
+
+        return gather_mamba_track_indices(
+            ping_pong_mapping, req_pool_indices, track_positions
+        )
     slots = ping_pong_mapping[req_pool_indices, track_positions.clamp(min=0)]
     return torch.where(track_positions >= 0, slots, 0)
 

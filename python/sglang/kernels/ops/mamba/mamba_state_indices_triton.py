@@ -86,3 +86,44 @@ def fused_replay_state_indices(
         HAS_V2P=v2p is not None,
     )
     return out_state_indices[:total_bs]
+
+
+@triton.jit(do_not_specialize=["n"])
+def _gather_track_indices_kernel(
+    mapping_ptr,  # [num_reqs, slots] slot ids
+    req_ptr,  # [n] int
+    pos_ptr,  # [n] int, negative = no slot
+    out_ptr,  # [n], the mapping's dtype
+    n,
+    mapping_stride,
+    BLOCK: tl.constexpr,
+):
+    i = tl.arange(0, BLOCK)
+    m = i < n
+    pos = tl.load(pos_ptr + i, mask=m, other=-1).to(tl.int64)
+    req = tl.load(req_ptr + i, mask=m, other=0).to(tl.int64)
+    slot = tl.load(
+        mapping_ptr + req * mapping_stride + tl.maximum(pos, 0), mask=m & (pos >= 0)
+    )
+    tl.store(out_ptr + i, tl.where(pos >= 0, slot, 0), mask=m)
+
+
+def gather_mamba_track_indices(
+    mapping: torch.Tensor, req_pool_indices: torch.Tensor, track_positions: torch.Tensor
+) -> torch.Tensor:
+    """``torch.where(pos >= 0, mapping[req, pos.clamp(min=0)], 0)`` in one launch."""
+    n = track_positions.numel()
+    assert mapping.dim() == 2 and mapping.stride(1) == 1
+    out = torch.empty(n, dtype=mapping.dtype, device=mapping.device)
+    if n:
+        _gather_track_indices_kernel[(1,)](
+            mapping,
+            req_pool_indices,
+            track_positions,
+            out,
+            n,
+            mapping.stride(0),
+            # one compiled variant serves every usual verify batch
+            BLOCK=max(64, triton.next_power_of_2(n)),
+        )
+    return out

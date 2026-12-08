@@ -3075,6 +3075,25 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             alt.wait_stream(torch.cuda.current_stream())
             self._gate_pending_stream = alt
 
+    def take_output_gate_for_v_absorb(
+        self, rows: int, width: int
+    ) -> Optional[torch.Tensor]:
+        """The monokernel front's ready gate for the v absorb to apply, or None;
+        taking it leaves none pending for the o_proj wrapper."""
+        if not self.use_output_gate or self._gate_hidden_states is None:
+            return None
+        pre = self.__dict__.get("_mono_pre") if _is_gfx95 else None
+        gate = pre.get("gate") if pre is not None else None
+        if (
+            gate is None
+            or gate.dtype != torch.bfloat16
+            or tuple(gate.shape) != (rows, width)
+            or not gate.is_contiguous()
+        ):
+            return None
+        self._gate_hidden_states = None
+        return self._compute_output_gate(None)
+
     def _compute_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
         alt = self._gate_pending_stream
         self._gate_pending_stream = None

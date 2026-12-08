@@ -852,6 +852,10 @@ class TritonAttnBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
     ):
         """Fill all cuda-graph buffers for target_verify mode."""
+        if self._fused_verify_metadata_ok(bs, seq_lens):
+            return self._update_target_verify_buffers_fused(
+                plan, bs, seq_lens, spec_info, req_pool_indices
+            )
         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
         qo_indptr = self.qo_indptr[: bs + 1]
         qo_indptr[: bs + 1] = torch.arange(
@@ -881,6 +885,86 @@ class TritonAttnBackend(AttentionBackend):
         seq_mask_len = num_tokens_per_req * (seq_lens + num_tokens_per_req)
         mask_indptr = self.mask_indptr[: bs + 1]
         mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
+        return qo_indptr, kv_indptr, custom_mask, mask_indptr
+
+    def _fused_verify_metadata_ok(self, bs: int, seq_lens: torch.Tensor) -> bool:
+        return (
+            # backend-specific: the same integers as the arange / cumsum launches,
+            # only verified on ROCm so far
+            _is_hip
+            and seq_lens.is_cuda
+            and seq_lens.is_contiguous()
+            and self.dcp_size == 1
+            and self.mla_dcp_window_verify is None
+            and len(self.window_lengths) <= 1
+            and seq_lens.dim() == 1
+            and seq_lens.numel() == bs
+            and not seq_lens.is_floating_point()
+        )
+
+    def _update_target_verify_buffers_fused(
+        self,
+        plan: IterationIds,
+        bs: int,
+        seq_lens: torch.Tensor,
+        spec_info,
+        req_pool_indices: torch.Tensor,
+    ):
+        """_update_target_verify_buffers with its index arithmetic in one launch
+        (verify_metadata); the two read-stream packs are unchanged."""
+        from sglang.kernels.ops.attention.verify_metadata_fused import (
+            verify_metadata,
+        )
+
+        num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
+        qo_indptr = self.qo_indptr[: bs + 1]
+        kv_indptr = self.kv_indptr[: bs + 1]
+        mask_indptr = self.mask_indptr[: bs + 1]
+        name, window = next(iter(self.window_lengths.items()), (None, None))
+        win_lens, win_start = verify_metadata(
+            seq_lens,
+            num_tokens_per_req,
+            qo_indptr,
+            kv_indptr,
+            mask_indptr,
+            window,
+            None if name is None else self.window_kv_indptr[name],
+            None if name is None else self.cuda_graph_window_kv_offsets[name],
+        )
+        kv_indices = (
+            None if self.verify_reads_window_kv_only else self.cuda_graph_kv_indices
+        )
+        if kv_indices is not None:
+            # _fill_kv_indptr_and_indices's gather
+            tiling = {"num_token_blocks": None} if is_gfx95_supported() else {}
+            self.runner_ids.pack_read_stream(
+                plan,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens[:bs],
+                indptr=kv_indptr,
+                out=kv_indices,
+                **tiling,
+            )
+        if name is not None:
+            # update_sliding_window_buffer's gather (and translate)
+            finish_sliding_window_buffer(
+                self.window_kv_indptr[name][: bs + 1],
+                self.runner_ids,
+                plan,
+                req_pool_indices,
+                win_lens,
+                win_start,
+                self.token_to_kv_pool,
+                self.cuda_graph_window_kv_indices[name],
+                name,
+            )
+        custom_mask = (
+            self._verify_mask.buffer if self._verify_mask is not None else None
+        )
+        if spec_info is not None and spec_info.custom_mask is not None:
+            custom_mask[: spec_info.custom_mask.shape[0]] = spec_info.custom_mask
+        else:
+            custom_mask = None
         return qo_indptr, kv_indptr, custom_mask, mask_indptr
 
     def _update_dllm_buffers(
@@ -3201,6 +3285,33 @@ def update_sliding_window_buffer(
             window_kv_indptr[-1], dtype=torch.int64, device=device
         )
     window_kv_start_idx = seq_lens - window_kv_lens
+    finish_sliding_window_buffer(
+        window_kv_indptr,
+        runner_ids,
+        plan,
+        req_pool_indices,
+        window_kv_lens,
+        window_kv_start_idx,
+        token_to_kv_pool,
+        window_kv_indices,
+        kind,
+    )
+    return window_kv_indptr, window_kv_indices, window_kv_lens, window_kv_start_idx
+
+
+def finish_sliding_window_buffer(
+    window_kv_indptr,
+    runner_ids,
+    plan,
+    req_pool_indices,
+    window_kv_lens,
+    window_kv_start_idx,
+    token_to_kv_pool,
+    window_kv_indices,
+    kind,
+) -> None:
+    """update_sliding_window_buffer's gather into ``window_kv_indices`` once
+    the indptr, lengths and starts are built."""
     token_mapping = (
         token_to_kv_pool.full_to_swa_index_mapping
         if token_to_kv_pool is not None
@@ -3228,4 +3339,3 @@ def update_sliding_window_buffer(
         window_kv_indices[:kv_last_index] = runner_ids.ids_in(
             kind, window_kv_indices[:kv_last_index]
         )
-    return window_kv_indptr, window_kv_indices, window_kv_lens, window_kv_start_idx
