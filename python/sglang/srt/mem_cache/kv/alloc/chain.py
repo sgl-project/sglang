@@ -183,12 +183,6 @@ class ChainRoles(msgspec.Struct, frozen=True, kw_only=True):
     requests: Tuple[str, ...] = ()
 
 
-def _chain_order(bands: Sequence[Band]) -> Tuple[Band]:
-    """Low byte to high byte: the grow-up end, the floats, the grow-down end."""
-    rank = {"up": 0, "float": 1, "down": 2}
-    return tuple(sorted(bands, key=lambda band: rank[band.grow_direction]))
-
-
 def _wire_chain(chain: Sequence[Band]) -> None:
     if len(chain) == 2:
         low, high = chain
@@ -578,9 +572,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         if fresh == self._snapshot_memo:
             return []
         return [f"[chain] stale pricing snapshot: {self._snapshot_memo} != {fresh}"]
-
-    def _cap_full_available(self, tokens):
-        return self.full_attn_allocator.cap_available(tokens)
 
     # -- pipeline stages --
     #
@@ -1178,12 +1169,14 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         chunk_align: int | None = None,
     ) -> int | None:
         """The most new tokens, at most ``max_new_tokens``, a lone request of
-        ``input_tokens`` can be admitted with in an empty pool, within
-        ``token_capacity``; None when even the prompt cannot. Priced as
-        `DemandPurpose.CEILING`: all of its decode, a fresh request's state
-        slots and request row, window retirement (`demand.window_retirement`),
-        and the smallest chunk admission may cut its prompt to
-        (`smallest_admissible_chunk`)."""
+        ``input_tokens`` can be admitted with in an empty pool; None when even
+        the prompt cannot. Priced as `DemandPurpose.CEILING`: all of its
+        decode, a fresh request's state slots and request row, window
+        retirement (`demand.window_retirement`), and the smallest chunk
+        admission may cut its prompt to (`smallest_admissible_chunk`).
+
+        ``token_capacity`` is not read: the bands share one memory, so the
+        sizing's nominal full-band share does not bound one request."""
         windows = self._ceiling_windows(sliding_window_size)
         state_slots = (
             0 if self.mamba_allocator is None else self.fresh_request_state_slots
@@ -1193,7 +1186,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         key = (
             input_tokens,
             max_new_tokens,
-            token_capacity,
             tuple(windows.items()),
             state_slots,
             bool(self.request_allocators),
@@ -1210,10 +1202,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         if len(memo) >= _MAX_NEW_TOKENS_MEMO_SIZE:
             memo.clear()
         page = self.page_size
-        paged_input = -(-input_tokens // page) * page
-        max_new_tokens = min(
-            max_new_tokens, max(0, token_capacity - paged_input - page - 1)
-        )
         # Below the grid no shorter chunk is admissible: admission runs the
         # request at the configured chunk or not at all.
         chunk = smallest_admissible_chunk(chunk_size, page, chunk_align) or chunk_size
@@ -1405,11 +1393,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         """Page-level virtual->physical table of the owner; kernels that build a
         block table straight from req_to_token gather through it."""
         return self.full_attn_allocator.ids.virtual_to_physical
-
-    @property
-    def full_p2v_page_table(self) -> torch.Tensor:
-        """Page-level physical->virtual table of the owner."""
-        return self.full_attn_allocator.ids.physical_to_virtual
 
     @property
     def swa_v2p_page_table(self) -> torch.Tensor:

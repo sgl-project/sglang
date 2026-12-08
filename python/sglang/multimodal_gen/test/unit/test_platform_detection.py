@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib
 import os
 import unittest
 from types import SimpleNamespace
@@ -8,10 +9,58 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.multimodal_gen.runtime import platforms
+from sglang.multimodal_gen.runtime.platforms.xpu import XpuPlatform
 
 
 class NVMLUnavailableError(Exception):
     pass
+
+
+class TestXpuMemory(unittest.TestCase):
+    def test_device_query_clamp_fallback_and_cache(self):
+        total = 16 << 30
+        props = SimpleNamespace(total_memory=total)
+        cases = (
+            ("cross_process", 1 << 30, (3 << 30, total), None, 3.0),
+            ("clamp_214_overreport", 10 << 30, (total, total), None, 6.0),
+            (
+                "sysman_runtime_error_fallback",
+                4 << 30,
+                None,
+                RuntimeError("Sysman unavailable"),
+                12.0,
+            ),
+        )
+        for name, allocated, mem_info, side_effect, expected_gib in cases:
+            for empty_cache in (True, False):
+                with (
+                    self.subTest(case=name, empty_cache=empty_cache),
+                    patch.object(torch.xpu, "is_available", return_value=True),
+                    patch.object(torch.xpu, "device_count", return_value=2),
+                    patch.object(torch.xpu, "current_device", return_value=1),
+                    patch.object(
+                        torch.xpu, "get_device_properties", return_value=props
+                    ),
+                    patch.object(torch.xpu, "memory_allocated", return_value=allocated),
+                    patch.object(
+                        torch.xpu,
+                        "mem_get_info",
+                        return_value=mem_info,
+                        side_effect=side_effect,
+                    ) as mem_get_info,
+                    patch.object(torch.xpu, "empty_cache") as clear_cache,
+                ):
+                    self.assertEqual(
+                        XpuPlatform.get_available_gpu_memory(
+                            1, empty_cache=empty_cache
+                        ),
+                        expected_gib,
+                    )
+                    mem_get_info.assert_called_once_with(1)
+                    if empty_cache:
+                        clear_cache.assert_called_once_with()
+                    else:
+                        clear_cache.assert_not_called()
 
 
 def _entry_point(name: str, result: str | None, dist: str | None = None):
@@ -329,6 +378,24 @@ class TestDiffusionPlatformPlugins(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "vendor runtime is broken"):
             platforms.resolve_current_platform_cls_qualname()
+
+
+def test_use_aiter_accepts_every_declared_boolean_spelling(monkeypatch):
+    """SGLANG_USE_AITER is a declared boolean: a spelling that turns AITER on in
+    the LLM layers ("yes") must turn it on in the diffusion layers too."""
+    import sglang.srt.utils as srt_utils
+    from sglang.multimodal_gen.runtime.platforms import aiter
+
+    with monkeypatch.context() as patched:
+        patched.setenv("SGLANG_USE_AITER", "yes")
+        patched.setattr(srt_utils, "is_hip", lambda: True)
+        patched.setattr(srt_utils, "is_gfx95_supported", lambda: True)
+        patched.setattr(srt_utils, "is_gfx1250_supported", lambda: False)
+        try:
+            assert importlib.reload(aiter).USE_AITER is True
+        finally:
+            patched.undo()
+            importlib.reload(aiter)
 
 
 if __name__ == "__main__":
