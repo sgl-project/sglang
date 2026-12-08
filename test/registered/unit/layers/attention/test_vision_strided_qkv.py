@@ -205,6 +205,14 @@ def test_sdpa_calls_that_read_bounds_on_the_host_keep_the_general_path(
     assert torch.equal(inline, general)
 
 
+def test_flashinfer_cudnn_layers_keep_the_general_path(monkeypatch, single_rank):
+    # the backend only stores its workspace at init; it syncs on every call
+    monkeypatch.setattr(vision, "_is_cuda", True)
+    layer = _build("flashinfer_cudnn")
+    assert isinstance(layer.qkv_backend, vision.VisionFlashInferAttention)
+    assert not layer._fast_qkv_parallel
+
+
 class _StridedRecordingBackend(_RecordingBackend):
     accepts_strided_qkv = True
 
