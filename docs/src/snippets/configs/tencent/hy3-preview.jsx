@@ -104,8 +104,8 @@ export const config = {
     },
     {
       match: { hw: "a3" },
-      verified: false,
-      warn: "One Atlas 800I A3 server: 8 cards, 16 devices, 64 GB per device. Set MODEL_PATH to your local Hy3 preview directory. Runtime validation for Hy3 preview is pending. See [Ascend setup](#ascend-setup).",
+      verified: true,
+      warn: "One Atlas 800I A3 server: 8 cards, 16 devices, 64 GB per device. Set MODEL_PATH to your local Hy3 preview directory. See [Ascend setup](#ascend-setup).",
       env: [
         "SGLANG_SET_CPU_AFFINITY=1",
         "ASCEND_USE_FIA=1",

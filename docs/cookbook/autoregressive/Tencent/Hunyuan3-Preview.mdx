@@ -132,7 +132,7 @@ npu-smi info
 
 Adjust the installation paths to your environment. Confirm that all 16 logical devices are available before starting the server.
 
-Download the complete [Hy3 preview BF16 checkpoint](https://huggingface.co/tencent/Hy3-preview) to a local directory. This example uses one Atlas 800I A3 server with 16 logical devices. Runtime validation for the preview checkpoint is pending.
+Download the complete [Hy3 preview BF16 checkpoint](https://huggingface.co/tencent/Hy3-preview) to a local directory. This example uses one Atlas 800I A3 server with 16 logical devices.
 
 In the deployment panel, open **Env** and set **MODEL_PATH** to the mounted directory. Run the generated **Python** command inside the container, then send the **cURL** request once the server is ready.
 
