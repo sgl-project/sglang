@@ -2358,9 +2358,12 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
         with self.assertRaises(HotswapIncompatibleError):
             diff_manifest_hotswap(dm0, dm2_reordered)
 
-    def test_pp_gt_1_and_local_dp_broadcast_remain_gated(self):
-        """Verifies _vmm_topology_rejection keeps pp_size > 1 and DP-attention
-        local control broadcast gated until full cross-stage PP consensus lands."""
+    def test_pp_gt_1_and_dwdp_remain_gated_while_dp_attn_local_broadcast_is_admitted(
+        self,
+    ):
+        """Verifies _vmm_topology_rejection keeps pp_size > 1 and dwdp_size > 1
+        gated, while admitting DP-attention local control broadcast when a
+        scheduler is attached for cross-DP rendezvous."""
         mgr = SchedulerWeightUpdaterManager.__new__(SchedulerWeightUpdaterManager)
         mgr.scheduler = SimpleNamespace(
             tree_cache=SimpleNamespace(linker=None, cache_controller=None)
@@ -2368,7 +2371,7 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
         with (
             mock.patch(
                 "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
-                return_value=SimpleNamespace(pp_size=2),
+                return_value=SimpleNamespace(pp_size=2, dwdp_size=1, num_dp_ranks=1),
             ),
             mock.patch(
                 "sglang.srt.distributed.communication_op.is_control_broadcast_local",
@@ -2382,16 +2385,144 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
         with (
             mock.patch(
                 "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
-                return_value=SimpleNamespace(pp_size=1),
+                return_value=SimpleNamespace(pp_size=1, dwdp_size=2, num_dp_ranks=2),
             ),
             mock.patch(
                 "sglang.srt.distributed.communication_op.is_control_broadcast_local",
                 return_value=True,
             ),
         ):
-            err = mgr._vmm_topology_rejection()
-            self.assertIsNotNone(err)
-            self.assertIn("DP-attention local control broadcast", err)
+            dwdp_err = mgr._vmm_topology_rejection()
+            self.assertIsNotNone(dwdp_err)
+            self.assertIn("DWDP", dwdp_err)
+
+        # DP-attention local control broadcast with pp=1, dwdp=1, scheduler present -> ADMITTED!
+        with (
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
+                return_value=SimpleNamespace(pp_size=1, dwdp_size=1, num_dp_ranks=2),
+            ),
+            mock.patch(
+                "sglang.srt.distributed.communication_op.is_control_broadcast_local",
+                return_value=True,
+            ),
+        ):
+            self.assertIsNone(mgr._vmm_topology_rejection())
+
+    def test_dp_attn_local_control_broadcast_rendezvous_and_full_tp_vote(self):
+        """Verifies DPVmmControlVote column 13 in MLPSyncBatchInfo, deferred
+        queuing when unpaused under local control broadcast, execution via
+        execute_pending_dp_vmm_control() + send_control_output(), and immediate
+        execution when paused/suspended."""
+        from collections import deque
+
+        from sglang.srt.managers.io_struct import (
+            UpdateWeightsFromCacheReqInput,
+            UpdateWeightsFromCacheReqOutput,
+        )
+        from sglang.srt.managers.scheduler_components.dp_attn import (
+            DPVmmControlVote,
+            MLPSyncBatchInfo,
+        )
+
+        # 1. MLPSyncBatchInfo column 13 carries vmm_ctrl_ready cleanly before departure_pending!
+        info_ready = MLPSyncBatchInfo(
+            num_dp_ranks=1,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=0,
+            num_tokens_for_logprob=0,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=True,
+            local_forward_mode=0,
+            vmm_ctrl_ready=True,
+        )
+        row_ready = info_ready._get_local_tensor(device="cpu")
+        fallback = info_ready._get_fallback_tensor(device="cpu")
+        self.assertEqual(row_ready.numel(), fallback.numel())
+        self.assertEqual(int(row_ready[13].item()), 1)
+        self.assertEqual(int(fallback[13].item()), 0)
+        vote_obj = DPVmmControlVote(local=True)
+        self.assertTrue(vote_obj.local)
+        self.assertFalse(vote_obj.all_ready)
+
+        # 2. Unpaused DP-attention local broadcast defers request until rendezvous,
+        #    then execute_pending_dp_vmm_control() runs and sends output!
+        sent_outputs: list = []
+        fake_sched = SimpleNamespace(
+            pause_state=SimpleNamespace(paused=False),
+            require_mlp_sync=True,
+            send_control_output=lambda out, req: sent_outputs.append((out, req)),
+        )
+        mgr = SchedulerWeightUpdaterManager.__new__(SchedulerWeightUpdaterManager)
+        mgr.scheduler = fake_sched
+        mgr._vmm_weights_suspended = False
+        mgr._vmm_weights_corrupted = False
+        mgr._vmm_hotswap_in_progress = False
+        mgr._pending_dp_vmm_reqs = deque()
+        mgr._dp_vmm_ready_to_execute = False
+
+        req = UpdateWeightsFromCacheReqInput(op_id="dp-swap-1")
+        fake_out = UpdateWeightsFromCacheReqOutput(
+            success=True, message="Success", op_id="dp-swap-1"
+        )
+        fake_parallel = SimpleNamespace(
+            pp_size=1,
+            dwdp_size=1,
+            num_dp_ranks=2,
+            tp_group=SimpleNamespace(world_size=2, cpu_group="FAKE_TP_CPU_GROUP"),
+        )
+        with (
+            mock.patch(
+                "sglang.srt.distributed.communication_op.is_control_broadcast_local",
+                return_value=True,
+            ),
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
+                return_value=fake_parallel,
+            ),
+            mock.patch.object(
+                SchedulerWeightUpdaterManager,
+                "_update_weights_from_cache_impl",
+                return_value=fake_out,
+            ) as mock_impl,
+        ):
+            # Unpaused -> deferred!
+            ret = mgr.update_weights_from_cache(req)
+            self.assertIsNone(ret)
+            self.assertTrue(mgr.has_pending_dp_vmm_control)
+            self.assertEqual(mock_impl.call_count, 0)
+
+            # Rendezvous marks ready -> consume + execute sends output!
+            mgr.mark_dp_vmm_ready()
+            self.assertTrue(mgr.consume_dp_vmm_ready())
+            self.assertFalse(mgr.dp_vmm_ready_to_execute)
+            mgr.execute_pending_dp_vmm_control()
+            self.assertFalse(mgr.has_pending_dp_vmm_control)
+            self.assertEqual(mock_impl.call_count, 1)
+            self.assertEqual(len(sent_outputs), 1)
+            self.assertIs(sent_outputs[0][0], fake_out)
+
+            # Paused -> executes immediately without deferring!
+            fake_sched.pause_state.paused = True
+            ret2 = mgr.update_weights_from_cache(req)
+            self.assertIs(ret2, fake_out)
+            self.assertEqual(mock_impl.call_count, 2)
+
+            # _vmm_all_gather_object routes through full tp_group.cpu_group!
+            def _fake_all_gather(per_rank, obj, group=None):
+                self.assertEqual(group, "FAKE_TP_CPU_GROUP")
+                per_rank[0] = obj
+                per_rank[1] = obj
+
+            with mock.patch(
+                "torch.distributed.all_gather_object", side_effect=_fake_all_gather
+            ):
+                gathered = mgr._vmm_all_gather_object("ballot")
+            self.assertEqual(gathered, ["ballot", "ballot"])
 
     def test_zero_copy_ipc_receiver_and_direct_vmm_manifest_builder(self):
         """Verifies zero-copy IPC StreamingWeightReceiver (defer_ack_until_eos)

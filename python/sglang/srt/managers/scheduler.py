@@ -2258,6 +2258,8 @@ class Scheduler(
 
             # Update last_batch
             self.last_batch = batch
+            if self.weight_updater.consume_dp_vmm_ready():
+                self.weight_updater.execute_pending_dp_vmm_control()
             self.invariant_checker.run(CheckPhase.BUSY, batch)
 
     @DynamicGradMode()
@@ -2332,6 +2334,8 @@ class Scheduler(
 
             # Update last_batch
             self.last_batch = batch
+            if self.weight_updater.consume_dp_vmm_ready():
+                self.weight_updater.execute_pending_dp_vmm_control()
 
             self.invariant_checker.run(CheckPhase.BUSY, batch)
 
@@ -2826,6 +2830,8 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
+            get_vmm_ctrl_ready=lambda: self.weight_updater.has_pending_dp_vmm_control,
+            on_vmm_ctrl_all_ready=self.weight_updater.mark_dp_vmm_ready,
             **self._dp_drain_column_callbacks(),
         )
 
@@ -4529,7 +4535,9 @@ class Scheduler(
         if self._elastic_scale_down_in_transition():
             return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
 
-        if self.dllm_config is not None:
+        if self.weight_updater.has_pending_dp_vmm_control:
+            new_batch = None
+        elif self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_defer_prefill(running_batch):
             new_batch = None
@@ -4550,11 +4558,15 @@ class Scheduler(
             # 1. All new batches are none -> need_mlp_sync remains true (sync is needed for decode batch).
             # 2. All new batches are some (prefill / idle) -> we do not need prepare mlp sync one more time.
             new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(new_batch)
+            if self.weight_updater.dp_vmm_ready_to_execute:
+                return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
             need_mlp_sync = new_batch is None
 
         if new_batch is not None:
             # Run prefill first if possible
             ret = new_batch
+        elif self.weight_updater.has_pending_dp_vmm_control:
+            ret = None
         else:
             # Run decode (skip for prefill-only batches)
             if not running_batch.is_empty() and not running_batch.is_prefill_only:
@@ -4571,6 +4583,8 @@ class Scheduler(
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
             ret, need_sync=need_mlp_sync
         )
+        if self.weight_updater.dp_vmm_ready_to_execute:
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
         # Decode->extend conversion keeps a heterogeneous dp step replayable.
         # A converted running batch stays the running batch; next step it comes
         # back as last_batch and is filtered in place, not merged with itself.

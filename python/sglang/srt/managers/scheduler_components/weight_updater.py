@@ -3,12 +3,14 @@ from __future__ import annotations
 import logging
 import time
 import traceback
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Deque,
     Dict,
     Iterator,
     List,
@@ -146,7 +148,104 @@ class SchedulerWeightUpdaterManager:
     _vmm_weights_suspended: bool = False
     _vmm_weights_corrupted: bool = False
     _vmm_hotswap_in_progress: bool = False
+    _pending_dp_vmm_reqs: Deque[Tuple[str, Any]] = field(default_factory=deque)
+    _dp_vmm_ready_to_execute: bool = False
     tp_cpu_group: Any = field(init=False)
+
+    @property
+    def has_pending_dp_vmm_control(self) -> bool:
+        return bool(getattr(self, "_pending_dp_vmm_reqs", None))
+
+    @property
+    def dp_vmm_ready_to_execute(self) -> bool:
+        return bool(getattr(self, "_dp_vmm_ready_to_execute", False))
+
+    def mark_dp_vmm_ready(self) -> None:
+        self._dp_vmm_ready_to_execute = True
+
+    def consume_dp_vmm_ready(self) -> bool:
+        if not getattr(self, "_dp_vmm_ready_to_execute", False):
+            return False
+        self._dp_vmm_ready_to_execute = False
+        return True
+
+    def _use_full_tp_group_for_vmm_control(self) -> bool:
+        """Under DP-attention local control broadcast, VMM control requests
+        rendezvous across ALL attention-DP ranks (via DPVmmControlVote or the
+        paused/blocked loop), so all VMM votes & barriers span the FULL
+        ``tp_group.cpu_group`` (covering all DP x attn_tp x EP ranks)."""
+        from sglang.srt.distributed.communication_op import is_control_broadcast_local
+
+        try:
+            if not is_control_broadcast_local():
+                return False
+            parallel = get_parallel()
+            if getattr(parallel, "pp_size", 1) > 1 or getattr(parallel, "dwdp_size", 1) > 1:
+                return False
+            tp_group = parallel.tp_group
+            return tp_group is not None and tp_group.world_size > 1
+        except (ValueError, RuntimeError):
+            return False
+
+    def _vmm_all_gather_object(self, obj: Any) -> List[Any]:
+        if self._use_full_tp_group_for_vmm_control():
+            tp_group = get_parallel().tp_group
+            per_rank = [None] * tp_group.world_size
+            torch.distributed.all_gather_object(
+                per_rank, obj, group=tp_group.cpu_group
+            )
+            return per_rank
+        return control_request_all_gather_object(obj)
+
+    def _vmm_barrier(self) -> None:
+        if self._use_full_tp_group_for_vmm_control():
+            tp_group = get_parallel().tp_group
+            torch.distributed.barrier(group=tp_group.cpu_group)
+            return
+        control_request_barrier()
+
+    def _should_defer_dp_vmm_control(self) -> bool:
+        """True when an incoming VMM control request under DP-attention local
+        control broadcast must rendezvous via ``DPVmmControlVote`` in
+        ``prepare_mlp_sync_batch`` so all DP ranks enter on the exact same tick."""
+        from sglang.srt.distributed.communication_op import is_control_broadcast_local
+
+        try:
+            if not is_control_broadcast_local():
+                return False
+            parallel = get_parallel()
+            if (
+                getattr(parallel, "pp_size", 1) > 1
+                or getattr(parallel, "dwdp_size", 1) > 1
+                or getattr(parallel, "num_dp_ranks", 1) <= 1
+            ):
+                return False
+        except (ValueError, RuntimeError):
+            return False
+        scheduler = self.scheduler
+        if scheduler is None:
+            return False
+        if scheduler.pause_state.paused or self.is_serving_blocked():
+            return False
+        return bool(getattr(scheduler, "require_mlp_sync", False))
+
+    def execute_pending_dp_vmm_control(self) -> None:
+        """Run the head queued VMM control request after all attention-DP ranks
+        rendezvoused at ``DPVmmControlVote.all_ready``."""
+        pending = getattr(self, "_pending_dp_vmm_reqs", None)
+        if not pending:
+            return
+        kind, recv_req = pending.popleft()
+        if kind == "hotswap":
+            output = self._update_weights_from_cache_impl(recv_req)
+        elif kind == "release":
+            output = self._release_memory_occupation_impl(recv_req)
+        elif kind == "resume":
+            output = self._resume_memory_occupation_impl(recv_req)
+        else:
+            raise RuntimeError(f"unknown pending DP VMM control kind {kind!r}")
+        if self.scheduler is not None and output is not None:
+            self.scheduler.send_control_output(output, recv_req)
 
     def is_serving_blocked(self) -> bool:
         """True when VMM weights are suspended, switching, or corrupted and
@@ -466,15 +565,23 @@ class SchedulerWeightUpdaterManager:
                     "[weight_cache] VMM hot-swap / Sleep-Wake does not yet "
                     "support pipeline parallelism (--pp-size > 1)."
                 )
+            if getattr(parallel, "dwdp_size", 1) > 1:
+                return (
+                    "[weight_cache] VMM hot-swap / Sleep-Wake does not yet "
+                    "support DWDP (--dwdp-size > 1, which skips MLP sync all-gather)."
+                )
         except (ValueError, RuntimeError):
             pass
         try:
             if is_control_broadcast_local():
-                return (
-                    "[weight_cache] VMM hot-swap / Sleep-Wake does not yet "
-                    "support DP-attention local control broadcast (control vote "
-                    "scope is narrower than the TP CUDA Graph warmup group)."
-                )
+                parallel = get_parallel()
+                num_dp = getattr(parallel, "num_dp_ranks", 1)
+                scheduler = self.scheduler
+                if num_dp > 1 and scheduler is None:
+                    return (
+                        "[weight_cache] VMM hot-swap / Sleep-Wake under DP-attention "
+                        "local control broadcast requires scheduler coordination."
+                    )
         except (ValueError, RuntimeError):
             pass
         scheduler = self.scheduler
@@ -693,12 +800,33 @@ class SchedulerWeightUpdaterManager:
         )
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
+        tags = recv_req.tags
+        if tags is None or len(tags) == 0:
+            tags = GPU_MEMORY_ALL_TYPES
+        eff_tags = set(tags) - self.offload_tags
+        if (
+            GPU_MEMORY_TYPE_WEIGHTS in eff_tags
+            and self._all_runners_vmm_hotswap(self._select_runners())
+            and self._should_defer_dp_vmm_control()
+        ):
+            self._pending_dp_vmm_reqs.append(("release", recv_req))
+            return None
+        return self._release_memory_occupation_impl(recv_req)
+
+    def _release_memory_occupation_impl(self, recv_req: ReleaseMemoryOccupationReqInput):
         scheduler = self.scheduler
         idle = self.is_fully_idle(
             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
         )
         # A rank refusing alone would leave its peers in the barriers below.
-        if not all(control_request_all_gather_object(idle)):
+        use_vmm_group = self._all_runners_vmm_hotswap(self._select_runners())
+        gather_fn = (
+            self._vmm_all_gather_object
+            if use_vmm_group
+            else control_request_all_gather_object
+        )
+        barrier_fn = self._vmm_barrier if use_vmm_group else control_request_barrier
+        if not all(gather_fn(idle)):
             return ReleaseMemoryOccupationReqOutput(
                 success=False,
                 message="Memory was not released because requests are still "
@@ -718,7 +846,7 @@ class SchedulerWeightUpdaterManager:
             # _vmm_weights_suspended flips, so a single-rank refusal never leaves
             # peers hanging at the Sleep barrier.
             rejection = self._weights_memory_rejection("release_memory_occupation")
-            all_rejections = control_request_all_gather_object(rejection)
+            all_rejections = gather_fn(rejection)
             errors = list(dict.fromkeys(r for r in all_rejections if r is not None))
             if errors:
                 return ReleaseMemoryOccupationReqOutput(
@@ -755,7 +883,7 @@ class SchedulerWeightUpdaterManager:
                 # Lock serving BEFORE unmapping the first page so a partial
                 # evict failure never leaves scheduling unlocked.
                 self._vmm_weights_suspended = True
-                control_request_barrier()
+                barrier_fn()
                 try:
                     for _, runner in runners:
                         tel = runner.loader.suspend_vmm(
@@ -776,7 +904,7 @@ class SchedulerWeightUpdaterManager:
                 self.stashed_model_static_state = _export_static_state(
                     self.tp_worker.model_runner.model
                 )
-                control_request_barrier()
+                barrier_fn()
                 self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
@@ -787,7 +915,7 @@ class SchedulerWeightUpdaterManager:
         torch.get_device_module().synchronize()
         # Gather per-TP-rank VMM suspend/evict errors and telemetry across peers
         # instead of throwing early or returning only rank 0's counters.
-        gathered_suspend = control_request_all_gather_object(
+        gathered_suspend = gather_fn(
             (
                 vmm_suspend_error,
                 released_allocs,
@@ -809,7 +937,7 @@ class SchedulerWeightUpdaterManager:
         total_released = sum(r["released_allocs"] for r in per_tp_rank)
         max_leases = max((r["remaining_leases"] for r in per_tp_rank), default=0)
         total_live_bytes = sum(r["live_cache_bytes"] for r in per_tp_rank)
-        control_request_barrier()
+        barrier_fn()
 
         if suspend_errors:
             return ReleaseMemoryOccupationReqOutput(
@@ -920,11 +1048,7 @@ class SchedulerWeightUpdaterManager:
         def _vote(
             phase: str, proposal: Any, local_error: Optional[str]
         ) -> Tuple[bool, List[Any], str]:
-            # Under PP > 1, scheduler_pp_mixin processes control requests stage
-            # by stage (PP0 runs process_input_requests BEFORE forwarding to PP1),
-            # so each PP stage votes across its own TP group via
-            # control_request_all_gather_object() without deadlocking on peers.
-            gathered = control_request_all_gather_object((proposal, local_error))
+            gathered = self._vmm_all_gather_object((proposal, local_error))
             errors = list(
                 dict.fromkeys(err for _, err in gathered if err is not None)
             )
@@ -1053,13 +1177,21 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_cache(
         self, recv_req: UpdateWeightsFromCacheReqInput
-    ) -> UpdateWeightsFromCacheReqOutput:
+    ) -> Optional[UpdateWeightsFromCacheReqOutput]:
         """Mode B live RL hot-swap: remap VMM weights in place at the exact same VA."""
+        if self._should_defer_dp_vmm_control():
+            self._pending_dp_vmm_reqs.append(("hotswap", recv_req))
+            return None
+        return self._update_weights_from_cache_impl(recv_req)
+
+    def _update_weights_from_cache_impl(
+        self, recv_req: UpdateWeightsFromCacheReqInput
+    ) -> UpdateWeightsFromCacheReqOutput:
         scheduler = self.scheduler
         idle = self.is_fully_idle(
             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
         )
-        if not all(control_request_all_gather_object(idle)):
+        if not all(self._vmm_all_gather_object(idle)):
             return UpdateWeightsFromCacheReqOutput(
                 success=False,
                 message=(
@@ -1111,6 +1243,20 @@ class SchedulerWeightUpdaterManager:
         self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
+        tags = recv_req.tags
+        if tags is None or len(tags) == 0:
+            tags = GPU_MEMORY_ALL_TYPES
+        eff_tags = self.offload_tags.intersection(tags)
+        if (
+            GPU_MEMORY_TYPE_WEIGHTS in eff_tags
+            and self._vmm_weights_suspended
+            and self._should_defer_dp_vmm_control()
+        ):
+            self._pending_dp_vmm_reqs.append(("resume", recv_req))
+            return None
+        return self._resume_memory_occupation_impl(recv_req)
+
+    def _resume_memory_occupation_impl(self, recv_req: ResumeMemoryOccupationReqInput):
         tags = recv_req.tags
 
         if tags is None or len(tags) == 0:

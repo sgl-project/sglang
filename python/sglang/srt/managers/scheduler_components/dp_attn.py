@@ -177,6 +177,8 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    # This rank has queued a VMM weight control request awaiting cross-DP rendezvous.
+    vmm_ctrl_ready: bool = False
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -208,6 +210,7 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                int(self.vmm_ctrl_ready),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -231,6 +234,7 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                0,  # vmm_ctrl_ready
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -597,6 +601,18 @@ class DPDrainColumn:
         self.rows: Optional[list[int]] = None
 
 
+class DPVmmControlVote:
+    """Rendezvous bit carried through the MLP-sync gather so all attention-DP
+    ranks under ``--enable-dp-attention-local-control-broadcast`` enter VMM
+    weight control requests (hot-swap / Sleep / Wake) on the exact same step."""
+
+    __slots__ = ("local", "all_ready")
+
+    def __init__(self, local: bool) -> None:
+        self.local = local
+        self.all_ready = False
+
+
 class DPShutdownVoteSent:
     """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
 
@@ -632,6 +648,7 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
+    vmm_control_vote: Optional[DPVmmControlVote] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -749,6 +766,7 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
+        vmm_ctrl_ready=vmm_control_vote is not None and vmm_control_vote.local,
     )
 
     if num_dp_ranks == 1:
@@ -767,14 +785,22 @@ def prepare_mlp_sync_batch_raw(
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
+    if vmm_control_vote is not None and metadata_ready:
+        vmm_rows = mlp_sync_info.tp0_info_cpu[:, 13].tolist()
+        vmm_control_vote.all_ready = bool(vmm_rows) and all(v != 0 for v in vmm_rows)
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
                 mlp_sync_info.tp0_info_cpu[:, 4:6],
             )
         )
-    # Decide whether to emit idle batch
-    if skip_all_gather:
+    # Decide whether to emit idle batch. When all DP ranks agreed on a pending
+    # VMM control rendezvous, skip launching any forward/idle batch on this tick
+    # so every DP x TP x EP rank enters the VMM control path together!
+    if vmm_control_vote is not None and vmm_control_vote.all_ready:
+        need_idle_batch = False
+        local_batch = None
+    elif skip_all_gather:
         # Skip idle batch when attn-dp=1 (and always under DWDP: ranks run independently)
         need_idle_batch = not dwdp and num_dp_ranks > 1
     else:
@@ -852,6 +878,10 @@ class SchedulerDPAttnAdapter:
     # iteration (see DPDrainColumn).
     get_drain_state: Callable[[], int] = lambda: 0
     on_drain_rows: Optional[Callable[[list[int]], None]] = None
+    # Whether this rank has a queued VMM control request awaiting cross-DP
+    # rendezvous under local control broadcast (see DPVmmControlVote).
+    get_vmm_ctrl_ready: Callable[[], bool] = lambda: False
+    on_vmm_ctrl_all_ready: Optional[Callable[[], None]] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -888,6 +918,7 @@ class SchedulerDPAttnAdapter:
 
         shutdown_vote = DPShutdownVote(self.get_shutting_down())
         drain_column = DPDrainColumn(self.get_drain_state())
+        vmm_control_vote = DPVmmControlVote(self.get_vmm_ctrl_ready())
         batch = prepare_mlp_sync_batch_raw(
             local_batch,
             model_runner=self.model_runner,
@@ -901,9 +932,12 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
+            vmm_control_vote=vmm_control_vote,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
+        if vmm_control_vote.all_ready and self.on_vmm_ctrl_all_ready is not None:
+            self.on_vmm_ctrl_all_ready()
         if shutdown_vote.local:
             self.shutdown_vote_sent.value = True
         if (
