@@ -48,17 +48,23 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_glm_nextn_checkpoint_prefix(self):
+    def test_single_layer_nextn_checkpoint_prefix(self):
+        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
         from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLMNextN
         from sglang.srt.models.glm4_moe_lite_nextn import Glm4MoeLiteForCausalLMNextN
         from sglang.srt.models.glm4_moe_nextn import Glm4MoeForCausalLMNextN
 
         for cls in (
+            DeepseekV3ForCausalLMNextN,
             GlmMoeDsaForCausalLMNextN,
             Glm4MoeForCausalLMNextN,
             Glm4MoeLiteForCausalLMNextN,
         ):
-            for layers, prefix in ((1, "model.layers.0."), (78, "model.layers.78.")):
+            for layers, prefix in (
+                (1, "model.layers.0."),
+                (61, "model.layers.61."),
+                (78, "model.layers.78."),
+            ):
                 with self.subTest(model=cls.__name__, layers=layers):
                     model = cls.__new__(cls)
                     model.config = SimpleNamespace(
@@ -67,20 +73,47 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                     self.assertEqual(model.required_weight_prefix, prefix)
 
     def test_other_nextn_models_do_not_opt_in_to_one_prefix(self):
-        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+        from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
         from sglang.srt.models.glm5_next_nextn import (
             Glm5NextForConditionalGenerationNextN,
         )
         from sglang.srt.models.glm_ocr_nextn import GlmOcrForConditionalGenerationNextN
 
         for cls in (
-            DeepseekV3ForCausalLMNextN,
+            DeepseekV4ForCausalLMNextN,
             Glm5NextForConditionalGenerationNextN,
             GlmOcrForConditionalGenerationNextN,
         ):
             with self.subTest(model=cls.__name__):
                 model = cls.__new__(cls)
                 self.assertIsNone(getattr(model, "required_weight_prefix", None))
+
+    def test_dspark_checkpoint_prefix_includes_all_stages(self):
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        _write_index(
+            self.folder,
+            {
+                "embed.weight": "target.safetensors",
+                "head.weight": "target.safetensors",
+                "mtp.0.embed.weight": "stage0.safetensors",
+                "mtp.1.attn.wo_a.scale": "stage1.safetensors",
+                "mtp.2.markov_head.head.weight": "stage2.safetensors",
+            },
+        )
+        stage0, stage1, stage2, target = [
+            _touch(self.folder, f"{name}.safetensors")
+            for name in ("stage0", "stage1", "stage2", "target")
+        ]
+        self.assertEqual(
+            select_indexed_safetensors_shards(
+                [stage2, target, stage0, stage1],
+                self.folder,
+                DeepseekV4ForCausalLMDSpark.required_weight_prefix,
+                index_file=INDEX_NAME,
+            ),
+            [stage2, stage0, stage1],
+        )
 
     def test_indexed_shard_selection_preserves_order(self):
         _write_index(

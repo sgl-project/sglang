@@ -72,6 +72,7 @@ from sglang.srt.models.deepseek_common.utils import (
     fuse_qkv_a_proj_tensors,
     is_wint4afp8_or_wint4a16_config,
 )
+from sglang.srt.models.nextn_utils import nextn_layer_id
 from sglang.srt.utils import log_info_on_rank0
 from sglang.srt.utils.aiter import use_aiter_gfx95
 
@@ -664,21 +665,12 @@ class DeepseekV2WeightLoaderMixin:
         if not is_nextn:
             return NextNDisabledConfig()
 
-        if not hasattr(self.config, "num_nextn_predict_layers"):
-            raise ValueError("num_nextn_predict_layers is not in the config")
-
-        num_nextn_layers = self.config.num_nextn_predict_layers
-        assert num_nextn_layers == 1, "Only 1 nextn layer is supported"
-
-        # compatible with old design
-        nextn_layer_id = (
-            0 if self.config.num_hidden_layers == 1 else self.config.num_hidden_layers
-        )
+        layer_id = nextn_layer_id(self.config)
 
         return NextNEnabledConfig(
-            num_nextn_layers=num_nextn_layers,
-            nextn_layer_id=nextn_layer_id,
-            nextn_layer_prefix=f"model.layers.{nextn_layer_id}",
+            num_nextn_layers=self.config.num_nextn_predict_layers,
+            nextn_layer_id=layer_id,
+            nextn_layer_prefix=f"model.layers.{layer_id}",
             nextn_spec_weight_names=[
                 "shared_head.norm",
                 "eh_proj",

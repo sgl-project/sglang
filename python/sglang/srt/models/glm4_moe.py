@@ -89,10 +89,7 @@ from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
-from sglang.srt.models.glm_nextn_utils import (
-    GlmNextNWeightPrefixMixin,
-    glm_nextn_layer_prefix,
-)
+from sglang.srt.models.nextn_utils import get_nextn_layer_prefix
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     is_cuda,
@@ -1072,7 +1069,7 @@ class Glm4MoeForCausalLM(nn.Module):
         is_nextn=False,
         params_dict=None,
     ):
-        nextn_layer_prefix = glm_nextn_layer_prefix(self.config) if is_nextn else None
+        nextn_layer_prefix = get_nextn_layer_prefix(self.config) if is_nextn else None
 
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -1275,7 +1272,7 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
             logger.info("Precompiled SM107 BF16 split-K GEMM tactics for GLM-5")
 
 
-class GlmMoeDsaForCausalLMNextN(GlmNextNWeightPrefixMixin, DeepseekV3ForCausalLMNextN):
+class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
     # ModelConfig rewrites a GLM draft's architecture to this class's own name,
     # so the inherited DeepSeek name would never match what the gate compares.
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLMNextN"

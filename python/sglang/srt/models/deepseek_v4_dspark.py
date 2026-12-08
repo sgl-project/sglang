@@ -732,6 +732,7 @@ DSparkV4Stage = DSparkV4CudaStage if _is_cuda else DSparkV4PlatformStage
 
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
+    required_weight_prefix = "mtp."
 
     # ModelSlim NPU checkpoints carry QuaRot-aligned, MTP-local
     # embedding/head weights. The native CUDA path keeps the original DSpark
@@ -1203,7 +1204,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if "rotary_emb.inv_freq" in name:
             return None
 
-        if not name.startswith("mtp."):
+        if not name.startswith(self.required_weight_prefix):
             return None
         parts = name.split(".", 2)
         if len(parts) < 3:

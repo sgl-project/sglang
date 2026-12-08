@@ -86,7 +86,7 @@ from sglang.srt.models.deepseek_common.utils import (
     fuse_qkv_a_proj_tensors,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
-from sglang.srt.models.glm_nextn_utils import glm_nextn_layer_prefix
+from sglang.srt.models.nextn_utils import get_nextn_layer_prefix
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     BumpAllocator,
@@ -874,7 +874,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         is_nextn=False,
         params_dict=None,
     ):
-        nextn_layer_prefix = glm_nextn_layer_prefix(self.config) if is_nextn else None
+        nextn_layer_prefix = get_nextn_layer_prefix(self.config) if is_nextn else None
 
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
