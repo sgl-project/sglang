@@ -39,18 +39,18 @@ class BeamForwardInputs:
     # Shared-context attention metadata for all-beam decode batches.
     attention_metadata: Optional[BeamAttentionMetadata] = None
     # Ask for the logits as the LM head wrote them, without an fp32 copy; the
-    # LogitsProcessor still returns fp32 under softcapping or a TP gather.
+    # LogitsProcessor decides whether it can.
     logits_in_lm_head_dtype: bool = False
 
 
 def asks_logits_in_lm_head_dtype(
-    model_config: ModelConfig, *, shared_context_attention: bool
+    model_config: ModelConfig, *, runs_shared_context_attention: bool
 ) -> bool:
     """Whether a beam forward asks for its logits in the LM head's dtype: only a
-    batch of beam requests runs shared-context attention, nothing samples it, and
-    the selection of a model without a trie reads logits in any dtype."""
+    batch of beam requests runs shared-context attention, so no sampler reads its
+    logits, and the selection of a model without a trie reads them in any dtype."""
     return (
-        shared_context_attention
+        runs_shared_context_attention
         and envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
         and get_beam_trie_config(model_config) is None
     )
@@ -68,6 +68,6 @@ def build_beam_forward_inputs(
         attention_metadata=attention_metadata,
         logits_in_lm_head_dtype=asks_logits_in_lm_head_dtype(
             model_runner.model_config,
-            shared_context_attention=attention_metadata is not None,
+            runs_shared_context_attention=attention_metadata is not None,
         ),
     )

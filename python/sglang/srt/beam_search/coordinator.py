@@ -89,18 +89,21 @@ logger = logging.getLogger(__name__)
 
 
 def _rows_topk_logprobs(
-    pieces: Sequence[torch.Tensor], num_candidates: int, *, row_normalizer: bool
+    pieces: Sequence[torch.Tensor],
+    num_candidates: int,
+    *,
+    use_row_logsumexp_kernel: bool,
 ):
-    """Each row's top candidates and their log-probabilities. row_normalizer
-    normalizes with the row logsumexp kernel and takes the top-k in the logits'
-    dtype, so only the selected values become fp32."""
+    """Each row's top candidates and their log-probabilities.
+    use_row_logsumexp_kernel normalizes with the row logsumexp kernel and takes
+    the top-k in the logits' dtype, so only the selected values become fp32."""
     # One logsumexp per piece: it is not batch-invariant on CUDA, and folding
     # pieces shifts the leader's lse by an ulp, flipping near-equal beams.
     vals, toks = [], []
     for piece in pieces:
         if piece.shape[0] == 0:
             continue
-        if row_normalizer:
+        if use_row_logsumexp_kernel:
             # One program per row, so a row's normalizer does not depend on its piece.
             row_max, row_log_sum = compute_row_log_normalizer(piece)
             v, t = torch.topk(piece, num_candidates, dim=-1)
@@ -568,7 +571,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return _rows_topk_logprobs(
                 pieces,
                 group.num_candidates,
-                row_normalizer=self._use_fast_vocab_selection,
+                use_row_logsumexp_kernel=self._use_fast_vocab_selection,
             )
         # Admission pins max_new_tokens to num_codebooks, and launch-complete
         # groups leave the batch, so selection depth is always a valid codebook.

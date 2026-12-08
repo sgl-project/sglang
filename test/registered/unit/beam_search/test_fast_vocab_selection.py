@@ -24,10 +24,10 @@ class TestFastVocabSelection(CustomTestCase):
                 pieces = [logits[:1], logits[1:]]
                 with self.subTest(device=device, dtype=dtype):
                     ref_logprobs, ref_tokens = _rows_topk_logprobs(
-                        pieces, 16, row_normalizer=False
+                        pieces, 16, use_row_logsumexp_kernel=False
                     )
                     logprobs, tokens = _rows_topk_logprobs(
-                        pieces, 16, row_normalizer=True
+                        pieces, 16, use_row_logsumexp_kernel=True
                     )
                     torch.testing.assert_close(
                         logprobs, ref_logprobs, rtol=0, atol=1e-5

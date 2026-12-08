@@ -248,8 +248,8 @@ class FixedWidthSharedContextInput:
 
 class BeamGraphInputs:
     """What the beam graphs are captured with: one buffer per BeamForwardInputs
-    tensor field, None when no graph reads its field, and the dtype the graphs
-    return their logits in."""
+    tensor field, None when no graph reads its field, and whether the graphs
+    return their logits in the LM head's dtype."""
 
     def __init__(
         self,
@@ -337,7 +337,7 @@ class BeamGraphInputs:
             shared_context_input=shared_context_input,
             logits_in_lm_head_dtype=asks_logits_in_lm_head_dtype(
                 model_runner.model_config,
-                shared_context_attention=shared_context_input is not None,
+                runs_shared_context_attention=shared_context_input is not None,
             ),
         )
 

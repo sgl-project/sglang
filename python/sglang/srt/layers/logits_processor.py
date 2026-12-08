@@ -425,7 +425,7 @@ class LogitsMetadata:
     is_prefill_only: bool = False
     beam_trie_levels: Optional[torch.Tensor] = None
     # The only reader of these logits takes them in the LM head's dtype: skip the
-    # fp32 copy (not under softcapping or the tensor-parallel gather).
+    # fp32 copy where the processor can.
     logits_in_lm_head_dtype: bool = False
 
     # Carried from ForwardBatch so logits pruning can reconstruct the SP gather.
@@ -1262,7 +1262,12 @@ class LogitsProcessor(nn.Module):
             if use_logits_buffer and not self.do_tensor_parallel_all_gather
             else None
         )
-        keeps_lm_head_dtype = self._keeps_lm_head_dtype(logits_metadata)
+        keeps_lm_head_dtype = (
+            logits_metadata.logits_in_lm_head_dtype
+            # Softcapping writes fp32; the tensor-parallel gather is not supported.
+            and not self.final_logit_softcapping
+            and not self.do_tensor_parallel_all_gather
+        )
         logits = None
         if (
             self.verify_lm_head is not None
@@ -1360,14 +1365,6 @@ class LogitsProcessor(nn.Module):
                 )
 
         return logits
-
-    def _keeps_lm_head_dtype(self, logits_metadata: LogitsMetadata) -> bool:
-        return (
-            logits_metadata.logits_in_lm_head_dtype
-            # Softcapping writes fp32; the tensor-parallel gather is not supported.
-            and not self.final_logit_softcapping
-            and not self.do_tensor_parallel_all_gather
-        )
 
     def _can_gather_softcap_fused(
         self,

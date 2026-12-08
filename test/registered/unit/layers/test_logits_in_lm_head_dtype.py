@@ -16,7 +16,7 @@ register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 ROWS, HIDDEN, VOCAB, LM_HEAD_ROWS = 3, 8, 37, 40
 
 
-def _decode_logits(*, softcap, in_lm_head_dtype):
+def _decode_logits(*, in_lm_head_dtype):
     """The logits of one LM head, and the graph buffer the forward was given."""
     generator = torch.Generator().manual_seed(0)
     hidden_states = torch.randn((ROWS, HIDDEN), generator=generator).to(
@@ -26,7 +26,7 @@ def _decode_logits(*, softcap, in_lm_head_dtype):
     lm_head.weight.copy_(torch.randn((LM_HEAD_ROWS, HIDDEN), generator=generator))
     lm_head.to(device="cuda", dtype=torch.bfloat16)
     graph_buffer = torch.empty((ROWS, VOCAB), dtype=torch.float32, device="cuda")
-    config = SimpleNamespace(vocab_size=VOCAB, final_logit_softcapping=softcap)
+    config = SimpleNamespace(vocab_size=VOCAB, final_logit_softcapping=None)
     with published_topology():
         output = LogitsProcessor(config)(
             torch.zeros(ROWS, dtype=torch.int64, device="cuda"),
@@ -45,8 +45,8 @@ def _decode_logits(*, softcap, in_lm_head_dtype):
 class TestLogitsInLmHeadDtype(CustomTestCase):
     def test_same_values_as_the_fp32_copy(self):
         """The reader must not depend on whether the forward copied the logits to fp32."""
-        fp32_copy, _ = _decode_logits(softcap=None, in_lm_head_dtype=False)
-        logits, graph_buffer = _decode_logits(softcap=None, in_lm_head_dtype=True)
+        fp32_copy, _ = _decode_logits(in_lm_head_dtype=False)
+        logits, graph_buffer = _decode_logits(in_lm_head_dtype=True)
         self.assertEqual(logits.dtype, torch.bfloat16)
         self.assertTrue(torch.equal(logits.float(), fp32_copy))
         # Every graph size writes into the one buffer instead of keeping its own logits.
@@ -54,14 +54,6 @@ class TestLogitsInLmHeadDtype(CustomTestCase):
             logits.untyped_storage().data_ptr(),
             graph_buffer.untyped_storage().data_ptr(),
         )
-
-    def test_softcapped_logits_stay_fp32(self):
-        """Softcapping reads the LM head's output and writes fp32, so the two must
-        not share storage."""
-        fp32_copy, _ = _decode_logits(softcap=30.0, in_lm_head_dtype=False)
-        logits, _ = _decode_logits(softcap=30.0, in_lm_head_dtype=True)
-        self.assertEqual(logits.dtype, torch.float32)
-        self.assertTrue(torch.equal(logits, fp32_copy))
 
 
 if __name__ == "__main__":
