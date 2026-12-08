@@ -5538,7 +5538,7 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                     args.enable_hierarchical_cache = True
                     args.hicache_storage_backend = backend
                     args.hicache_host_memory_mode = "cache"
-                    args.hicache_storage_key_scheme = key_scheme
+                    args.kv_storage_key_scheme = key_scheme
                     handle_kv_cache_sharding(args, 80 * 1024)
 
         for backend in ("dynamic", "fast_file"):
@@ -5562,7 +5562,7 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                         enable_hierarchical_cache=True,
                         hicache_host_memory_mode=host_mode,
                         hicache_storage_backend=backend,
-                        hicache_storage_key_scheme=key_scheme,
+                        kv_storage_key_scheme=key_scheme,
                     )
                     with self.assertRaisesRegex(ValueError, error):
                         handle_kv_cache_sharding(args)
@@ -5574,7 +5574,7 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                     enable_hierarchical_cache=True,
                     hicache_host_memory_mode="cache",
                     hicache_storage_backend=backend,
-                    hicache_storage_key_scheme="unified",
+                    kv_storage_key_scheme="unified",
                 )
                 args._model_config.hf_config = SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"], index_topk=2048

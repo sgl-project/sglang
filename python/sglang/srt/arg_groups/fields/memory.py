@@ -223,7 +223,7 @@ class Memory(msgspec.Struct):
         ),
     ] = 8
 
-    hicache_storage_key_scheme: A[
+    kv_storage_key_scheme: A[
         str,
         Arg(
             help=(
@@ -233,19 +233,19 @@ class Memory(msgspec.Struct):
                 "'unified': keys carry topology-free grid coordinates (a "
                 "namespace digest plus absolute layer and head-group indices), "
                 "so any topology whose shards tile the same grid shares one "
-                "cache. Implies --hicache-mem-layout page_unified and "
-                "--hicache-io-backend kernel. Supported by the file and "
-                "mooncake backends, which store one object per chunk and "
-                "serve head- and layer-partitioned grids."
+                "cache. With HiCache, the file and Mooncake backends support "
+                "head- and layer-partitioned grids using page_unified and "
+                "kernel I/O. With the direct linker, Mooncake and Mori support "
+                "head partitioning for dense MHA KV."
             ),
             choices=["rank-suffix", "unified"],
         ),
     ] = "rank-suffix"
-    hicache_storage_head_partition: A[
+    kv_storage_head_partition: A[
         Optional[int],
         Arg(
             help=(
-                "KV heads per L3 chunk under --hicache-storage-key-scheme "
+                "KV heads per L3 chunk under --kv-storage-key-scheme "
                 "unified. A FLEET-WIDE agreement, not a local tuning knob: it "
                 "fixes chunk boundaries, and the boundaries are part of the key "
                 "namespace. Set it to total_kv_heads divided by the lcm of the "
@@ -256,13 +256,13 @@ class Memory(msgspec.Struct):
             ),
         ),
     ] = None
-    hicache_storage_layer_partition: A[
+    kv_storage_layer_partition: A[
         Optional[int],
         Arg(
             help=(
-                "Layers per L3 chunk under --hicache-storage-key-scheme "
+                "Layers per L3 chunk under --kv-storage-key-scheme "
                 "unified; the pipeline-parallel counterpart of "
-                "--hicache-storage-head-partition and equally fleet-wide. Every "
+                "--kv-storage-head-partition and equally fleet-wide. Every "
                 "stage must START on a multiple of it; only the final stage may "
                 "end short, and that remainder forms the last chunk. Unset, "
                 "each stage stores its own layer range and shares only with an "
