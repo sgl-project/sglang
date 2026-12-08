@@ -101,7 +101,6 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb
-from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
 from sglang.srt.layers.utils.common import add_prefix
 
 _use_aiter = use_aiter()
@@ -1151,6 +1150,27 @@ QKV_BACKEND_IMPL = {
 STRIDED_QKV_BACKENDS = frozenset({"fa3", "fa4", "triton_attn", "amx_attn"})
 
 
+def _apply_rotary_pos_emb_eager(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """`apply_rotary_pos_emb_native_eager`'s arithmetic, bit for bit, for the eager
+    rotary of this layer. A local copy, because the compiled rotary that text models
+    use traces the shared one."""
+    cos = cos.unsqueeze(1).float()
+    sin = sin.unsqueeze(1).float()
+    # q's float copy is freed before k's is made, so only one is alive at a time
+    return _rotate_in_float(q, cos, sin), _rotate_in_float(k, cos, sin)
+
+
+def _rotate_in_float(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    x_float = x.float()
+    # rotate_half's halves as one view op instead of two slices (head sizes are even)
+    first, second = x_float.chunk(2, dim=-1)
+    return ((x_float * cos) + (torch.cat((-second, first), dim=-1) * sin)).to(x.dtype)
+
+
 class VisionAttentionBackend(nn.Module):
     """A caller-owned kernel passed to `VisionAttention` as `qkv_backend`.
 
@@ -1210,6 +1230,8 @@ class VisionAttention(nn.Module):
     ):
         super().__init__()
         self.eager_rotary = eager_rotary
+        # read once, as the models that build ViT CUDA graphs read it at init
+        self._rotary_eager = eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
         self.tp_size = 1 if use_data_parallel else get_parallel().attn_tp_size
         self.tp_rank = 0 if use_data_parallel else get_parallel().attn_tp_rank
         self.dropout = dropout
@@ -1289,6 +1311,14 @@ class VisionAttention(nn.Module):
             and not qk_normalization
             and customized_position_embedding_applier is None
         )
+        self._qkv_split_sizes = [self.q_size, self.kv_size, self.kv_size]
+        # q, k and v are equal thirds of the projection, so one view separates them
+        self._qkv_unbind = self.q_size == self.kv_size
+        # q/k/v leave the QKV-parallel projection as [tokens, head, head_size];
+        # only the other layout and model appliers can hand forward 4-D tensors.
+        self._flatten_qkv = (
+            not use_qkv_parallel or customized_position_embedding_applier is not None
+        )
         if use_qkv_parallel:
             self.qkv_proj = QKVParallelLinear(
                 hidden_size=embed_dim,
@@ -1349,6 +1379,17 @@ class VisionAttention(nn.Module):
             )
         else:
             self.sinks = None
+
+        # Layers with nothing between the QKV-parallel projection and the backend
+        # but per-head qk-norm and rotary run `forward` inline: the same kernels,
+        # without `_forward_general`'s per-call layout handling.
+        self._fast_qkv_parallel = (
+            use_qkv_parallel
+            and not qk_normalization
+            and customized_position_embedding_applier is None
+            and self.sinks is None
+            and not self._rl_on_policy_target
+        )
 
     @staticmethod
     def _uses_rl_on_policy_target() -> bool:
@@ -1505,9 +1546,90 @@ class VisionAttention(nn.Module):
         Returns:
              [s, b, head * head_size]
         """
+        if not self._fast_qkv_parallel:
+            return self._forward_general(
+                x,
+                cu_seqlens,
+                position_embeddings,
+                rotary_pos_emb_cos,
+                rotary_pos_emb_sin,
+                attention_mask,
+                forward_metadata,
+                full_attn,
+                kwargs,
+            )
         if x.dim() == 2:
             x = x.unsqueeze(0)
-        assert x.dim() == 3, x.shape
+        bsz, s, _ = x.shape
+        tokens = bsz * s
+        head = self.num_attention_heads_per_partition
+        qkv, _ = self.qkv_proj(x)
+        if self._qkv_unbind:
+            # the views split_with_sizes + reshape would give, from one view op
+            q, k, v = qkv.view(tokens, 3, head, self.head_size).unbind(1)
+        else:
+            kv_head = self.num_attention_kv_heads_per_partition
+            q, k, v = qkv.split_with_sizes(self._qkv_split_sizes, dim=-1)
+            q = q.reshape(tokens, head, -1)
+            k = k.reshape(tokens, kv_head, -1)
+            v = v.reshape(tokens, kv_head, -1)
+        if not self.pass_strided_qkv:
+            q = q.contiguous()
+            k = k.contiguous()
+            v = v.contiguous()
+        if self.qk_normalization_by_head_size:
+            q, k = self._apply_qk_norm_head_size(q, k)
+
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+        else:
+            cos, sin = rotary_pos_emb_cos, rotary_pos_emb_sin
+        if cos is not None and sin is not None:
+            if cos.size(-1) * 2 == self.head_size:
+                cos = torch.cat([cos, cos], dim=-1)
+                sin = torch.cat([sin, sin], dim=-1)
+            # see _forward_general for why ViT CUDA graphs take the eager rotary
+            rotary_fn = (
+                _apply_rotary_pos_emb_eager
+                if self._rotary_eager
+                else apply_rotary_pos_emb
+            )
+            q, k = rotary_fn(q, k, cos, sin)
+
+        output = self.qkv_backend.forward(
+            q=q,
+            k=k,
+            v=v,
+            bsz=bsz,
+            seq_len=s,
+            cu_seqlens=cu_seqlens,
+            attention_mask=attention_mask,
+            forward_metadata=forward_metadata,
+            sequence_lengths=kwargs.get("sequence_lengths"),
+            max_seqlen=kwargs.get("max_seqlen"),
+            output_ws=kwargs.get("output_ws"),
+            softmax_scale=self.softmax_scale,
+            window_size=(-1, -1),
+            s_aux=None,
+        )
+        output, _ = self.proj(output.reshape(bsz, s, -1))
+        return output
+
+    def _forward_general(
+        self,
+        x: torch.Tensor,
+        cu_seqlens: Optional[torch.Tensor],
+        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        rotary_pos_emb_cos: Optional[torch.Tensor],
+        rotary_pos_emb_sin: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor],
+        forward_metadata: Optional[VisionAttentionMetadata],
+        full_attn: bool,
+        kwargs: dict,
+    ) -> torch.Tensor:
+        """`forward` for the layers `_fast_qkv_parallel` does not select."""
+        if x.dim() == 2:
+            x = x.unsqueeze(0)
         if position_embeddings is not None and self._rl_on_policy_target:
             assert isinstance(position_embeddings, tuple), (
                 "expected position_embeddings to be a tuple of two tensors,\n"
@@ -1519,15 +1641,17 @@ class VisionAttention(nn.Module):
         head = self.num_attention_heads_per_partition
         kv_head = self.num_attention_kv_heads_per_partition
 
-        attn_output_ws = kwargs["output_ws"] if "output_ws" in kwargs else None
-        max_seqlen = kwargs["max_seqlen"] if "max_seqlen" in kwargs else None
-        sequence_lengths = (
-            kwargs["sequence_lengths"] if "sequence_lengths" in kwargs else None
-        )
+        if kwargs:
+            attn_output_ws = kwargs.get("output_ws")
+            max_seqlen = kwargs.get("max_seqlen")
+            sequence_lengths = kwargs.get("sequence_lengths")
+        else:
+            attn_output_ws = max_seqlen = sequence_lengths = None
         if self.use_qkv_parallel:
             # [b, s, embed_dim] --> [b, s, embed_dim]
             qkv, _ = self.qkv_proj(x)
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            # the op Tensor.split dispatches to, without its Python wrapper
+            q, k, v = qkv.split_with_sizes(self._qkv_split_sizes, dim=-1)
 
             # [b, s, embed_dim] --> [b * s, head, head_size]
             q = q.reshape(bsz * s, head, -1)
@@ -1594,8 +1718,8 @@ class VisionAttention(nn.Module):
             # overhead. `eager_rotary` callers need the unfused transformers
             # arithmetic bit for bit; Inductor's fused kernel may round differently.
             rotary_fn = (
-                apply_rotary_pos_emb_native_eager
-                if self.eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+                _apply_rotary_pos_emb_eager
+                if self._rotary_eager
                 else apply_rotary_pos_emb
             )
             q, k = rotary_fn(q, k, cos, sin)
@@ -1603,19 +1727,20 @@ class VisionAttention(nn.Module):
                 q = q.view(original_q_shape)
                 k = k.view(original_k_shape)
 
-        if q.dim() == 4:
-            # [b, s, head, head_size] --> [b * s, head, head_size]
-            q = rearrange(q, "b s ... -> (b s) ...")
-        if k.dim() == 4:
-            # [b, s, head, head_size] --> [b * s, head, head_size]
-            k = rearrange(k, "b s ... -> (b s) ...")
-        if v.dim() == 4:
-            # [b, s, head, head_size] --> [b * s, head, head_size]
-            v = rearrange(v, "b s ... -> (b s) ...")
+        if self._flatten_qkv:
+            if q.dim() == 4:
+                # [b, s, head, head_size] --> [b * s, head, head_size]
+                q = rearrange(q, "b s ... -> (b s) ...")
+            if k.dim() == 4:
+                # [b, s, head, head_size] --> [b * s, head, head_size]
+                k = rearrange(k, "b s ... -> (b s) ...")
+            if v.dim() == 4:
+                # [b, s, head, head_size] --> [b * s, head, head_size]
+                v = rearrange(v, "b s ... -> (b s) ...")
 
-        assert q.dim() == 3, q.dim()
-        assert k.dim() == 3, k.dim()
-        assert v.dim() == 3, v.dim()
+            assert q.dim() == 3, q.dim()
+            assert k.dim() == 3, k.dim()
+            assert v.dim() == 3, v.dim()
 
         # internvl
         if self.qk_normalization and not self.qk_normalization_by_head_size:
@@ -1661,8 +1786,6 @@ class VisionAttention(nn.Module):
             window_size=effective_window_size,
             s_aux=s_aux,
         )
-
-        assert output.dim() == 3, output.shape
 
         if self.use_qkv_parallel:
             # [b * s, h, head_size] --> [b, s, h * head_size]
