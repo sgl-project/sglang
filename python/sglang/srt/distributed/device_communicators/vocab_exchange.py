@@ -12,21 +12,29 @@ from typing import Optional
 import torch
 
 from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
+from sglang.srt.distributed.device_communicators.symm_workspace import (
+    v2_push_slot_bytes,
+)
 from sglang.srt.distributed.device_communicators.vocab_gather import (
     VocabGather,
     make_vocab_gather,
 )
 
+# A [102, 5120] BF16 hidden slice per rank; larger slices take NCCL.
+_PUSH_SLOT_BYTES = 1 << 20
+
 
 @functools.cache
 def vocab_gather_for(group, *, local_width: int, dtype: torch.dtype) -> VocabGather:
     """The NVLink push gather for ``group`` where CUDA has one, else NCCL."""
+    # A --lm-head-vp-size group of its own has no custom all-reduce to size the slot.
     return make_vocab_gather(
         group,
         local_width=local_width,
         dtype=dtype,
         prefer_nvlink=torch.cuda.is_available() and torch.version.hip is None,
         symm_rows=0,
+        push_slot_bytes=v2_push_slot_bytes(group.cpu_group) or _PUSH_SLOT_BYTES,
     )
 
 

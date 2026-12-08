@@ -142,6 +142,7 @@ class NVLinkVocabGather(VocabGather):
         # Compact argmax partials need rank-major output, no symmetric pull buffer.
         if (
             local.is_contiguous()
+            and local.data_ptr() % 16 == 0
             and local.shape[1] * local.element_size() % 16 == 0
             and local.nbytes <= self.slot_bytes
         ):
@@ -182,27 +183,38 @@ class NVLinkVocabGather(VocabGather):
         )
 
 
-def _nvlink_lease(group, *, local_width: int, dtype: torch.dtype, symm_rows: int):
+def _nvlink_lease(
+    group,
+    *,
+    local_width: int,
+    dtype: torch.dtype,
+    symm_rows: int,
+    push_slot_bytes: Optional[int],
+):
     from sglang.srt.distributed.device_communicators.symm_workspace import (
         V2_PUSH_SLOT,
         WorkspaceRequest,
+        is_multicast_supported,
         request_group_workspace,
     )
 
     # the kernels move 16-byte vectors along the row
     if local_width % (128 // torch.finfo(dtype).bits) != 0:
         return None
+    # a request is allocated at finalize even when nothing uses it
+    if not is_multicast_supported(group.cpu_group, group.device):
+        return None
     # the pull path needs semaphores; any request gets at least one per SM
     lease = request_group_workspace(
         group,
         WorkspaceRequest(
             owner="vocab_gather",
-            push_slot_bytes=V2_PUSH_SLOT,
+            push_slot_bytes=(
+                V2_PUSH_SLOT if push_slot_bytes is None else push_slot_bytes
+            ),
             semaphores=int(symm_rows > 0),
         ),
     )
-    if lease is None or not lease.has_multicast:
-        return None
     return lease
 
 
@@ -226,12 +238,14 @@ def make_vocab_gather(
     dtype: torch.dtype = torch.float32,
     prefer_nvlink: bool = True,
     symm_rows: Optional[int] = None,
+    push_slot_bytes: Optional[int] = None,
 ) -> VocabGather:
     """The gather for ``group``: local for a group of one, NVLink when the
     group's symmetric workspace has multicast (and ``prefer_nvlink``),
     the NCCL ring otherwise. ``symm_rows`` is the row capacity of the NVLink
     gather's symmetric-memory output for slices past the push slot; None sizes
-    it for the server's largest batch, 0 leaves those slices to NCCL."""
+    it for the server's largest batch, 0 leaves those slices to NCCL.
+    ``push_slot_bytes`` None takes the push slot of the group's custom all-reduce."""
     if group is None or group.world_size == 1:
         return LocalVocabGather()
     nccl = NcclVocabGather(group)
@@ -240,7 +254,11 @@ def make_vocab_gather(
     if symm_rows is None:
         symm_rows = _default_symm_rows()
     lease = _nvlink_lease(
-        group, local_width=local_width, dtype=dtype, symm_rows=symm_rows
+        group,
+        local_width=local_width,
+        dtype=dtype,
+        symm_rows=symm_rows,
+        push_slot_bytes=push_slot_bytes,
     )
     if lease is None:
         return nccl

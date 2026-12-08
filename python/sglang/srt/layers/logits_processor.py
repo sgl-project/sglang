@@ -85,6 +85,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
     async_d2h,
     is_cpu,
@@ -1304,12 +1305,14 @@ class LogitsProcessor(nn.Module):
         )
         first = parallel.attn_dp_rank // replicas_per_group * replicas_per_group
         counts = logits_metadata.global_num_tokens_for_logprob_cpu
-        if counts[parallel.attn_dp_rank] != local_rows:
-            raise RuntimeError(
-                f"LM-head VP rows {local_rows} != DP metadata rows "
-                f"{counts[parallel.attn_dp_rank]}"
-            )
-        return int(max(counts[first : first + replicas_per_group]))
+        # Decode rows arrive padded by prepare_mlp_sync_batch: to attn_tp_size, or all to the max.
+        return max(
+            local_rows,
+            *(
+                ceil_align(count, parallel.attn_tp_size)
+                for count in counts[first : first + replicas_per_group]
+            ),
+        )
 
     def _get_logits(
         self,
