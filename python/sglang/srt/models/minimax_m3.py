@@ -1817,7 +1817,7 @@ class MiniMaxM3Attention(nn.Module):
             idx_o, attn_output = self.attn(
                 q, k, v, forward_batch, idx_q=idx_q, idx_k=idx_k, idx_v=idx_v, **extra
             )
-            output, _ = self.o_proj(attn_output)
+            output = _attention_o_proj(self, attn_output)
             if self.disable_index_value:
                 return output
             # Pre-divide idx_o (not the weight) so the TP all-reduce sums right.
@@ -1828,8 +1828,7 @@ class MiniMaxM3Attention(nn.Module):
 
         q, k, v, forward_batch = inner_state
         attn_output = self.attn(q, k, v, forward_batch)
-        output, _ = self.o_proj(attn_output)
-        return output
+        return _attention_o_proj(self, attn_output)
 
     def forward(
         self,
@@ -1850,6 +1849,37 @@ class MiniMaxM3Attention(nn.Module):
                 forward_batch=forward_batch,
             )
         return self.forward_core(s)
+
+
+def _attention_o_proj(attn: "MiniMaxM3Attention", attn_output) -> torch.Tensor:
+    """``attn``'s o_proj, on the low-latency MXFP8 GEMM at 1-32 rows when
+    SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ is set and the layer fits.
+    ``attn_output`` is BF16, or o_proj's MXFP8 input ``(data, scale)``
+    when the sparse decode attention wrote it (same switch)."""
+    if not (
+        envs.SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ.get() or isinstance(attn_output, tuple)
+    ):
+        output, _ = attn.o_proj(attn_output)
+        return output
+    from sglang.srt.models.minimax_common.nvidia.low_batch_attn_out import layer
+
+    prequantized = isinstance(attn_output, tuple)
+    rows = (attn_output[0] if prequantized else attn_output).shape[0]
+    low_batch = layer.get_low_batch_o_proj(attn) if layer.serves(rows) else None
+    if low_batch is None:
+        # The stock linear takes BF16, also when the attention wrote MXFP8
+        # for a low-batch o_proj this layer turned out not to have.
+        output, _ = attn.o_proj(layer.as_bf16(attn_output))
+        return output
+    output = low_batch.run(attn_output)
+    layer.announce(attn, rows, prequantized)
+    if (
+        envs.SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ_COMPARE.get()
+        and not get_is_capture_mode()
+    ):
+        ref, _ = attn.o_proj(layer.as_bf16(attn_output))
+        layer.log_compare(attn, rows, output, ref)
+    return output
 
 
 def _uses_push_plane_fusion() -> bool:

@@ -92,6 +92,10 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         self._msa_v1_cuda_graph_plans = {}
         self._msa_v1_cuda_graph_attention_plans = {}
         self._msa_v1_using_cuda_graph_plan = False
+        # SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ: whether MXFP8 linears keep the
+        # weight layout the low-latency o_proj reads; resolved on first use.
+        self._msa_v1_o_proj_takes_mxfp8 = None
+        self._msa_v1_announced_mxfp8 = False
         self._max_seqlen_q = self._max_seqlen_k = 1
         self.forward_metadata = None
 
@@ -182,6 +186,15 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 v_scale=self.kv_pool.get_main_v_scale_buffer(layer.layer_id),
                 global_scale=self.kv_pool.main_pool.global_scale,
             )
+        if isinstance(out, tuple):
+            # MXFP8 o_proj input (E4M3 rows, 128x4-swizzled scales): padded rows
+            # are zero data under the scale buffer's zero padding.
+            data, scale = out
+            if total_q < q.shape[0]:
+                data = torch.cat(
+                    (data, data.new_zeros(q.shape[0] - total_q, data.shape[1]))
+                )
+            return None, (data, scale)
         if total_q < q.shape[0]:
             out = torch.cat((out, out.new_zeros(q.shape[0] - total_q, *out.shape[1:])))
         return None, out.reshape(q.shape[0], -1).contiguous()
@@ -195,6 +208,20 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs
     ):
         return self._forward(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
+
+    def _msa_v1_output_mxfp8(self, rows: int) -> bool:
+        """Whether the decode attention writes o_proj's MXFP8 input itself:
+        with the low-batch o_proj on (SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ), at
+        its 1-32 rows, on the Q8KV4 kernel."""
+        from sglang.srt.models.minimax_common.nvidia.low_batch_attn_out import (
+            layer as low_batch_attn_out,
+        )
+
+        if not (self._msa_v1_qmul4_available and low_batch_attn_out.serves(rows)):
+            return False
+        if self._msa_v1_o_proj_takes_mxfp8 is None:
+            self._msa_v1_o_proj_takes_mxfp8 = low_batch_attn_out.dense_backend_fits()
+        return self._msa_v1_o_proj_takes_mxfp8
 
     def _prepare_msa_v1_decode_plan(
         self,
@@ -220,6 +247,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             query_length,
             max_pages,
         )
+        output_mxfp8 = self._msa_v1_output_mxfp8(batch_size * query_length)
         if self._msa_v1_attention_workspace is None and (
             not self._msa_v1_qmul4_available
             or self._msa_v1_num_q_heads // self._msa_v1_num_kv_heads != 16
@@ -257,6 +285,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                     device=forward_batch.seq_lens.device,
                     sm_scale=self.idx_head_dim**-0.5,
                     prefer_qmul4=self._msa_v1_qmul4_available,
+                    output_mxfp8=output_mxfp8,
                     workspace_buffer=self._msa_v1_attention_workspace,
                     page_table_buffer=plan.page_table,
                     final_seq_lens_buffer=plan.final_seq_lens,
@@ -282,6 +311,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 device=forward_batch.seq_lens.device,
                 sm_scale=self.idx_head_dim**-0.5,
                 prefer_qmul4=self._msa_v1_qmul4_available,
+                output_mxfp8=output_mxfp8,
                 workspace_buffer=self._msa_v1_attention_workspace,
             )
         if (
@@ -300,6 +330,18 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         self.forward_metadata.msa_v1_decode_plan = plan
         self.forward_metadata.msa_v1_attention_plan = attention_plan
         self._msa_v1_using_cuda_graph_plan = use_cuda_graph
+        if (
+            output_mxfp8
+            and attention_plan.output_mxfp8
+            and not self._msa_v1_announced_mxfp8
+        ):
+            self._msa_v1_announced_mxfp8 = True
+            logger.info(
+                "MSA-v1 Q8KV4 decode attention writes o_proj's MXFP8 input "
+                "(first: %d requests x %d queries)",
+                batch_size,
+                query_length,
+            )
         return plan
 
     def _refresh_msa_v1_decode_plan(
