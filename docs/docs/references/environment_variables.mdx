@@ -140,6 +140,11 @@ SGLang supports various environment variables that can be used to configure its 
   </thead>
   <tbody>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_QWEN35_PACKED_IN_PROJ</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Pack eligible Qwen3.5-family GDN input projections. On NVIDIA CUDA SM90, set <code>1</code> to opt in for TP1 dense 27B shapes, including <code>Qwen/Qwen3.8-27B</code>, with unquantized BF16 projections, no bias and no LoRA. The packed path handles 256–1024 activation rows, aligns output rows and keeps gate activations contiguous. Benchmark your workload: short multi-request prefill can improve, while some single-request prefills can regress. CUDA packing adds 75 MiB of zero-padded weights for the 48 GDN layers. ROCm AITER keeps its existing packing policy.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code> on CUDA; <code>true</code> with ROCm AITER</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable the Kimi K3.1 GB300 runtime optimizations accompanying the NVIDIA megakernel: SGLang's DFLASH, custom all-reduce size, TRT-LLM MLA workspace and spec TP sync settings take their GB300 values, DCP push-combine rows per call rise from 1024 to 1536, K3 all-reduce fusion (`SGLANG_K3_AR_FUSION`) is forced on, and server argument resolution sets `CUDA_MODULE_LOADING=EAGER` and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` for every spawned process. Unset child switches follow this value; explicitly set child values take precedence, including `0`. Existing backend and capability checks still apply. Simulation and debug controls remain independent. This does not enable the megakernel backend itself.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`false`</td>
