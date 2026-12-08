@@ -245,6 +245,12 @@ def create_moe_dispatcher(
     quant_method: FusedMoEMethodBase,
 ) -> BaseDispatcher:
     a2a_backend = get_moe_a2a_backend()
+    if a2a_backend.is_ascend_deepgemm():
+        if not getattr(moe_runner_config.layer, "use_ascend_deepgemm", False):
+            raise ValueError(
+                "ascend_deepgemm requires ModelSlim W4A8 MXFP4 on both expert projections."
+            )
+        return StandardDispatcher(moe_runner_config, keep_global_expert_ids=True)
     if (
         a2a_backend.is_none()
         or a2a_backend.is_megamoe()

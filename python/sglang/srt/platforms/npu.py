@@ -87,4 +87,9 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
             destroy_mega_moe_buffers,
         )
 
+        from sglang.srt.hardware_backend.npu.moe.deepgemm_mega_moe import (
+            destroy_buffers,
+        )
+
+        destroy_buffers()
         destroy_mega_moe_buffers()

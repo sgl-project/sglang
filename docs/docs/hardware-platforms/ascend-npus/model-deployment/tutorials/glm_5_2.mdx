@@ -155,6 +155,37 @@ python3 -m sglang.launch_server \
     --disable-shared-experts-fusion
 ```
 
+### DeepGEMM-Ascend MegaMoE on Ascend 950
+
+The experimental `ascend_deepgemm` backend runs GLM-5.2 with EP spanning TP.
+Use Ascend 950, CANN 9.3.0, a matching `torch_npu` build, and
+[DeepGEMM-Ascend at `fd5d22d85e17`](https://github.com/deepseek-ai/DeepGEMM-Ascend/tree/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7).
+The GLM-5.2 ModelSlim checkpoint must have serialized W4A8 MXFP4 routed weights and block-32 E8M0 scales
+for both projections. The shared expert runs separately. To replace the checkpoint, restart the worker.
+
+```bash
+SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=8192 \
+python -m sglang.launch_server \
+    --model-path /path/to/GLM-5.2-ModelSlim-W4A8-MXFP4 \
+    --trust-remote-code --attention-backend ascend --device npu \
+    --tp-size 8 \
+    --quantization modelslim \
+    --dtype bfloat16 \
+    --moe-a2a-backend ascend_deepgemm \
+    --disable-shared-experts-fusion \
+    --disable-prefill-cuda-graph --cuda-graph-bs-decode 1 2 4 8 16 32 64 128 \
+    --chunked-prefill-size 4096 --max-prefill-tokens 4096 \
+    --max-running-requests 128
+```
+
+The launch uses full NPU graphs for decode. Add `--disable-decode-cuda-graph` for eager decode.
+For breakable prefill graphs, replace `--disable-prefill-cuda-graph` with
+`--cuda-graph-backend-prefill breakable` and keep DCP disabled. With `--dcp-size 2`, use eager
+prefill and full decode graphs. Graph capture requires torch.compile to be disabled.
+
+The workspace capacity must cover the largest padded forward and prefill capture bucket on an
+EP rank. Adjust it if you raise the prefill or request limits.
+
 ## Functional verification
 
 The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
