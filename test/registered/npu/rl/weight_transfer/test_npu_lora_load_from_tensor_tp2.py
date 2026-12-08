@@ -4,7 +4,6 @@ import os
 import tempfile
 import unittest
 
-from sglang.test.ascend.test_ascend_utils import QWEN3_0_6B_WEIGHTS_PATH as MODEL
 from sglang.test.ascend.test_npu_rl_utils import (
     LORA_LOGPROB_TOLERANCE,
     LORA_TEST_PROMPTS,
@@ -18,6 +17,7 @@ from sglang.test.ascend.test_npu_rl_utils import (
     lora_adapter_tensors,
     npu_rl_env,
     npu_server,
+    resolve_qwen3_0_6b_model,
     write_lora_adapter,
 )
 from sglang.test.ci.ci_register import register_npu_ci
@@ -26,15 +26,14 @@ from sglang.test.test_utils import CustomTestCase
 register_npu_ci(est_time=600, suite="extra-b-test-2-npu-a3")
 register_npu_ci(est_time=600, suite="nightly-test-2-npu-a3", nightly=True)
 
-HAVE_MODEL = os.path.isfile(os.path.join(MODEL, "config.json"))
 TP_SIZE = 2
 
 
-@unittest.skipUnless(HAVE_MODEL, f"model not found: {MODEL}")
 class TestNpuLoraLoadFromTensorTP2(CustomTestCase):
     def test_tensor_payloads_match_disk_adapter(self):
-        tensors = lora_adapter_tensors(MODEL)
-        config = lora_adapter_config(MODEL)
+        model = resolve_qwen3_0_6b_model()
+        tensors = lora_adapter_tensors(model)
+        config = lora_adapter_config(model)
         env = npu_rl_env()
         first_port = 30000 + (os.getpid() * 7) % 20000
         env["HCCL_NPU_SOCKET_PORT_RANGE"] = os.environ.get(
@@ -43,7 +42,7 @@ class TestNpuLoraLoadFromTensorTP2(CustomTestCase):
         with (
             tempfile.TemporaryDirectory(prefix="npu-lora-tp2-") as temp_dir,
             npu_server(
-                MODEL,
+                model,
                 extra_args=(*LORA_TEST_SERVER_ARGS, "--tp-size", str(TP_SIZE)),
                 env=env,
             ) as base_url,

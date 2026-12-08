@@ -7,10 +7,8 @@ spans an update, a prompt whose prefix was cached under an older version, and
 a request aborted while the engine is paused.
 """
 
-import os
 import unittest
 
-from sglang.test.ascend.test_ascend_utils import QWEN3_0_6B_WEIGHTS_PATH
 from sglang.test.ascend.test_npu_rl_utils import (
     abort_all_requests,
     continue_generation,
@@ -19,6 +17,7 @@ from sglang.test.ascend.test_npu_rl_utils import (
     npu_rl_env,
     npu_server,
     pause_generation,
+    resolve_qwen3_0_6b_model,
     start_stream,
     update_weight_version,
     wait_for_first_token,
@@ -29,8 +28,6 @@ from sglang.test.test_utils import CustomTestCase
 register_npu_ci(est_time=900, suite="extra-b-test-1-npu-a3")
 register_npu_ci(est_time=900, suite="nightly-test-1-npu-a3", nightly=True)
 
-MODEL = QWEN3_0_6B_WEIGHTS_PATH
-HAVE_MODEL = os.path.isfile(os.path.join(MODEL, "config.json"))
 BASE_VERSION = "base-v0"
 SERVER_ARGS = (
     "--trust-remote-code",
@@ -79,11 +76,11 @@ def _assert_contiguous(test, spans, *, label):
     return spans
 
 
-@unittest.skipUnless(HAVE_MODEL, f"model not found: {MODEL}")
 class TestNpuWeightVersionSpans(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        cls._server = npu_server(MODEL, extra_args=SERVER_ARGS, env=npu_rl_env())
+        model = resolve_qwen3_0_6b_model()
+        cls._server = npu_server(model, extra_args=SERVER_ARGS, env=npu_rl_env())
         cls.base_url = cls._server.__enter__()
 
     @classmethod

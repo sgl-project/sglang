@@ -25,6 +25,7 @@ try:
 except Exception:  # pragma: no cover - exercised only off NPU hosts
     torch_npu = None
 
+from sglang.test.ascend.test_ascend_utils import QWEN3_0_6B_WEIGHTS_PATH
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     find_available_port,
@@ -84,6 +85,19 @@ def npu_rl_env() -> Dict[str, str]:
     if _is_ascend_950():
         env.update(A5_SPEC_ENV)
     return env
+
+
+def resolve_qwen3_0_6b_model() -> str:
+    """Reuse the CI checkpoint or download it when the local files are missing."""
+    if all(
+        os.path.isfile(os.path.join(QWEN3_0_6B_WEIGHTS_PATH, filename))
+        for filename in ("config.json", "model.safetensors", "tokenizer.json")
+    ):
+        return QWEN3_0_6B_WEIGHTS_PATH
+
+    from modelscope import snapshot_download
+
+    return snapshot_download("Qwen/Qwen3-0.6B")
 
 
 def npu_free_bytes(device: int = 0) -> int:

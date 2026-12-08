@@ -11,7 +11,6 @@ import os
 import tempfile
 import unittest
 
-from sglang.test.ascend.test_ascend_utils import QWEN3_0_6B_WEIGHTS_PATH as MODEL
 from sglang.test.ascend.test_npu_rl_utils import (
     LORA_LOGPROB_TOLERANCE,
     LORA_TEST_PROMPTS,
@@ -25,6 +24,7 @@ from sglang.test.ascend.test_npu_rl_utils import (
     lora_adapter_tensors,
     npu_rl_env,
     npu_server,
+    resolve_qwen3_0_6b_model,
     unload_lora_adapter,
     write_lora_adapter,
 )
@@ -34,21 +34,19 @@ from sglang.test.test_utils import CustomTestCase
 register_npu_ci(est_time=600, suite="extra-b-test-1-npu-a3")
 register_npu_ci(est_time=600, suite="nightly-test-1-npu-a3", nightly=True)
 
-HAVE_MODEL = os.path.isfile(os.path.join(MODEL, "config.json"))
 
-
-@unittest.skipUnless(HAVE_MODEL, f"model not found: {MODEL}")
 class TestNpuLoraLoadFromTensor(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tensors = lora_adapter_tensors(MODEL)
-        cls.config = lora_adapter_config(MODEL)
+        model = resolve_qwen3_0_6b_model()
+        cls.tensors = lora_adapter_tensors(model)
+        cls.config = lora_adapter_config(model)
         adapter_dir = tempfile.TemporaryDirectory(prefix="npu-lora-adapter-")
         cls.addClassCleanup(adapter_dir.cleanup)
         cls.adapter_dir = write_lora_adapter(
             os.path.join(adapter_dir.name, "adapter"), cls.tensors, cls.config
         )
-        server = npu_server(MODEL, extra_args=LORA_TEST_SERVER_ARGS, env=npu_rl_env())
+        server = npu_server(model, extra_args=LORA_TEST_SERVER_ARGS, env=npu_rl_env())
         cls.base_url = server.__enter__()
         cls.addClassCleanup(server.__exit__, None, None, None)
         cls.baseline = logprob_signature(cls.base_url, LORA_TEST_PROMPTS)
