@@ -102,3 +102,99 @@ def test_sensenova_deep_fm_head_maps_tokens_with_timesteps():
     } <= set(head.state_dict())
     out = head(torch.randn(5, 8), torch.rand(()).repeat(5))
     assert out.shape == (5, 12)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graph capture",
+)
+@torch.inference_mode()
+def test_dense_generation_graph_uses_each_requests_prefix():
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
+        MemoryOccupationController,
+    )
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.generation_graph import (
+        generation_graph,
+    )
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
+        prepare_flash_kv_cache,
+    )
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
+        create_block_causal_mask,
+    )
+
+    config = NEOLLMConfig(
+        vocab_size=32,
+        hidden_size=128,
+        intermediate_size=192,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=32,
+        max_position_embeddings_hw=32,
+    )
+    config._attn_implementation = "eager"
+    model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
+    image = torch.randn(1, 4, 128, device="cuda", dtype=torch.bfloat16)
+    runner = model.model.generation_graph_for_request(warmup=True)
+
+    def predict(tokens, graph):
+        positions = torch.arange(len(tokens), device="cuda")
+        zeros = torch.zeros_like(positions)
+        cache = model.model(
+            input_ids=torch.tensor([tokens], device="cuda"),
+            indexes=torch.stack((positions, zeros, zeros)),
+            attention_mask={
+                "full_attention": create_block_causal_mask(positions[None])
+            },
+            use_cache=True,
+        ).past_key_values
+        prepare_flash_kv_cache(cache, current_len=4, batch_size=1)
+        indexes = torch.tensor(
+            [[len(tokens)] * 4, [0, 0, 1, 1], [0, 1, 0, 1]], device="cuda"
+        )
+        context = generation_graph.set(graph)
+        try:
+            result = model.model(
+                inputs_embeds=image,
+                indexes=indexes,
+                image_gen_indicators=torch.ones(1, 4, dtype=torch.bool, device="cuda"),
+                attention_mask={"full_attention": None},
+                past_key_values=cache,
+                use_cache=True,
+                update_cache=False,
+            )
+        finally:
+            generation_graph.reset(context)
+        return result.last_hidden_state.clone(), [
+            (layer.flash_k_cache.clone(), layer.flash_v_cache.clone())
+            for layer in cache.layers
+        ]
+
+    results = []
+    for i, tokens in enumerate(([1, 2, 3], [8, 9, 7, 4, 1], [1, 2, 3])):
+        expected = predict(tokens, None)
+        actual = predict(tokens, (runner, i == 0))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert len(runner.entries) == 1
+        assert next(iter(runner.entries.values())).num_segments == 3
+        results.append(actual[0])
+    assert torch.equal(results[0], results[2])
+    assert not torch.equal(results[0], results[1])
+
+    controller = MemoryOccupationController(
+        SimpleNamespace(modules={"model": model}), rank=0, use_fsdp_inference=False
+    )
+    assert controller.release_memory_occupation()["success"]
+    assert not runner.entries
+    assert controller.resume_memory_occupation()["success"]
+    assert model.model.generation_graph_for_request(warmup=False) is None
+    new_runner = model.model.generation_graph_for_request(warmup=True)
+    assert new_runner is not runner
+    expected = predict([8, 9, 7, 4, 1], None)
+    for warmup in (True, False):
+        actual = predict([8, 9, 7, 4, 1], (new_runner, warmup))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

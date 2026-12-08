@@ -1,11 +1,16 @@
-"""Unit tests for the EGM-backed Mooncake Store pool (enable_egm_store_pool)."""
+"""Unit tests for the segments a rank adds to the Mooncake Store pool."""
 
+import json
+import tempfile
 import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+    load_mooncake_store_config,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -133,6 +138,38 @@ class TestMooncakeEmbeddingStoreRejectsEgm(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "enable_egm_store_pool"):
                 MooncakeEmbeddingStore()
         self.assertEqual(_EgmMooncakeStore.instances[-1].setup_calls, [])
+
+
+class TestMooncakeStoreSegmentKeysOverrideEnvEndpoint(CustomTestCase):
+    def test_hbm_segment_size_applies_when_endpoint_comes_from_env(self):
+        """The endpoint can come from the env while extra_config only sets this
+        rank's segments; dropping the key there would silently lend no HBM."""
+        with envs.MOONCAKE_MASTER.override("127.0.0.1:50051"):
+            self.assertEqual(load_mooncake_store_config(None).hbm_segment_size, 0)
+            cfg = load_mooncake_store_config({"hbm_segment_size": "1.5gb"})
+        self.assertEqual(cfg.hbm_segment_size, 3 << 29)
+
+    def test_file_hbm_size_survives_unrelated_extra_config(self):
+        """File sizing was ignored, and unrelated extra keys reset it to zero."""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as config_file:
+            json.dump(
+                {
+                    "master_server_address": "127.0.0.1:50051",
+                    "hbm_segment_size": "1.5gb",
+                },
+                config_file,
+            )
+            config_file.flush()
+            with envs.SGLANG_HICACHE_MOONCAKE_CONFIG_PATH.override(config_file.name):
+                for extra, expected in (
+                    (None, 3 << 29),
+                    ({"load_mode": "prefetch"}, 3 << 29),
+                    ({"hbm_segment_size": 0}, 0),
+                ):
+                    with self.subTest(extra=extra):
+                        self.assertEqual(
+                            load_mooncake_store_config(extra).hbm_segment_size, expected
+                        )
 
 
 if __name__ == "__main__":

@@ -46,9 +46,13 @@ else:
         SPEC_SWAP_MAX_STEPS,
     )
 
-from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
+from sglang.srt.configs.model_config import (
+    dsa_layer_skips_topk,
+    dsa_shared_kv_providers,
+    is_deepseek_dsa,
+)
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -61,6 +65,7 @@ from sglang.srt.mem_cache.allocator.hisparse import (
 )
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
+    KVCache,
     MiniMaxSparseKVPool,
     ReqToTokenPool,
 )
@@ -114,6 +119,18 @@ def resolve_shared_index_layers(
         pattern = [dsa_layer_skips_topk(hf_text_config, i) for i in range(num_layers)]
     if not any(pattern):
         return None
+    # Shared-KV readers swap in under their provider's layer id, which must then
+    # neither consume nor anchor a prefetch plan built from another layer's top-k.
+    if any(
+        pattern[provider] or (provider + 1 < num_layers and pattern[provider + 1])
+        for provider in dsa_shared_kv_providers(hf_text_config)
+    ):
+        logger.warning(
+            "HiSparse shared-index prefetch is unsupported when a shared-KV "
+            "provider layer belongs to a shared-index group; falling back to "
+            "synchronous swap-in."
+        )
+        return None
     # Speculative decoding is supported by the HiSparse multi-step swap path;
     # only pipeline parallelism still prevents the shared-index prefetch plan.
     if get_parallel().pp_size != 1:
@@ -129,6 +146,24 @@ def resolve_shared_index_layers(
         )
         return None
     return pattern
+
+
+def _resolve_pool_layer_index(
+    *,
+    kvcache: KVCache,
+    device_pool: KVCache,
+    callers_pass_model_layer_ids: bool,
+) -> Optional[Dict[int, int]]:
+    # A hybrid pool keeps only its full-attention layers, in a dense full pool.
+    if isinstance(kvcache, HybridLinearKVPool):
+        return kvcache.full_attention_layer_id_mapping
+    # A pipeline-parallel stage keeps only its own layers.
+    if callers_pass_model_layer_ids and device_pool.start_layer > 0:
+        return {
+            device_pool.start_layer + layer_index: layer_index
+            for layer_index in range(device_pool.layer_num)
+        }
+    return None
 
 
 def _build_prefetch_groups(
@@ -652,12 +687,14 @@ class HiSparseCoordinator:
                 )
                 self.item_size_bytes = self.mem_pool_host.token_stride_size
         self.page_size = self.mem_pool_device.page_size
-        # Model layer id -> layer index of the dense full pool; None when the
-        # attention callers already pass pool layer indices.
-        self._pool_layer_index: Optional[Dict[int, int]] = (
-            kvcache.full_attention_layer_id_mapping
-            if isinstance(kvcache, HybridLinearKVPool)
-            else None
+        # Model layer id -> layer index of the device and host buffers; None when
+        # the attention callers already pass buffer layer indices.
+        self._pool_layer_index = _resolve_pool_layer_index(
+            kvcache=kvcache,
+            device_pool=self.mem_pool_device,
+            callers_pass_model_layer_ids=not (
+                self.is_dsv4_hisparse or self.is_m3_hisparse
+            ),
         )
 
         max_num_req_slots = req_to_token_pool.req_to_token.shape[0]
@@ -1126,6 +1163,22 @@ class HiSparseCoordinator:
     def commit_spec_accept_tokens(
         self, batch: ScheduleBatch, accept_indices: torch.Tensor
     ) -> None:
+        self.spec_swap.commit_accept_tokens(batch, accept_indices)
+
+    def commit_spec_accept_lens(
+        self, batch: ScheduleBatch, commit_lens: torch.Tensor
+    ) -> None:
+        """Commit a chain verify that accepted the first ``commit_lens`` slots of
+        each request's uniform verify window."""
+        num_slots = self.spec_swap.num_draft_tokens
+        steps = torch.arange(num_slots, device=commit_lens.device)
+        window_starts = (
+            torch.arange(commit_lens.numel(), device=commit_lens.device)[:, None]
+            * num_slots
+        )
+        accept_indices = torch.where(
+            steps < commit_lens[:, None], window_starts + steps, -1
+        )
         self.spec_swap.commit_accept_tokens(batch, accept_indices)
 
     def map_last_loc_to_buffer(
