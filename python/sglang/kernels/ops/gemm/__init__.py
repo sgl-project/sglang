@@ -40,7 +40,6 @@ for _name, _backend in (
     )
 del _name, _backend
 
-
 for _name in ("npu_w8a8_block_fp8_linear", "npu_w8a8_block_fp8_grouped_matmul"):
     register_kernel(
         KernelSpec(
@@ -357,6 +356,14 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.dsv3_fused_a_gemm:dsv3_fused_a_gemm",
         capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.dsv3_fused_a_gemm_fp8",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.dsv3_fused_a_gemm:dsv3_fused_a_gemm_fp8",
+        capabilities=_SM10X,
     )
 )
 register_kernel(
