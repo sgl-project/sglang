@@ -2,6 +2,7 @@
 """Model routing in the registry, without Hub access."""
 
 import json
+import logging
 
 import pytest
 
@@ -185,13 +186,33 @@ def test_model_id_with_a_shared_short_name(
         mirror,
         registered[repo if same_config else "Wan-AI/Wan2.2-I2V-A14B-Diffusers"],
     )
-    assert registry._get_config_info(path, model_id).pipeline_config_cls is expected
+    with caplog.at_level(logging.WARNING, logger=registry.logger.name):
+        assert registry._get_config_info(path, model_id).pipeline_config_cls is expected
     if expected is Wan_Animate_2_14B_Config:
         assert (
             "ambiguous" in caplog.text and repo in caplog.text and mirror in caplog.text
         )
     else:
         assert "--model-id" not in caplog.text
+
+
+def test_ambiguous_short_name_warning_captured_when_root_logger_at_error(
+    tmp_path, monkeypatch, caplog
+):
+    root_logger = logging.getLogger()
+    previous_level = root_logger.level
+    root_logger.setLevel(logging.ERROR)
+    try:
+        test_model_id_with_a_shared_short_name(
+            tmp_path,
+            monkeypatch,
+            caplog,
+            "TurboWan2.1-T2V-1.3B-Diffusers",
+            False,
+            Wan_Animate_2_14B_Config,
+        )
+    finally:
+        root_logger.setLevel(previous_level)
 
 
 @pytest.mark.parametrize("entry", ["Model", '[Model, "Model"]', '(Model, "Model")'])
