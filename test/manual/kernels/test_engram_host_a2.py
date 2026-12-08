@@ -102,7 +102,8 @@ class TestEngramHostNPU(CustomTestCase):
             engram_host_uva.NpuHostInt8Engram(1, 32)
         self.assertIn("rc=19", " ".join(cm.exception.__notes__))
         self.assertEqual(
-            allocation.registered, [backing.data_ptr() + engram_host_uva._HOST_ALIGNMENT]
+            allocation.registered,
+            [backing.data_ptr() + engram_host_uva._HOST_ALIGNMENT],
         )
         allocation.unregister()
         self.assertEqual(allocation.registered, [])
