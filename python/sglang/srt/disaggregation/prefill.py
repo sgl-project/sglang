@@ -2159,14 +2159,17 @@ class SchedulerDisaggregationPrefillMixin:
                 state_ids = self.token_to_kv_pool_allocator.state_ids(
                     self.req_to_token_pool.state_sub_pool
                 )
+                req_pool_idx = req.kv.req_pool_idx
+                # Keep the slot 1-D so UnitIds.slot_space() gathers on device
+                # instead of synchronizing a 0-D scalar index on the host.
                 mamba_ids = state_ids.ids(
                     self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                        req.kv.req_pool_idx
+                        req_pool_idx : req_pool_idx + 1
                     ]
                 )
-                return [
+                return (
                     _DeviceRows(mamba_ids) if host_indices else mamba_ids.cpu().numpy()
-                ]
+                )
 
             def _swa_payload(sub_pool=None):
                 storage = kv_storage_of(

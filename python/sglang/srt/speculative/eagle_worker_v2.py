@@ -134,6 +134,7 @@ from sglang.srt.utils.device import (
     is_hip,
     is_musa,
     is_npu,
+    is_pin_memory_available,
     is_xpu,
 )
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -1905,9 +1906,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
             if (
                 get_disagg().disaggregation_mode == "prefill"
                 and self.speculative_algorithm.is_eagle()
+                and get_parallel().pp_size == 1
+                and is_pin_memory_available(self.device)
             ):
                 # Enqueue pinned D2H on forward_stream (FIFO-ordered before the
                 # next replay, completed before copy_done via copy_stream wait).
+                # Skip under PP (stage 0 rebuilds EagleDraftInput from relayed
+                # GPU tensors) and when pinned memory is unavailable (e.g. CC,
+                # where async_d2h falls back to a blocking .to("cpu")).
                 batch_output.next_draft_input.copy_disagg_to_cpu()
             return batch_output
 
