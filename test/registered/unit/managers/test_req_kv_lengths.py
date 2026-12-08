@@ -77,8 +77,6 @@ class TestReqKvLengthMethods(CustomTestCase):
             ("allocate_prealloc", (5,), dict(kv_allocated_len=5)),
             ("commit_prealloc", (5,), dict(kv_committed_len=5)),
             ("commit_decode", (2,), dict(kv_committed_len=10)),
-            ("commit_finished", (9,), dict(kv_committed_len=9)),
-            ("commit_finished", (12,), dict(kv_committed_len=10)),
             ("truncate_committed", (7,), dict(kv_committed_len=7)),
             ("truncate_committed", (9,), {}),
             (

@@ -151,6 +151,27 @@ def test_finished_turn_leaves_its_record_in_the_slot():
     assert req.swa_branching_seqlen is None
 
 
+def test_turn_ending_on_a_bonus_token_keeps_committed_at_written_kv():
+    """A speculative turn that ends on its last verify's bonus token has no KV
+    for that token yet, while its reservation runs past the turn's end. The
+    next turn must prefill the token, not inherit its unwritten slot."""
+    tree_cache = _single_row_cache()
+    # The turn ends at 16 + 5 = 21; KV is written through 20; 28 are reserved.
+    req = _FakeReq("session-a", req_pool_idx=0, committed=20, allocated=28)
+    req.origin_input_ids = list(range(16))
+    req.output_ids = list(range(5))
+
+    slot = _finished_turn(tree_cache, req)
+
+    assert slot.kv.kv_committed_len == 20
+    assert slot.kv.kv_allocated_len == 21
+    next_turn = _FakeReq("session-a", req_pool_idx=0, committed=0, allocated=0)
+    result = tree_cache.match_prefix(
+        SimpleNamespace(req=next_turn, key=list(range(24)))
+    )
+    assert result.device_prefix_len == 20
+
+
 def test_preabort_detaches_session_and_preserves_slot():
     """A request aborted before its match is detached from the session; the
     slot stays intact."""

@@ -207,7 +207,9 @@ class StreamingSession:
         finished_len = (
             req.finished_len if req.finished_len is not None else len(req.output_ids)
         )
-        target = len(req.origin_input_ids) + finished_len
+        # The record keeps the committed length decoding left, capped at the
+        # turn's end: a turn ending on a verify's bonus token has no KV for that
+        # token yet, so the next turn prefills it.
         self._trim_overshoot(req, finished_len)
         if self._resumes_from_checkpoint(req.kv):
             self._end_at_checkpoint(req)
@@ -215,9 +217,6 @@ class StreamingSession:
         req.detach_kv()
         req.swa_branching_seqlen = None
         slot.publishes_prompt = False
-        # Use the finished length, not the req clock (it lags an in-flight verify
-        # by ~1 under overlap); clamp so committed <= allocated.
-        slot.kv.commit_finished(target)
         # The slot keeps its row until the next turn, with nothing running.
         self._storage().park_row(slot)
 
