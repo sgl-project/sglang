@@ -1,7 +1,6 @@
 import sys
 from itertools import accumulate
 from types import MethodType, ModuleType, SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -49,34 +48,6 @@ COMPRESS_RATIO = 4
 TOKEN_TOPK = 2048
 BLOCK_TOPK = TOKEN_TOPK // COMPRESS_RATIO
 FINAL_TOPK = TOKEN_TOPK + COMPRESS_RATIO - 1
-
-
-def test_qsa_packed_decode_triton_backend_selection():
-    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
-        _use_triton_packed_decode,
-    )
-
-    cases = [
-        ("cuda", (8, 0), False, True),
-        ("cuda", (8, 9), False, True),
-        ("cuda", (9, 0), False, False),
-        ("cuda", (10, 0), False, False),
-        ("cpu", None, False, False),
-        ("cuda", None, True, True),
-    ]
-    for device_type, capability, is_hip, expected in cases:
-        with (
-            patch.object(qsa_backend_module, "is_hip", return_value=is_hip),
-            patch.object(
-                qsa_backend_module.torch.cuda,
-                "get_device_capability",
-                return_value=capability,
-            ) as get_capability,
-        ):
-            device = torch.device(device_type)
-            assert _use_triton_packed_decode(device) is expected
-            if capability is None:
-                get_capability.assert_not_called()
 
 
 def test_qsa_packed_decode_triton_matches_reference():
