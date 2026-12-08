@@ -310,23 +310,167 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
                 vals[i],
             )
 
-    def test_shape_validation_rejects_3d_or_mismatched_k(self):
-        pool, _, cache, _, _, _ = self._build(num_pool_slots=128, top_k=64)
+    def test_bucket_overflow_nine_keys_in_single_call(self):
+        pool, reqs, cache, host, _, row_bytes = self._build(
+            num_pool_slots=16, top_k=9, guard_epochs=1
+        )
+        req_ids = torch.tensor([1], dtype=torch.int64, device="cuda")
+        seq_lens = torch.tensor([16], dtype=torch.int32, device="cuda")
+        cache.prepare_forward(
+            SimpleNamespace(forward_mode=ForwardMode.DECODE, batch_size=1)
+        )
+
+        mask = cache.bucket_mask
+        same_bucket = []
+        h = 0
+        while len(same_bucket) < 9:
+            b = (((h * 11400714819323198485) & ((1 << 64) - 1)) >> 32) & mask
+            if b == 0:
+                same_bucket.append(h)
+            h += 1
+
+        gen = torch.Generator(device="cuda").manual_seed(62)
+        vals = torch.randint(
+            256, (9, row_bytes), dtype=torch.uint8, device="cuda", generator=gen
+        )
+        for i, hloc in enumerate(same_bucket):
+            host.data_refs[0][hloc] = vals[i].cpu()
+            reqs.req_to_token[1, i] = -1
+            cache.host_locs[1, i] = hloc
+
+        sel = torch.arange(9, dtype=torch.int32, device="cuda").unsqueeze(0)
+        locs = cache.swap_in_selected_pages(req_ids, seq_lens, sel, pool.start_layer)
+        torch.cuda.synchronize()
+        self.assertTrue((locs >= 0).all())
+        torch.testing.assert_close(
+            pool.kv_buffer[0].view(torch.uint8)[locs[0].long()].squeeze(-2),
+            vals,
+        )
+
+    def test_pass_b_does_not_steal_way_filled_by_pass_a_in_same_call(self):
+        pool, reqs, cache, host, _, row_bytes = self._build(
+            num_pool_slots=16, top_k=2, guard_epochs=0
+        )
+        req_ids = torch.tensor([1], dtype=torch.int64, device="cuda")
+        seq_lens = torch.tensor([64], dtype=torch.int32, device="cuda")
+        cache.prepare_forward(
+            SimpleNamespace(forward_mode=ForwardMode.DECODE, batch_size=1)
+        )
+
+        mask = cache.bucket_mask
+        bucket0 = []
+        other_buckets = []
+        h = 0
+        while len(bucket0) < 10 or len(other_buckets) < 16:
+            b = (((h * 11400714819323198485) & ((1 << 64) - 1)) >> 32) & mask
+            if b == 0 and len(bucket0) < 10:
+                bucket0.append(h)
+            elif b != 0 and len(other_buckets) < 16:
+                other_buckets.append(h)
+            h += 1
+
+        gen = torch.Generator(device="cuda").manual_seed(63)
+        all_h = bucket0 + other_buckets
+        vals = torch.randint(
+            256,
+            (len(all_h), row_bytes),
+            dtype=torch.uint8,
+            device="cuda",
+            generator=gen,
+        )
+        for i, hloc in enumerate(all_h):
+            host.data_refs[0][hloc] = vals[i].cpu()
+            reqs.req_to_token[1, i] = -1
+            cache.host_locs[1, i] = hloc
+
+        # Fill all 8 ways of bucket 0 (slots 0..7).
+        for pair in range(4):
+            sel = torch.tensor(
+                [[2 * pair, 2 * pair + 1]], dtype=torch.int32, device="cuda"
+            )
+            cache.swap_in_selected_pages(req_ids, seq_lens, sel, pool.start_layer)
+        # Advance the 16-slot ring by 10 other-bucket keys so way 0 (slot 0) is ring-evicted,
+        # leaving stale dir_slots[0]=0 while dir_keys[0]=-1.
+        for pair in range(5):
+            sel = torch.tensor(
+                [[10 + 2 * pair, 10 + 2 * pair + 1]], dtype=torch.int32, device="cuda"
+            )
+            cache.swap_in_selected_pages(req_ids, seq_lens, sel, pool.start_layer)
+
+        # Now select 2 new bucket-0 keys (indices 8 and 9) in one call: Pass A fills way 0,
+        # Pass B must skip way 0 (slot_key[0] != key) and steal a truly cold way instead.
+        sel = torch.tensor([[8, 9]], dtype=torch.int32, device="cuda")
+        locs = cache.swap_in_selected_pages(req_ids, seq_lens, sel, pool.start_layer)
+        torch.cuda.synchronize()
+        self.assertTrue((locs >= 0).all())
+        torch.testing.assert_close(
+            pool.kv_buffer[0].view(torch.uint8)[locs[0].long()].squeeze(-2),
+            vals[8:10],
+        )
+
+    def test_unified_mode_per_call_counter_avoids_cross_layer_ring_spin(self):
+        pool, reqs, cache, host, unified_buf, row_bytes = self._build(
+            layers=3,
+            num_pool_slots=32,
+            top_k=16,
+            guard_epochs=2,
+            unified_cross_layer=True,
+        )
+        assert unified_buf is not None
+        req_ids = torch.tensor([1], dtype=torch.int64, device="cuda")
+        seq_lens = torch.tensor([64], dtype=torch.int32, device="cuda")
+        cache.prepare_forward(
+            SimpleNamespace(forward_mode=ForwardMode.DECODE, batch_size=1)
+        )
+
+        gen = torch.Generator(device="cuda").manual_seed(64)
+        vals = []
+        for lid in range(3):
+            v = torch.randint(
+                256, (16, row_bytes), dtype=torch.uint8, device="cuda", generator=gen
+            )
+            host.data_refs[lid][:16] = v.cpu()
+            vals.append(v)
+        reqs.req_to_token[1, :16] = -1
+        cache.host_locs[1, :16] = torch.arange(16, dtype=torch.int64, device="cuda")
+        sel = torch.arange(16, dtype=torch.int32, device="cuda").unsqueeze(0)
+
+        for lid in range(3):
+            ring_before = int(cache.ring_head[0].item())
+            locs = cache.swap_in_selected_pages(
+                req_ids, seq_lens, sel, pool.start_layer + lid
+            )
+            torch.cuda.synchronize()
+            ring_delta = int(cache.ring_head[0].item()) - ring_before
+            # Soft 4-hop GUARD_EPOCHS adds at most 5 * 16 = 80; never spins NUM_SLOTS * 16.
+            self.assertLessEqual(ring_delta, 80)
+            self.assertTrue((locs >= 0).all())
+            torch.testing.assert_close(unified_buf[locs[0].long()], vals[lid])
+
+    def test_shape_validation_rejects_3d_mismatched_k_or_oversized_batch(self):
+        pool, _, cache, _, _, _ = self._build(num_pool_slots=16, top_k=8)
         req_ids = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
-        seq_lens = torch.full((2,), 128, dtype=torch.int32, device="cuda")
+        seq_lens = torch.full((2,), 32, dtype=torch.int32, device="cuda")
 
         with self.assertRaises(ValueError):
             cache.swap_in_selected_pages(
                 req_ids,
                 seq_lens,
-                torch.zeros((2, 2, 64), dtype=torch.int32, device="cuda"),
+                torch.zeros((2, 2, 8), dtype=torch.int32, device="cuda"),
                 pool.start_layer,
             )
         with self.assertRaises(ValueError):
             cache.swap_in_selected_pages(
                 req_ids,
                 seq_lens,
-                torch.zeros((2, 32), dtype=torch.int32, device="cuda"),
+                torch.zeros((2, 4), dtype=torch.int32, device="cuda"),
+                pool.start_layer,
+            )
+        with self.assertRaises(ValueError):
+            cache.swap_in_selected_pages(
+                torch.tensor([0, 1, 2, 3], dtype=torch.int64, device="cuda"),
+                torch.full((4,), 32, dtype=torch.int32, device="cuda"),
+                torch.zeros((4, 8), dtype=torch.int32, device="cuda"),
                 pool.start_layer,
             )
 
