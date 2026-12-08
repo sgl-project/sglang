@@ -3,6 +3,8 @@ import os
 import re
 import unittest
 
+import aiohttp
+
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
@@ -73,6 +75,47 @@ class TestMaxQueuedRequests(CustomTestCase):
 
         # expected_status_codes = [200, 200, 503, 503, 503, 503, 503, 503, 503, 503]
         # self.assertEqual(status_codes, expected_status_codes)
+
+    def test_max_queued_requests_streaming_returns_http_status(self):
+        """A streaming request rejected by the queue limit gets HTTP 503,
+        not HTTP 200 with an SSE error event."""
+
+        async def send_one(session, path, payload):
+            async with session.post(f"{self.base_url}{path}", json=payload) as resp:
+                return resp.status, await resp.text()
+
+        async def send_all():
+            chat = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": "Write a long story."}],
+                "max_tokens": 128,
+                "stream": True,
+            }
+            completion = {
+                "model": self.model,
+                "prompt": "Write a long story.",
+                "max_tokens": 128,
+                "stream": True,
+            }
+            async with aiohttp.ClientSession() as session:
+                return await asyncio.gather(
+                    *[
+                        send_one(session, "/v1/chat/completions", chat)
+                        for _ in range(5)
+                    ],
+                    *[
+                        send_one(session, "/v1/completions", completion)
+                        for _ in range(5)
+                    ],
+                )
+
+        results = asyncio.run(send_all())
+        status_codes = [status for status, _ in results]
+        self.assertLessEqual(status_codes.count(200), 2)
+        for status, body in results:
+            self.assertIn(status, (200, 503))
+            if status == 200:
+                self.assertNotIn('data: {"error"', body)
 
     def test_max_running_requests_and_max_queued_request_validation(self):
         """Verify running request and queued request numbers based on server logs."""

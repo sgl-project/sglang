@@ -211,6 +211,11 @@ class OpenAIServingCompletion(OpenAIServingBase):
         except ValueError as e:
             return self.create_error_response(str(e))
 
+        error_response = self._error_response_from_first_chunk(first_chunk)
+        if error_response is not None:
+            await generator.aclose()
+            return error_response
+
         async def prepend_first_chunk():
             yield first_chunk
             async for chunk in generator:
