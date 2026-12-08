@@ -96,6 +96,7 @@ def _server_args(ext, port: int):
         media_max_file_bytes=64 << 20,
         media_url_timeout=None,
         allow_auto_truncate=False,
+        external_encoder_handoff=False,
         enable_return_hidden_states=False,
         return_hidden_states_mode=None,
         num_reserved_tokens=0,

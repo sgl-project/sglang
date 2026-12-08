@@ -93,10 +93,10 @@ class DFlashSparseVerify:
         """Whether the top-k support reproduces this sampled batch's dense verify."""
         # The facts' edits_logits covers grammar, penalties, logit bias, custom
         # logit processors, the watermark and the NaN sanitize.
-        facts = verify.facts
+        sampling_info = verify.batch.sampling_info
+        facts = sampling_info.facts
         if verify.batch.return_logprob or facts.edits_logits:
             return False
-        sampling_info = verify.batch.sampling_info
         # max_top_k <= 64 implies every row samples with a top-k (top_k -1 is TOP_K_ALL).
         return (
             max_top_k <= _SPARSE_VERIFY_MAX_TOP_K

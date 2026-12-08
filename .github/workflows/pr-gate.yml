@@ -276,8 +276,9 @@ jobs:
               }
             }
 
-            // Limit the number of runs we'll check in detail to avoid API rate limits
-            const MAX_RUNS_TO_CHECK = 5;
+            // Check every run of this user in the window (at most the 100 listed above). Counting
+            // runs past a fixed cap as passed rate-limited authors whose earlier runs all stopped at
+            // the gate, e.g. after reopening many PRs.
             let runsChecked = 0;
             let runsSkippedAtGate = 0;
             let recentFound = null;
@@ -290,13 +291,6 @@ jobs:
 
               runsChecked++;
               core.info(`Checking run ${run.id} (created: ${run.created_at}, conclusion: ${run.conclusion})`);
-
-              // Safety limit: if we've checked too many runs, assume the next one passed to be conservative
-              if (runsChecked > MAX_RUNS_TO_CHECK) {
-                core.warning(`Checked ${MAX_RUNS_TO_CHECK} runs; assuming this one passed gate to avoid API limits.`);
-                recentFound = run;
-                break;
-              }
 
               // Only count runs that actually passed the gate and consumed CI resources
               if (await didRunPassGate(run)) {
