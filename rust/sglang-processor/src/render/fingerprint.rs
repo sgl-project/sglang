@@ -196,6 +196,19 @@ mod tests {
         assert_ne!(digest(&missing), vector.expected_fingerprint);
         mm.insert("resample".into(), json!("aten_u8"));
         assert_ne!(digest(&mm), vector.expected_fingerprint);
+
+        // Match the Python worker's resolved audio settings.
+        let mut audio = json!({
+            "family": "qwen3_asr",
+            "max_frames": 480_000,
+            "max_bytes": 1_048_576,
+            "audio_token_id": 10,
+            "audio_start_id": 11,
+            "audio_end_id": 12,
+        });
+        let audio_digest = digest(audio.as_object().unwrap());
+        audio["max_frames"] = json!(240_000);
+        assert_ne!(digest(audio.as_object().unwrap()), audio_digest);
         std::fs::remove_dir_all(root).unwrap();
     }
 
