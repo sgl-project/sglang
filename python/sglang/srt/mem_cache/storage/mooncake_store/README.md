@@ -161,6 +161,38 @@ larger loads take several passes. The buffer is allocated after the KV pool and
 is not counted in `--mem-fraction-static`, so lower that fraction to leave room
 for it.
 
+### Page packing
+
+By default the direct linker stores one object per pool for every page (for
+example the target KV, an indexer pool and a draft pool). The Mooncake allocator
+rounds each object up to a size bin, a 4-bit mantissa times a power of two, so
+every object can leave up to 1/16 of its bin unused, and a segment that looks
+partly free can still fail to place a page. Two options in the linker JSON
+change the layout:
+
+```bash
+--unified-cache-external-linker-config '{"master_server_address":"HOST:50051","pack_page_objects":true,"pack_page_split":true}'
+```
+
+- `pack_page_objects` (default `false`): the pools that follow the KV indices
+  and are keyed by the rank's own suffix share one object per page. A page then
+  costs one exist probe, one put and one read session instead of one per pool,
+  and only one object rounds up. Pools with their own key (shared across
+  attention TP, or DCP sharded) or their own indices (SWA, Mamba) keep their
+  objects.
+- `pack_page_split` (default `false`, needs `pack_page_objects`): the page is
+  stored as two objects, cut at the largest size bin that fits. The first object
+  fills its bin exactly and the second is smaller than 1/16 of the first, so the
+  rounding loss drops to at most 1/16 of that small remainder. A page that is a
+  bin already stays one object. Lookups require both objects.
+
+Both load modes and staged loads read the packed layouts. The layout is part of
+the object key (`..._pack1_<pools>` and `..._pack1s<bytes>_<pools>_p0/_p1`), so
+engines with different settings can share a master without reading each
+other's objects, but they do not share cache hits: set the same options on
+every engine that should. Page packing requires PP=1 and no page-interleaved KV
+sharding.
+
 ### Decode context parallelism (DCP)
 
 Mooncake L3 supports DCP for one materialized MLA KV pool and optional KDA
