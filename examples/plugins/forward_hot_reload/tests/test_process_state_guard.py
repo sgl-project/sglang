@@ -4,8 +4,10 @@ Run:  python -m pytest examples/plugins/forward_hot_reload/tests -v
 """
 
 import json
+import sys
 import types
 import unittest
+from unittest.mock import patch
 
 from sglang_forward_hot_reload.process_state_guard import ProcessStateGuard
 
@@ -81,6 +83,14 @@ class TestProcessStateGuard(unittest.TestCase):
             "sys.path changed",
         ):
             self.assertIn(part, str(caught.exception))
+
+    def test_a_rebound_sys_path_counts(self):
+        guard = ProcessStateGuard(fake_torch(), environ={})
+        guard.reference()
+        with patch.object(sys, "path", ["/candidate", *sys.path]):
+            with self.assertRaisesRegex(RuntimeError, "sys.path changed"):
+                guard.verify()
+        self.assertEqual(guard.verify(), "ok")
 
     def test_a_moved_environment_variable_is_reported_not_fatal(self):
         guard = self.guard()

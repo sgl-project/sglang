@@ -92,12 +92,16 @@ class ProcessStateGuard:
 
     def __init__(self, torch, environ=None, path=None):
         self.torch = torch
-        self.environ = os.environ if environ is None else environ
-        self.path = sys.path if path is None else path
+        # None reads os.environ and sys.path at each fingerprint: code can
+        # rebind them as well as change them in place.
+        self.environ = environ
+        self.path = path
         self.ref = None
 
     def now(self) -> dict:
-        return fingerprint(self.torch, self.environ, self.path)
+        environ = os.environ if self.environ is None else self.environ
+        path = sys.path if self.path is None else self.path
+        return fingerprint(self.torch, environ, path)
 
     def reference(self) -> None:
         if self.ref is None:
