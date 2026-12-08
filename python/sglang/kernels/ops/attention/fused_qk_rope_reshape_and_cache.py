@@ -102,11 +102,15 @@ def _get_neox_rotated_x(
 
 
 @triton.jit
-def _to_q_out(x, dtype: tl.constexpr):
-    """Rotated Q in the output dtype. An FP8 output (decode Q prequantized here, static
-    scale 1.0) saturates at the e4m3 range instead of overflowing."""
+def _to_q_out(x, dtype: tl.constexpr, q_dtype: tl.constexpr, keep_nan: tl.constexpr):
+    """Preserve the original Q rounding before unit-scale FP8 quantization."""
+    if dtype == tl.float8e4nv or dtype == tl.float8e4b8:
+        x = x.to(q_dtype).to(tl.float32)
     if dtype == tl.float8e4nv:
-        x = tl.clamp(x.to(tl.float32), -448.0, 448.0)
+        if keep_nan:
+            x = tl.clamp(x.to(tl.float32), -448.0, 448.0, tl.PropagateNan.ALL)
+        else:
+            x = tl.clamp(x.to(tl.float32), -448.0, 448.0)
     elif dtype == tl.float8e4b8:
         x = tl.clamp(x.to(tl.float32), -240.0, 240.0)
     return x.to(dtype)
@@ -225,6 +229,7 @@ def _fused_qk_rope_reshape_and_cache_kernel(
     HAVE_V_SCALE: tl.constexpr = False,
     HAVE_ZEROS: tl.constexpr = False,
     HAS_SWA: tl.constexpr = False,
+    Q_KEEP_NAN: tl.constexpr = False,
 ):
     # ============================================================
     # Stage 0: Static stride assumptions for Triton compiler
@@ -365,7 +370,12 @@ def _fused_qk_rope_reshape_and_cache_kernel(
             + pid_hq * q_out_stride_h
             + d_pe_offs * q_out_stride_d
         )
-        tl.store(q_out_ptrs, _to_q_out(q_pe, q_out_ptr.dtype.element_ty))
+        tl.store(
+            q_out_ptrs,
+            _to_q_out(
+                q_pe, q_out_ptr.dtype.element_ty, q_ptr.dtype.element_ty, Q_KEEP_NAN
+            ),
+        )
 
         if HAVE_ZEROS:
             z = tl.zeros((BLOCK_D_pe,), dtype=zeros_out_ptr.dtype.element_ty)
@@ -651,6 +661,7 @@ def _fused_qk_rope_cache_tiled_kernel(
     HAVE_K_SCALE: tl.constexpr,
     HAVE_V_SCALE: tl.constexpr,
     HAS_SWA: tl.constexpr,
+    Q_KEEP_NAN: tl.constexpr,
 ):
     # Prefill/extend fast path of _fused_qk_rope_reshape_and_cache_kernel for
     # NeoX RoPE, D/2 frequencies, flash (NHD paged) layout, unit last-dim strides.
@@ -695,8 +706,20 @@ def _fused_qk_rope_cache_tiled_kernel(
             + h_offs[None, :, None] * q_out_stride_h
             + d_offs[None, None, :]
         )
-        tl.store(q_dst, _to_q_out(q_o1, q_out_ptr.dtype.element_ty), mask=q_m3)
-        tl.store(q_dst + HALF, _to_q_out(q_o2, q_out_ptr.dtype.element_ty), mask=q_m3)
+        tl.store(
+            q_dst,
+            _to_q_out(
+                q_o1, q_out_ptr.dtype.element_ty, q_ptr.dtype.element_ty, Q_KEEP_NAN
+            ),
+            mask=q_m3,
+        )
+        tl.store(
+            q_dst + HALF,
+            _to_q_out(
+                q_o2, q_out_ptr.dtype.element_ty, q_ptr.dtype.element_ty, Q_KEEP_NAN
+            ),
+            mask=q_m3,
+        )
     else:
         slot = tl.load(slot_mapping_ptr + t_offs, mask=t_mask, other=-1).to(tl.int64)
         if HAS_SWA:
@@ -950,6 +973,8 @@ def fused_qk_rope_reshape_and_cache(
             HAVE_K_SCALE=(k_scale is not None and apply_scale),
             HAVE_V_SCALE=(v_scale is not None and apply_scale),
             HAS_SWA=(swa_slot_mapping is not None),
+            # The native quantizer uses med3; the PyTorch fallback preserves NaN.
+            Q_KEEP_NAN=not envs.SGLANG_USE_AITER.get(),
             num_warps=_TILED_WARPS,
         )
         return q_out.view(-1, qh * d), k_out, key_cache, value_cache
@@ -1019,6 +1044,7 @@ def fused_qk_rope_reshape_and_cache(
         HAVE_V_SCALE=(v_scale is not None and apply_scale),
         HAVE_ZEROS=output_zeros,
         HAS_SWA=(swa_slot_mapping is not None),
+        Q_KEEP_NAN=not envs.SGLANG_USE_AITER.get(),
         num_warps=1,
     )
 
