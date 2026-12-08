@@ -657,6 +657,9 @@ def test_muse_spark_kernels_are_inventoried_by_operator(op, backends):
         ("speculative.dspark_markov_walk", (8, 9), False),
         ("speculative.dspark_markov_walk", (9, 0), True),
         ("speculative.dspark_markov_walk", (10, 0), False),
+        ("attention.sparse_gqa_prefill_sm120", (10, 0), False),
+        ("attention.sparse_gqa_prefill_sm120", (12, 0), True),
+        ("attention.sparse_gqa_prefill_sm120", (12, 1), False),
     ],
 )
 def test_registered_architecture_boundaries(op, sm, expected):
