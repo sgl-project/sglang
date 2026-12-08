@@ -36,6 +36,8 @@ from sglang.kernels.ops.diffusion import (
     QWEN_IMAGE_ADDED_QKV,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
     SANA_VIDEO_LINEAR_ATTENTION,
+    VIDU_S3_FUSED_OPS,
+    VIDU_S3_REFINER_SAGE_ATTENTION,
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
     QualityGatedFusion,
 )
@@ -215,12 +217,15 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", LINGBOT_VIDEO_GATED_RESIDUAL),
     ("lossless", HELIOS_GATED_RESIDUAL),
     ("lossless", MINIMAX_H3_NORM_MODULATE),
+    ("lossless", VIDU_S3_FUSED_OPS),
     # the first attention GEMM takes BF16 inputs where the reference
     # promotes them to FP32
     ("high", SANA_VIDEO_LINEAR_ATTENTION),
     # the anchor layers' SDPA takes BF16 inputs where the reference promotes
     # them to FP32, so the probabilities round to BF16 before the PV GEMM
     ("high", SANA_VIDEO2_SOFTMAX_ATTENTION),
+    # INT8 Q/K and FP8 P/V in the refiner's self-attention
+    ("high", VIDU_S3_REFINER_SAGE_ATTENTION),
 )
 
 
