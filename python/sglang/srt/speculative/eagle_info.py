@@ -1,6 +1,6 @@
 import logging
-from dataclasses import dataclass, field
-from typing import Callable, List, Optional
+from dataclasses import dataclass, field, fields
+from typing import Any, Callable, ClassVar, Dict, List, Mapping, Optional, Tuple
 
 import torch
 
@@ -173,6 +173,30 @@ class EagleDraftInput(SpecInput):
     # / `merge_batch` slice / cat `topk_p` / `topk_index` / `hidden_states` /
     # `bonus_tokens` unconditionally.
 
+    PP_RELAY_PREFIX: ClassVar[str] = "draft_"
+    _PP_NON_RELAY_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            # Rebound from next_token_ids on every stage.
+            "bonus_tokens",
+            # Only consumed by last-stage rejection-sampling verify; relaying
+            # (bs, vocab_size) FP32 has no non-last PP consumer and triggers
+            # post-KV-profiling lazy allocation of FutureMap.draft_probs_buf.
+            "draft_probs",
+            # Stage-local KV and overlap slot tensors.
+            "kv_indptr",
+            "kv_indices",
+            "window_kv_indptr",
+            "window_kv_indices",
+            "future_indices",
+            # Non-tensor metadata (reconstructed explicitly or defaulted).
+            "capture_hidden_mode",
+            "num_tokens_per_req",
+            "num_tokens_for_logprob_per_req",
+            "future_dsa_topk_indices_available",
+            "cuda_graph_compatible",
+        }
+    )
+
     # shape: (b, topk)
     topk_p: torch.Tensor = None
     topk_index: torch.Tensor = None
@@ -214,6 +238,48 @@ class EagleDraftInput(SpecInput):
 
     def __post_init__(self):
         super().__init__(SpecInputType.EAGLE_DRAFT)
+
+    @classmethod
+    def pp_relay_field_names(cls) -> Tuple[str, ...]:
+        """Dataclass field names eligible for PP ring tensor relay."""
+        return tuple(
+            f.name
+            for f in fields(cls)
+            if f.init and f.name not in cls._PP_NON_RELAY_FIELDS
+        )
+
+    def to_pp_tensor_dict(self) -> Dict[str, torch.Tensor]:
+        """Serialize populated relayable tensor fields for PP ring transfer."""
+        prefix = self.PP_RELAY_PREFIX
+        tensors: Dict[str, torch.Tensor] = {}
+        for name in self.pp_relay_field_names():
+            val = getattr(self, name)
+            if isinstance(val, torch.Tensor):
+                tensors[f"{prefix}{name}"] = val.contiguous()
+        return tensors
+
+    @classmethod
+    def from_pp_tensor_dict(
+        cls,
+        tensors: Mapping[str, Any],
+        *,
+        bonus_tokens: torch.Tensor,
+    ) -> Optional["EagleDraftInput"]:
+        """Reconstruct a draft input from PP ring tensors without mutating ``tensors``."""
+        prefix = cls.PP_RELAY_PREFIX
+        relayed: Dict[str, torch.Tensor] = {}
+        for name in cls.pp_relay_field_names():
+            key = f"{prefix}{name}"
+            if key in tensors and isinstance(tensors[key], torch.Tensor):
+                relayed[name] = tensors[key]
+        if not relayed:
+            return None
+        return cls(
+            **relayed,
+            bonus_tokens=bonus_tokens,
+            num_tokens_per_req=1,
+            num_tokens_for_logprob_per_req=1,
+        )
 
     def pad_batch(
         self,

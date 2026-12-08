@@ -1,5 +1,6 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import Mock, call
 
 import pytest
@@ -13,6 +14,7 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskOutput,
     SamplingMaskStatus,
 )
+from sglang.srt.managers.overlap_utils import FutureMap
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -28,8 +30,14 @@ from sglang.srt.managers.utils import GenerationBatchResult, get_logprob_from_pp
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.eagle_info import EagleDraftInput
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.frozen_kv_mtp_info import FrozenKVMTPDraftInput
+from sglang.srt.speculative.spec_info import (
+    SpecInput,
+    SpecInputType,
+    SpeculativeAlgorithm,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
 
@@ -328,6 +336,498 @@ def test_pipeline_parallel_dsa_seed_round_trip(dsa_topk_indices):
         assert batch.spec_info.dsa_topk_indices is None
     else:
         assert torch.equal(batch.spec_info.dsa_topk_indices, dsa_topk_indices)
+
+
+def test_pipeline_parallel_eagle_draft_full_round_trip_and_future_map_stash():
+    topk_p = torch.tensor([[0.7, 0.3], [0.6, 0.4]]).t()  # non-contiguous
+    topk_index = torch.tensor([[11, 13], [19, 23]])
+    hidden_states = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    dsa_topk_indices = torch.tensor([[2, 5, 7], [1, 3, 9]])
+    draft_probs = torch.tensor([[0.1, 0.2, 0.7], [0.3, 0.3, 0.4]])
+
+    draft_input = EagleDraftInput(
+        topk_p=topk_p,
+        topk_index=topk_index,
+        hidden_states=hidden_states,
+        dsa_topk_indices=dsa_topk_indices,
+        draft_probs=draft_probs,
+    )
+    next_token_ids = torch.tensor([17, 29])
+    result = GenerationBatchResult(
+        logits_output=None,
+        next_token_ids=next_token_ids,
+        next_draft_input=draft_input,
+    )
+    batch = SimpleNamespace(
+        spec_algorithm=SpeculativeAlgorithm.EAGLE3,
+        return_logprob=False,
+        req_pool_indices=torch.tensor([3, 4]),
+        input_ids=torch.tensor([5, 6]),
+        spec_info=None,
+    )
+
+    tensors = Scheduler._pp_prepare_tensor_dict(
+        object.__new__(Scheduler), result, batch
+    )
+    assert tensors["draft_topk_p"].is_contiguous()
+    assert torch.equal(tensors["draft_topk_p"], topk_p)
+    assert torch.equal(tensors["draft_topk_index"], topk_index)
+    assert torch.equal(tensors["draft_hidden_states"], hidden_states)
+    assert torch.equal(tensors["draft_dsa_topk_indices"], dsa_topk_indices)
+    assert "draft_draft_probs" not in tensors
+
+    receiver = object.__new__(Scheduler)
+    receiver.pp_group = SimpleNamespace(is_first_rank=False)
+    receiver.future_map = SimpleNamespace(stash=Mock())
+    Scheduler._pp_prep_batch_result(
+        receiver,
+        batch,
+        PPBatchMetadata(can_run_cuda_graph=True),
+        PPProxyTensors(tensors),
+    )
+
+    assert isinstance(batch.spec_info, EagleDraftInput)
+    assert torch.equal(batch.spec_info.topk_p, topk_p)
+    assert torch.equal(batch.spec_info.topk_index, topk_index)
+    assert torch.equal(batch.spec_info.hidden_states, hidden_states)
+    assert torch.equal(batch.spec_info.dsa_topk_indices, dsa_topk_indices)
+    assert batch.spec_info.draft_probs is None
+    assert torch.equal(batch.spec_info.bonus_tokens, next_token_ids.to(torch.int64))
+    assert batch.spec_info.num_tokens_per_req == 1
+    assert batch.spec_info.num_tokens_for_logprob_per_req == 1
+
+    receiver.future_map.stash.assert_called_once()
+    stashed_indices, stashed_payload = receiver.future_map.stash.call_args.args
+    assert torch.equal(stashed_indices, batch.req_pool_indices)
+    assert torch.equal(stashed_payload.bonus_tokens, next_token_ids.to(torch.int64))
+    assert torch.equal(stashed_payload.topk_p, topk_p)
+    assert torch.equal(stashed_payload.topk_index, topk_index)
+    assert torch.equal(stashed_payload.hidden_states, hidden_states)
+    assert stashed_payload.draft_probs is None
+    assert torch.equal(stashed_payload.dsa_topk_indices, dsa_topk_indices)
+
+    # Also verify against a real FutureMap with rejection sampling enabled:
+    # draft_probs_buf must stay unallocated on non-last PP ranks.
+    reset_context()
+    publish(
+        ServerArgs(
+            model_path="dummy",
+            speculative_algorithm="EAGLE3",
+            speculative_use_rejection_sampling=True,
+            disable_overlap_schedule=True,
+            pp_size=2,
+        ),
+        role="test",
+    )
+    real_fm_batch = SimpleNamespace(
+        spec_algorithm=SpeculativeAlgorithm.EAGLE3,
+        return_logprob=False,
+        req_pool_indices=torch.tensor([3, 4]),
+        input_ids=torch.tensor([5, 6]),
+        spec_info=None,
+    )
+    real_receiver = object.__new__(Scheduler)
+    real_receiver.pp_group = SimpleNamespace(is_first_rank=False)
+    real_receiver.future_map = FutureMap(
+        device=torch.device("cpu"),
+        spec_algo=SpeculativeAlgorithm.EAGLE3,
+        req_to_token_pool=SimpleNamespace(
+            req_to_token=torch.zeros((16, 4), dtype=torch.int32),
+            req_generation=torch.zeros((16,), dtype=torch.int64),
+        ),
+        needs_cpu_seq_lens=True,
+        needs_confidence_relay=False,
+    )
+    Scheduler._pp_prep_batch_result(
+        real_receiver,
+        real_fm_batch,
+        PPBatchMetadata(can_run_cuda_graph=True),
+        PPProxyTensors(tensors),
+    )
+    assert real_receiver.future_map.draft_probs_buf is None
+    assert torch.equal(
+        real_receiver.future_map.dsa_topk_indices_buf[real_fm_batch.req_pool_indices],
+        dsa_topk_indices,
+    )
+
+
+def test_pipeline_parallel_eagle_draft_without_hidden_states():
+    draft_input = EagleDraftInput(
+        topk_p=torch.tensor([[0.9, 0.1]]),
+        topk_index=torch.tensor([[4, 8]]),
+        hidden_states=None,
+    )
+    next_token_ids = torch.tensor([42])
+    result = GenerationBatchResult(
+        logits_output=None,
+        next_token_ids=next_token_ids,
+        next_draft_input=draft_input,
+    )
+    batch = SimpleNamespace(
+        spec_algorithm=SpeculativeAlgorithm.STANDALONE,
+        return_logprob=False,
+        req_pool_indices=torch.tensor([1]),
+        input_ids=torch.tensor([2]),
+        spec_info=None,
+    )
+
+    tensors = Scheduler._pp_prepare_tensor_dict(
+        object.__new__(Scheduler), result, batch
+    )
+    assert "draft_hidden_states" not in tensors
+    assert torch.equal(tensors["draft_topk_p"], draft_input.topk_p)
+    assert torch.equal(tensors["draft_topk_index"], draft_input.topk_index)
+
+    receiver = object.__new__(Scheduler)
+    receiver.pp_group = SimpleNamespace(is_first_rank=False)
+    receiver.future_map = SimpleNamespace(stash=Mock())
+    Scheduler._pp_prep_batch_result(
+        receiver,
+        batch,
+        PPBatchMetadata(can_run_cuda_graph=True),
+        PPProxyTensors(tensors),
+    )
+
+    assert isinstance(batch.spec_info, EagleDraftInput)
+    assert batch.spec_info.hidden_states is None
+    assert torch.equal(batch.spec_info.topk_p, draft_input.topk_p)
+    assert torch.equal(batch.spec_info.topk_index, draft_input.topk_index)
+    assert torch.equal(batch.spec_info.bonus_tokens, next_token_ids.to(torch.int64))
+    stashed_payload = receiver.future_map.stash.call_args.args[1]
+    assert stashed_payload.hidden_states is None
+
+
+def test_pipeline_parallel_eagle_draft_excludes_stage_local_fields():
+    assert EagleDraftInput.pp_relay_field_names() == (
+        "topk_p",
+        "topk_index",
+        "hidden_states",
+        "dsa_topk_indices",
+    )
+
+    draft_input = EagleDraftInput(
+        topk_p=torch.tensor([[0.8, 0.2]]),
+        draft_probs=torch.tensor([[0.1, 0.9]]),
+        bonus_tokens=torch.tensor([99]),
+        kv_indptr=torch.tensor([0, 4]),
+        kv_indices=torch.tensor([1, 2, 3, 4]),
+        window_kv_indptr=torch.tensor([0, 2]),
+        window_kv_indices=torch.tensor([3, 4]),
+        future_indices=torch.tensor([7]),
+    )
+    next_token_ids = torch.tensor([123])
+    result = GenerationBatchResult(
+        logits_output=None,
+        next_token_ids=next_token_ids,
+        next_draft_input=draft_input,
+    )
+    batch = SimpleNamespace(
+        spec_algorithm=SpeculativeAlgorithm.EAGLE3,
+        return_logprob=False,
+        req_pool_indices=torch.tensor([3]),
+        input_ids=torch.tensor([5]),
+        spec_info=None,
+    )
+
+    tensors = Scheduler._pp_prepare_tensor_dict(
+        object.__new__(Scheduler), result, batch
+    )
+    for excluded in (
+        "draft_bonus_tokens",
+        "draft_draft_probs",
+        "draft_kv_indptr",
+        "draft_kv_indices",
+        "draft_window_kv_indptr",
+        "draft_window_kv_indices",
+        "draft_future_indices",
+    ):
+        assert excluded not in tensors
+
+    # Even if stage-local or metadata keys are injected into the tensor map,
+    # deserialization ignores them and binds bonus_tokens strictly from
+    # next_token_ids without colliding with explicit constructor kwargs or
+    # injecting tensors into non-tensor metadata fields.
+    poisoned = {
+        **tensors,
+        "draft_bonus_tokens": torch.tensor([999]),
+        "draft_draft_probs": torch.tensor([[0.5, 0.5]]),
+        "draft_kv_indptr": torch.tensor([0, 1]),
+        "draft_future_indices": torch.tensor([88]),
+        "draft_num_tokens_per_req": torch.tensor([99]),
+        "draft_num_tokens_for_logprob_per_req": torch.tensor([99]),
+        "draft_cuda_graph_compatible": torch.tensor([0]),
+        "draft_capture_hidden_mode": torch.tensor([0]),
+        "draft_future_dsa_topk_indices_available": torch.tensor([1]),
+    }
+    rebuilt = EagleDraftInput.from_pp_tensor_dict(
+        poisoned, bonus_tokens=next_token_ids.to(torch.int64)
+    )
+    assert rebuilt is not None
+    assert torch.equal(rebuilt.bonus_tokens, next_token_ids.to(torch.int64))
+    assert rebuilt.draft_probs is None
+    assert rebuilt.kv_indptr is None
+    assert rebuilt.kv_indices is None
+    assert rebuilt.window_kv_indptr is None
+    assert rebuilt.window_kv_indices is None
+    assert rebuilt.future_indices is None
+    assert rebuilt.num_tokens_per_req == 1
+    assert rebuilt.num_tokens_for_logprob_per_req == 1
+    assert rebuilt.cuda_graph_compatible is True
+    assert rebuilt.future_dsa_topk_indices_available is False
+
+    # A stub carrying only bonus_tokens emits no PP relay keys and returns None.
+    stub = EagleDraftInput(bonus_tokens=torch.tensor([5]))
+    assert stub.to_pp_tensor_dict() == {}
+    assert EagleDraftInput.from_pp_tensor_dict({}, bonus_tokens=next_token_ids) is None
+
+
+def test_pipeline_parallel_eagle_draft_subclass_auto_relays_extra_tensor():
+    @dataclass
+    class CustomEagleDraftInput(EagleDraftInput):
+        extra_seed: Optional[torch.Tensor] = None
+        derived: Optional[torch.Tensor] = field(init=False, default=None)
+
+        def __post_init__(self):
+            super().__post_init__()
+            self.derived = torch.tensor([123])
+
+    assert CustomEagleDraftInput.pp_relay_field_names() == (
+        "topk_p",
+        "topk_index",
+        "hidden_states",
+        "dsa_topk_indices",
+        "extra_seed",
+    )
+
+    extra_seed = torch.tensor([[10, 20, 30]])
+    draft_input = CustomEagleDraftInput(
+        topk_p=torch.tensor([[0.6, 0.4]]),
+        topk_index=torch.tensor([[1, 2]]),
+        extra_seed=extra_seed,
+    )
+    next_token_ids = torch.tensor([55])
+    result = GenerationBatchResult(
+        logits_output=None,
+        next_token_ids=next_token_ids,
+        next_draft_input=draft_input,
+    )
+    batch = SimpleNamespace(
+        spec_algorithm=SpeculativeAlgorithm.EAGLE3,
+        return_logprob=False,
+        req_pool_indices=torch.tensor([0]),
+        input_ids=torch.tensor([1]),
+        spec_info=None,
+    )
+
+    tensors = Scheduler._pp_prepare_tensor_dict(
+        object.__new__(Scheduler), result, batch
+    )
+    assert "draft_extra_seed" in tensors
+    assert "draft_derived" not in tensors
+    assert torch.equal(tensors["draft_extra_seed"], extra_seed)
+
+    rebuilt = CustomEagleDraftInput.from_pp_tensor_dict(
+        tensors, bonus_tokens=next_token_ids
+    )
+    assert isinstance(rebuilt, CustomEagleDraftInput)
+    assert torch.equal(rebuilt.extra_seed, extra_seed)
+    assert torch.equal(rebuilt.topk_p, draft_input.topk_p)
+    assert torch.equal(rebuilt.bonus_tokens, next_token_ids)
+    assert torch.equal(rebuilt.derived, torch.tensor([123]))
+
+    # Verify FrozenKVMTPDraftInput subclass compatibility as well.
+    frozen_input = FrozenKVMTPDraftInput(
+        topk_p=torch.tensor([[0.5, 0.5]]),
+        topk_index=torch.tensor([[3, 4]]),
+        hidden_states=torch.tensor([[1.0, 2.0]]),
+    )
+    frozen_tensors = frozen_input.to_pp_tensor_dict()
+    rebuilt_frozen = FrozenKVMTPDraftInput.from_pp_tensor_dict(
+        frozen_tensors, bonus_tokens=next_token_ids
+    )
+    assert isinstance(rebuilt_frozen, FrozenKVMTPDraftInput)
+    assert rebuilt_frozen.spec_input_type == SpecInputType.FROZEN_KV_MTP_DRAFT
+    assert torch.equal(rebuilt_frozen.topk_p, frozen_input.topk_p)
+
+
+def test_pipeline_parallel_eagle_draft_multi_stage_non_destructive_read():
+    draft_input = EagleDraftInput(
+        topk_p=torch.tensor([[0.8, 0.2]]),
+        topk_index=torch.tensor([[11, 13]]),
+        hidden_states=torch.tensor([[1.0, 2.0]]),
+        draft_probs=torch.tensor([[0.2, 0.8]]),
+        dsa_topk_indices=torch.tensor([[2, 5]]),
+    )
+    result = GenerationBatchResult(
+        logits_output=None,
+        next_token_ids=torch.tensor([17]),
+        next_draft_input=draft_input,
+    )
+    batch_stage0 = SimpleNamespace(
+        spec_algorithm=SpeculativeAlgorithm.EAGLE3,
+        return_logprob=False,
+        req_pool_indices=torch.tensor([3]),
+        input_ids=torch.tensor([5]),
+        spec_info=None,
+    )
+    tensors = Scheduler._pp_prepare_tensor_dict(
+        object.__new__(Scheduler), result, batch_stage0
+    )
+    expected_draft_keys = {k for k in tensors if k.startswith("draft_")}
+    assert expected_draft_keys == {
+        "draft_topk_p",
+        "draft_topk_index",
+        "draft_hidden_states",
+        "draft_dsa_topk_indices",
+    }
+
+    # Simulate PP >= 3: intermediate stage 1 reads pp_outputs.tensors and then
+    # forwards the same dict to stage 2.
+    for _stage in (1, 2):
+        stage_batch = SimpleNamespace(
+            spec_algorithm=SpeculativeAlgorithm.EAGLE3,
+            return_logprob=False,
+            req_pool_indices=torch.tensor([3]),
+            input_ids=torch.tensor([5]),
+            spec_info=None,
+        )
+        receiver = object.__new__(Scheduler)
+        receiver.pp_group = SimpleNamespace(is_first_rank=False)
+        receiver.future_map = SimpleNamespace(stash=Mock())
+        Scheduler._pp_prep_batch_result(
+            receiver,
+            stage_batch,
+            PPBatchMetadata(can_run_cuda_graph=True),
+            PPProxyTensors(tensors),
+        )
+        assert expected_draft_keys.issubset(tensors.keys())
+        assert isinstance(stage_batch.spec_info, EagleDraftInput)
+        assert stage_batch.spec_info.draft_probs is None
+        assert torch.equal(
+            stage_batch.spec_info.dsa_topk_indices, draft_input.dsa_topk_indices
+        )
+
+
+def test_pipeline_parallel_spec_relay_verify_skips_draft_tensors():
+    draft_input = EagleDraftInput(
+        topk_p=torch.tensor([[0.8, 0.2]]),
+        topk_index=torch.tensor([[11, 13]]),
+        hidden_states=torch.tensor([[1.0, 2.0]]),
+        draft_probs=torch.tensor([[0.2, 0.8]]),
+        dsa_topk_indices=torch.tensor([[2, 5]]),
+        bonus_tokens=torch.tensor([17]),
+    )
+    batch = SimpleNamespace(
+        spec_algorithm=SpeculativeAlgorithm.EAGLE3,
+        return_logprob=False,
+        req_pool_indices=torch.tensor([3]),
+        input_ids=torch.tensor([5]),
+        spec_info=None,
+    )
+    sender = object.__new__(Scheduler)
+    sender._pp_spec_relay = True
+
+    # Verify round (accept_lens is not None): earlier stages return early in
+    # _pp_prep_batch_result, so no draft_* tensors should be shipped.
+    verify_result = GenerationBatchResult(
+        logits_output=None,
+        next_token_ids=torch.tensor([17]),
+        next_draft_input=draft_input,
+        accept_lens=torch.tensor([2], dtype=torch.int32),
+        new_seq_lens=torch.tensor([12], dtype=torch.int64),
+    )
+    verify_tensors = Scheduler._pp_prepare_tensor_dict(sender, verify_result, batch)
+    assert "spec_accept_lens" in verify_tensors
+    assert "spec_new_seq_lens" in verify_tensors
+    assert "spec_bonus_tokens" in verify_tensors
+    assert not any(k.startswith("draft_") for k in verify_tensors)
+
+    # Non-verify round (accept_lens is None): relayable draft_* tensors are
+    # still emitted as usual (while draft_probs remains excluded).
+    prefill_result = GenerationBatchResult(
+        logits_output=None,
+        next_token_ids=torch.tensor([17]),
+        next_draft_input=draft_input,
+        accept_lens=None,
+    )
+    prefill_tensors = Scheduler._pp_prepare_tensor_dict(sender, prefill_result, batch)
+    assert {k for k in prefill_tensors if k.startswith("draft_")} == {
+        "draft_topk_p",
+        "draft_topk_index",
+        "draft_hidden_states",
+        "draft_dsa_topk_indices",
+    }
+
+
+def test_pipeline_parallel_non_eagle_draft_input_not_serialized_as_eagle():
+    dflash_input = DFlashDraftInputV2(
+        topk_p=torch.tensor([[0.5]]),
+        topk_index=torch.tensor([[1]]),
+        bonus_tokens=torch.tensor([7]),
+        new_seq_lens=torch.tensor([10]),
+        hidden_states=torch.tensor([[1.0]]),
+    )
+
+    @dataclass
+    class DummySpecInput(SpecInput):
+        topk_p: torch.Tensor = None
+        topk_index: torch.Tensor = None
+        hidden_states: torch.Tensor = None
+
+        def __post_init__(self):
+            super().__init__(SpecInputType.UNO_DRAFT)
+
+    dummy_input = DummySpecInput(
+        topk_p=torch.tensor([[0.5]]),
+        topk_index=torch.tensor([[1]]),
+        hidden_states=torch.tensor([[1.0]]),
+    )
+    eagle_input = EagleDraftInput(
+        topk_p=torch.tensor([[0.5]]),
+        topk_index=torch.tensor([[1]]),
+        hidden_states=torch.tensor([[1.0]]),
+    )
+
+    for draft_input, algo in (
+        (dflash_input, SpeculativeAlgorithm.DFLASH),
+        (dflash_input, SpeculativeAlgorithm.DSPARK),
+        (dummy_input, SpeculativeAlgorithm.UNO),
+        (eagle_input, SpeculativeAlgorithm.DSPARK),
+    ):
+        result = GenerationBatchResult(
+            logits_output=None,
+            next_token_ids=torch.tensor([7]),
+            next_draft_input=draft_input,
+        )
+        batch = SimpleNamespace(
+            spec_algorithm=algo,
+            return_logprob=False,
+            req_pool_indices=torch.tensor([3]),
+            input_ids=torch.tensor([5]),
+            seq_lens=torch.tensor([10]),
+            spec_info=None,
+        )
+        tensors = Scheduler._pp_prepare_tensor_dict(
+            object.__new__(Scheduler), result, batch
+        )
+        assert not any(k.startswith("draft_") for k in tensors)
+
+        if algo in (SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.DSPARK):
+            receiver = object.__new__(Scheduler)
+            receiver.pp_group = SimpleNamespace(is_first_rank=False)
+            receiver.future_map = SimpleNamespace(stash=Mock())
+            output_result = Scheduler._pp_prep_batch_result(
+                receiver,
+                batch,
+                PPBatchMetadata(can_run_cuda_graph=True),
+                PPProxyTensors(tensors),
+            )
+            assert isinstance(batch.spec_info, DFlashDraftInputV2)
+            assert output_result.next_draft_input is batch.spec_info
+            assert torch.equal(
+                batch.spec_info.bonus_tokens, torch.tensor([7], dtype=torch.int64)
+            )
+            receiver.future_map.stash.assert_called_once()
 
 
 def test_pipeline_parallel_auxiliary_output_stays_packed_before_first_rank():

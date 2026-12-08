@@ -50,6 +50,7 @@ from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
 )
+from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.state_capturer.routed_experts import (
     PP_ROUTED_EXPERTS_KEY,
     returned_routed_experts_output,
@@ -1264,21 +1265,15 @@ class SchedulerPPMixin:
                 )
 
         # Draft extend runs only on the last stage, but every rank needs its relayed
-        # output to fill PD auxiliary buffers.
+        # output to fill PD auxiliary buffers. Verify rounds under PP+spec relay
+        # return early on earlier stages and do not consume draft_* tensors.
         draft_input = result.next_draft_input
         if (
-            draft_input is not None
+            isinstance(draft_input, EagleDraftInput)
             and not batch.spec_algorithm.is_dspark()
-            and draft_input.topk_p is not None
+            and not (self._pp_spec_relay and result.accept_lens is not None)
         ):
-            tensor_dict["draft_topk_p"] = draft_input.topk_p.contiguous()
-            tensor_dict["draft_topk_index"] = draft_input.topk_index.contiguous()
-            tensor_dict["draft_hidden_states"] = draft_input.hidden_states.contiguous()
-            # Preserve the DSA IndexShare seed when rebuilding spec_info on each rank.
-            if draft_input.dsa_topk_indices is not None:
-                tensor_dict["draft_dsa_topk_indices"] = (
-                    draft_input.dsa_topk_indices.contiguous()
-                )
+            tensor_dict.update(draft_input.to_pp_tensor_dict())
 
         has_sampling_mask_output = (
             result.logits_output is not None
@@ -1573,19 +1568,10 @@ class SchedulerPPMixin:
 
         # Rebind the last stage's ring proposal as batch.spec_info so the PD result
         # processor sees the same object on every rank.
-        next_draft_input = None
-        if "draft_topk_p" in pp_outputs.tensors:
-            from sglang.srt.speculative.eagle_info import EagleDraftInput
-
-            next_draft_input = EagleDraftInput(
-                topk_p=pp_outputs["draft_topk_p"],
-                topk_index=pp_outputs["draft_topk_index"],
-                hidden_states=pp_outputs["draft_hidden_states"],
-                bonus_tokens=next_token_ids,
-                num_tokens_per_req=1,
-                num_tokens_for_logprob_per_req=1,
-                dsa_topk_indices=pp_outputs.tensors.get("draft_dsa_topk_indices"),
-            )
+        next_draft_input = EagleDraftInput.from_pp_tensor_dict(
+            pp_outputs.tensors, bonus_tokens=next_token_ids
+        )
+        if next_draft_input is not None:
             batch.spec_info = next_draft_input
         elif batch.spec_algorithm.is_dspark():
             from sglang.srt.speculative.dspark_components.dspark_draft import (
@@ -1635,25 +1621,12 @@ class SchedulerPPMixin:
             # PP rank 0 also relays into output_tokens_buf so the next iter's
             # resolve_forward_inputs finds these tokens for the decode portion
             # of mixed-chunk batches (which gather via mix_running_indices).
-            self.future_map.stash(
-                batch.req_pool_indices,
-                RelayPayload(
-                    bonus_tokens=next_token_ids,
-                    topk_p=(
-                        None if next_draft_input is None else next_draft_input.topk_p
-                    ),
-                    topk_index=(
-                        None
-                        if next_draft_input is None
-                        else next_draft_input.topk_index
-                    ),
-                    hidden_states=(
-                        None
-                        if next_draft_input is None
-                        else next_draft_input.hidden_states
-                    ),
-                ),
+            payload = (
+                RelayPayload.from_draft_input(next_draft_input)
+                if next_draft_input is not None
+                else RelayPayload(bonus_tokens=next_token_ids)
             )
+            self.future_map.stash(batch.req_pool_indices, payload)
         batch.input_ids = None
         output_result = GenerationBatchResult(
             logits_output=logits_output,
