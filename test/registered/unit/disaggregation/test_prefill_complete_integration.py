@@ -1670,6 +1670,123 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertNotIn(1, mgr._staging_outstanding)
         self.assertNotIn(1, mgr.request_status)
 
+    def test_split_accept_reject_isolates_metadata_and_acks_rejected_receiver(self):
+        """When rank 0 accepts B and rank 1 rejects B (already holding A):
+        - rank 1 drops B's Mooncake/NIXL transfer metadata (never enters transfer_infos),
+        - rank 1's ABORT handler preserves A and immediately ACKs B with its generation,
+        - B collects ACKs from both ranks before timeout while A completes normally.
+        """
+        import numpy as np
+
+        from sglang.srt.disaggregation.common import legacy
+        from sglang.srt.disaggregation.common.messages import AckTarget
+        from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+        from sglang.srt.disaggregation.mooncake.peer_info import (
+            TransferInfo as MooncakeTransferInfo,
+        )
+
+        room = 42
+        ep_a = ("decode-a", 10)
+        ep_b = ("decode-b", 20)
+        rank0 = self.manager("prefill", 100)
+        rank1 = self.manager("prefill", 101)
+        rank0._prefill_unique_rank = Mock(return_value=0)
+        rank1._prefill_unique_rank = Mock(return_value=1)
+        rank1.kv_shard_state_peer_only = False
+        rank1._on_transfer_info_ready = Mock()
+        decode_b = self.manager(*ep_b)
+        self.endpoints[("prefill", 100)] = rank0
+        self.endpoints[("prefill", 101)] = rank1
+        self.endpoints[ep_b] = decode_b
+
+        # Rank 1 already holds legitimate receiver A on room 42 (not yet ready).
+        owner_a = object()
+        rank1.deferred_bootstrap.open(room, owner_a)
+        rank1.update_status(room, KVPoll.Bootstrapping)
+        self.assertIsNone(rank1.deferred_bootstrap.register(room, ep_a))
+
+        # Receiver B registers on both ranks: rank 0 accepts, rank 1 rejects.
+        owner_b = object()
+        rank0.deferred_bootstrap.open(room, owner_b)
+        self.assertIsNone(rank0.deferred_bootstrap.register(room, ep_b))
+        self.assertEqual(
+            rank0.deferred_bootstrap.complete(room, owner_b), ([ep_b], False)
+        )
+        self.assertEqual(rank1.deferred_bootstrap.register(room, ep_b), ([ep_b], True))
+
+        # B hears rank 0's ready first and publishes destination metadata to rank 1.
+        # Mooncake path: _on_transfer must drop B's metadata without touching transfer_infos.
+        b_info = MooncakeTransferInfo(
+            room=room,
+            endpoint=ep_b[0],
+            dst_port=ep_b[1],
+            mooncake_session_id="session-b",
+            dst_kv_indices=np.array([1, 2], dtype=np.int32),
+            dst_aux_index=0,
+            dst_state_indices=[],
+            required_dst_info_num=1,
+            is_dummy=False,
+        )
+        MooncakeKVManager._on_transfer(rank1, b_info)
+        self.assertNotIn(room, rank1.transfer_infos)
+        rank1._on_transfer_info_ready.assert_not_called()
+
+        # Legitimate receiver A (registered, even before rank 1 is ready) is accepted.
+        a_info = MooncakeTransferInfo(
+            room=room,
+            endpoint=ep_a[0],
+            dst_port=ep_a[1],
+            mooncake_session_id="session-a",
+            dst_kv_indices=np.array([3, 4], dtype=np.int32),
+            dst_aux_index=0,
+            dst_state_indices=[],
+            required_dst_info_num=1,
+            is_dummy=False,
+        )
+        MooncakeKVManager._on_transfer(rank1, a_info)
+        self.assertIn("session-a", rank1.transfer_infos[room])
+        rank1._on_transfer_info_ready.assert_called_once_with(room)
+
+        # NIXL path shares the same registration gate.
+        self.assertFalse(rank1._accepts_deferred_transfer(room, ep_b))
+        self.assertTrue(rank1._accepts_deferred_transfer(room, ep_a))
+
+        # B receives rank 1's rejection, arms deferred abort ACK tracking, and sends ABORT.
+        decode_b.enable_deferred_decode_kv_release = True
+        decode_b._deferred_abort_generation = 0
+        decode_b._deferred_abort_ack_tracker = {}
+        gen_b = decode_b.register_deferred_abort_room(room)
+        abort_msg = [
+            legacy.ABORT_TAG,
+            str(room).encode("ascii"),
+            ep_b[0].encode("ascii"),
+            str(ep_b[1]).encode("ascii"),
+            str(gen_b).encode("ascii"),
+        ]
+        # Rank 1 consumes B's ABORT (returns True), leaves A intact, and immediately ACKs B.
+        self.assertTrue(rank1._handle_bootstrap_message(abort_msg))
+        self.assertFalse(rank1.deferred_bootstrap.rooms[room].failed)
+        self.assertEqual(rank1.request_status[room], KVPoll.Bootstrapping)
+        self.assertEqual(
+            rank1.deferred_bootstrap.complete(room, owner_a), ([ep_a], False)
+        )
+
+        # Rank 0 accepts B's ABORT (returns False -> backend drains and ACKs B).
+        self.assertFalse(rank0._handle_bootstrap_message(abort_msg))
+        rank0.register_deferred_ack_target(
+            room, AckTarget(ip=ep_b[0], port=ep_b[1], generation=gen_b)
+        )
+        rank0._maybe_ack_drained_abort(room)
+
+        # Deliver both ABORT_ACKs to Decode B; pages can be released immediately.
+        self.assertEqual(len(self.wire), 2)
+        while self.wire:
+            _, ack_msg = self.wire.popleft()
+            ack = legacy.parse_abort_ack(ack_msg)
+            self.assertIsNotNone(ack)
+            decode_b.on_abort_ack(ack)
+        self.assertTrue(decode_b.is_abort_release_safe(room, required_acks=2))
+
 
 if __name__ == "__main__":
     unittest.main()

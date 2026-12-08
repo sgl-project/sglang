@@ -3845,11 +3845,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     logger.debug(f"Register KVArgs from {agent_name} successfully")
                     continue
                 room = int(room)
+                transfer_info = TransferInfo.from_zmq(waiting_req_bytes)
+                if not self._accepts_deferred_transfer(
+                    room, (transfer_info.endpoint, transfer_info.dst_port)
+                ):
+                    continue
                 if room not in self.transfer_infos:
                     self.transfer_infos[room] = {}
-                self.transfer_infos[room][agent_name] = TransferInfo.from_zmq(
-                    waiting_req_bytes
-                )
+                self.transfer_infos[room][agent_name] = transfer_info
                 required_dst_info_num = self.transfer_infos[room][
                     agent_name
                 ].required_dst_info_num

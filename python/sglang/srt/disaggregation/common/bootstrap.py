@@ -140,11 +140,41 @@ class DeferredBootstrap:
             state.failed = True
             return self._notification(state, state.endpoints)
 
-    def cancel(self, room: int) -> None:
-        """Record decode's ABORT; on a concluded room it cancels the room's
-        next request, the only one decode can still abort."""
+    def accepts_transfer(self, room: int, endpoint: Endpoint) -> bool:
+        """Whether `endpoint` is registered to publish transfer metadata for `room`."""
         with self.lock:
-            self._room(room).failed = True
+            state = self.rooms.get(room)
+            if state is None or state.failed or state.concluded:
+                return False
+            return endpoint in state.endpoints
+
+    def cancel(self, room: int, endpoint: Endpoint | None = None) -> str:
+        """Record decode's ABORT while isolating rejected receivers.
+
+        Returns one of:
+        - ``"cancel"``: mark the room failed and let the backend drain/ACK.
+        - ``"drain_only"``: keep ``next_endpoints`` intact, but let the backend
+          drain/ACK a late ABORT from the concluding transfer's own endpoint.
+        - ``"reject"``: ABORT came from an unregistered/rejected endpoint; do
+          not cancel the room and immediately ACK the rejected endpoint.
+        """
+        with self.lock:
+            state = self._room(room)
+            if endpoint is not None:
+                if state.concluded:
+                    if state.next_endpoints:
+                        if endpoint in state.next_endpoints:
+                            state.failed = True
+                            return "cancel"
+                        if endpoint in state.endpoints:
+                            return "drain_only"
+                        return "reject"
+                    if state.endpoints and endpoint not in state.endpoints:
+                        return "reject"
+                elif state.endpoints and endpoint not in state.endpoints:
+                    return "reject"
+            state.failed = True
+            return "cancel"
 
     def close(
         self, room: int, owner: object, *, success: bool = False

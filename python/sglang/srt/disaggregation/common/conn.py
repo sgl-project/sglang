@@ -1120,6 +1120,19 @@ class CommonKVManager(BaseKVManager):
             failure_reason="Prefill bootstrap failed" if failed else None,
         )
 
+    def _accepts_deferred_transfer(self, room: int, endpoint: Tuple[str, int]) -> bool:
+        if self.deferred_bootstrap is None:
+            return True
+        accepted = self.deferred_bootstrap.accepts_transfer(room, endpoint)
+        if not accepted:
+            logger.debug(
+                "Dropping transfer metadata for room %s from unregistered/rejected endpoint %s:%s",
+                room,
+                endpoint[0],
+                endpoint[1],
+            )
+        return accepted
+
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
@@ -1127,21 +1140,24 @@ class CommonKVManager(BaseKVManager):
             return self._handle_versioned_bootstrap_message(msg)
         if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG):
             return False
+        if msg[0] == ABORT_TAG:
+            abort = legacy.parse_abort(msg)
+            if abort is None:
+                logger.warning("Dropping malformed bootstrap ABORT message")
+                return True
+            return self._handle_bootstrap_abort(abort, wire_version=LEGACY_WIRE)
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
-            fan_in = int(msg[4]) if msg[0] == BOOTSTRAP_TAG and len(msg) > 4 else 1
+            fan_in = int(msg[4]) if len(msg) > 4 else 1
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
-        if msg[0] == BOOTSTRAP_TAG:
-            self.note_peer_wire_version(endpoint[0], endpoint[1], LEGACY_WIRE)
-            self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
-            )
-            return True
-        self._fail_bootstrap_room(room)
-        return False
+        self.note_peer_wire_version(endpoint[0], endpoint[1], LEGACY_WIRE)
+        self._notify_bootstrap(
+            room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
+        )
+        return True
 
     def _handle_versioned_bootstrap_message(self, msg: List[bytes]) -> bool:
         if peek_msg_type(msg[0]) not in (MsgType.BOOTSTRAP, MsgType.ABORT):
@@ -1162,15 +1178,41 @@ class CommonKVManager(BaseKVManager):
             )
             return True
         if isinstance(body, AbortNotification):
-            self._fail_bootstrap_room(body.room)
+            return self._handle_bootstrap_abort(body, wire_version=inbound.version)
         return False
 
-    def _fail_bootstrap_room(self, room: int) -> None:
-        # Retain cancellation even if it beats source creation. Let the backend
-        # process ABORT normally as well, including ACK/draining after allocation.
-        self.deferred_bootstrap.cancel(room)
-        if room in self.request_status and self.request_status[room] != KVPoll.Success:
-            self.update_status(room, KVPoll.Failed)
+    def _handle_bootstrap_abort(
+        self, abort: AbortNotification, *, wire_version: int
+    ) -> bool:
+        endpoint = (
+            (abort.decode_ip, abort.decode_port)
+            if abort.decode_ip is not None and abort.decode_port is not None
+            else None
+        )
+        if endpoint is not None:
+            self.note_peer_wire_version(endpoint[0], endpoint[1], wire_version)
+        action = self.deferred_bootstrap.cancel(abort.room, endpoint)
+        if action == "reject":
+            # Rejected endpoints never enter transfer_infos on this rank, so
+            # ACKing immediately lets Decode release pages without touching
+            # the room's registered receiver.
+            if endpoint is not None:
+                self._send_abort_ack(
+                    abort.room,
+                    AckTarget(
+                        ip=endpoint[0],
+                        port=endpoint[1],
+                        generation=abort.generation,
+                    ),
+                )
+            return True
+        if action == "cancel":
+            if (
+                abort.room in self.request_status
+                and self.request_status[abort.room] != KVPoll.Success
+            ):
+                self.update_status(abort.room, KVPoll.Failed)
+        return False
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:

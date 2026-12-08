@@ -3907,6 +3907,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _on_transfer(self, info: TransferInfo) -> None:
         room = info.room
+        if not self._accepts_deferred_transfer(room, (info.endpoint, info.dst_port)):
+            return
         mooncake_session_id = info.mooncake_session_id
         required_dst_info_num = info.required_dst_info_num
         if self.kv_shard_state_peer_only:
