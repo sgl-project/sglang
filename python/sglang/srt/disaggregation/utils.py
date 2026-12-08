@@ -1471,6 +1471,16 @@ def compute_mamba_state_slice_blocks(
     block per sub-block for conv_state; temporal_state and non-GDN states (when
     ``conv_shard_groups`` is None) keep the single contiguous slice.
     """
+    from sglang.srt.disaggregation.common.dcp_topology import is_tp_head_owner
+
+    if not is_tp_head_owner(
+        src_attn_tp_size=src_attn_tp_size,
+        dst_attn_tp_size=dst_attn_tp_size,
+        local_tp_rank_in_group=local_tp_rank_in_group,
+        dst_tp_rank_in_group=dst_tp_rank_in_group,
+    ):
+        return []
+
     use_subdims = (
         conv_shard_groups is not None
         and sum(conv_shard_groups) == src_dim * src_attn_tp_size
@@ -1548,6 +1558,15 @@ def compute_mamba_state_slice_byte_blocks(
                 "Replicated Mamba state item lengths differ between prefill and "
                 f"decode: {src_item_len} != {dst_item_len}"
             )
+        from sglang.srt.disaggregation.common.dcp_topology import is_tp_head_owner
+
+        if not is_tp_head_owner(
+            src_attn_tp_size=src_attn_tp_size,
+            dst_attn_tp_size=dst_attn_tp_size,
+            local_tp_rank_in_group=local_tp_rank_in_group,
+            dst_tp_rank_in_group=dst_tp_rank_in_group,
+        ):
+            return []
         if not should_send_replicated_state(
             src_attn_tp_size=src_attn_tp_size,
             dst_attn_tp_size=dst_attn_tp_size,

@@ -41,8 +41,6 @@ from sglang.srt.disaggregation.common.staging_handler import (
 from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
-    build_dcp_token_transfer_plan,
-    dcp_pack_windows,
     group_concurrent_contiguous,
     pack_int_lists,
     run_on_device,
@@ -1999,6 +1997,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 req.dst_state_indices,
                                 decode_tp_size,
                                 decode_tp_rank=dst_info.decode_tp_rank,
+                                dst_dcp_size=(
+                                    dst_info.dst_dcp_size if self.dcp_size > 1 else 1
+                                ),
                                 dst_state_item_lens=dst_info.dst_state_item_lens,
                                 dst_state_dim_per_tensor=dst_info.dst_state_dim_per_tensor,
                                 dst_state_layer_ids=dst_info.dst_state_layer_ids,
@@ -2012,6 +2013,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         if self._is_aux_writer(
                             dst_tp_rank=dst_info.decode_tp_rank,
                             dst_attn_tp_size=dst_info.decode_tp_size,
+                            dst_dcp_size=(
+                                dst_info.dst_dcp_size if self.dcp_size > 1 else 1
+                            ),
                         ):
                             handles.extend(
                                 self.send_aux(
@@ -2478,33 +2482,31 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         at a time. NIXL reads a window's packed regions asynchronously, so its
         writes settle before the next window repacks. Returns False when a
         write did not settle."""
-        if kv_chunk.num_kv_tokens is None:
-            raise ValueError("PD DCP transfer requires num_kv_tokens")
         pack_buffer = (
             self._dcp_pack_buffers[worker_index] if self._dcp_pack_buffers else None
         )
-        windows = dcp_pack_windows(
-            kv_chunk.index_slice.start or 0,
-            kv_chunk.num_kv_tokens,
-            page_size=self.kv_args.page_size,
-            max_tokens=self._dcp_pack_max_tokens,
-        )
+        windows = self._dcp_pack_windows(kv_chunk)
         for pages, src_page_offset, num_kv_tokens in windows:
             window_start = len(handles)
             packed_source_by_dcp_rank = {}
             for req in dcp_reqs:
                 dst_info = self.decode_kv_args_table[req.agent_name]
-                plan = build_dcp_token_transfer_plan(
+                plan = self._build_dcp_plan(
                     kv_chunk.prefill_kv_indices[pages],
                     req.dst_kv_indices,
-                    physical_page_size=self.kv_args.page_size,
-                    dcp_size=dst_info.dst_dcp_size,
-                    dcp_rank=dst_info.dst_dcp_rank,
+                    dst_dcp_size=dst_info.dst_dcp_size,
+                    dst_dcp_rank=dst_info.dst_dcp_rank,
+                    dst_tp_rank=(dst_info.decode_tp_rank if self.dcp_size > 1 else 0),
+                    dst_attn_tp_size=(
+                        dst_info.decode_tp_size if self.dcp_size > 1 else None
+                    ),
                     src_page_offset=src_page_offset,
                     decode_prefix_len=req.decode_prefix_len or 0,
                     num_kv_tokens=num_kv_tokens,
                     draft_rows_collapsed=dst_info.dst_draft_rows_dcp_collapsed,
                 )
+                if plan.empty():
+                    continue
                 packed_src = self._pack_dcp_rank_once(
                     pack_buffer,
                     dst_info,
@@ -3311,6 +3313,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 local_tp_rank_in_group=local_tp_rank_in_group,
                 conv_shard_groups=conv_shard_groups,
             )
+            if not blocks:
+                continue
             copies.append(
                 Copy(
                     src=src_keys[i],
@@ -3321,6 +3325,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     ),
                 )
             )
+        if not copies:
+            return []
         return _require_posted(
             self._transfer_copies(peer_name, copies),
             create_msg="Failed to create Mamba state slice transfer",
@@ -3384,6 +3390,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_state_indices: List[List[int]],
         decode_tp_size: int,
         decode_tp_rank: int = 0,
+        dst_dcp_size: int = 1,
         dst_state_item_lens: List[List[int]] | None = None,
         dst_state_dim_per_tensor: List[List[int]] | None = None,
         dst_state_layer_ids: List[List[int]] | None = None,
@@ -3498,6 +3505,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         dst_keys=dst_keys,
                     )
                 else:
+                    if not self._is_state_tp_owner(
+                        dst_tp_rank=decode_tp_rank,
+                        dst_attn_tp_size=decode_tp_size,
+                    ):
+                        continue
                     h = self._send_mamba_state(
                         peer_name,
                         src_indices,
@@ -3527,6 +3539,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             ):
                 # PP stages without the draft register empty components.
                 if not src_ptrs or not dst_ptrs:
+                    continue
+                if (
+                    self.dcp_size > 1
+                    and (self.is_mla_backend or self.is_hybrid_mla_backend)
+                    and not self._should_send_dcp_replicated_state(
+                        st,
+                        dst_tp_rank=decode_tp_rank,
+                        dst_attn_tp_size=decode_tp_size,
+                        dst_dcp_size=dst_dcp_size,
+                    )
+                ):
                     continue
                 if (
                     st == StateType.DRAFT_RING

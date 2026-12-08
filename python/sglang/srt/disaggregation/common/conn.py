@@ -42,6 +42,11 @@ from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
+from sglang.srt.disaggregation.common.dcp_topology import (
+    DcpTopology,
+    PeerRoles,
+    is_tp_head_owner,
+)
 from sglang.srt.disaggregation.common.header import (
     MsgType,
     TransportId,
@@ -76,7 +81,12 @@ from sglang.srt.disaggregation.common.negotiation import (
     encode_route_versions,
     negotiate_versions,
 )
-from sglang.srt.disaggregation.common.utils import TransferKVChunk
+from sglang.srt.disaggregation.common.utils import (
+    DCPTokenTransferPlan,
+    TransferKVChunk,
+    build_dcp_token_transfer_plan,
+    dcp_pack_windows,
+)
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
@@ -176,6 +186,7 @@ class PrefillServerInfo:
     page_size: Optional[int]
     kv_cache_dtype: Optional[str]
     follow_bootstrap_room: bool
+    dcp_size: int = 1
     enable_dsa_cache_layer_split: bool = False
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
@@ -204,9 +215,11 @@ class PrefillServerInfo:
     # Pre-computed rank mapping (set by try_ensure_parallel_info on decode side)
     target_tp_rank: Optional[int] = None
     target_tp_ranks: Optional[List[int]] = None
+    real_tp_ranks: Optional[List[int]] = None
     target_cp_ranks: Optional[List[int]] = None
     target_pp_ranks: Optional[List[int]] = None
     required_dst_info_num: Optional[int] = None
+    required_dst_info_num_by_tp: Optional[Dict[int, int]] = None
     required_prefill_response_num: Optional[int] = None
     header_ver: Optional[int] = None
     transport_ver: Optional[int] = None
@@ -216,6 +229,7 @@ class PrefillServerInfo:
         self.attn_cp_size = int(self.attn_cp_size)
         self.dp_size = int(self.dp_size)
         self.pp_size = int(self.pp_size)
+        self.dcp_size = int(self.dcp_size)
         self.page_size = int(self.page_size) if self.page_size is not None else None
         self.kv_cache_dtype = (
             str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
@@ -294,6 +308,9 @@ class CommonKVManager(BaseKVManager):
     # shard group. Each rank owns a subset of logical KV pages.
     kv_shard_rank: int = 0
     kv_shard_size: int = 1
+    dcp_size: int = 1
+    dcp_rank: int = 0
+    supports_prefill_dcp_relayout: bool = True
     # QSA prefill KV sharding under CP-TP group sharing: decode pulls KV pages from
     # every CP rank, but GDN/QSA/PLE state and aux only from its rank-matched
     # one (see _is_request_peer).
@@ -579,7 +596,9 @@ class CommonKVManager(BaseKVManager):
         # Decode always pulls from CP rank 0, alone or with the other CP ranks.
         return attn_tp if attn_cp_rank == 0 else None
 
-    def _is_aux_writer(self, *, dst_tp_rank: int, dst_attn_tp_size: int) -> bool:
+    def _is_aux_writer(
+        self, *, dst_tp_rank: int, dst_attn_tp_size: int, dst_dcp_size: int = 1
+    ) -> bool:
         """Whether this prefill rank writes a request's aux row into the slot of
         decode TP rank ``dst_tp_rank``; the other ranks it pulls from send none."""
         if self.kv_shard_state_peer_only:
@@ -587,11 +606,130 @@ class CommonKVManager(BaseKVManager):
             return self._is_request_peer(dst_tp_rank)
         if self.aux_writer_tp is None:
             return False
+        if self.dcp_size > 1 and (self.is_mla_backend or self.is_hybrid_mla_backend):
+            return self._dcp_peer_roles(
+                dst_tp_rank=dst_tp_rank,
+                dst_attn_tp_size=dst_attn_tp_size,
+                dst_dcp_size=dst_dcp_size,
+            ).sends_replicated_state
         tp_size, tp_rank = self.aux_writer_tp
         # The first prefill TP rank the decode rank pulls from (see
         # _resolve_rank_mapping), so decode rank 0 reads prefill rank 0's row.
         dst_rank_in_group = dst_tp_rank % dst_attn_tp_size
         return dst_rank_in_group * tp_size // dst_attn_tp_size == tp_rank
+
+    def _dcp_topology_for_peer(
+        self, *, dst_attn_tp_size: int, dst_dcp_size: int
+    ) -> DcpTopology:
+        return DcpTopology(
+            src_attn_tp=self.attn_tp_size,
+            src_dcp=self.dcp_size,
+            dst_attn_tp=dst_attn_tp_size,
+            dst_dcp=dst_dcp_size,
+            is_hybrid_mla=self.is_hybrid_mla_backend,
+        )
+
+    def _dcp_peer_roles(
+        self,
+        *,
+        dst_tp_rank: int = 0,
+        dst_attn_tp_size: Optional[int] = None,
+        dst_dcp_size: int = 1,
+        dst_dcp_rank: int = 0,
+    ) -> PeerRoles:
+        eff_dst_tp_size = dst_attn_tp_size or dst_dcp_size
+        eff_dst_tp_rank = (
+            dst_tp_rank % eff_dst_tp_size
+            if dst_attn_tp_size is not None
+            else dst_dcp_rank
+        )
+        return self._dcp_topology_for_peer(
+            dst_attn_tp_size=eff_dst_tp_size, dst_dcp_size=dst_dcp_size
+        ).roles(self.kv_args.engine_rank % self.attn_tp_size, eff_dst_tp_rank)
+
+    def _is_state_tp_owner(self, *, dst_tp_rank: int, dst_attn_tp_size: int) -> bool:
+        return is_tp_head_owner(
+            src_attn_tp_size=self.state_tp_size,
+            dst_attn_tp_size=dst_attn_tp_size,
+            local_tp_rank_in_group=self.kv_args.engine_rank % self.state_tp_size,
+            dst_tp_rank_in_group=dst_tp_rank % dst_attn_tp_size,
+        )
+
+    def _should_send_dcp_replicated_state(
+        self,
+        st: StateType,
+        *,
+        dst_tp_rank: int,
+        dst_attn_tp_size: int,
+        dst_dcp_size: int,
+    ) -> bool:
+        """Under prefill DCP > 1, route non-paged DRAFT_RING by KV ownership and
+        other replicated states to the single elected writer."""
+        roles = self._dcp_peer_roles(
+            dst_tp_rank=dst_tp_rank,
+            dst_attn_tp_size=dst_attn_tp_size,
+            dst_dcp_size=dst_dcp_size,
+        )
+        if st == StateType.DRAFT_RING and not self.kv_args.draft_kv_ring_paged:
+            return roles.sends_kv
+        return roles.sends_replicated_state
+
+    def _dcp_pack_windows(
+        self, kv_chunk: TransferKVChunk
+    ) -> List[Tuple[slice, int, int]]:
+        if kv_chunk.num_kv_tokens is None:
+            raise ValueError("PD DCP transfer requires num_kv_tokens")
+        return dcp_pack_windows(
+            kv_chunk.index_slice.start or 0,
+            kv_chunk.num_kv_tokens,
+            page_size=self.kv_args.page_size * self.dcp_size,
+            max_tokens=self._dcp_pack_max_tokens,
+        )
+
+    def _build_dcp_plan(
+        self,
+        src_page_indices: npt.NDArray[np.int32],
+        dst_page_indices: npt.NDArray[np.int32],
+        *,
+        dst_dcp_size: int,
+        dst_dcp_rank: int,
+        dst_tp_rank: int = 0,
+        dst_attn_tp_size: Optional[int] = None,
+        src_page_offset: int = 0,
+        decode_prefix_len: int = 0,
+        num_kv_tokens: Optional[int] = None,
+        draft_rows_collapsed: bool = False,
+        include_head_sliced_draft: bool = False,
+    ) -> DCPTokenTransferPlan:
+        send_target_kv = True
+        send_replicated_draft = True
+        if self.dcp_size > 1:
+            roles = self._dcp_peer_roles(
+                dst_tp_rank=dst_tp_rank,
+                dst_attn_tp_size=dst_attn_tp_size,
+                dst_dcp_size=dst_dcp_size,
+                dst_dcp_rank=dst_dcp_rank,
+            )
+            send_target_kv = roles.sends_kv
+            send_replicated_draft = roles.sends_replicated_kv or (
+                include_head_sliced_draft and roles.sends_state
+            )
+        return build_dcp_token_transfer_plan(
+            src_page_indices,
+            dst_page_indices,
+            physical_page_size=self.kv_args.page_size,
+            dcp_size=dst_dcp_size,
+            dcp_rank=dst_dcp_rank,
+            src_page_offset=src_page_offset,
+            decode_prefix_len=decode_prefix_len,
+            num_kv_tokens=num_kv_tokens,
+            draft_rows_collapsed=draft_rows_collapsed,
+            src_dcp_size=self.dcp_size,
+            src_dcp_rank=self.dcp_rank,
+            src_draft_rows_collapsed=self.kv_args.draft_rows_dcp_collapsed,
+            send_target_kv=send_target_kv,
+            send_replicated_draft=send_replicated_draft,
+        )
 
     def _prepare_sharded_dsa_indices(self, src_indices, dst_indices):
         """Pair target/draft indexer pages before narrowing to this owner."""
@@ -656,16 +794,27 @@ class CommonKVManager(BaseKVManager):
     def requires_dcp_relayout(self, dst_dcp_size: int, dst_dcp_rank: int) -> bool:
         if self.dcp_size == dst_dcp_size:
             if self.dcp_rank != dst_dcp_rank:
+                # A hybrid-MLA state-only peer gets no KV rows from the plan.
+                if (
+                    self.is_hybrid_mla_backend
+                    and self.dcp_size > 1
+                    and self.supports_prefill_dcp_relayout
+                ):
+                    return True
                 raise RuntimeError(
                     "PD peers must connect matching DCP ranks, got "
                     f"prefill={self.dcp_rank}, decode={dst_dcp_rank}"
                 )
             return False
 
-        if (
-            self.dcp_size == 1
-            and dst_dcp_size > 1
-            and (self.is_mla_backend or self.is_hybrid_mla_backend)
+        if self.dcp_size > 1 and not self.supports_prefill_dcp_relayout:
+            raise RuntimeError(
+                f"{type(self).__name__} does not support PD DCP relayout from "
+                f"prefill DCP-{self.dcp_size} to decode DCP-{dst_dcp_size}"
+            )
+
+        if (self.is_mla_backend or self.is_hybrid_mla_backend) and (
+            dst_dcp_size % self.dcp_size == 0 or self.dcp_size % dst_dcp_size == 0
         ):
             return True
 
@@ -688,8 +837,18 @@ class CommonKVManager(BaseKVManager):
                 f"prefill entry: src={num_entries} (draft={num_draft}), "
                 f"dst={len(dst_page_item_lens)}"
             )
+        src_draft_collapsed = self.kv_args.draft_rows_dcp_collapsed
         src_token_lens = [
-            item_len // page_size for item_len in self.kv_args.kv_item_lens
+            item_len
+            // (
+                page_size
+                * (
+                    self.dcp_size
+                    if i >= num_entries - num_draft and not src_draft_collapsed
+                    else 1
+                )
+            )
+            for i, item_len in enumerate(self.kv_args.kv_item_lens)
         ]
         for i, dst_item_len in enumerate(dst_page_item_lens):
             if dst_item_len is None:
@@ -722,7 +881,7 @@ class CommonKVManager(BaseKVManager):
         from sglang.srt.disaggregation.common.dcp_pack import init_dcp_pack_buffers
 
         max_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
-        max_tokens = ceil_align(max_tokens, self.kv_args.page_size)
+        max_tokens = ceil_align(max_tokens, self.kv_args.page_size * self.dcp_size)
         self._dcp_pack_buffers = init_dcp_pack_buffers(
             self._register_staging_memory,
             self.kv_args,
@@ -1990,20 +2149,33 @@ class CommonKVManager(BaseKVManager):
                     f"state types {[st.value for st in block_scale_states]}."
                 )
 
-        if self.dcp_size > 1:
+        if self.dcp_size > 1 or info.dcp_size > 1:
             if not (self.is_mla_backend or self.is_hybrid_mla_backend):
+                raise RuntimeError("PD DCP requires an MLA or hybrid-MLA KV pool.")
+            if (
+                info.dcp_size > 1
+                and info.dcp_size != self.dcp_size
+                and not self.supports_prefill_dcp_relayout
+            ):
                 raise RuntimeError(
-                    "PD decode DCP requires an MLA or hybrid-MLA KV pool."
+                    f"{type(self).__name__} does not support PD DCP relayout from "
+                    f"prefill DCP-{info.dcp_size} to decode DCP-{self.dcp_size}"
                 )
+            DcpTopology(
+                src_attn_tp=info.attn_tp_size,
+                src_dcp=info.dcp_size,
+                dst_attn_tp=self.attn_tp_size,
+                dst_dcp=self.dcp_size,
+                is_hybrid_mla=self.is_hybrid_mla_backend,
+            ).validate()
             if info.attn_cp_size != 1:
                 raise RuntimeError(
-                    "PD decode DCP currently requires prefill attention CP=1, "
+                    "PD DCP currently requires prefill attention CP=1, "
                     f"got {info.attn_cp_size}."
                 )
             if info.enable_kv_cache_sharding:
                 raise RuntimeError(
-                    "PD decode DCP does not support a prefill with "
-                    "--enable-kv-cache-sharding."
+                    "PD DCP does not support a prefill with --enable-kv-cache-sharding."
                 )
 
         self._resolve_rank_mapping(info)
@@ -2014,6 +2186,9 @@ class CommonKVManager(BaseKVManager):
     def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
+        real_tp_ranks: Optional[List[int]] = None
+        required_dst_info_num_by_tp: Optional[Dict[int, int]] = None
+
         # TP rank mapping
         if info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
             # KV pages striped over the registered TP ranks (MLA attn-TP, or CP-TP
@@ -2026,6 +2201,20 @@ class CommonKVManager(BaseKVManager):
             target_tp_ranks = list(range(info.attn_tp_size))
             required_dst_info_num = self.attn_tp_size
             required_prefill_response_num = info.attn_tp_size
+        elif info.dcp_size > 1 and (self.is_mla_backend or self.is_hybrid_mla_backend):
+            mapping = DcpTopology(
+                src_attn_tp=info.attn_tp_size,
+                src_dcp=info.dcp_size,
+                dst_attn_tp=self.attn_tp_size,
+                dst_dcp=self.dcp_size,
+                is_hybrid_mla=self.is_hybrid_mla_backend,
+            ).decode_mapping(self.kv_args.engine_rank % self.attn_tp_size)
+            target_tp_ranks = list(mapping.target_tp_ranks)
+            real_tp_ranks = list(mapping.real_tp_ranks)
+            required_dst_info_num_by_tp = mapping.required_dst_info_num_by_tp
+            target_tp_rank = mapping.target_tp_rank
+            required_dst_info_num = required_dst_info_num_by_tp[target_tp_ranks[0]]
+            required_prefill_response_num = mapping.required_prefill_response_num
         elif self.attn_tp_size == info.attn_tp_size:
             target_tp_rank = self.kv_args.engine_rank % self.attn_tp_size
             required_dst_info_num = 1
@@ -2101,9 +2290,11 @@ class CommonKVManager(BaseKVManager):
 
         info.target_tp_rank = target_tp_rank
         info.target_tp_ranks = target_tp_ranks
+        info.real_tp_ranks = real_tp_ranks
         info.target_cp_ranks = target_cp_ranks
         info.target_pp_ranks = target_pp_ranks
         info.required_dst_info_num = required_dst_info_num
+        info.required_dst_info_num_by_tp = required_dst_info_num_by_tp
         info.required_prefill_response_num = required_prefill_response_num
 
     def _sync_bootstrap_port_across_nodes(self, local_port: int) -> int:
@@ -2161,6 +2352,7 @@ class CommonKVManager(BaseKVManager):
             "attn_cp_rank": attn_cp[1],
             "attn_dp_size": self.attn_dp_size,
             "attn_dp_rank": self.attn_dp_rank,
+            "dcp_size": self.dcp_size,
             "pp_size": self.pp_size,
             "pp_rank": self.pp_rank,
             "system_dp_size": self.system_dp_size,
@@ -3267,7 +3459,9 @@ class CommonKVReceiver(BaseKVReceiver):
                                 room=self.bootstrap_room,
                                 host=self.kv_mgr.local_ip,
                                 port=self.kv_mgr.rank_port,
-                                required_dst_info_num=self.required_dst_info_num,
+                                required_dst_info_num=info.get(
+                                    "required_dst_info_num", self.required_dst_info_num
+                                ),
                             )
                         )
                     )
@@ -3323,7 +3517,15 @@ class CommonKVReceiver(BaseKVReceiver):
                             target_pp_rank,
                         )
                         if bootstrap_info is not None:
-                            if self.kv_mgr.is_mla_backend:
+                            prefill_info = self.prefill_info
+                            if (
+                                prefill_info is not None
+                                and prefill_info.real_tp_ranks is not None
+                            ):
+                                bootstrap_info["is_dummy"] = (
+                                    target_tp_rank not in prefill_info.real_tp_ranks
+                                )
+                            elif self.kv_mgr.is_mla_backend:
                                 # For MLA: target_tp_rank is the selected real rank, others are dummy ranks
                                 bootstrap_info["is_dummy"] = not bool(
                                     target_tp_rank == self.target_tp_rank
@@ -3332,6 +3534,15 @@ class CommonKVReceiver(BaseKVReceiver):
                             else:
                                 # For non-MLA: all target_tp_ranks are selected real ranks
                                 bootstrap_info["is_dummy"] = False
+                            if (
+                                prefill_info is not None
+                                and prefill_info.required_dst_info_num_by_tp is not None
+                            ):
+                                bootstrap_info["required_dst_info_num"] = (
+                                    prefill_info.required_dst_info_num_by_tp[
+                                        target_tp_rank
+                                    ]
+                                )
                             logger.debug(
                                 f"Fetched bootstrap info: {bootstrap_info} for DP {self.prefill_dp_rank} CP {target_cp_rank} TP {target_tp_rank} PP {target_pp_rank}"
                             )
@@ -3570,7 +3781,9 @@ class CommonKVReceiver(BaseKVReceiver):
             message = self.kv_mgr.build_transfer_frames(
                 version=self.wire_version,
                 bootstrap_room=self.bootstrap_room,
-                required_dst_info_num=self.required_dst_info_num,
+                required_dst_info_num=bootstrap_info.get(
+                    "required_dst_info_num", self.required_dst_info_num
+                ),
                 kv_indices=kv_indices,
                 aux_index=aux_index,
                 state_indices=state_indices,
@@ -3733,6 +3946,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.attn_tp_size = None
         self.attn_cp_size = None
         self.dp_size = None
+        self.dcp_size: Optional[int] = None
         self.page_size = None
         self.kv_cache_dtype: Optional[str] = None
         self.transfer_backend: Optional[str] = None
@@ -3895,6 +4109,17 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         if self.dp_size is None:
             self.dp_size = attn_dp_size if system_dp_size == 1 else system_dp_size
 
+        rank_dcp_size = int(data.get("dcp_size", 1))
+        if self.dcp_size is not None and self.dcp_size != rank_dcp_size:
+            return web.Response(
+                text=(
+                    "Inconsistent prefill dcp_size across ranks: "
+                    f"{self.dcp_size} vs {rank_dcp_size}"
+                ),
+                status=400,
+            )
+        self.dcp_size = rank_dcp_size
+
         if self.pp_size is None:
             self.pp_size = pp_size
 
@@ -3985,6 +4210,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 attn_cp_size=self.attn_cp_size,
                 dp_size=self.dp_size,
                 pp_size=self.pp_size,
+                dcp_size=self.dcp_size if self.dcp_size is not None else 1,
                 page_size=self.page_size,
                 kv_cache_dtype=self.kv_cache_dtype,
                 transfer_backend=self.transfer_backend,

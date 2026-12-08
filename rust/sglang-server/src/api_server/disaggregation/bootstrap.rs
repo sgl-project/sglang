@@ -38,6 +38,7 @@ struct PrefillServerInfo {
     attn_cp_size: i64,
     dp_size: i64,
     pp_size: i64,
+    dcp_size: i64,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
     /// Omitted, as a server that predates version negotiation answers, when
@@ -126,6 +127,7 @@ struct Topology {
     attn_cp_size: Option<i64>,
     dp_size: Option<i64>,
     pp_size: Option<i64>,
+    dcp_size: Option<i64>,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
     transfer_backend: Option<String>,
@@ -210,6 +212,10 @@ fn truthy(value: &serde_json::Value) -> bool {
     }
 }
 
+fn default_dcp_size() -> i64 {
+    1
+}
+
 /// PUT /route payload (`CommonKVManager.register_to_bootstrap`).
 #[derive(Deserialize)]
 struct Route {
@@ -219,6 +225,8 @@ struct Route {
     attn_cp_rank: i64,
     attn_dp_size: i64,
     attn_dp_rank: i64,
+    #[serde(default = "default_dcp_size")]
+    dcp_size: i64,
     pp_size: i64,
     pp_rank: i64,
     system_dp_size: i64,
@@ -275,6 +283,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     let mut layout_mismatch = false;
     let mut spec_mismatch = false;
     let mut state_wire_mismatch = false;
+    let mut dcp_mismatch = false;
     state.topology.rcu(|current| {
         let mut topo = (**current).clone();
         wire_mismatch = topo.registered_count > 0
@@ -290,7 +299,9 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             .state_wire_by_stage
             .get(&body.pp_rank)
             .is_some_and(|wire| *wire != body.state_wire);
-        if wire_mismatch || layout_mismatch || spec_mismatch || state_wire_mismatch {
+        dcp_mismatch = topo.dcp_size.is_some_and(|size| size != body.dcp_size);
+        if wire_mismatch || layout_mismatch || spec_mismatch || state_wire_mismatch || dcp_mismatch
+        {
             return topo;
         }
         topo.transfer_backend = body.transfer_backend.clone();
@@ -306,6 +317,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.attn_cp_size.get_or_insert(body.attn_cp_size);
         topo.dp_size.get_or_insert(dp_size);
         topo.pp_size.get_or_insert(body.pp_size);
+        topo.dcp_size.get_or_insert(body.dcp_size);
         topo.page_size.get_or_insert(body.page_size);
         if topo.kv_cache_dtype.is_none() {
             topo.kv_cache_dtype = body.kv_cache_dtype.clone();
@@ -361,6 +373,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             "PD state entries differ across the ranks of one pipeline stage",
         );
     }
+    if dcp_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Inconsistent prefill dcp_size across ranks",
+        );
+    }
 
     let topo = state.topology.load();
     tracing::debug!(
@@ -414,6 +432,7 @@ async fn route_get(
             attn_cp_size: topo.attn_cp_size.unwrap(),
             dp_size: topo.dp_size.unwrap(),
             pp_size: topo.pp_size.unwrap(),
+            dcp_size: topo.dcp_size.unwrap_or(1),
             page_size: topo.page_size,
             kv_cache_dtype: topo.kv_cache_dtype.clone(),
             transfer_backend: topo.transfer_backend.clone(),
@@ -669,6 +688,7 @@ mod tests {
             info,
             serde_json::json!({
                 "attn_tp_size": 1, "attn_cp_size": 1, "dp_size": 1, "pp_size": 1,
+                "dcp_size": 1,
                 "page_size": 64, "kv_cache_dtype": "auto",
                 "transfer_backend": "mooncake",
                 "header_vers": [0], "transport_vers": [[0, 0]],
