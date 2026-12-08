@@ -198,6 +198,15 @@ every engine that should. Page packing requires PP=1 and no page-interleaved KV
 sharding. With `linker_load_staging_mb`, startup checks that the staging buffer
 holds the largest page object.
 
+With other linker options:
+
+* `lease_on_put` leases the page objects a write stored, and
+  `renew_prefix_on_lookup` renews them, one probe per object.
+* `draft_tail_tokens` stores draft KV for some pages only, so the draft pool is
+  left out of the page object and keeps an object of its own for the pages that
+  have one. The cut of `pack_page_split` then follows the bytes of the pools
+  that remain.
+
 ### Decode context parallelism (DCP)
 
 Mooncake L3 supports DCP for one materialized MLA KV pool and optional KDA

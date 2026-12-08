@@ -136,10 +136,14 @@ def _largest_size_bin(size: int) -> int:
     return (size >> shift) << shift
 
 
-def _page_pack_layout(pools, pool_suffixes, storage_suffix: str, split: bool = False):
+def _page_pack_layout(
+    pools, pool_suffixes, storage_suffix: str, split: bool = False, apart=()
+):
     """Pools that share a page's Mooncake object, the object's key suffix,
     each pool's byte offset inside the page, the page's bytes, and the size of
-    the first object when the page is stored as two (0: one object).
+    the first object when the page is stored as two (0: one object). Pools in
+    ``apart`` keep an object of their own per page: a pool that is not stored
+    for every page (see draft_tail_tokens) cannot be part of the page's bytes.
 
     The store allocator rounds every object up to a size bin, so one object
     per page wastes less than one per pool. With ``split`` the page is cut at
@@ -152,6 +156,7 @@ def _page_pack_layout(pools, pool_suffixes, storage_suffix: str, split: bool = F
         for name, pool in pools.items()
         if pool.indices_from_pool == PoolName.KV
         and name not in pool_suffixes
+        and name not in apart
         and pool.packed
     ]
     if len(members) < 2:
@@ -377,6 +382,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.storage.pool_suffixes,
                 storage_suffix,
                 split=pack_page_split,
+                apart=self.storage.tail_pools,
             )
             logger.info(
                 "Mooncake direct linker page packing: pools=%s suffix=%s "
