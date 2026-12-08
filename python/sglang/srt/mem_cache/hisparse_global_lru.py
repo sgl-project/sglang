@@ -24,9 +24,12 @@ def _next_pow2(n: int) -> int:
 
 
 @triton.jit
-def _prepare_plan_kernel(cur_epoch_ptr, miss_count_ptr, BUMP_EPOCH: tl.constexpr):
+def _prepare_plan_kernel(
+    cur_epoch_ptr, cur_call_ptr, miss_count_ptr, BUMP_EPOCH: tl.constexpr
+):
     if BUMP_EPOCH:
         tl.atomic_add(cur_epoch_ptr, 1)
+    tl.atomic_add(cur_call_ptr, 1)
     tl.store(miss_count_ptr, 0)
 
 
@@ -39,28 +42,31 @@ def _probe_hits_8way_kernel(
     host_gen_ptr,
     num_real_reqs_ptr,
     cur_epoch_ptr,
+    cur_call_ptr,
     req_stride,
     top_k,
-    LAYER_KEY_BITS: tl.constexpr,
+    layer_key_bits,
     UNIFIED_MODE: tl.constexpr,
     dir_keys_ptr,
     dir_slots_ptr,
-    dir_epoch_ptr,
+    dir_call_ptr,
     BUCKET_MASK: tl.constexpr,
     slot_epoch_ptr,
+    slot_call_ptr,
     occ_keys_ptr,
     occ_resident_ptr,
     occ_hit_slot_ptr,
     N_OCC,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Probe hits and stamp cur_epoch before any CTA inserts or evicts."""
+    """Probe hits and stamp cur_epoch/cur_call before any CTA inserts or evicts."""
     pid = tl.program_id(0)
     idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = idx < N_OCC
 
     num_real = tl.load(num_real_reqs_ptr)
     cur_epoch = tl.load(cur_epoch_ptr)
+    cur_call = tl.load(cur_call_ptr)
 
     b_idx = idx // top_k
     in_batch = mask & (b_idx < num_real)
@@ -85,8 +91,8 @@ def _probe_hits_8way_kernel(
     h_gen = tl.load(
         host_gen_ptr + tl.where(need_lookup, h_loc, 0), mask=need_lookup, other=0
     ).to(tl.int64)
-    # Key bit layout: [62..42]=host_gen, [41..32]=local_layer, [31..0]=host_loc.
-    key = (h_gen << 42) | LAYER_KEY_BITS | (h_loc & 0xFFFFFFFF)
+    # Key bit layout: [62..42]=host_gen, [41..32]=local_layer (unified only), [31..0]=host_loc.
+    key = (h_gen << 42) | layer_key_bits.to(tl.int64) | (h_loc & 0xFFFFFFFF)
     occ_key = tl.where(need_lookup, key, -1)
     if UNIFIED_MODE:
         occ_key = tl.where(is_resident, _UNIFIED_RESIDENT_KEY, occ_key)
@@ -113,8 +119,13 @@ def _probe_hits_8way_kernel(
                     mask=valid_s,
                 )
                 tl.store(
-                    dir_epoch_ptr + tl.where(valid_s, pos, 0),
-                    cur_epoch,
+                    slot_call_ptr + tl.where(valid_s, s, 0),
+                    cur_call,
+                    mask=valid_s,
+                )
+                tl.store(
+                    dir_call_ptr + tl.where(valid_s, pos, 0),
+                    cur_call,
                     mask=valid_s,
                 )
                 hit_slot = tl.where(valid_s, s, hit_slot)
@@ -129,13 +140,15 @@ def _claim_misses_8way_kernel(
     occ_resident_ptr,
     occ_hit_slot_ptr,
     cur_epoch_ptr,
+    cur_call_ptr,
     dir_keys_ptr,
     dir_slots_ptr,
-    dir_epoch_ptr,
+    dir_call_ptr,
     BUCKET_MASK: tl.constexpr,
     slot_dir_idx_ptr,
     slot_key_ptr,
     slot_epoch_ptr,
+    slot_call_ptr,
     ring_head_ptr,
     pool_phys_locs_ptr,
     NUM_SLOTS: tl.constexpr,
@@ -161,10 +174,12 @@ def _claim_misses_8way_kernel(
         return
 
     cur_epoch = tl.load(cur_epoch_ptr)
+    cur_call = tl.load(cur_call_ptr)
     dummy_base = (BUCKET_MASK + 1) * 8
     dummy_pos = dummy_base + (idx & 1023)
 
     is_host_miss = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
+    need_overflow = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
     assigned_dir = tl.full((BLOCK_SIZE,), -1, dtype=tl.int32)
 
     if tl.sum(need_host_insert.to(tl.int32)) > 0:
@@ -192,7 +207,8 @@ def _claim_misses_8way_kernel(
                     assigned_dir = tl.where(won, pos.to(tl.int32), assigned_dir)
                     found = found | won | (can_try & (prev == key))
 
-        # Pass B: bucket full; exclusively claim a cold way via dir_epoch CAS.
+        # Pass B: bucket full; take a cold way only when slot_key[vs] still matches ck
+        # so a way Pass A just filled in this call (whose dir_slots is stale) is skipped.
         for w in tl.static_range(8):
             still = ~found
             if tl.sum(still.to(tl.int32)) > 0:
@@ -202,20 +218,25 @@ def _claim_misses_8way_kernel(
                 cand = still & (ck >= 0) & (ck != key)
                 if tl.sum(cand.to(tl.int32)) > 0:
                     vs = tl.load(dir_slots_ptr + pos, mask=cand, other=-1)
-                    de = tl.load(dir_epoch_ptr + pos, mask=cand, other=cur_epoch)
-                    has_s = cand & (vs >= 0) & (de < cur_epoch)
-                    vep = tl.load(
-                        slot_epoch_ptr + tl.where(has_s, vs, 0),
+                    dc = tl.load(dir_call_ptr + pos, mask=cand, other=cur_call)
+                    has_s = cand & (vs >= 0) & (dc < cur_call)
+                    vk = tl.load(
+                        slot_key_ptr + tl.where(has_s, vs, 0),
                         mask=has_s,
-                        other=cur_epoch,
+                        other=-2,
                     )
-                    can_take = has_s & (vep < cur_epoch)
+                    vc = tl.load(
+                        slot_call_ptr + tl.where(has_s, vs, 0),
+                        mask=has_s,
+                        other=cur_call,
+                    )
+                    can_take = has_s & (vk == ck) & (vc < cur_call)
                     if tl.sum(can_take.to(tl.int32)) > 0:
                         ep_pos = tl.where(can_take, pos, dummy_pos)
-                        ep_cmp = tl.where(can_take, de, -3).to(tl.int32)
-                        ep_val = tl.where(can_take, cur_epoch, -3).to(tl.int32)
-                        ep_prev = tl.atomic_cas(dir_epoch_ptr + ep_pos, ep_cmp, ep_val)
-                        locked_way = can_take & (ep_prev == de)
+                        ep_cmp = tl.where(can_take, dc, -3).to(tl.int32)
+                        ep_val = tl.where(can_take, cur_call, -3).to(tl.int32)
+                        ep_prev = tl.atomic_cas(dir_call_ptr + ep_pos, ep_cmp, ep_val)
+                        locked_way = can_take & (ep_prev == dc)
                         if tl.sum(locked_way.to(tl.int32)) > 0:
                             cas_pos = tl.where(locked_way, pos, dummy_pos)
                             cas_cmp = tl.where(locked_way, ck, -3).to(tl.int64)
@@ -224,7 +245,6 @@ def _claim_misses_8way_kernel(
                                 dir_keys_ptr + cas_pos, cas_cmp, cas_val
                             )
                             won = locked_way & (prev == ck)
-                            # If concurrent eviction cleared ck -> -1, claim -1 -> key.
                             cleared = locked_way & (prev == -1)
                             if tl.sum(cleared.to(tl.int32)) > 0:
                                 c2_pos = tl.where(cleared, pos, dummy_pos)
@@ -239,7 +259,11 @@ def _claim_misses_8way_kernel(
                             assigned_dir = tl.where(won, pos.to(tl.int32), assigned_dir)
                             found = found | won | (locked_way & (prev == key))
 
-    need_claim = is_host_miss | need_res_copy
+        # All 8 ways hold active cur_call keys; spill into an ephemeral slot so no token drops.
+        need_overflow = ~found
+
+    need_ephemeral = need_res_copy | need_overflow
+    need_claim = is_host_miss | need_ephemeral
     claim_i32 = need_claim.to(tl.int32)
     n_claim = tl.sum(claim_i32)
     if n_claim == 0:
@@ -249,7 +273,7 @@ def _claim_misses_8way_kernel(
     local_off = tl.cumsum(claim_i32, axis=0) - 1
     cand_slot = (base_ring + local_off) % NUM_SLOTS
 
-    # Soft recency pass: prefer slots untouched within GUARD_EPOCHS steps.
+    # Soft recency pass: prefer slots untouched within GUARD_EPOCHS decode steps.
     need_slot = need_claim
     for _ in tl.static_range(4):
         ep = tl.load(slot_epoch_ptr + cand_slot, mask=need_slot, other=-999999)
@@ -261,12 +285,12 @@ def _claim_misses_8way_kernel(
             cand_slot = tl.where(too_hot, (b2 + o2) % NUM_SLOTS, cand_slot)
         need_slot = too_hot
 
-    # Hard invariant: never evict a slot already stamped with cur_epoch.
+    # Hard invariant: never evict a slot already used by this call (cur_call).
     need_safe = need_claim
     hops = 0
     while tl.sum(need_safe.to(tl.int32)) > 0 and hops < NUM_SLOTS:
-        ep = tl.load(slot_epoch_ptr + cand_slot, mask=need_safe, other=-999999)
-        is_cur = need_safe & (ep >= cur_epoch)
+        sc = tl.load(slot_call_ptr + cand_slot, mask=need_safe, other=-999999)
+        is_cur = need_safe & (sc >= cur_call)
         n_cur = tl.sum(is_cur.to(tl.int32))
         if n_cur > 0:
             bs = tl.atomic_add(ring_head_ptr, n_cur)
@@ -289,8 +313,8 @@ def _claim_misses_8way_kernel(
     has_old = need_claim & (old_dir >= 0) & (old_key >= 0) & (old_dir != assigned_dir)
     if tl.sum(has_old.to(tl.int32)) > 0:
         tl.store(
-            dir_epoch_ptr + tl.where(has_old, old_dir, 0),
-            cur_epoch,
+            dir_call_ptr + tl.where(has_old, old_dir, 0),
+            cur_call,
             mask=has_old,
         )
         ev_pos = tl.where(has_old, old_dir.to(tl.int64), dummy_pos)
@@ -304,8 +328,13 @@ def _claim_misses_8way_kernel(
         mask=need_claim,
     )
     tl.store(
-        dir_epoch_ptr + tl.where(is_host_miss, assigned_dir, 0),
-        cur_epoch,
+        slot_call_ptr + tl.where(need_claim, cand_slot, 0),
+        cur_call,
+        mask=need_claim,
+    )
+    tl.store(
+        dir_call_ptr + tl.where(is_host_miss, assigned_dir, 0),
+        cur_call,
         mask=is_host_miss,
     )
     tl.store(
@@ -323,7 +352,7 @@ def _claim_misses_8way_kernel(
         tl.where(is_host_miss, key, -1),
         mask=need_claim,
     )
-    tl.store(occ_hit_slot_ptr + idx, cand_slot, mask=need_res_copy)
+    tl.store(occ_hit_slot_ptr + idx, cand_slot, mask=need_ephemeral)
 
     # Encode copy source: >= 0 is pinned host row; <= -2 is device kv_buffer row -(v + 2).
     res_dev = tl.load(occ_resident_ptr + idx, mask=need_res_copy, other=-1).to(tl.int64)
@@ -521,10 +550,10 @@ class HiSparseGlobalLRUBuffer:
             dtype=torch.int32,
             device=device,
         )
-        self.dir_epoch = torch.zeros(
+        self.dir_call = torch.zeros(
             (self.num_dirs, dir_width), dtype=torch.int32, device=device
         )
-        self.dir_epoch[:, self.num_buckets * _WAYS :] = -4
+        self.dir_call[:, self.num_buckets * _WAYS :] = -4
         self.slot_dir_idx = torch.full(
             (self.num_dirs, self.num_slots), -1, dtype=torch.int32, device=device
         )
@@ -534,12 +563,16 @@ class HiSparseGlobalLRUBuffer:
         self.slot_epoch = torch.full(
             (self.num_dirs, self.num_slots), -999999, dtype=torch.int32, device=device
         )
+        self.slot_call = torch.zeros(
+            (self.num_dirs, self.num_slots), dtype=torch.int32, device=device
+        )
         self.ring_head = torch.zeros(
             (self.num_dirs, 1), dtype=torch.int32, device=device
         )
         self.cur_epoch = torch.ones(
             (self.num_dirs, 1), dtype=torch.int32, device=device
         )
+        self.cur_call = torch.ones((self.num_dirs, 1), dtype=torch.int32, device=device)
 
         max_occ = rows * self.top_k
         self.max_miss = max_occ
@@ -631,21 +664,31 @@ class HiSparseGlobalLRUBuffer:
                 f"Expected top_k_result shape {(num_reqs, self.top_k)}, "
                 f"got {tuple(top_k_result.shape)}"
             )
+        n_occ = num_reqs * self.top_k
+        if n_occ > self.num_slots:
+            raise ValueError(
+                f"Batch selections ({num_reqs} * {self.top_k} = {n_occ}) exceed "
+                f"pool capacity ({self.num_slots} slots)"
+            )
 
         local_layer = layer_id - self.pool.start_layer
         unified = self.unified_cross_layer_pool is not None
         dir_id = 0 if unified else local_layer
-        n_occ = num_reqs * self.top_k
         result = self.result[:num_reqs]
 
-        # In unified mode, bump the shared epoch once per decode step (on layer 0).
+        # In unified mode, bump the shared step epoch once per decode step (layer 0),
+        # while cur_call always increments per call for hard same-call protection.
         _prepare_plan_kernel[(1,)](
             self.cur_epoch[dir_id],
+            self.cur_call[dir_id],
             self.miss_count,
             BUMP_EPOCH=(not unified) or (local_layer == 0),
         )
 
         grid_occ = (triton.cdiv(n_occ, 256),)
+        layer_key_bits = (
+            ((local_layer & _KEY_LAYER_MASK) << _KEY_HOST_BITS) if unified else 0
+        )
         _probe_hits_8way_kernel[grid_occ](
             req_pool_indices,
             top_k_result.reshape(-1),
@@ -654,15 +697,17 @@ class HiSparseGlobalLRUBuffer:
             self.host_gen,
             self.num_real_reqs,
             self.cur_epoch[dir_id],
+            self.cur_call[dir_id],
             self.req_to_token.stride(0),
             self.top_k,
-            LAYER_KEY_BITS=((local_layer & _KEY_LAYER_MASK) << _KEY_HOST_BITS),
+            layer_key_bits,
             UNIFIED_MODE=unified,
             dir_keys_ptr=self.dir_keys[dir_id],
             dir_slots_ptr=self.dir_slots[dir_id],
-            dir_epoch_ptr=self.dir_epoch[dir_id],
+            dir_call_ptr=self.dir_call[dir_id],
             BUCKET_MASK=self.bucket_mask,
             slot_epoch_ptr=self.slot_epoch[dir_id],
+            slot_call_ptr=self.slot_call[dir_id],
             occ_keys_ptr=self.occ_keys,
             occ_resident_ptr=self.occ_resident,
             occ_hit_slot_ptr=self.occ_hit_slot,
@@ -675,13 +720,15 @@ class HiSparseGlobalLRUBuffer:
             self.occ_resident,
             self.occ_hit_slot,
             self.cur_epoch[dir_id],
+            self.cur_call[dir_id],
             self.dir_keys[dir_id],
             self.dir_slots[dir_id],
-            self.dir_epoch[dir_id],
+            self.dir_call[dir_id],
             BUCKET_MASK=self.bucket_mask,
             slot_dir_idx_ptr=self.slot_dir_idx[dir_id],
             slot_key_ptr=self.slot_key[dir_id],
             slot_epoch_ptr=self.slot_epoch[dir_id],
+            slot_call_ptr=self.slot_call[dir_id],
             ring_head_ptr=self.ring_head[dir_id],
             pool_phys_locs_ptr=self.pool_phys_locs,
             NUM_SLOTS=self.num_slots,
