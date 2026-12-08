@@ -35,9 +35,8 @@ def _get_linear_attn_registry_result(model_config: ModelConfig) -> Any:
 
 
 def tracks_exact_state_depth(model_config: ModelConfig) -> bool:
-    """Whether the model's linear-attention backend can save its state at an
-    exact depth off the chunk grid (`exact_track_seqlen`): Inkling's short-conv
-    backend, which `attention_registry` picks for every Inkling config."""
+    """Whether the linear-attention backend saves its state at an exact depth
+    (`exact_track_seqlen`): only Inkling's short-conv backend."""
     return isinstance(model_config.hf_config, (InklingModelConfig, InklingMMConfig))
 
 

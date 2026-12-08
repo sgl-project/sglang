@@ -859,10 +859,9 @@ class TestSessionControlMrope(CustomTestCase):
         )
 
     def test_share_history_across_a_new_image(self):
-        """A new image changes a streaming session's cache namespace. A turn
-        publishes only under the namespace its session's prefix is in: its KV
-        is that path's too, and a second path over it would own it twice. A
-        fork is keyed like its session, so it finds what the session shared."""
+        """A new image moves a streaming session to another cache namespace; its
+        turns must not publish KV a second tree path would own again. A fork is
+        keyed like its session, so it finds what the session shared."""
         # Turns span several pages even at a page size of 64.
         images = self._images(size=448)
         more = "Describe it in detail. " * 30 + "<|im_end|>\n<|im_start|>assistant\n"
@@ -905,7 +904,7 @@ class TestSessionControlMrope(CustomTestCase):
             )
         finally:
             self.post("/close_session", session_id=sid)
-        # The scheduler checks its pools for double-owned KV once idle.
+        # Strict memory checking runs when the scheduler goes idle.
         time.sleep(2)
         self.assertEqual(
             requests.get(self.base_url + "/health", timeout=10).status_code, 200

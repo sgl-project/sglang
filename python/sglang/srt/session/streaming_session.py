@@ -49,7 +49,6 @@ class SessionSlot:
     # Until the first turn finishes or is retracted, its checkpoints publish
     # the prompt into the tree and move the lock onto the deepest published node.
     publishes_prompt: bool = False
-    # The radix key scope of the session's prefix in the tree (`_tree_namespace`).
     tree_namespace: tuple = ()
 
 
@@ -60,8 +59,7 @@ def is_virtual_node(node: Any) -> bool:
 
 def _tree_namespace(req: Req) -> tuple:
     """What a request's radix keys are scoped by besides their tokens, read off
-    `RadixKey.from_req` so it follows the keys the tree stores; media set the
-    cache salt (`Req.bind_multimodal_cache_namespace`)."""
+    `RadixKey.from_req` so it follows the keys the tree stores."""
     key = RadixKey.from_req(req, array("q"))
     return (key.extra_key, key.cache_salt, key.media_identity)
 
@@ -164,9 +162,8 @@ class StreamingSession:
             req.kv.mamba_cow_src_index = (
                 req.kv.mamba_ping_pong_track_buffer[position].unsqueeze(0).clone()
             )
-        # A turn publishes only under the key namespace its session's prefix is
-        # in the tree under (new media or another cache salt move it): its KV is
-        # that path's too, which a second path would then own twice.
+        # Under another key namespace (new media, another cache salt) a second
+        # tree path would own the session's pages twice.
         req.shares_history = req.shares_history and (
             _tree_namespace(req) == slot.tree_namespace
         )
@@ -247,8 +244,8 @@ class StreamingSession:
     def checkpoints_into_tree(self, req: Req) -> bool:
         """Whether a checkpoint of ``req`` inserts into the tree: always outside
         a streaming turn, and in a turn only while its slot publishes the first
-        prompt (`try_checkpoint`) or when the turn publishes the session's KV
-        (`Req.shares_history`, settled at match). Reads only; callers may ask ahead."""
+        prompt (`try_checkpoint`) or the turn shares its history. Reads only;
+        callers may ask ahead."""
         slot = self.borrowed_slot(req)
         return slot is None or slot.publishes_prompt or req.shares_history
 

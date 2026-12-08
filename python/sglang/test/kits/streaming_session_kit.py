@@ -8,7 +8,7 @@ the fixture only launches the server; the kit owns the `test_*` methods.
   + concurrent-logprob/stress test methods.
 - `AbortLeakReproKitMixin`: single test method for abort-heavy chunked-prefill leak repro.
 - `SessionShareHistoryKitMixin`: a session that shares its history on every turn
-  (`SessionParams.share_history`) serves other requests exactly.
+  (`SessionParams.share_history`) fills the prefix cache for other requests.
 - `SessionForkKitMixin`: a fork of a session (a negative `SessionParams.offset`)
   answers as the same context sent in full.
 """
@@ -453,50 +453,25 @@ class AbortLeakReproKitMixin:
 
 
 class SessionShareHistoryKitMixin:
-    """A streaming session that sets `SessionParams.share_history` puts its KV into the
-    prefix cache on every turn, and another request with its context reuses it.
-    On a `--enable-deterministic-inference` server it must also answer as a fresh
-    prefill: the same tokens, and logprobs within `SHARED_LOGPROB_ATOL`."""
+    """A session that sets `SessionParams.share_history` on every turn puts its KV
+    into the prefix cache, and a sessionless request with its context reuses it."""
 
-    # Whether the server is deterministic, so a reused prefix must match.
-    exact_answers = True
-    # Published KV holds decoded tokens, which a decode step does not compute bit
-    # for bit as a prefill does, even deterministically. The stock prefix cache
-    # reusing a finished request's decoded KV differs as much: up to 0.12
-    # measured (Llama-3.2-1B, triton).
-    SHARED_LOGPROB_ATOL = 0.25
-    shared_turns = 6
+    # The reused prefix must answer as a fresh prefill does: the same tokens, and
+    # logprobs within this gap (decoded KV differs from prefilled KV by ~1e-3 on a
+    # dense model; 0 on a deterministic server).
+    logprob_atol = 0.25
 
-    def _session_generate(
-        self, input_ids, max_new_tokens: int = 8, **payload
-    ) -> requests.Response:
+    def _session_generate(self, input_ids, **payload) -> requests.Response:
         return requests.post(
             self.base_url + "/generate",
             json={
                 "input_ids": input_ids,
-                "sampling_params": {
-                    "temperature": 0,
-                    "max_new_tokens": max_new_tokens,
-                },
+                "sampling_params": {"temperature": 0, "max_new_tokens": 8},
                 "return_logprob": True,
                 **payload,
             },
             timeout=120,
         )
-
-    def _open_streaming_session(self) -> str:
-        resp = requests.post(
-            self.base_url + "/open_session",
-            json={"capacity_of_str_len": 100000, "streaming": True},
-        )
-        self.assertEqual(resp.status_code, 200, resp.text)
-        return resp.json()
-
-    def _close_session(self, session_id: str) -> None:
-        resp = requests.post(
-            self.base_url + "/close_session", json={"session_id": session_id}
-        )
-        self.assertEqual(resp.status_code, 200, resp.text)
 
     def _turn_ids(self, turn: int) -> list:
         text = f"Turn {turn}: {LEAK_FILLER[turn * 300 : turn * 300 + 1500]}"
@@ -505,25 +480,18 @@ class SessionShareHistoryKitMixin:
             ids = ids[1:]
         return ids
 
-    def _assert_same_answer(
-        self, label: str, expected: dict, actual: dict, atol: float = 0.0
-    ) -> None:
-        self.assertEqual(actual["output_ids"], expected["output_ids"], label)
-        got = [t[0] for t in actual["meta_info"]["output_token_logprobs"]]
-        want = [t[0] for t in expected["meta_info"]["output_token_logprobs"]]
-        if atol == 0.0:
-            self.assertEqual(got, want, label)
-            return
-        gap = max(abs(a - b) for a, b in zip(got, want))
-        self.assertLessEqual(gap, atol, f"{label}: max logprob gap {gap}")
-
     def test_shared_history_serves_a_request_with_the_same_context(self):
         requests.post(self.base_url + "/flush_cache")
-        session_id = self._open_streaming_session()
+        resp = requests.post(
+            self.base_url + "/open_session",
+            json={"capacity_of_str_len": 100000, "streaming": True},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        session_id = resp.json()
         context: list = []
         rid = None
         first_turn_len = 0
-        for turn in range(self.shared_turns):
+        for turn in range(6):
             turn_ids = self._turn_ids(turn)
             resp = self._session_generate(
                 turn_ids,
@@ -535,30 +503,36 @@ class SessionShareHistoryKitMixin:
             context += turn_ids + result["output_ids"]
             first_turn_len = first_turn_len or len(context)
 
-        # While the session is still open, a sessionless request with its context.
         reused = self._session_generate(context).json()
         scratch = self._session_generate(context, extra_key="from-scratch").json()
-        self._close_session(session_id)
+        resp = requests.post(
+            self.base_url + "/close_session", json={"session_id": session_id}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
 
         self.assertEqual(scratch["meta_info"]["cached_tokens"], 0)
-        # Without share_history only the first prompt would be in the prefix cache.
+        # Without share_history only the first prompt is in the prefix cache.
         self.assertGreater(
             reused["meta_info"]["cached_tokens"], first_turn_len, reused["meta_info"]
         )
-        if self.exact_answers:
-            self._assert_same_answer(
-                "published KV vs from scratch",
-                scratch,
-                reused,
-                atol=self.SHARED_LOGPROB_ATOL,
+        self.assertEqual(reused["output_ids"], scratch["output_ids"])
+        gap = max(
+            abs(a[0] - b[0])
+            for a, b in zip(
+                reused["meta_info"]["output_token_logprobs"],
+                scratch["meta_info"]["output_token_logprobs"],
             )
+        )
+        self.assertLessEqual(gap, self.logprob_atol)
 
 
 class SessionForkKitMixin(SessionShareHistoryKitMixin):
     """A request with a negative `SessionParams.offset` forks a streaming session:
     it sends only its own tokens and reads the history before them from the
     session. It must answer as the same context sent in full: exactly, or with
-    `share_history` within `SHARED_LOGPROB_ATOL`."""
+    `share_history` within `logprob_atol`."""
+
+    fork_turns = 6
 
     def test_fork_answers_as_the_same_context_sent_in_full(self):
         for share_history in (False, True):
@@ -567,7 +541,12 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
 
     def _check_forks(self, share_history: bool) -> None:
         requests.post(self.base_url + "/flush_cache")
-        session_id = self._open_streaming_session()
+        resp = requests.post(
+            self.base_url + "/open_session",
+            json={"capacity_of_str_len": 100000, "streaming": True},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        session_id = resp.json()
         suffix = self.tokenizer.encode(" Now answer the question:")
         if suffix[0] == self.tokenizer.bos_token_id:
             suffix = suffix[1:]
@@ -582,7 +561,7 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
         turns: list = []  # (rid, context length through the turn, output length)
         forks: list = []  # (label, the context the fork stands for, its answer)
         with ThreadPoolExecutor(max_workers=1) as executor:
-            for turn in range(self.shared_turns):
+            for turn in range(self.fork_turns):
                 params = {"id": session_id, "rid": turns[-1][0] if turns else None}
                 if share_history:
                     params["share_history"] = True
@@ -631,7 +610,10 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
         ):
             resp = self._session_generate(suffix, session_params=refused)
             self.assertEqual(resp.status_code, 400, resp.text)
-        self._close_session(session_id)
+        resp = requests.post(
+            self.base_url + "/close_session", json={"session_id": session_id}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
 
         for i, (label, full_context, answer) in enumerate(forks):
             self.assertEqual(
@@ -642,15 +624,23 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
             ).json()
             self.assertEqual(in_full["meta_info"]["cached_tokens"], 0, label)
             # With share_history the fork reads shared KV of decoded tokens.
-            atol = self.SHARED_LOGPROB_ATOL if share_history else 0.0
-            self._assert_same_answer(label, in_full, answer, atol=atol)
+            self.assertEqual(answer["output_ids"], in_full["output_ids"], label)
+            gap = max(
+                abs(a[0] - b[0])
+                for a, b in zip(
+                    answer["meta_info"]["output_token_logprobs"],
+                    in_full["meta_info"]["output_token_logprobs"],
+                )
+            )
+            atol = self.logprob_atol if share_history else 0.0
+            self.assertLessEqual(gap, atol, label)
 
         if share_history:
             # The last turn's fork starts from KV the session shared.
             (last,) = [
                 answer
                 for label, _, answer in forks
-                if label == f"turn {self.shared_turns - 1} minus 1 tokens"
+                if label == f"turn {self.fork_turns - 1} minus 1 tokens"
             ]
             self.assertGreater(
                 last["meta_info"]["cached_tokens"], turns[1][1], last["meta_info"]

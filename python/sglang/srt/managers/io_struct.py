@@ -170,10 +170,10 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # from the accumulated context so the new turn sees only the original input.
     # Not supported in streaming sessions.
     drop_previous_output: Optional[bool] = None
-    # Streaming sessions only: every turn, not just the first, puts the
-    # session's KV into the prefix cache for other requests with the same history.
-    # A hybrid model whose recurrent state cannot be saved at an exact depth
-    # aborts the request (`hybrid_arch.tracks_exact_state_depth`).
+    # Streaming sessions only: every turn, not just the first, puts the session's
+    # KV into the prefix cache. A turn under another cache namespace than the
+    # first (new media, another cache_salt) shares nothing. A hybrid model that
+    # cannot save its recurrent state at an exact depth aborts the request.
     share_history: Optional[bool] = None
 
 

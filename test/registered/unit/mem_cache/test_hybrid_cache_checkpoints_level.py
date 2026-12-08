@@ -159,8 +159,8 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.sanity_check()
 
     def test_level2_checkpoints_a_streaming_turn_that_shares_its_history(self):
-        """SessionParams.share_history: a streaming turn's finish inserts nothing, so a
-        deferred checkpoint would never reach the tree."""
+        """A streaming turn's finish inserts nothing, so a deferred checkpoint
+        would never reach the tree."""
         cache, allocator, pool = _build(2)
         req = _running_req(cache, allocator, pool, up_to=8)
         req.shares_history = True

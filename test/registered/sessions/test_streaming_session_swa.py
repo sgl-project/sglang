@@ -21,21 +21,18 @@ from sglang.test.server_fixtures.streaming_session_fixture import (
     StreamingSessionServerBase,
 )
 
-register_cuda_ci(est_time=438, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=468, stage="extra-a", runner_config="1-gpu-small")
 
 
-class TestStreamingSessionSWA(
-    StreamingSessionServerBase, StreamingSessionKitMixin, SessionShareHistoryKitMixin
-):
+class TestStreamingSessionSWA(StreamingSessionServerBase, StreamingSessionKitMixin):
     """Baseline streaming session on a hybrid-SWA model."""
 
     model = SWA_MODEL
-    exact_answers = False
     extra_args = ["--chunked-prefill-size", "512", *SWA_COMMON_ARGS]
 
 
 class TestStreamingSessionSWARetractLargePage(
-    StreamingSessionServerBase, StreamingSessionKitMixin
+    StreamingSessionServerBase, StreamingSessionKitMixin, SessionShareHistoryKitMixin
 ):
     """SWA under retract decode with page=256."""
 

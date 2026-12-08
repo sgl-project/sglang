@@ -393,8 +393,8 @@ class Req(ReqDllmMixin):
         self.dllm_initialized: bool = False
 
         self.session = session
-        # Streaming turns: also publish the session's KV (SessionParams.share_history),
-        # unless the turn left its session's key namespace (settled at match).
+        # SessionParams.share_history, unless the turn left its session's key
+        # namespace (settled at match).
         self.shares_history = False
         # A fork's ids start with a streaming session's context it did not send.
         self.forked_from_session = False

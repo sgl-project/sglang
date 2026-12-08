@@ -559,11 +559,11 @@ class TestRustUnifiedHybridBitExact(TestUnifiedHybridBitExact):
 class TestRustUnifiedHybridSessionShareHistory(
     CustomTestCase, SessionShareHistoryKitMixin
 ):
-    """SessionParams.share_history: a streaming turn starts off the page grid, so its
-    short-conv state is saved at the exact page boundary its insert stops at.
-    A state from any other depth changes the reused prefix's logprobs."""
+    """A streaming turn starts off the page grid, so its short-conv state must be
+    saved at the exact page boundary its insert stops at; any other depth changes
+    the reused prefix's logprobs."""
 
-    SHARED_LOGPROB_ATOL = 0.0
+    logprob_atol = 0.0
 
     @classmethod
     def setUpClass(cls):

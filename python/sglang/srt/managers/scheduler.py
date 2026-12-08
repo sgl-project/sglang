@@ -1555,8 +1555,8 @@ class Scheduler(
         self._last_logged_elastic_radix_namespace: Optional[str] = None
         self.session_controller = SessionController(
             self.tree_cache,
-            # A streaming turn starts off the page grid, so publishing it needs any
-            # recurrent state saved at an exact depth there.
+            # Publishing a streaming turn needs the recurrent state saved at an
+            # exact depth off the page grid.
             share_history_supported=not self.is_hybrid_ssm
             or tracks_exact_state_depth(self.model_config),
         )

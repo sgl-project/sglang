@@ -38,9 +38,9 @@ class TestStreamingSession(StreamingSessionServerBase, StreamingSessionKitMixin)
 @unittest.skipIf(
     is_hip(), "Deterministic triton with the radix cache is not verified on ROCm."
 )
-class TestStreamingSessionShareHistory(StreamingSessionServerBase, SessionForkKitMixin):
-    """SessionParams.share_history and session forks on a deterministic server;
-    turns end off the page grid."""
+class TestStreamingSessionFork(StreamingSessionServerBase, SessionForkKitMixin):
+    """Session forks, with and without `share_history`, on a deterministic server
+    (an unshared fork must answer exactly); turns end off the page grid."""
 
     extra_args = [
         "--enable-deterministic-inference",
