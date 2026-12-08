@@ -190,7 +190,7 @@ def _log_inactive_fp8_prefill_q_once() -> None:
     """One startup explanation per server, including multiple backend instances."""
     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
         logger.info(
-            "SGLANG_ENABLE_AITER_FP8_PREFILL_Q is inactive for this configuration: "
+            "SGLANG_ENABLE_AITER_FP8_PREFILL_Q is inactive for this backend configuration: "
             "requires generic non-MLA unified extend with FP8 KV and a 4D cache; "
             "Muse models retain their existing Q policy, including generic fallbacks."
         )
