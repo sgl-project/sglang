@@ -135,12 +135,19 @@ impl InMemoryKvIndexerBackend {
         let mut recompute_from_graph_roots = false;
         for action in req.actions {
             match ExternalKvActionType::try_from(action.r#type) {
-                Ok(ExternalKvActionType::ActionReport | ExternalKvActionType::ActionReportPlacement) => {
+                Ok(
+                    ExternalKvActionType::ActionReport
+                    | ExternalKvActionType::ActionReportPlacement,
+                ) => {
                     let has_masks = !action.component_masks.is_empty();
                     let has_sizes = !action.block_sizes.is_empty();
                     let hashes = action.hashes;
                     if action.r#type == ExternalKvActionType::ActionReportPlacement as i32 {
-                        state.workers.entry(worker_id.clone()).or_default().placement_only = true;
+                        state
+                            .workers
+                            .entry(worker_id.clone())
+                            .or_default()
+                            .placement_only = true;
                     } else {
                         apply_report_chain(&mut state, action.parent_block_hash, &hashes);
                     }

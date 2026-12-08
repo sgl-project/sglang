@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tair KVCM stores worker placements reported by the KV-event bridge.
+//! Global KVCM stores worker placements reported by the KV-event bridge.
 //! This backend translates `ApplyExternalKvBatch` into ordered `ReportEvent` calls
 //! and maps `GetHostCacheState` matches back to worker IDs. Prefix queries use
 //! whole-block matching or the configured Mamba-aware variant.
@@ -51,18 +51,18 @@ pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 30_000;
 /// multi-hundred-kilobyte message. Order is preserved across chunks.
 const MAX_EVENTS_PER_REPORT_EVENT: usize = 4_096;
 
-const ENV_ENDPOINT: &str = "KV_INDEXER_TAIR_KVCACHE_ENDPOINT";
-const ENV_INSTANCE_ID: &str = "KV_INDEXER_TAIR_KVCACHE_INSTANCE_ID";
-const ENV_STORAGE_TYPE: &str = "KV_INDEXER_TAIR_KVCACHE_STORAGE_TYPE";
-const ENV_REPORT_TIERS: &str = "KV_INDEXER_TAIR_KVCACHE_REPORT_TIERS";
-const ENV_AUTO_REGISTER: &str = "KV_INDEXER_TAIR_KVCACHE_AUTO_REGISTER";
-const ENV_INSTANCE_GROUP: &str = "KV_INDEXER_TAIR_KVCACHE_INSTANCE_GROUP";
-const ENV_BLOCK_SIZE: &str = "KV_INDEXER_TAIR_KVCACHE_BLOCK_SIZE";
-const ENV_MODEL_NAME: &str = "KV_INDEXER_TAIR_KVCACHE_MODEL_NAME";
-const ENV_MODEL_DTYPE: &str = "KV_INDEXER_TAIR_KVCACHE_MODEL_DTYPE";
-const ENV_QUERY_TIMEOUT_MS: &str = "KV_INDEXER_TAIR_KVCACHE_QUERY_TIMEOUT_MS";
-const ENV_APPLY_TIMEOUT_MS: &str = "KV_INDEXER_TAIR_KVCACHE_APPLY_TIMEOUT_MS";
-const ENV_HEARTBEAT_INTERVAL_MS: &str = "KV_INDEXER_TAIR_KVCACHE_HEARTBEAT_INTERVAL_MS";
+const ENV_ENDPOINT: &str = "KV_INDEXER_KVCM_ENDPOINT";
+const ENV_INSTANCE_ID: &str = "KV_INDEXER_KVCM_INSTANCE_ID";
+const ENV_STORAGE_TYPE: &str = "KV_INDEXER_KVCM_STORAGE_TYPE";
+const ENV_REPORT_TIERS: &str = "KV_INDEXER_KVCM_REPORT_TIERS";
+const ENV_AUTO_REGISTER: &str = "KV_INDEXER_KVCM_AUTO_REGISTER";
+const ENV_INSTANCE_GROUP: &str = "KV_INDEXER_KVCM_INSTANCE_GROUP";
+const ENV_BLOCK_SIZE: &str = "KV_INDEXER_KVCM_BLOCK_SIZE";
+const ENV_MODEL_NAME: &str = "KV_INDEXER_KVCM_MODEL_NAME";
+const ENV_MODEL_DTYPE: &str = "KV_INDEXER_KVCM_MODEL_DTYPE";
+const ENV_QUERY_TIMEOUT_MS: &str = "KV_INDEXER_KVCM_QUERY_TIMEOUT_MS";
+const ENV_APPLY_TIMEOUT_MS: &str = "KV_INDEXER_KVCM_APPLY_TIMEOUT_MS";
+const ENV_HEARTBEAT_INTERVAL_MS: &str = "KV_INDEXER_KVCM_HEARTBEAT_INTERVAL_MS";
 
 /// Location-spec names reported per component: also the `LocationSpecInfo` names
 /// an auto-registered instance declares, and the `spec_names` a REVOKE deletes.
@@ -71,14 +71,14 @@ pub const SPEC_SWA: &str = "swa";
 pub const SPEC_MAMBA: &str = "mamba";
 const SPEC_NAMES: [&str; 3] = [SPEC_FULL, SPEC_SWA, SPEC_MAMBA];
 
-/// A misconfigured [`TairKvcacheBackendConfig`].
+/// A misconfigured [`KvcmBackendConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TairKvcacheConfigError {
+pub enum KvcmConfigError {
     Missing(&'static str),
     Invalid { key: &'static str, reason: String },
 }
 
-impl TairKvcacheConfigError {
+impl KvcmConfigError {
     fn invalid(key: &'static str, reason: impl Into<String>) -> Self {
         Self::Invalid {
             key,
@@ -87,7 +87,7 @@ impl TairKvcacheConfigError {
     }
 }
 
-impl fmt::Display for TairKvcacheConfigError {
+impl fmt::Display for KvcmConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing(key) => write!(f, "{key} is required"),
@@ -96,14 +96,14 @@ impl fmt::Display for TairKvcacheConfigError {
     }
 }
 
-impl std::error::Error for TairKvcacheConfigError {}
+impl std::error::Error for KvcmConfigError {}
 
 /// Instance registration for routing-only deployments (the connector registers
 /// otherwise); a second registration with different fields fails
 /// `DUPLICATE_ENTITY`. A model deployment and a positive block size are both
 /// required by the manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TairKvcacheAutoRegister {
+pub struct KvcmAutoRegister {
     pub instance_group: String,
     pub block_size: u32,
     /// The routed deployment's identity: the indexer knows the fleet's workers,
@@ -114,28 +114,28 @@ pub struct TairKvcacheAutoRegister {
     pub dtype: String,
 }
 
-/// Tair KVCache backend configuration.
+/// KVCM backend configuration.
 #[derive(Debug, Clone)]
-pub struct TairKvcacheBackendConfig {
-    /// gRPC endpoint of the Tair KVCache MetaService, e.g. `http://kvcm.example:50052`.
+pub struct KvcmBackendConfig {
+    /// gRPC endpoint of the KVCM MetaService, e.g. `http://kvcm.example:50052`.
     pub endpoint: String,
-    /// Tair KVCache instance, one per model deployment across the routed fleet.
+    /// KVCM instance, one per model deployment across the routed fleet.
     pub instance_id: String,
     /// Event-report channel the deployment provisioned (`l1p5` or `l2`).
     pub storage_type: StorageType,
-    /// Tiers whose events are forwarded to Tair KVCache. Everything else is dropped.
+    /// Tiers whose events are forwarded to KVCM. Everything else is dropped.
     pub report_tiers: Vec<TierType>,
     /// Require a recurrent checkpoint at the matched boundary.
     pub hybrid_mamba: bool,
     /// Opt-in `RegisterInstance` before the first apply batch or query.
-    pub auto_register: Option<TairKvcacheAutoRegister>,
+    pub auto_register: Option<KvcmAutoRegister>,
     pub query_timeout: Duration,
     pub apply_timeout: Duration,
-    /// `None` disables heartbeats (Tair KVCache liveness then reclaims idle workers).
+    /// `None` disables heartbeats (KVCM liveness then reclaims idle workers).
     pub heartbeat_interval: Option<Duration>,
 }
 
-impl TairKvcacheBackendConfig {
+impl KvcmBackendConfig {
     pub fn new(endpoint: impl Into<String>, instance_id: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
@@ -150,14 +150,13 @@ impl TairKvcacheBackendConfig {
         }
     }
 
-    /// Builds the configuration from `KV_INDEXER_TAIR_KVCACHE_*` environment
-    /// variables. `KV_INDEXER_TAIR_KVCACHE_ENDPOINT` and
-    /// `KV_INDEXER_TAIR_KVCACHE_INSTANCE_ID` are required.
-    pub fn from_env() -> Result<Self, TairKvcacheConfigError> {
-        let endpoint =
-            env_nonempty(ENV_ENDPOINT).ok_or(TairKvcacheConfigError::Missing(ENV_ENDPOINT))?;
+    /// Builds the configuration from `KV_INDEXER_KVCM_*` environment
+    /// variables. `KV_INDEXER_KVCM_ENDPOINT` and
+    /// `KV_INDEXER_KVCM_INSTANCE_ID` are required.
+    pub fn from_env() -> Result<Self, KvcmConfigError> {
+        let endpoint = env_nonempty(ENV_ENDPOINT).ok_or(KvcmConfigError::Missing(ENV_ENDPOINT))?;
         let instance_id = env_nonempty(ENV_INSTANCE_ID)
-            .ok_or(TairKvcacheConfigError::Missing(ENV_INSTANCE_ID))?;
+            .ok_or(KvcmConfigError::Missing(ENV_INSTANCE_ID))?;
         let mut config = Self::new(endpoint, instance_id);
         config.storage_type = parse_storage_type(env_nonempty(ENV_STORAGE_TYPE).as_deref())?;
         config.report_tiers = parse_report_tiers(env_nonempty(ENV_REPORT_TIERS).as_deref())?;
@@ -172,32 +171,30 @@ impl TairKvcacheBackendConfig {
         let heartbeat_ms =
             parse_timeout_ms(ENV_HEARTBEAT_INTERVAL_MS, DEFAULT_HEARTBEAT_INTERVAL_MS)?;
         config.heartbeat_interval = (heartbeat_ms > 0).then(|| Duration::from_millis(heartbeat_ms));
-        config.hybrid_mamba =
-            env_nonempty("KV_INDEXER_TAIR_KVCACHE_HYBRID_MAMBA").as_deref() == Some("1");
+        config.hybrid_mamba = env_nonempty("KV_INDEXER_KVCM_HYBRID_MAMBA").as_deref() == Some("1");
         if let Some(flag) = env_nonempty(ENV_AUTO_REGISTER) {
             if flag == "1" || flag.eq_ignore_ascii_case("true") {
                 let instance_group = env_nonempty(ENV_INSTANCE_GROUP)
-                    .ok_or(TairKvcacheConfigError::Missing(ENV_INSTANCE_GROUP))?;
+                    .ok_or(KvcmConfigError::Missing(ENV_INSTANCE_GROUP))?;
                 let block_size = parse_u64(ENV_BLOCK_SIZE, 0)?;
-                let block_size = u32::try_from(block_size).map_err(|_| {
-                    TairKvcacheConfigError::invalid(ENV_BLOCK_SIZE, "value exceeds u32")
-                })?;
+                let block_size = u32::try_from(block_size)
+                    .map_err(|_| KvcmConfigError::invalid(ENV_BLOCK_SIZE, "value exceeds u32"))?;
                 if block_size == 0 {
-                    return Err(TairKvcacheConfigError::invalid(
+                    return Err(KvcmConfigError::invalid(
                         ENV_BLOCK_SIZE,
-                        "must be the fleet's block size; Tair KVCache rejects a missing or zero value",
+                        "must be the fleet's block size; KVCM rejects a missing or zero value",
                     ));
                 }
-                config.auto_register = Some(TairKvcacheAutoRegister {
+                config.auto_register = Some(KvcmAutoRegister {
                     instance_group,
                     block_size,
                     model_name: env_nonempty(ENV_MODEL_NAME)
-                        .ok_or(TairKvcacheConfigError::Missing(ENV_MODEL_NAME))?,
+                        .ok_or(KvcmConfigError::Missing(ENV_MODEL_NAME))?,
                     dtype: env_nonempty(ENV_MODEL_DTYPE)
-                        .ok_or(TairKvcacheConfigError::Missing(ENV_MODEL_DTYPE))?,
+                        .ok_or(KvcmConfigError::Missing(ENV_MODEL_DTYPE))?,
                 });
             } else if flag != "0" && !flag.eq_ignore_ascii_case("false") {
-                return Err(TairKvcacheConfigError::invalid(
+                return Err(KvcmConfigError::invalid(
                     ENV_AUTO_REGISTER,
                     format!("expected 0 or 1, got `{flag}`"),
                 ));
@@ -217,8 +214,8 @@ impl TairKvcacheBackendConfig {
     }
 }
 
-/// Medium string a tier reports under. Free-form in the Tair KVCache contract; these
-/// names match the vocabulary Tair KVCache's own tools use (`hbm`/`mem`/`disk`).
+/// Medium string a tier reports under. Free-form in the KVCM contract; these
+/// names match the vocabulary KVCM's own tools use (`hbm`/`mem`/`disk`).
 fn tier_medium(tier: TierType) -> Option<&'static str> {
     match tier {
         TierType::TierHbm => Some("hbm"),
@@ -228,18 +225,18 @@ fn tier_medium(tier: TierType) -> Option<&'static str> {
     }
 }
 
-fn parse_storage_type(raw: Option<&str>) -> Result<StorageType, TairKvcacheConfigError> {
+fn parse_storage_type(raw: Option<&str>) -> Result<StorageType, KvcmConfigError> {
     match raw {
         None | Some("l1p5") => Ok(StorageType::StEventReportL1p5),
         Some("l2") => Ok(StorageType::StEventReportL2),
-        Some(other) => Err(TairKvcacheConfigError::invalid(
+        Some(other) => Err(KvcmConfigError::invalid(
             ENV_STORAGE_TYPE,
             format!("expected `l1p5` or `l2`, got `{other}`"),
         )),
     }
 }
 
-fn parse_report_tiers(raw: Option<&str>) -> Result<Vec<TierType>, TairKvcacheConfigError> {
+fn parse_report_tiers(raw: Option<&str>) -> Result<Vec<TierType>, KvcmConfigError> {
     let raw = raw.unwrap_or("HBM");
     let mut tiers = Vec::new();
     for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -248,7 +245,7 @@ fn parse_report_tiers(raw: Option<&str>) -> Result<Vec<TierType>, TairKvcacheCon
             "DRAM" => TierType::TierDram,
             "SSD" => TierType::TierSsd,
             other => {
-                return Err(TairKvcacheConfigError::invalid(
+                return Err(KvcmConfigError::invalid(
                     ENV_REPORT_TIERS,
                     format!("unknown tier `{other}`; expected HBM, DRAM or SSD"),
                 ))
@@ -259,20 +256,17 @@ fn parse_report_tiers(raw: Option<&str>) -> Result<Vec<TierType>, TairKvcacheCon
         }
     }
     if tiers.is_empty() {
-        return Err(TairKvcacheConfigError::invalid(
-            ENV_REPORT_TIERS,
-            "at least one tier is required",
-        ));
+        return Err(KvcmConfigError::invalid(ENV_REPORT_TIERS, "at least one tier is required"));
     }
     Ok(tiers)
 }
 
 /// Parses a millisecond timeout, `default` when unset, capped at one day:
 /// the apply path adds the value to an `Instant`, which panics on overflow.
-fn parse_timeout_ms(key: &'static str, default: u64) -> Result<u64, TairKvcacheConfigError> {
+fn parse_timeout_ms(key: &'static str, default: u64) -> Result<u64, KvcmConfigError> {
     let value = parse_u64(key, default)?;
     if value > 86_400_000 {
-        return Err(TairKvcacheConfigError::invalid(
+        return Err(KvcmConfigError::invalid(
             key,
             format!("must be at most 86400000 (one day), got {value}"),
         ));
@@ -282,15 +276,12 @@ fn parse_timeout_ms(key: &'static str, default: u64) -> Result<u64, TairKvcacheC
 
 /// Parses a non-negative integer, `default` when unset; a `0` is meaningful
 /// rather than an error (it disables heartbeats and means "no block size").
-fn parse_u64(key: &'static str, default: u64) -> Result<u64, TairKvcacheConfigError> {
+fn parse_u64(key: &'static str, default: u64) -> Result<u64, KvcmConfigError> {
     let Some(raw) = env_nonempty(key) else {
         return Ok(default);
     };
     raw.parse::<u64>().map_err(|_| {
-        TairKvcacheConfigError::invalid(
-            key,
-            format!("expected a non-negative integer, got `{raw}`"),
-        )
+        KvcmConfigError::invalid(key, format!("expected a non-negative integer, got `{raw}`"))
     })
 }
 
@@ -327,7 +318,7 @@ fn component_spec_names(mask: u32) -> Vec<&'static str> {
 
 /// Rejects placements the configured KVCM query cannot match correctly, such as
 /// SWA windows or Mamba checkpoints when using whole-block prefix matching.
-fn batch_is_tair_kvcache_eligible(
+fn batch_is_kvcm_eligible(
     request: &ApplyExternalKvBatchRequest,
     report_tiers: &[TierType],
     hybrid_mamba: bool,
@@ -352,7 +343,10 @@ fn batch_is_tair_kvcache_eligible(
                 "component_masks must be empty or match the hashes length",
             ));
         }
-        if !matches!(kind, ExternalKvActionType::ActionReport | ExternalKvActionType::ActionReportPlacement) {
+        if !matches!(
+            kind,
+            ExternalKvActionType::ActionReport | ExternalKvActionType::ActionReportPlacement
+        ) {
             continue;
         }
         match request.cache_spec.as_ref() {
@@ -414,7 +408,7 @@ fn node_register_event(mediums: &[String]) -> EventItem {
     }
 }
 
-/// URI scheme Tair KVCache expects for a channel's spec URIs (l1p5 reports as
+/// URI scheme KVCM expects for a channel's spec URIs (l1p5 reports as
 /// `event_report://`, l2 as `vineyard://`).
 fn storage_uri_scheme(storage_type: StorageType) -> &'static str {
     match storage_type {
@@ -472,12 +466,12 @@ fn block_delete_event(hash: i64, medium: &str, spec_names: Vec<String>) -> Event
     }
 }
 
-/// `CLEAR_ALL_AT_TIER` as Tair KVCache can express it: one complete snapshot with an
-/// empty block set. Tair KVCache defines empty as "this reporter owns no blocks" for
+/// `CLEAR_ALL_AT_TIER` as KVCM can express it: one complete snapshot with an
+/// empty block set. KVCM defines empty as "this reporter owns no blocks" for
 /// the whole (instance, reporter, storage channel), commits it synchronously,
 /// and immediately fences every older location of that reporter behind strict
 /// visibility -- the closest thing to a clear the protocol has. It must travel
-/// alone in its request: Tair KVCache rejects a snapshot mixed with deltas
+/// alone in its request: KVCM rejects a snapshot mixed with deltas
 /// (`CacheManager::ReportEvent`).
 fn block_snapshot_event() -> EventItem {
     EventItem {
@@ -509,7 +503,7 @@ fn carries_node_register(events: &[EventItem]) -> bool {
         .any(|event| event.event_type == ReportEventType::EventNodeRegister as i32)
 }
 
-/// Whether an event list mutates placements. Tair KVCache answers `snapshot_required`
+/// Whether an event list mutates placements. KVCM answers `snapshot_required`
 /// for a reporter with no committed snapshot version, and the request that
 /// creates one is a delta request (see `CacheManager::refresh_snapshot_response`).
 fn carries_delta(events: &[EventItem]) -> bool {
@@ -548,7 +542,7 @@ fn translate_batch(
     let mut register_pending = prepend_node_register;
     for action in &request.actions {
         // The service layer already rejects unknown tiers and action types;
-        // `batch_is_tair_kvcache_eligible` re-checks both for direct callers.
+        // `batch_is_kvcm_eligible` re-checks both for direct callers.
         let Ok(tier) = TierType::try_from(action.tier) else {
             continue;
         };
@@ -559,7 +553,9 @@ fn translate_batch(
             continue;
         };
         match ExternalKvActionType::try_from(action.r#type) {
-            Ok(ExternalKvActionType::ActionReport | ExternalKvActionType::ActionReportPlacement) => {
+            Ok(
+                ExternalKvActionType::ActionReport | ExternalKvActionType::ActionReportPlacement,
+            ) => {
                 let has_masks = !action.component_masks.is_empty();
                 for (index, hash) in action.hashes.iter().copied().enumerate() {
                     let mask = if has_masks {
@@ -609,7 +605,7 @@ fn translate_batch(
                 } else {
                     // The registration has to ride the batch's *first* request,
                     // which is the delta segment below. Leaving it for the
-                    // snapshot would send it one request late: a reporter Tair KVCache
+                    // snapshot would send it one request late: a reporter KVCM
                     // has forgotten would fail that delta and lose the batch.
                     if register_pending {
                         events.insert(0, node_register_event(mediums));
@@ -627,7 +623,7 @@ fn translate_batch(
     }
     if register_pending {
         // Nothing in this batch is forwardable, but the reporter still has to
-        // be registered (the batch that discovered it owes Tair KVCache that).
+        // be registered (the batch that discovered it owes KVCM that).
         events.insert(0, node_register_event(mediums));
     }
     if !events.is_empty() {
@@ -636,7 +632,7 @@ fn translate_batch(
     segments
 }
 
-/// The outcome a Tair KVCache response header carries.
+/// The outcome a KVCM response header carries.
 enum HeaderOutcome {
     Ok,
     Failed { code: ErrorCode, message: String },
@@ -677,30 +673,30 @@ fn check_header(header: Option<&CommonResponseHeader>, what: &str) -> Result<(),
         HeaderOutcome::Ok => Ok(()),
         HeaderOutcome::Failed { code, message } => Err(match code {
             ErrorCode::InvalidArgument => {
-                Status::invalid_argument(format!("Tair KVCache rejected {what}: {message}"))
+                Status::invalid_argument(format!("KVCM rejected {what}: {message}"))
             }
             ErrorCode::DuplicateEntity => Status::failed_precondition(format!(
-                "Tair KVCache {what}: entity already registered with different configuration: {message}"
+                "KVCM {what}: entity already registered with different configuration: {message}"
             )),
             ErrorCode::InstanceNotExist
             | ErrorCode::Unsupported
             | ErrorCode::ReachMaxEntityCapacity => Status::failed_precondition(format!(
-                "Tair KVCache {what} failed on a permanent configuration fault: {code:?}: {message}"
+                "KVCM {what} failed on a permanent configuration fault: {code:?}: {message}"
             )),
-            code => Status::unavailable(format!("Tair KVCache {what} failed: {code:?}: {message}")),
+            code => Status::unavailable(format!("KVCM {what} failed: {code:?}: {message}")),
         }),
     }
 }
 
 /// `(worker_id, address, matched blocks)` for one host match: the worker must be
-/// answerable (see [`batch_is_tair_kvcache_eligible`]) with a non-empty
+/// answerable (see [`batch_is_kvcm_eligible`]) with a non-empty
 /// router-facing address, and the prefix is clamped to the query length.
 fn prefix_entry(
     host: HostCacheMatch,
     blocks_read: u32,
     record: &WorkerRecord,
 ) -> Option<(String, String, u32)> {
-    if !record.tair_kvcache_eligible || record.address.is_empty() {
+    if !record.kvcm_eligible || record.address.is_empty() {
         return None;
     }
     let matched = u32::try_from(host.local).ok()?.min(blocks_read);
@@ -717,17 +713,17 @@ struct WorkerRecord {
     /// forget it.
     node_registered: bool,
     /// Sticky: once a batch makes the worker unanswerable by whole-block
-    /// matching (see [`batch_is_tair_kvcache_eligible`]), it stays excluded — the
-    /// placements Tair KVCache already holds cannot be un-reported.
-    tair_kvcache_eligible: bool,
+    /// matching (see [`batch_is_kvcm_eligible`]), it stays excluded — the
+    /// placements KVCM already holds cannot be un-reported.
+    kvcm_eligible: bool,
 }
 
 struct Inner {
     client: MetaServiceClient<Channel>,
-    config: TairKvcacheBackendConfig,
+    config: KvcmBackendConfig,
     mediums: Vec<String>,
     /// Router-facing record per worker, refreshed by every apply batch: the
-    /// query side resolves Tair KVCache reporter ids back into addresses here.
+    /// query side resolves KVCM reporter ids back into addresses here.
     workers: RwLock<HashMap<String, WorkerRecord>>,
     instance_registered: AtomicBool,
     trace: AtomicU64,
@@ -746,7 +742,7 @@ impl Inner {
     ) -> Result<std::sync::RwLockReadGuard<'_, HashMap<String, WorkerRecord>>, Status> {
         self.workers
             .read()
-            .map_err(|_| Status::internal("Tair KVCache backend workers map lock poisoned"))
+            .map_err(|_| Status::internal("KVCM backend workers map lock poisoned"))
     }
 
     fn set_node_registered(&self, host: &str, registered: bool) {
@@ -777,7 +773,7 @@ impl Inner {
         request.set_timeout(timeout);
         let response = tokio::time::timeout(timeout, client.report_event(request))
             .await
-            .map_err(|_| Status::deadline_exceeded("Tair KVCache ReportEvent timed out"))??;
+            .map_err(|_| Status::deadline_exceeded("KVCM ReportEvent timed out"))??;
         Ok(response.into_inner())
     }
 
@@ -815,19 +811,16 @@ impl Inner {
         }
         if response.snapshot_required {
             // A lifecycle start, not a fault: a request carrying deltas is
-            // what creates the version Tair KVCache is asking about, while a beat from
+            // what creates the version KVCM is asking about, while a beat from
             // a reporter that never wrote one is only worth a debug line. This
             // backend holds no placement state and cannot reconcile either way.
             if carried_delta {
                 tracing::info!(
                     host,
-                    "Tair KVCache has no committed snapshot for this reporter; it stays delta-only"
+                    "KVCM has no committed snapshot for this reporter; it stays delta-only"
                 );
             } else {
-                tracing::debug!(
-                    host,
-                    "Tair KVCache still has no committed snapshot for this reporter"
-                );
+                tracing::debug!(host, "KVCM still has no committed snapshot for this reporter");
             }
         }
         // Header first, then items: one failure, one classification.
@@ -843,7 +836,7 @@ impl Inner {
                 Status::new(
                     code,
                     format!(
-                        "Tair KVCache ReportEvent partially failed ({what}): item results {:?}",
+                        "KVCM ReportEvent partially failed ({what}): item results {:?}",
                         response.item_results
                     ),
                 )
@@ -882,12 +875,12 @@ impl Inner {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(Status::deadline_exceeded(
-                    "Tair KVCache apply budget exhausted before the flush snapshot was sent",
+                    "KVCM apply budget exhausted before the flush snapshot was sent",
                 ));
             }
             let response = self.report_event_response(host, events, remaining).await?;
             let outcome = header_outcome(response.header.as_ref());
-            // Tair KVCache answers a request-level failure in the header alone, and a
+            // KVCM answers a request-level failure in the header alone, and a
             // per-item failure in both the header (naming the same code) and
             // `item_results`. A header naming a different fault means this is
             // not our code, whatever the item list says.
@@ -915,12 +908,12 @@ impl Inner {
                     host,
                     retry_after_ms = response.retry_after_ms,
                     report_tiers = self.config.report_tiers.len(),
-                    "flush dropped, placements stay: Tair KVCache rate-limited the snapshot; a later clear retries"
+                    "flush dropped, placements stay: KVCM rate-limited the snapshot; a later clear retries"
                 );
                 return Ok(());
             }
             if failed_with(ErrorCode::NodeNotRegistered) {
-                // Tair KVCache forgot the reporter: re-register on the retry rather
+                // KVCM forgot the reporter: re-register on the retry rather
                 // than leaving the flush to the next batch.
                 self.set_node_registered(host, false);
                 register = true;
@@ -940,7 +933,7 @@ impl Inner {
         // Every branch above returns on the final attempt; this keeps the
         // signature total without inventing a panic path.
         Err(Status::unavailable(
-            "Tair KVCache reported a snapshot in progress on every flush attempt",
+            "KVCM reported a snapshot in progress on every flush attempt",
         ))
     }
 
@@ -967,7 +960,7 @@ impl Inner {
             client.get_host_cache_state(request),
         )
         .await
-        .map_err(|_| Status::deadline_exceeded("Tair KVCache GetHostCacheState timed out"))??;
+        .map_err(|_| Status::deadline_exceeded("KVCM GetHostCacheState timed out"))??;
         let response = response.into_inner();
         check_header(response.header.as_ref(), "GetHostCacheState")?;
         Ok(response)
@@ -1008,23 +1001,21 @@ impl Inner {
         let response =
             tokio::time::timeout(self.config.apply_timeout, client.register_instance(request))
                 .await
-                .map_err(|_| {
-                    Status::deadline_exceeded("Tair KVCache RegisterInstance timed out")
-                })??;
+                .map_err(|_| Status::deadline_exceeded("KVCM RegisterInstance timed out"))??;
         check_header(response.into_inner().header.as_ref(), "RegisterInstance")?;
         self.instance_registered.store(true, Ordering::Release);
         Ok(())
     }
 }
 
-/// A [`KvIndexerBackend`] backed by a Tair KVCache MetaService.
-pub struct TairKvcacheIndexerBackend {
+/// A [`KvIndexerBackend`] backed by a KVCM MetaService.
+pub struct KvcmIndexerBackend {
     inner: Arc<Inner>,
 }
 
-impl fmt::Debug for TairKvcacheIndexerBackend {
+impl fmt::Debug for KvcmIndexerBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TairKvcacheIndexerBackend")
+        f.debug_struct("KvcmIndexerBackend")
             .field("instance_id", &self.inner.config.instance_id)
             .field("storage_type", &self.inner.config.storage_type)
             .field("report_tiers", &self.inner.config.report_tiers)
@@ -1032,10 +1023,10 @@ impl fmt::Debug for TairKvcacheIndexerBackend {
     }
 }
 
-impl TairKvcacheIndexerBackend {
+impl KvcmIndexerBackend {
     /// Connects lazily; a misconfigured endpoint is rejected up front (see
     /// [`parse_endpoint`]) rather than failing every RPC later.
-    pub fn new(config: TairKvcacheBackendConfig) -> Result<Self, crate::InvalidEndpoint> {
+    pub fn new(config: KvcmBackendConfig) -> Result<Self, crate::InvalidEndpoint> {
         let endpoint = parse_endpoint(&config.endpoint)?;
         // A non-servable report tier (SSD) silently excludes every
         // spec-declaring worker; legacy workers are unaffected. Warn at
@@ -1084,7 +1075,7 @@ impl TairKvcacheIndexerBackend {
                     let Some(record) = workers.get(&worker_id) else {
                         break;
                     };
-                    (record.tair_kvcache_eligible, record.node_registered)
+                    (record.kvcm_eligible, record.node_registered)
                 };
                 if !eligible {
                     // Eligibility only narrows: an excluded worker never gets
@@ -1102,7 +1093,7 @@ impl TairKvcacheIndexerBackend {
                     .report_event_checked(&worker_id, events, inner.config.apply_timeout)
                     .await
                 {
-                    tracing::warn!(worker = %worker_id, %error, "Tair KVCache heartbeat failed");
+                    tracing::warn!(worker = %worker_id, %error, "KVCM heartbeat failed");
                 }
             }
         });
@@ -1110,36 +1101,37 @@ impl TairKvcacheIndexerBackend {
 }
 
 #[tonic::async_trait]
-impl KvIndexerBackend for TairKvcacheIndexerBackend {
+impl KvIndexerBackend for KvcmIndexerBackend {
     async fn apply_external_kv_batch(
         &self,
         request: ApplyExternalKvBatchRequest,
     ) -> Result<ApplyExternalKvBatchResponse, Status> {
-        // '#' is the Tair KVCache location-id separator; a worker id carrying it would
+        // '#' is the KVCM location-id separator; a worker id carrying it would
         // corrupt every placement the reporter ever sends.
         if request.worker_id.contains('#') {
             return Err(Status::invalid_argument(
-                "worker_id must not contain '#' (Tair KVCache location-id component)",
+                "worker_id must not contain '#' (KVCM location-id component)",
             ));
         }
-        let (first_seen, node_registered, tair_kvcache_eligible) = {
-            let mut workers =
-                self.inner.workers.write().map_err(|_| {
-                    Status::internal("Tair KVCache backend workers map lock poisoned")
-                })?;
+        let (first_seen, node_registered, kvcm_eligible) = {
+            let mut workers = self
+                .inner
+                .workers
+                .write()
+                .map_err(|_| Status::internal("KVCM backend workers map lock poisoned"))?;
             match workers.entry(request.worker_id.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let record = entry.get_mut();
                     // The address is restated on every batch, so record it even
                     // when the batch translates to no events at all.
                     record.address = request.worker_address.clone();
-                    (false, record.node_registered, record.tair_kvcache_eligible)
+                    (false, record.node_registered, record.kvcm_eligible)
                 }
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(WorkerRecord {
                         address: request.worker_address.clone(),
                         node_registered: false,
-                        tair_kvcache_eligible: true,
+                        kvcm_eligible: true,
                     });
                     (true, false, true)
                 }
@@ -1149,21 +1141,21 @@ impl KvIndexerBackend for TairKvcacheIndexerBackend {
             self.spawn_heartbeat(request.worker_id.clone());
         }
         self.inner.register_instance().await?;
-        let batch_eligible = batch_is_tair_kvcache_eligible(
+        let batch_eligible = batch_is_kvcm_eligible(
             &request,
             &self.inner.config.report_tiers,
             self.inner.config.hybrid_mamba,
         )?;
         // Eligibility only ever narrows: once a worker is excluded it stays
-        // excluded, because Tair KVCache already holds its earlier placements.
-        if tair_kvcache_eligible && !batch_eligible {
+        // excluded, because KVCM already holds its earlier placements.
+        if kvcm_eligible && !batch_eligible {
             tracing::warn!(
                 worker = %request.worker_id,
-                "cache spec or component detail requires prefix rules Tair KVCache cannot evaluate; excluding the worker from prefix answers (fail closed)"
+                "cache spec or component detail requires prefix rules KVCM cannot evaluate; excluding the worker from prefix answers (fail closed)"
             );
             if let Ok(mut workers) = self.inner.workers.write() {
                 if let Some(record) = workers.get_mut(&request.worker_id) {
-                    record.tair_kvcache_eligible = false;
+                    record.kvcm_eligible = false;
                 }
             }
         }
@@ -1184,7 +1176,7 @@ impl KvIndexerBackend for TairKvcacheIndexerBackend {
             ),
             self.inner.config.hybrid_mamba,
         );
-        // One deadline for the whole batch: a slow Tair KVCache must not turn four
+        // One deadline for the whole batch: a slow KVCM must not turn four
         // chunk RPCs into four full timeouts while the bridge's own channel
         // timeout expires underneath and drops the batch.
         let deadline = tokio::time::Instant::now() + self.inner.config.apply_timeout;
@@ -1192,7 +1184,7 @@ impl KvIndexerBackend for TairKvcacheIndexerBackend {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(Status::deadline_exceeded(
-                    "Tair KVCache apply budget exhausted before all events were forwarded",
+                    "KVCM apply budget exhausted before all events were forwarded",
                 ));
             }
             match segment {
@@ -1202,7 +1194,7 @@ impl KvIndexerBackend for TairKvcacheIndexerBackend {
                             deadline.saturating_duration_since(tokio::time::Instant::now());
                         if remaining.is_zero() {
                             return Err(Status::deadline_exceeded(
-                                "Tair KVCache apply budget exhausted before all chunks were forwarded",
+                                "KVCM apply budget exhausted before all chunks were forwarded",
                             ));
                         }
                         self.inner
@@ -1228,7 +1220,7 @@ impl KvIndexerBackend for TairKvcacheIndexerBackend {
         _request: MatchExternalKvRequest,
     ) -> Result<MatchExternalKvResponse, Status> {
         Err(Status::unimplemented(
-            "the Tair KVCache backend answers prefix queries only: Tair KVCache has no per-worker per-block placement query (use MatchExternalKvPrefix)",
+            "the KVCM backend answers prefix queries only: KVCM has no per-worker per-block placement query (use MatchExternalKvPrefix)",
         ))
     }
 

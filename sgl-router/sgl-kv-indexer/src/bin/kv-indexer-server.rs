@@ -7,9 +7,8 @@ use std::{env, io};
 
 use sgl_kv_indexer::{
     server_builder_with_max_concurrent_streams, shutdown_signal, stamp_arrival,
-    InMemoryKvIndexerBackend, KvIndexerBackend, KvIndexerService, TairKvcacheBackendConfig,
-    TairKvcacheIndexerBackend,
-    DEFAULT_PREFIX_QUERY_MAX_INFLIGHT, MAX_CONCURRENT_STREAMS,
+    InMemoryKvIndexerBackend, KvIndexerBackend, KvIndexerService, KvcmBackendConfig,
+    KvcmIndexerBackend, DEFAULT_PREFIX_QUERY_MAX_INFLIGHT, MAX_CONCURRENT_STREAMS,
 };
 use tonic::service::interceptor::InterceptedService;
 use tracing::info;
@@ -32,8 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let max_concurrent_streams = max_concurrent_streams_from_env()?;
 
     let backend: Arc<dyn KvIndexerBackend> = match env::var("KV_INDEXER_BACKEND").as_deref() {
-        Ok("tair_kvcache") => Arc::new(TairKvcacheIndexerBackend::new(
-            TairKvcacheBackendConfig::from_env()?,
+        Ok("tair_kvcm_indexer_backend") => Arc::new(KvcmIndexerBackend::new(
+            KvcmBackendConfig::from_env()?,
         )?),
         Ok("memory") | Err(env::VarError::NotPresent) => Arc::new(InMemoryKvIndexerBackend::new()),
         _ => return Err(io::Error::other("invalid KV_INDEXER_BACKEND").into()),
