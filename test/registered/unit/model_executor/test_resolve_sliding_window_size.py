@@ -11,9 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""`resolve_sliding_window_size` against the window each model's sliding layers
-are built with: the Inkling MTP head, and the models that build theirs with
-`sliding_window - 1`.
+"""`resolve_sliding_window_size` must match the window the sliding layers use.
 
 BUG REGRESSION. The resolver prefers a model's own
 `get_attention_sliding_window_size`, and Inkling's trunk answers one less
@@ -22,10 +20,8 @@ through to the config field: the head's backend ran one token wider than
 the trunk's window layers, and a banded depth's per-step window rail read
 one token further back than the swa sub-pool retains.
 
-BUG REGRESSION. Laguna, Granite SWA and IQuest Q1 (and its MTP drafter) build
-their sliding layers with `sliding_window - 1` but stated no window method, so
-the runner took the raw config field. Triton decode reads keys
-[pos - window, pos], so it read one key before the layer's first.
+BUG REGRESSION. Laguna, Granite SWA and IQuest Q1 had no window method, so
+the runner took the raw config field and Triton decode read one key too many.
 
 Registered on a CUDA runner, not the CPU gate: `_head` needs the real
 `InklingForConditionalGenerationMTP`, whose module pulls in the flash-attn
@@ -90,8 +86,7 @@ class TestInklingMTPWindowConvention(CustomTestCase):
 
 
 class TestSlidingLayerWindowConvention(CustomTestCase):
-    """With `sliding_window=512` the runner's window is 511, as the layers': at
-    position 512 decode then starts at key 1, where the layer does, not key 0."""
+    """`sliding_window=512` resolves to 511, as the layers use."""
 
     def _check(self, cls, hf_config, expected=511):
         model = object.__new__(cls)

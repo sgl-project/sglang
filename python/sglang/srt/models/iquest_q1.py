@@ -50,8 +50,7 @@ logger = logging.getLogger(__name__)
 
 
 def iquest_q1_sliding_layer_window_size(config: PretrainedConfig) -> Optional[int]:
-    """The window the sliding layers are built with: SGLang's window is exclusive,
-    HF's `sliding_window` inclusive."""
+    """HF's inclusive `sliding_window` as SGLang's exclusive window."""
     return config.sliding_window - 1 if config.sliding_window else None
 
 

@@ -714,9 +714,7 @@ class TritonAttnBackend(AttentionBackend):
     ) -> Dict[str, WindowRail]:
         """Every window rail over the last ``lens`` tokens of each request, in the
         CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail.
-        A rail keeps the ``window`` tokens before the query; ``through_query``
-        says ``lens`` ends at the query itself (decode), which the rail then
-        keeps too, as the extend mask and ``window_read`` do."""
+        ``through_query`` (decode) also keeps the query's own token."""
         rails = {}
         for name, window in self.window_lengths.items():
             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
@@ -1434,8 +1432,7 @@ class TritonAttnBackend(AttentionBackend):
         )
 
         # Each window rail's read buffer, window starts and write-target
-        # buffer (refilled at replay from out_cache_loc). A decode rail reads
-        # the window and the query's own token.
+        # buffer (refilled at replay from out_cache_loc); decode adds the query.
         self.cuda_graph_window_kv_indices = {
             name: (
                 torch.zeros(
@@ -2952,8 +2949,7 @@ class TritonMultiStepDraftBackend:
         self.window_rail = (
             self.sliding_window_size is not None and self.sliding_window_size > 0
         )
-        # A step's query attends the window before it and itself, as the
-        # target's decode rail and FlashInferMultiStepDraftBackend read it.
+        # The window plus the step's own token, as in target decode.
         self.window_tokens = self.sliding_window_size + 1 if self.window_rail else 0
         self.window_kv_indptr = (
             torch.zeros(

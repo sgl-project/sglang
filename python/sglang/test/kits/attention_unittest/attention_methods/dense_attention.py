@@ -35,10 +35,8 @@ DEFAULT_DEVICE = "cuda"
 DENSE_ATOL = 3e-2
 DENSE_RTOL = 3e-2
 
-# SWA window rule, for every backend and forward mode: a query attends the
-# `window` keys before it and its own, i.e. the keys at
-# `[query_pos - window, query_pos]`. Decode metadata keeps `window + 1` keys
-# (`min(seq_lens, window + 1)`), which the extend kernel's mask also allows.
+# SWA window rule, every backend and mode: a query attends keys
+# `[query_pos - window, query_pos]`, i.e. `window + 1` keys.
 
 
 @dataclass(frozen=True)

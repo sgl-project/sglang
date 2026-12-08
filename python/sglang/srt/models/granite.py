@@ -57,8 +57,7 @@ SWA_MODEL_TYPES = frozenset({"granite_swa", "granitemoe_swa"})
 
 
 def granite_sliding_layer_window_size(config: PretrainedConfig) -> Optional[int]:
-    """The window the sliding layers are built with: SGLang's window is exclusive,
-    HF's `sliding_window` inclusive."""
+    """HF's inclusive `sliding_window` as SGLang's exclusive window."""
     if config.model_type not in SWA_MODEL_TYPES:
         return None
     return config.sliding_window - 1

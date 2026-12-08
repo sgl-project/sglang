@@ -58,9 +58,7 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
             sliding_window_size=4,
         ),
     )
-    # Above-window decode reads window+1 keys: FlashInfer's decode metadata
-    # uses `clamp(seq_lens, max=window+1)`. See the SWA window rule in
-    # `attention_methods/dense_attention.py`.
+    # Above-window decode reads window+1 keys (`clamp(seq_lens, max=window+1)`).
     CUDA_GRAPH_CASES = (
         DenseAttentionCase(
             name="runner_cuda_graph_swa_decode_within_window",
