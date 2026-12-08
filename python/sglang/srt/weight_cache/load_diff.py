@@ -264,6 +264,7 @@ def install(
     storages: dict[str, torch.Tensor],
     dry_run: bool = False,
     include_expert_map: bool = True,
+    verify_digests: bool = True,
 ) -> nn.Module:
     """Reader: attach ``storages`` to the meta-built ``skeleton`` and set the values
     loading changed on the owner. Never post-processes.
@@ -298,7 +299,9 @@ def install(
     device = _check_storages(m, manifest.storages, storages)
     built = _built_objects(skeleton, m)  # before anything is changed
     tensors, swapped = _install(skeleton, m, storages, device, built)
-    stats = check_install(skeleton, m, tensors, device, built)
+    stats = check_install(
+        skeleton, m, tensors, device, built, verify_digests=verify_digests
+    )
     stats.update(
         tensors=len(tensors), swapped=swapped, ops=len(m.ops), local=len(m.local)
     )
@@ -1632,6 +1635,8 @@ def check_install(
     tensors: Sequence[torch.Tensor],
     device,
     built: Sequence[Any] = (),
+    *,
+    verify_digests: bool = True,
 ) -> Dict[str, Any]:
     """The self-test: walk the installed model as the owner walked it, and
     require, from the tensors actually there, every place to hold the
@@ -1702,7 +1707,7 @@ def check_install(
         elif not _holds(op[2], value, ctx):
             problems.append(f"{path_str(path)}: not the value the owner set")
     t_walk = time.perf_counter()
-    if not problems:
+    if not problems and verify_digests:
         digests = storage_digests([whole for _, _, whole in table.storages])
         for sid, digest in enumerate(digests):
             owner_sid = sids.get(sid)

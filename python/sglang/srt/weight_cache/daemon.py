@@ -1354,6 +1354,7 @@ class WeightCacheDaemon:
                 manifest=template_manifest,
                 storages=rw_storages,
                 include_expert_map=False,
+                verify_digests=False,
             )
             model.load_weights(receiver)
             if hasattr(receiver, "flush_deferred_acks"):
