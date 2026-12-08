@@ -1,6 +1,7 @@
 """Observer registration must establish full-logit fallback before graph capture."""
 
 import sys
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -19,6 +20,21 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+@pytest.fixture(autouse=True)
+def startup_env():
+    with ExitStack() as stack:
+        for flag in (
+            envs.SGLANG_SANITIZE_NAN_LOGITS,
+            envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
+            envs.SGLANG_ENABLE_ASYNC_ASSERT,
+            envs.SGLANG_TRACE_LOGITS_E2E,
+            envs.SGLANG_TRACE_LOGITS_E2E_SYNC,
+        ):
+            stack.enter_context(flag.override(False))
+        stack.enter_context(envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(True))
+        yield
+
+
 def _runner(monkeypatch, capable=True):
     class Model(torch.nn.Module):
         supports_deferred_decode_logits = capable
@@ -32,6 +48,7 @@ def _runner(monkeypatch, capable=True):
     sampler = Sampler.__new__(Sampler)
     torch.nn.Module.__init__(sampler)
     runner = ModelRunner.__new__(ModelRunner)
+    runner.init_sharded_greedy_configuration()
     runner.model = model
     runner.model_config = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["GptOssForCausalLM"])
@@ -50,15 +67,6 @@ def _runner(monkeypatch, capable=True):
         lambda: SimpleNamespace(dllm=SimpleNamespace(dllm_algorithm=None)),
     )
     monkeypatch.setattr(Sampler, "supports_torch_greedy_argmax", lambda _: True)
-    for flag in (
-        envs.SGLANG_SANITIZE_NAN_LOGITS,
-        envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
-        envs.SGLANG_ENABLE_ASYNC_ASSERT,
-        envs.SGLANG_TRACE_LOGITS_E2E,
-        envs.SGLANG_TRACE_LOGITS_E2E_SYNC,
-    ):
-        monkeypatch.setenv(flag.name, "0")
-    monkeypatch.setenv("SGLANG_ENABLE_SHARDED_GREEDY_DECODE", "1")
     return runner, processor
 
 
@@ -137,7 +145,11 @@ def test_startup_veto_disables_actual_processor_and_pipeline(monkeypatch, veto):
             sparse_attention_config={"training_stage": "dash"},
         )
     else:
-        monkeypatch.setenv(veto, "1")
+        with getattr(envs, veto).override(True):
+            runner.freeze_sharded_greedy_configuration()
+        assert not processor.defer_decode_gather
+        assert not runner.sampling_pipeline.sharded_greedy_allowed
+        return
     runner.freeze_sharded_greedy_configuration()
     assert not processor.defer_decode_gather
     assert not runner.sampling_pipeline.sharded_greedy_allowed
@@ -148,14 +160,14 @@ def test_flag_off_freezes_safely_without_replacing_pipeline(
     monkeypatch, missing_pipeline
 ):
     runner, processor = _runner(monkeypatch)
-    monkeypatch.setenv("SGLANG_ENABLE_SHARDED_GREEDY_DECODE", "0")
     pipeline = runner.sampling_pipeline
     if missing_pipeline:
-        del runner.sampling_pipeline
-    runner.freeze_sharded_greedy_configuration()
+        runner.sampling_pipeline = None
+    with envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(False):
+        runner.freeze_sharded_greedy_configuration()
     assert not processor.defer_decode_gather
     if missing_pipeline:
-        assert not hasattr(runner, "sampling_pipeline")
+        assert runner.sampling_pipeline is None
     else:
         assert runner.sampling_pipeline is pipeline
 

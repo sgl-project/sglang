@@ -227,6 +227,9 @@ from sglang.srt.model_executor.model_runner_components.ngram_embedding_manager i
 from sglang.srt.model_executor.model_runner_components.remote_instance_weight_transporter import (
     RemoteInstanceWeightTransporter,
 )
+from sglang.srt.model_executor.model_runner_components.sharded_greedy import (
+    ShardedGreedyConfiguration,
+)
 from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
     SpecAuxHiddenStateConfig,
     resolve_spec_aux_hidden_state_config,
@@ -370,6 +373,7 @@ def _in_model_scope(method):
 class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
+    sampling_pipeline: Optional[SamplingPipeline] = None
     watermark: Optional[WatermarkEngine] = None
     # Set by __init__; a runner is the target's unless built as a draft.
     is_draft_worker: bool = False
@@ -383,7 +387,9 @@ class ModelRunner:
 
     @sampling_observer.setter
     def sampling_observer(self, observer: Optional[SamplingObserver]) -> None:
-        self._check_sharded_observer_change(observer, self._sampling_observer)
+        self._sharded_greedy_configuration.check_observer_change(
+            observer=observer, previous=self._sampling_observer
+        )
         if observer is not None and not self.supports_sampling_observer():
             raise ValueError(
                 "sampling observers are not supported by the configured sampling path"
@@ -400,21 +406,14 @@ class ModelRunner:
 
     @forward_observer.setter
     def forward_observer(self, observer: Optional[ForwardObserver]) -> None:
-        self._check_sharded_observer_change(observer, self._forward_observer)
+        self._sharded_greedy_configuration.check_observer_change(
+            observer=observer, previous=self._forward_observer
+        )
         if observer is not None and not self.supports_forward_observer():
             raise ValueError(
                 "forward observers are not supported by the configured forward path"
             )
         self._forward_observer = observer
-
-    def _check_sharded_observer_change(self, observer, previous) -> None:
-        if (
-            getattr(self, "_sharded_greedy_configuration_frozen", False)
-            and observer is not previous
-        ):
-            raise ValueError(
-                "SGLANG_ENABLE_SHARDED_GREEDY_DECODE freezes observer registration before graph initialization; register the observer before startup or restart with the option disabled"
-            )
 
     def supports_forward_observer(self) -> bool:
         """Whether this runner's forward path publishes forward-observer output."""
@@ -504,6 +503,7 @@ class ModelRunner:
         # HiSparse owns target KV only. Draft KV keeps its logical GPU page
         # space and must not construct a second sparse coordinator.
         self.enable_hisparse = get_memory().enable_hisparse and not is_draft_worker
+        self.init_sharded_greedy_configuration()
         self._sampling_observer: Optional[SamplingObserver] = None
         self._forward_observer: Optional[ForwardObserver] = None
         self.sampling_prewarm_result = SamplingPrewarmResult()
@@ -785,55 +785,19 @@ class ModelRunner:
             sampler=self.sampler, watermark=self.watermark
         )
 
-    def freeze_sharded_greedy_configuration(self):
-        """Freeze plugin/observer configuration before deferral and graph capture."""
-        if getattr(self, "_sharded_greedy_initialized", False):
-            return
-        from sglang.srt.configs.model_config import is_unlimited_ocr_v2
-        from sglang.srt.layers.logits_processor import initialize_deferred_decode_logits
-        from sglang.srt.layers.sampler import Sampler
+    def init_sharded_greedy_configuration(self):
+        self._sharded_greedy_configuration = ShardedGreedyConfiguration()
 
-        pipeline = getattr(self, "sampling_pipeline", None)
-        local_allowed = (
-            envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.get()
-            and pipeline is not None
-            and type(pipeline.sampler) is Sampler
-            and pipeline.sampler.supports_torch_greedy_argmax()
-            and pipeline.watermark is None
-            and self.sampling_observer is None
-            and self.forward_observer is None
-            and self.uocr_greedy_graph is None
-            and not is_unlimited_ocr_v2(self.model_config.hf_config)
-            and not any(
-                flag.get()
-                for flag in (
-                    envs.SGLANG_SANITIZE_NAN_LOGITS,
-                    envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
-                    envs.SGLANG_ENABLE_ASYNC_ASSERT,
-                    envs.SGLANG_TRACE_LOGITS_E2E,
-                    envs.SGLANG_TRACE_LOGITS_E2E_SYNC,
-                )
-            )
+    def freeze_sharded_greedy_configuration(self):
+        self.sampling_pipeline = self._sharded_greedy_configuration.freeze(
+            model=self.model,
+            sampling_pipeline=self.sampling_pipeline,
+            sampling_observer=self.sampling_observer,
+            forward_observer=self.forward_observer,
+            uocr_greedy_graph=self.uocr_greedy_graph,
+            hf_config=self.model_config.hf_config,
+            tp_rank=get_parallel().tp_rank,
         )
-        allowed = initialize_deferred_decode_logits(
-            self.model, local_allowed=local_allowed
-        )
-        if pipeline is not None and pipeline.sharded_greedy_allowed != allowed:
-            self.sampling_pipeline = SamplingPipeline(
-                sampler=pipeline.sampler,
-                watermark=pipeline.watermark,
-                sharded_greedy_allowed=allowed,
-            )
-        self._sharded_greedy_configuration_frozen = allowed
-        self._sharded_greedy_initialized = True
-        if (
-            envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.get()
-            and not allowed
-            and get_parallel().tp_rank == 0
-        ):
-            logger.info(
-                "SGLANG_ENABLE_SHARDED_GREEDY_DECODE: full logits retained for this model/sampler/observer configuration"
-            )
 
     def init_kv_cache_configurator(
         self, draft_parallel_layout: DraftParallelLayout | None = None

@@ -29,6 +29,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGr
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=70, stage="base-a", runner_config="cpu")
 
@@ -87,7 +88,7 @@ def _case(full=None, *, allowed=True):
     )
 
 
-class TestDeferredConsumers(unittest.TestCase):
+class TestDeferredConsumers(CustomTestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -566,7 +567,7 @@ def _suppression_worker(rank, world, rendezvous):
         dist.destroy_process_group()
 
 
-class TestProducingModelCapability(unittest.TestCase):
+class TestProducingModelCapability(CustomTestCase):
     def test_subclasses_and_wrappers_keep_full_output_contract(self):
         class Capable(torch.nn.Module):
             supports_deferred_decode_logits = True
@@ -601,7 +602,7 @@ class TestProducingModelCapability(unittest.TestCase):
             )
 
 
-class TestDistributedConsumers(unittest.TestCase):
+class TestDistributedConsumers(CustomTestCase):
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "CPU Gloo required"
     )
