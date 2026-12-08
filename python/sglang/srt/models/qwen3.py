@@ -63,7 +63,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
-    is_hip,
     is_npu,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -72,7 +71,6 @@ Qwen3Config = None
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _is_gfx95 = is_gfx95_supported()
 _use_aiter = use_aiter()
