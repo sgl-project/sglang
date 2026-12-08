@@ -184,6 +184,18 @@ from sglang.srt.utils import get_bool_env_var
 
 logger = logging.getLogger(__name__)
 
+
+@functools.lru_cache(maxsize=1)
+def _log_inactive_fp8_prefill_q_once() -> None:
+    """One startup explanation per server, including multiple backend instances."""
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        logger.info(
+            "SGLANG_ENABLE_AITER_FP8_PREFILL_Q is inactive for this configuration: "
+            "requires generic non-MLA unified extend with FP8 KV and a 4D cache; "
+            "Muse models retain their existing Q policy, including generic fallbacks."
+        )
+
+
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
 
@@ -1077,11 +1089,8 @@ class AiterAttnBackend(AttentionBackend):
             and envs.SGLANG_ROCM_MUSE_SYNC_FREE_VERIFY.get()
         ):
             self.needs_cpu_seq_lens = False
-        # Preserve Muse's existing dynamic Q policy and generic fallbacks.
-        self._fp8_prefill_q_enabled = (
-            envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.get()
-            and getattr(model_runner.model_config.hf_config, "model_type", None)
-            not in ("muse_spark", "muse_spark_text")
+        self._configure_fp8_prefill_q(
+            getattr(model_runner.model_config.hf_config, "model_type", None)
         )
         self.muse_extend_fp8_q = (
             self.use_muse_attention_paths and envs.SGLANG_ROCM_MUSE_EXTEND_FP8_Q.get()
@@ -1356,6 +1365,20 @@ class AiterAttnBackend(AttentionBackend):
         if self.kv_cache_dtype != fp8_dtype:
             return "auto"
         return "fp8_e4m3"
+
+    def _configure_fp8_prefill_q(self, model_type: Optional[str]) -> None:
+        """Read the startup option; preserve Muse policy on generic fallbacks too."""
+        requested = envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.get()
+        self._fp8_prefill_q_enabled = (
+            requested
+            and model_type not in ("muse_spark", "muse_spark_text")
+            and not self.use_mla
+            and not self.kv_cache_is_vectorized_5d
+            and self.use_triton_unified_attention
+            and self.kv_cache_dtype == fp8_dtype
+        )
+        if requested and not self._fp8_prefill_q_enabled:
+            _log_inactive_fp8_prefill_q_once()
 
     def _quantize_q_fp8(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize ``q`` to fp8 with the static q scale.
