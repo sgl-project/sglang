@@ -9,16 +9,12 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-<<<<<<< HEAD
-from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
-=======
 from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_MXFP4,
     QUANT_MODE_MXFP8,
     QUANT_MODE_TOKEN_FP8,
 )
-from sglang.srt.utils import is_npu
->>>>>>> c9c77d005f (Implemented indexer MXFP4 quantization for DSA)
+from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
