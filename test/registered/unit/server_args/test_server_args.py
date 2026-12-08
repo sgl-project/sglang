@@ -626,16 +626,42 @@ class TestPrepareServerArgs(CustomTestCase):
                     **generic_offload,
                 ).resolve_once()
 
-    def test_weight_cache_daemon_allows_static_eplb(self):
+    def test_weight_cache_allows_a_static_expert_layout(self):
         args = ServerArgs(
             model_path="dummy",
             weight_cache_mode="daemon",
-            enable_eplb=True,
+            ep_num_redundant_experts=2,
         )
 
         # This validation runs before model construction and should allow the
-        # daemon to build the same static EPLB layout as the engine.
+        # daemon to build the same static expert layout as the engine.
         handle_load_format(args)
+
+    def test_weight_cache_refuses_eplb(self):
+        for mode in ("daemon", "client"):
+            args = ServerArgs(
+                model_path="dummy",
+                weight_cache_mode=mode,
+                enable_eplb=True,
+            )
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "--enable-eplb"),
+            ):
+                handle_load_format(args)
+
+    def test_weight_cache_refuses_elastic_ep(self):
+        for mode in ("daemon", "client"):
+            args = ServerArgs(
+                model_path="dummy",
+                weight_cache_mode=mode,
+                elastic_ep_backend="mooncake",
+            )
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "elastic EP"),
+            ):
+                handle_load_format(args)
 
     def test_eplb_recorder_mode_compatibility(self):
         def make_args(mode):
@@ -6453,6 +6479,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
             "--checkpoint-engine-wait-weights-before-ready"
         ],
         "delete_ckpt_after_loading": ["--delete-ckpt-after-loading"],
+        "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
     }
