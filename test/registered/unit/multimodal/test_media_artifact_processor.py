@@ -439,6 +439,51 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertEqual(decoded, [b"shared"])
         self.assertEqual([first[0].feature, second[0].feature], [b"shared"] * 2)
 
+    def test_failed_request_keeps_a_running_decode_claimed(self):
+        """When one input fails, another input still decoding stays claimed until
+        its worker finishes, so a later request does not decode it again."""
+        processor = _Processor()
+        slow_started = threading.Event()
+        release = threading.Event()
+        decode = processor.decode_media_snapshot
+        decoded = []
+
+        def failing_or_slow_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            if snapshot.data == b"bad":
+                slow_started.wait(timeout=10)
+                raise ValueError("bad image")
+            slow_started.set()
+            release.wait(timeout=10)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = failing_or_slow_decode
+
+        async def scenario():
+            with self.assertRaisesRegex(ValueError, "bad image"):
+                await processor.prepare_media_artifacts([b"bad", b"slow"])
+            claim = processor.mm_preprocess_cache.lookup_or_claim_many
+            looked_up = asyncio.Event()
+
+            def claim_and_report(*args, **kwargs):
+                results = claim(*args, **kwargs)
+                looked_up.set()
+                return results
+
+            processor.mm_preprocess_cache.lookup_or_claim_many = claim_and_report
+            second = asyncio.ensure_future(processor.prepare_media_artifacts([b"slow"]))
+            await asyncio.wait_for(looked_up.wait(), timeout=10)
+            release.set()
+            await asyncio.gather(second, return_exceptions=True)
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            release.set()
+            processor.close()
+
+        self.assertEqual(sorted(decoded), [b"bad", b"slow"])
+
     def test_repeated_cold_input_is_decoded_once(self):
         """Repeats of one uncached input in a request share a single decode."""
         processor = _Processor()

@@ -24,7 +24,9 @@ media, a prompt-specific ``MultimodalDataItem``, or a ViT embedding-cache entry.
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
@@ -555,6 +557,7 @@ class MediaArtifactCacheMixin:
         possibly smaller ``artifact.cache_value()`` is retained in the bounded
         CPU cache. The two values differ when a CUDA feature must not be cached.
         """
+        decodes: list[Future] = []
         try:
             # 1. decode (load media) each unique miss, all at once
             missed_snapshots = []
@@ -616,7 +619,25 @@ class MediaArtifactCacheMixin:
                 )
                 resolved_by_key[missed.key] = artifact
         except BaseException as error:
-            for missed in misses_to_compute:
-                if not missed.future.done():
-                    self.mm_preprocess_cache.fail_miss(missed, error)
+            self._fail_unfinished_misses(misses_to_compute, decodes, error)
             raise
+
+    def _fail_unfinished_misses(
+        self,
+        misses: Sequence[CacheMiss[str, MediaArtifact]],
+        decodes: Sequence[Future],
+        error: BaseException,
+    ) -> None:
+        # A queued decode is dropped. A running one keeps its key claimed until
+        # its worker finishes, so no other request decodes that input meanwhile.
+        for missed, decode in itertools.zip_longest(misses, decodes):
+            if missed.future.done():
+                continue
+            if decode is None or decode.cancel() or decode.done():
+                self.mm_preprocess_cache.fail_miss(missed, error)
+            else:
+                decode.add_done_callback(
+                    lambda _, missed=missed: self.mm_preprocess_cache.fail_miss(
+                        missed, error
+                    )
+                )
