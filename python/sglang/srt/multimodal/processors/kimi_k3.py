@@ -32,7 +32,6 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
     KimiK3DeferredPreprocessing,
     composite_transparent_bg,
     k3_source_hwc,
-    resizes_on_host,
     to_chw_uint8,
 )
 from sglang.srt.multimodal.media_artifacts import (
@@ -582,8 +581,6 @@ class KimiK3ImageProcessor(
 
         raw_bytes = 0
         processed_bytes = 0
-        # Eager pixel values travel in the transport dtype (`_cast_pixel_values`).
-        itemsize = (self._pixel_values_dtype or torch.float32).itemsize
         config = self._processor.preprocess_config
         patch_size = config.patch_size
         for image in images:
@@ -608,13 +605,10 @@ class KimiK3ImageProcessor(
                     and ("A" in image.getbands() or "transparency" in image.info)
                     else 3
                 )
-                if resizes_on_host(image):
-                    width = resize_config["new_width"]
-                    height = resize_config["new_height"]
             raw_bytes += channels * width * height
             padded_width = resize_config["new_width"] + resize_config["pad_width"]
             padded_height = resize_config["new_height"] + resize_config["pad_height"]
-            processed_bytes += 3 * padded_width * padded_height * itemsize
+            processed_bytes += 3 * padded_width * padded_height * torch.float32.itemsize
 
         return raw_bytes <= processed_bytes
 

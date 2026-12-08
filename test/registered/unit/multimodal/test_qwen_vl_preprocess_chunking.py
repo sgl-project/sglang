@@ -271,42 +271,24 @@ class TestPixelValuesTransportDtype(CustomTestCase):
         )
         return proc
 
-    def test_kimi_defers_by_the_size_it_would_send(self):
-        """Kimi-K3 sends the raw image only when it is no larger than the pixel
-        values it would send instead, which the cast halves."""
+    def test_kimi_deferral_ignores_the_transport_dtype(self):
+        """Which images Kimi-K3 defers to the scheduler stays as before the
+        cast: the cutoff counts fp32 pixel values whatever dtype they travel in."""
         proc = self._kimi_processor()
-        # Resized to 296x296 and padded to 308x308: the raw image is smaller
-        # than its fp32 pixel values and larger than its bf16 ones.
-        image = Image.new("RGB", (560, 560))
-        with patch.object(kimi_k3, "is_cuda", return_value=True):
-            for dtype, defer in ((None, True), (torch.bfloat16, False)):
-                proc._pixel_values_dtype = dtype
-                with self.subTest(dtype=dtype):
-                    self.assertIs(proc._should_defer_gpu_preprocessing([image]), defer)
-
-    def test_kimi_cutoff_counts_the_image_it_would_stage(self):
-        """Palette, 1-bit, CMYK and transparency-keyed images are resized on the
-        host before they are sent raw, so the cutoff counts the resized image."""
-        proc = self._kimi_processor()
-        proc._pixel_values_dtype = torch.bfloat16
-        resize_config = kimi_k3.navit_resize_config(560, 560, 14, 2, 450, 512, None)
-        pixel_value_bytes = 3 * 308 * 308 * torch.bfloat16.itemsize
+        # Both resize to 296x296 and pad to 308x308, 1.1 MB of fp32 pixel values.
+        # The RGB image's raw 0.9 MB is smaller, the palette image's 12 MB larger.
         images = {
-            mode: Image.new(mode, (560, 560))
-            for mode in ("RGB", "RGBA", "L", "LA", "P", "1", "CMYK")
+            "RGB": Image.new("RGB", (560, 560)),
+            "P": Image.new("P", (2000, 2000)),
         }
-        for mode in ("P", "L"):
-            keyed = Image.new(mode, (560, 560))
-            keyed.info["transparency"] = 0
-            images[f"{mode} with a transparency key"] = keyed
         with patch.object(kimi_k3, "is_cuda", return_value=True):
-            for name, image in images.items():
-                staged_bytes = kimi_k3.to_chw_uint8(image, resize_config).numel()
-                with self.subTest(name):
-                    self.assertIs(
-                        proc._should_defer_gpu_preprocessing([image]),
-                        staged_bytes <= pixel_value_bytes,
-                    )
+            for dtype in (None, torch.bfloat16, torch.float16):
+                proc._pixel_values_dtype = dtype
+                for mode, image in images.items():
+                    with self.subTest(dtype=dtype, mode=mode):
+                        self.assertIs(
+                            proc._should_defer_gpu_preprocessing([image]), mode == "RGB"
+                        )
 
     def test_fp16_transport_needs_no_device_probe(self):
         with patch.object(base_processor, "is_cuda", side_effect=AssertionError):
