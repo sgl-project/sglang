@@ -114,20 +114,16 @@ def _decode_window_rows(
     max_new_tokens: int,
     shares_prefixes: bool,
 ) -> int:
-    """The most window rows a decode keeps, in whole pages: its own rows
-    behind the retirement cursor and, with ``shares_prefixes``, what the tree
-    locks of the prompt rows this request writes.
+    """The most window rows a decode keeps, in whole pages: its own rows past
+    the retirement cursor and, with ``shares_prefixes``, the prompt rows this
+    request wrote that the tree keeps locked.
 
-    Decode retires (`ScheduleBatch.maybe_evict_swa`, `retire_window_rows`)
-    once the frontier is ``retention`` rows past the cursor plus the window,
-    to a page floor a kept length behind the frontier. The frontier is the
-    processed length less one, and the allocation leads the processed length
-    by at most the decode-ahead (``ahead``: the step whose result the overlap
-    scheduler has not processed yet, or a speculative step's double buffer),
-    so it leads the frontier by ``ahead + 1`` rows. Between retirements the
-    rows past a page-aligned cursor thus reach the page ceiling of the window
-    and retention less one, plus that lead; when a retirement frees no whole
-    page, the cursor stays until the frontier is a page past the kept length.
+    Decode retires (`ScheduleBatch.maybe_evict_swa`) once the frontier is
+    ``retention`` rows past the cursor plus the window, to a page floor a kept
+    length behind the frontier. The allocation leads the frontier (the
+    processed length less one) by ``ahead + 1`` rows, and a retirement that
+    frees no whole page leaves the cursor until the frontier is a page past the
+    kept length.
     """
     own = _decode_rows_past_the_cursor(
         window,
@@ -145,10 +141,9 @@ def _decode_window_rows(
         own,
         ceil_align(prompt_end % page_size + max_new_tokens - 1 + ahead, page_size),
     )
-    # The tree keeps the request's last insert locked (released past the
-    # window only with SGLANG_OPT_RELEASE_PREFILL_SWA): whole pages of the
-    # prompt rows this request wrote, at most two retained windows less a page
-    # (see `request_demand`). A cached prefix was pinned before admission.
+    # The tree keeps whole pages of the prompt rows this request wrote locked,
+    # at most two retained windows less a page (see `request_demand`); a cached
+    # prefix was pinned before admission.
     retained = retained_window_tokens(window, page_size)
     written = max(
         0, prompt_end // page_size * page_size - (prompt_end - new_prompt_rows)
@@ -371,8 +366,7 @@ def decode_estimate_tokens(max_new_tokens: int) -> int:
 
 
 class _RunningWindow(msgspec.Struct, frozen=True):
-    """One window's terms of a running request's bound that do not depend on
-    the request (`RunningWindowPricing`)."""
+    """One window's request-independent terms of `RunningWindowPricing`."""
 
     name: str
     # The retained window; None or 0 when the sub-pool retires no row.
@@ -390,12 +384,9 @@ class _RunningWindow(msgspec.Struct, frozen=True):
 
 class RunningWindowPricing(msgspec.Struct, frozen=True):
     """`request_demand`'s window bound for a running request
-    (`DemandPurpose.RUNNING`: no prompt left, nothing cached, no host hit),
-    with every term that depends only on the pool computed once
-    (`running_window_pricing`). Per request only its decode estimate and the
-    rows it holds remain, so pricing every running request on every admission
-    pass costs a few integer operations each. Equal to `request_demand`'s
-    window tokens for the same inputs, operation for operation."""
+    (`DemandPurpose.RUNNING`), with the terms that depend only on the pool
+    computed once, as every admission pass prices every running request. Must
+    equal `request_demand`'s window tokens for the same inputs."""
 
     page_size: int
     decode_retire_lag: int

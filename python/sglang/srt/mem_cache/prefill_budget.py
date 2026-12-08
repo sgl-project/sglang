@@ -1233,10 +1233,6 @@ class ChainPrefillBudget(PrefillBudget):
         this pass's forward rows are unchanged."""
         if not self.windows:
             return
-        # Every admission pass prices every running request, so this takes the
-        # window bound's request-independent terms once per pool geometry; it
-        # equals `request_demand(..., purpose=DemandPurpose.RUNNING)`'s window
-        # tokens for the same inputs.
         pricing = self.running_window_pricing()
         clip = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
         # With mixed chunked prefill, `__init__` already counts the row this
