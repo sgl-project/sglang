@@ -281,6 +281,39 @@ class SRTPlatform(DeviceMixin):
         """
         return None
 
+    def get_speculative_target_only_sampling_fn(self) -> Optional[Callable[..., None]]:
+        """Return an EAGLE target-only sampler, or None if unavailable.
+
+        Consulted only when the in-tree target-only kernel is absent. The
+        implementation receives the in-tree keyword arguments, including the
+        kernel's ``retrive_*`` spelling, but ``draft_probs`` is None. It must
+        own any scratch it needs and fill the prediction and acceptance outputs
+        in place. Rejection sampling does not use this getter.
+        """
+        return None
+
+    def get_eagle_verify_top_k_renorm_fn(
+        self,
+    ) -> Optional[Callable[..., torch.Tensor]]:
+        """Return a top-k renormalization function for EAGLE verify, or None.
+
+        Consulted only when the in-tree function is absent. It receives
+        probabilities and per-row top-k cutoffs as positional arguments and
+        returns a tensor with the in-tree function's shape and semantics.
+        """
+        return None
+
+    def get_eagle_verify_top_p_renorm_fn(
+        self,
+    ) -> Optional[Callable[..., torch.Tensor]]:
+        """Return a top-p renormalization function for EAGLE verify, or None.
+
+        Consulted only when the in-tree function is absent. It receives
+        probabilities and per-row top-p cutoffs as positional arguments and
+        returns a tensor with the in-tree function's shape and semantics.
+        """
+        return None
+
     def get_quantization_config(
         self, quantization: str
     ) -> Optional[Type[QuantizationConfig]]:
