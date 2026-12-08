@@ -659,7 +659,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         finished_reason = req.finished_reason
         self._abort_group(group)
         if finished_reason is not None:
-            req.finished_reason = finished_reason
+            req.finish_outside_step(finished_reason)
 
     def _free_member_rows(self, group: BeamGroup) -> None:
         # Staged orphans are unreachable from every row, so the group-wide

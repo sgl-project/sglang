@@ -227,6 +227,8 @@ class TestMMEmbeddingValidationGate(CustomTestCase):
     def _make_chunked_req(self):
         req = Mock(owner_list=None, pp_linker_verdict_pending=False)
         req.rid = "chunk-owner"
+        req.bidir_prefix_len = -1
+        req.input_embeds = None
         req.mm_embedding_validation_count = 1
         req.prefix_len = 0
         req.extend_end = 8

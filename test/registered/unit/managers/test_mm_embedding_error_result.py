@@ -70,6 +70,9 @@ class _PrefillScheduler(SimpleNamespace):
 
 def _make_beam_failure():
     req = Mock(owner_list=None, exit_via=None)
+    req.request_finish = MethodType(Req.request_finish, req)
+    req.clear_requested_finish = MethodType(Req.clear_requested_finish, req)
+    req.finish_outside_step = MethodType(Req.finish_outside_step, req)
     req.finished_reason = None
     req.finished.side_effect = lambda: req.finished_reason is not None
     req.to_finish = FINISH_ABORT("mm failure", HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -213,6 +216,7 @@ def test_scheduler_marks_failed_request_before_deferred_drain():
         disaggregation_mode=DisaggregationMode.NULL,
     )
 
+    req.request_finish = MethodType(Req.request_finish, req)
     Scheduler.defer_mm_embedding_abort(scheduler, req, 6, 2)
 
     assert req.skip_radix_cache_insert
@@ -261,6 +265,7 @@ def test_short_mm_embedding_failure_cannot_enter_unfinished_radix_or_hicache():
     )
     tree_cache = Mock()
 
+    req.request_finish = MethodType(Req.request_finish, req)
     Scheduler.defer_mm_embedding_abort(scheduler, req, 6, 2)
     checkpoint_kv_cache(req, tree_cache)
 
@@ -293,6 +298,7 @@ def test_failed_validation_while_parked_restores_pool_without_kv_send():
         send_kv=Mock(),
     )
     move([req], scheduler.chunked_reqs)
+    req.request_finish = MethodType(Req.request_finish, req)
     Scheduler.defer_mm_embedding_abort(scheduler, req, 6, 2)
 
     def free_once(*_args, **_kwargs):

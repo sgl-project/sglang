@@ -4832,17 +4832,19 @@ class Scheduler(
             return
         req.mm_embedding_abort_pending = True
         if not req.finished() and req.to_finish is None:
-            req.to_finish = FINISH_ABORT(
-                message=(
-                    "Invalid multimodal embedding: "
-                    + (
-                        "encoder returned an invalid per-item embedding shape or count. "
-                        if actual_tokens < 0
-                        else f"expected {expected_tokens} tokens, got {actual_tokens}. "
-                    )
-                    + "This is an internal error."
-                ),
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            req.request_finish(
+                FINISH_ABORT(
+                    message=(
+                        "Invalid multimodal embedding: "
+                        + (
+                            "encoder returned an invalid per-item embedding shape or count. "
+                            if actual_tokens < 0
+                            else f"expected {expected_tokens} tokens, got {actual_tokens}. "
+                        )
+                        + "This is an internal error."
+                    ),
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
             )
         req.hidden_states_tensor = None
         req.output_dsa_topk_indices = None

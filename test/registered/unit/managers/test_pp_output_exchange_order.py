@@ -136,6 +136,7 @@ class TestPPOutputSkipWhileCapturingRoutedExperts(CustomTestCase):
         """The output message carries a chunk's routed experts to the first
         stage; skipping it returns zeros for that chunk's tokens."""
         middle_chunk = SimpleNamespace(
+            mm_embedding_validation_indices=lambda: [],
             forward_mode=ForwardMode.EXTEND,
             reqs=[object()],
             pp_linker_load=False,

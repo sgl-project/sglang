@@ -15,6 +15,7 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -35,6 +36,7 @@ def _batch():
 
 @pytest.mark.parametrize("no_copy", [False, True])
 @pytest.mark.parametrize("pdmux", [False, True])
+@published_topology(tp_size=1)
 def test_eager_private_batch_returns_mm_errors_to_worker(no_copy, pdmux):
     batch = _batch()
     errors = [(0, 576, 575)]
@@ -91,6 +93,7 @@ def test_captured_body_eager_wrapper_returns_mm_errors_to_worker(full_graph):
 
     runner = SimpleNamespace(
         _is_full_backend=full_graph,
+        _use_draft_input_embeds=False,
         _input_embeds_arg_idx=None,
         layer_model=SimpleNamespace(forward=original_forward),
         model_runner=SimpleNamespace(model=SimpleNamespace(forward=forward)),

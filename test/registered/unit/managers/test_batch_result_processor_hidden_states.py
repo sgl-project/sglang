@@ -193,6 +193,7 @@ class _PrefillReq(FakeReq):
         self.to_finish = None
         self.mm_embedding_abort_pending = False
         self.mm_embedding_validation_count = 0
+        self.inflight_steps = 1
         self.kv = ReqKvInfo(req_pool_idx=0)
         self.multimodal_inputs = None
         self.session = None
@@ -235,18 +236,14 @@ class _DecodeReq(FakeReq):
 
 class TestPrefillHiddenStateOffsets(CustomTestCase):
     def test_failed_row_advances_logprob_cursor_for_following_request(self):
-        failed = _PrefillReq(
-            rid="failed", inflight_middle_chunks=0, return_hidden_states=False
-        )
+        failed = _PrefillReq(rid="failed", return_hidden_states=False)
         failed.mm_embedding_abort_pending = True
         failed.mm_embedding_validation_count = 1
         failed.to_finish = FINISH_ABORT(
             "bad embedding", HTTPStatus.INTERNAL_SERVER_ERROR
         )
         failed.return_logprob = True
-        good = _PrefillReq(
-            rid="good", inflight_middle_chunks=0, return_hidden_states=False
-        )
+        good = _PrefillReq(rid="good", return_hidden_states=False)
         good.return_logprob = True
         batch = SimpleNamespace(
             reqs=[failed, good],
@@ -268,6 +265,7 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
             next_token_ids=torch.tensor([0, 1]),
             extend_input_len_per_req=[2, 2],
             extend_logprob_start_len_per_req=[0, 0],
+            kv_weight_version_record=None,
             mm_embedding_errors=torch.tensor([[1, 1, 2, 1], [0, 0, 0, 0]]),
             grammar_advanced=False,
             can_run_cuda_graph=False,
@@ -302,17 +300,13 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
         self.assertEqual(add_call.args[2], 2)
 
     def test_failed_row_advances_hidden_cursor_without_storing_hidden_state(self):
-        failed = _PrefillReq(
-            rid="failed", inflight_middle_chunks=0, return_hidden_states=True
-        )
+        failed = _PrefillReq(rid="failed", return_hidden_states=True)
         failed.mm_embedding_abort_pending = True
         failed.mm_embedding_validation_count = 1
         failed.to_finish = FINISH_ABORT(
             "bad embedding", HTTPStatus.INTERNAL_SERVER_ERROR
         )
-        good = _PrefillReq(
-            rid="good", inflight_middle_chunks=0, return_hidden_states="last"
-        )
+        good = _PrefillReq(rid="good", return_hidden_states="last")
         batch = SimpleNamespace(
             reqs=[failed, good],
             decoding_reqs=[],
@@ -335,6 +329,7 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
             next_token_ids=torch.tensor([0, 1]),
             extend_input_len_per_req=[2, 2],
             extend_logprob_start_len_per_req=None,
+            kv_weight_version_record=None,
             mm_embedding_errors=torch.tensor([[1, 1, 2, 1], [0, 0, 0, 0]]),
             grammar_advanced=False,
             can_run_cuda_graph=False,

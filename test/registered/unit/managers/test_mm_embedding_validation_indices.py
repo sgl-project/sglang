@@ -160,7 +160,7 @@ def test_extend_modes_validate_only_overlapping_multimodal_rows(forward_mode):
 
 
 @pytest.mark.parametrize("forward_mode", [ForwardMode.EXTEND, ForwardMode.MIXED])
-def test_llava_model_owned_offsets_do_not_enter_item_validation(forward_mode):
+def test_llava_padded_image_span_enters_item_validation(forward_mode):
     item = MultimodalDataItem(
         modality=Modality.IMAGE,
         model_specific_data={
@@ -176,22 +176,32 @@ def test_llava_model_owned_offsets_do_not_enter_item_validation(forward_mode):
     model.patch_size = 2
     model.image_feature_len = 4
 
-    # use the real padding path: LLaVA fills request-level spans, not item.offsets
     padded_ids = model.pad_input_ids(array("q", [1, -200, 2]), mm_input)
     assert list(padded_ids) == [1, *([item.pad_value] * 4), 2]
     assert mm_input.image_offsets == [1]
     assert mm_input.image_pad_len == [4]
-    assert item.offsets is None
+    assert item.offsets == [(1, 4)]
 
     batch = _validation_batch(forward_mode, [mm_input], [0], [len(padded_ids)])
+    assert batch.mm_embedding_validation_indices() == [0]
+
+    after_image = _validation_batch(forward_mode, [mm_input], [5], [1])
+    assert after_image.mm_embedding_validation_indices() == []
+
+
+@pytest.mark.parametrize("forward_mode", [ForwardMode.EXTEND, ForwardMode.MIXED])
+def test_missing_offsets_do_not_hide_a_sibling_span(forward_mode):
+    mm_input = MultimodalInputs(
+        mm_items=[
+            MultimodalDataItem(modality=Modality.IMAGE, offsets=None),
+            MultimodalDataItem(modality=Modality.AUDIO, offsets=[]),
+        ]
+    )
+    batch = _validation_batch(forward_mode, [mm_input], [0], [6])
     assert batch.mm_embedding_validation_indices() == []
 
-    # missing or empty offsets must not hide another item's valid span
-    mm_input.mm_items.extend(
-        [
-            MultimodalDataItem(modality=Modality.AUDIO, offsets=[]),
-            MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 4)]),
-        ]
+    mm_input.mm_items.append(
+        MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 4)])
     )
     assert batch.mm_embedding_validation_indices() == [0]
 

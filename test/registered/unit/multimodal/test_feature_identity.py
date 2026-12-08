@@ -56,7 +56,7 @@ from sglang.srt.multimodal.transport.feature_transport import (
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -1131,6 +1131,7 @@ class TestFeatureIdentity(CustomTestCase):
         self.assertIsNone(cache.get([y]))
 
     def test_scheduler_same_batch_and_a_b_a(self):
+        self.enterContext(published_topology(tp_size=1))
         a, b = _item(torch.tensor([17.0])), _item(torch.tensor([23.0]))
         a.set_identity(b"samehead" + b"A" * 24)
         b.set_identity(b"samehead" + b"B" * 24)

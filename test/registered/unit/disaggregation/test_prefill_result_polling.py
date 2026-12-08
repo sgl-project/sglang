@@ -1019,6 +1019,7 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 pending_bootstrap=False,
                 early_send_prefix_end=None,
                 pp_linker_verdict_pending=False,
+                mm_embedding_validation_count=0,
             )
             batch = SimpleNamespace(
                 reqs=[req],
