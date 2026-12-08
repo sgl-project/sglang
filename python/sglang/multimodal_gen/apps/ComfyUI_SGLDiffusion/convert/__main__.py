@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 from .workflow import convert, dumps
 
@@ -27,11 +28,23 @@ def main(argv=None):
         sys.stdout.write(dumps(out) + "\n")
         sys.stderr.write(text)
         return
-    path = args.output or os.path.splitext(args.workflow)[0] + "_sgld.json"
-    report_path = os.path.splitext(path)[0] + ".md"
-    with open(path, "w", encoding="utf-8") as f:
+    path = Path(args.output or os.path.splitext(args.workflow)[0] + "_sgld.json")
+    report_path = Path(os.path.splitext(path)[0] + ".md")
+    resolved_report = report_path.resolve()
+    if path.suffix.lower() == ".md" or any(
+        resolved_report == workflow.resolve()
+        or (
+            report_path.exists()
+            and workflow.exists()
+            and report_path.samefile(workflow)
+        )
+        for workflow in (Path(args.workflow), path)
+    ):
+        ap.error("the report path must differ from the input and output workflow paths")
+
+    with path.open("w", encoding="utf-8") as f:
         f.write(dumps(out) + "\n")
-    with open(report_path, "w", encoding="utf-8") as f:
+    with report_path.open("w", encoding="utf-8") as f:
         f.write(text)
     sys.stdout.write(f"{text}\nwrote {path} and {report_path}\n")
 
