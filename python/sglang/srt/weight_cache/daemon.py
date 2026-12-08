@@ -1385,7 +1385,16 @@ class WeightCacheDaemon:
             target_tag=target_tag,
             op_id=op_id,
         )
-        if (
+        same_ckpt_path = (
+            not model_path
+            or os.path.realpath(model_path)
+            == os.path.realpath(getattr(base_model_config, "model_path", ""))
+        )
+        if not same_ckpt_path:
+            # Reloading an alternate checkpoint path must NOT expose checkpoint B
+            # under checkpoint A's original checkpoint_id for partial Tier 1 reuse!
+            self._composite_by_tag.pop(target_tag, None)
+        elif (
             reloaded_composite is not None
             and isinstance(res, dict)
             and isinstance(res.get("version"), str)
@@ -2739,6 +2748,7 @@ class WeightCacheDaemon:
 
         _HANDSHAKE_REQUIRED = (
             "lookup",
+            "lookup_composite",
             "fetch",
             "fetch_delta",
             "evict",
@@ -2829,10 +2839,12 @@ class WeightCacheDaemon:
                     ver_k, ckpt_k, role_k, comp_b, snap_b = entry
                     if ckpt_k != req_ckpt or role_k != req_role:
                         continue
-                    # Confirm the snapshot version is still live in registry.
+                    # Confirm the snapshot version is STILL the latest visible
+                    # version in registry (never serve stale pre-EPLB/pre-RL v0).
                     if (
                         self.registry is not None
                         and self.registry.transport(tag_k, ver_k) is not None
+                        and ver_k in self.registry.visible_versions().values()
                     ):
                         matched_entry = (tag_k, ver_k, comp_b, snap_b)
                         break

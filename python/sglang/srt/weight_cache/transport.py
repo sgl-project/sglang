@@ -1469,6 +1469,44 @@ def _on_host(tensor: torch.Tensor) -> bool:
     return tensor.device.type == "cpu"
 
 
+def _verify_raw_ro_storages(
+    manifest: SnapshotManifest, storages: Dict[str, torch.Tensor]
+) -> None:
+    """Validate byte layout and BLAKE3 content digests for read-only Tier 1
+    storages before any slice is copied into a target model."""
+    if set(storages) != set(manifest.storages):
+        raise RuntimeError(
+            "the owner's storages are not the manifest's: "
+            f"{sorted(storages)[:5]} vs {sorted(manifest.storages)[:5]}"
+        )
+    digested = []
+    for name, meta in manifest.storages.items():
+        tensor = storages[name]
+        if (
+            tensor.dtype != torch.uint8
+            or tensor.dim() != 1
+            or tensor.numel() != meta.nbytes
+            or (meta.nbytes > 1 and tensor.stride() != (1,))
+        ):
+            raise RuntimeError(f"storage {name}: not {meta.nbytes} bytes")
+        if meta.digest is not None:
+            digested.append((name, tensor, meta.digest))
+    if digested:
+        from .load_diff_format import storage_digests
+
+        algorithms = {want.partition(":")[0] for _, _, want in digested}
+        if algorithms != {"blake3"}:
+            raise RuntimeError(f"storage digests of unknown kind: {sorted(algorithms)}")
+        found = storage_digests([tensor for _, tensor, _ in digested])
+        wrong = [
+            name
+            for (name, _, want), got in zip(digested, found)
+            if want != f"blake3:{got.hex()}"
+        ]
+        if wrong:
+            raise RuntimeError(f"storages whose bytes are not the owner's: {wrong[:5]}")
+
+
 def _place_fetched(
     manifest: SnapshotManifest,
     imported: Dict[str, torch.Tensor],
@@ -1658,6 +1696,7 @@ class TorchIpcTransport(WeightTransport):
             out[name] = MultiprocessingSerializer.deserialize(handle)
         for name, raw_bytes in host.items():
             out[name] = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8)
+        _verify_raw_ro_storages(manifest, out)
         self._fetched = out
         return dict(out)
 
@@ -2030,6 +2069,7 @@ class VmmFdTransport(WeightTransport):
             }
             for name, raw_bytes in (host or {}).items():
                 out[name] = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8)
+            _verify_raw_ro_storages(manifest, out)
         except BaseException:
             if lease_fd is not None:
                 try:

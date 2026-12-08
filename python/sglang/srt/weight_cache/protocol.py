@@ -374,7 +374,14 @@ def discover_daemon_socket_paths() -> list[str]:
     import glob as glob_mod
     import stat as stat_mod
 
-    pattern = _format_daemon_path(envs.SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE, "*")
+    template = envs.SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE.get()
+    if "{device_uuid}" not in template:
+        raise ValueError(
+            f"{envs.SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE.name}={template!r} "
+            f"must contain '{{device_uuid}}'"
+        )
+    parts = template.split("{device_uuid}")
+    pattern = "*".join(glob_mod.escape(p) for p in parts)
     found: list[str] = []
     for path in sorted(glob_mod.glob(pattern)):
         try:

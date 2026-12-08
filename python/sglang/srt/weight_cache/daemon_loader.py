@@ -554,16 +554,27 @@ class CacheDaemonLoader(SnapshotLoader):
         from .protocol import discover_daemon_socket_paths
         from .snapshot_loader import SNAPSHOT_POLICY_DIGEST
 
+        candidate_socks: List[str] = list(discover_daemon_socket_paths())
+        try:
+            local_sock = self._socket_path(device_config)
+            if local_sock not in candidate_socks and os.path.exists(local_sock):
+                candidate_socks.append(local_sock)
+        except Exception:
+            pass
+
         sources: List[Tier1CompositeSource] = []
-        for sock_path in discover_daemon_socket_paths():
-            reply = self._ask(
-                sock_path,
-                {
-                    "type": "lookup_composite",
-                    "checkpoint_id": spec.checkpoint_id,
-                    "role": spec.role,
-                },
-            )
+        for sock_path in sorted(set(candidate_socks)):
+            try:
+                reply = self._ask(
+                    sock_path,
+                    {
+                        "type": "lookup_composite",
+                        "checkpoint_id": spec.checkpoint_id,
+                        "role": spec.role,
+                    },
+                )
+            except Exception:
+                continue
             if not isinstance(reply, dict) or reply.get("status") != "found":
                 continue
             served = reply.get("transport")
@@ -635,21 +646,21 @@ class CacheDaemonLoader(SnapshotLoader):
                 req["tier0_group_tag"] = self._spec.content_digest(include_rank=False)
         reply = self._ask(path, req)
         if reply is None:
-            # Before falling back to disk (or failing in daemon mode), check
-            # whether peer same-node daemons hold reusable Tier 1 components
-            # for this checkpoint (e.g. PP=1 daemon on GPU0 serving PP=2 on GPU1).
-            tier1 = self._discover_tier1_sources(
-                spec=self._spec, device_config=device_config
-            )
-            if tier1:
-                self._tier1_sources = tier1
-                return None
             if self.load_config.weight_cache_mode == "daemon":
                 raise RuntimeError(
                     f"[weight_cache] No weight cache daemon at {path}. In daemon "
                     f"mode this engine's daemon holds the weights on this GPU, so "
                     f"they are never loaded a second time from disk."
                 )
+            # In client mode, check whether peer same-node daemons hold reusable
+            # Tier 1 components for this checkpoint (e.g. PP=1 daemon on GPU0
+            # serving PP=2 on GPU1, or EP=2 daemons serving EP=4).
+            tier1 = self._discover_tier1_sources(
+                spec=self._spec, device_config=device_config
+            )
+            if tier1:
+                self._tier1_sources = tier1
+                return None
             logger.info("[weight_cache] No daemon at %s: loading from disk", path)
             return None
         status = reply.get("status")
@@ -811,14 +822,22 @@ class CacheDaemonLoader(SnapshotLoader):
                         "this engine cannot watch it. Keep it running while "
                         "engines map its weights."
                     )
-            logger.info(
-                "[weight_cache] Installed the daemon's snapshot (version=%s, "
-                "origin=%s, transport=%s), total=%.2fs",
-                self._served["version"][:12],
-                self.origin.value,
-                self._served["transport"],
-                time.perf_counter() - tic,
-            )
+            if "version" in self._served:
+                logger.info(
+                    "[weight_cache] Installed the daemon's snapshot (version=%s, "
+                    "origin=%s, transport=%s), total=%.2fs",
+                    self._served["version"][:12],
+                    self.origin.value,
+                    self._served["transport"],
+                    time.perf_counter() - tic,
+                )
+            else:
+                logger.info(
+                    "[weight_cache] Installed Tier 1 cross-parallel snapshot "
+                    "(origin=%s), total=%.2fs",
+                    self.origin.value,
+                    time.perf_counter() - tic,
+                )
         return model
 
     # -- reader runtime RL hot-swap & Sleep/Wake ------------------------------

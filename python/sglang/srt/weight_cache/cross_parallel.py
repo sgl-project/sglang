@@ -365,17 +365,22 @@ def _spec_packing_sig(spec: LoadSpec, packing_digest: str = "") -> str:
     )
 
 
-def _backbone_shard_sig(eff: EffectiveShardKey) -> str:
-    return json.dumps(
-        {
-            "q": eff.attn_q_shard,
-            "kv": eff.attn_kv_shard,
-            "mlp": eff.dense_mlp_shard,
-            "dcp": eff.dcp_size,
-            "dcp_rep_q": eff.dcp_replicate_q_proj,
-        },
-        sort_keys=True,
-    )
+_UNSET_TIED = object()
+
+
+def _backbone_shard_sig(
+    eff: EffectiveShardKey, *, full_tp: Optional[Tuple[int, int]] = None
+) -> str:
+    payload: Dict[str, Any] = {
+        "q": eff.attn_q_shard,
+        "kv": eff.attn_kv_shard,
+        "mlp": eff.dense_mlp_shard,
+        "dcp": eff.dcp_size,
+        "dcp_rep_q": eff.dcp_replicate_q_proj,
+    }
+    if full_tp is not None:
+        payload["full_tp"] = list(full_tp)
+    return json.dumps(payload, sort_keys=True)
 
 
 def _moe_tp_shard_sig(eff: EffectiveShardKey) -> str:
@@ -618,7 +623,12 @@ def export_composite_manifest(
             )
         )
 
-    bb_sig = _backbone_shard_sig(eff)
+    bb_full_tp = (
+        (spec.tp_size, spec.tp_rank)
+        if spec.moe_dense_tp_size is not None and not enable_dense_mlp_attn_tp
+        else None
+    )
+    bb_sig = _backbone_shard_sig(eff, full_tp=bb_full_tp)
     for glid, tlist in sorted(backbone_by_layer.items()):
         components.append(
             ComponentRecord(
@@ -846,6 +856,8 @@ def plan_composite_assembly(
 
     named_all = _iter_persistent_params_and_buffers(target_model)
 
+    embed_ptrs: set[int] = set()
+    target_lm_head_tied: Optional[str] = None
     for local_path, t in named_all:
         nbytes = t.numel() * t.element_size()
         if nbytes == 0:
@@ -881,8 +893,11 @@ def plan_composite_assembly(
             backbone_reqs.setdefault(glid, []).append(req)
         elif "embed_tokens" in gpath or gpath.startswith("embed"):
             embed_reqs.append(req)
+            embed_ptrs.add(t_st.data_ptr())
         else:
             lm_head_reqs.append(req)
+            if "lm_head" in gpath and t_st.data_ptr() in embed_ptrs:
+                target_lm_head_tied = "embed"
 
     hits: List[ComponentHit] = []
     misses: List[ComponentMiss] = []
@@ -892,9 +907,13 @@ def plan_composite_assembly(
     def _find_exact_covering_candidate(
         key: Tuple[str, Optional[int], Optional[int], str],
         required: List[Tuple[str, Tuple[int, ...], str, int]],
+        *,
+        require_tied_to: Any = _UNSET_TIED,
     ) -> Optional[Tuple[str, ComponentRecord]]:
         want_map = {gp: (sh, dt) for gp, sh, dt, _ in required}
         for src_id, rec in source_candidates.get(key, ()):
+            if require_tied_to is not _UNSET_TIED and rec.tied_to != require_tied_to:
+                continue
             have = rec.tensor_signature_map()
             if all(have.get(gp) == sig for gp, sig in want_map.items()):
                 return src_id, rec
@@ -905,12 +924,16 @@ def plan_composite_assembly(
         glid: Optional[int],
         sig: str,
         required: List[Tuple[str, Tuple[int, ...], str, int]],
+        *,
+        require_tied_to: Any = _UNSET_TIED,
     ) -> None:
         nonlocal hit_bytes, miss_bytes
         if not required:
             return
         total = sum(nb for _, _, _, nb in required)
-        found = _find_exact_covering_candidate((kind, glid, None, sig), required)
+        found = _find_exact_covering_candidate(
+            (kind, glid, None, sig), required, require_tied_to=require_tied_to
+        )
         if found is not None:
             src_id, rec = found
             hits.append(
@@ -936,9 +959,34 @@ def plan_composite_assembly(
             )
             miss_bytes += total
 
+    # Distinguish tied vs untied lm_head: when the target model exposes
+    # config.tie_word_embeddings OR holds both embed_tokens and lm_head on the
+    # same rank, require exact tied_to equality so a tied-head daemon never
+    # populates an untied target lm_head (while PP1 of a tied model still hits).
+    model_cfg = getattr(target_model, "config", None)
+    cfg_tied = getattr(model_cfg, "tie_word_embeddings", None)
+    if target_lm_head_tied is None and cfg_tied is True:
+        target_lm_head_tied = "embed"
+    lm_head_require_tied = (
+        target_lm_head_tied
+        if (embed_ptrs or cfg_tied is not None)
+        else _UNSET_TIED
+    )
+
     _match_whole("embed", None, _embed_shard_sig(eff), embed_reqs)
-    _match_whole("lm_head", None, _lm_head_shard_sig(eff), lm_head_reqs)
-    bb_sig = _backbone_shard_sig(eff)
+    _match_whole(
+        "lm_head",
+        None,
+        _lm_head_shard_sig(eff),
+        lm_head_reqs,
+        require_tied_to=lm_head_require_tied,
+    )
+    bb_full_tp = (
+        (target_spec.tp_size, target_spec.tp_rank)
+        if target_spec.moe_dense_tp_size is not None and not enable_dense_mlp_attn_tp
+        else None
+    )
+    bb_sig = _backbone_shard_sig(eff, full_tp=bb_full_tp)
     for glid, reqs in sorted(backbone_reqs.items()):
         _match_whole("layer_backbone", glid, bb_sig, reqs)
 

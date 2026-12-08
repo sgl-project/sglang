@@ -650,10 +650,13 @@ def pre_load_check(
             if manifest is None and isinstance(loader, SnapshotLoader)
             else None
         )
+        # Vote on (enabled, sorted unique snapshot versions) rather than
+        # per-node shard tags so multi-node PP reshards agree when each node
+        # holds its own shard tags of the exact same published snapshot version.
         tier1_sig = (
-            tuple(sorted((s.tag, s.version) for s in tier1_sources))
+            (True, tuple(sorted({s.version for s in tier1_sources})))
             if tier1_sources
-            else ()
+            else (False, ())
         )
         agree = msgspec.msgpack.encode(
             (
@@ -1335,12 +1338,19 @@ class SnapshotLoader(BaseModelLoader):
                     raw_loader._get_all_weights(model_config, target_model),
                     target_device,
                 )
-            return target_model.eval(), WeightsOrigin.RAW
+            # Keep WeightsOrigin.SNAPSHOT uniform across all ranks in the load
+            # group (this rank still owns private copies, never shared_ro).
+            return target_model.eval(), WeightsOrigin.SNAPSHOT
 
         sources_by_id = {s.socket_path: s for s in sources}
         needed_ids = sorted({h.source_id for h in plan.hits})
         opened_transports: list[WeightTransport] = []
         source_storages: dict[str, dict[str, torch.Tensor]] = {}
+        hit_param_paths: set[str] = set()
+        for hit in plan.hits:
+            for tdesc in hit.record.tensors:
+                hit_param_paths.add(tdesc.global_path)
+        full_disk_fallback_used = False
         try:
             for sid in needed_ids:
                 src = sources_by_id[sid]
@@ -1352,6 +1362,7 @@ class SnapshotLoader(BaseModelLoader):
                 return source_storages[source_id][storage_name]
 
             def _fill_tier3_misses(misses) -> None:
+                nonlocal full_disk_fallback_used
                 req_keys = expand_component_misses_to_ckpt_keys(
                     misses,
                     packed_modules_mapping=getattr(
@@ -1362,17 +1373,23 @@ class SnapshotLoader(BaseModelLoader):
                 sel_plan = None
                 if ckpt_dir and os.path.isdir(ckpt_dir):
                     try:
-                        sel_plan = plan_safetensors_selective_load(ckpt_dir, req_keys)
-                    except Exception:
+                        sel_plan = plan_safetensors_selective_load(
+                            checkpoint_dir=ckpt_dir,
+                            requested_keys=req_keys,
+                            component_misses=misses,
+                            strict=True,
+                        )
+                    except (FileNotFoundError, ValueError):
                         sel_plan = None
                 with set_default_torch_dtype(model_config.dtype):
-                    if sel_plan is not None and sel_plan.matched_keys:
+                    if sel_plan is not None and sel_plan.selected_keys:
                         DefaultModelLoader.load_weights_only(
                             target_model,
                             selective_safetensors_weight_iterator(sel_plan),
                             target_device,
                         )
                     else:
+                        full_disk_fallback_used = True
                         DefaultModelLoader.load_weights_only(
                             target_model,
                             raw_loader._get_all_weights(model_config, target_model),
@@ -1386,13 +1403,41 @@ class SnapshotLoader(BaseModelLoader):
                 tier3_misses_fn=_fill_tier3_misses,
                 run_post_load=False,
             )
-            with set_default_torch_dtype(model_config.dtype):
-                DefaultModelLoader.postprocess_weights(target_model, target_device)
+            # Only post-process modules that received fresh disk weights (Tier 3
+            # misses or full fallback); Tier 1 hits were ALREADY post-processed
+            # by the source daemon, avoiding double-permutation on AITER / C4!
+            if full_disk_fallback_used:
+                with set_default_torch_dtype(model_config.dtype):
+                    DefaultModelLoader.postprocess_weights(target_model, target_device)
+            elif plan.misses:
+                from sglang.srt.model_loader.loader import device_loading_context
+
+                missed_paths = set(plan.missed_param_paths)
+                with set_default_torch_dtype(model_config.dtype):
+                    for mod_name, mod in target_model.named_modules():
+                        qmethod = getattr(mod, "quant_method", None)
+                        if qmethod is None or not hasattr(
+                            qmethod, "process_weights_after_loading"
+                        ):
+                            continue
+                        prefix = f"{mod_name}." if mod_name else ""
+                        mod_params = [
+                            f"{prefix}{pn}" for pn, _ in mod.named_parameters(recurse=False)
+                        ]
+                        if any(
+                            p in missed_paths or p not in hit_param_paths
+                            for p in mod_params
+                        ):
+                            with device_loading_context(mod, target_device):
+                                qmethod.process_weights_after_loading(mod)
             if callable(getattr(target_model, "post_load_weights", None)):
                 target_model.post_load_weights()
-            if target_device.type == "cuda":
-                torch.cuda.synchronize(target_device)
         finally:
+            if target_device.type == "cuda":
+                try:
+                    torch.cuda.synchronize(target_device)
+                except Exception:
+                    pass
             source_storages.clear()
             for tr in opened_transports:
                 try:
