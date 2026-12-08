@@ -34,10 +34,12 @@ class _ThreadStartFails:
         pass
 
 
-@unittest.skipUnless(
-    torch.cuda.is_available() and torch.version.cuda is not None,
-    "staging runs on NVIDIA builds only",
+_nvidia_only = unittest.skipUnless(
+    torch.version.cuda is not None, "staging runs on NVIDIA builds only"
 )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires a GPU")
 class TestCopyToHost(CustomTestCase):
     def setUp(self):
         # Three copy threads split a 1 KiB chunk at offsets that are not aligned.
@@ -72,6 +74,7 @@ class TestCopyToHost(CustomTestCase):
             )
         )
 
+    @_nvidia_only
     def test_matches_cpu_across_staging_chunks(self):
         """Every byte must land once, at its offset, for any chunk and slice alignment."""
         cases = {
@@ -84,6 +87,7 @@ class TestCopyToHost(CustomTestCase):
                 gpu = value.cuda()
                 self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
 
+    @_nvidia_only
     def test_worker_start_failure_copies_inline_and_never_writes_later(self):
         """A worker that cannot start must not fail the copy or leave a job that writes later."""
         pool = _ThreadStartFails()
@@ -102,6 +106,7 @@ class TestCopyToHost(CustomTestCase):
         self._assert_same_bytes(first_out, first.cpu())
         self._assert_same_bytes(second_out, second.cpu())
 
+    @_nvidia_only
     def test_workers_that_never_start_leave_no_queued_jobs(self):
         """submit queues each job before its thread fails to start; with no worker
         to drain the queue, repeated copies must not keep adding to it."""
@@ -143,6 +148,7 @@ class TestCopyToHost(CustomTestCase):
                 self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
                 staging.assert_not_called()
 
+    @_nvidia_only
     def test_falls_back_to_pageable_copy_without_pinned_memory(self):
         """No pinned staging buffer must mean a plain copy, not a failed request."""
         empty = torch.empty
