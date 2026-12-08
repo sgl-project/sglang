@@ -1,10 +1,15 @@
 import contextlib
+import datetime
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import flashinfer_comm_fusion as fusion
@@ -723,8 +728,120 @@ def _pair_groups(attn, moe):
     return lambda *, use_attn_tp_group: attn if use_attn_tp_group else moe
 
 
+def _node_mask(node_ids):
+    return lambda source_rank=0: [n == node_ids[source_rank] for n in node_ids]
+
+
 def _same_node_map(attn_c, attn_mask, moe_mask):
-    return lambda pg, source_rank=0: attn_mask if pg is attn_c.cpu_group else moe_mask
+    def _lookup(pg, source_rank=0):
+        spec = attn_mask if pg is attn_c.cpu_group else moe_mask
+        return spec(source_rank) if callable(spec) else spec
+
+    return _lookup
+
+
+def _gloo_tp12_dp3_worker(rank: int, init_file: str) -> None:
+    """Real Gloo subgroup worker for heterogeneous TP12/DP3 retry & reuse."""
+    dist.init_process_group(
+        backend="gloo",
+        init_method=Path(init_file).as_uri(),
+        rank=rank,
+        world_size=6,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        subgroups = [
+            dist.new_group(ranks=r, backend="gloo") for r in ([0, 1], [2, 3], [4, 5])
+        ]
+        sg_idx = rank // 2
+        attn_pg = subgroups[sg_idx]
+        moe_pg = dist.group.WORLD
+        attn_c = SimpleNamespace(
+            device_group=f"attn_{sg_idx}", cpu_group=attn_pg, world_size=4
+        )
+        moe_c = SimpleNamespace(device_group="moe", cpu_group=moe_pg, world_size=12)
+        groups = _pair_groups((4, rank % 2, attn_c), (12, rank, moe_c))
+        attn_spec = _node_mask([0, 0, 1, 1]) if sg_idx == 1 else [True] * 4
+        sn = _same_node_map(attn_c, attn_spec, _node_mask([0] * 6 + [1] * 6))
+        free_mib = [2048]
+        created = []
+        cr = _ws_factory(created)
+        sargs = dict(
+            flashinfer_allreduce_fusion_backend="mnnvl",
+            tp_size=12,
+            attn_dp_size=3,
+            nnodes=2,
+        )
+        with (
+            _confidential_compute(True),
+            get_context().override_server_args(**sargs),
+            get_parallel().override(tp_group=moe_c),
+            override_platform(is_sm100=True, device_sm=103),
+            patch.object(fusion, "is_flashinfer_available", return_value=True),
+            patch.object(
+                fusion,
+                "resolve_flashinfer_allreduce_fusion_backend",
+                return_value="mnnvl",
+            ),
+            patch.object(fusion, "_flashinfer_comm", _FakeFlashInferComm()),
+            patch.object(fusion, "_TorchDistBackend", MagicMock()),
+            patch.object(fusion, "_create_allreduce_fusion_workspace", cr),
+            patch.object(fusion, "in_the_same_node_as", sn),
+            patch.object(fusion, "resolve_fusion_group", groups),
+            patch.object(fusion, "is_one_nvlink_clique", return_value=True),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(
+                torch.cuda, "mem_get_info", side_effect=lambda: (free_mib[0] << 20, 0)
+            ),
+        ):
+            unavail = fusion.is_flashinfer_allreduce_unavailable
+            # 1) Rank 0 OOMs on enlarged 16384 Attn -> all 6 ranks fall back to base 2048.
+            fusion.cleanup_flashinfer_workspace()
+            fusion._flashinfer_allreduce_unavailable = False
+            free_mib[0] = 200 if rank == 0 else 2048
+            fusion.pre_initialize_workspaces(
+                2048, 2560, torch.bfloat16, prefill_token_budget=16384
+            )
+            got1 = [c.kwargs["max_token_num"] for c in cr.call_args_list]
+            assert got1 == [2048, 2048] and not unavail(), (rank, got1, unavail())
+
+            # 2) Repeated warmup: middle subgroup reuses 2048 while outer subgroups retry;
+            #    sub0 falls back to 2048 (rank 0=200 MiB) and sub2 enlarges to 16384.
+            fusion.pre_initialize_workspaces(
+                2048, 2560, torch.bfloat16, prefill_token_budget=16384
+            )
+            assert not unavail(), (rank, unavail())
+            expected_calls = 2 if sg_idx == 1 else 3
+            assert cr.call_count == expected_calls, (
+                rank,
+                cr.call_count,
+                expected_calls,
+            )
+
+            # 3) Third warmup: middle (2048) and sub2 (16384) BOTH reuse while rank 0 hits
+            #    base OOM (30 MiB) -> reusing subgroups still join TP vote and clean up.
+            if rank == 0:
+                free_mib[0] = 30
+            fusion.pre_initialize_workspaces(
+                2048, 2560, torch.bfloat16, prefill_token_budget=16384
+            )
+            assert unavail(), (rank, "expected unavailable after rank 0 OOM")
+            assert all(ws.destroyed for ws in created), (rank, "live workspace leaked")
+
+            # 4) Fresh base OOM on rank 5 only -> joint preflight fails globally, 0 allocs.
+            fusion.cleanup_flashinfer_workspace()
+            fusion._flashinfer_allreduce_unavailable = False
+            created.clear()
+            cr.reset_mock()
+            free_mib[0] = 30 if rank == 5 else 2048
+            fusion.pre_initialize_workspaces(
+                2048, 2560, torch.bfloat16, prefill_token_budget=16384
+            )
+            assert unavail() and cr.call_count == 0, (rank, cr.call_count, unavail())
+    finally:
+        fusion.cleanup_flashinfer_workspace()
+        fusion._flashinfer_allreduce_unavailable = False
+        dist.destroy_process_group()
 
 
 def _ws_factory(created=None, on_create=None):
@@ -975,11 +1092,38 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
 
         self._reset()
         cr2, g16 = _ws_factory(), _pair_groups((4, 0, shared_c), (16, 0, moe_c))
-        sn4 = _same_node_map(shared_c, [True] * 4, [True] * 4 + [False] * 12)
+        sn4 = _same_node_map(
+            shared_c,
+            [True] * 4,
+            _node_mask([0] * 4 + [1] * 4 + [2] * 4 + [3] * 4),
+        )
         with self._env(cr2, g16, sn4, tp=16, nnodes=4):
             self._pre_init(16640)
         tokens = [c.kwargs["max_token_num"] for c in cr2.call_args_list]
         self.assertEqual(tokens, [2048, 16640])
+
+        # Uneven 2+6 split across two nodes of a 4x6-GPU cluster counts 2 distinct nodes
+        # (hitting the SM103 TP8 2-node entry) rather than ceil(8/2)=4.
+        self._reset()
+        uneven_c = _coord()
+        sn_2_6 = _same_node_map(
+            uneven_c, _node_mask([0, 0, 1, 1, 1, 1, 1, 1]), [True] * 8
+        )
+        with (
+            get_context().override_server_args(tp_size=24, nnodes=4),
+            patch.object(fusion, "in_the_same_node_as", sn_2_6),
+        ):
+            self.assertEqual(fusion._resolve_group_nnodes(8, uneven_c.cpu_group), 2)
+        cr3, g24 = _ws_factory(), _pair_groups((8, 0, uneven_c), (24, 0, moe_c))
+        sn24 = _same_node_map(
+            uneven_c,
+            _node_mask([0, 0, 1, 1, 1, 1, 1, 1]),
+            _node_mask([0] * 6 + [1] * 6 + [2] * 6 + [3] * 6),
+        )
+        with self._env(cr3, g24, sn24, tp=24, dp=3, nnodes=4):
+            self._pre_init(4096)
+        tokens24 = [c.kwargs["max_token_num"] for c in cr3.call_args_list]
+        self.assertEqual(tokens24, [2048, 4096])
 
         def min_ar(t, op=None, group=None):
             t.fill_(min(int(t.item()), 4096))
@@ -1092,6 +1236,7 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
         for free_mib, budgets, exp, exp_u in [
             (600, (16384, None), [(8, 16384), (4, 2048)], False),
             (2048, (4096, 8192), [(8, 8192), (4, 4096)], False),
+            (250, (4096, 8192), [(8, 2048), (4, 4096)], False),
             (520, (16384, None), [(8, 2048), (4, 2048)], False),
             (100, (16384, None), [], True),
         ]:
@@ -1135,62 +1280,9 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
         self.assertTrue(all(not ws.destroyed for ws in reused))
 
     def test_tp12_dp3_lockstep_retry_and_repeated_warmup_sync(self):
-        moe_c, attn_c = _coord(), _coord()
-        unavail = fusion.is_flashinfer_allreduce_unavailable
-        split = _pair_groups((4, 0, attn_c), (12, 4, moe_c))
-        sn = _same_node_map(
-            attn_c, [True, True, False, False], [True] * 6 + [False] * 6
-        )
-        topo = dict(tp=12, dp=3, nnodes=2)
-
-        for base_ok in (True, False):
-            self._reset()
-            ev, bor, probes = [], [0], [0]
-
-            def fake_ar(t, op=None, group=None):
-                if op == torch.distributed.ReduceOp.BOR:
-                    bor[0] += 1
-                    if bor[0] in (3, 4):
-                        t.fill_(1)
-
-            def fake_pf(**kw):
-                if kw.get("extra_specs"):
-                    probes[0] += 1
-                    ev.append(("probe", kw["max_token_num"], kw["extra_specs"][0][1]))
-                    return False if probes[0] == 1 else base_ok
-                return True
-
-            def rec_sync():
-                ev.append(("sync",))
-
-            cr = _ws_factory()
-            ek = dict(**topo, pf=fake_pf, sync=rec_sync, ar=fake_ar, dist_init=True)
-            with self._env(cr, split, sn, **ek):
-                self._pre_init(16384)
-            exp_ev = [("probe", 2048, 2048), ("probe", 2048, 2048), ("sync",)]
-            if base_ok:
-                exp_ev.append(("sync",))
-            got = (bor[0], ev, cr.call_count, unavail())
-            self.assertEqual(got, (6, exp_ev, 2 if base_ok else 0, not base_ok))
-
-        # Repeated warmup where middle rank reuses 2048 still joins TP availability votes.
-        self._reset()
-        created, syncs, fail_at = [], [0], [None]
-
-        def fake_sync():
-            syncs[0] += 1
-            if fail_at[0] == syncs[0]:
-                fusion._flashinfer_allreduce_unavailable = True
-
-        cr2 = _ws_factory(created)
-        with self._env(cr2, split, sn, **topo, sync=fake_sync):
-            self._pre_init(16384)
-            self._pre_init(16384)
-            self.assertEqual((cr2.call_count, syncs[0]), (2, 4))
-            fail_at[0] = 6
-            self._pre_init(16384)
-        self.assertEqual((cr2.call_count, syncs[0]), (2, 6))
-        self.assertTrue(unavail() and all(ws.destroyed for ws in created))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            init_file = os.path.join(tmp_dir, "gloo_init")
+            mp.spawn(_gloo_tp12_dp3_worker, args=(init_file,), nprocs=6, join=True)
 
 
 if __name__ == "__main__":

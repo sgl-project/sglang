@@ -1156,14 +1156,26 @@ def _resolve_group_nnodes(
     world_size: int,
     cpu_group: Optional[ProcessGroup],
 ) -> int:
-    """Infer how many nodes a fusion group spans."""
+    """Infer how many distinct nodes a fusion group spans."""
     parallel_nnodes = max(int(get_parallel().nnodes or 1), 1)
     if parallel_nnodes == 1:
         return 1
     if world_size <= 1 or cpu_group is None:
         return parallel_nnodes
     try:
-        gpus_per_node = sum(in_the_same_node_as(cpu_group, source_rank=0))
+        unassigned = set(range(world_size))
+        nnodes = 0
+        while unassigned:
+            source_rank = min(unassigned)
+            same_node = in_the_same_node_as(cpu_group, source_rank=source_rank)
+            if len(same_node) != world_size:
+                return parallel_nnodes
+            members = {r for r, same in enumerate(same_node) if same}
+            if source_rank not in members:
+                return parallel_nnodes
+            unassigned -= members
+            nnodes += 1
+        return max(1, nnodes)
     except Exception as e:
         logger.debug(
             "Failed to probe per-group node count (%s); "
@@ -1172,9 +1184,6 @@ def _resolve_group_nnodes(
             parallel_nnodes,
         )
         return parallel_nnodes
-    if gpus_per_node <= 0:
-        return parallel_nnodes
-    return max(1, math.ceil(world_size / gpus_per_node))
 
 
 def _sync_max_token_num_across_group(
@@ -1899,6 +1908,29 @@ def pre_initialize_workspaces(
                         max_token_num,
                     )
                     attn_target = max_token_num
+                    preflight_ok = True
+            if not preflight_ok and any_moe_enlarged and any_attn_enlarged:
+                # If enlarged MoE alone exceeds the budget, still try preserving
+                # enlarged attention with a base MoE workspace before shrinking
+                # both groups to base.
+                if _joint_probe(
+                    max_token_num if moe_base_needs_alloc else 0,
+                    attn_target
+                    if (attn_target > max_token_num or attn_base_needs_alloc)
+                    else 0,
+                ):
+                    logger.warning(
+                        "FlashInfer joint workspace preflight failed for "
+                        "enlarged MoE (ws=%d, max_token_num=%d) + Attention "
+                        "(ws=%d, max_token_num=%d); falling back MoE to "
+                        "base max_token_num=%d while keeping Attention enlarged.",
+                        moe_ws,
+                        moe_target,
+                        attn_ws,
+                        attn_target,
+                        max_token_num,
+                    )
+                    moe_target = max_token_num
                     preflight_ok = True
             if not preflight_ok:
                 if any_moe_enlarged or any_attn_enlarged:
