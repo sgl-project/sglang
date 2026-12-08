@@ -337,8 +337,8 @@ class PrefillBudget:
         does not finish; a budget that commits whole requests always charges
         them, at the chunk limit admission chose (``admitted_chunk_limit``),
         and this one charges them only with ``commit_unfinished``.
-        ``raw_extend_input_len`` is the chunk's prompt length before the
-        caller's page rounding (``extend_input_len`` when not given)."""
+        ``raw_extend_input_len``, when given, is the chunk's prompt length
+        before the caller's page rounding."""
         extend_input_len = self.ceil_paged_tokens(extend_input_len)
         immediate = (
             extend_input_len
@@ -1243,9 +1243,9 @@ class ChainPrefillBudget(PrefillBudget):
         ``commit_unfinished`` changes nothing here."""
         if admitted_chunk_limit is not None:
             chunk_limit = admitted_chunk_limit
+        extend_input_len = self.ceil_paged_tokens(extend_input_len)
         if raw_extend_input_len is None:
             raw_extend_input_len = extend_input_len
-        extend_input_len = self.ceil_paged_tokens(extend_input_len)
         # Priced on the prompt length admission priced: a rounded-up length
         # would invent a whole prompt page the tree keeps locked in decode.
         # The token sub-pool keeps its page-ceiled charge.
