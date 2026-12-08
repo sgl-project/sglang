@@ -147,6 +147,91 @@ class GPTQIntelAMXLinearScheme(GPTQLinearScheme):
         layer.register_parameter("scales", scales)
 
 
+class _GroupAlignedShard:
+    """Per-rank layout for a TP shard of the MoE intermediate dim that is not
+    aligned to the quant group size.
+
+    The rank owns checkpoint rows [start, start + shard_size). They are stored
+    at offset ``start - g0 * group_size`` of a buffer of ``num_groups`` whole
+    groups starting at checkpoint group ``g0``. w2 scales/qzeros are loaded for
+    exactly those groups. Padded w13 columns get scale 0 (output exactly 0), so
+    the matching padded w2 rows only ever multiply zero activations.
+    """
+
+    def __init__(self, start, shard_size, group_size, is_gated):
+        self.start = start
+        self.shard_size = shard_size
+        self.group_size = group_size
+        self.is_gated = is_gated
+        self.g0 = start // group_size
+        g1 = -(-(start + shard_size) // group_size)
+        self.num_groups = g1 - self.g0
+        self.padded_size = self.num_groups * group_size
+        self.offset = start - self.g0 * group_size
+
+    @classmethod
+    def maybe_create(cls, layer, shard_size, group_size):
+        tp_size = getattr(layer, "moe_tp_size", 1)
+        if group_size is None or group_size <= 0 or tp_size <= 1:
+            return None
+        if getattr(layer, "use_presharded_weights", False):
+            return None
+        start = shard_size * layer.moe_tp_rank
+        if shard_size % group_size == 0 and start % group_size == 0:
+            return None
+        pack_factor = 8
+        offset = start - (start // group_size) * group_size
+        if start % pack_factor or shard_size % pack_factor or offset % pack_factor:
+            raise ValueError(
+                "GPTQ CPU MoE: TP shard of the intermediate dim must be a "
+                f"multiple of {pack_factor} (start={start}, size={shard_size})."
+            )
+
+        moe_runner_config = getattr(layer, "moe_runner_config", None)
+        is_gated = moe_runner_config is None or moe_runner_config.is_gated
+        return cls(start, shard_size, group_size, is_gated)
+
+    def wrap_weight_loader(self, layer, base_loader):
+        def weight_loader(param, loaded_weight, weight_name, shard_id, expert_id):
+            if not self._handles(weight_name):
+                return base_loader(
+                    param, loaded_weight, weight_name, shard_id, expert_id
+                )
+            for local_id in layer._weight_loader_expert_ids(param, expert_id):
+                self._load(param.data[local_id], loaded_weight, weight_name, shard_id)
+
+        return weight_loader
+
+    @staticmethod
+    def _handles(weight_name):
+        return any(s in weight_name for s in ("qweight", "scales", "qzeros"))
+
+    def _load(self, dst, src, weight_name, shard_id):
+        src = src.to(dst.device)
+        s, n, o, pf = self.start, self.shard_size, self.offset, 8
+        if shard_id in ("w1", "w3"):
+            # w13 tensors: intermediate dim is the last (output) dim.
+            if self.is_gated and shard_id == "w3":
+                base = self.padded_size
+            else:
+                base = 0
+            if "qzeros" in weight_name:
+                s, n, o, base = s // pf, n // pf, o // pf, base // pf
+            width = dst.size(-1) // (2 if self.is_gated else 1)
+            region = dst.narrow(-1, base, width)
+            region.zero_()
+            region.narrow(-1, o, n).copy_(src.narrow(-1, s, n))
+        elif shard_id == "w2":
+            # w2 tensors: intermediate dim is dim 0 (rows / groups).
+            if "qweight" in weight_name:
+                dst.zero_()
+                dst.narrow(0, o // pf, n // pf).copy_(src.narrow(0, s // pf, n // pf))
+            else:
+                dst.copy_(src.narrow(0, self.g0, self.num_groups))
+        else:
+            raise ValueError(f"unexpected shard_id {shard_id}")
+
+
 class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):
     """MoE scheme for GPTQ on Intel CPU with AMX."""
 
@@ -180,11 +265,36 @@ class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):
 
         extra_weight_attrs.update({"quant_method": strategy, "is_transposed": True})
 
+        # If the TP shard boundary falls inside a quant group (e.g. 1856 / TP2 =
+        # 928 = 14.5 groups of 64), widen this rank's intermediate dim to the
+        # whole groups it straddles and load real rows at an in-group offset.
+        # Padded rows/cols are zero, so the result is exact and AMX-packable.
+        pad = _GroupAlignedShard.maybe_create(
+            layer, intermediate_size_per_partition, self.quant_config.group_size
+        )
+        if pad is not None:
+            layer._gptq_group_aligned_shard = pad
+            intermediate_size_per_partition = pad.padded_size
+            scales_size2 = pad.num_groups
+            extra_weight_attrs["weight_loader"] = pad.wrap_weight_loader(
+                layer, extra_weight_attrs["weight_loader"]
+            )
+
+        # Non-gated activations (e.g. relu2) have no gate half in w13. Size w13
+        # to the real up_proj width so the loader shards it per TP rank.
+        moe_runner_config = getattr(layer, "moe_runner_config", None)
+        is_gated = moe_runner_config is None or moe_runner_config.is_gated
+        w13_n = (
+            2 * intermediate_size_per_partition
+            if is_gated
+            else intermediate_size_per_partition
+        )
+
         w13_qweight = torch.nn.Parameter(
             torch.empty(
                 num_experts,
                 hidden_size // pack_factor,
-                2 * intermediate_size_per_partition,
+                w13_n,
                 dtype=torch.int32,
             ),
             requires_grad=False,
@@ -208,7 +318,7 @@ class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):
             torch.empty(
                 num_experts,
                 scales_size13,
-                2 * intermediate_size_per_partition,
+                w13_n,
                 dtype=params_dtype,
             ),
             requires_grad=False,
@@ -227,7 +337,7 @@ class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):
             torch.empty(
                 num_experts,
                 scales_size13,
-                2 * intermediate_size_per_partition // pack_factor,
+                w13_n // pack_factor,
                 dtype=torch.int32,
             ),
             requires_grad=False,

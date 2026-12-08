@@ -265,7 +265,9 @@ def _can_pack_gptq_int4_tensor(qweight: torch.Tensor, scales: torch.Tensor) -> b
     return (k % block_k) == 0
 
 
-def _normalize_moe_int4_for_amx(layer: torch.nn.Module, group_size: int) -> None:
+def _normalize_moe_int4_for_amx(
+    layer: torch.nn.Module, group_size: int, is_gated: bool = True
+) -> None:
     # Align GPTQ MoE tensors to AMX int4 pack assumptions and discard padded tails.
     w2_k_from_qweight = layer.w2_qweight.size(1) * 8
     w2_k_from_scales = layer.w2_scales.size(1) * group_size
@@ -291,7 +293,7 @@ def _normalize_moe_int4_for_amx(layer: torch.nn.Module, group_size: int) -> None
             _replace_param(layer, "w2_g_idx", new_w2_g_idx)
             changed = True
 
-    target_w13_n = target_w2_k * 2
+    target_w13_n = target_w2_k * 2 if is_gated else target_w2_k
     new_w13_qweight = _slice_or_pad(layer.w13_qweight.data, 2, target_w13_n, 0)
     if new_w13_qweight.shape != layer.w13_qweight.shape:
         _replace_param(layer, "w13_qweight", new_w13_qweight)
@@ -336,8 +338,34 @@ class GPTQIntelAMXMoEKernel:
         assert self.quant_config.weight_bits == 4, (
             "AutoRound CPU AMX MoE supports 4-bit experts only."
         )
+        moe_runner_config = getattr(layer, "moe_runner_config", None)
+        if moe_runner_config is None:
+            moe_runner_config = self.moe_runner_config
+        is_gated = moe_runner_config is None or moe_runner_config.is_gated
+
         if self.quant_config.group_size and self.quant_config.group_size > 0:
-            _normalize_moe_int4_for_amx(layer, self.quant_config.group_size)
+            _normalize_moe_int4_for_amx(layer, self.quant_config.group_size, is_gated)
+
+        if not is_gated:
+            # The INT4 MoE kernel always computes a [gate, up]-shaped w13 of 2N
+            # columns and the non-gated activation reads only the first N.
+            # Zero-pad w13 to 2N so the loaded up_proj sits in that first half.
+            n = layer.w13_qweight.size(2)
+            _replace_param(
+                layer,
+                "w13_qweight",
+                _slice_or_pad(layer.w13_qweight.data, 2, 2 * n, 0),
+            )
+            _replace_param(
+                layer,
+                "w13_scales",
+                _slice_or_pad(layer.w13_scales.data, 2, 2 * n, 0),
+            )
+            _replace_param(
+                layer,
+                "w13_qzeros",
+                _slice_or_pad(layer.w13_qzeros.data, 2, 2 * n // 8, 0),
+            )
 
         can_pack_w13 = _can_pack_gptq_int4_tensor(layer.w13_qweight, layer.w13_scales)
         can_pack_w2 = _can_pack_gptq_int4_tensor(layer.w2_qweight, layer.w2_scales)
