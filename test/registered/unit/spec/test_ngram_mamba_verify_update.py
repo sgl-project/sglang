@@ -7,7 +7,7 @@ import sglang.srt
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=34, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 class TestNgramMambaVerifyUpdate(CustomTestCase):
@@ -240,9 +240,8 @@ class TestDelayedMambaCommitBatchPairing(CustomTestCase):
                 default, req_rows, cache_indices >= 0, pool_size=64
             )
 
-        torch.testing.assert_close(
-            result, torch.tensor([17, 64, 31], dtype=torch.int32)
-        )
+        # The padded entry goes to row 0, which no request holds.
+        torch.testing.assert_close(result, torch.tensor([17, 0, 31], dtype=torch.int32))
 
 
 class TestMtpVerifyHookSignature(CustomTestCase):
