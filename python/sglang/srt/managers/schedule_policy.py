@@ -1555,6 +1555,8 @@ class PrefillAdder:
             admitted_chunk_limit=admitted_chunk_limit,
             cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
             commit_unfinished=commit_unfinished,
+            # A demand prices the prompt as admission does, unrounded.
+            raw_extend_input_len=0 if reuses_kv else raw_extend_input_len,
         )
         self.rem_input_tokens -= compute_charge
 

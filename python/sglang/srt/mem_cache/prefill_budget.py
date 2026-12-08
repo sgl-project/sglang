@@ -330,12 +330,15 @@ class PrefillBudget:
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
         commit_unfinished: bool = False,
+        raw_extend_input_len: int | None = None,
     ) -> None:
         """Charge one admitted chunk or request. ``unfinished_input_len`` and
         ``deferred_max_new_tokens`` describe the rest of a request this chunk
         does not finish; a budget that commits whole requests always charges
         them, at the chunk limit admission chose (``admitted_chunk_limit``),
-        and this one charges them only with ``commit_unfinished``."""
+        and this one charges them only with ``commit_unfinished``.
+        ``raw_extend_input_len`` is the chunk's prompt length before the
+        caller's page rounding (``extend_input_len`` when not given)."""
         extend_input_len = self.ceil_paged_tokens(extend_input_len)
         immediate = (
             extend_input_len
@@ -571,6 +574,7 @@ class SWAPrefillBudget(PrefillBudget):
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
         commit_unfinished: bool = False,
+        raw_extend_input_len: int | None = None,
     ) -> None:
         # Charges only this chunk, already cut to the admitted limit; the
         # static estimate keeps ``chunk_limit`` (see `can_allocate_prefill`).
@@ -1232,18 +1236,28 @@ class ChainPrefillBudget(PrefillBudget):
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
         commit_unfinished: bool = False,
+        raw_extend_input_len: int | None = None,
     ) -> None:
         """Charge an admitted chunk now and commit its whole request (the rest of
         the prompt and its decode stay pending), priced as admission priced it;
         ``commit_unfinished`` changes nothing here."""
         if admitted_chunk_limit is not None:
             chunk_limit = admitted_chunk_limit
+        if raw_extend_input_len is None:
+            raw_extend_input_len = extend_input_len
         extend_input_len = self.ceil_paged_tokens(extend_input_len)
+        # Priced on the prompt length admission priced: a rounded-up length
+        # would invent a whole prompt page the tree keeps locked in decode.
+        # The token sub-pool keeps its page-ceiled charge.
+        prompt_tokens = raw_extend_input_len + unfinished_input_len
         committed = self.request_demand(
-            extend_input_len + unfinished_input_len,
+            prompt_tokens,
             max_new_tokens + deferred_max_new_tokens,
             chunk_limit=chunk_limit,
-            extra_tokens=extra_tokens,
+            extra_tokens=extra_tokens
+            + extend_input_len
+            + self.ceil_paged_tokens(unfinished_input_len)
+            - self.ceil_paged_tokens(prompt_tokens),
             cached_tokens=cached_tokens,
         )
         now = self.request_demand(
