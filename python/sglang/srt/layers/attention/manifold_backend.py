@@ -212,6 +212,7 @@ class ManifoldAttnBackend(AttentionBackend):
             (_MAX_EVICT_FLUSH, 5), dtype=torch.int32, device=self.device
         )
         self._evict_meta_cpu = torch.zeros((_MAX_EVICT_FLUSH, 5), dtype=torch.int32)
+        self._layer_tail_pools: list[PagedTailPool] = []
         self.forward_metadata: ManifoldForwardMetadata | None = None
 
         # Attach 0-byte post-RoPE Cauchy-Schwarz QK-norm weights & hybrid flags
@@ -289,6 +290,7 @@ class ManifoldAttnBackend(AttentionBackend):
                 init_slots=min(self._tail_slots, 16),
             )
             layer._mkv_tail_pool = pool
+            self._layer_tail_pools.append(pool)
             layer._mkv_tail_k = pool.k_ptrs
             layer._mkv_tail_v = pool.v_ptrs
             layer._mkv_tail_owner_blk = pool.owner_blk
@@ -441,11 +443,16 @@ class ManifoldAttnBackend(AttentionBackend):
             tail_slot_ids = self._tail_slot_ids_buf[:bs]
 
             self._evict_meta_cpu.fill_(-1)
+            needed_slots = max((s + 1 for s in slot_ids_list), default=0)
             if evicts:
                 for row_i, row in enumerate(evicts[:_MAX_EVICT_FLUSH]):
+                    needed_slots = max(needed_slots, int(row[0]) + 1)
                     for col_j, val in enumerate(row):
                         self._evict_meta_cpu[row_i, col_j] = val
                 has_pending_evicts = True
+            if needed_slots > 0:
+                for layer_pool in self._layer_tail_pools:
+                    layer_pool.ensure_slots(needed_slots)
             self._evict_meta_buf.copy_(self._evict_meta_cpu, non_blocking=True)
 
         self.forward_metadata = ManifoldForwardMetadata(
@@ -824,7 +831,7 @@ class ManifoldAttnBackend(AttentionBackend):
         )
 
         pool: PagedTailPool | None = getattr(layer, "_mkv_tail_pool", None)
-        if pool is not None:
+        if pool is not None and not meta.in_capture:
             pool.ensure_slots(self._tail_slots)
 
         has_tail = (
