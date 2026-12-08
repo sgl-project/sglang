@@ -5344,7 +5344,17 @@ class Scheduler(
                 )
 
         mamba_allocator = self.token_to_kv_pool_allocator.state_slots
-        if mamba_allocator is not None:
+        # State-aware admission binds copy-on-write slots with the request row.
+        state_aware_admission = (
+            getattr(getattr(adder, "memory_budget", None), "has_state_slots", False)
+            is True
+        )
+        use_mamba_alloc_group = (
+            mamba_allocator is not None
+            and not state_aware_admission
+            and not shares_memory(self.token_to_kv_pool_allocator)
+        )
+        if use_mamba_alloc_group:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # A parked chunk found no budget in this pass: admit no one ahead of it,
@@ -5449,10 +5459,12 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
-            # On a shared memory the match takes no state slot: admission prices
-            # it, and the slot is bound with the row. A request this pass leaves
-            # queued drops the copy its match staged.
-            defer_cow_slot = shares_memory(self.token_to_kv_pool_allocator)
+            # On a shared memory or state-aware pool, the match takes no state
+            # slot: admission prices it, and the slot is bound with the row. A
+            # request this pass leaves queued drops the copy its match staged.
+            defer_cow_slot = state_aware_admission or shares_memory(
+                self.token_to_kv_pool_allocator
+            )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
             if adder.should_defer(req):
                 if defer_cow_slot:
@@ -5524,7 +5536,7 @@ class Scheduler(
                 ),
             )
 
-        if mamba_allocator is not None:
+        if use_mamba_alloc_group:
             mamba_allocator.alloc_group_end()
 
         # Update waiting queue
