@@ -23,6 +23,7 @@ import math
 import os
 import socket
 import stat
+import struct
 import threading
 import time
 import zlib
@@ -889,6 +890,13 @@ image_extension_names = (
 
 
 GPUImageDecodeMode = Union[bool, Literal["nvjpeg_fancy"]]
+ImageDecodeBackend = Literal["pil", "torchcodec"]
+
+# The images torchcodec decodes to the same pixels as Pillow. It differs on
+# alpha (dropped rather than composited onto a background), CMYK, 16-bit
+# samples and animated images, so those are left to Pillow.
+_TORCHCODEC_IMAGE_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "AVIF"})
+_TORCHCODEC_IMAGE_MODES = frozenset({"RGB", "L"})
 
 
 def smart_to_rgb(
@@ -962,15 +970,104 @@ def _warn_gpu_jpeg_fallback(error: str) -> None:
     )
 
 
+@lru_cache(maxsize=16)
+def _warn_torchcodec_image_fallback(error: str) -> None:
+    logger.warning(
+        "Failed to decode an image with torchcodec, falling back to PIL. Error: %s",
+        error,
+    )
+
+
+def _is_16_bit_png(image: Image.Image, data: bytes) -> bool:
+    # Pillow reports 16-bit RGB PNGs as "RGB" but reduces them to 8 bits
+    # differently from torchcodec. The bit depth is byte 24 of the file, in the
+    # IHDR chunk which the PNG spec requires to come first.
+    return image.format == "PNG" and len(data) > 24 and data[24] == 16
+
+
+def _orientation_visible_to_torchcodec(image: Image.Image, data: bytes) -> bool:
+    # torchcodec only reads the EXIF orientation from the first APP1 segment of
+    # JPEGs and from eXIf chunks before the pixel data of PNGs. Pillow also
+    # finds it in a later APP1 segment (e.g. after XMP), in XMP
+    # tiff:Orientation, in "Raw profile type exif" PNG text chunks and in
+    # chunks after the pixel data.
+    if image.format == "JPEG":
+        app1 = next((s for m, s in image.applist if m == "APP1"), None)
+        if app1 is not None and not app1.startswith(b"Exif\0\0"):
+            return False
+    if b"tiff:Orientation" in image.info.get("xmp", b""):
+        return False
+    if image.format == "PNG":
+        if "tiff:Orientation" in image.info.get("XML:com.adobe.xmp", ""):
+            return False
+        if "Raw profile type exif" in image.info:
+            return False
+        # Pillow only parses the chunks after IDAT when loading the image, so
+        # they are not in `image.info` yet. Text chunks may hold XMP or EXIF.
+        pos, seen_idat = 8, False
+        while pos + 8 <= len(data):
+            length, kind = struct.unpack_from(">I4s", data, pos)
+            if kind == b"IDAT":
+                seen_idat = True
+            elif seen_idat and kind in (b"eXIf", b"tEXt", b"zTXt", b"iTXt"):
+                return False
+            pos += length + 12
+    return True
+
+
+def _torchcodec_decodes_like_pil(
+    image: Image.Image, data: bytes, apply_exif_orientation: bool
+) -> bool:
+    """Whether torchcodec decodes ``data``, opened by Pillow as ``image``, to
+    the same RGB pixels as the Pillow path of ``_load_image``."""
+    if (
+        image.format not in _TORCHCODEC_IMAGE_FORMATS
+        or image.mode not in _TORCHCODEC_IMAGE_MODES
+        or "transparency" in image.info
+        # Only the plugins of multi-frame formats define is_animated.
+        or getattr(image, "is_animated", False)
+        or _is_16_bit_png(image, data)
+        or not _orientation_visible_to_torchcodec(image, data)
+    ):
+        return False
+    if image.format == "PNG" and "exif" not in image.info:
+        # Pillow's PNG getexif() decodes the whole image to look for an eXIf
+        # chunk after the pixel data, which the check above already rules out.
+        return True
+    try:
+        orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
+    except Exception:
+        # The Pillow path ignores malformed EXIF; torchcodec may not.
+        return False
+    # torchcodec always applies the orientation.
+    return apply_exif_orientation or orientation not in (2, 3, 4, 5, 6, 7, 8)
+
+
+def _decode_image_with_torchcodec(
+    image: Image.Image, data: bytes, apply_exif_orientation: bool
+) -> Optional[torch.Tensor]:
+    """Decode to a CPU CHW uint8 RGB tensor, or None to decode with Pillow."""
+    if not _torchcodec_decodes_like_pil(image, data, apply_exif_orientation):
+        return None
+    try:
+        from torchcodec.decoders import decode_image
+
+        return decode_image(data, mode="RGB")
+    except Exception as e:
+        _warn_torchcodec_image_fallback(f"{type(e).__name__}: {e}")
+        return None
+
+
 def _load_image(
     image_bytes: bytes = b"",
     image_file: str = "",
     gpu_image_decode: GPUImageDecodeMode = True,
     apply_exif_orientation: bool = True,
+    decode_backend: ImageDecodeBackend = "pil",
 ) -> Union[torch.Tensor, Image.Image]:
     """
-    Try device JPEG decoding and return a torch device tensor,
-    otherwise fallback to decode with PIL on CPU and return a PIL Image.
+    Try device JPEG decoding and return a torch device tensor, then, with the
+    torchcodec backend, a CPU tensor; otherwise decode with PIL and return a PIL Image.
     Keep the fallback path since nvJPEG may fail on some JPEG images that are not strictly compliant with the standard, while PIL is more tolerant.
     """
     if image_file != "":
@@ -1004,9 +1101,18 @@ def _load_image(
         if image_tensor is not None:
             return image_tensor
     try:
+        # Only parses the header, so Pillow's pixel limit applies to both decoders.
         image = Image.open(BytesIO(image_bytes))
     except (OSError, SyntaxError) as e:
         raise ImageDecodeError(f"Could not decode image: {e}") from e
+    # False marks processors that need Pillow images, and "nvjpeg_fancy" ones
+    # only take tensors from that decoder.
+    if decode_backend == "torchcodec" and gpu_image_decode is True:
+        tensor = _decode_image_with_torchcodec(
+            image, image_bytes, apply_exif_orientation
+        )
+        if tensor is not None:
+            return tensor
     image = _fully_load_pil_image(image)
     return _apply_exif_orientation(image) if apply_exif_orientation else image
 
@@ -1043,6 +1149,7 @@ def load_image(
     image_file: Union[Image.Image, str, ImageData, bytes],
     gpu_image_decode: GPUImageDecodeMode = True,
     apply_exif_orientation: bool = True,
+    decode_backend: ImageDecodeBackend = "pil",
 ) -> tuple[Union[torch.Tensor, Image.Image], Optional[tuple[int, int]]]:
     """
     Load image from multiple input formats, including:
@@ -1066,18 +1173,21 @@ def load_image(
             image_bytes=image_file,
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            decode_backend=decode_backend,
         )
     elif isinstance(image_file, str) and image_file.startswith(("http://", "https://")):
         image = _load_image(
             image_file=image_file,
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            decode_backend=decode_backend,
         )
     elif isinstance(image_file, str) and image_file.startswith("file://"):
         image = _load_image(
             image_file=unquote(urlparse(image_file).path),
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            decode_backend=decode_backend,
         )
     elif isinstance(image_file, str) and image_file.lower().endswith(
         image_extension_names
@@ -1086,12 +1196,14 @@ def load_image(
             image_file=image_file,
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            decode_backend=decode_backend,
         )
     elif isinstance(image_file, str) and image_file.startswith("data:"):
         image = _load_image(
             image_file=image_file,
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            decode_backend=decode_backend,
         )
     elif isinstance(
         image_file, str
@@ -1100,6 +1212,7 @@ def load_image(
             image_file=image_file,
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            decode_backend=decode_backend,
         )
     else:
         raise ValueError(f"Invalid image: {image_file}")

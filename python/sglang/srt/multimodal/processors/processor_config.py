@@ -7,6 +7,7 @@ class MultimodalProcessorConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Settings a multimodal processor reads once while it initializes."""
 
     image_processor_backend: str = "auto"
+    image_decode_backend: str = "pil"
     mm_process_config: dict[str, Any] = {}
     mm_processor_worker_num: int = 0
     mm_io_worker_num: int = 0

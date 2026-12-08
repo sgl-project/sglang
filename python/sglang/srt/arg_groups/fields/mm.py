@@ -184,6 +184,14 @@ class Mm(msgspec.Struct):
         "Image processor backend. 'auto' lets Transformers select the best "
         "available backend.",
     ] = "auto"
+    image_decode_backend: A[
+        Literal["pil", "torchcodec"],
+        "Image decoder for processors that accept tensor images. 'torchcodec' "
+        "decodes JPEG, PNG, WebP and AVIF on CPU straight into uint8 tensors, "
+        "with the same pixels as Pillow; images it would decode differently "
+        "(transparency, CMYK, 16-bit, animated) still go through Pillow. "
+        "JPEGs are decoded on the GPU on CUDA either way.",
+    ] = "pil"
     mm_global_cache_backend: A[
         str,
         Arg(
