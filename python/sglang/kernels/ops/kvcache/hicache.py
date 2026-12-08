@@ -918,11 +918,10 @@ def _jit_page_row_module(*, load: bool) -> Module:
     )
 
 
-def warmup_page_row_transfer() -> None:
-    """Compile both directions before requests can submit transfers, so compile
-    errors surface at pool construction rather than mid-serving."""
+def warmup_page_row_transfer(*, load_only: bool = False) -> None:
     _jit_page_row_module(load=True)
-    _jit_page_row_module(load=False)
+    if not load_only:
+        _jit_page_row_module(load=False)
 
 
 def transfer_page_rows(
