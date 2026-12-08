@@ -1945,6 +1945,11 @@ SGLang supports various environment variables that can be used to configure its 
   </thead>
   <tbody>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_AITER_FP8_PREFILL_Q</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Opt in to static unit-scale FP8 Q on eligible generic AITER unified prefill/extend with FP8 KV; validate model accuracy first.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_AITER_AG</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use the AITER all-gather implementation.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
@@ -2041,6 +2046,22 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
   </tbody>
 </table>
+
+### Static FP8 Q for unified prefill
+
+`SGLANG_ENABLE_AITER_FP8_PREFILL_Q` is a HIP-only opt-in (default `false`) for generic AITER unified prefill/extend over an FP8 KV cache. It also affects eligible HIP mixed batches and wider heads on supported HIP architectures using that route. MLA, vectorized 5D caches, CK prefill and speculative verify/draft paths keep their existing policy. Muse models keep their existing dynamic Q policy even when specialized dispatch is unavailable and they fall back to generic attention.
+
+Enable both the unified route and the option before starting your server:
+
+```bash
+SGLANG_USE_AITER_UNIFIED_ATTN=1 SGLANG_ENABLE_AITER_FP8_PREFILL_Q=1 python3 -m sglang.launch_server --model-path openai/gpt-oss-120b --tp-size 2 --attention-backend aiter --kv-cache-dtype fp8_e4m3 --page-size 64
+```
+
+To roll back, restart with `SGLANG_ENABLE_AITER_FP8_PREFILL_Q=0`. The option is read once at backend construction; changing the environment of an existing backend does not change its decision. If the configured backend cannot use it, the server logs one startup explanation.
+
+The existing saturated quantizer uses a static unit Q scale and passes its descale separately from calibrated K/V scales. This changes rounding, loses detail for small values and saturates large values. You must validate model and task accuracy before opting in; there is no runtime accuracy check. Speed and task-accuracy evidence is historical and limited to gpt-oss-120b on gfx1250. Other models and architectures, including softcap models, need their own accuracy validation.
+
+The smaller Q representation motivates the option. For a strided QKV slice, preparing Q also adds a contiguous copy and a quantizer launch, so short-prefill overhead must be measured. Query bytes alone do not establish the cause of the historical long-prefill gain.
 
 ## NPU (Ascend)
 
