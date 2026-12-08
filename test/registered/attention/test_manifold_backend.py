@@ -301,7 +301,7 @@ class TestManifoldKVBackend(unittest.TestCase):
         old_env = os.environ.pop("SGLANG_MANIFOLD_VALUE_SCALE", None)
         try:
             model = _DummyHybridModel().to(dev)
-            runner, pool = _make_mock_runner(
+            runner, _pool = _make_mock_runner(
                 "manifold_4b4b",
                 head_dim=D,
                 num_kv_heads=Hk,
@@ -448,7 +448,7 @@ class TestManifoldKVBackend(unittest.TestCase):
             cos = F.cosine_similarity(out_d.float(), ref_d).item()
             self.assertGreater(cos, 0.995, f"End-to-end 4b cosine too low: {cos}")
 
-            # 4. Verify CUDA-graph capture metadata path (zero host sync)
+            # 4. Verify CUDA-graph capture path records eviction flush kernel
             fb_cg = SimpleNamespace(
                 batch_size=2,
                 forward_mode=ForwardMode.DECODE,
@@ -458,7 +458,28 @@ class TestManifoldKVBackend(unittest.TestCase):
             )
             backend.init_forward_metadata_out_graph(fb_cg, in_capture=True)
             self.assertIsNotNone(backend.forward_metadata)
+            self.assertTrue(backend.forward_metadata.in_capture)
             self.assertEqual(backend.forward_metadata.block_table.shape[0], 2)
+            self.assertTrue(
+                bool((backend.forward_metadata.evict_meta == -1).all().item())
+            )
+            from unittest import mock
+
+            import sglang.srt.layers.attention.manifold_backend as mb_mod
+
+            q_cg = torch.randn((2, Hq * D), device=dev, dtype=torch.bfloat16)
+            k_cg = torch.randn((2, Hk * D), device=dev, dtype=torch.bfloat16)
+            v_cg = torch.randn((2, Hk * D), device=dev, dtype=torch.bfloat16)
+            with mock.patch.object(
+                mb_mod,
+                "manifold_tail_flush_evicted",
+                wraps=mb_mod.manifold_tail_flush_evicted,
+            ) as spy_flush:
+                out_cg = backend.forward_decode(
+                    q_cg, k_cg, v_cg, layer, fb_cg, save_kv_cache=False
+                )
+                self.assertEqual(spy_flush.call_count, 1)
+                self.assertEqual(out_cg.shape, q_cg.shape)
         finally:
             if old_env is not None:
                 os.environ["SGLANG_MANIFOLD_VALUE_SCALE"] = old_env

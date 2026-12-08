@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
@@ -167,9 +167,10 @@ class ManifoldForwardMetadata:
     block_table: torch.Tensor  # (B, max_pages) int32
     seq_lens: torch.Tensor  # (B,) int32
     max_seq_len: int
-    tail_slot_ids: Optional[torch.Tensor] = None  # (B,) int32
-    evict_meta: Optional[torch.Tensor] = None  # (_MAX_EVICT_FLUSH, 5) int32
+    tail_slot_ids: torch.Tensor | None = None  # (B,) int32
+    evict_meta: torch.Tensor | None = None  # (_MAX_EVICT_FLUSH, 5) int32
     has_pending_evicts: bool = False
+    in_capture: bool = False
     is_decode: bool = False
 
 
@@ -211,7 +212,7 @@ class ManifoldAttnBackend(AttentionBackend):
             (_MAX_EVICT_FLUSH, 5), dtype=torch.int32, device=self.device
         )
         self._evict_meta_cpu = torch.zeros((_MAX_EVICT_FLUSH, 5), dtype=torch.int32)
-        self.forward_metadata: Optional[ManifoldForwardMetadata] = None
+        self.forward_metadata: ManifoldForwardMetadata | None = None
 
         # Attach 0-byte post-RoPE Cauchy-Schwarz QK-norm weights & hybrid flags
         model = getattr(model_runner, "model", None)
@@ -375,6 +376,7 @@ class ManifoldAttnBackend(AttentionBackend):
             max_seq_len = self.max_context_len
             block_table = self._block_table_buf[:bs, : self.max_pages]
             tail_slot_ids = self._tail_slot_ids_buf[:bs]
+            self._evict_meta_buf.fill_(-1)
             self.forward_metadata = ManifoldForwardMetadata(
                 block_table=block_table,
                 seq_lens=seq_lens_view,
@@ -382,6 +384,7 @@ class ManifoldAttnBackend(AttentionBackend):
                 tail_slot_ids=tail_slot_ids,
                 evict_meta=self._evict_meta_buf,
                 has_pending_evicts=False,
+                in_capture=True,
                 is_decode=is_decode,
             )
             return
@@ -392,7 +395,7 @@ class ManifoldAttnBackend(AttentionBackend):
             forward_batch.req_pool_indices, seq_lens_view, max_seq_len
         )
 
-        tail_slot_ids: Optional[torch.Tensor] = None
+        tail_slot_ids: torch.Tensor | None = None
         has_pending_evicts = False
         if self.page_size >= _TAIL_SUB_BLK and bs > 0:
             bt_cpu = block_table.cpu()
@@ -465,7 +468,7 @@ class ManifoldAttnBackend(AttentionBackend):
         extend_prefix_lens: list[int],
         extend_seq_lens: list[int],
     ) -> None:
-        pool: Optional[PagedTailPool] = getattr(layer, "_mkv_tail_pool", None)
+        pool: PagedTailPool | None = getattr(layer, "_mkv_tail_pool", None)
         if pool is None or self.page_size < _TAIL_SUB_BLK:
             return
         pool.ensure_slots(self._tail_slots)
@@ -720,9 +723,7 @@ class ManifoldAttnBackend(AttentionBackend):
                         k_rot[:prefix_len].copy_(ks_p[0])
                         v_rot[:prefix_len].copy_(vs_p[0])
 
-                    pool: Optional[PagedTailPool] = getattr(
-                        layer, "_mkv_tail_pool", None
-                    )
+                    pool: PagedTailPool | None = getattr(layer, "_mkv_tail_pool", None)
                     if (
                         pool is not None
                         and self.page_size >= _TAIL_SUB_BLK
@@ -822,7 +823,7 @@ class ManifoldAttnBackend(AttentionBackend):
             else None
         )
 
-        pool: Optional[PagedTailPool] = getattr(layer, "_mkv_tail_pool", None)
+        pool: PagedTailPool | None = getattr(layer, "_mkv_tail_pool", None)
         if pool is not None:
             pool.ensure_slots(self._tail_slots)
 
@@ -834,7 +835,11 @@ class ManifoldAttnBackend(AttentionBackend):
             and self.page_size >= _TAIL_SUB_BLK
         )
 
-        if has_tail and meta.has_pending_evicts and meta.evict_meta is not None:
+        if (
+            has_tail
+            and meta.evict_meta is not None
+            and (meta.has_pending_evicts or meta.in_capture)
+        ):
             manifold_tail_flush_evicted(
                 kv_cache=kv_cache,
                 evict_meta=meta.evict_meta,
