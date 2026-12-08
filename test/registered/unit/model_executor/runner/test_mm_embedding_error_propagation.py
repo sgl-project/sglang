@@ -9,6 +9,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_buffer_registry import build_eager_registry
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
@@ -63,6 +64,7 @@ def test_eager_private_batch_returns_mm_errors_to_worker(no_copy, pdmux):
         cache_loc_dtype=torch.int64,
     )
     with (
+        forward_context(ForwardContext(attn_backend=Mock())),
         envs.SGLANG_EAGER_INPUT_NO_COPY.override(no_copy),
         patch(
             "sglang.srt.model_executor.runner.eager_runner.is_cp_active",

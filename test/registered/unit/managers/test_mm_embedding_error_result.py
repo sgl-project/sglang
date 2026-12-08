@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.beam_search.beam_group import BeamGroup
 from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -105,19 +106,12 @@ def _make_beam_failure():
         tree_cache=None,
         future_map=None,
     )
-    group = SimpleNamespace(
-        leader=req,
-        state=None,
-        final_results=None,
-        retired=False,
-        prompt_len=2,
-        member_rows=torch.tensor([1]),
-        member_rows_cpu=torch.tensor([1]),
-        all_rows=torch.tensor([0, 1]),
-        pending_orphans=[],
-        slots_freed=0,
-        _pending_steps={},
-    )
+    group = BeamGroup(beam_width=2, max_new_tokens=2)
+    group.leader = req
+    group.prompt_len = 2
+    group.member_rows = torch.tensor([1])
+    group.member_rows_cpu = torch.tensor([1])
+    group.all_rows = torch.tensor([0, 1])
     req.beam_group = group
     coordinator._num_live_groups = 1
     return req, group, coordinator, req_to_token_pool, allocator
