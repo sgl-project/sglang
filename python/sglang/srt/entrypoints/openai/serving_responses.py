@@ -157,11 +157,26 @@ NAMESPACE_MEMBERS_ERROR = (
 )
 
 
+def _complete_function_arguments(raw: Any) -> bool:
+    """Whether ``function_call`` arguments are usable as a call: absent or blank
+    (a call without arguments), a dict, or a string holding a JSON object."""
+    if raw is None or isinstance(raw, dict):
+        return True
+    if not isinstance(raw, str):
+        return False
+    if not raw.strip():
+        return True
+    try:
+        return isinstance(orjson.loads(raw), dict)
+    except orjson.JSONDecodeError:
+        return False
+
+
 def _invalid_function_call_arguments(items: Any) -> Optional[str]:
     """Reject caller-supplied ``function_call`` arguments that are not a JSON
-    object, instead of rendering them as ``{}`` later. Unfinished calls
-    (``status`` ``"incomplete"`` or ``"in_progress"``) are echoes of a truncated
-    call and stay lenient."""
+    object, instead of rendering them as ``{}`` later. The server marks the calls
+    it emits with such arguments ``incomplete`` (or ``in_progress`` for a harmony
+    call cut off mid-stream), so string arguments on those stay lenient."""
     if isinstance(items, str):
         return None
     for index, item in enumerate(items):
@@ -169,19 +184,14 @@ def _invalid_function_call_arguments(items: Any) -> Optional[str]:
             item = item.model_dump()
         if not isinstance(item, dict) or item.get("type") != "function_call":
             continue
-        if item.get("status") in ("incomplete", "in_progress"):
-            continue
         raw = item.get("arguments")
-        if raw is None or isinstance(raw, dict):
+        if isinstance(raw, str) and item.get("status") in (
+            "incomplete",
+            "in_progress",
+        ):
             continue
-        if isinstance(raw, str):
-            if not raw.strip():
-                continue
-            try:
-                if isinstance(orjson.loads(raw), dict):
-                    continue
-            except orjson.JSONDecodeError:
-                pass
+        if _complete_function_arguments(raw):
+            continue
         return (
             f"input[{index}] (call_id={item.get('call_id')!r}): function_call "
             "arguments must be a valid JSON object"
@@ -1460,9 +1470,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tool_names,
                 client_tool_search=client_tool_search,
             )
-            if (
-                isinstance(item, ResponseFunctionToolCall)
-                and call.tool_index in incomplete_calls
+            if isinstance(item, ResponseFunctionToolCall) and (
+                call.tool_index in incomplete_calls
+                or not _complete_function_arguments(item.arguments)
             ):
                 item.status = "incomplete"
             self._record_called_name(request, item.call_id, call.name)
@@ -1507,6 +1517,11 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         for msg in context.messages[num_init_messages:]:
             output_items.extend(parse_output_message(msg))
+        for item in output_items:
+            if isinstance(
+                item, ResponseFunctionToolCall
+            ) and not _complete_function_arguments(item.arguments):
+                item.status = "incomplete"
         # Handle the generation stopped in the middle (if any).
         last_items = parse_remaining_state(context.parser)
         if last_items:
@@ -2620,6 +2635,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             if done:
                 if "status" in snapshot:
                     snapshot["status"] = status
+                if item.type == "function_call" and not _complete_function_arguments(
+                    snapshot["arguments"]
+                ):
+                    snapshot["status"] = "incomplete"
                 if status == "completed" and item.type in (
                     "web_search_call",
                     "code_interpreter_call",
@@ -3061,7 +3080,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         def _namespace_field(state: dict) -> dict:
             return {"namespace": state["namespace"]} if state["namespace"] else {}
 
-        def _close_tool_call_state(tool_index: int, cut_off: bool = False):
+        def _close_tool_call_state(tool_index: int):
             state = tool_call_states.get(tool_index)
             if state is None or state.get("done"):
                 return []
@@ -3114,8 +3133,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             else:
                 item_status = (
                     "incomplete"
-                    if cut_off
-                    or tool_index in _incomplete_tool_call_indices(tool_parser)
+                    if tool_index in _incomplete_tool_call_indices(tool_parser)
+                    or not _complete_function_arguments(arguments)
                     else "completed"
                 )
                 completed_item = ResponseFunctionToolCall(
@@ -3542,15 +3561,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             yield ev
         for ev in _close_message_item():
             yield ev
-        # Detectors that do not track call completion cannot tell a call cut off
-        # by the token limit from a finished one, so fall back to the finish reason.
-        detector = getattr(tool_parser, "detector", tool_parser)
-        cut_off = (
-            not hasattr(detector, "incomplete_tool_call_indices")
-            and self._status_from_finish_reason(finish_reason) != "completed"
-        )
         for tool_index in list(tool_call_states):
-            for ev in _close_tool_call_state(tool_index, cut_off=cut_off):
+            for ev in _close_tool_call_state(tool_index):
                 yield ev
 
         final_output_items = list(emitted_items)
