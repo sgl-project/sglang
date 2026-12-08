@@ -93,8 +93,10 @@ class DFlashDraftWindowRing:
 
         if dcp_size <= 1:
             raise ValueError("A DFLASH draft window ring serves only DCP > 1.")
-        if getattr(source_pool, "dsa_kv_cache_store_fp8", False) or getattr(
-            source_pool, "dcp_replicated", False
+        if (
+            not isinstance(source_pool, MLATokenToKVPool)
+            or source_pool.dsa_kv_cache_store_fp8
+            or source_pool.dcp_replicated
         ):
             raise ValueError(
                 "A DFLASH draft window ring needs a plain DCP-sharded MLA draft pool."

@@ -312,16 +312,28 @@ def dflash_window_mla_draft_attends_locally(config, dcp_size: int) -> bool:
     cute-dsl MLA draft backends read a per-runner DCP view. Whether this server runs
     it so is ``dflash_draft_attends_rank_local``.
     """
-    if dcp_size <= 1 or is_hip() or is_npu():
+    # Target configs reach here through mla_attention_dcp_size; only a DFLASH
+    # draft config carries dflash_config.
+    if (
+        dcp_size <= 1
+        or is_hip()
+        or is_npu()
+        or not getattr(config, "dflash_config", None)
+    ):
         return False
-    dflash = getattr(config, "dflash_config", None)
-    if not isinstance(dflash, dict) or dflash.get("attention_mode") != "mla":
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
+        get_dflash_layer_types,
+        parse_dflash_draft_config,
+    )
+
+    if not parse_dflash_draft_config(draft_hf_config=config).is_mla:
         return False
-    layer_types = getattr(config, "layer_types", None)
+    layer_types = get_dflash_layer_types(config)
     return (
         bool(layer_types)
         and all(t == "sliding_attention" for t in layer_types)
-        and getattr(config, "sliding_window", None) is not None
+        and get_dflash_attention_sliding_window_size(config) is not None
     )
 
 

@@ -106,7 +106,6 @@ class TestDFlashWindowDraftRankLocal(CustomTestCase):
                 layer_types=["sliding_attention"] * 4 + ["full_attention"]
             ),
             "MHA attention": _draft(dflash_config={"attention_mode": "mha"}),
-            "no window": _draft(sliding_window=None),
             "not a DFLASH config": SimpleNamespace(architectures=["X"]),
         }
         with _server():

@@ -1222,9 +1222,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         if self._draft_attends_rank_local():
+            from sglang.srt.layers.attention.trtllm_mla_backend import (
+                TRTLLMMLABackend,
+            )
+
             backend = self.draft_model_runner.attn_backend
-            if self.draft_window_ring is None or not hasattr(
-                backend, "set_draft_kv_ring"
+            # cutedsl_mla subclasses it; both read their KV via token_to_kv_pool.
+            if self.draft_window_ring is None or not isinstance(
+                backend, TRTLLMMLABackend
             ):
                 raise RuntimeError(
                     "DFLASH rank-local draft attention needs its window ring on a "
@@ -2792,15 +2797,11 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> None:
         """A verify block's committed rows into the draft pool (its DCP owner rule)
         and into the rank-local window ring (every row), one projection per layer."""
+        # The ring is built only for an MLA draft (dflash_draft_attends_rank_local),
+        # so every draft layer's attention writes MLA context KV.
         ring_pool = self.draft_window_ring.pool
         for layer in self.draft_model.layers:
-            attn = layer.self_attn
-            if not hasattr(attn, "write_context_kv"):
-                raise RuntimeError(
-                    "DFLASH draft window ring serves MLA draft layers only, got "
-                    f"{type(attn).__name__}."
-                )
-            attn.write_context_kv(
+            layer.self_attn.write_context_kv(
                 pool=self.draft_model_runner.token_to_kv_pool,
                 positions=positions,
                 hidden_states=self.draft_model.prepare_context_hidden_for_kv(

@@ -67,6 +67,11 @@ def profile(mem_fraction_static, *, available, pre, mm_reservation, draft_ring):
             "_dflash_draft_kv_ring_bytes",
             new=lambda self: int(draft_ring * (1 << 30)),
         ),
+        patch.object(
+            kcc.KVCacheConfigurator,
+            "_dflash_draft_window_ring_bytes",
+            new=lambda self: 0,
+        ),
     ):
         return configurator._profile_available_bytes(pre)
 

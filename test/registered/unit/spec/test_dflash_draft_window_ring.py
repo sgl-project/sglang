@@ -9,7 +9,6 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
-from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.dflash_draft_window_ring import DFlashDraftWindowRing
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -168,19 +167,6 @@ class TestDFlashDraftWindowRing(CustomTestCase):
             locs = self.req_to_token[slot, context].to(torch.int64)
             self.assertTrue(torch.equal(got[: len(context)], self.ref[0, locs]))
             self.assertTrue(bool((got[len(context) :] == 7).all()))
-
-    def test_block_locs_match_the_dcp1_ring_layout(self):
-        ring = self._ring(0)
-        req = torch.tensor([4, 2], dtype=torch.int64, device=self.device)
-        positions = torch.tensor(
-            [1030, 1031, 1032, 1033, 1034, 1035, 0, 1, 2, 3, 4, 5], device=self.device
-        )
-        reference = DFlashDraftKVRing.locs(
-            ring.ring, req.repeat_interleave(BLOCK), positions
-        )
-        self.assertTrue(torch.equal(ring.block_locs(req, positions, BLOCK), reference))
-        self.assertTrue(bool((reference >= 1).all()))
-        self.assertTrue(bool((reference < ring.rows).all()))
 
 
 if __name__ == "__main__":

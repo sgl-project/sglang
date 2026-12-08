@@ -223,7 +223,7 @@ def runner_dcp(model_runner):
     """The DCP view this runner's MLA attention executes under: the server's, or a
     rank-local one for a draft whose MLA execution width is 1."""
     parallel = get_parallel()
-    if not parallel.dcp_enabled or not getattr(model_runner, "is_draft_worker", False):
+    if not parallel.dcp_enabled or not model_runner.is_draft_worker:
         return parallel
     from sglang.srt.configs.model_config import dflash_draft_attends_rank_local
 
