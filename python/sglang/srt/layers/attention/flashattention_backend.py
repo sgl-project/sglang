@@ -65,7 +65,7 @@ from sglang.srt.speculative.ragged_verify import (
     build_ragged_target_verify_geometry,
 )
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import get_compiler_backend
+from sglang.srt.utils import cdiv, get_compiler_backend
 from sglang.srt.utils.device import get_device_capability
 
 if TYPE_CHECKING:
@@ -104,6 +104,16 @@ def _load_fa4_kernels(device_capability):
 
         set_batch_invariant(True)
     return flash_attn_varlen_func, flash_attn_with_kvcache, policy
+
+
+def _keep_fa3_window(
+    page_table: torch.Tensor, *, page_size: int, window_left: int
+) -> torch.Tensor:
+    # FA3 drops the window, and with it the local kernel's key tiling, when the page
+    # table spans <= window_left + 1 keys; the padded columns are never read.
+    # Workaround for sgl-project/sglang#56266; drop once sgl-flash-attn always keeps windows.
+    pad = cdiv(window_left + 2, page_size) - page_table.shape[1]
+    return torch.nn.functional.pad(page_table, (0, pad)) if pad > 0 else page_table
 
 
 def _should_disable_scheduler_metadata_precompute() -> bool:
@@ -396,6 +406,7 @@ class FlashAttentionBackend(AttentionBackend):
 
         # num_splits == 0 delegates SplitKV sizing to the selected FA runtime.
         deterministic = get_exec().deterministic.enable_deterministic_inference
+        self.deterministic_inference = deterministic
         if self._get_fa_runtime_policy is None:
             self.num_splits = 1 if deterministic else 0
             self.decode_num_splits = self.num_splits
@@ -2079,6 +2090,11 @@ class FlashAttentionBackend(AttentionBackend):
                     cache_seqlens=cache_seqlens,
                     cu_seqlens_q=cu_seqlens_q,
                     window_left=window_size[0],
+                )
+
+            if ver == 3 and window_size[0] >= 0 and self.deterministic_inference:
+                page_table = _keep_fa3_window(
+                    page_table, page_size=self.page_size, window_left=window_size[0]
                 )
 
             target_verify_uses_decode_policy = (
