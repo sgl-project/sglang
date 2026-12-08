@@ -45,14 +45,15 @@ _CHILD_SHARE = (
     "import os, torch\n"
     "from sglang.srt.multimodal.transport import shared_feature\n"
     "def share_feature(tensor):\n"
+    "    kept = []\n"
+    "    shared_feature.share_on_dispatch(\n"
+    "        tensor, key=None, on_shared=lambda _k, _t, shared: kept.append(shared)\n"
+    "    )\n"
+    "    _, offer = shared_feature.shared_dispatch(tensor)\n"
     "    fd = os.open('/dev/shm', os.O_TMPFILE | os.O_RDWR, 0o600)\n"
-    "    try:\n"
-    "        os.write(fd, tensor.numpy().tobytes())\n"
-    "        return shared_feature._share_file(\n"
-    "            fd, shape=tensor.shape, dtype=tensor.dtype\n"
-    "        )\n"
-    "    finally:\n"
-    "        os.close(fd)\n"
+    "    os.write(fd, tensor.numpy().tobytes())\n"
+    "    shared_feature.keep_dispatched_segment(fd, offer)\n"
+    "    return kept[0] if kept else None\n"
 )
 
 
@@ -140,6 +141,26 @@ def _open_files() -> int:
 def _receive(pointer: ShmPointerMMData) -> torch.Tensor:
     """What a scheduler rank does with a dispatched pointer."""
     return pickle.loads(pickle.dumps(pointer)).materialize()
+
+
+def _hit_burst(features: list[torch.Tensor]) -> int:
+    """Dispatch a cache hit of each feature without yielding, as one request's
+    images are, and return the descriptors held until the event loop runs."""
+
+    async def dispatch():
+        for feature in features:
+            shared_feature.share_on_dispatch(
+                feature, key=None, on_shared=lambda _key, _feature, _shared: None
+            )
+        opened = _open_files()
+        pointers = [ShmPointerMMData(feature) for feature in features]
+        held = _open_files() - opened
+        await asyncio.sleep(0)
+        for pointer in pointers:
+            _receive(pointer)
+        return held
+
+    return asyncio.run(dispatch())
 
 
 @dataclass(frozen=True)
@@ -606,6 +627,34 @@ class TestSharedFeatureTransport(CustomTestCase):
             del first
             gc.collect()
             self.assertIsNotNone(share_feature(torch.zeros(16)))
+
+    def test_first_hits_waiting_to_be_kept_count_against_the_file_limit(self):
+        """Each first hit's segment stays open until the event loop keeps it. A
+        burst of first hits must not hold more descriptors than the file limit
+        allows, or later segments fail with EMFILE."""
+        share_feature(torch.zeros(16))
+        gc.collect()
+        limit = shared_feature._shared_count + 2
+        features = [torch.full((16,), float(i)) for i in range(3)]
+        with patch.object(shared_feature, "_file_limit", return_value=limit):
+            self.assertEqual(_hit_burst(features), 2)
+
+    def test_a_feature_that_can_never_be_kept_is_sent_as_a_miss(self):
+        """A hit of a feature larger than this process's whole share of /dev/shm,
+        or of any feature once linking failed for good, must not hold its segment
+        open for a keep that is bound to fail."""
+        share_feature(torch.zeros(16))
+        feature = torch.zeros(2 * mmap.PAGESIZE // 4)
+        cases = {
+            "larger than the share": (
+                "_share_limit",
+                lambda _processes: mmap.PAGESIZE,
+            ),
+            "linking failed for good": ("_linking", False),
+        }
+        for name, (attribute, value) in cases.items():
+            with self.subTest(name), patch.object(shared_feature, attribute, value):
+                self.assertEqual(_hit_burst([feature]), 0)
 
     def test_share_limit_counts_only_live_shared_features(self):
         """Sharing stops at the limit and resumes once a shared feature is freed.

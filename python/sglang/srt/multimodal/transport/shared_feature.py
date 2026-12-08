@@ -82,21 +82,27 @@ def share_on_dispatch(
 
     Once that dispatch is sent, ``on_shared(key, tensor, shared)`` is called on
     the event loop with a read-only tensor over the kept file; dispatches of
-    ``shared`` link the file instead of copying. Nothing is kept when sharing is
-    unsupported, when it would pass this process's share of the limits, or when
-    the receiver unlinks the segment first. Writing to ``shared`` faults instead
-    of reaching receivers. This runs on a cache hit, before its request is sent,
-    so every check waits until then.
+    ``shared`` link the file instead of copying. A feature that could never be
+    kept, because linking does not work or it alone passes this process's share
+    of /dev/shm, is sent as a miss is. Nothing is kept either when the limits
+    are full at dispatch or when the receiver unlinks the segment first; a later
+    hit tries again. Writing to ``shared`` faults instead of reaching receivers.
     """
     global in_use
-    in_use = True
     tensor_id = id(tensor)
-    if tensor_id not in _shared_files:
-        _offers[tensor_id] = (
-            weakref.ref(tensor, lambda _: _offers.pop(tensor_id, None)),
-            key,
-            on_shared,
-        )
+    if tensor_id in _shared_files or not _could_share(tensor.nbytes):
+        return
+    in_use = True
+    _offers[tensor_id] = (
+        weakref.ref(tensor, lambda _: _offers.pop(tensor_id, None)),
+        key,
+        on_shared,
+    )
+
+
+def _could_share(nbytes: int) -> bool:
+    # Checks that a later hit cannot change, apart from a transient probe failure.
+    return _linking_works() and _whole_pages(nbytes) <= _share_limit(_processes)
 
 
 def prepare_feature_sharing(*, processes: int) -> None:
@@ -137,23 +143,39 @@ def shared_dispatch(tensor: torch.Tensor) -> tuple[Optional[str], Optional[tuple
 
 def keep_dispatched_segment(fd: int, offer: tuple) -> None:
     """Keep a written segment once its request is sent; takes ``fd``."""
+    tensor = offer[0]()
+    charged = 0 if tensor is None else _whole_pages(tensor.nbytes)
+    # Reserved before the descriptor waits for the loop, so a burst of first
+    # hits cannot hold more descriptors than the file limit allows.
+    if tensor is None or not _reserve(charged):
+        os.close(fd)
+        if tensor is not None:
+            print_warning_once(
+                "Cached multimodal features fill their share of /dev/shm or of "
+                "file descriptors; further ones stay in process memory, and their "
+                "cache hits copy them per request."
+            )
+        return
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         # Nothing sends this dispatch later, so keep the file now.
-        _keep_segment(fd, offer)
+        _keep_segment(fd, offer, charged)
         return
     # The request goes out before the loop runs this.
-    loop.call_soon(_keep_segment, fd, offer)
+    loop.call_soon(_keep_segment, fd, offer, charged)
 
 
-def _keep_segment(fd: int, offer: tuple) -> None:
+def _keep_segment(fd: int, offer: tuple, charged: int) -> None:
     tensor_ref, key, on_shared = offer
     tensor = tensor_ref()
     try:
-        if tensor is None or not _linking_works():
+        if tensor is None:
+            _release(charged)
             return
-        shared = _share_file(fd, shape=tensor.shape, dtype=tensor.dtype)
+        shared = _share_file(
+            fd, shape=tensor.shape, dtype=tensor.dtype, charged=charged
+        )
     finally:
         os.close(fd)
     if shared is not None:
@@ -161,19 +183,14 @@ def _keep_segment(fd: int, offer: tuple) -> None:
 
 
 def _share_file(
-    fd: int, *, shape: torch.Size, dtype: torch.dtype
+    fd: int, *, shape: torch.Size, dtype: torch.dtype, charged: int
 ) -> Optional[torch.Tensor]:
-    """Name a written segment for the cache and return a read-only tensor over it."""
+    """Name a written segment for the cache and return a read-only tensor over it.
+
+    Takes ``charged``, reserved with ``_reserve``; the tensor returns it when freed.
+    """
     _remove_files_of_dead_processes()
     nbytes = math.prod(shape) * dtype.itemsize
-    charged = _whole_pages(nbytes)
-    if not _reserve(charged):
-        print_warning_once(
-            "Cached multimodal features fill their share of /dev/shm or of file "
-            "descriptors; further ones stay in process memory, and their cache "
-            "hits copy them per request."
-        )
-        return None
     try:
         name, mapping = _name_and_map(fd, nbytes)
     except FileNotFoundError:
