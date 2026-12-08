@@ -68,8 +68,10 @@ def test_indexed_gate_rmsnorm_scale_shift(rows: int, hidden: int) -> None:
     assert torch.equal(y_got, y_ref)
 
 
-# Z-Image's 3840-wide rows at 1024x1024, a batch, a width not a power of two
-@pytest.mark.parametrize("shape", [(1, 4128, 3840), (2, 96, 3840), (1, 64, 1000)])
+# Z-Image's production width plus two widths with different square/reduction codegen.
+@pytest.mark.parametrize(
+    "shape", [(1, 4128, 3840), (2, 96, 3840), (1, 64, 1024), (1, 64, 1000)]
+)
 def test_rmsnorm_tanh_residual(shape) -> None:
     batch, _, dim = shape
     g = torch.Generator(device="cuda").manual_seed(sum(shape))
