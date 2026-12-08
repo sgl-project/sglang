@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import random
@@ -22,6 +23,16 @@ logger = logging.getLogger(__name__)
 
 # Max pages per batched storage IO call.
 STORAGE_BATCH_SIZE = 128
+# Keep "64-byte page hash + suffix + .bin" within the common 255-byte limit.
+_FILE_SUFFIX_MAX_BYTES = 255 - 64 - len(".bin")
+
+
+def _bounded_file_suffix(suffix: str) -> str:
+    encoded = suffix.encode("utf-8")
+    if len(encoded) <= _FILE_SUFFIX_MAX_BYTES:
+        return suffix
+    # Keep scanning stable across restarts; only previously unwritable names change.
+    return f"_{hashlib.sha256(encoded).hexdigest()[:32]}"
 
 
 @dataclass
@@ -1030,6 +1041,8 @@ class HiCacheFile(HiCacheStorage):
             )
             self.config_suffix += dcp_suffix
             self.tp_config_suffix += dcp_suffix
+        self.config_suffix = _bounded_file_suffix(self.config_suffix)
+        self.tp_config_suffix = _bounded_file_suffix(self.tp_config_suffix)
 
     def __init__(
         self, storage_config: HiCacheStorageConfig, file_path: str = "/tmp/hicache"

@@ -24,7 +24,7 @@ import torch
 
 from sglang.srt.managers import cache_controller
 from sglang.srt.managers.cache_controller import storage_model_name
-from sglang.srt.mem_cache.device_pool_info import MLABufferInfo
+from sglang.srt.mem_cache.device_pool_info import MLABufferInfo, MLASplitBuffers
 from sglang.srt.mem_cache.hicache_storage import HiCacheFile, HiCacheStorageConfig
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
@@ -216,6 +216,34 @@ class TestStorageModelName(CustomTestCase):
                     _mla_record_format_tag(info, kv_cache_dim),
                 )
 
+    def test_native_split_records_keep_legacy_key_behavior(self):
+        buffer = torch.zeros((16, 1, 576), dtype=torch.uint8)
+        split = MLASplitBuffers(
+            k=buffer,
+            v=None,
+            index_k=None,
+            index_scales=None,
+            index_layer_indices=(),
+            k_width=576,
+            v_width=0,
+            index_width=0,
+        )
+        info = MLABufferInfo(
+            buffers=split,
+            data_ptrs=None,
+            layer_indices=(0,),
+            device_layer_num=1,
+            page_size=1,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            kv_cache_dim=576,
+            dtype=torch.uint8,
+            device=buffer.device,
+            packed_fp8=False,
+            scales=None,
+        )
+        self.assertIsNone(_mla_record_format_tag(info, 576))
+
     def test_mla_record_format_isolates_file_pages_in_both_directions(self):
         raw = _dummy_mla_host(576, packed_fp8=False)
         scaled = _dummy_mla_host(656, packed_fp8=True)
@@ -250,6 +278,23 @@ class TestStorageModelName(CustomTestCase):
             )
             torch.testing.assert_close(raw_result, raw_payload)
             torch.testing.assert_close(scaled_result, scaled_payload)
+
+    def test_long_fp8_model_name_uses_bounded_file_suffix(self):
+        raw = _dummy_mla_host(576, packed_fp8=False)
+        self.addCleanup(raw.destroy)
+        model_name = storage_model_name("org/" + "x" * 220, raw, torch.float8_e4m3fn)
+        key = "a" * 64
+        payload = torch.arange(64, dtype=torch.uint8)
+        with tempfile.TemporaryDirectory() as root:
+            store = HiCacheFile(_config(model_name), file_path=root)
+            self.assertLessEqual(
+                len((key + store.config_suffix + ".bin").encode()), 255
+            )
+            self.assertTrue(store.set(key, payload))
+            reader = HiCacheFile(_config(model_name), file_path=root)
+            self.assertTrue(reader.exists(key))
+            result = reader.get(key, torch.empty_like(payload))
+            torch.testing.assert_close(result, payload)
 
     def test_controller_uses_resolved_device_dtype(self):
         """Host/FP8 backing bytes must not replace the logical dtype in keys."""

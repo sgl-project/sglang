@@ -96,7 +96,13 @@ class MLAHostAllocation(msgspec.Struct, frozen=True, kw_only=True):
 
 def _mla_record_format_tag(
     buffer_info: MLABufferInfo | MLAHostAllocation, kv_cache_dim: int
-) -> str:
+) -> Optional[str]:
+    if isinstance(buffer_info, MLABufferInfo) and (
+        isinstance(buffer_info.buffers, MLASplitBuffers)
+        or buffer_info.native_buffers is not None
+    ):
+        # Native split records have component-specific layouts not captured here.
+        return None
     has_scales = (
         buffer_info.packed_fp8 or getattr(buffer_info, "scales", None) is not None
     )
