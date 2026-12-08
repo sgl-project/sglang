@@ -208,6 +208,7 @@ def test_midpoints_saturation_and_nonfinite(
             static_per_tensor_quant,
             raising=False,
         )
+    # Mirror the fresh-process setting; the patched module flags choose each policy.
     with envs.SGLANG_USE_AITER.override(use_aiter):
         _run(q, k, v, kc, vc, slots, pos, table, q_original, scale)
         want, _ = scaled_fp8_quant(q_original.flatten(1), scale)

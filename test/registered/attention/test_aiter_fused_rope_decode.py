@@ -1,4 +1,7 @@
-"""gfx1250 writer-to-AITER decode and changed-input graph integration."""
+"""gfx1250 writer-to-AITER decode and changed-input graph integration.
+
+Manual-only on gfx1250; the generic AMD runner may skip this architecture.
+"""
 
 import sys
 from types import SimpleNamespace
