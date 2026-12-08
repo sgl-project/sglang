@@ -2267,6 +2267,28 @@ class TestQwen3CoderDetector(unittest.TestCase):
         self.assertEqual(result.normal_text, text)
         self.assertEqual(len(result.calls), 0)
 
+    def test_partial_string_arguments_are_released_without_changing_the_call(self):
+        opening = "<tool_call><function=get_current_weather><parameter=location>\n"
+        ending = "\n</parameter><parameter=days>4</parameter></function></tool_call>"
+        for value in ['你好 "S\\F"\n<param not a tag', "NULL", "nullify", ""]:
+            full = opening + value + ending
+            expected = self.detector.detect_and_parse(full, self.tools).calls[0]
+            detector = Qwen3CoderDetector()
+            emitted = []
+            for pos, ch in enumerate(full):
+                piece = detector.parse_streaming_increment(ch, self.tools)
+                self.assertEqual(piece.normal_text, "")
+                emitted.extend(piece.calls)
+                if pos + 1 == len(opening) + len(value) and value.startswith("你好"):
+                    self.assertIn("你好", "".join(call.parameters for call in emitted))
+            self.assertEqual(
+                [call.name for call in emitted if call.name], [expected.name]
+            )
+            self.assertEqual(
+                json.loads("".join(call.parameters for call in emitted)),
+                json.loads(expected.parameters),
+            )
+
     def test_single_tool_call_with_text_prefix(self):
         """
         Test parsing of tool call with preceding text.
