@@ -2,6 +2,7 @@
 title: Amazon Ergo
 description: "Deploy Amazon Ergo (1.1T / 55B active MoE, 1M context) with SGLang on NVIDIA GB300, Vera Rubin, B300, GB200, B200, and 2× DGX Station using MXFP4, MXFP8, BF16, and DSpark speculative decoding, and on AWS Trainium3 (trn3.48xlarge) with MXFP4 and prefill/decode disaggregation over EFA."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

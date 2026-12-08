@@ -574,6 +574,7 @@ def ragged_mqa_logits(
     ks: torch.Tensor,
     ke: torch.Tensor,
     metadata=None,
+    ks_cpu: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """gfx950 prefill logits of the rows ``q`` over the gathered index-K ``kv_fp8``:
     the MXFP4 kernel for FP4 keys (with the batch's schedules, fp4_logits_plans, when
@@ -583,7 +584,7 @@ def ragged_mqa_logits(
 
         plans = None if metadata is None else fp4_logits_plans(metadata)
         return fp4_index_hip.fp4_ragged_mqa_logits(
-            q, weights, indexer.softmax_scale, kv_fp8, ks, ke, plans
+            q, weights, indexer.softmax_scale, kv_fp8, ks, ke, plans, ks_cpu=ks_cpu
         )
     kv, scale = kv_fp8
     # clean_logits=False: the top-k transform masks invalid positions via ks/ke
@@ -596,7 +597,8 @@ def tp_split_topk_rows(
     """An equal-stride ``[world * max(sizes), topk]`` top-k buffer and this rank's
     ``rows`` of its slot, so the TP-split gather is aiter's in-place all-gather instead
     of PyNCCL ``all_gatherv``."""
-    group, _, _, sizes = tp_split
+    group = tp_split.group
+    sizes = tp_split.rows_per_rank
     slot = max(sizes)
     buf = torch.empty((group.world_size * slot, topk), device=device, dtype=torch.int32)
     mine = group.rank_in_group * slot
@@ -606,7 +608,8 @@ def tp_split_topk_rows(
 def tp_split_gather_topk(tp_split, buf: torch.Tensor, out: torch.Tensor) -> None:
     """Gather ``tp_split_topk_rows``'s slots and write every rank's rows to ``out``
     in rank order, which is row order, without the slots' padding."""
-    group, _, _, sizes = tp_split
+    group = tp_split.group
+    sizes = tp_split.rows_per_rank
     slot = buf.shape[0] // group.world_size
     mine = group.rank_in_group * slot
     # int32 rows travel as float32 bits (the custom all-gather is typed)
