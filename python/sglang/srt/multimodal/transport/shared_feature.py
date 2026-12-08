@@ -102,7 +102,7 @@ def share_on_dispatch(
 
 def _could_share(nbytes: int) -> bool:
     # Checks that a later hit cannot change, apart from a transient probe failure.
-    return _linking_works() and _whole_pages(nbytes) <= _share_limit(_processes)
+    return _linking_works() and nbytes <= _share_limit(_processes)
 
 
 def prepare_feature_sharing(*, processes: int) -> None:
@@ -337,7 +337,9 @@ def _whole_pages(nbytes: int) -> int:
 def _share_limit(processes: int) -> int:
     stats = os.statvfs(_SHM_DIR)
     # Arbitrary: leave half of /dev/shm for per-request segments and other users such as NCCL.
-    return stats.f_blocks * stats.f_frsize // 2 // processes
+    allowance = stats.f_blocks * stats.f_frsize // 2 // processes
+    # tmpfs charges whole pages; a partial page cannot fund another feature
+    return allowance - allowance % mmap.PAGESIZE
 
 
 @functools.cache
