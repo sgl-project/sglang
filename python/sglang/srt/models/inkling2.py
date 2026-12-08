@@ -75,12 +75,13 @@ from sglang.srt.runtime_context import (
 VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 32
 
 
-def _fused_attn_res_norm():
+def _fused_attn_res_norm(hidden_size):
     """(can_use, run) of the fused block attn_res + RMSNorm on this GPU, or None.
 
     One contract, a kernel per arch: SM120's covers hidden 2304 (up to 4 blocks and
-    64 tokens, in the module of the looped-pass controllers), SM90's covers 2304 and
-    4608 (up to 8 blocks, any token count). What `can_use` refuses runs the unfused chain.
+    64 tokens, in the module of the looped-pass controllers), SM90's covers 4608
+    (up to 8 blocks, any token count); Mini on SM90 keeps the unfused chain.
+    What `can_use` refuses runs the unfused chain.
     """
     platform = get_platform()
     if platform.is_sm120:
@@ -88,7 +89,7 @@ def _fused_attn_res_norm():
             norm_ctrl_sm120.can_use_attn_res_norm_sm120,
             norm_ctrl_sm120.attn_res_norm_bf16,
         )
-    if platform.is_sm90:
+    if platform.is_sm90 and hidden_size in attn_res_norm_sm90.HIDDEN_SIZES:
         return (
             attn_res_norm_sm90.can_use_attn_res_norm_sm90,
             attn_res_norm_sm90.attn_res_norm_sm90,
@@ -103,7 +104,7 @@ class Inkling2DecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_local = layer_id in config.local_layer_ids
         self.fused_norms = get_platform().is_hip
-        self.fused_attn_res_norm = _fused_attn_res_norm()
+        self.fused_attn_res_norm = _fused_attn_res_norm(config.hidden_size)
         # ROCm: the routed decode epilogue sums in another order than prefill
         self.routed_epilogue = not (
             self.fused_norms and get_exec().deterministic.enable_deterministic_inference
@@ -460,7 +461,7 @@ class Inkling2CausalLLM(nn.Module):
         self.config = config
         self.hidden_size = config.hidden_size
         self.start_layer, self.end_layer = 0, config.num_attention_layers
-        self.fused_attn_res_norm = _fused_attn_res_norm()
+        self.fused_attn_res_norm = _fused_attn_res_norm(config.hidden_size)
         self.layers_to_capture: list[int] = []
         self.embed_tokens = VocabParallelEmbedding(
             config.padded_vocab_size,

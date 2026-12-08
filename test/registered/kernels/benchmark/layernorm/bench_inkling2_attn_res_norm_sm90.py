@@ -13,6 +13,7 @@ register_cuda_ci(
 )
 
 EPS = 1e-6
+HIDDEN = 4608  # Inkling 2 Small
 # (completed blocks, queries, addend): q/k/v input of the last global layer, the MLP input
 # inside a block, and the output norm, all with Inkling 2 Small's 8 blocks.
 SEAMS = {"qkv": (8, 3, False), "mlp": (8, 1, True), "output": (8, 1, False)}
@@ -27,19 +28,18 @@ def unfused(blocks, partial, addend, queries, weights):
     return out
 
 
-@marker.parametrize("hidden", [4608, 2304], [4608])
 @marker.parametrize("seam", list(SEAMS), ["qkv"])
 @marker.parametrize("tokens", [1, 8, 64, 512, 8192], [1, 64])
 @marker.benchmark("impl", ["fused", "unfused"], gate=["fused"])
-def benchmark(tokens: int, seam: str, hidden: int, impl: str):
+def benchmark(tokens: int, seam: str, impl: str):
     if torch.cuda.get_device_capability() != (9, 0):
         return marker.skip("SM90 only")
     n_blocks, n_q, has_addend = SEAMS[seam]
-    rows = torch.randn(n_blocks + 2, tokens, hidden, device="cuda").bfloat16()
+    rows = torch.randn(n_blocks + 2, tokens, HIDDEN, device="cuda").bfloat16()
     blocks, partial = list(rows[:n_blocks]), rows[-2]
     addend = rows[-1] if has_addend else None
-    queries = torch.randn(n_q, hidden, device="cuda") * hidden**-0.5
-    weights = torch.randn(n_q, hidden, device="cuda").bfloat16()
+    queries = torch.randn(n_q, HIDDEN, device="cuda") * HIDDEN**-0.5
+    weights = torch.randn(n_q, HIDDEN, device="cuda").bfloat16()
     args = (blocks, partial, addend, queries, weights)
     torch.testing.assert_close(fused(*args), unfused(*args), rtol=2**-7, atol=1e-2)
     return marker.do_bench({"fused": fused, "unfused": unfused}[impl], input_args=args)

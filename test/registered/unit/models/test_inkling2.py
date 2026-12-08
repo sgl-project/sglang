@@ -613,12 +613,14 @@ def test_epd_rebuild_matches_colocated_expansion():
         build_encoder_inputs(images, Modality.VIDEO)
 
 
-def test_sm90_takes_its_fused_attn_res_norm():
-    """Hopper runs the attn_res + RMSNorm seams through the SM90 fused kernel."""
+def test_sm90_fuses_attn_res_norm_for_small_only():
+    """On Hopper, Small (hidden 4608) runs the attn_res + RMSNorm seams through the SM90
+    fused kernel, and Mini (hidden 2304) keeps the unfused chain."""
     with override_platform(is_sm90=True, is_sm120=False):
-        fused = inkling2_model._fused_attn_res_norm()
-    assert fused is not None
-    assert fused[1] is inkling2_model.attn_res_norm_sm90.attn_res_norm_sm90
+        small = inkling2_model._fused_attn_res_norm(4608)
+        mini = inkling2_model._fused_attn_res_norm(2304)
+    assert small[1] is inkling2_model.attn_res_norm_sm90.attn_res_norm_sm90
+    assert mini is None
 
 
 def test_mxfp8_cache_needs_the_fused_decode_prologue():
