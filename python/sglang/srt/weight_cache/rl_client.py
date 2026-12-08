@@ -114,6 +114,7 @@ class WeightCacheRLClient:
         all_keys: List[str] = []
         retained_tensors: List[torch.Tensor] = []
         num_buckets = 0
+        sent_any_bucket = False
         try:
             send_msg(
                 sock,
@@ -155,6 +156,7 @@ class WeightCacheRLClient:
                         "weights": payload,
                     },
                 )
+                sent_any_bucket = True
                 if not zero_copy_ipc:
                     ack = recv_msg(sock)
                     if ack.get("type") != "bucket_ack":
@@ -187,6 +189,26 @@ class WeightCacheRLClient:
             result["client_elapsed_ms"] = round((time.perf_counter() - tic) * 1000.0, 2)
             result["buckets"] = num_buckets
             return result
+        except BaseException:
+            # Under zero_copy_ipc=True, notify the daemon to abort and wait for
+            # its synchronized error frame BEFORE releasing retained_tensors!
+            if zero_copy_ipc and sent_any_bucket:
+                try:
+                    send_msg(
+                        sock,
+                        {
+                            "type": "abort",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "op_id": op_id,
+                        },
+                    )
+                    while True:
+                        msg = recv_msg(sock)
+                        if msg.get("type") != "bucket_ack":
+                            break
+                except Exception:
+                    pass
+            raise
         finally:
             retained_tensors.clear()
             sock.close()
@@ -212,21 +234,27 @@ class WeightCacheRLClient:
         with ``zero_copy_ipc=False`` never overwrite earlier buckets before send.
         """
 
+        clone_for_batching = not zero_copy_ipc
+
         def _lazy_buckets() -> Iterable[List[Tuple[str, torch.Tensor]]]:
             if pre_bucketed:
                 for batch in named_tensors_or_buckets:
                     if batch:
-                        yield list(batch)
+                        if clone_for_batching and len(self.daemon_sockets) > 1 and socket_index is None:
+                            yield [(n, t.detach().clone()) for n, t in batch]
+                        else:
+                            yield list(batch)
                 return
             cur: List[Tuple[str, torch.Tensor]] = []
             cur_bytes = 0
             for name, tensor in named_tensors_or_buckets:
                 t_bytes = int(tensor.numel()) * int(tensor.element_size())
+                t_item = tensor.detach().clone() if clone_for_batching else tensor.detach()
                 if cur and cur_bytes + t_bytes > bucket_bytes:
                     yield cur
                     cur = []
                     cur_bytes = 0
-                cur.append((name, tensor))
+                cur.append((name, t_item))
                 cur_bytes += t_bytes
             if cur:
                 yield cur

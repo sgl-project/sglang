@@ -1442,9 +1442,9 @@ class WeightCacheDaemon:
                 raise RuntimeError(
                     "direct-VMM streaming ingest did not reach END_OF_STREAM"
                 )
-            # Build temporary manifest first to compute content BLAKE3 digests,
-            # then derive a content-addressed version ID (prevents reusing an
-            # evicted version ID with different weight bytes even if op_id repeats!).
+            # Build provisional manifest to compute per-rank BLAKE3 storage
+            # digests; Vote 1 combines all ranks' local digests in rank order
+            # to form a single group-wide content-addressed version ID.
             provisional = build_direct_vmm_manifest(
                 template_manifest,
                 rw_storages,
@@ -1453,28 +1453,13 @@ class WeightCacheDaemon:
                 built_objects=built_objs,
                 pre_load_scalars=pre_load_scalars,
             )
-            ver_hasher = hashlib.sha256()
-            ver_hasher.update(template_manifest.version.encode())
-            ver_hasher.update(op_id.encode())
+            local_hasher = hashlib.sha256()
+            local_hasher.update(template_manifest.version.encode())
+            local_hasher.update(op_id.encode())
             for s_name in sorted(provisional.storages):
-                ver_hasher.update((provisional.storages[s_name].digest or "").encode())
-            new_version = ver_hasher.hexdigest()
-            if self.registry is not None and self.registry.has_version(
-                target_tag, new_version
-            ):
-                raise RuntimeError(
-                    f"version {new_version[:12]} for op_id={op_id!r} already exists; "
-                    "retry with a fresh op_id"
-                )
-            if (
-                self.allocation_pool is not None
-                and self.allocation_pool.version_alloc_ids((target_tag, new_version))
-                is not None
-            ):
-                raise RuntimeError(
-                    f"version {new_version[:12]} is already registered in VmmAllocationPool"
-                )
-            new_manifest = msgspec.structs.replace(provisional, version=new_version)
+                local_hasher.update((provisional.storages[s_name].digest or "").encode())
+            local_digest = local_hasher.digest()
+            new_manifest = provisional
             # Release model AND clear process-wide caches (_ROPE_DICT, etc.)
             # BEFORE unmapping the temporary daemon RW VMM VA!
             self.model = model
@@ -1488,6 +1473,7 @@ class WeightCacheDaemon:
             new_transport.attach_direct_vmm_stage(entries, pinned)
         except BaseException as exc:
             ingest_error = f"direct_vmm ingest_from_stream failed: {exc}"
+            local_digest = b""
             if model is not None:
                 self.model = model
                 self._models = [model]
@@ -1501,13 +1487,19 @@ class WeightCacheDaemon:
                 except Exception:
                     pass
 
-        # Vote 1: Gloo consensus across all TP/PP daemon ranks before staging.
+        # Vote 1: Gloo consensus across all TP/PP daemon ranks; combine every
+        # rank's local_digest in rank order into one shared content-addressed version.
         if group is not None and getattr(group, "world_size", 1) > 1:
-            agree_payload = msgspec.msgpack.encode(
-                (group_tag, new_version, op_id)
-            )
+            agree_payload = msgspec.msgpack.encode((group_tag, op_id))
             try:
-                vote(group=group, ballot=Ballot(error=ingest_error, agree=agree_payload))
+                v1_ballots = vote(
+                    group=group,
+                    ballot=Ballot(
+                        error=ingest_error,
+                        agree=agree_payload,
+                        payload=local_digest,
+                    ),
+                )
             except BaseException:
                 if direct_backend is not None:
                     try:
@@ -1515,18 +1507,47 @@ class WeightCacheDaemon:
                     except Exception:
                         pass
                 raise
+            grp_hasher = hashlib.sha256()
+            for b in v1_ballots:
+                grp_hasher.update(b.payload or b"")
+            new_version = grp_hasher.hexdigest()
         elif ingest_error is not None:
             raise RuntimeError(ingest_error)
+        else:
+            new_version = local_digest.hex()
 
         assert new_manifest is not None and new_transport is not None
         assert self.registry is not None
+        new_manifest = msgspec.structs.replace(new_manifest, version=new_version)
         stage_error: Optional[str] = None
         staged_ok = False
         try:
+            if self.registry.has_version(target_tag, new_version):
+                raise RuntimeError(
+                    f"version {new_version[:12]} for op_id={op_id!r} already exists; "
+                    "retry with a fresh op_id"
+                )
+            if (
+                self.allocation_pool is not None
+                and self.allocation_pool.version_alloc_ids((target_tag, new_version))
+                is not None
+            ):
+                raise RuntimeError(
+                    f"version {new_version[:12]} is already registered in VmmAllocationPool"
+                )
             self.registry.stage(target_tag, new_manifest, new_transport)
             staged_ok = True
         except BaseException as exc:
             stage_error = f"direct_vmm registry.stage failed: {exc}"
+            if (
+                self.allocation_pool is not None
+                and self.allocation_pool.version_alloc_ids((target_tag, new_version))
+                is not None
+            ):
+                try:
+                    self.allocation_pool.unpin_version((target_tag, new_version))
+                except Exception:
+                    pass
             if direct_backend is not None:
                 try:
                     direct_backend.abort_direct_vmm_stage()

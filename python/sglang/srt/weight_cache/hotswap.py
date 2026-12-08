@@ -1384,11 +1384,13 @@ def snapshot_model_plain_scalars(model: nn.Module) -> Dict[Tuple[str, str], Any]
     """Snapshot every plain scalar attribute (int/float/bool/str/None) across
     all modules on ``model`` BEFORE ``load_weights_and_postprocess()`` so
     ``build_direct_vmm_manifest()`` detects any scalar mutated from its
-    construction default (even when absent from ``v0.ops``)."""
+    construction default (even when absent from ``v0.ops``). Excludes PyTorch
+    internal/mode fields such as ``training``."""
+    _SKIP_FIELDS = {"training"}
     snap: Dict[Tuple[str, str], Any] = {}
     for mod_name, mod in model.named_modules(remove_duplicate=False):
         for k, v in vars(mod).items():
-            if k.startswith("_"):
+            if k.startswith("_") or k in _SKIP_FIELDS:
                 continue
             if isinstance(v, (int, float, bool, str)) or v is None:
                 snap[(mod_name, k)] = v
