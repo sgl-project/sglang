@@ -1052,6 +1052,98 @@ class TestBufferModeStreamedRestore(
         self.assertTrue(torch.equal(got_v, expected_full[1]))
         self._assert_clean_idle(cons2, avail2)
 
+    def test_stale_load_back_ack_after_cancel_and_reprefetch_preserves_new_stream(self):
+        """A stale intermediate H2D ack after cancel + re-prefetch frees only its
+        own device rows and preserves the new attempt's stream and anchor lock."""
+        cfg = CacheConfig(page_size=4, components=(ComponentType.FULL,), kv_size=256)
+        storage_dir = self._make_storage_dir()
+        # 10 pages (40 tokens) with a 36-token host pool -> 16-token chunk 1 so
+        # a second stream's chunk 1 fits while chunk 1's stale H2D is in flight.
+        seq = self._make_seq(1200, 10)
+        expected_full, _, _ = self._produce_l3(cfg, storage_dir, seq, full_base=410.0)
+
+        cons, cons_alloc, _ = self._build_cache(
+            cfg, storage_dir, hicache_ratio=0.125, prefetch_policy="best_effort"
+        )
+        avail0 = self._host_avail_sizes(cons)
+        req_handle = CacheRequestHandle("stream-stale-ack", 0)
+
+        # Hold loading_check so chunk 1's H2D stays in flight while we cancel
+        # and immediately re-prefetch with the exact same handle.
+        orig_loading_check = cons.loading_check
+        with mock.patch.object(cons, "loading_check", return_value=None):
+            cons.prefetch_from_storage(
+                req_handle, cons.root_node_handle(), array("q", seq), None, None
+            )
+            self._pump_hicache_until(
+                cons,
+                lambda: bool(cons.buffer_pipeline.ongoing_buffer_load_back),
+                "Chunk 1 H2D did not launch",
+            )
+            stale_load_ids = set(cons.buffer_pipeline.ongoing_buffer_load_back)
+            self.assertEqual(len(stale_load_ids), 1)
+
+            # Cancel via best_effort (frees anchor lock, pops old stream state).
+            self.assertTrue(cons.check_prefetch_progress(req_handle))
+            self.assertFalse(cons.buffer_pipeline.has_active_stream(req_handle))
+
+            # Switch policy to wait_complete and start a brand-new stream attempt
+            # on the same handle while the old H2D ack is still pending.
+            cons.prefetch_stop_policy = "wait_complete"
+            cons.prefetch_from_storage(
+                req_handle, cons.root_node_handle(), array("q", seq), None, None
+            )
+            self._pump_hicache_until(
+                cons,
+                lambda: cons.buffer_pipeline.has_active_stream(req_handle),
+                "New stream attempt did not start",
+            )
+            new_stream = cons.buffer_pipeline._stream._states[req_handle]
+            new_op = cons.ongoing_prefetch.get(req_handle)
+            # Re-install an explicit anchor lock sentinel to confirm stale ack
+            # never calls release_anchor_lock(req_handle).
+            orig_release = cons.buffer_pipeline.release_anchor_lock
+            release_calls = []
+
+            def _track_release(handle):
+                release_calls.append(handle)
+                return orig_release(handle)
+
+            with mock.patch.object(
+                cons.buffer_pipeline,
+                "release_anchor_lock",
+                side_effect=_track_release,
+            ):
+                # Drain ONLY the stale ack from load_back.
+                stale_id = next(iter(stale_load_ids))
+                while stale_id in cons.buffer_pipeline.ongoing_buffer_load_back:
+                    orig_loading_check(finish_count=1)
+                self.assertEqual(release_calls, [])
+            self.assertIs(
+                cons.buffer_pipeline._stream._states.get(req_handle), new_stream
+            )
+            if new_op is not None:
+                self.assertIs(cons.ongoing_prefetch.get(req_handle), new_op)
+
+        # Let the new stream complete normally and verify bit-exact KV + clean idle.
+        self._pump_hicache_until(
+            cons,
+            lambda: (
+                cons.check_prefetch_progress(req_handle)
+                and cons.buffer_pipeline.has_staged(req_handle)
+            ),
+            "New stream attempt did not finish staging after stale ack",
+        )
+        req, spliced_len, _ = self._consume_staged(cons, req_handle, seq)
+        self.assertEqual(req.prefix_len + spliced_len, len(seq))
+        m = match_prefix(cons, seq)
+        got_k, got_v = self._snapshot_full_kv(
+            cons_alloc, cons.path_device_indices(m.last_device_node)
+        )
+        self.assertTrue(torch.equal(got_k, expected_full[0]))
+        self.assertTrue(torch.equal(got_v, expected_full[1]))
+        self._assert_clean_idle(cons, avail0)
+
 
 if __name__ == "__main__":
     unittest.main()

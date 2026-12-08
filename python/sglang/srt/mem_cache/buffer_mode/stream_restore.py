@@ -68,6 +68,7 @@ class StreamPrefetchState(msgspec.Struct):
     tail_comp_xfers: dict[ComponentType, list[PoolTransfer]]
     tail_sidecar_xfers: list[PoolTransfer]
     storage_read_metadata: Optional[dict]
+    kv_event_metadata: Optional[dict] = None
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
     in_flight_is_intermediate: bool = True
 
@@ -467,6 +468,7 @@ class BufferStreamRestore:
                 if t.indices_from_pool is not None
             ],
             storage_read_metadata=operation.storage_read_metadata,
+            kv_event_metadata=operation.kv_event_metadata,
             media_identity=media_identity,
             in_flight_is_intermediate=True,
         )
@@ -907,6 +909,7 @@ class BufferStreamRestore:
             pool_transfers=next_pool_transfers or None,
             storage_read_metadata=stream.storage_read_metadata,
         )
+        next_op.kv_event_metadata = stream.kv_event_metadata
         next_op.storage_start = len(chunk_prefix_tokens)
         next_op.storage_hit_count = stream.remaining_tokens
         next_op.stats_requested_tokens = stream.requested_tokens
