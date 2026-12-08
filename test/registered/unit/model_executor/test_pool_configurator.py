@@ -592,11 +592,25 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(allocation_bytes(full_tokens), available)
         self.assertGreater(allocation_bytes(full_tokens + page_size), available)
 
-    def _nvfp4_swa_pool_sizes(self, *, needs_dequant_workspace=False, **layout):
+    _NATIVE_FP4_ACCESSES = (("prefill", "native_fp4"), ("decode", "native_fp4"))
+
+    def _nvfp4_swa_pool_sizes(
+        self,
+        *,
+        accesses=_NATIVE_FP4_ACCESSES,
+        method_name="nvfp4",
+        per_layer_q_heads=None,
+        draft_kv_cache_dtype=None,
+        **layout,
+    ):
         """Size an FP4 hybrid SWA pool (2 full + 3 sliding-window layers) for a
         100 MB budget, with a fake FP4 method that costs 3 bytes per element
-        plus a 1000-byte-per-head workspace."""
-        import torch
+        plus a 1000-byte-per-head workspace. ``draft_kv_cache_dtype`` adds a
+        one-full-layer EAGLE draft that resolves that KV dtype."""
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            KVCacheAttentionAccessKind,
+            KVCacheAttentionPhase,
+        )
 
         layout = {"num_kv_heads": 4, "head_dim": 64, **layout}
         mr = _make_model_runner(
@@ -608,17 +622,41 @@ class TestHybridSWAConfigurator(CustomTestCase):
             **layout,
         )
         mr.kv_cache_dtype = torch.float4_e2m1fn_x2
-        mr.kv_cache_dtype_str = "nvfp4"
+        mr.kv_cache_dtype_str = method_name
+        if per_layer_q_heads is not None:
+            mr.model_config.hf_text_config = SimpleNamespace(
+                num_attention_heads_per_layer=per_layer_q_heads
+            )
+        if draft_kv_cache_dtype is not None:
+            mr.spec_algorithm.is_eagle.return_value = True
+            mr.spec_algorithm.is_none.return_value = False
+            mr.spec_aux_config.eagle_draft_num_layers = 1
 
         method = MagicMock()
+        method.name = method_name
         method.compute_cell_size.side_effect = self._fp4_cell_size
-        method.needs_dequant_workspace.return_value = needs_dequant_workspace
+        method.active_attention_accesses.return_value = tuple(
+            SimpleNamespace(
+                phase=KVCacheAttentionPhase(phase),
+                kind=KVCacheAttentionAccessKind(kind),
+            )
+            for phase, kind in accesses
+        )
         with (
             mock_cpu_env(kv_size=1),
+            patch(
+                "torch._utils._element_size",
+                side_effect=lambda dtype: 2 if dtype == torch.bfloat16 else 1,
+            ),
             patch(
                 "sglang.srt.layers.quantization.fp4_kv_cache_quant_method."
                 "get_kv_cache_quant_method",
                 return_value=method,
+            ),
+            patch(
+                "sglang.srt.model_executor.pool_configurator."
+                "_eagle_draft_kv_cache_dtype",
+                return_value=draft_kv_cache_dtype,
             ),
         ):
             from sglang.srt.model_executor.pool_configurator import (
@@ -656,11 +694,42 @@ class TestHybridSWAConfigurator(CustomTestCase):
                 with self.assertRaisesRegex(NotImplementedError, "head layout"):
                     self._nvfp4_swa_pool_sizes(**layout)
 
-    def test_nvfp4_rejects_dequant_workspace_prefill(self):
-        """FlashInfer dequant-workspace prefill (SM120, or the flashinfer prefill
-        backend) cannot read the hybrid SWA pool: reject it at startup."""
-        with self.assertRaisesRegex(NotImplementedError, "dequant-workspace"):
-            self._nvfp4_swa_pool_sizes(needs_dequant_workspace=True)
+    def test_nvfp4_rejects_non_native_attention(self):
+        """Only native NVFP4 attention reads the hybrid SWA pool: FlashInfer
+        dequant-workspace prefill (SM120, or the flashinfer prefill backend)
+        and fp4_mx_block16's plain accesses are rejected at startup."""
+        for method_name, accesses in (
+            ("nvfp4", (("prefill", "dequant_workspace"), ("decode", "native_fp4"))),
+            ("fp4_mx_block16", (("prefill", "plain"), ("decode", "plain"))),
+        ):
+            with self.subTest(method_name=method_name, accesses=accesses):
+                with self.assertRaisesRegex(
+                    NotImplementedError, "needs native NVFP4 attention"
+                ):
+                    self._nvfp4_swa_pool_sizes(
+                        method_name=method_name, accesses=accesses
+                    )
+
+    def test_nvfp4_rejects_per_layer_query_heads(self):
+        """The native NVFP4 output buffer has one query head count, so a model
+        whose layers differ (Laguna: 48 full, 64 sliding-window) is rejected."""
+        with self.assertRaisesRegex(NotImplementedError, "query head counts"):
+            self._nvfp4_swa_pool_sizes(per_layer_q_heads=[48, 48, 64, 64, 64])
+        # Uniform per-layer heads are fine.
+        self._nvfp4_swa_pool_sizes(per_layer_q_heads=[48] * 5)
+
+    def test_nvfp4_prices_bf16_draft_at_its_own_dtype(self):
+        """A BF16 EAGLE draft under an FP4 target allocates 2 bytes per element,
+        so the sizer charges its full-layer rows at that rate, not the target's
+        FP4 rate."""
+        config = self._nvfp4_swa_pool_sizes(draft_kv_cache_dtype=torch.bfloat16)
+
+        draft_full_per_token = 4 * (64 + 64) * 2
+        used = config.full_max_total_num_tokens * (
+            self._fp4_cell_size(4, 64, 2, 1) + draft_full_per_token
+        ) + config.swa_max_total_num_tokens * self._fp4_cell_size(4, 64, 3, 1)
+        self.assertLessEqual(used, 100_000_000)
+        self.assertGreater(used, 100_000_000 * 0.99)
 
     @patch(
         "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",

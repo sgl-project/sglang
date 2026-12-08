@@ -1081,7 +1081,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * bf16_size
             )
 
-        # Draft KV tensors use full, SWA, or full-capacity SWA geometry.
+        # Draft KV tensors use full, SWA, or full-capacity SWA geometry, at the
+        # target's per-token rates unless the draft resolves its own KV dtype.
+        self._draft_full_per_token = self._full_per_token
+        self._draft_swa_per_token = self._swa_per_token
         self._draft_full_layers_num = 0
         self._draft_swa_layers_num = 0
         self._draft_swa_full_layers_num = 0
@@ -1112,6 +1115,24 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                     - self._draft_swa_layers_num
                     - self._draft_swa_full_layers_num
                 )
+                draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
+                if (
+                    draft_kv_cache_dtype != kv_cache_dtype
+                    and model_config.attention_arch != AttentionArch.MLA
+                ):
+                    # e.g. --speculative-draft-kv-cache-dtype bf16 under an FP4
+                    # target: the draft pool stores plain rows of its own dtype.
+                    draft_kv_size = torch._utils._element_size(draft_kv_cache_dtype)
+                    self._draft_full_per_token = (
+                        model_config.get_num_kv_heads(tp_size)
+                        * (model_config.head_dim + model_config.v_head_dim)
+                        * draft_kv_size
+                    )
+                    self._draft_swa_per_token = (
+                        model_config.get_swa_num_kv_heads(tp_size)
+                        * (model_config.swa_head_dim + model_config.swa_v_head_dim)
+                        * draft_kv_size
+                    )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
         self._fused_full_entry = kvc.fused_entry_bytes("full")
@@ -1142,7 +1163,8 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self._fused_full_entry is not None:
             return self._fused_full_entry
         return (
-            self._full_per_token * (self._full_layers_num + self._draft_full_layers_num)
+            self._full_per_token * self._full_layers_num
+            + self._draft_full_per_token * self._draft_full_layers_num
             + self._full_dequant_per_token
         )
 
@@ -1150,7 +1172,8 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
         return (
-            self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+            self._swa_per_token * self._swa_layers_num
+            + self._draft_swa_per_token * self._draft_swa_layers_num
             + self._swa_dequant_per_token
             + self._draft_swa_cell_size
         )
@@ -1162,23 +1185,23 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._cell_size = (
                 self._swa_per_token * self._swa_layers_num
                 + self._swa_dequant_per_token
-                + self._full_per_token * self._draft_full_layers_num
-                + self._swa_per_token * self._draft_swa_layers_num
-                + self._swa_per_token * self._draft_swa_full_layers_num
+                + self._draft_full_per_token * self._draft_full_layers_num
+                + self._draft_swa_per_token * self._draft_swa_layers_num
+                + self._draft_swa_per_token * self._draft_swa_full_layers_num
                 + self._draft_cell_size
             )
         else:
             self._cell_size = (
                 self._full_cell_bytes()
-                + self._swa_per_token * self._draft_swa_full_layers_num
+                + self._draft_swa_per_token * self._draft_swa_full_layers_num
                 + self._swa_full_tokens_ratio * self._swa_cell_bytes()
                 + self._draft_cell_size
             )
 
     def _draft_pool_bytes_per_token(self) -> int:
         return int(
-            self._full_per_token * self._draft_full_layers_num
-            + self._swa_per_token
+            self._draft_full_per_token * self._draft_full_layers_num
+            + self._draft_swa_per_token
             * (self._draft_swa_layers_num + self._draft_swa_full_layers_num)
             + self._draft_cell_size
         )
@@ -1375,7 +1398,7 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         else:
             full_cell_size = (
                 self._full_cell_bytes()
-                + self._swa_per_token * self._draft_swa_full_layers_num
+                + self._draft_swa_per_token * self._draft_swa_full_layers_num
                 + self._draft_cell_size
             )
             full_tokens = (

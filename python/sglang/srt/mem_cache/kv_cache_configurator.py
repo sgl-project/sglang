@@ -49,6 +49,7 @@ from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    KVCacheAttentionAccessKind,
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
 )
@@ -449,18 +450,40 @@ def check_fp4_hybrid_swa_supported(
 ) -> None:
     """Reject hybrid SWA setups that the FP4 KV pools cannot serve yet.
 
-    FlashInfer's dequant-workspace prefill (SM120, or a FlashInfer prefill
-    backend) reads one pool through one page table, which neither SWAKVPool
-    nor FlashInfer's sliding-window planner provides. Both FP4 sub-pools are
-    allocated with the full-attention head layout, so sliding-window layers
-    must share it.
+    Only native NVFP4 attention (trtllm_mha on SM100) reads the hybrid SWA
+    pool. FlashInfer's dequant-workspace prefill (SM120, or a FlashInfer
+    prefill backend) reads one pool through one page table, which neither
+    SWAKVPool nor FlashInfer's sliding-window planner provides, and the PD
+    handoff of an SWA pool does not carry fp4_mx_block16's block scales.
+    Both FP4 sub-pools are allocated with the full-attention head layout, so
+    sliding-window layers must share it, and the native NVFP4 output buffer
+    is sized for one query head count, so every layer must share that too.
     """
-    if quant_method.needs_dequant_workspace():
+    accesses = quant_method.active_attention_accesses()
+    if not accesses or any(
+        access.kind != KVCacheAttentionAccessKind.NATIVE_FP4 for access in accesses
+    ):
+        selected = ", ".join(
+            f"{access.phase.value}:{access.kind.value}" for access in accesses
+        )
         raise NotImplementedError(
-            "FP4 KV cache with the hybrid SWA pool needs a prefill backend that "
-            "reads native FP4 (trtllm_mha on SM100). FlashInfer dequant-workspace "
-            "prefill, used on SM120 and by the flashinfer prefill backend, is not "
-            "supported with the hybrid SWA pool yet."
+            "FP4 KV cache with the hybrid SWA pool needs native NVFP4 attention "
+            "for prefill and decode (--kv-cache-dtype nvfp4 with trtllm_mha on "
+            f"SM100); got {quant_method.name!r} with accesses [{selected}]. "
+            "FlashInfer dequant-workspace prefill (SM120, or the flashinfer "
+            "prefill backend) and fp4_mx_block16 are not supported with the "
+            "hybrid SWA pool yet."
+        )
+    per_layer_q_heads = getattr(
+        getattr(model_config, "hf_text_config", None),
+        "num_attention_heads_per_layer",
+        None,
+    )
+    if per_layer_q_heads and len(set(per_layer_q_heads)) > 1:
+        raise NotImplementedError(
+            "FP4 KV cache with the hybrid SWA pool does not support layers with "
+            "different query head counts yet (num_attention_heads_per_layer "
+            f"has {sorted(set(per_layer_q_heads))})."
         )
     swa_layout = (
         model_config.get_swa_num_kv_heads(attn_tp_size),
