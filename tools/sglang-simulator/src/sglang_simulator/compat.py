@@ -22,6 +22,13 @@ SIMULATOR_SERVER_ARG_OVERRIDES = {
 }
 
 
+# SGLang rejects the fake transport on prefill, which gets a fake sender from
+# C_PrefillBootstrapQueueHook instead; kept apart so non-PD runs carry neither.
+SIMULATOR_DECODE_OVERRIDES = {
+    "disaggregation_transfer_backend": "fake",
+}
+
+
 class SGLangCompatibilityError(RuntimeError):
     pass
 
@@ -60,18 +67,41 @@ def _require_parameters(function, required: set[str], surface: str) -> None:
         )
 
 
+def _disaggregation_mode(target):
+    if isinstance(target, dict):
+        return target.get("disaggregation_mode")
+    return target.disaggregation_mode
+
+
+def validate_pd_simulation_mode() -> None:
+    """PD replays workload timestamps, which require the OFFLINE clock."""
+    from sglang_simulator.simulation.manager.env import Envs
+
+    if Envs.simulation_mode() != "OFFLINE":
+        raise ValueError("PD simulation requires OFFLINE mode")
+
+
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
+    mode = _disaggregation_mode(target)
+    if mode in ("prefill", "decode"):
+        validate_pd_simulation_mode()
+    overrides = dict(SIMULATOR_SERVER_ARG_OVERRIDES)
+    if mode == "decode":
+        overrides.update(SIMULATOR_DECODE_OVERRIDES)
+
     if isinstance(target, dict):
-        target.update(SIMULATOR_SERVER_ARG_OVERRIDES)
+        target.update(overrides)
         return
 
-    for name, value in SIMULATOR_SERVER_ARG_OVERRIDES.items():
+    for name, value in overrides.items():
         setattr(target, name, value)
 
 
 def validate_simulator_server_args(server_args) -> None:
     """Fail early if a process bypassed a simulator-owned launch entry point."""
+    if _disaggregation_mode(server_args) in ("prefill", "decode"):
+        validate_pd_simulation_mode()
     mismatches = [
         f"{name}={getattr(server_args, name, None)!r} (expected {expected!r})"
         for name, expected in SIMULATOR_SERVER_ARG_OVERRIDES.items()
