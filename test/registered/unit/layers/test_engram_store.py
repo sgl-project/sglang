@@ -18,6 +18,7 @@ from sglang.srt.layers.engram import _HostTable
 from sglang.srt.layers.engram_region import (
     STORE_ALIGN,
     engram_region_offsets,
+    engram_total_bytes,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -70,6 +71,9 @@ class TestFileBackedStore(CustomTestCase):
         self._dir.cleanup()
 
     def _tables(self):
+        # rank 0 sizes the file to the whole store before the group maps it; the
+        # tables test that via store_total, which _open_store ftruncates to.
+        store_total = engram_total_bytes(self.regions)
         return [
             _HostTable(
                 "none",
@@ -78,6 +82,7 @@ class TestFileBackedStore(CustomTestCase):
                 _Group(),
                 store_path=self.path,
                 store_offset=offset,
+                store_total=store_total,
             )
             for i, ((offset, _), rows) in enumerate(zip(self.regions, self.rows))
         ]
@@ -107,7 +112,9 @@ class TestFileBackedStore(CustomTestCase):
     def test_the_file_grows_to_the_last_table(self):
         with _NoPin():
             self._tables()
-        want = self.regions[-1][0] + self.rows[-1] * ROW_BYTES
+        # Rank 0 sizes the file to the whole aligned store before mapping, so the
+        # file is the store's aligned size, not the last table's data tail.
+        want = engram_total_bytes(self.regions)
         self.assertEqual(os.stat(self.path).st_size, want)
 
     def test_offsets_are_page_aligned(self):
@@ -129,6 +136,7 @@ class TestFileBackedStore(CustomTestCase):
                 _Group(),
                 store_path=missing,
                 store_offset=0,
+                store_total=4_096,
             )
             self.assertEqual(table.store_offset, 0)
         self.assertTrue(os.path.exists(missing))
@@ -143,6 +151,7 @@ class TestFileBackedStore(CustomTestCase):
                 _Group(),
                 store_path=self.path,
                 store_offset=1,
+                store_total=4_096,
             )
 
     def test_finish_load_reports_the_store(self):

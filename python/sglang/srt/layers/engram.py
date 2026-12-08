@@ -870,6 +870,30 @@ def _store_layer_shard_rows() -> dict[int, int]:
 
 
 @functools.cache
+def _store_total_bytes(dim: int, block_size: int, mxfp4: bool) -> int:
+    """The size the shared store file must have to hold every table.
+
+    A pure function of the model config, like ``_store_offsets``. Rank 0 grows the
+    file to this size before the group maps it, so no rank can shrink it after a
+    peer grew it (see ``_open_store``); every other rank derives the same value.
+    """
+    rows = _store_layer_shard_rows()
+    layer_ids = tuple(sorted(rows))
+    config = get_exec().offload.engram_config
+    replicated = config is not None and config.replication == EngramReplication.PER_NODE
+    counts = [rows[lid] for lid in layer_ids]
+    regions = engram_region_offsets(
+        counts,
+        dim,
+        block_size,
+        STORE_ALIGN,
+        mxfp4=mxfp4,
+        replicas=None if replicated else [get_parallel().tp_size] * len(counts),
+    )
+    return engram_total_bytes(regions)
+
+
+@functools.cache
 def _store_offsets(dim: int, block_size: int, mxfp4: bool) -> dict[int, int]:
     """This rank's offset for every Engram table in the shared store, by layer id.
 
@@ -900,23 +924,16 @@ def _store_offsets(dim: int, block_size: int, mxfp4: bool) -> dict[int, int]:
     )
     # Logged once, on rank 0: the total size the backing file or dev-dax region has to
     # have, which is what an operator sizing the store needs before the first run and
-    # what the per-layer offsets alone do not say.
+    # what the per-layer offsets alone do not say. The size comes from
+    # _store_total_bytes, the same value rank 0 ftruncates to in _open_store.
     if parallel.tp_rank == 0:
-        regions = engram_region_offsets(
-            counts,
-            dim,
-            block_size,
-            STORE_ALIGN,
-            mxfp4=mxfp4,
-            replicas=None if replicated else [parallel.tp_size] * len(counts),
-        )
         logger.info(
             "engram store layout: %d table(s), %s, %.1f GiB total",
             len(counts),
             "replicated"
             if replicated
             else f"one region per rank over {parallel.tp_size}",
-            engram_total_bytes(regions) / 2**30,
+            _store_total_bytes(dim, block_size, mxfp4) / 2**30,
         )
     return dict(zip(layer_ids, offsets))
 
@@ -944,6 +961,7 @@ class _HostTable:
         *,
         store_path: Optional[str] = None,
         store_offset: int = 0,
+        store_total: int = 0,
     ):
         self.replication = replication
         self.nbytes = nbytes
@@ -952,6 +970,8 @@ class _HostTable:
         # None for anonymous memory; set when the slice is file-backed.
         self.store_path = store_path
         self.store_offset = store_offset
+        # The whole store's size, so rank 0 can size the file once (see _open_store).
+        self.store_total = store_total
         per_node = replication == EngramReplication.PER_NODE
         if store_path is not None:
             # Every rank opens the same path at the same offset, so no fd has to
@@ -1022,9 +1042,13 @@ class _HostTable:
     def _open_store(self, path: str, offset: int, nbytes: int) -> int:
         """Open the shared backing file and make sure this rank's slice fits.
 
-        A regular file is grown to ``offset + nbytes``; a dev-dax device has a
-        fixed size and rejects ftruncate, so an OSError there is expected and the
-        mapping simply speaks for itself at mmap time.
+        The whole TP group maps one file, so its size must be set exactly once. If
+        every rank grew it to its own ``offset + nbytes``, two ranks that read the
+        same stale size would race (the smaller ``ftruncate`` could shrink the file
+        after the larger one grew it) and leave a peer's mapping sparse or SIGBUS.
+        Rank 0 therefore sizes the file for the whole store, the group barriers, and
+        the rest open it already big enough. A dev-dax device has a fixed size and
+        rejects ``ftruncate``, so it is returned as is after the alignment check.
         """
         if offset % mmap.PAGESIZE:
             raise ValueError(
@@ -1034,15 +1058,12 @@ class _HostTable:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
         if self._is_char_device(path):
             return fd
-        try:
-            if offset + nbytes > os.fstat(fd).st_size:
-                os.ftruncate(fd, offset + nbytes)
-        except OSError as e:
-            os.close(fd)
-            raise RuntimeError(
-                f"engram host table: cannot grow {path} to {offset + nbytes} bytes "
-                f"for offset {offset} ({e}); is the store big enough?"
-            ) from e
+        if self.group.rank_in_group == 0:
+            need = self.store_total
+            if need > os.fstat(fd).st_size:
+                os.ftruncate(fd, need)
+        # All ranks hold the fd before any maps, so the size is stable at mmap time.
+        self.group.barrier()
         return fd
 
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
@@ -1739,10 +1760,12 @@ class EngramEmbedding(nn.Module):
         w_bytes = n * self.row_bytes
         s_bytes = n * (dim // FP8_BLOCK_SIZE)
         store_offset = 0
+        store_total = 0
         if table_path:
             # The offsets are a pure function of the model config, so every rank
             # derives the same layout for this layer without communicating.
             store_offset = _store_offsets(dim, FP8_BLOCK_SIZE, self.mxfp4)[layer_id]
+            store_total = _store_total_bytes(dim, FP8_BLOCK_SIZE, self.mxfp4)
         self.host_table = _HostTable(
             replication,
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
@@ -1750,6 +1773,7 @@ class EngramEmbedding(nn.Module):
             get_parallel().tp_group,
             store_path=table_path or None,
             store_offset=store_offset,
+            store_total=store_total,
         )
         weight, scale = _table_views(self.host_table.bytes, n, dim, self.mxfp4)
         self.weight = nn.Parameter(weight, requires_grad=False)
