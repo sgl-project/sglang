@@ -99,15 +99,19 @@ def _resize_bicubic_if_needed(
     """Antialiased bicubic downscale, rounded and clipped to 8-bit levels as PIL returns.
 
     RGBA goes through Pillow's premultiplied round trip, so colors under
-    transparent pixels do not bleed into visible ones.
+    transparent pixels do not bleed into visible ones. It runs in place, in the
+    float32 buffer (a float32 input is used as that buffer), so it needs no
+    more memory than the RGB resize.
     """
     image = image.float()
     if image.shape[-2:] == (target_height, target_width):
         return image
     rgba = image.shape[1] == 4
     if rgba:
-        alpha = image[:, 3:]
-        image = torch.cat([(image[:, :3] * alpha / 255).round_(), alpha], dim=1)
+        # Pillow's round(value * alpha / 255); the quotient is never a tie.
+        rgb, alpha = image[:, :3], image[:, 3:]
+        half = torch.full((), 127.5, device=image.device)
+        torch.addcmul(half, rgb, alpha, out=rgb).div_(255, rounding_mode="floor")
     image = (
         F.interpolate(
             image,
@@ -121,10 +125,10 @@ def _resize_bicubic_if_needed(
     )
     if rgba:
         rgb, alpha = image[:, :3], image[:, 3:]
-        # Pillow keeps the stored value where alpha is 0 or 255, else truncates.
-        divided = (rgb * 255 / alpha).floor_().clamp_(max=255.0)
-        rgb = torch.where((alpha > 0) & (alpha < 255), divided, rgb)
-        image = torch.cat([rgb, alpha], dim=1)
+        # Pillow truncates 255 * value / alpha, and keeps the value where alpha
+        # is 0; dividing by 255 there leaves the integer value unchanged.
+        divisor = alpha.where(alpha > 0, 255.0)
+        rgb.mul_(255).div_(divisor, rounding_mode="floor").clamp_(max=255.0)
     return image
 
 
