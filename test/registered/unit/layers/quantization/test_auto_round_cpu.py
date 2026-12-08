@@ -1,20 +1,23 @@
 """Unit tests for AutoRound mixed-precision CPU loading."""
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.cpu.quantization.gptq_kernels import (
     GPTQIntelAMXLinearKernel,
     _gptq_w8_to_channelwise_w8a8,
     _unpack_gptq_uint8,
 )
+from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
 from sglang.srt.layers.quantization.gptq.schemes.gptq_cpu import (
     _check_cpu_amx_support,
 )
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -64,6 +67,55 @@ def _make_mixed_config(**overrides):
 
 
 class TestAutoRoundMixedConfig(CustomTestCase):
+    def test_opt_in_online_fp8_selects_bf16_gptq_linears(self):
+        config = _make_mixed_config(
+            extra_config={
+                "model.layers.0.self_attn.qkv_proj": {"bits": 16},
+                "model.layers.0.self_attn.o_proj": {"bits": 16},
+            }
+        )
+        layer = LinearBase.__new__(LinearBase)
+        torch.nn.Module.__init__(layer)
+        layer.params_dtype = torch.bfloat16
+        selected = "model.language_model.layers.0.self_attn.qkv_proj"
+        unselected = "model.language_model.layers.0.self_attn.o_proj"
+        option = envs.SGLANG_OPT_AUTOROUND_ONLINE_FP8_LAYERS
+        self.assertIsInstance(
+            config.get_quant_method(layer, selected), UnquantizedLinearMethod
+        )
+
+        fp8 = SimpleNamespace(
+            Fp8Config=SimpleNamespace,
+            Fp8LinearMethod=lambda quant_config: SimpleNamespace(
+                quant_config=quant_config
+            ),
+        )
+        fp8_utils = SimpleNamespace(cutlass_fp8_supported=lambda: True)
+        with (
+            option.override("layers.*.self_attn.qkv_proj"),
+            patch.dict(
+                sys.modules,
+                {
+                    "sglang.srt.layers.quantization.fp8": fp8,
+                    "sglang.srt.layers.quantization.fp8_utils": fp8_utils,
+                },
+            ),
+        ):
+            quant_config = config.get_quant_method(layer, selected).quant_config
+            self.assertFalse(quant_config.is_checkpoint_fp8_serialized)
+            self.assertEqual(quant_config.activation_scheme, "dynamic")
+            self.assertIsInstance(
+                config.get_quant_method(layer, unselected), UnquantizedLinearMethod
+            )
+            layer.params_dtype = torch.float16
+            self.assertIsInstance(
+                config.get_quant_method(layer, selected), UnquantizedLinearMethod
+            )
+            layer.params_dtype = torch.bfloat16
+            fp8_utils.cutlass_fp8_supported = lambda: False
+            with self.assertRaisesRegex(ValueError, "native FP8 GEMM support"):
+                config.get_quant_method(layer, selected)
+
     def test_mixed_checkpoint_resolves_per_layer_bits(self):
         quant_config = _make_mixed_config()
         layer = torch.nn.Module()
