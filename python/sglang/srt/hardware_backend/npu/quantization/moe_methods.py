@@ -648,8 +648,16 @@ class NPUW8A8Int8MoEMethod(_NPUMoEMethodBase):
         # Process weight
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
         weight.data = weight.data.transpose(1, 2).contiguous()
-        if prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data):
-            # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+        config = getattr(
+            getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None
+        )
+        # The stacked weight is dead only when both phases run the fused op;
+        # with decode=low_latency, decode still consumes the stacked NZ weight.
+        if (
+            prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data)
+            and config is not None
+            and config.decode == "fused_op"
+        ):
             release_mega_moe_stacked_weight(layer, weight_prefix)
         else:
             weight.data = npu_format_cast(weight.data)
@@ -756,10 +764,18 @@ class NPUW4A8Int8MoEMethod(_NPUMoEMethodBase):
         # Process weight
         weight = getattr(layer, f"{weight_prefix}_weight")
         weight.data = weight.data.transpose(1, 2).contiguous()
-        if prepare_mega_moe_arch22_weights(
-            layer, weight_prefix, weight.data, packed_int4=True
+        config = getattr(
+            getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None
+        )
+        # The stacked weight is dead only when both phases run the fused op;
+        # with decode=low_latency, decode still consumes the stacked NZ weight.
+        if (
+            prepare_mega_moe_arch22_weights(
+                layer, weight_prefix, weight.data, packed_int4=True
+            )
+            and config is not None
+            and config.decode == "fused_op"
         ):
-            # fused_op owns the per-expert list; the grouped-matmul copy is dead.
             release_mega_moe_stacked_weight(layer, weight_prefix)
         else:
             weight.data = npu_format_cast(weight.data)
@@ -1027,10 +1043,18 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
         self._validate_weight_prefix(layer, weight_prefix)
 
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
-        if prepare_mega_moe_arch22_weights(
-            layer, weight_prefix, weight.data.transpose(1, 2)
+        config = getattr(
+            getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None
+        )
+        # The stacked weight is dead only when both phases run the fused op;
+        # with decode=low_latency, decode still consumes the stacked NZ weight.
+        if (
+            prepare_mega_moe_arch22_weights(
+                layer, weight_prefix, weight.data.transpose(1, 2)
+            )
+            and config is not None
+            and config.decode == "fused_op"
         ):
-            # fused_op owns the per-expert list; the grouped-matmul copy is dead.
             release_mega_moe_stacked_weight(layer, weight_prefix)
         else:
             weight.data = npu_format_cast(weight)

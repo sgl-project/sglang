@@ -213,6 +213,18 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
         if not config.is_gated:
             raise ValueError("ascend_ops fused_op requires a gated expert FFN")
+        # MegaMoe passes the per-expert weights as an aclnn dynamic tensor
+        # list (capped at 256 entries), and the A2/A3 CCL buffer lays out
+        # expert offset slots for at most 128 experts per rank; tiling fails
+        # beyond either.
+        if self.num_local_experts > 128:
+            raise ValueError(
+                f"ascend_ops fused_op MegaMoe supports at most 128 local "
+                f"experts per rank (aclnn tensor-list and CCL buffer layout "
+                f"limits), but this rank owns {self.num_local_experts} of "
+                f"{self.num_experts} across {self.ep_size} EP ranks; raise "
+                f"the EP size or use prefill=allgather"
+            )
 
         is_arch35 = is_npu_arch35()
         if self.moe_ascend_ops_config.prefill == "fused_op":
