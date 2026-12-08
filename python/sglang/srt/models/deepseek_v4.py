@@ -3968,6 +3968,7 @@ class DeepseekV4Model(nn.Module):
     # Class-level defaults for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
     engram_kv_stream = None
+    engram_offload_prefetch = None
 
     def __init__(
         self,
@@ -4074,6 +4075,22 @@ class DeepseekV4Model(nn.Module):
                 config,
                 self.engram_layout,
                 image_token_id=_engram_image_token_id(config),
+            )
+        if (
+            _is_npu
+            and self.hc_pre_from_prev_sublayer
+            and envs.SGLANG_OPT_NPU_ENGRAM_OFFLOAD_OVERLAP.get()
+        ):
+            from sglang.srt.hardware_backend.npu.modules.engram_offload import (
+                NpuEngramPrefetch,
+            )
+
+            self.engram_offload_prefetch = NpuEngramPrefetch.maybe_create(
+                self.engram_hasher,
+                [
+                    (i, self.layers[i].engram)
+                    for i in range(self.start_layer, self.end_layer)
+                ],
             )
         # A decode step's Engram value projections, beside the first layers.
         self.engram_kv_stream = (
@@ -4265,7 +4282,17 @@ class DeepseekV4Model(nn.Module):
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
-        if self.engram_hasher is not None:
+        prefetched_engram_rows = None
+        if self.engram_offload_prefetch is not None and not (
+            forward_batch.forward_mode.is_extend()
+            and (self.late_layer_start is not None or is_in_breakable_cuda_graph())
+        ):
+            # Prefill row pruning and segmented graphs retain their inline path.
+            prefetched_engram_rows = self.engram_offload_prefetch.prefetch(
+                input_ids, forward_batch, cp_active=is_cp_active(forward_batch)
+            )
+        # The side-stream hasher also commits history. Never run it twice.
+        if self.engram_hasher is not None and prefetched_engram_rows is None:
             if cp_extend:
                 # N-gram hashing needs each token's predecessors, so hash the
                 # whole prompt before selecting this CP rank's interleaved rows.
@@ -4476,7 +4503,14 @@ class DeepseekV4Model(nn.Module):
                 gate_basis = (
                     getattr(self, "engram_gate_basis", None) if _is_npu else None
                 )
-                if hoisted_engram_kv is not None:
+                if prefetched_engram_rows is not None:
+                    emb = prefetched_engram_rows.pop(i).wait()
+                    kv = engram.project(emb)
+                    hidden_states = engram.gate(
+                        state.residual, kv, input_ids=input_ids, gate_basis=gate_basis
+                    )
+                    del emb, kv
+                elif hoisted_engram_kv is not None:
                     _, kv, kv_ready = hoisted_engram_kv.pop(i)
                     torch.cuda.current_stream().wait_event(kv_ready)
                     hidden_states = engram.gate(

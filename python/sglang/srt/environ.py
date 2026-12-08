@@ -2309,6 +2309,9 @@ class Envs:
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+    # A5 prefill/decode: prefetch host tables with per-layer ready events.
+    # Verify, CP and unsupported backends keep the inline path.
+    SGLANG_OPT_NPU_ENGRAM_OFFLOAD_OVERLAP = EnvBool(True)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)

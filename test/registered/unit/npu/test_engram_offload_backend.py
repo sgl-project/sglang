@@ -28,6 +28,7 @@ from sglang.srt.arg_groups.engram_config import (
 from sglang.srt.hardware_backend.npu.modules import engram_offload
 from sglang.srt.layers import engram as engram_mod
 from sglang.srt.layers.engram import EngramEmbedding, EngramLayout
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.test_utils import CustomTestCase
 
 _HEAD_DIM = 64
@@ -68,6 +69,51 @@ class _FakeOffloadConfig:
         self.store_url = ""
 
 
+class _FakeStream:
+    def __init__(self, npu):
+        self.npu = npu
+
+    def wait_stream(self, other):
+        self.npu.waits.append((self, other))
+
+    def wait_event(self, event):
+        self.npu.event_waits.append((self, event))
+
+
+class _FakeNpu:
+    def __init__(self):
+        self.waits = []
+        self.records = []
+        self.streams = []
+        self.events = []
+        self.event_records = []
+        self.event_waits = []
+        self.current = _FakeStream(self)
+
+    def Stream(self, device=None):
+        stream = _FakeStream(self)
+        self.streams.append(stream)
+        return stream
+
+    def Event(self):
+        event = SimpleNamespace()
+        event.record = lambda stream: self.event_records.append((event, stream))
+        self.events.append(event)
+        return event
+
+    def current_stream(self, device=None):
+        return self.current
+
+    @contextlib.contextmanager
+    def stream(self, stream):
+        previous = self.current
+        self.current = stream
+        try:
+            yield
+        finally:
+            self.current = previous
+
+
 class _FakeOffloadEntity:
     """In-process pool using the native slot-segmented row addresses."""
 
@@ -83,6 +129,7 @@ class _FakeOffloadEntity:
         self.uninitialized = False
         self.rank = 0
         self.owners = None
+        self.execution_streams = []
         self.join = Mock(side_effect=self._join)
         self.synchronize = Mock(return_value=0)
         self.register_memory = Mock(return_value=0)
@@ -116,6 +163,9 @@ class _FakeOffloadEntity:
         entry_bytes, rows = self._tables[0]
         n = int(count) if not torch.is_tensor(count) else int(count.item())
         if self._config.executor == _FakeExecutor.AICPU:
+            stream = torch.npu.current_stream()
+            assert not self.execution_streams or stream is self.execution_streams[0]
+            self.execution_streams.append(stream)
             assert any(
                 base <= dst.data_ptr()
                 and dst.data_ptr() + n * entry_bytes <= base + size
@@ -179,10 +229,19 @@ class _OffloadHarness:
             ),
         )
         self.decode_width = decode_width
+        self.npu = _FakeNpu()
 
     def __enter__(self):
         self._stack = contextlib.ExitStack()
         stack = self._stack
+        stack.enter_context(patch.object(torch, "npu", self.npu, create=True))
+        stack.enter_context(
+            patch.object(
+                torch.Tensor,
+                "record_stream",
+                lambda tensor, stream: self.npu.records.append((tensor, stream)),
+            )
+        )
         stack.enter_context(patch.object(engram_offload.atexit, "register"))
         stack.enter_context(
             patch.object(
@@ -642,7 +701,171 @@ class TestBackendLifecycle(CustomTestCase):
                 backend.gather(torch.zeros(2, _N_HASH_COLS, dtype=torch.int64))
 
 
+class TestEngramPrefetch(CustomTestCase):
+    def _fixture(self, mode):
+        ids = torch.arange(7, dtype=torch.int64)
+        hashes = ids[:, None, None].expand(-1, 2, 1)
+        hasher = Mock(return_value=hashes)
+        layers = [
+            (
+                layer_id,
+                SimpleNamespace(
+                    layer_hash_index=i,
+                    embed=SimpleNamespace(
+                        _offload_backend=SimpleNamespace(supports_prefetch=True)
+                    ),
+                    embed_rows=Mock(side_effect=lambda ids, batch, cp: ids.float()),
+                ),
+            )
+            for i, layer_id in enumerate((1, 14))
+        ]
+        batch = SimpleNamespace(
+            forward_mode=mode,
+            positions=torch.arange(7),
+            req_pool_indices=torch.tensor([2, 5]),
+            out_cache_loc=torch.ones(7, dtype=torch.int64),
+            extend_seq_lens=torch.tensor([4, 3], dtype=torch.int32),
+            extend_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+            engram_history=torch.tensor([[3, 7], [11, 13]], dtype=torch.int32),
+        )
+        return ids, batch, hasher, layers
+
+    def test_prefill_decode_share_hash_once_and_per_layer_events(self):
+        for mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.DECODE):
+            with self.subTest(mode=mode), _OffloadHarness() as h:
+                ids, batch, hasher, layers = self._fixture(mode)
+                runner = engram_offload.NpuEngramPrefetch.maybe_create(hasher, layers)
+                pending = runner.prefetch(ids, batch)
+                hasher.assert_called_once_with(ids, batch)
+                self.assertEqual(len(h.npu.records), 4 if mode.is_decode() else 7)
+                self.assertTrue(
+                    all(stream is runner._stream for _, stream in h.npu.records)
+                )
+                if not mode.is_decode():
+                    for (tensor, _), expected in zip(
+                        h.npu.records[-3:],
+                        (
+                            batch.extend_seq_lens,
+                            batch.extend_start_loc,
+                            batch.engram_history,
+                        ),
+                    ):
+                        self.assertIs(tensor, expected)
+                # Preparing layer 14 does not make layer 1 wait for its event.
+                first = pending.pop(1)
+                second = pending.pop(14)
+                torch.testing.assert_close(first.wait(), ids.float()[:, None])
+                self.assertIs(h.npu.event_waits[-1][1], first.ready)
+                self.assertFalse(
+                    any(
+                        stream is h.npu.current and event is second.ready
+                        for stream, event in h.npu.event_waits
+                    )
+                )
+                second.wait()
+                self.assertIs(h.npu.event_waits[-1][1], second.ready)
+                self.assertIs(h.npu.records[-1][1], h.npu.current)
+
+    def test_chunked_prefill_then_decode_reuses_events(self):
+        with _OffloadHarness() as h:
+            ids, batch, hasher, layers = self._fixture(ForwardMode.EXTEND)
+            runner = engram_offload.NpuEngramPrefetch.maybe_create(hasher, layers)
+            events = tuple(h.npu.events)
+            for mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.DECODE):
+                batch.forward_mode = mode
+                batch.engram_history = None
+                pending = runner.prefetch(ids, batch)
+                for rows in pending.values():
+                    rows.wait()
+            self.assertEqual(hasher.call_count, 3)
+            self.assertEqual(tuple(h.npu.events), events)
+
+    def test_unsupported_modes_cp_and_empty_input_do_not_update_history(self):
+        with _OffloadHarness() as h:
+            ids, batch, hasher, layers = self._fixture(ForwardMode.EXTEND)
+            runner = engram_offload.NpuEngramPrefetch.maybe_create(hasher, layers)
+            for mode in (
+                ForwardMode.TARGET_VERIFY,
+                ForwardMode.DRAFT_EXTEND_V2,
+                ForwardMode.DLLM_EXTEND,
+                ForwardMode.IDLE,
+                ForwardMode.PREBUILT,
+            ):
+                batch.forward_mode = mode
+                self.assertIsNone(runner.prefetch(ids, batch))
+            batch.forward_mode = ForwardMode.EXTEND
+            self.assertIsNone(runner.prefetch(ids, batch, cp_active=True))
+            self.assertIsNone(runner.prefetch(ids[:0], batch))
+            hasher.assert_not_called()
+            self.assertEqual(h.npu.records, [])
+            self.assertEqual(h.npu.event_records, [])
+
+    def test_failed_lookup_joins_partial_submission(self):
+        with _OffloadHarness() as h:
+            ids, batch, hasher, layers = self._fixture(ForwardMode.EXTEND)
+            layers[1][1].embed_rows.side_effect = RuntimeError("lookup failed")
+            runner = engram_offload.NpuEngramPrefetch.maybe_create(hasher, layers)
+            with self.assertRaisesRegex(RuntimeError, "lookup failed"):
+                runner.prefetch(ids, batch)
+            self.assertEqual(h.npu.waits[-1], (h.npu.current, runner._stream))
+            hasher.assert_called_once()
+
+
 class TestGatherEquivalence(CustomTestCase):
+    @patch.object(engram_offload, "_GIB", 1 << 16)
+    def test_aicpu_pool_keeps_native_stream_across_callers_and_layers(self):
+        with _OffloadHarness(pool=EngramPoolConfig(executor="aicpu")) as h:
+            backends = []
+            for layer_id in _LAYOUT.layer_ids:
+                holder = nn.Module()
+                backend = _make_backend(holder, layer_id)
+                weight = torch.ones(backend._table.num_embeddings, _HEAD_DIM).to(
+                    torch.float8_e4m3fn
+                )
+                _write_all_chunks(
+                    h.entity,
+                    backend._manager,
+                    backend._table,
+                    weight.view(torch.uint8).numpy(),
+                )
+                holder.scale.data.view(torch.uint8).fill_(127)
+                backend.finish_load(str(layer_id))
+                self.assertTrue(backend.supports_prefetch)
+                backends.append(backend)
+            self.assertEqual(len(h.npu.streams), 1)
+            io_stream = h.npu.streams[0]
+            # Inline prefill, decode producer, and graph capture callers differ.
+            callers = [h.npu.current, h.npu.Stream(), h.npu.Stream(), h.npu.current]
+            ids = torch.zeros((2, _N_HASH_COLS), dtype=torch.int64)
+            for caller in callers:
+                with h.npu.stream(caller):
+                    for backend in backends:
+                        rows = backend.gather(ids)
+                        torch.testing.assert_close(rows, torch.ones_like(rows))
+                        self.assertEqual(
+                            h.npu.waits[-2:], [(io_stream, caller), (caller, io_stream)]
+                        )
+                        self.assertIs(h.npu.records[-2][0], ids)
+                        self.assertIs(h.npu.records[-2][1], io_stream)
+                        self.assertIs(h.npu.records[-1][0], rows)
+                        self.assertIs(h.npu.records[-1][1], caller)
+            self.assertEqual(h.entity.execution_streams, [io_stream] * 8)
+            # On failure, the caller still joins already submitted I/O work.
+            with patch.object(h.entity, "entry_gather", return_value=-7):
+                with self.assertRaisesRegex(RuntimeError, "code -7"):
+                    backends[0].gather(ids)
+            self.assertEqual(h.npu.waits[-1], (h.npu.current, io_stream))
+
+    def test_aicpu_stream_is_not_first_created_during_capture(self):
+        with _OffloadHarness(pool=EngramPoolConfig(executor="aicpu")):
+            manager = _open_manager()
+            with patch.object(
+                engram_offload, "is_device_stream_capturing", return_value=True
+            ):
+                with self.assertRaisesRegex(RuntimeError, "stream must be created"):
+                    manager.lookup_stream(torch.device("cpu"))
+            self.assertIsNone(manager._lookup_stream)
+
     @patch.object(engram_offload, "_GIB", 1 << 16)
     def test_aicpu_registered_buffers_reused_for_oversized_eager_gather(self):
         with _OffloadHarness(

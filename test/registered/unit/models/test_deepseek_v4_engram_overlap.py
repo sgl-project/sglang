@@ -19,14 +19,14 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestDeepseekV4EngramOverlap(CustomTestCase):
-    def _build_model_with_overlap(self, overlap: bool):
+    def _build_model_with_overlap(self, overlap: bool, *, npu: bool = False):
         config = SimpleNamespace(
             vocab_size=32,
             hidden_size=8,
             rms_norm_eps=1e-6,
             hc_eps=1e-5,
             hc_mult=2,
-            hc_pre_from_prev_sublayer=False,
+            hc_pre_from_prev_sublayer=npu,
             num_hidden_layers=1,
             model_type="deepseek_v41",
             vision_n_layers=0,
@@ -42,9 +42,9 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
         fake_stream = object()
         device_module = SimpleNamespace(Stream=Mock(return_value=fake_stream))
         with (
-            patch.object(deepseek_v4, "_is_cuda", True),
+            patch.object(deepseek_v4, "_is_cuda", not npu),
             patch.object(deepseek_v4, "_is_hip", False),
-            patch.object(deepseek_v4, "_is_npu", False),
+            patch.object(deepseek_v4, "_is_npu", npu),
             patch.object(deepseek_v4, "_is_xpu", False),
             patch.object(deepseek_v4, "get_parallel", return_value=parallel),
             patch.object(deepseek_v4, "get_exec", return_value=exec_ctx),
@@ -93,6 +93,27 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
         enabled, fake_stream = self._build_model_with_overlap(True)
         self.assertIs(enabled.engram_kv_stream, fake_stream)
 
+    def test_npu_host_prefetch_defaults_on_and_can_be_disabled(self):
+        from sglang.srt.hardware_backend.npu.modules.engram_offload import (
+            NpuEngramPrefetch,
+        )
+
+        prefetch = object()
+        with patch.object(
+            NpuEngramPrefetch, "maybe_create", return_value=prefetch
+        ) as create:
+            # Empty bool values resolve to the default, independently of the
+            # CUDA-only multi-stream switch used by the fixture.
+            with deepseek_v4.envs.SGLANG_OPT_NPU_ENGRAM_OFFLOAD_OVERLAP.override(""):
+                enabled, _ = self._build_model_with_overlap(False, npu=True)
+            self.assertIs(enabled.engram_offload_prefetch, prefetch)
+            create.assert_called_once()
+            create.reset_mock()
+            with deepseek_v4.envs.SGLANG_OPT_NPU_ENGRAM_OFFLOAD_OVERLAP.override(False):
+                disabled, _ = self._build_model_with_overlap(False, npu=True)
+            self.assertIsNone(disabled.engram_offload_prefetch)
+            create.assert_not_called()
+
     def test_decode_and_verify_fallback_vs_hoisted_engram_path(self):
         class EngramStub(torch.nn.Module):
             layer_hash_index = 0
@@ -131,7 +152,7 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
                 )
                 return stream.record(hidden_states.residual + 1.0, update)
 
-        def run_forward(mode, use_side_stream):
+        def run_forward(mode, use_side_stream, *, use_offload_prefetch=False):
             engram = EngramStub()
             model = deepseek_v4.DeepseekV4Model.__new__(deepseek_v4.DeepseekV4Model)
             torch.nn.Module.__init__(model)
@@ -147,6 +168,16 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
                 wait_stream=Mock(), record_event=Mock(return_value=kv_ready)
             )
             model.engram_kv_stream = side_stream if use_side_stream else None
+            if use_offload_prefetch:
+                model.engram_offload_prefetch = SimpleNamespace(
+                    prefetch=Mock(
+                        return_value={
+                            0: SimpleNamespace(
+                                wait=Mock(return_value=torch.tensor([[4.0], [6.0]]))
+                            )
+                        }
+                    )
+                )
             positions = torch.arange(2)
             batch = SimpleNamespace(
                 positions=positions,
@@ -155,7 +186,7 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
                 residual_stream=None,
             )
             source = torch.zeros(2, 2, 4)
-            parallel = SimpleNamespace(attn_dp_size=1)
+            parallel = SimpleNamespace(attn_dp_size=8 if use_offload_prefetch else 1)
             recorder = SimpleNamespace(with_current_layer=lambda _: nullcontext())
             with (
                 patch.object(deepseek_v4, "_is_cuda", True),
@@ -185,6 +216,7 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
                 output, pre, tail = model._forward_layers_hc_pre_from_prev(
                     positions, source, batch, positions, positions, False, None
                 )
+            engram.main_hash_calls = model.engram_hasher.call_count
             return output, pre, tail, engram, current_stream, side_stream, kv_ready
 
         for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
@@ -204,6 +236,23 @@ class TestDeepseekV4EngramOverlap(CustomTestCase):
                 side_on.wait_stream.assert_called_once_with(cur_on)
                 cur_on.wait_event.assert_called_once_with(kv_ready)
                 torch.testing.assert_close(out_off, out_on)
+
+        # The NPU prefetch helper has already hashed and fetched the rows. Check
+        # the model consumer branch without importing a device runtime: it must
+        # not commit history a second time or issue a collective lookup at DP8.
+        for mode in (ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.MIXED):
+            with self.subTest(prefetch_mode=mode):
+                off = run_forward(mode, use_side_stream=False)
+                prefetched = run_forward(
+                    mode, use_side_stream=False, use_offload_prefetch=True
+                )
+                torch.testing.assert_close(prefetched[0], off[0])
+                self.assertEqual(prefetched[3].main_hash_calls, 0)
+                self.assertEqual(off[3].main_hash_calls, 1)
+                self.assertEqual(prefetched[3].forward_calls, 0)
+                prefetched[3].embed_rows.assert_not_called()
+                prefetched[3].project.assert_called_once()
+                prefetched[3].gate.assert_called_once()
 
 
 if __name__ == "__main__":

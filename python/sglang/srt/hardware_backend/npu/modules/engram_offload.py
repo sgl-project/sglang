@@ -20,6 +20,7 @@ from torch import nn
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -93,7 +94,19 @@ class EngramOffloadManager:
         self.rows_per_slot = sum(table.rows for table in tables)
         self._owners: Optional[torch.Tensor] = None
         self.aicpu = aicpu
+        self._lookup_stream = None
         self._registered_buffers: list[torch.Tensor] = []
+
+    def lookup_stream(self, device: torch.device):
+        """One native AICPU execution stream for the entire pool's lifetime."""
+        assert self.aicpu
+        if self._lookup_stream is None:
+            if is_device_stream_capturing(device):
+                raise RuntimeError(
+                    "[engram_offload] AICPU stream must be created before graph capture"
+                )
+            self._lookup_stream = torch.npu.Stream(device=device)
+        return self._lookup_stream
 
     def make_buffers(
         self, capacity: int, entry_bytes: int, device: torch.device
@@ -348,6 +361,11 @@ class NpuEngramOffloadBackend:
         self._scale: Optional[torch.Tensor] = None
         self._mapped_bases: Optional[torch.Tensor] = None
 
+    @property
+    def supports_prefetch(self) -> bool:
+        """A5 host lookups have no TP collectives and can run ahead of layers."""
+        return not self._packed
+
     def install_params(self, embed: nn.Module) -> None:
         """Install checkpoint loaders; codes are loaded directly into pool DRAM."""
         embed._derived_weight_cache_error = (
@@ -461,6 +479,8 @@ class NpuEngramOffloadBackend:
         if self._mapped_bases is not None:
             return
         self._manager.prepare_owners(self._scale.device)
+        if self._manager.aicpu:
+            self._manager.lookup_stream(self._scale.device)
         # Captured graphs retain these addresses; include expanded MTP batches.
         chunked_prefill = get_schedule().chunked_prefill_size or 0
         decode_bs = get_exec().graph.cuda_graph_config.decode.max_bs or 0
@@ -521,6 +541,27 @@ class NpuEngramOffloadBackend:
     def gather(self, indices: torch.Tensor) -> torch.Tensor:
         """indices [T, n_hash_cols] -> bf16 [T, n_hash_cols, head_dim]."""
         assert self._finalized, "engram offload rows are not flushed yet"
+        if not self._manager.aicpu or indices.numel() == 0:
+            return self._gather_on_current_stream(indices)
+        # Native RDMA queue/notify state is bound to one execution stream. Both
+        # inline prefill and decode prefetch (including graph capture) use it.
+        stream = self._manager.lookup_stream(indices.device)
+        caller = torch.npu.current_stream(indices.device)
+        if caller == stream:
+            return self._gather_on_current_stream(indices)
+        stream.wait_stream(caller)
+        indices.record_stream(stream)
+        try:
+            with torch.npu.stream(stream):
+                rows = self._gather_on_current_stream(indices)
+                rows.record_stream(caller)
+                return rows
+        finally:
+            # Device-side join, not a host synchronize. It also retires partial
+            # submissions on failure before a caller can reuse staging buffers.
+            caller.wait_stream(stream)
+
+    def _gather_on_current_stream(self, indices: torch.Tensor) -> torch.Tensor:
         if self._mapped_bases is not None:
             from sgl_kernel_npu.operators.embedding import mapped_engram_gather
 
@@ -549,7 +590,7 @@ class NpuEngramOffloadBackend:
         if count > buffers.capacity:
             return torch.cat(
                 [
-                    self.gather(chunk)
+                    self._gather_on_current_stream(chunk)
                     for chunk in indices.split(buffers.capacity // num_cols)
                 ],
                 dim=0,
@@ -576,3 +617,100 @@ class NpuEngramOffloadBackend:
         )
         scales = _e8m0_to_float(self._scale.view(torch.uint8)[indices]).unsqueeze(-1)
         return (rows * scales).flatten(-2).to(torch.bfloat16)
+
+
+@dataclass
+class PrefetchedEngramRows:
+    rows: torch.Tensor
+    ready: torch.npu.Event
+
+    def wait(self) -> torch.Tensor:
+        stream = torch.npu.current_stream()
+        stream.wait_event(self.ready)
+        # The allocation belongs to the producer stream. Keep it alive until the
+        # consumer's projection has finished, including eager allocator reuse.
+        self.rows.record_stream(stream)
+        return self.rows
+
+
+class NpuEngramPrefetch:
+    """One hash/history update per step, with a separate ready event per layer.
+
+    Model forwards on a rank must remain serialized, as required by the existing
+    shared history and offload staging buffers. All ready events are joined by
+    their consumers before the forward returns. Events/stream are created before
+    graph capture; capture records both the fork and each consumer join.
+    """
+
+    @classmethod
+    def maybe_create(cls, hasher, layers):
+        layers = [(index, engram) for index, engram in layers if engram is not None]
+        if hasher is None or not layers:
+            return None
+        for layer_id, engram in layers:
+            backend = getattr(engram.embed, "_offload_backend", None)
+            if not getattr(backend, "supports_prefetch", False):
+                # In particular, never reorder a lookup containing TP collectives.
+                logger.debug(
+                    "NPU Engram layer %d has no eligible host table; "
+                    "keeping inline lookup",
+                    layer_id,
+                )
+                return None
+        return cls(hasher, layers)
+
+    def __init__(self, hasher, layers):
+        self._hasher = hasher
+        self._layers = layers
+        self._stream = torch.npu.Stream()
+        self._inputs_ready = torch.npu.Event()
+        self._ready = {index: torch.npu.Event() for index, _ in layers}
+        logger.info(
+            "NPU Engram prefill/decode prefetch enabled for layers %s",
+            [index for index, _ in layers],
+        )
+
+    def prefetch(self, input_ids, forward_batch, *, cp_active=False):
+        mode = forward_batch.forward_mode
+        if (
+            mode not in (ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.MIXED)
+            or cp_active
+            or input_ids.shape[0] == 0
+        ):
+            return None
+        current_stream = torch.npu.current_stream()
+        self._inputs_ready.record(current_stream)
+        self._stream.wait_event(self._inputs_ready)
+        # Inputs may be temporary tensors owned by the main stream. History and
+        # hash parameters are persistent model buffers; the fork orders writes
+        # from prefill/verify or slot reuse before this step reads them.
+        inputs = (
+            input_ids,
+            forward_batch.positions,
+            forward_batch.req_pool_indices,
+            forward_batch.out_cache_loc,
+        )
+        if mode != ForwardMode.DECODE:
+            inputs += (
+                forward_batch.extend_seq_lens,
+                forward_batch.extend_start_loc,
+                forward_batch.engram_history,
+            )
+        for tensor in inputs:
+            if tensor is not None:
+                tensor.record_stream(self._stream)
+        pending = {}
+        try:
+            with torch.npu.stream(self._stream):
+                hash_ids = self._hasher(input_ids, forward_batch)
+                for index, engram in self._layers:
+                    rows = engram.embed_rows(
+                        hash_ids[:, engram.layer_hash_index], forward_batch, False
+                    )
+                    ready = self._ready[index]
+                    ready.record(self._stream)
+                    pending[index] = PrefetchedEngramRows(rows, ready)
+        except BaseException:
+            current_stream.wait_stream(self._stream)
+            raise
+        return pending

@@ -117,6 +117,41 @@ Configure the pool through `--engram-config`. Startup logs show the effective en
 world size, assigned pool rank and contributors. Older wheels without the native join and
 synchronization APIs must be upgraded.
 
+### Experimental A5 host-offload overlap
+
+On Linux Ascend A5, eligible Engram host tables are prefetched during ordinary
+prefill (including chunked and mixed batches) and decode by default. MTE and
+AICPU use the same overlap policy. Use `--engram-config` with
+`placement: "cpu"` and pool executor `"mte"` or `"aicpu"`, retaining your pool
+endpoint and membership settings. Set `SGLANG_OPT_NPU_ENGRAM_OFFLOAD_OVERLAP=0`
+to disable prefetch for comparison or troubleshooting.
+
+The preparation stream computes all hashes once, commits history once, and
+submits each local Engram table lookup in layer order (for example, layers 1 and
+14). These are separate lookups. Each layer waits only for its own ready event
+before projection and gating on the main stream. MTE gather and dequantization
+run on the preparation stream. AICPU gather and dequantization use one fixed I/O
+stream per pool, connected to the caller through device-side waits. This keeps
+native RDMA queue/notify state on the same stream across prefill, eager decode,
+and graph capture. It does not introduce a host synchronize.
+
+This path requires DeepSeek-V4.1's `hc_pre_from_prev_sublayer` layer schedule and
+eligible A5 host tables for every Engram layer. Attention DP is supported because
+these lookups contain no TP collectives. Speculative verification, idle/empty
+batches, context parallelism, segmented prefill graphs, prefill with bounded-tail
+replay, A3 mapped tables, and device-resident tables retain the inline path.
+Model forwards on each rank must remain serialized. Prefill metadata and any
+scheduler-supplied history are retained on the preparation stream; history is
+committed once per step, including each chunk and the transition to decode.
+AICPU streams and registered buffers must be prepared before graph capture.
+
+Input and per-layer completion events are included in NPU graph capture. Compare
+generated tokens and history across eager execution and repeated graph replays
+before using this experimental option. Prefetch holds the later layer's BF16 rows
+longer, so check peak memory at your prefill chunk size. Measure consumer waits,
+prefill latency, and decode latency: transfer bandwidth, hash/dequantization, and AIV contention can limit
+overlap. Moving the work to another stream does not guarantee a speedup.
+
 ## Choosing a configuration
 
 - **Small TP groups that are short of KV cache** (TP2, TP4, DP attention over 2 GPUs): use
