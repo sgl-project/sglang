@@ -764,11 +764,9 @@ def gdn_replayssm_compact_commit_kernel(
     ).to(tl.float32)
 
     if fold_active:
-        active_mask = o_t < n_history
-        active_g = tl.where(active_mask, gates, 0.0)
-        active_prefix = tl.cumsum(active_g, axis=0)
-        active_total = tl.sum(active_g, axis=0)
-        active_decay = tl.where(active_mask, tl.exp(active_total - active_prefix), 0.0)
+        active_prefix = tl.cumsum(gates, axis=0)
+        active_total = tl.sum(gates, axis=0)
+        active_decay = tl.where(history_mask, tl.exp(active_total - active_prefix), 0.0)
         active_updates = updates * active_decay[:, None]
         active_hi = active_updates.to(k_cache.dtype.element_ty)
         active_lo = (active_updates - active_hi.to(tl.float32)).to(
@@ -792,16 +790,19 @@ def gdn_replayssm_compact_commit_kernel(
             track_prefix = tl.cumsum(track_g, axis=0)
             track_total = tl.sum(track_g, axis=0)
             track_decay = tl.where(track_mask, tl.exp(track_total - track_prefix), 0.0)
-            track_updates = updates * track_decay[:, None]
+            track_keys = tl.where(track_mask[:, None], keys, 0.0)
+            track_updates = tl.where(track_mask[:, None], updates, 0.0)
+            track_updates *= track_decay[:, None]
             track_hi = track_updates.to(k_cache.dtype.element_ty)
             track_lo = (track_updates - track_hi.to(tl.float32)).to(
                 k_cache.dtype.element_ty
             )
-            track_delta = tl.dot(tl.trans(keys), track_hi)
-            track_delta += tl.dot(tl.trans(keys), track_lo)
+            track_delta = tl.dot(tl.trans(track_keys), track_hi)
+            track_delta += tl.dot(tl.trans(track_keys), track_lo)
             if HAS_RESIDUAL:
-                track_delta += tl.dot(tl.trans(key_residual), track_hi)
-                track_delta += tl.dot(tl.trans(key_residual), track_lo)
+                track_key_residual = tl.where(track_mask[:, None], key_residual, 0.0)
+                track_delta += tl.dot(tl.trans(track_key_residual), track_hi)
+                track_delta += tl.dot(tl.trans(track_key_residual), track_lo)
             tl.store(
                 h0
                 + track_idx * stride_state_slot
@@ -1212,7 +1213,7 @@ def gdn_replayssm_spec_decode(
         if rawv_cache is None or rawk_cache is None or beta_cache is None:
             raise ValueError("raw replay buffers are required for exact-fold launch")
 
-    if _try_sail_replayssm("gdn_replayssm_spec_decode", locals()):
+    if is_sail() and _try_sail_replayssm("gdn_replayssm_spec_decode", locals()):
         return out
 
     batch_size = query_start_loc.shape[0] - 1
@@ -1342,7 +1343,7 @@ def commit_gdn_replayssm_spec(
     """
     if max_spec_len is None and not fold_every_commit:
         raise ValueError("the lazy fold needs max_spec_len for its early flush")
-    if _try_sail_replayssm("commit_gdn_replayssm_spec", locals()):
+    if is_sail() and _try_sail_replayssm("commit_gdn_replayssm_spec", locals()):
         return
     if cache_buf_len is None:
         cache_buf_len = max_cache_len
@@ -1396,7 +1397,7 @@ def commit_gdn_replayssm_circular(
     the exact state at the requested accepted step without disturbing the active
     checkpoint.
     """
-    if _try_sail_replayssm("commit_gdn_replayssm_circular", locals()):
+    if is_sail() and _try_sail_replayssm("commit_gdn_replayssm_circular", locals()):
         return
     num_layers, _, HV, V, K = checkpoint_state.shape
     H = k_cache.shape[2]
@@ -1509,7 +1510,7 @@ def commit_gdn_replayssm_after_verify(
     ``temporal``, and rolls back the conv state. Rejected drafts are never
     read: the next verify overwrites them.
     """
-    if _try_sail_replayssm("commit_gdn_replayssm_after_verify", locals()):
+    if is_sail() and _try_sail_replayssm("commit_gdn_replayssm_after_verify", locals()):
         return
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,

@@ -501,6 +501,10 @@ class GDNKernelDispatcher:
     def extend_honors_slot_pitch(self) -> bool:
         return self.extend_kernel.extend_honors_slot_pitch
 
+    @property
+    def supports_packed_prefill(self) -> bool:
+        return callable(getattr(self.extend_kernel, "packed_prefill", None))
+
     def packed_prefill(self, mixed_qkv, a, b, **kwargs):
         """Return None when the selected kernel needs the existing split path."""
         packed = getattr(self.extend_kernel, "packed_prefill", None)
@@ -1611,6 +1615,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         packed_prefill_result = None
         if (
             not is_target_verify
+            and self.kernel_dispatcher.supports_packed_prefill
             and layer.num_q_heads == layer.num_k_heads
             and (layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128)
         ):

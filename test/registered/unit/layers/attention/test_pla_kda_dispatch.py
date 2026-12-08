@@ -380,6 +380,7 @@ class TestPLAKDADispatch(CustomTestCase):
         # The operator fills the caller's [B, 1, HV, V] buffer in place.
         def fused_packed(*args):
             self.assertEqual(args[7], 0.25)
+            self.assertIsNone(args[12])  # Match release's one-token-per-row ABI.
             out = args[10]
             out.fill_(0.5)
             return out

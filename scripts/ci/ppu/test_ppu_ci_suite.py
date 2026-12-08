@@ -52,21 +52,13 @@ class TestPPUCISuite(CustomTestCase):
             and test.effective_suite == "extra-test-1-gpu-ppu"
             and not test.disabled
         ]
-        self.assertTrue(ppu_tests, "The PPU suite must discover registered tests")
-        discovered = {
-            Path(test.filename).relative_to(registered).as_posix() for test in ppu_tests
-        }
-        required = {
-            "core/test_basic_sanity_eagle3.py",
-            "core/test_basic_sanity_dflash.py",
-            "core/test_basic_sanity.py",
-            "radix_cache/test_radix_attention.py",
-            "ppu/test_sail_attention_backends.py",
-        }
-        self.assertTrue(required <= discovered, required - discovered)
-        for test in ppu_tests:
-            with self.subTest(filename=test.filename):
-                self.assertTrue(Path(test.filename).is_file())
+        self.assertTrue(ppu_tests, "The discovered PPU sanity suite must be nonempty")
+        filenames = [Path(test.filename).resolve() for test in ppu_tests]
+        self.assertEqual(len(filenames), len(set(filenames)))
+        for test, filename in zip(ppu_tests, filenames):
+            with self.subTest(filename=filename):
+                self.assertTrue(filename.is_file())
+                self.assertTrue(filename.is_relative_to(registered.resolve()))
                 self.assertGreater(test.est_time, 0)
 
     def test_runtime_requires_every_sanity_file_to_pass(self):

@@ -14,6 +14,7 @@ import torch
 
 from sglang.srt.hardware_backend.sail.kernels import kda as sail_kda
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+from sglang.srt.runtime_context import get_flags
 
 
 class SailTritonGDNKernel(TritonGDNKernel):
@@ -141,16 +142,18 @@ class SailTritonGDNKernel(TritonGDNKernel):
             num_v_heads=num_v_heads,
         ):
             return None
-        # Alias the original post-conv buffer; never concatenate split copies.
-        tokens = packed_qkv.shape[0]
-        width_qk = num_qk_heads * 128
-        q, k, v = packed_qkv.split((width_qk, width_qk, num_v_heads * 128), dim=-1)
-        q = q.view(1, tokens, num_qk_heads, 128)
-        k = k.view(1, tokens, num_qk_heads, 128)
-        v = v.view(1, tokens, num_v_heads, 128)
-        self._prepare_triton_capture(
-            q, k, v, a, b, A_log, dt_bias, ssm_states, query_start_loc
-        )
+        if get_flags().dp.capturing_prefill_graph:
+            # Only graph warmup needs Triton's fallback metadata and autotuning.
+            # Eager requests (including graph-disabled serving) run PLA alone.
+            tokens = packed_qkv.shape[0]
+            width_qk = num_qk_heads * 128
+            q, k, v = packed_qkv.split((width_qk, width_qk, num_v_heads * 128), dim=-1)
+            q = q.view(1, tokens, num_qk_heads, 128)
+            k = k.view(1, tokens, num_qk_heads, 128)
+            v = v.view(1, tokens, num_v_heads, 128)
+            self._prepare_triton_capture(
+                q, k, v, a, b, A_log, dt_bias, ssm_states, query_start_loc
+            )
         return pla_gdn_prefill(
             packed_qkv,
             a,

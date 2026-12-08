@@ -2137,6 +2137,24 @@ class Qwen4ExpAttentionDecoderLayer(
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
 
+        logical_mode = getattr(
+            forward_batch, "_original_forward_mode", forward_batch.forward_mode
+        )
+        if logical_mode is None:
+            logical_mode = forward_batch.forward_mode
+        if logical_mode.is_idle():
+            # DP may rewrite IDLE to TARGET_VERIFY without refreshing QSA metadata.
+            # Keep the physical row shape, but never read the previous batch's map.
+            return torch.full(
+                (
+                    hidden_states.shape[0],
+                    self.indexer.token_topk + self.indexer.compress_ratio - 1,
+                ),
+                -1,
+                dtype=torch.int32,
+                device=hidden_states.device,
+            )
+
         sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
         if should_reuse is not None and should_reuse(forward_batch):

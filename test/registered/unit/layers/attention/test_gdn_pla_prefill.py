@@ -342,6 +342,17 @@ class TestPLAPrefillContract(CustomTestCase):
             self.assertIs(native.call_args.args[0], packed)
             self.assertIs(native.call_args.args[1], a)
             self.assertIs(native.call_args.args[2], b)
+            warm.assert_not_called()
+            # A graph runner's warmup still prepares the fallback before capture.
+            with patch.object(
+                gdn_triton,
+                "get_flags",
+                return_value=SimpleNamespace(
+                    dp=SimpleNamespace(capturing_prefill_graph=True)
+                ),
+            ):
+                kernel.packed_prefill(packed, a, b, **args)
+            warm.assert_called_once()
             q, k, v = warm.call_args.args[:3]
             self.assertEqual(q.data_ptr(), packed.data_ptr())
             self.assertEqual(
@@ -416,6 +427,22 @@ class TestPLAPrefillContract(CustomTestCase):
         backend._prefill_gates.assert_not_called()
         backend.state_layer_cache.assert_called_once_with(layer.layer_id)
 
+    def test_packed_prefill_capability_follows_the_selected_kernel(self):
+        from sglang.srt.hardware_backend.sail.attention.gdn_triton import (
+            SailTritonGDNKernel,
+        )
+        from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
+            TritonGDNKernel,
+        )
+
+        dispatcher = object.__new__(GDNKernelDispatcher)
+        dispatcher.extend_kernel = TritonGDNKernel()
+        self.assertFalse(dispatcher.supports_packed_prefill)
+        dispatcher.extend_kernel = SailTritonGDNKernel()
+        self.assertTrue(dispatcher.supports_packed_prefill)
+        dispatcher.extend_kernel = SimpleNamespace(packed_prefill=None)
+        self.assertFalse(dispatcher.supports_packed_prefill)
+
     def test_capture_warmup_uses_independent_scratch_and_bounded_cache(self):
         from sglang.kernels.ops.attention.fla import chunk, index
         from sglang.kernels.ops.attention.linear import fused_gdn_gating as gating
@@ -473,10 +500,13 @@ class TestPLAPrefillContract(CustomTestCase):
         from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 
         dispatcher = GDNKernelDispatcher(
-            LinearAttnKernelBackend.TRITON, LinearAttnKernelBackend.TRITON
+            LinearAttnKernelBackend.TRITON,
+            LinearAttnKernelBackend.TRITON,
+            LinearAttnKernelBackend.TRITON,
         )
         self.assertIs(type(dispatcher.extend_kernel), TritonGDNKernel)
         self.assertFalse(hasattr(dispatcher.extend_kernel, "packed_prefill"))
+        self.assertFalse(dispatcher.supports_packed_prefill)
         with patch.object(gdn_pla, "pla_gdn_prefill") as native:
             self.assertIsNone(dispatcher.packed_prefill(None, None, None))
         native.assert_not_called()

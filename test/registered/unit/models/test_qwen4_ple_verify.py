@@ -3,7 +3,7 @@
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -16,6 +16,46 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestQwen4QSAIdle(CustomTestCase):
+    def test_prefill_then_rewritten_idle_never_reads_stale_indexer_metadata(self):
+        compute = (
+            qwen4_exp.Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager
+        )
+        live_output = torch.zeros(8, 5, dtype=torch.int32)
+        indexer = Mock(return_value=live_output, token_topk=4, compress_ratio=2)
+        layer = SimpleNamespace(indexer=indexer, layer_id=0)
+        metadata = Mock()
+        backend = SimpleNamespace()
+        resolver = SimpleNamespace(resolve=lambda mode: backend)
+        prefill = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        with (
+            patch.object(qwen4_exp, "get_attn_backend", return_value=resolver),
+            patch(
+                "sglang.srt.layers.attention.qsa.glue.get_qsa_indexer_metadata",
+                return_value=metadata,
+            ) as read,
+            patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=False),
+        ):
+            self.assertIs(
+                compute(layer, torch.zeros(8, 4), torch.arange(8), prefill), live_output
+            )
+            read.assert_called_once()
+            indexer.assert_called_once()
+            read.reset_mock()
+            indexer.reset_mock()
+            for mode in (ForwardMode.IDLE, ForwardMode.TARGET_VERIFY):
+                for rows in (0, 3):
+                    idle = SimpleNamespace(
+                        forward_mode=mode, _original_forward_mode=ForwardMode.IDLE
+                    )
+                    out = compute(layer, torch.zeros(rows, 4), torch.arange(rows), idle)
+                    self.assertEqual(out.shape, (rows, 5))
+                    self.assertEqual(out.dtype, torch.int32)
+                    self.assertTrue(out.eq(-1).all())
+            read.assert_not_called()
+            indexer.assert_not_called()
 
 
 class TestQwen4PLEVerifyPadding(CustomTestCase):
