@@ -3059,6 +3059,10 @@ class AiterAttnBackend(AttentionBackend):
             return self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
         return self.swa_space.ids(forward_batch.out_cache_loc)
 
+    @property
+    def requires_eager_metadata(self) -> bool:
+        return self.use_unified_memory
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,

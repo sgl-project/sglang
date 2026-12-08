@@ -1224,8 +1224,8 @@ class Envs:
     # stays accuracy-gated and default OFF.
     SGLANG_ENABLE_DP_GATHER_FP8 = EnvBool(False)
     SGLANG_USE_AITER_UNIFIED_ATTN = EnvBool(False)
-    # Experimental arena reader; see the AITER fixes in the unified-memory docs.
-    # Keep opt-in until the fixed dependency is qualified in the default CI image.
+    # Experimental AITER unified-memory arena opt-in; keep default-off until all
+    # required AITER unified_attention fixes are qualified in the default ROCm CI image.
     SGLANG_ENABLE_AITER_UNIFIED_MEMORY = EnvBool(False)
     # Select the gate/up tile layout for AITER MoE: True -> interleave
     # (matches FlyDSL `gate_mode="interleave"` kernels), False -> separated

@@ -247,6 +247,65 @@ class TestAiterUnifiedMemory(CustomTestCase):
         ):
             _init_mha_backend("nhd", physical_write_loc=True, runner_ids=runner_ids)
 
+    def test_arena_metadata_stays_eager_under_glue_graph(self):
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.model_executor.runner.metadata_glue_graph import (
+            MetadataGlueGraph,
+        )
+
+        static_backend = aiter_backend.AiterAttnBackend.__new__(
+            aiter_backend.AiterAttnBackend
+        )
+        static_backend.use_unified_memory = False
+        self.assertFalse(static_backend.requires_eager_metadata)
+
+        arena_backend = aiter_backend.AiterAttnBackend.__new__(
+            aiter_backend.AiterAttnBackend
+        )
+        arena_backend.use_unified_memory = True
+        self.assertTrue(arena_backend.requires_eager_metadata)
+
+        def _make_hybrid(child):
+            hybrid = HybridAttnBackend.__new__(HybridAttnBackend)
+            hybrid.prefill_backend = static_backend
+            hybrid.decode_backend = child
+            hybrid.spec_attn_is_decode = True
+            return hybrid
+
+        for label, wrapper_factory in (
+            ("direct", lambda child: child),
+            ("hybrid_attn", _make_hybrid),
+            (
+                "hybrid_linear",
+                lambda child: SimpleNamespace(
+                    attn_backend_list=[child, static_backend],
+                    requires_eager_metadata=False,
+                    init_forward_metadata_out_graph=child.init_forward_metadata_out_graph,
+                ),
+            ),
+        ):
+            with self.subTest(wrapper=label):
+                observed = []
+                child = aiter_backend.AiterAttnBackend.__new__(
+                    aiter_backend.AiterAttnBackend
+                )
+                child.use_unified_memory = True
+                child.init_forward_metadata_out_graph = (
+                    lambda fb, in_capture=False: observed.append(fb.seq_len)
+                )
+                glue = MetadataGlueGraph("cpu")
+                for seq_len in (16, 16, 16, 17):
+                    glue.run(
+                        wrapper_factory(child),
+                        SimpleNamespace(
+                            forward_mode=ForwardMode.DECODE, seq_len=seq_len
+                        ),
+                        (1,),
+                    )
+                self.assertEqual(observed, [16, 16, 16, 17])
+                self.assertTrue(glue.disabled)
+                self.assertFalse(glue.is_captured((1,)))
+
 
 if __name__ == "__main__":
     unittest.main()
