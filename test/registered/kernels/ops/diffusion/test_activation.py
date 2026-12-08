@@ -118,7 +118,6 @@ def _situ_reference(hidden, gate):
     )
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 @pytest.mark.parametrize("shape", [(1, 13, 128), (2, 65, 8192), (1, 2524, 8192)])
 @pytest.mark.parametrize("packed", [False, True])
 def test_situ_preserves_bf16_rounding_and_projection_strides(shape, packed):
@@ -140,7 +139,6 @@ def test_situ_preserves_bf16_rounding_and_projection_strides(shape, packed):
     assert torch.equal(actual, _situ_reference(hidden, gate))
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 @pytest.mark.parametrize("operand", ["hidden", "gate"])
 @pytest.mark.parametrize(
     "other", [-25.0, -4.0, -1.0, 0.0, 1.0, 4.0, 25.0, float("inf"), -float("inf")]
