@@ -2074,6 +2074,21 @@ class Envs:
             SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get,
         )
     )
+    # ROCm: cast the DFLASH draft KV's bf16 rows to fp8 inside the write kernel.
+    # Out-of-range values saturate where the torch cast ahead of the scatter writes NaN.
+    SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
+    )
+    # Write every DFLASH MLA draft layer's context KV in one launch; needs the
+    # cast-on-write above.
+    SGLANG_OPT_DFLASH_CTX_KV_FUSED_WRITE = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
+    )
+    # ROCm: the fused DFLASH grouped-conv kernels also take a group count that is not
+    # a power of two; the normed output is then within one BF16 ulp of aiter's.
+    SGLANG_OPT_DFLASH_FUSED_CONV_ANY_GROUPS = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
+    )
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
