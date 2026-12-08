@@ -41,7 +41,7 @@ _STARTUP_MODULE = (
 
 
 class _CanonicalModel:
-    pass
+    supports_startup_weight_overlap = True
 
 
 class _ExternalModel:
@@ -185,10 +185,6 @@ class TestStartupWeightLoadSelector(CustomTestCase):
                     resolved_model_class or _CanonicalModel,
                     architecture,
                 ),
-            ),
-            patch(
-                f"{_STARTUP_MODULE}._get_canonical_model_class",
-                return_value=_CanonicalModel,
             ),
         ):
             return StartupWeightLoadManager.create(
