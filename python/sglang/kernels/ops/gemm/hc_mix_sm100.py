@@ -165,20 +165,18 @@ def hc_mix_sm100_weights_supported(
     ):
         return False
     lowrank, k = w_down.shape[0], hc_count * hidden_size
-    if (
-        lowrank <= 0
-        or lowrank % 64 != 0
-        or lowrank > _MAX_LOWRANK
-        or lowrank + hc_count > _DOWN_PAD_ROWS
-        or w_down.shape != (lowrank, k)
-        or w_up.shape != (k, lowrank)
+    if not (
+        0 < lowrank <= _MAX_LOWRANK
+        and lowrank % 64 == 0
+        and lowrank + hc_count <= _DOWN_PAD_ROWS
+        and w_down.shape == (lowrank, k)
+        and w_up.shape == (k, lowrank)
     ):
         return False
     return w_inject is None or (
         w_inject.is_cuda
         and w_inject.device == w_down.device
         and w_inject.dtype == torch.bfloat16
-        and w_inject.ndim == 2
         and w_inject.shape == (hc_count, k)
     )
 
