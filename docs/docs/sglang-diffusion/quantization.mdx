@@ -175,7 +175,7 @@ backend.
       <td><code>--component-weights-paths.&lt;component&gt;</code></td>
       <td>MiniMax-H3 pruned FL2VA / Ref2VA DiTs; Wan <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> files (Comfy-Org and Kijai layouts)</td>
       <td>None</td>
-      <td>CUDA for the FP8 GEMM; auto-detected; TP, sequence parallelism, and component/layerwise offload are supported, while FSDP is not. Checkpoint-marked <code>fc2</code> layers retain FP8 storage and use compute-dtype matmul. On devices without an FP8 GEMM, older <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> files load with their weights dequantized.</td>
+      <td>CUDA for scaled-mm or Marlin FP8 GEMM; auto-detected; TP, sequence parallelism, and component/layerwise offload are supported, while FSDP is not. Ampere sm80–88 retains the existing Marlin weight-only path, and <code>SGLANG_FORCE_FP8_MARLIN=1</code> is honored where the runtime enables it. Checkpoint-marked <code>fc2</code> layers retain FP8 storage and use compute-dtype matmul. On devices with neither scaled-mm nor Marlin, older <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> files load with their weights dequantized. Probe OOMs propagate instead of triggering BF16 expansion.</td>
     </tr>
     <tr>
       <td><code>comfy-int8-convrot</code></td>

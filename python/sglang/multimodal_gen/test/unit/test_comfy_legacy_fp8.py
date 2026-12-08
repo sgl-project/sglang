@@ -14,6 +14,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization import comfy_fp8
+from sglang.multimodal_gen.runtime.layers.quantization import fp8 as fp8_quant
 from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
     ComfyLegacyFp8LinearMethod,
     build_comfy_legacy_fp8_config,
@@ -23,9 +24,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
 _WAN_MAPPING = WanVideoArchConfig().param_names_mapping
 
 
-def _force_fp8_gemm(supported: bool):
+def _force_usable_fp8(supported: bool):
     return mock.patch.object(
-        comfy_fp8, "_scaled_mm_fp8_supported", return_value=supported
+        comfy_fp8, "_comfy_fp8_gemm_supported", return_value=supported
     )
 
 
@@ -80,9 +81,90 @@ class TestComfyLegacyFp8Detection(unittest.TestCase):
             )
 
 
+class TestComfyFp8CapabilityProbe(unittest.TestCase):
+    def test_oom_from_the_probe_is_not_treated_as_missing_support(self):
+        oom = torch.OutOfMemoryError("CUDA out of memory")
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "current_device", return_value=0),
+            mock.patch.object(torch, "zeros", side_effect=oom),
+        ):
+            with self.assertRaises(torch.OutOfMemoryError) as raised:
+                comfy_fp8._scaled_mm_fp8_supported.__wrapped__()
+        self.assertIs(raised.exception, oom)
+
+    def test_unsupported_scaled_mm_can_still_use_marlin(self):
+        with (
+            mock.patch.object(
+                comfy_fp8, "_scaled_mm_fp8_supported", return_value=False
+            ),
+            mock.patch.object(comfy_fp8, "_marlin_fp8_supported", return_value=True),
+        ):
+            self.assertTrue(comfy_fp8._comfy_fp8_gemm_supported())
+
+    def test_marlin_is_cuda_only(self):
+        with (
+            mock.patch.object(
+                comfy_fp8.current_platform, "is_cuda", return_value=False
+            ),
+            mock.patch.object(
+                comfy_fp8, "can_auto_enable_marlin_fp8", return_value=True
+            ),
+            mock.patch.dict(
+                "os.environ", {"SGLANG_FORCE_FP8_MARLIN": "1"}, clear=False
+            ),
+        ):
+            self.assertFalse(comfy_fp8._marlin_fp8_supported())
+
+    def test_force_marlin_is_honored_on_cuda(self):
+        with (
+            mock.patch.object(comfy_fp8.current_platform, "is_cuda", return_value=True),
+            mock.patch.object(
+                comfy_fp8, "can_auto_enable_marlin_fp8", return_value=False
+            ),
+            mock.patch.dict(
+                "os.environ", {"SGLANG_FORCE_FP8_MARLIN": "1"}, clear=False
+            ),
+        ):
+            self.assertTrue(comfy_fp8._marlin_fp8_supported())
+
+    def test_ampere_marlin_keeps_the_quantized_method(self):
+        with (
+            mock.patch.object(
+                comfy_fp8, "_scaled_mm_fp8_supported", return_value=False
+            ),
+            mock.patch.object(comfy_fp8.current_platform, "is_cuda", return_value=True),
+            mock.patch.object(fp8_quant, "_is_cuda", True),
+            mock.patch.object(
+                comfy_fp8, "can_auto_enable_marlin_fp8", return_value=True
+            ),
+            mock.patch.object(
+                fp8_quant, "can_auto_enable_marlin_fp8", return_value=True
+            ),
+            mock.patch.dict(
+                "os.environ", {"SGLANG_FORCE_FP8_MARLIN": "0"}, clear=False
+            ),
+        ):
+            config = build_comfy_legacy_fp8_config(
+                {"proj.weight": "F8_E4M3", "proj.scale_weight": "F32"}, {}
+            )
+            self.assertIsNone(config.dequant_dtype)
+            layer = ReplicatedLinear(
+                32,
+                16,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=config,
+                prefix="proj",
+            )
+        self.assertIsInstance(layer.quant_method, ComfyLegacyFp8LinearMethod)
+        self.assertTrue(layer.quant_method.use_marlin)
+        self.assertEqual(config.selected, ["proj"])
+
+
 class TestComfyLegacyFp8Loading(unittest.TestCase):
     def setUp(self):
-        patcher = _force_fp8_gemm(True)
+        patcher = _force_usable_fp8(True)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -118,7 +200,7 @@ class TestComfyLegacyFp8Loading(unittest.TestCase):
 
 class TestComfyLegacyFp8Weights(unittest.TestCase):
     def setUp(self):
-        patcher = _force_fp8_gemm(True)
+        patcher = _force_usable_fp8(True)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -197,7 +279,7 @@ class TestComfyLegacyFp8DequantFallback(unittest.TestCase):
     """Devices without an FP8 GEMM keep the checkpoint but decode its weights."""
 
     def setUp(self):
-        patcher = _force_fp8_gemm(False)
+        patcher = _force_usable_fp8(False)
         patcher.start()
         self.addCleanup(patcher.stop)
 
