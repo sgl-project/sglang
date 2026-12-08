@@ -293,6 +293,27 @@ impl Proxy {
         body: Bytes,
         abort_rid: Option<&str>,
     ) -> Result<Response<Body>, ApiError> {
+        self.forward_json_to_with_failure_signal(
+            worker_url, protocol, breaker, path, headers, body, abort_rid, None,
+        )
+        .await
+    }
+
+    /// Buffered forwarding with an optional PD failure notification. The
+    /// dispatch can cancel the peer as soon as a rejection's headers arrive,
+    /// without changing error-body forwarding or breaker accounting.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward_json_to_with_failure_signal(
+        &self,
+        worker_url: &str,
+        protocol: WireProtocol,
+        breaker: &CircuitBreaker,
+        path: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        abort_rid: Option<&str>,
+        failure_headers: Option<&CancellationToken>,
+    ) -> Result<Response<Body>, ApiError> {
         let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
             worker: worker_url.to_string(),
         })?;
@@ -318,6 +339,9 @@ impl Proxy {
                 Self::classify_reqwest_error_for(worker_url.clone(), e, path)
             })?;
         let status = resp.status();
+        if let Some(signal) = failure_headers.filter(|_| !status.is_success()) {
+            signal.cancel();
+        }
         // Defer breaker recording until after the body completes — a
         // worker that returns 2xx headers and then drops mid-body is
         // still failing the request, and crediting it as healthy lets

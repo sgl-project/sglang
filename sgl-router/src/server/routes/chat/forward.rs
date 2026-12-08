@@ -245,6 +245,13 @@ async fn dispatch<T: Transport>(
         pd.as_ref().map(|(_, bootstrap)| bootstrap),
         engine_rid.as_deref(),
     )?;
+    let stream_abort = CancellationToken::new();
+    // Headers alone may end dispatch before the client response is committed.
+    // Once a stream is committed, keep the existing full-prefill-failure
+    // signal: aborting the stream must not cancel the failing prefill task
+    // before it records its actual outcome.
+    let prefill_failed = pd.is_some().then(|| stream_abort.child_token());
+    let decode_failure_headers = pd.is_some().then(CancellationToken::new);
     let prefill_leg = Leg::new(
         dp_aware,
         headers.clone(),
@@ -252,6 +259,7 @@ async fn dispatch<T: Transport>(
         &additions,
         prefill_rank,
         None,
+        prefill_failed.clone(),
     );
     let prefill_load_guards = (
         worker_load_guard,
@@ -260,7 +268,6 @@ async fn dispatch<T: Transport>(
     );
 
     // In PD mode, prefill runs independently and decode supplies the client response.
-    let stream_abort = CancellationToken::new();
     let decode_slot = (pd.is_some() && ctx.decode_gate.is_enabled() && engine_rid.is_some())
         .then(DecodeSlot::default);
     let mut unanswered = ReleaseOnDrop(decode_slot.clone());
@@ -289,7 +296,7 @@ async fn dispatch<T: Transport>(
                     prefill_rank,
                     request_started_at,
                     slot,
-                    &stream_abort,
+                    prefill_failed.as_ref().expect("PD dispatch"),
                 )
                 .await?;
             }
@@ -318,6 +325,7 @@ async fn dispatch<T: Transport>(
                 &additions,
                 decode_rank,
                 prefill_rank,
+                decode_failure_headers.clone(),
             );
             (
                 decode,
@@ -350,7 +358,17 @@ async fn dispatch<T: Transport>(
     let dispatch = async {
         match prefill_task {
             Some((task, prefill)) => {
-                forward_pd::<T>(task, prefill, response, wait_for_prefill, metrics.streaming).await
+                forward_pd::<T>(
+                    task,
+                    prefill,
+                    response,
+                    wait_for_prefill,
+                    metrics.streaming,
+                    prefill_failed.as_ref().expect("PD dispatch"),
+                    decode_failure_headers.as_ref().expect("PD dispatch"),
+                    unanswered.0.as_ref(),
+                )
+                .await
             }
             None => (response.await, None, None),
         }
@@ -507,6 +525,8 @@ struct Leg {
     headers: HeaderMap,
     body: Bytes,
     additions: Additions,
+    // Only set for PD: signal rejection before buffering an HTTP error body.
+    failure_headers: Option<CancellationToken>,
 }
 
 impl Leg {
@@ -517,6 +537,7 @@ impl Leg {
         additions: &Additions,
         rank: Option<u32>,
         prefill_rank: Option<u32>,
+        failure_headers: Option<CancellationToken>,
     ) -> Self {
         let (headers, body) = with_dp_rank(dp_aware, headers, body, rank, prefill_rank);
         let routed_dp_rank = dp_aware.then_some(rank);
@@ -529,6 +550,7 @@ impl Leg {
             headers,
             body,
             additions,
+            failure_headers,
         }
     }
 }
@@ -585,6 +607,7 @@ impl Transport for Http {
             expiration,
             stream_abort,
             decode_slot,
+            leg.failure_headers.as_ref(),
         )
         .await
     }
@@ -617,7 +640,7 @@ impl Transport for Http {
         engine_rid: Option<&str>,
     ) -> PrefillOutcome {
         let result = proxy
-            .forward_json_to(
+            .forward_json_to_with_failure_signal(
                 &worker.url,
                 worker.protocol(),
                 &worker.breaker,
@@ -625,6 +648,7 @@ impl Transport for Http {
                 &leg.headers,
                 leg.body,
                 engine_rid,
+                leg.failure_headers.as_ref(),
             )
             .await;
         prefill_outcome(result).await
@@ -1077,56 +1101,89 @@ struct Blame {
 /// `wait_for_prefill` once prefill also finishes on 2xx), unless prefill fails
 /// first. Non-2xx or transport failures from decode abort prefill immediately;
 /// a 2xx hands prefill's task to the response, see `Transport::hold_prefill`.
+#[allow(clippy::too_many_arguments)]
 async fn forward_pd<T: Transport>(
     mut task: PrefillTask<T::Response>,
     prefill: Arc<Worker>,
     decode: impl Future<Output = Result<T::Response, ApiError>>,
     wait_for_prefill: bool,
     streaming: bool,
+    prefill_failed: &CancellationToken,
+    decode_failure_headers: &CancellationToken,
+    slot: Option<&DecodeSlot>,
 ) -> (Result<T::Response, ApiError>, Option<Blame>, Option<Bytes>) {
     // Set on decode's first poll, which is where `forward_to_response_worker`
     // begins and the request reaches the worker. Read from the same task, so
     // `Relaxed` needs no ordering beyond what the select already gives.
     let dispatched = AtomicBool::new(false);
-    let decode = async {
-        dispatched.store(true, Ordering::Relaxed);
-        decode.await
-    };
-    let mut decode = std::pin::pin!(decode);
     let blame = |prefill| {
         Some(Blame {
             prefill,
             decode_dispatched: dispatched.load(Ordering::Relaxed),
         })
     };
-    let mut held = None;
-    loop {
-        tokio::select! {
-            biased;
-            outcome = task.handle_mut() => {
-                task.detach();
-                return match outcome {
-                    Ok(PrefillOutcome::Completed(body)) => match held {
-                        Some(response) => (response, None, body),
-                        None => (decode.await, None, body),
-                    },
-                    Ok(PrefillOutcome::Failed(failure)) => (failure, blame(prefill), None),
-                    Err(_) => (Err(ApiError::PrefillFailed { status: None }), blame(prefill), None),
-                };
-            }
-            response = &mut decode, if held.is_none() => {
-                if !matches!(dispatch_outcome::<T>(&response), RequestOutcome::Success) {
-                    // Dropping `task` without detaching aborts prefill.
-                    return (response, None, None);
+    {
+        let decode = async {
+            dispatched.store(true, Ordering::Relaxed);
+            decode.await
+        };
+        let mut decode = std::pin::pin!(decode);
+        let mut held = None;
+        loop {
+            tokio::select! {
+                biased;
+                outcome = task.handle_mut() => {
+                    task.detach();
+                    return match outcome {
+                        Ok(PrefillOutcome::Completed(body)) => match held {
+                            Some(response) => (response, None, body),
+                            None => (decode.await, None, body),
+                        },
+                        Ok(PrefillOutcome::Failed(failure)) => (failure, blame(prefill), None),
+                        Err(_) => (Err(ApiError::PrefillFailed { status: None }), blame(prefill), None),
+                    };
                 }
-                if !wait_for_prefill {
-                    let response =
-                        response.map(|response| T::hold_prefill(response, task, streaming));
-                    return (response, None, None);
+                () = prefill_failed.cancelled() => {
+                    // The error body may still be pending. Leave the scope
+                    // to drop decode (including any held response) first.
+                    break;
                 }
-                held = Some(response);
+                () = decode_failure_headers.cancelled(), if held.is_none() => {
+                    // Buffered decode received a rejection but is still
+                    // reading its error body. Abort the peer before awaiting it.
+                    drop(task);
+                    if let Some(slot) = slot {
+                        slot.release();
+                    }
+                    return (decode.await, None, None);
+                }
+                response = &mut decode, if held.is_none() => {
+                    if !matches!(dispatch_outcome::<T>(&response), RequestOutcome::Success) {
+                        // Dropping `task` without detaching aborts prefill.
+                        return (response, None, None);
+                    }
+                    if !wait_for_prefill {
+                        let response =
+                            response.map(|response| T::hold_prefill(response, task, streaming));
+                        return (response, None, None);
+                    }
+                    held = Some(response);
+                }
             }
         }
+    }
+    if let Some(slot) = slot {
+        slot.release();
+    }
+    let outcome = task.handle_mut().await;
+    task.detach();
+    match outcome {
+        Ok(PrefillOutcome::Failed(failure)) => (failure, blame(prefill), None),
+        _ => (
+            Err(ApiError::PrefillFailed { status: None }),
+            blame(prefill),
+            None,
+        ),
     }
 }
 
@@ -1143,6 +1200,7 @@ async fn forward_to_response_worker(
     expiration: CancellationToken,
     stream_abort: CancellationToken,
     decode_slot: Option<DecodeSlot>,
+    failure_headers: Option<&CancellationToken>,
 ) -> Result<Response<Body>, ApiError> {
     if metrics.streaming {
         // Load and duration guards live until the SSE pump ends, not just until headers arrive.
@@ -1169,7 +1227,7 @@ async fn forward_to_response_worker(
         // JSON forwarding reads the full response body before releasing load guards.
         let _load_guards = load_guards;
         ctx.proxy
-            .forward_json_to(
+            .forward_json_to_with_failure_signal(
                 &worker.url,
                 worker.protocol(),
                 &worker.breaker,
@@ -1177,6 +1235,7 @@ async fn forward_to_response_worker(
                 headers,
                 body,
                 engine_rid,
+                failure_headers,
             )
             .await
     }

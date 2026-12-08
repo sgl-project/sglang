@@ -66,6 +66,40 @@ async fn start_gated(release: Arc<tokio::sync::Notify>, status: StatusCode) -> S
     url
 }
 
+/// A worker that sends rejection headers and the first JSON chunk, but holds
+/// the rest of its error body until released by the test.
+async fn start_gated_error_body(
+    release_headers: Arc<tokio::sync::Notify>,
+    release_body: Arc<tokio::sync::Notify>,
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let release_headers = release_headers.clone();
+            let release_body = release_body.clone();
+            async move {
+                release_headers.notified().await;
+                let chunks = futures::stream::iter([Ok::<_, std::convert::Infallible>(
+                    Bytes::from_static(b"{\"error\":"),
+                )])
+                .chain(futures::stream::once(async move {
+                    release_body.notified().await;
+                    Ok(Bytes::from_static(b"\"rejected\"}"))
+                }));
+                (
+                    StatusCode::BAD_REQUEST,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    Body::from_stream(chunks),
+                )
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
 async fn wait_until(mut done: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(2), async {
         while !done() {
@@ -171,6 +205,72 @@ async fn pd_failure_returns_without_waiting_for_the_other_side() {
                         prefill_outcomes.is_empty() || prefill_outcomes == ["cancelled"],
                         "unexpected prefill outcomes: {prefill_outcomes:?}"
                     );
+                }
+            }
+        }
+    }
+}
+
+/// Rejection headers are sufficient to cancel a PD peer. Holding the error
+/// body must not retain the other request's engine work or router load.
+#[tokio::test]
+async fn pd_failure_cancels_peer_before_error_body() {
+    for reorg in [false, true] {
+        for wait_for_prefill in [false, true] {
+            for stream in [false, true] {
+                for prefill_fails in [false, true] {
+                    let peer = MockWorker::start_hanging(Duration::from_secs(10)).await;
+                    let release_headers = Arc::new(tokio::sync::Notify::new());
+                    let release_body = Arc::new(tokio::sync::Notify::new());
+                    let rejected_url =
+                        start_gated_error_body(release_headers.clone(), release_body.clone()).await;
+                    let (prefill, decode, peer_id, peer_mode, failed_mode) = if prefill_fails {
+                        (&rejected_url, &peer.url, "d", "decode", "prefill")
+                    } else {
+                        (&peer.url, &rejected_url, "p", "prefill", "decode")
+                    };
+                    let mut ctx = pd_ctx(prefill, decode, reorg);
+                    Arc::get_mut(&mut ctx)
+                        .unwrap()
+                        .config
+                        .proxy
+                        .stream_after_prefill = wait_for_prefill;
+                    let router = build_router(ctx.clone());
+                    let request = tokio::spawn(async move {
+                        let response = router.oneshot(chat(stream)).await.unwrap();
+                        let status = response.status();
+                        let body = response.into_body().collect().await.unwrap().to_bytes();
+                        (status, body)
+                    });
+
+                    // Prove that both sides were dispatched before rejecting.
+                    let sent = peer.captured_json().await;
+                    release_headers.notify_one();
+                    let worker = ctx.registry.get(&WorkerId(peer_id.into())).unwrap();
+                    wait_until(|| {
+                        !peer.abort_log.lock().unwrap().is_empty()
+                            && worker.router_inflight_load() == 0
+                    })
+                    .await;
+                    assert!(!request.is_finished());
+                    assert_eq!(
+                        peer.abort_log.lock().unwrap()[0],
+                        json!({"rid": sent["rid"], "abort_all": false})
+                    );
+
+                    // Only now allow the failed side to finish its error body.
+                    release_body.notify_one();
+                    let (status, body) = tokio::time::timeout(Duration::from_secs(2), request)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({"error": "rejected"})
+                    );
+                    assert_eq!(outcomes(&ctx, &peer.url, peer_mode), ["cancelled"]);
+                    assert_eq!(outcomes(&ctx, &rejected_url, failed_mode), ["client_error"]);
                 }
             }
         }
