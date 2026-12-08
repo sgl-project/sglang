@@ -617,6 +617,7 @@ class KimiK3MoE(nn.Module):
         layer_idx: int = 0,
         alt_stream: Optional[torch.cuda.Stream] = None,
         kda_dwdp: Optional[KdaDwdp] = None,
+        shared_experts_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
@@ -831,6 +832,14 @@ class KimiK3MoE(nn.Module):
             self._ep_a2a
             and self.shared_experts is not None
             and self.alt_stream is not None
+        )
+        # MegaMoE: the attention-TP shared experts' AG and RS also leave the main stream.
+        self._shared_experts_stream = (
+            shared_experts_stream
+            if self._sbo_shared_overlap
+            and self._use_mega_moe
+            and self._shared_experts_tp_group is parallel.attn_tp_group
+            else None
         )
 
         if self.use_latent_moe:
@@ -1428,15 +1437,35 @@ class KimiK3MoE(nn.Module):
         #   current: front ---------- dispatch ---------- routed GEMMs -- tail
         #   alt:     all-gather ----- shared MLP -------- reduce-scatter
         fine_grained_overlap = self._can_overlap_shared_experts_npu(hidden_states)
+        # MegaMoE push batch: AG + shared MLP on their own stream before the front, RS after MegaMoE.
+        group = self._shared_experts_tp_group
+        shared_on_stream = (
+            self._shared_experts_stream is not None
+            and hidden_states.is_contiguous()
+            and k3_sp_collective.push_covers(
+                hidden_states.shape[0] * group.world_size, hidden_states.device, group
+            )
+        )
+        shared_stream = (
+            self._shared_experts_stream if shared_on_stream else self.alt_stream
+        )
         shared_input = None
         shared_output = None
         shared_event = None
+        shared_gather_event = None
         shared_compute_event = None
         shared_alt_output = None
 
         def issue_shared():
-            nonlocal shared_input, shared_output, shared_event
+            nonlocal shared_input, shared_output, shared_event, shared_gather_event
             if self.shared_experts is None or hidden_states.shape[0] == 0:
+                return
+            if shared_on_stream:
+                shared_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(shared_stream):
+                    shared_input = k3_sp_collective.all_gather(hidden_states)
+                    shared_gather_event = shared_stream.record_event()
+                    shared_output = self.shared_experts(shared_input)
                 return
             if fine_grained_overlap:
                 # Fork before the routed front so HCCL's completion wait is
@@ -1468,6 +1497,24 @@ class KimiK3MoE(nn.Module):
         )
 
         def run_experts(expert_input, topk_output):
+            nonlocal shared_output, shared_event
+            if shared_on_stream:
+                current_stream = torch.cuda.current_stream()
+                # MegaMoE's whole-grid launch must not co-run with a collective.
+                current_stream.wait_event(shared_gather_event)
+                expert_output = self._forward_mega_experts(
+                    expert_input,
+                    topk_output,
+                    valid_token_count=valid_token_count,
+                    fuse_norm=fuse_mega_norm,
+                )
+                shared_stream.wait_stream(current_stream)
+                with torch.cuda.stream(shared_stream):
+                    shared_output = k3_sp_collective.reduce_scatter_res(
+                        shared_output, None
+                    )
+                    shared_event = shared_stream.record_event()
+                return expert_output
             if not fine_grained_overlap:
                 return (
                     self._forward_mega_experts(
@@ -1529,7 +1576,11 @@ class KimiK3MoE(nn.Module):
                 shared_output.record_stream(current_stream)
             else:
                 shared_alt_output = shared_output
-            if self._shared_experts_tp_comm and not fine_grained_overlap:
+            if (
+                self._shared_experts_tp_comm
+                and not fine_grained_overlap
+                and not shared_on_stream
+            ):
                 shared_output = self._reduce_scatter_shared_experts(
                     shared_output, hidden_states
                 )
@@ -1539,12 +1590,12 @@ class KimiK3MoE(nn.Module):
         def release_shared_output():
             nonlocal shared_alt_output
             if shared_alt_output is not None:
-                self.alt_stream.wait_stream(torch.cuda.current_stream())
+                shared_stream.wait_stream(torch.cuda.current_stream())
                 shared_alt_output = None
 
         # Give the NPU shared-expert branch a head start. At this point
         # hidden_states is the decoder layer's post-attention RMSNorm output.
-        if _is_npu and self._sbo_shared_overlap:
+        if (_is_npu and self._sbo_shared_overlap) or shared_on_stream:
             issue_shared()
 
         # Front: gate + TopK (+ latent down-proj when merged). Strategy table:
@@ -1564,7 +1615,7 @@ class KimiK3MoE(nn.Module):
             # fp32 logits reach the radix router from moe_fused_gate.
             router_logits = self.gate(hidden_states)
             topk_output = self.topk(hidden_states, router_logits)
-        if not (_is_npu and self._sbo_shared_overlap):
+        if not ((_is_npu and self._sbo_shared_overlap) or shared_on_stream):
             issue_shared()
 
         if not self.use_latent_moe:
@@ -3348,6 +3399,9 @@ class KimiK3DecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
                 alt_stream=alt_streams[0] if alt_streams is not None else None,
                 kda_dwdp=kda_dwdp,
+                shared_experts_stream=(
+                    alt_streams[3] if alt_streams is not None else None
+                ),
             )
         else:
             self.mlp = KimiK3MLP(
@@ -3595,8 +3649,9 @@ class KimiK3LinearModel(nn.Module):
         #   [0] MoE dual-stream shared-expert tail
         #   [1] DeepseekV2AttentionMLA base internals (forwarded; unused by K3)
         #   [2] MLA output-gate GEMM, overlaps the attention core
+        #   [3] MegaMoE shared-expert AG / MLP / RS
         # Disable on HIP code path.
-        self.alt_streams = None if _is_hip else [torch.cuda.Stream() for _ in range(3)]
+        self.alt_streams = None if _is_hip else [torch.cuda.Stream() for _ in range(4)]
 
         # The attention-residual bank of one forward, which every layer's
         # stage boundaries read.
