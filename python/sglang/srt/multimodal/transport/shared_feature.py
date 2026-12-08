@@ -21,7 +21,8 @@ containers that share /dev/shm, where pids do not.
 Shared features take at most half of /dev/shm, split across the processes that
 share into it, and a quarter of this process's file descriptors. Beyond that the
 cache keeps features in process memory and a hit copies them into a segment as
-before.
+before. A miss writes the file with the copy a per-request segment makes, on the
+thread that makes it, so sharing a feature costs what sending it once did.
 """
 
 import fcntl
@@ -66,13 +67,17 @@ def share_feature(
     features would pass its share of the limits (``processes`` processes share
     into /dev/shm), or when /dev/shm is out of space; the caller keeps
     ``tensor``. The file lives as long as the returned tensor. Writing to that
-    tensor faults instead of reaching receivers.
+    tensor faults instead of reaching receivers. Call it on the thread that sends
+    features: a torch copy on any other thread starts an OpenMP pool of its own.
     """
     if tensor.device.type != "cpu" or tensor.numel() == 0 or not _linking_works():
         return None
     _remove_files_of_dead_processes()
     nbytes = tensor.numel() * tensor.element_size()
     charged = _whole_pages(nbytes)
+    if not _has_room(charged):
+        # The write would fail, and the dispatch copy would then fail the same way.
+        return None
     if not _reserve(charged, processes=processes):
         print_warning_once(
             "Cached multimodal features fill their share of /dev/shm or of file "
@@ -97,6 +102,12 @@ def share_feature(
     _shared_files[id(shared)] = (weakref.ref(shared), name)
     weakref.finalize(shared, _close_file, id(shared), name, charged)
     return shared
+
+
+def prepare_feature_sharing() -> None:
+    """Run the one-time probe and sweep at startup rather than in the first request."""
+    if _linking_works():
+        _remove_files_of_dead_processes()
 
 
 def link_shared_feature(tensor: torch.Tensor) -> Optional[str]:
@@ -124,7 +135,7 @@ def _create_file(tensor: torch.Tensor) -> tuple[str, mmap.mmap]:
     mapping = None
     try:
         os.ftruncate(fd, nbytes)
-        _write(fd, tensor)
+        _write(fd, tensor, nbytes)
         # Taken before the file has a name. The mapping's duplicate of fd keeps
         # the lock until the mapping closes or this process dies.
         fcntl.flock(fd, fcntl.LOCK_SH)
@@ -217,6 +228,14 @@ def _remove_if_unheld(name: str) -> None:
         os.close(fd)
 
 
+def _has_room(nbytes: int) -> bool:
+    try:
+        stats = os.statvfs(_SHM_DIR)
+    except OSError:
+        return False
+    return stats.f_bavail * stats.f_frsize >= nbytes
+
+
 def _reserve(nbytes: int, *, processes: int) -> bool:
     # Counts only this process's shared files, not what /dev/shm holds now:
     # segments copied for features that could not be shared must not, by
@@ -262,13 +281,18 @@ def _file_limit() -> int:
     return soft // 4
 
 
-def _write(fd: int, tensor: torch.Tensor) -> None:
-    # The kernel copies on this thread; a torch copy would start an OpenMP
-    # pool of its own on every I/O thread that shares a feature.
-    data = memoryview(tensor.contiguous().reshape(-1).view(torch.uint8).numpy())
-    written = 0
-    while written < len(data):
-        written += os.pwrite(fd, data[written:], written)
+def _write(fd: int, tensor: torch.Tensor, nbytes: int) -> None:
+    # The copy ShmPointerMMData makes for a segment. Reserving the pages first
+    # turns a full /dev/shm into ENOSPC instead of SIGBUS mid-copy.
+    os.posix_fallocate(fd, 0, nbytes)
+    writable = mmap.mmap(fd, nbytes)
+    try:
+        # Unnamed, so the view is gone before the mapping closes.
+        torch.frombuffer(writable, dtype=torch.uint8).copy_(
+            tensor.contiguous().reshape(-1).view(torch.uint8)
+        )
+    finally:
+        writable.close()
 
 
 def _link(fd: int, name: str) -> None:

@@ -13,7 +13,10 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     get_mm_feature_pool_size_per_worker,
 )
 from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
-from sglang.srt.multimodal.transport.shared_feature import share_feature
+from sglang.srt.multimodal.transport.shared_feature import (
+    prepare_feature_sharing,
+    share_feature,
+)
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils import envs, logger
 
@@ -49,6 +52,8 @@ class MultimodalFeatureTransport:
             if self.use_cuda_ipc and not skip_mm_pool
             else None
         )
+        if not self.keep_mm_features_on_device:
+            prepare_feature_sharing()
 
     def share_cached_feature(
         self, feature: torch.Tensor, *, transport_mode: str

@@ -515,20 +515,16 @@ class MediaArtifactCacheMixin:
             or feature.nbytes > self.mm_preprocess_cache.max_size_bytes
         ):
             return artifact
-        owned = await asyncio.wrap_future(
-            self.io_executor.submit(self._owned_feature, feature)
-        )
-        return artifact if owned is None else replace(artifact, feature=owned)
-
-    def _owned_feature(self, feature: torch.Tensor) -> Optional[torch.Tensor]:
+        # On this thread, where the request's dispatch would otherwise copy it.
         shared = self._feature_transport.share_cached_feature(
             feature, transport_mode=self.transport_mode
         )
         if shared is not None:
-            return shared
+            return replace(artifact, feature=shared)
         if feature.untyped_storage().nbytes() == feature.nbytes:
-            return None
-        return feature.clone()
+            return artifact
+        owned = await asyncio.wrap_future(self.io_executor.submit(feature.clone))
+        return replace(artifact, feature=owned)
 
     async def _compute_cache_misses(
         self,

@@ -11,6 +11,7 @@ import pickle
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -478,26 +479,44 @@ class TestSharedFeatureTransport(CustomTestCase):
         before = shared_feature._shared_bytes
         with patch.object(
             shared_feature.os,
-            "pwrite",
+            "posix_fallocate",
             side_effect=OSError(errno.ENOSPC, "No space left on device"),
         ):
             self.assertIsNone(share_feature(torch.ones(16)))
         self.assertEqual(shared_feature._shared_bytes, before)
 
-    def test_sharing_on_a_worker_thread_starts_no_thread_pool(self):
-        """Sharing on an I/O thread must not start an OpenMP pool there; one pool
-        per I/O thread grew the tokenizer to thousands of threads."""
-        threads = lambda: len(os.listdir("/proc/self/task"))
-        # 1 MiB: torch copies it in parallel, and a 16 MiB /dev/shm has room for it.
-        feature = torch.zeros(1 << 18)
-        if shared_feature._whole_pages(feature.nbytes) > _shm_room():
-            self.skipTest("/dev/shm has no room for the feature")
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            before = worker.submit(threads).result()
-            shared = worker.submit(share_feature, feature).result()
-            after = worker.submit(threads).result()
-        self.assertIsNotNone(shared)
-        self.assertEqual(after, before)
+    def test_no_write_without_room(self):
+        """A feature /dev/shm cannot hold is not written: its dispatch copy would
+        fail the same way, so the write would only make the miss slower."""
+        full = os.statvfs_result((4096, 4096, 100, 0, 0, 0, 0, 0, 0, 255))
+        with (
+            patch.object(shared_feature.os, "statvfs", return_value=full),
+            patch.object(shared_feature.os, "posix_fallocate") as fallocate,
+        ):
+            self.assertIsNone(share_feature(torch.ones(16)))
+        fallocate.assert_not_called()
+
+    def test_a_miss_shares_on_the_dispatching_thread(self):
+        """The write is a torch copy, so it must run where the dispatch copy ran:
+        one OpenMP pool per I/O thread grew the tokenizer to thousands of threads."""
+        processor = _Processor()
+        sharing_threads = []
+
+        def share(feature, transport_mode):
+            sharing_threads.append(threading.get_ident())
+            return share_feature(feature)
+
+        processor._feature_transport = SimpleNamespace(share_cached_feature=share)
+
+        async def miss():
+            await processor.prepare_media_artifacts([b"\x05image"])
+            return threading.get_ident()
+
+        try:
+            loop_thread = asyncio.run(miss())
+        finally:
+            processor.io_executor.shutdown()
+        self.assertEqual(sharing_threads, [loop_thread])
 
     def test_small_features_are_charged_whole_pages(self):
         """tmpfs gives each file whole pages, so the byte limit must count pages."""
