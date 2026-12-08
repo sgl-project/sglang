@@ -1516,6 +1516,8 @@ class Envs:
     SGLANG_DEEPGEMM_PDL = EnvBool(True)
     SGLANG_ENABLE_FP8_BLOCK_GEMV = EnvBool(False)
     SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT = EnvBool(False)
+    # Fuse strided KDA QKV preparation and Q/K L2 normalization.
+    SGLANG_KDA_FUSED_QKV_PACK = EnvBool(False)
     SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP = EnvBool(False)
 
     # ===================================================================

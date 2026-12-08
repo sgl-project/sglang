@@ -72,8 +72,13 @@ def supports_kda_qkv_pack(q, k, v):
 
 def kda_qkv_pack(q, k, v, eps=1e-6):
     assert supports_kda_qkv_pack(q, k, v)
-    result = torch.empty((3, *q.shape), device=q.device, dtype=q.dtype)
-    qo, ko, vo = result.unbind(0)
+    qk = torch.empty((2, *q.shape), device=q.device, dtype=q.dtype)
+    qo, ko = qk.unbind(0)
+    # KDA writes its attention output into V. Preserve the caller's buffer
+    # when it is already contiguous, and never retain Q/K through that output.
+    vo = (
+        v if v.is_contiguous() else torch.empty(v.shape, device=v.device, dtype=v.dtype)
+    )
     rows = q.shape[1] * q.shape[2]
     _kda_qkv_pack[(triton.cdiv(rows, 16),)](
         q,

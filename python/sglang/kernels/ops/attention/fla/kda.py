@@ -6,7 +6,6 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
-import os
 from typing import Optional
 
 import torch
@@ -32,6 +31,7 @@ from sglang.kernels.ops.attention.fla.utils import (
     is_intel,
     is_nvidia,
 )
+from sglang.srt.environ import envs
 
 if is_intel:
     from sglang.srt.hardware_backend.xpu.kernels.fla.chunk_delta_h import (
@@ -44,8 +44,6 @@ BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
 # Convert natural-log gates to log2 space before the exp2-based chunk kernels.
 # log2(e) rounded to fp32, matching flash-linear-attention.
 RCP_LN2 = 1.4426950216293335
-
-_FUSE_KDA_QKV_PACK = os.getenv("SGLANG_KDA_FUSED_QKV_PACK", "0") == "1"
 
 
 def cdiv(a: int, b: int) -> int:
@@ -1197,7 +1195,7 @@ def chunk_kda(
         scale = k.shape[-1] ** -0.5
 
     packed_qkv = False
-    if _FUSE_KDA_QKV_PACK and use_qk_l2norm_in_kernel:
+    if envs.SGLANG_KDA_FUSED_QKV_PACK.get() and use_qk_l2norm_in_kernel:
         from sglang.kernels.ops.attention.fla.kda_qkv_pack import (
             kda_qkv_pack,
             supports_kda_qkv_pack,
