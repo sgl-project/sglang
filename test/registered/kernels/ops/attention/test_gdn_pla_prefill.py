@@ -12,6 +12,7 @@ from sglang.srt.hardware_backend.sail.attention.gdn_triton import (
 )
 from sglang.srt.hardware_backend.sail.kernels.gdn import scatter_pool_states
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import gather_pool_states
+from sglang.srt.runtime_context import get_flags
 from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -395,7 +396,10 @@ class TestPLAPrefillNumerics(CustomTestCase):
         state = initial.clone()
         graph = torch.cuda.CUDAGraph()
         with envs.SGLANG_SAIL_PLA.override(True):
-            run(kernel, d, state)
+            # The serving runner marks graph warmup explicitly; eager PLA calls
+            # no longer prepare a second recurrence for every new shape.
+            with patch.object(get_flags().dp, "capturing_prefill_graph", True):
+                run(kernel, d, state)
             with torch.cuda.graph(graph):
                 captured = run(kernel, d, state)[0]
         for offsets, indices in (([0, 66, 102], [0, 4]), ([0, 67, 102], [1, 3])):

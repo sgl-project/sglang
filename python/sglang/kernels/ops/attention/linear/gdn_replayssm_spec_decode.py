@@ -1212,7 +1212,7 @@ def gdn_replayssm_spec_decode(
         if rawv_cache is None or rawk_cache is None or beta_cache is None:
             raise ValueError("raw replay buffers are required for exact-fold launch")
 
-    if _try_sail_replayssm("gdn_replayssm_spec_decode", locals()):
+    if is_sail() and _try_sail_replayssm("gdn_replayssm_spec_decode", locals()):
         return out
 
     batch_size = query_start_loc.shape[0] - 1
@@ -1342,7 +1342,7 @@ def commit_gdn_replayssm_spec(
     """
     if max_spec_len is None and not fold_every_commit:
         raise ValueError("the lazy fold needs max_spec_len for its early flush")
-    if _try_sail_replayssm("commit_gdn_replayssm_spec", locals()):
+    if is_sail() and _try_sail_replayssm("commit_gdn_replayssm_spec", locals()):
         return
     if cache_buf_len is None:
         cache_buf_len = max_cache_len
@@ -1396,7 +1396,7 @@ def commit_gdn_replayssm_circular(
     the exact state at the requested accepted step without disturbing the active
     checkpoint.
     """
-    if _try_sail_replayssm("commit_gdn_replayssm_circular", locals()):
+    if is_sail() and _try_sail_replayssm("commit_gdn_replayssm_circular", locals()):
         return
     num_layers, _, HV, V, K = checkpoint_state.shape
     H = k_cache.shape[2]
@@ -1509,7 +1509,7 @@ def commit_gdn_replayssm_after_verify(
     ``temporal``, and rolls back the conv state. Rejected drafts are never
     read: the next verify overwrites them.
     """
-    if _try_sail_replayssm("commit_gdn_replayssm_after_verify", locals()):
+    if is_sail() and _try_sail_replayssm("commit_gdn_replayssm_after_verify", locals()):
         return
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,

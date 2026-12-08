@@ -1,6 +1,9 @@
 """CPU routing, ABI-compatibility and fallback contracts for GDN ReplaySSM PLA."""
 
+import ast
+import inspect
 import sys
+import textwrap
 import unittest
 from contextlib import ExitStack
 from types import ModuleType, SimpleNamespace
@@ -15,6 +18,36 @@ from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_ppu_ci(est_time=10, suite="extra-test-1-gpu-ppu")
+
+
+class TestNonSailArgumentCollection(CustomTestCase):
+    def test_all_dispatch_wrappers_short_circuit_before_locals(self):
+        for name in (
+            "gdn_replayssm_spec_decode",
+            "commit_gdn_replayssm_spec",
+            "commit_gdn_replayssm_circular",
+            "commit_gdn_replayssm_after_verify",
+        ):
+            with self.subTest(entry=name):
+                tree = ast.parse(
+                    textwrap.dedent(inspect.getsource(getattr(gdn_mod, name)))
+                )
+                checks = [
+                    node.test
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.If)
+                    and any(
+                        isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Name)
+                        and call.func.id == "_try_sail_replayssm"
+                        for call in ast.walk(node.test)
+                    )
+                ]
+                self.assertEqual(len(checks), 1)
+                guard = checks[0]
+                self.assertIsInstance(guard, ast.BoolOp)
+                self.assertIsInstance(guard.op, ast.And)
+                self.assertEqual(ast.unparse(guard.values[0]), "is_sail()")
 
 
 class _FakeTritonKernel:
@@ -409,6 +442,12 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         kwargs = _make_verify_inputs()
         with (
             self._pla_env(pla_mod=pla_mod, sail=False),
+            patch.object(
+                gdn_mod,
+                "locals",
+                create=True,
+                side_effect=AssertionError("Non-SAIL must not collect PLA arguments"),
+            ),
             patch.object(sail_mod, "try_dispatch") as dispatch,
             patch.object(gdn_mod, "_launch_gdn_spec") as triton_spec,
         ):

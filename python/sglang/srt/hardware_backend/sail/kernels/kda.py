@@ -252,7 +252,6 @@ def packed_decode(
     """Packed GDN decode on PLA; returns ``(out, final_state)``."""
     _, fused_packed = _load_decode()
 
-    B = mixed_qkv.shape[0]
     out = fused_packed(
         mixed_qkv,
         a,
@@ -266,7 +265,7 @@ def packed_decode(
         ssm_state_indices,
         out,
         True,
-        torch.arange(B + 1, device=a.device, dtype=torch.int32),
+        None,  # One token per physical row, matching release/v1.0.0.
         False,
     )
     return out, initial_state

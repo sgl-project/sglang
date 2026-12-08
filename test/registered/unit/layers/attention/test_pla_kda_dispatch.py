@@ -380,6 +380,7 @@ class TestPLAKDADispatch(CustomTestCase):
         # The operator fills the caller's [B, 1, HV, V] buffer in place.
         def fused_packed(*args):
             self.assertEqual(args[7], 0.25)
+            self.assertIsNone(args[12])  # Match release's one-token-per-row ABI.
             out = args[10]
             out.fill_(0.5)
             return out
@@ -455,7 +456,7 @@ class TestPLAKDADispatch(CustomTestCase):
             patch.object(
                 kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
             ),
-            patch.object(kimi_k3, "is_sail", return_value=True),
+            patch.object(kimi_k3, "_is_sail", True),
             patch.object(kimi_k3, "_is_hip", False),
             patch.object(kimi_k3, "_is_npu", False),
             envs.SGLANG_SAIL_PLA.override(True),
@@ -480,6 +481,7 @@ class TestPLAKDADispatch(CustomTestCase):
             patch.object(
                 kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
             ),
+            patch.object(kimi_k3, "_is_sail", False),
             patch.object(kimi_k3, "is_sail", return_value=False),
             patch.object(kimi_k3, "_is_hip", False),
             patch.object(kimi_k3, "_is_npu", False),

@@ -255,9 +255,7 @@ class TestSailBackendFallbacks(CustomTestCase):
                     )
                     self.assertEqual(args[7], 0.25)
                     self.assertTrue(args[11])
-                    torch.testing.assert_close(
-                        args[12], torch.arange(3, dtype=torch.int32)
-                    )
+                    self.assertIsNone(args[12])
                     self.assertFalse(args[13])
                     torch.testing.assert_close(a_log, before[0], atol=0, rtol=0)
                     torch.testing.assert_close(dt_bias, before[1], atol=0, rtol=0)
