@@ -599,11 +599,20 @@ class MiniMaxM3MoE(nn.Module):
                 shared = self._forward_shared_experts(hidden_states)
         else:
             shared = self._forward_shared_experts(hidden_states) if num_tokens else None
+        trtllm_decode = (
+            self.trtllm_decode_with_mega_moe and forward_batch.forward_mode.is_decode()
+        )
         topk_ids = topk_weights = None
+        staged = False
         if num_tokens:
+            router_logits = self._compute_router_logits(hidden_states)
+            staged = not trtllm_decode and self._route_and_stage_mega_moe(
+                hidden_states, router_logits, forward_batch
+            )
+        if num_tokens and not staged:
             output = self.topk(
                 hidden_states,
-                self._compute_router_logits(hidden_states),
+                router_logits,
                 num_token_non_padded=forward_batch.num_token_non_padded,
                 expert_location_dispatch_info=(
                     ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
@@ -612,7 +621,7 @@ class MiniMaxM3MoE(nn.Module):
                 ),
             )
             topk_ids, topk_weights = output.topk_ids, output.topk_weights
-        if self.trtllm_decode_with_mega_moe and forward_batch.forward_mode.is_decode():
+        if trtllm_decode:
             if not num_tokens:
                 return hidden_states, None
             output = self._forward_trtllm_decode(hidden_states, topk_ids, topk_weights)
@@ -652,6 +661,7 @@ class MiniMaxM3MoE(nn.Module):
                 _SHARED_OVERLAP_RESERVED_SMS if reserve_shared_sms else 0
             ),
             combine_epilogue=combine_epilogue,
+            inputs_staged=staged,
         )
         if combine_epilogue is not None:
             if y_sf is not None:
@@ -733,6 +743,87 @@ class MiniMaxM3MoE(nn.Module):
         if forked:
             torch.cuda.current_stream().wait_stream(self.alt_stream)
         return output + shared if shared is not None else output
+
+    def _route_and_stage_mega_moe(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        """SGLANG_OPT_MEGAMOE_FUSED_ROUTING: select the top-k and stage the nvfp4
+        MegaMoE inputs in one launch, with the bytes of the top-k kernel, its
+        padding mask and the pre-dispatch. False, with nothing launched, where
+        that path does not apply."""
+        if not envs.SGLANG_OPT_MEGAMOE_FUSED_ROUTING.get():
+            return False
+        from sglang.kernels.ops.moe import megamoe_route_stage
+        from sglang.srt.layers.moe.mega_moe import (
+            _mega_moe_mma_type,
+            mega_moe_symm_buffer,
+        )
+        from sglang.srt.layers.moe.topk import (
+            resolve_routing_inputs,
+            routing_simulation_enabled,
+        )
+        from sglang.srt.state_capturer.routed_experts import (
+            get_global_experts_capturer,
+        )
+
+        config = self.topk.topk_config
+        if (
+            self.e_score_correction_bias is None
+            or _mega_moe_mma_type(self.experts) != "nvfp4xnvfp4"
+            or config.scoring_func != "sigmoid"
+            or not config.renormalize
+            or config.use_grouped_topk
+            or config.num_shared_topk_slots
+            or config.custom_routing_function is not None
+            or config.torch_native
+            or getattr(self.topk, "enable_waterfill", False)
+            or get_exec().moe.enable_eplb
+            or routing_simulation_enabled()
+            or (
+                config.allow_routed_experts_capture
+                and get_global_experts_capturer() is not None
+            )
+        ):
+            return False
+        num_token_non_padded, dispatch_info = resolve_routing_inputs(
+            layer_id=self.layer_id,
+            is_draft=self.topk.is_draft,
+            num_token_non_padded=forward_batch.num_token_non_padded,
+        )
+        bias = self.e_score_correction_bias.data
+        if dispatch_info is not None or not megamoe_route_stage.covered(
+            router_logits, bias, hidden_states, config.top_k
+        ):
+            return False
+        buf = mega_moe_symm_buffer(
+            self.experts,
+            hidden_size=self.config.hidden_size,
+            intermediate_size=self.config.intermediate_size,
+            top_k=self.config.num_experts_per_tok,
+            activation=self.experts._minimax_activation,
+        )
+        megamoe_route_stage.route_and_stage_nvfp4(
+            router_logits,
+            bias,
+            hidden_states,
+            buf,
+            config.top_k,
+            renormalize=config.renormalize,
+            routed_scaling_factor=(
+                1.0
+                if config.routed_scaling_factor is None
+                else config.routed_scaling_factor
+            ),
+            apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
+            num_token_non_padded=num_token_non_padded,
+        )
+        get_global_expert_distribution_recorder().on_select_experts(
+            topk_ids=buf.topk_idx[: hidden_states.shape[0]]
+        )
+        return True
 
     def _forward_trtllm_decode(
         self,
