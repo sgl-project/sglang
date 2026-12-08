@@ -102,6 +102,24 @@ class TestSessionTokenShare(CustomTestCase):
         req.output_ids.extend(output[baked:])
         self.session.finish_req(req)
 
+    def test_empty_offset_branch_discards_inherited_encoder_media(self):
+        session = Session(capacity_of_str_len=0, session_id="s", streaming=False)
+        parent = session.create_req(
+            _recv("a", [1, 2, 3]), tokenizer=None, vocab_size=VOCAB
+        )
+        parent.finished_reason = object()
+        media = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, identity=b"A" * 32)],
+            num_image_tokens=2,
+        )
+        parent.multimodal_inputs = media
+        request = _recv("b", [4], parent="a")
+        request.session_params.offset = -3
+        child = session.create_req(request, tokenizer=None, vocab_size=VOCAB)
+        self.assertEqual(list(child.origin_input_ids), [4])
+        self.assertIsNone(child.multimodal_inputs)
+        self.assertIs(parent.multimodal_inputs, media)
+
     def test_full_media_namespace_survives_text_only_turns(self):
         first = self._create("first", [1, 2, 3])
         first.extend_image_inputs(

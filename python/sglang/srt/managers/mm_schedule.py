@@ -7,7 +7,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.transport.cuda_ipc import BORROW_CUDA_IPC_FEATURE_KEY
@@ -287,20 +287,24 @@ def _move_items_to_device(
 
 
 def _item_overlap(
-    item: MultimodalDataItem, chunk_start: int, chunk_end: int
+    item: MultimodalDataItem, chunk_start: int, chunk_end: int, *, clipped: bool = True
 ) -> Optional[int]:
     """Token count of an item with several runs, or None if none intersects the chunk."""
     if len(item.offsets) == 1:
         start, end = item.offsets[0]
         if end < chunk_start or start >= chunk_end:
             return None
-        return item.model_specific_data.get(
-            "session_full_embedding_tokens", end - start + 1
-        )
+        if clipped:
+            return item.model_specific_data.get(
+                "session_full_embedding_tokens", end - start + 1
+            )
+        return end - start + 1
     if any(end >= chunk_start and start < chunk_end for start, end in item.offsets):
-        return item.model_specific_data.get("session_full_embedding_tokens") or sum(
-            end - start + 1 for start, end in item.offsets
-        )
+        if clipped and (
+            full := item.model_specific_data.get("session_full_embedding_tokens")
+        ):
+            return full
+        return sum(end - start + 1 for start, end in item.offsets)
     return None
 
 
@@ -395,6 +399,7 @@ class PerImageRequestInfo:
     extend_prefix_len: int
     extend_seq_len: int
     overlapping: List[Tuple[int, MultimodalDataItem, int]] = field(default_factory=list)
+    has_clipped_spans: bool = False
 
 
 def _batch_encode_per_image_misses(
@@ -423,7 +428,9 @@ def _batch_encode_per_image_misses(
         overlapping = []
         if req_info.extend_seq_len > 0:
             for idx, item in enumerate(req_info.items):
-                token_count = _item_overlap(item, chunk_start, chunk_end)
+                token_count = _item_overlap(
+                    item, chunk_start, chunk_end, clipped=req_info.has_clipped_spans
+                )
                 if token_count is not None:
                     overlapping.append((idx, item, token_count))
         req_info.overlapping = overlapping
@@ -500,6 +507,7 @@ def _get_chunked_embedding_by_item(
     extend_prefix_len: int,
     extend_seq_len: int,
     device: torch.device,
+    has_clipped_spans: bool = False,
 ) -> List[torch.Tensor]:
     """
     Return ordered item slices for one request's chunk.
@@ -513,7 +521,9 @@ def _get_chunked_embedding_by_item(
 
     overlapping = []
     for idx, item in enumerate(embedding_items_per_req):
-        token_count = _item_overlap(item, chunk_start, chunk_end)
+        token_count = _item_overlap(
+            item, chunk_start, chunk_end, clipped=has_clipped_spans
+        )
         if token_count is not None:
             overlapping.append((idx, item, token_count))
 
@@ -609,6 +619,7 @@ def _get_chunked_prefill_embedding(
     extend_length: List[int],
     items_offset_list: List[List[Tuple[int, int]]],
     input_ids: torch.Tensor,
+    mm_inputs_list: Optional[List[MultimodalInputs]] = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     """
     Chunked prefill embedding: encode items across all requests and extract
@@ -644,7 +655,11 @@ def _get_chunked_prefill_embedding(
         ):
             continue
 
+        has_clipped_spans = (
+            mm_inputs_list is not None and mm_inputs_list[i].has_clipped_embedding_spans
+        )
         req_info = PerImageRequestInfo(
+            has_clipped_spans=has_clipped_spans,
             req_idx=i,
             items=embedding_items_per_req,
             items_offset=items_offset,
@@ -653,12 +668,16 @@ def _get_chunked_prefill_embedding(
         )
 
         # Audio items may span several runs (interleaved with transcript text).
-        is_per_image = all(
-            len(item.offsets) == 1 or item.is_audio()
-            for item in embedding_items_per_req
-        ) or any(
-            "session_full_embedding_tokens" in item.model_specific_data
-            for item in embedding_items_per_req
+        is_per_image = (
+            all(
+                len(item.offsets) == 1 or item.is_audio()
+                for item in embedding_items_per_req
+            )
+            or has_clipped_spans
+            and any(
+                "session_full_embedding_tokens" in item.model_specific_data
+                for item in embedding_items_per_req
+            )
         )
         if is_per_image:
             if _is_hip or _is_xpu:
@@ -670,6 +689,7 @@ def _get_chunked_prefill_embedding(
                     extend_prefix_len,
                     extend_seq_len,
                     device,
+                    has_clipped_spans,
                 )
                 all_chunks.extend((i, chunk) for chunk in chunk_slices)
             else:
@@ -791,6 +811,7 @@ def get_embedding_and_mask(
     prefix_length: List[int],
     extend_length: List[int],
     items_offset_list: List[List[Tuple[int, int]]],
+    mm_inputs_list: Optional[List[MultimodalInputs]] = None,
 ) -> Tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
     """
     Generate multimodal embeddings and create a mask for identifying their positions in the input sequence.
@@ -831,6 +852,7 @@ def get_embedding_and_mask(
             extend_length,
             items_offset_list,
             input_ids,
+            mm_inputs_list,
         )
         if embedding is None:
             return None, None, input_ids

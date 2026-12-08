@@ -319,13 +319,19 @@ class Session:
 
         if last_req is not None:
             inherited = last_req.multimodal_inputs
-            if (
-                session_params.offset
-                and inherited is not None
-                and inherited.image_pad_len
-            ):
+            if session_params.offset and inherited is not None:
                 kept = len(input_ids) - len(req.input_ids)
-                inherited = self._trim_llava_inputs(inherited, kept)
+                if kept == 0:
+                    inherited = None
+                elif (
+                    inherited.num_image_tokens
+                    and kept < inherited.num_image_tokens
+                    and not abort
+                ):
+                    abort = True
+                    abort_message = "A session branch cannot split an encoder block."
+                elif inherited.image_pad_len:
+                    inherited = self._trim_llava_inputs(inherited, kept)
             new_req.multimodal_inputs = inherited
             new_req.media_prefix_enabled = last_req.media_prefix_enabled
             new_req.bind_multimodal_cache_namespace()
@@ -384,6 +390,7 @@ class Session:
         return replace(
             inputs,
             mm_items=items,
+            has_clipped_embedding_spans=True,
             image_offsets=[min(start, kept) for start in starts],
             image_pad_len=[
                 max(0, min(length, kept - start))

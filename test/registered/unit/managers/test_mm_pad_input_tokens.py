@@ -97,6 +97,8 @@ class TestMultimodalTokensPadding(CustomTestCase):
             mm_items=[item], image_offsets=[3, 10], image_pad_len=[5, 5]
         )
         branch = Session._trim_llava_inputs(parent, 12)
+        self.assertTrue(branch.has_clipped_embedding_spans)
+        self.assertFalse(parent.has_clipped_embedding_spans)
         child = branch.mm_items[0]
         self.assertEqual(branch.compute_mm_token_counts(), (7, 0, 0))
         self.assertEqual(child.offsets, [(3, 7), (10, 11)])

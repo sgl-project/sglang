@@ -483,6 +483,7 @@ def embed_mm_inputs(
                 prefix_length=extend_prefix_lens,
                 extend_length=extend_seq_lens,
                 items_offset_list=items_offsets,
+                mm_inputs_list=mm_inputs_list,
             )
 
             if use_deepstack.get(modality, None) and embedding is not None:
