@@ -908,6 +908,20 @@ class GptOssForCausalLM(nn.Module):
                 weights, is_nextn=is_nextn, weight_name_mapping=weight_name_mapping
             )
 
+    def _is_on_this_pp_rank(self, name: str) -> bool:
+        """Whether this PP rank owns the layer of a weight name.
+
+        Every PP rank reads the whole checkpoint, and layers owned by other
+        ranks are PPMissingLayer placeholders. Every loader calls this with
+        the name it is about to resolve, before touching that layer's modules.
+        """
+        layer_id = get_layer_id(name)
+        return (
+            layer_id is None
+            or not hasattr(self.model, "start_layer")
+            or self.model.start_layer <= layer_id < self.model.end_layer
+        )
+
     def _load_weights_mxfp4(self, weights, is_nextn, weight_name_mapping):
         normal_weights = []
 
@@ -953,6 +967,8 @@ class GptOssForCausalLM(nn.Module):
         weight_device = next(iter(params_dict.values())).device
 
         for name, weight in weights:
+            if not self._is_on_this_pp_rank(name):
+                continue
             weight = weight.to(weight_device)
 
             if not any(
@@ -1209,22 +1225,17 @@ class GptOssForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
-            loaded_weight = _WeightCreator.maybe_materialize(loaded_weight)
-
             # Apply weight name mapping if provided
             if weight_name_mapping and name in weight_name_mapping:
                 name = weight_name_mapping[name]
 
-            layer_id = get_layer_id(name)
-            if (
-                layer_id is not None
-                and hasattr(self.model, "start_layer")
-                and (
-                    layer_id < self.model.start_layer
-                    or layer_id >= self.model.end_layer
-                )
-            ):
+            # Check the final name (after canonicalization, the QKV split and
+            # the mapping above), before materializing (which may dequantize)
+            # a weight this rank drops.
+            if not self._is_on_this_pp_rank(name):
                 continue
+
+            loaded_weight = _WeightCreator.maybe_materialize(loaded_weight)
 
             if "rotary_emb.inv_freq" in name:
                 continue
