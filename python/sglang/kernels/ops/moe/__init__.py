@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     import torch
 
 _HIP = frozenset({CapabilityRequirement.HIP})
+_SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
 
 for _ep_op in ("ep_scatter_sail", "ep_gather"):
@@ -467,3 +468,11 @@ for _fn in (
         )
     )
 del _fn
+register_kernel(
+    KernelSpec(
+        op="moe.routed_bf16_sm120",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.routed_bf16_sm120:routed_bf16_sm120",
+        capabilities=_SM120,
+    )
+)

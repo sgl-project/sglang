@@ -323,6 +323,19 @@ def test_fp8_fused_a_gemm_registered_architecture_boundaries(sm, expected):
     assert not K.capabilities_satisfied(spec.capabilities, _CPU)
 
 
+@pytest.mark.parametrize(
+    "sm, expected",
+    [((10, 0), False), ((12, 0), True), ((12, 1), False)],
+)
+def test_sm120_routed_bf16_moe_registered_architecture_boundaries(sm, expected):
+    spec = K.registry.get_backend("moe.routed_bf16_sm120", KernelBackend.JIT)
+    platform = PlatformInfo(
+        device_type="cuda", cuda_arch_major=sm[0], cuda_arch_minor=sm[1]
+    )
+    assert K.capabilities_satisfied(spec.capabilities, platform) is expected
+    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
+
+
 def test_convrot_int8_specs_match_wrapper_capabilities():
     """The gemm group cannot import the wrapper, so this pins its three registry
     entries to the wrapper's SUPPORTED_CAPABILITIES table."""
