@@ -152,6 +152,7 @@ class SchedulerWeightUpdaterManager:
     _dp_vmm_ready_to_execute: bool = False
     _pending_pp_vmm_reqs: Deque[Tuple[str, Any]] = field(default_factory=deque)
     _locally_resumed_tags: Set[str] = field(default_factory=set)
+    _kv_flush_needed: bool = False
     tp_cpu_group: Any = field(init=False)
 
     @property
@@ -1157,33 +1158,44 @@ class SchedulerWeightUpdaterManager:
                 )
 
         vmm_suspend_error: Optional[str] = None
-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
+        need_kv_flush = bool(getattr(self, "_kv_flush_needed", False))
+        if GPU_MEMORY_TYPE_KV_CACHE in tags or (
+            GPU_MEMORY_TYPE_KV_CACHE in set(recv_req.tags or GPU_MEMORY_ALL_TYPES)
+            and need_kv_flush
+        ):
+            if GPU_MEMORY_TYPE_KV_CACHE in newly_released_tags:
+                self._kv_flush_needed = True
+                need_kv_flush = True
             try:
-                if scheduler is not None:
-                    # Held requests keep no KV and wait out the release.
-                    assert_empty(
-                        scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD}
-                    )
-                    if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                        queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
-                        if queue is not None:
-                            queue.release_memory_occupation()
-                    elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
-                        queue = getattr(
-                            scheduler, "disagg_prefill_bootstrap_queue", None
+                if GPU_MEMORY_TYPE_KV_CACHE in tags:
+                    if scheduler is not None:
+                        # Held requests keep no KV and wait out the release.
+                        assert_empty(
+                            scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD}
                         )
-                        if queue is not None:
-                            queue.release_memory_occupation()
-                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-                # Record local pause BEFORE flush_cache() so a flush exception
-                # never misclassifies an already-unmapped KV allocator as active.
-                self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
-                if hasattr(self, "_locally_resumed_tags"):
-                    self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
-                # Only flush when newly releasing KV across all ranks (never on
-                # single-rank re-pause after a partially-failed Wake!).
-                if GPU_MEMORY_TYPE_KV_CACHE in newly_released_tags:
+                        if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+                            queue = getattr(
+                                scheduler, "disagg_decode_prealloc_queue", None
+                            )
+                            if queue is not None:
+                                queue.release_memory_occupation()
+                        elif (
+                            scheduler.disaggregation_mode == DisaggregationMode.PREFILL
+                        ):
+                            queue = getattr(
+                                scheduler, "disagg_prefill_bootstrap_queue", None
+                            )
+                            if queue is not None:
+                                queue.release_memory_occupation()
+                    self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+                    # Record local pause BEFORE flush_cache() so a flush exception
+                    # never misclassifies an already-unmapped KV allocator as active.
+                    self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+                    if hasattr(self, "_locally_resumed_tags"):
+                        self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+                if need_kv_flush:
                     self.flush_cache()
+                    self._kv_flush_needed = False
             except BaseException as exc:
                 vmm_suspend_error = f"KV cache release failed: {exc}"
                 logger.exception("[weight_cache] KV cache release failed")
