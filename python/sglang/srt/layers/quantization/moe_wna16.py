@@ -29,7 +29,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_lora, get_parallel
 from sglang.srt.utils import get_device_capability, is_xpu
 
 logger = logging.getLogger(__name__)
@@ -427,6 +427,10 @@ class MoeWNA16Method(FusedMoEMethodBase):
             and config.gemm1_beta is None
             and config.gemm1_clamp_limit is None
             and config.swiglu_limit is None
+            and not get_lora().enable_lora
+            and not get_lora().lora_paths
+            and not get_exec().moe.enable_paged_experts
+            and not get_exec().moe.enable_eplb
             and _xpu_int4_moe_kernel_supported()
         )
 
@@ -447,6 +451,11 @@ class MoeWNA16Method(FusedMoEMethodBase):
             layer.w2_qweight.data ^= 0x88
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
+        if self._use_xpu_int4_kernel(layer):
+            raise RuntimeError(
+                "MoE int4 weights are repacked for the XPU native kernel and "
+                "cannot run on the Triton kernel"
+            )
         weight_bits = self.quant_config.weight_bits
         has_zp = self.quant_config.has_zp
         return TritonMoeQuantInfo(
@@ -487,7 +496,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
             )
             has_zp = self.quant_config.has_zp
             output = fused_experts(
-                dispatch_output.hidden_states,
+                dispatch_output.hidden_states.contiguous(),
                 layer.w13_qweight,
                 layer.w2_qweight,
                 topk_weights,
