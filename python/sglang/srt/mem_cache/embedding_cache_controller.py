@@ -16,8 +16,14 @@ try:
 except ImportError:
     transfer_embedding_ranges_direct = None
 
-from sglang.srt.managers.schedule_batch import Modality
 from sglang.srt.mem_cache.embedding_store import EmbeddingStore
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import (
+    create_device_event,
+    create_device_stream,
+    device_stream_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -344,20 +350,18 @@ class EmbeddingInsertOperation:
 class EmbeddingCacheController:
     def __init__(
         self,
-        tp_rank,
-        tp_size,
         embedding_store: EmbeddingStore,
         max_pool_size_gb=4.0,
         hidden_dims: dict = None,
-        tp_group=None,
         all_rank_get=False,
         enable_eviction: bool = True,
         max_eviction_batch: int = 100,
         dtype: torch.dtype = torch.float32,
     ):
-        self.tp_world_size = tp_size
-        self.tp_group = tp_group
-        self.tp_rank = tp_rank
+        parallel = get_parallel()
+        self.tp_world_size = parallel.tp_size
+        self.tp_group = parallel.tp_group.cpu_group
+        self.tp_rank = parallel.tp_rank
         self.all_rank_get = all_rank_get
         self.hidden_dims = hidden_dims or {}
         # Pool dtype must match the model's embedding dtype so that pool views,
@@ -402,7 +406,9 @@ class EmbeddingCacheController:
         self.io_thread = threading.Thread(target=self._io_loop, daemon=True)
         self.io_thread.start()
 
-        if self.tp_world_size > 1:
+        # The rank-0-only encoder path coordinates masks in MMEncoder. Creating
+        # a group here would require ranks that do not own a controller to join.
+        if self.all_rank_get and self.tp_world_size > 1:
             if self.tp_group is None:
                 raise ValueError("tp_group must be provided when tp_size > 1")
             from sglang.srt.distributed.parallel_state import (
@@ -788,8 +794,8 @@ class EmbeddingCacheController:
         try:
             device = dst_tensor.device
             copy_stream = self._get_copy_stream(device)
-            event = torch.cuda.Event()
-            with torch.cuda.stream(copy_stream):
+            event = create_device_event(device)
+            with device_stream_context(copy_stream):
                 self._copy_embedding_page_runs(
                     src=pool.tensor,
                     dst=dst_tensor,
@@ -854,11 +860,11 @@ class EmbeddingCacheController:
                 if entry is not None:
                     self._unpin_read(entry)
 
-    def _get_copy_stream(self, device: torch.device) -> "torch.cuda.Stream":
+    def _get_copy_stream(self, device: torch.device):
         key = str(device)
         stream = self._copy_streams.get(key)
         if stream is None:
-            stream = torch.cuda.Stream(device=device)
+            stream = create_device_stream(device)
             self._copy_streams[key] = stream
         return stream
 
@@ -918,9 +924,9 @@ class EmbeddingCacheController:
         Returns: pending D2H handles; pass to wait_store_to_pool().
         """
         for tensor in tensors:
-            if tensor.device.type != "cuda":
+            if tensor.device.type not in ("cuda", "npu"):
                 raise ValueError(
-                    f"store_to_pool_async expects CUDA tensors, "
+                    f"store_to_pool_async expects CUDA or NPU tensors, "
                     f"got device={tensor.device}"
                 )
 
@@ -1017,12 +1023,12 @@ class EmbeddingCacheController:
             src = src.contiguous()
 
         device = src.device
-        producer_stream = torch.cuda.current_stream(device)
+        producer_stream = torch.get_device_module(device).current_stream(device)
         copy_stream = self._get_copy_stream(device)
         copy_stream.wait_stream(producer_stream)
         src.record_stream(copy_stream)
-        event = torch.cuda.Event()
-        with torch.cuda.stream(copy_stream):
+        event = create_device_event(device)
+        with device_stream_context(copy_stream):
             self._copy_embedding_page_runs(
                 src=src,
                 dst=pool.tensor,

@@ -6,7 +6,7 @@ two forms produce bitwise-identical chunked-prefill embeddings, and that the
 per-item form yields cache entries that own their storage (a torch.split view
 of the combined tensor pins the whole concatenated buffer).
 
-Runs on CPU, with an additional NCCL check when two NVIDIA GPUs are available.
+CPU-only: exercises mm_schedule internals directly, no engine or GPU.
 """
 
 import logging
@@ -20,12 +20,13 @@ import torch
 
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.mm_utils import embed_mm_inputs
-from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.managers.utils import synchronize_mm_embedding_errors
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.fixture(autouse=True)
@@ -50,9 +51,7 @@ HIDDEN = 16
 
 @pytest.fixture(autouse=True)
 def single_process_runtime_context():
-    # These mm_utils unit tests exercise cache-hit paths that acknowledge
-    # deferred CUDA IPC through runtime_context. They do not start an engine, so
-    # pin the runtime topology to a single-process CPU setup.
+    # Exercise the embedding path without starting an engine.
     server_args_override = get_context().override_server_args(tp_size=1)
     server_args_override.install()
     try:
@@ -72,14 +71,6 @@ TOTAL_LEN = 30
 CHUNKS = [(0, 8), (8, 8), (16, 8), (24, 6)]
 
 _CPU = torch.device("cpu")
-
-
-@pytest.fixture(autouse=True)
-def _skip_cuda_ipc_acknowledgement(monkeypatch):
-    """Keep CPU embedding tests independent of tensor-parallel runtime state."""
-    monkeypatch.setattr(
-        mm_schedule, "_acknowledge_deferred_cuda_ipc_cache_hits", lambda _items: None
-    )
 
 
 def _num_tokens(item: MultimodalDataItem) -> int:
@@ -115,18 +106,14 @@ def _make_items():
 def _run_by_item_chunks(encoder):
     mm_schedule.init_mm_embedding_cache(1 << 30)
     items = _make_items()
-    return [
-        mm_schedule._get_chunked_embedding_by_item(
-            encoder,
-            items,
-            ITEM_OFFSETS,
-            prefix_len,
-            extend_len,
-            _CPU,
-            embedding_dim=HIDDEN,
-        )[0]
-        for prefix_len, extend_len in CHUNKS
-    ]
+    outs = []
+    for prefix_len, extend_len in CHUNKS:
+        chunks, error = mm_schedule._get_chunked_embedding_by_item(
+            encoder, items, prefix_len, extend_len, _CPU, embedding_dim=HIDDEN
+        )
+        assert error is None
+        outs.append(torch.cat(chunks, dim=0))
+    return outs
 
 
 def _run_full_chunks(encoder):
@@ -135,7 +122,7 @@ def _run_full_chunks(encoder):
     input_ids = torch.zeros(TOTAL_LEN, dtype=torch.long)
     outs = []
     for prefix_len, extend_len in CHUNKS:
-        chunk, _, _ = mm_schedule._get_chunked_embedding_full(
+        chunk, _, error = mm_schedule._get_chunked_embedding_full(
             encoder,
             items,
             ITEM_OFFSETS,
@@ -145,6 +132,7 @@ def _run_full_chunks(encoder):
             _CPU,
             embedding_dim=HIDDEN,
         )
+        assert error is None
         outs.append(chunk)
     return outs
 
@@ -181,29 +169,67 @@ def test_full_matches_by_item():
 def test_list_cache_entries_own_storage():
     mm_schedule.init_mm_embedding_cache(1 << 30)
     items = _make_items()
-    mm_schedule._get_chunked_embedding_by_item(
-        _encoder_list, items, ITEM_OFFSETS, 0, TOTAL_LEN, _CPU, embedding_dim=HIDDEN
+    _, error = mm_schedule._get_chunked_embedding_by_item(
+        _encoder_list, items, 0, TOTAL_LEN, _CPU, embedding_dim=HIDDEN
     )
+    assert error is None
     for item in items:
-        emb = mm_schedule.embedding_cache.get_single(item.hash).embedding
+        emb = mm_schedule.embedding_cache.get_single(item.cache_key).embedding
         own_bytes = emb.numel() * emb.element_size()
         assert emb.untyped_storage().nbytes() == own_bytes
 
 
-def test_tensor_cache_entries_share_storage():
-    # Documents the motivation for the per-item form: split views of the
-    # combined tensor keep the whole concatenated buffer alive.
+@pytest.mark.parametrize("per_request", [False, True])
+def test_tensor_cache_entries_own_storage(per_request):
     mm_schedule.init_mm_embedding_cache(1 << 30)
     items = _make_items()
-    mm_schedule._get_chunked_embedding_by_item(
-        _encoder_tensor, items, ITEM_OFFSETS, 0, TOTAL_LEN, _CPU, embedding_dim=HIDDEN
-    )
-    total_tokens = sum(_num_tokens(item) for item in items)
-    for item in items:
-        emb = mm_schedule.embedding_cache.get_single(item.hash).embedding
-        assert (
-            emb.untyped_storage().nbytes() == total_tokens * HIDDEN * emb.element_size()
+    if per_request:
+        chunks, error = mm_schedule._get_chunked_embedding_by_item(
+            _encoder_tensor, items, 0, TOTAL_LEN, _CPU, embedding_dim=HIDDEN
         )
+        assert error is None
+    else:
+        request = mm_schedule.PerImageRequestInfo(
+            req_idx=0,
+            items=items,
+            items_offset=ITEM_OFFSETS,
+            extend_prefix_len=0,
+            extend_seq_len=TOTAL_LEN,
+        )
+        embeddings, errors = mm_schedule._batch_encode_per_image_misses(
+            _encoder_tensor, [request], _CPU, embedding_dim=HIDDEN
+        )
+        assert not errors
+        chunks = mm_schedule._assemble_per_image_chunk(
+            request.overlapping, embeddings, 0, TOTAL_LEN
+        )
+    for item, chunk in zip(items, chunks):
+        emb = mm_schedule.embedding_cache.get_single(item.cache_key).embedding
+        assert emb.untyped_storage().nbytes() == emb.numel() * emb.element_size()
+        assert chunk.untyped_storage().data_ptr() == emb.untyped_storage().data_ptr()
+
+
+@pytest.mark.parametrize("per_request", [False, True])
+@pytest.mark.parametrize("cache_bytes", [0, 6 * HIDDEN * 4])
+def test_tensor_encoder_chunks_survive_cache_pressure(
+    monkeypatch, per_request, cache_bytes
+):
+    monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
+    mm_schedule.init_mm_embedding_cache(cache_bytes)
+    items = _make_items()
+    chunk, _, errors = mm_schedule._get_chunked_prefill_embedding(
+        _encoder_tensor,
+        items,
+        [0, len(items)],
+        [0],
+        [TOTAL_LEN],
+        [ITEM_OFFSETS],
+        torch.zeros(TOTAL_LEN, dtype=torch.long),
+        embedding_dim=HIDDEN,
+    )
+    assert not errors
+    assert torch.equal(chunk, _encoder_tensor(items))
+    assert mm_schedule.embedding_cache.current_size <= cache_bytes
 
 
 def test_by_item_mismatched_cache_entry_is_reencoded():
@@ -211,50 +237,23 @@ def test_by_item_mismatched_cache_entry_is_reencoded():
     items = _make_items()
     first_item = items[0]
     mm_schedule.embedding_cache.set(
-        first_item.hash,
+        first_item.cache_key,
         mm_schedule.EmbeddingResult(embedding=torch.zeros(1, HIDDEN)),
     )
     encoder = Mock(side_effect=_encoder_list)
 
-    chunk, error = mm_schedule._get_chunked_embedding_by_item(
-        encoder, items, ITEM_OFFSETS, 0, TOTAL_LEN, _CPU, embedding_dim=HIDDEN
+    chunks, error = mm_schedule._get_chunked_embedding_by_item(
+        encoder, items, 0, TOTAL_LEN, _CPU, embedding_dim=HIDDEN
     )
-
     assert error is None
-    assert chunk.shape == (sum(_num_tokens(item) for item in items), HIDDEN)
+
+    assert sum(chunk.shape[0] for chunk in chunks) == sum(
+        _num_tokens(item) for item in items
+    )
     encoder.assert_called_once()
-    assert mm_schedule.embedding_cache.get_single(first_item.hash).embedding.shape[
+    assert mm_schedule.embedding_cache.get_single(first_item.cache_key).embedding.shape[
         0
     ] == _num_tokens(first_item)
-
-
-def test_batched_mismatched_cache_entry_is_reencoded():
-    mm_schedule.init_mm_embedding_cache(1 << 30)
-    items = _make_items()
-    first_item = items[0]
-    mm_schedule.embedding_cache.set(
-        first_item.hash,
-        mm_schedule.EmbeddingResult(embedding=torch.zeros(1, HIDDEN)),
-    )
-    request = mm_schedule.PerImageRequestInfo(
-        req_idx=0,
-        items=items,
-        items_offset=ITEM_OFFSETS,
-        extend_prefix_len=0,
-        extend_seq_len=TOTAL_LEN,
-    )
-    encoder = Mock(side_effect=_encoder_list)
-
-    embeddings, errors = mm_schedule._batch_encode_per_image_misses(
-        encoder, [request], _CPU, embedding_dim=HIDDEN
-    )
-
-    assert errors == {}
-    assert embeddings[(first_item.hash, _num_tokens(first_item))].shape == (
-        _num_tokens(first_item),
-        HIDDEN,
-    )
-    encoder.assert_called_once()
 
 
 def test_batched_colliding_hashes_with_different_lengths_are_not_deduplicated():
@@ -276,20 +275,193 @@ def test_batched_colliding_hashes_with_different_lengths_are_not_deduplicated():
     embeddings, errors = mm_schedule._batch_encode_per_image_misses(
         encoder, requests, _CPU, embedding_dim=HIDDEN
     )
+    assert not errors
 
-    assert errors == {}
-    first_key = (items[0].hash, _num_tokens(items[0]))
-    second_key = (items[1].hash, _num_tokens(items[1]))
+    first_key = (items[0].cache_key, _num_tokens(items[0]))
+    second_key = (items[1].cache_key, _num_tokens(items[1]))
     assert embeddings[first_key].shape == (_num_tokens(items[0]), HIDDEN)
     assert embeddings[second_key].shape == (_num_tokens(items[1]), HIDDEN)
     encoder.assert_called_once()
+
+
+@pytest.mark.parametrize("per_request", [False, True])
+def test_multi_offset_audio_item_is_chunked_and_cached_per_item(
+    monkeypatch, per_request
+):
+    monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    history_offsets = [(2, 3), (6, 7), (10, 11)]
+    new_offsets = [(14, 15), (18, 19)]
+    input_ids = torch.zeros(22, dtype=torch.long)
+
+    def audio_item(hash_, offsets):
+        return MultimodalDataItem(
+            modality=Modality.AUDIO, hash=hash_, feature=torch.zeros(1), offsets=offsets
+        )
+
+    def audio_embedding(item):
+        n = sum(end - start + 1 for start, end in item.offsets)
+        return torch.randn(
+            n, HIDDEN, generator=torch.Generator().manual_seed(item.hash)
+        )
+
+    def run(items, prefix_len, extend_len):
+        chunk, _, errors = mm_schedule._get_chunked_prefill_embedding(
+            encoder,
+            items,
+            [0, len(items)],
+            [prefix_len],
+            [extend_len],
+            [[offset for item in items for offset in item.offsets]],
+            input_ids,
+            embedding_dim=HIDDEN,
+        )
+        assert not errors
+        return chunk
+
+    encoder = Mock(side_effect=lambda items: [audio_embedding(i) for i in items])
+    history = audio_item(7, history_offsets)
+    expected = audio_embedding(history)
+
+    # Turn 1, two prefill chunks split inside the item: tokens {2,3,6} | {7,10,11}.
+    torch.testing.assert_close(run([history], 0, 7), expected[:3], rtol=0, atol=0)
+    torch.testing.assert_close(run([history], 7, 6), expected[3:], rtol=0, atol=0)
+    encoder.assert_called_once()
+
+    # Turn 2 replays the history item (same hash); only the new item is encoded.
+    new = audio_item(8, new_offsets)
+    chunk = run([audio_item(7, history_offsets), new], 0, 22)
+    torch.testing.assert_close(
+        chunk, torch.cat([expected, audio_embedding(new)]), rtol=0, atol=0
+    )
+    assert encoder.call_count == 2
+    assert encoder.call_args.args[0] == [new]
+
+
+@pytest.mark.parametrize("per_request", [False, True])
+@pytest.mark.parametrize("num_requests", [1, 2])
+@pytest.mark.parametrize("num_items", [1, 2])
+def test_cached_audio_items_concatenate_once_in_request_order(
+    monkeypatch, per_request, num_requests, num_items
+):
+    monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    items = []
+    expected_slices = []
+    offsets_per_item = [[(2, 3), (6, 7)], [(10, 11), (14, 15)]][:num_items]
+    for req_idx in range(num_requests):
+        for item_idx, offsets in enumerate(offsets_per_item):
+            item = MultimodalDataItem(
+                modality=Modality.AUDIO,
+                hash=100 + 2 * req_idx + item_idx,
+                offsets=offsets,
+            )
+            emb = torch.full((4, HIDDEN), item.hash, dtype=torch.bfloat16)
+            mm_schedule.embedding_cache.set(
+                item.cache_key, mm_schedule.EmbeddingResult(embedding=emb)
+            )
+            items.append(item)
+            expected_slices.append(emb[1:] if item_idx == 0 else emb[:3])
+    expected = torch.cat(expected_slices)
+    cat = Mock(wraps=torch.cat)
+    concat = Mock(wraps=torch.concat)
+    monkeypatch.setattr(torch, "cat", cat)
+    monkeypatch.setattr(torch, "concat", concat)
+    encoder = Mock(side_effect=AssertionError("cached items should not be reencoded"))
+    input_ids = torch.zeros(12 * num_requests, dtype=torch.long)
+
+    chunk, returned_input_ids, errors = mm_schedule._get_chunked_prefill_embedding(
+        encoder,
+        items,
+        list(range(0, num_items * num_requests + 1, num_items)),
+        [3] * num_requests,
+        [12] * num_requests,
+        [[offset for item_offsets in offsets_per_item for offset in item_offsets]]
+        * num_requests,
+        input_ids,
+        embedding_dim=HIDDEN,
+    )
+    assert not errors
+
+    assert torch.equal(chunk, expected)
+    assert returned_input_ids is input_ids
+    encoder.assert_not_called()
+    assert cat.call_count + concat.call_count == (num_items * num_requests > 1)
+
+
+@pytest.mark.parametrize(
+    "prefix, length, rows", [(3, 12, [1, 2, 3, 4, 5, 6]), (0, 0, []), (16, 4, [])]
+)
+def test_precomputed_audio_slices_concatenate_once(monkeypatch, prefix, length, rows):
+    embeddings = torch.arange(8 * HIDDEN, dtype=torch.float32).reshape(8, HIDDEN)
+    offsets = [[(2, 3), (6, 7)], [(10, 11), (14, 15)]]
+    items = [
+        MultimodalDataItem(
+            modality=Modality.AUDIO,
+            offsets=item_offsets,
+            precomputed_embeddings=emb.reshape(2, 2, HIDDEN),
+        )
+        for item_offsets, emb in zip(offsets, embeddings.split(4))
+    ]
+    expected = torch.cat([embeddings[rows], embeddings[rows]])
+    concat = Mock(wraps=torch.concat)
+    monkeypatch.setattr(torch, "concat", concat)
+    result, errors = mm_schedule._get_precomputed_embedding(
+        items * 2,
+        [0, 2, 4],
+        [prefix] * 2,
+        [length] * 2,
+        [[offset for item_offsets in offsets for offset in item_offsets]] * 2,
+        embedding_dim=HIDDEN,
+    )
+    assert not errors
+    assert torch.equal(result, expected)
+    concat.assert_called_once()
+    singleton, errors = mm_schedule._get_precomputed_embedding(
+        items[:1], [0, 1], [prefix], [length], [offsets[0]], embedding_dim=HIDDEN
+    )
+    assert not errors
+    assert torch.equal(singleton, embeddings[[row for row in rows if row < 4]])
+    assert (
+        singleton.untyped_storage().data_ptr()
+        == embeddings.untyped_storage().data_ptr()
+    )
+    concat.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "n_ids,n_placeholders,ids_dtype",
+    [
+        (1, 1, torch.int64),
+        (64, 3, torch.int64),
+        (4096, 800, torch.int64),
+        (16384, 800, torch.int32),
+    ],
+)
+def test_multimodal_mask_matches_broadcast_compare(n_ids, n_placeholders, ids_dtype):
+    gen = torch.Generator().manual_seed(n_ids)
+    pad_values = torch.randperm(4 * n_placeholders + 8, generator=gen)[
+        :n_placeholders
+    ].tolist()
+    # Host-sorted placeholders with a repeat, as embed_mm_inputs builds them; ids
+    # below, between and above them.
+    placeholders = torch.tensor(sorted(pad_values + pad_values[:1]))
+    input_ids = torch.randint(-2, 4 * n_placeholders + 10, (n_ids,), generator=gen).to(
+        ids_dtype
+    )
+
+    mask = mm_schedule._get_multimodal_mask(input_ids, placeholders)
+
+    broadcast = (input_ids.unsqueeze(-1) == placeholders).any(-1).unsqueeze(-1)
+    assert torch.equal(mask, broadcast)
+    assert torch.equal(mask, torch.isin(input_ids, placeholders).unsqueeze(-1))
 
 
 def test_full_mismatched_cache_entry_is_reencoded(caplog):
     mm_schedule.init_mm_embedding_cache(1 << 30)
     items = _make_items()
     combined_hash = mm_schedule.MultiModalStaticCache.combine_hashes(
-        [item.hash for item in items]
+        [item.cache_key for item in items]
     )
     mm_schedule.embedding_cache.set(
         combined_hash,
@@ -316,6 +488,35 @@ def test_full_mismatched_cache_entry_is_reencoded(caplog):
     assert "Discarding cached multimodal embedding" in caplog.text
     assert "expected_tokens=15" in caplog.text
     assert "cached_tokens=1" in caplog.text
+
+
+def test_batched_mismatched_cache_entry_is_reencoded():
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    items = _make_items()
+    first_item = items[0]
+    mm_schedule.embedding_cache.set(
+        first_item.cache_key,
+        mm_schedule.EmbeddingResult(embedding=torch.zeros(1, HIDDEN)),
+    )
+    request = mm_schedule.PerImageRequestInfo(
+        req_idx=0,
+        items=items,
+        items_offset=ITEM_OFFSETS,
+        extend_prefix_len=0,
+        extend_seq_len=TOTAL_LEN,
+    )
+    encoder = Mock(side_effect=_encoder_list)
+
+    embeddings, errors = mm_schedule._batch_encode_per_image_misses(
+        encoder, [request], _CPU, embedding_dim=HIDDEN
+    )
+
+    assert errors == {}
+    assert embeddings[(first_item.cache_key, _num_tokens(first_item))].shape == (
+        _num_tokens(first_item),
+        HIDDEN,
+    )
+    encoder.assert_called_once()
 
 
 def test_mixed_fresh_embeddings_isolate_short_request_and_preserve_shape():
@@ -353,8 +554,8 @@ def test_mixed_fresh_embeddings_isolate_short_request_and_preserve_shape():
     assert embedding.shape == (10, HIDDEN)
     torch.testing.assert_close(embedding[:4], good_embedding)
     torch.testing.assert_close(embedding[4:], torch.zeros(6, HIDDEN))
-    assert mm_schedule.embedding_cache.get_single(good_item.hash) is not None
-    assert mm_schedule.embedding_cache.get_single(bad_item.hash) is None
+    assert mm_schedule.embedding_cache.get_single(good_item.cache_key) is not None
+    assert mm_schedule.embedding_cache.get_single(bad_item.cache_key) is None
 
 
 def test_short_fresh_full_embedding_is_padded_and_not_cached():
@@ -380,7 +581,7 @@ def test_short_fresh_full_embedding_is_padded_and_not_cached():
 
     assert errors == [(0, 4, 2)]
     assert embedding.shape == (4, HIDDEN)
-    assert mm_schedule.embedding_cache.get([item.hash]) is None
+    assert mm_schedule.embedding_cache.get([item.cache_key]) is None
 
 
 def test_short_combined_tensor_retry_isolates_malformed_owner():
@@ -418,10 +619,10 @@ def test_short_combined_tensor_retry_isolates_malformed_owner():
         encoder, requests, _CPU, embedding_dim=HIDDEN
     )
 
-    assert errors == {(bad_item.hash, _num_tokens(bad_item)): (6, 2)}
-    assert embeddings[(good_item.hash, _num_tokens(good_item))].shape[0] == 4
-    assert mm_schedule.embedding_cache.get_single(good_item.hash) is not None
-    assert mm_schedule.embedding_cache.get_single(bad_item.hash) is None
+    assert errors == {(bad_item.cache_key, _num_tokens(bad_item)): (6, 2)}
+    assert embeddings[(good_item.cache_key, _num_tokens(good_item))].shape[0] == 4
+    assert mm_schedule.embedding_cache.get_single(good_item.cache_key) is not None
+    assert mm_schedule.embedding_cache.get_single(bad_item.cache_key) is None
     assert encoder.call_count == 3
 
 
@@ -450,10 +651,11 @@ def test_short_combined_tensor_accepts_valid_individual_retries():
 
     assert errors == {}
     assert all(
-        mm_schedule.embedding_cache.get_single(item.hash) is not None for item in items
+        mm_schedule.embedding_cache.get_single(item.cache_key) is not None
+        for item in items
     )
     assert all(
-        embeddings[(item.hash, _num_tokens(item))].shape[0] == _num_tokens(item)
+        embeddings[(item.cache_key, _num_tokens(item))].shape[0] == _num_tokens(item)
         for item in items
     )
 
@@ -485,7 +687,7 @@ def test_malformed_fresh_output_isolated_before_cache(bad_output, combined):
         return outputs
 
     for item in items:
-        item.pad_value = item.hash
+        item.set_pad_value()
     input_ids = torch.zeros(TOTAL_LEN * 2, dtype=torch.long)
     for i, item in enumerate(items):
         start, end = item.offsets[0]
@@ -503,15 +705,15 @@ def test_malformed_fresh_output_isolated_before_cache(bad_output, combined):
     assert [error[0] for error in info["mm_embedding_errors"]] == [1]
     torch.testing.assert_close(result[2:6], good)
     assert torch.isfinite(result).all()
-    assert mm_schedule.embedding_cache.get_single(items[0].hash) is not None
-    assert mm_schedule.embedding_cache.get_single(items[1].hash) is None
+    assert mm_schedule.embedding_cache.get_single(items[0].cache_key) is not None
+    assert mm_schedule.embedding_cache.get_single(items[1].cache_key) is None
 
 
 @pytest.mark.parametrize("rows", [0, 3, 5])
 def test_precomputed_embedding_mismatch_is_request_local(rows):
     items = _make_items()[:1]
     items[0].precomputed_embeddings = torch.zeros(rows, HIDDEN)
-    items[0].pad_value = items[0].hash
+    items[0].set_pad_value()
     input_ids = torch.zeros(TOTAL_LEN, dtype=torch.long)
     input_ids[2:6] = items[0].pad_value
     encoder = Mock(side_effect=AssertionError("precomputed input must not rerun ViT"))
@@ -659,7 +861,7 @@ def test_bundled_malformed_output_never_enters_cache(bad_output):
     assert error == (4, {"short": 3, "long": 5}.get(bad_output, -1))
     assert embedding.shape == (4, HIDDEN)
     assert torch.count_nonzero(embedding) == 0
-    assert mm_schedule.embedding_cache.get([item.hash]) is None
+    assert mm_schedule.embedding_cache.get([item.cache_key]) is None
 
 
 if __name__ == "__main__":

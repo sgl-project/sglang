@@ -11,21 +11,28 @@ def is_hip() -> bool:
 _is_hip = is_hip()
 
 
+def get_device_accessible_ptr(tensor: torch.Tensor, device_index: int) -> int:
+    """Return the address a kernel on ``device_index`` must use for ``tensor``."""
+    return torch.ops.sgl_kernel.get_device_accessible_ptr.default(tensor, device_index)
+
+
 def _default_mla_block_quota() -> int:
-    """CU (block) quota for the MLA page_first KV gather kernel.
+    """CU (block) quota for the per-layer and all-layer MLA KV transfer kernels.
 
     Defaults to 16 on ROCm / 2 on CUDA. Override with the
     SGLANG_HICACHE_BLOCK_QUOTA environment variable to tune how many CUs the
-    kernel is launched with.
+    kernels are launched with.
     """
     default = 16 if _is_hip else 2
     override = os.environ.get("SGLANG_HICACHE_BLOCK_QUOTA")
     if override is None:
         return default
     try:
-        return int(override)
+        quota = int(override)
     except ValueError:
         return default
+    # The launcher divides by the quota, so a nonpositive one would crash the worker.
+    return quota if quota > 0 else default
 
 
 def transfer_kv_per_layer(
@@ -303,9 +310,11 @@ def transfer_kv_all_layer_mla(
     dst_indices: torch.Tensor,
     item_size: int,
     num_layers: int,
-    block_quota: int = 2,
+    block_quota: Optional[int] = None,
     num_warps_per_block: int = 16 if _is_hip else 32,
 ):
+    if block_quota is None:
+        block_quota = _default_mla_block_quota()
     torch.ops.sgl_kernel.transfer_kv_all_layer_mla.default(
         src_layers,
         dst_layers,
@@ -326,9 +335,11 @@ def transfer_kv_all_layer_mla_lf_pf(
     item_size: int,
     dst_layout_dim: int,
     num_layers: int,
-    block_quota: int = 2,
+    block_quota: Optional[int] = None,
     num_warps_per_block: int = 16 if _is_hip else 32,
 ):
+    if block_quota is None:
+        block_quota = _default_mla_block_quota()
     torch.ops.sgl_kernel.transfer_kv_all_layer_mla_lf_pf.default(
         src_layers,
         dst,

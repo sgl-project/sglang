@@ -8,25 +8,36 @@ from unittest.mock import MagicMock, Mock, patch
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    KeyedReqList,
+    ListKind,
+    move,
+)
 from sglang.srt.managers.utils import complete_mm_embedding_validations
-from sglang.srt.mem_cache.chunk_cache import ChunkCache
-from sglang.srt.utils.common import Range
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 def _make_req(
     *,
     req_pool_idx: int,
     fill_ids: list,
-    prefix_indices: torch.Tensor,
-    extend_input_len: int,
+    prefix_len: int,
     fill_len: int,
 ) -> Req:
     req = Req.__new__(Req)
@@ -34,45 +45,31 @@ def _make_req(
     req.origin_input_ids = array("q", fill_ids)
     req.output_ids = array("q")
     req.full_untruncated_fill_ids = array("q", fill_ids)
-    req.prefix_indices = prefix_indices
-    req.extend_range = Range(fill_len - extend_input_len, fill_len)
-    req.inflight_middle_chunks = 0
+    req.prefix_len = prefix_len
+    req.extend_end = fill_len
     req.host_hit_length = 0
     req.kv = ReqKvInfo(req_pool_idx=req_pool_idx)
     req.skip_radix_cache_insert = False
     req.mm_embedding_validation_count = 0
+    req.pp_linker_verdict_pending = False
+    req.finished_reason = None
     req.last_node = None
-    req.swa_uuid_for_lock = None
+    req.lock = None
     req.session = None
     req.return_logprob = False
     req.logprob_start_len = -1
     req.positional_embed_overrides = None
     req.extra_key = None
     req.cache_salt = None
+    req.media_prefix_identity = EMPTY_MEDIA_PREFIX
     req.kv.mamba_pool_idx = None
     req.sampling_params = SimpleNamespace(max_new_tokens=128, ignore_eos=False)
     return req
 
 
-def _make_req_to_token_pool(num_slots: int, max_context: int) -> SimpleNamespace:
-    # Slot s contains a recognizable fingerprint [s*1000, s*1000+1, ...]
-    # so we can tell a corrupted prefix_indices from a healthy one by content.
-    pool = SimpleNamespace()
-    pool.req_to_token = (
-        torch.arange(max_context, dtype=torch.int32).unsqueeze(0).repeat(num_slots, 1)
-        + torch.arange(num_slots, dtype=torch.int32).unsqueeze(1) * 1000
-    )
-    return pool
-
-
-def _make_chunk_cache(req_to_token_pool) -> ChunkCache:
-    return ChunkCache(
-        SimpleNamespace(
-            req_to_token_pool=req_to_token_pool,
-            token_to_kv_pool_allocator=None,
-            page_size=1,
-        )
-    )
+def _make_tree_cache() -> BasePrefixCache:
+    # The gate under test lives in the scheduler; the cache is a stub.
+    return MagicMock(spec=BasePrefixCache)
 
 
 def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
@@ -82,12 +79,17 @@ def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
     s.dllm_manager = None
     s.enable_hisparse = False
     s.enable_fpm = False
+    # Exercise the unconditional scheduler-loop HiCache event-drain point.
+    s.enable_hierarchical_cache = True
+    s.enable_hicache_storage = False
+    s.enable_unified_cache_external_linker = False
     s.last_batch = None
     s.require_mlp_sync = False
     s.spec_algorithm = MagicMock()
-    s.server_args = MagicMock(speculative_skip_dp_mlp_sync=True)
+    s.server_args = MagicMock()
     s.running_batch = MagicMock()
     s.running_batch.is_empty.return_value = True
+    s.running_batch.batch_size.return_value = 0
     s.running_batch.is_prefill_only = False
     s.running_batch.batch_is_full = False
     s.running_batch.reqs = []
@@ -105,9 +107,14 @@ def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
         side_effect=lambda batch, **_: batch
     )
     s.update_running_batch = MagicMock(side_effect=lambda batch: batch)
+    tree_cache.check_hicache_events = MagicMock()
     s.tree_cache = tree_cache
-    s.chunked_req = chunked_req
+    s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+    if chunked_req is not None:
+        move([chunked_req], s.chunked_reqs)
     s._pending_chunked_abort_req = None
+    s.running_reqs = KeyedReqList(ListKind.DECODING)
+    s.invariant_checker = MagicMock()
     return s
 
 
@@ -119,11 +126,26 @@ def _scheduler_for_raw_prefill(*, chunked_req, waiting_queue) -> Scheduler:
     s.enable_unified_cache_external_linker = False
     s.enable_priority_preemption = False
     s.is_hybrid_swa = False
-    s.chunked_req = chunked_req
-    s.waiting_queue = waiting_queue
+    s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+    move([chunked_req], s.chunked_reqs)
+    s.waiting_queue = IndexedReqList(ListKind.WAITING)
+    move(waiting_queue, s.waiting_queue)
+    s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+    s.disagg_prefill_bootstrap_queue = None
+    s.disagg_prefill_transfer_queue = []
+    s.truncation_align_size = 1
+    s.uocr_runtime = None
+    s.hisparse_coordinator = None
+    s.invariant_checker = MagicMock()
+    s.request_retirer = MagicMock()
+    s.sampling_params_pool = MagicMock()
+    s._maybe_log_schedule_decision = Mock()
     s.min_free_slots_delayer = None
     s.get_num_allocatable_reqs = MagicMock(return_value=1)
     s.policy = MagicMock()
+    s.policy.calc_priority.side_effect = lambda queue, *args, **kwargs: list(queue)
+    s.policy.prefill_token_budget.return_value = None
+    s.policy._bounded_active = False
     s.processed_tokens_counter = 0
     s.dynamic_chunk_sizer = None
     s.chunked_prefill_size = 8
@@ -154,73 +176,51 @@ def _scheduler_for_raw_prefill(*, chunked_req, waiting_queue) -> Scheduler:
     return s
 
 
-class TestStashGatePreservesPrefixIndices(CustomTestCase):
-    """Consumer side: real ChunkCache.cache_unfinished_req mutates
-    req.prefix_indices iff stash actually runs, so prefix_indices content
-    is the bug-detection signal. The stash gate is content-based:
-    `fill_len > len(prefix_indices)` means there is freshly computed KV to
-    cache; otherwise the chunk was parked and stashing must be skipped."""
+class TestStashGatePreservesPrefix(CustomTestCase):
+    """The stash gate advances prefix_len iff `fill_len > prefix_len`, i.e. the
+    chunk computed new KV; a parked chunk must be left untouched."""
 
     POOL_IDX = 4
     INITIAL_PREFIX_LEN = 8  # what was really cached last iter
     POST_RESET_FILL_LEN = 32  # length after init_next_round_input rebuilds
-    NUM_SLOTS = 8
-    MAX_CONTEXT = 64
 
     def _build(self, *, fill_len: int):
-        pool = _make_req_to_token_pool(self.NUM_SLOTS, self.MAX_CONTEXT)
-        cache = _make_chunk_cache(pool)
-        initial_prefix = pool.req_to_token[self.POOL_IDX, : self.INITIAL_PREFIX_LEN].to(
-            dtype=torch.int64, copy=True
-        )
+        enter_scope(self, published_topology())
+        cache = _make_tree_cache()
         req = _make_req(
             req_pool_idx=self.POOL_IDX,
             fill_ids=list(range(self.POST_RESET_FILL_LEN)),
-            prefix_indices=initial_prefix,
-            extend_input_len=fill_len - self.INITIAL_PREFIX_LEN,
+            prefix_len=self.INITIAL_PREFIX_LEN,
             fill_len=fill_len,
         )
         s = _scheduler_for_get_next_batch(tree_cache=cache, chunked_req=req)
-        return s, req, initial_prefix, pool
+        return s, req
 
-    def test_parked_chunked_req_keeps_real_prefix_indices(self):
-        # A parked chunk has fill_len == len(prefix_indices): no new KV was
-        # computed, so the gate must skip stash and leave prefix_indices intact.
-        s, req, initial_prefix, _ = self._build(fill_len=self.INITIAL_PREFIX_LEN)
+    def test_parked_chunked_req_keeps_its_prefix(self):
+        # A parked chunk has fill_len == prefix_len: no new KV was computed,
+        # so the gate must skip stash and leave the prefix intact.
+        s, req = self._build(fill_len=self.INITIAL_PREFIX_LEN)
 
         Scheduler.get_next_batch_to_run(
             s, running_batch=s.running_batch, last_batch=s.last_batch
         )
 
-        self.assertEqual(req.prefix_indices.shape[0], self.INITIAL_PREFIX_LEN)
-        self.assertTrue(torch.equal(req.prefix_indices, initial_prefix))
+        self.assertEqual(req.prefix_len, self.INITIAL_PREFIX_LEN)
+        s.tree_cache.checkpoint.assert_not_called()
 
-    def test_scheduled_chunked_req_advances_prefix_indices_via_real_stash(self):
+    def test_scheduled_chunked_req_advances_prefix_via_real_stash(self):
         # Symmetric guard against over-gating: when fill_len has advanced past
-        # the cached prefix, stash must run and advance prefix_indices.
-        s, req, _, pool = self._build(fill_len=self.POST_RESET_FILL_LEN)
+        # the cached prefix, stash must run and advance prefix_len.
+        s, req = self._build(fill_len=self.POST_RESET_FILL_LEN)
 
         Scheduler.get_next_batch_to_run(
             s, running_batch=s.running_batch, last_batch=s.last_batch
         )
 
-        expected = pool.req_to_token[self.POOL_IDX, : self.POST_RESET_FILL_LEN].to(
-            dtype=torch.int64
+        self.assertEqual(req.prefix_len, self.POST_RESET_FILL_LEN)
+        s.tree_cache.checkpoint.assert_called_once_with(
+            req, up_to=self.POST_RESET_FILL_LEN
         )
-        self.assertEqual(req.prefix_indices.shape[0], self.POST_RESET_FILL_LEN)
-        self.assertTrue(torch.equal(req.prefix_indices, expected))
-
-    def test_no_chunked_req_never_mutates_state(self):
-        # The outer `if chunked_req is not None` guard must hold on the retract
-        # path that clears chunked_req.
-        pool = _make_req_to_token_pool(self.NUM_SLOTS, self.MAX_CONTEXT)
-        cache = _make_chunk_cache(pool)
-        s = _scheduler_for_get_next_batch(tree_cache=cache, chunked_req=None)
-
-        Scheduler.get_next_batch_to_run(
-            s, running_batch=s.running_batch, last_batch=s.last_batch
-        )
-        self.assertIsNone(s.chunked_req)
 
 
 class TestMMEmbeddingValidationGate(CustomTestCase):
@@ -228,24 +228,26 @@ class TestMMEmbeddingValidationGate(CustomTestCase):
         req = Mock()
         req.rid = "chunk-owner"
         req.mm_embedding_validation_count = 1
-        req.inflight_middle_chunks = 0
-        req.prefix_indices = torch.arange(8)
-        req.extend_range = Range(0, 8)
+        req.owner_list = None
+        req.prefix_len = 0
+        req.extend_end = 8
 
         def advance():
-            req.extend_range = Range(8, 16)
+            req.prefix_len = 8
+            req.extend_end = 16
 
         req.init_next_round_input.side_effect = advance
         return req
 
     def test_pending_validation_parks_owner_before_init_and_admission(self):
         req = self._make_chunked_req()
-        queued = [object(), object()]
+        queued = [SimpleNamespace(rid=f"queued-{i}", owner_list=None) for i in range(2)]
         scheduler = _scheduler_for_raw_prefill(chunked_req=req, waiting_queue=queued)
         scheduler.enable_priority_preemption = True
-        running_batch = SimpleNamespace(reqs=[], batch_is_full=True)
-        original_prefix = req.prefix_indices
-        original_range = req.extend_range
+        running_batch = SimpleNamespace(
+            reqs=[], batch_is_full=True, is_empty=lambda: True
+        )
+        original_span = (req.prefix_len, req.extend_end)
 
         with (
             patch(
@@ -262,11 +264,10 @@ class TestMMEmbeddingValidationGate(CustomTestCase):
                 self.assertIs(returned_running, running_batch)
 
         self.assertIs(scheduler.chunked_req, req)
-        self.assertIs(req.prefix_indices, original_prefix)
-        self.assertEqual(req.extend_range, original_range)
-        self.assertEqual(req.inflight_middle_chunks, 0)
+        self.assertEqual((req.prefix_len, req.extend_end), original_span)
+        self.assertIs(req.owner_list, scheduler.chunked_reqs)
         self.assertEqual(req.mm_embedding_validation_count, 1)
-        self.assertEqual(scheduler.waiting_queue, queued)
+        self.assertEqual(list(scheduler.waiting_queue), queued)
         self.assertFalse(running_batch.batch_is_full)
         req.init_next_round_input.assert_not_called()
         scheduler.get_num_allocatable_reqs.assert_not_called()
@@ -321,8 +322,8 @@ class TestMMEmbeddingValidationGate(CustomTestCase):
         self.assertIs(batch, new_batch)
         self.assertIsNone(parked_batch)
         self.assertIs(scheduler.chunked_req, req)
-        self.assertEqual(req.extend_range, Range(8, 16))
-        self.assertEqual(req.inflight_middle_chunks, 1)
+        self.assertEqual((req.prefix_len, req.extend_end), (8, 16))
+        self.assertIs(req.owner_list, scheduler.chunked_reqs)
         req.init_next_round_input.assert_called_once_with()
         adder.add_chunked_req.assert_called_once_with(req)
 

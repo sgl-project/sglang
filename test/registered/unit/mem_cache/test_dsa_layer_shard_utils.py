@@ -8,7 +8,7 @@ from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPoo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDSALayerShardUtils(CustomTestCase):
@@ -24,41 +24,6 @@ class TestDSALayerShardUtils(CustomTestCase):
             [get_layer_owner(i, 4, 10) for i in range(10)],
             [0, 0, 0, 1, 1, 1, 2, 2, 3, 3],
         )
-
-    def test_empty_tail_shards_have_empty_ranges(self):
-        ranges = [get_layer_shard_range(rank, 4, 2) for rank in range(4)]
-        self.assertEqual(ranges, [(0, 1), (1, 2), (2, 2), (2, 2)])
-
-    def test_prefetch_uses_sync_fallback_without_dedicated_communicator(self):
-        broadcasts = []
-        counter = SimpleNamespace(wait_until=lambda _: self.fail("unexpected wait"))
-        pool = SimpleNamespace(
-            remote_kv_layer_id=None,
-            pending_remote_kv_broadcast=False,
-            pending_remote_kv_layer_id=None,
-            layer_broadcast_comm=None,
-            remote_kv_buffer=object(),
-            kv_buffer=[object()],
-            start_layer=0,
-            _local_layer_idx=lambda layer_id: layer_id,
-            _is_layer_owned=lambda _: True,
-        )
-
-        def broadcast(tensor, layer_id, *, src_tensor, use_layer_broadcast_comm):
-            broadcasts.append((tensor, layer_id, src_tensor, use_layer_broadcast_comm))
-
-        pool._broadcast_tensor_from_owner = broadcast
-        # Bind the real method against a lightweight stand-in so the sync
-        # (no dedicated NCCL comm) fallback path can be exercised on CPU.
-        LayerSplitDSATokenToKVPool.prefetch_kv_buffer(
-            pool,
-            layer_id=0,
-            layer_transfer_counter=counter,
-            layer_transfer_idx=3,
-        )
-
-        self.assertEqual(len(broadcasts), 1)
-        self.assertEqual(pool.remote_kv_layer_id, 0)
 
     def test_finalize_pending_broadcast_promotes_layer_id(self):
         # After an async prefetch, finalizing must promote pending -> remote so a

@@ -1,15 +1,7 @@
-"""Config fields of the ``serving`` namespace.
-
-One class per namespace. The class *is* the namespace: a field declared here
-lands in the ``serving`` bag, which is what ``get_serving()`` returns, so a reader
-spells it exactly as before. ``ServerArgs`` composes these classes, so the
-record stays one flat object -- the split moves where declarations live, not
-how config is shaped at runtime.
-"""
+"""Config fields of the ``serving`` namespace."""
 
 from __future__ import annotations
 
-import dataclasses
 import json
 from typing import (
     Any,
@@ -18,25 +10,34 @@ from typing import (
     Optional,
 )
 
+import msgspec
+
 from sglang.srt.arg_groups.arg_utils import (
     A,
     Arg,
+    json_list_type,
 )
-from sglang.srt.utils.common import json_list_type
 
 
-@dataclasses.dataclass
-class Serving:
+class Serving(msgspec.Struct):
     """Namespace ``serving``."""
 
     _NS_PATH = "serving"
+    enable_response_store: A[
+        bool,
+        "Enable in-memory Responses storage for retrieval, chaining, and background "
+        "requests. Disabled by default; unsupported with prefill-decode "
+        "disaggregation. Storage has no TTL or size limit.",
+    ] = False
     tokenizer_path: A[Optional[str], "The path of the tokenizer."] = None
     tokenizer_mode: A[
         str,
         Arg(
             help="Tokenizer mode. 'auto' will use the fast tokenizer if available, "
-            "and 'slow' will always use the slow tokenizer.",
-            choices=["auto", "slow"],
+            "'slow' will always use the slow tokenizer, and 'mistral' will always "
+            "use the mistral-common tokenizer (tekken.json). 'auto' also selects "
+            "mistral-common when a checkpoint ships tekken.json without tokenizer.json.",
+            choices=["auto", "slow", "mistral"],
         ),
     ] = "auto"
     tokenizer_backend: A[
@@ -69,29 +70,37 @@ class Serving:
         str,
         "App is behind a path based routing proxy.",
     ] = ""
-    smg_grpc_mode: A[
+    enable_http_worker_reuseport: A[
         bool,
-        "Use the legacy SMG gRPC server (smg-grpc-servicer) instead of the HTTP "
-        "server. Replaces the deprecated --grpc-mode.",
+        "Give each Uvicorn HTTP worker its own SO_REUSEPORT listener.",
     ] = False
     grpc_mode: A[
-        bool, "(Deprecated, use --smg-grpc-mode) Legacy SMG gRPC server selector."
+        bool,
+        "Serve the encoder over gRPC on --port instead of HTTP. Requires "
+        "--encoder-only.",
     ] = False
     grpc_port: A[
         Optional[int],
-        "Port for the native gRPC server, started alongside HTTP. Setting this "
-        "(or SGLANG_GRPC_PORT) enables the native gRPC server; it is off by "
-        "default. In legacy --smg-grpc-mode this is the SMG server port and "
-        "defaults to --port + 10000.",
+        "Port for the native gRPC server (sglang.api.v1), served by the Rust "
+        "server alongside HTTP; requires SGLANG_RUST_SERVER=1. Setting this "
+        "(or SGLANG_GRPC_PORT) enables it; it is off by default.",
     ] = None
-    # Env-only (SGLANG_GRPC_WORKER_THREADS); a field so the projection sees it.
+    grpc_response_timeout_secs: A[
+        int,
+        "Timeout in seconds waiting for each native gRPC response chunk, "
+        "including the first. Must be positive. Defaults to 300.",
+    ] = 300
+    # Deprecated and ignored: the Python gRPC bridge it sized was removed. Kept
+    # so the positional constructor signature does not shift.
     grpc_worker_threads: A[Optional[int], Arg(no_cli=True)] = None
     sidecar: A[
         Optional[str],
         "Start a locally managed sidecar against the native gRPC server. "
         "The selected module must expose main(argv) and read the resolved "
         "native gRPC endpoint from SGLANG_GRPC_ENDPOINT. Requires --grpc-port "
-        "or SGLANG_GRPC_PORT.",
+        "or SGLANG_GRPC_PORT. Every node that hosts a Rust listener runs one "
+        "sidecar, with SGLANG_GRPC_ENDPOINT set to that node's first listener "
+        "(--grpc-port).",
     ] = None
     sidecar_args: A[
         Optional[List[str]],
@@ -109,7 +118,7 @@ class Serving:
     ] = None
     enable_http2: A[
         bool,
-        "Use Granian instead of Uvicorn as the ASGI server, enabling HTTP/1.1 and HTTP/2 auto-negotiation. Clients may use h2c (cleartext HTTP/2) or plain HTTP/1.1. Requires 'pip install sglang[http2]'.",
+        "Serve HTTP/2 alongside HTTP/1.1 on the same port: clients may use h2c (cleartext HTTP/2) or plain HTTP/1.1. The Python frontend switches from Uvicorn to Granian and requires 'pip install sglang[http2]'; the Rust frontend (SGLANG_RUST_SERVER=1) serves it natively.",
     ] = False
     http2_max_concurrent_streams: A[
         int,
@@ -152,7 +161,7 @@ class Serving:
     ] = None
     admin_api_key: A[
         Optional[str],
-        "Set admin API key for sensitive management endpoints (e.g. /clear_hicache_storage_backend). When set, admin endpoints require this key and do NOT accept --api-key.",
+        "Set admin API key for management endpoints. Sensitive ones (e.g. weight updates, LoRA loading, profiling, /hicache/storage-backend) are refused unless it is set. When set, admin endpoints require this key and do NOT accept --api-key. Defaults to SGLANG_ADMIN_API_KEY, which the bundled clients also read.",
     ] = None
     served_model_name: A[
         Optional[str],
@@ -166,6 +175,10 @@ class Serving:
         Optional[str],
         "The buliltin chat template name or the path of the chat template file. This is only used for OpenAI-compatible API server.",
     ] = None
+    trust_request_chat_template: A[
+        bool,
+        "Allow a request to override the server chat template via its chat_template_kwargs. Off by default for safety.",
+    ] = False
     hf_chat_template_name: A[
         Optional[str],
         "When the HuggingFace tokenizer has multiple chat templates (e.g., 'default', 'tool_use', 'rag'), specify which named template to use. If not set, the first available template is used.",
@@ -175,9 +188,9 @@ class Serving:
         "The buliltin completion template name or the path of the completion template file. This is only used for OpenAI-compatible API server. only for code completion currently.",
     ] = None
     file_storage_path: A[
-        str,
+        Optional[str],
         "The path of the file storage in backend.",
-    ] = "sglang_storage"
+    ] = None
     enable_cache_report: A[
         bool,
         "Return number of cached tokens in usage.prompt_tokens_details for each openai request.",
@@ -190,7 +203,7 @@ class Serving:
         bool,
         "Return sampled output token ids on the response-level sglext extension for every chat completion request, as if return_output_ids_in_sglext were set on the request.",
     ] = False
-    reasoning_parser: Optional[str] = None
+    reasoning_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
     default_chat_template_kwargs: A[
         Optional[Dict[str, Any]],
         Arg(
@@ -209,7 +222,7 @@ class Serving:
         bool,
         "Enable strict token filtering during the thinking phase. Blocks model-specific excluded tokens (e.g., tool call markers) during reasoning. Requires a grammar backend that supports token filtering.",
     ] = False
-    tool_call_parser: Optional[str] = None
+    tool_call_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
     tool_server: A[
         Optional[str],
         "Either 'demo' or a comma-separated list of tool server urls to use for the model. If not specified, no tool server will be used.",
@@ -275,6 +288,10 @@ class Serving:
         bool,
         "(xgrammar and llguidance backends only) Enforce compact representation in JSON constrained output.",
     ] = False
+    constrained_json_max_whitespace_cnt: A[
+        Optional[int],
+        "(xgrammar backend only) Max consecutive whitespace chars allowed in JSON constrained output. None means unbounded.",
+    ] = None
 
     # -------------------------------------------------------------------------
     # Dynamic batch tokenizer

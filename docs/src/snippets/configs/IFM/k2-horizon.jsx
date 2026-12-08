@@ -2,15 +2,20 @@
 // hydration time, so keep the cookbook data self-contained.
 //
 // The serving settings in the six base recipes below were benchmarked with the
-// K2 Horizon runtime support in sgl-project/sglang#37654 and the pinned model
-// revisions. Playground overrides remain separate from the verified commands.
+// K2 Horizon runtime support in sgl-project/sglang#37654. The commands pin the
+// current model revisions; benchmark provenance is documented on the page.
+// Playground overrides remain separate from the verified commands.
 
 export const config = {
   modelName: "K2 Horizon",
 
   latencyPercentile: "P50",
 
-  supportedHardware: ["h200"],
+  supportedHardware: ["h200", "xeon", "arc_b"],
+  hardware: [
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
+  ],
   runModes: ["python"],
 
   variants: [
@@ -89,9 +94,11 @@ sgl-eval run gsm8k \\
   },
 
   playgroundFeatures: {
+    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
     // CP is unsupported/unvalidated for the xLLM path. DP-attention and
     // alternate MoE backends are also intentionally omitted until validated.
     attention: {
+      showWhen: (base) => base.hw !== "xeon",
       knobs: [
         {
           id: "tp",
@@ -113,6 +120,7 @@ sgl-eval run gsm8k \\
     // K2 Horizon MoVA-36B-A4B and 375B-A23B contain sparse MoE feed-forward layers. Keep
     // expert parallelism disabled on the dense variants.
     moe: {
+      showWhen: (base) => base.hw !== "xeon",
       ep: {
         label: "EP",
         values: [
@@ -155,6 +163,7 @@ sgl-eval run gsm8k \\
     },
 
     speculative: {
+      showWhen: (base) => base.hw !== "xeon",
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off", label: "Off" },
@@ -166,6 +175,7 @@ sgl-eval run gsm8k \\
     },
 
     pdDisagg: {
+      showWhen: (base) => base.hw !== "xeon",
       modes: [
         { id: "off", label: "Off" },
         { id: "prefill", label: "Prefill role" },
@@ -179,17 +189,17 @@ sgl-eval run gsm8k \\
       router: {
         port: 8000,
         command:
-`python3 -m sglang_router.launch_router \\
-  --pd-disaggregation \\
-  --prefill http://<prefill-host>:{{PREFILL_PORT}} \\
-  --decode http://<decode-host>:{{DECODE_PORT}} \\
+`sgl-router \\
+  --model-id {{MODEL_NAME}} \\
+  --no-tokenizer \\
+  --worker-urls http://<prefill-host>:{{PREFILL_PORT}} http://<decode-host>:{{DECODE_PORT}} \\
   --host 0.0.0.0 --port {{ROUTER_PORT}} \\
-  --disable-circuit-breaker \\
-  --health-check-interval-secs 999999`,
+  --disable-circuit-breaker`,
       },
     },
 
     hicache: {
+      showWhen: (base) => base.hw !== "xeon",
       backends: [
         { id: null, label: "Auto" },
         { id: "file", label: "File" },
@@ -208,12 +218,25 @@ sgl-eval run gsm8k \\
 
   cells: [
     {
+      match: { hw: "arc_b", variant: "0.9b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--dtype bfloat16",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
       match: { hw: "h200", variant: "0.9b", quant: "bf16", strategy: "balanced", nodes: "single" },
       verified: true,
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
-        "--revision 9b9ec1f7e17f62ed218df542687a144116219d84",
+        "--revision 6fbc54f7e4dc9d9cd671351f51498a1958dd2a01",
         "--tp 1",
         "--dtype bfloat16",
         "--attention-backend fa3",
@@ -228,7 +251,7 @@ sgl-eval run gsm8k \\
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
-        "--revision c177771836a4c460743c00002c22483f6f18d1eb",
+        "--revision fe504ef19c7efa3120a9352bcfa180aa133946de",
         "--tp 1",
         "--dtype bfloat16",
         "--attention-backend fa3",
@@ -243,7 +266,7 @@ sgl-eval run gsm8k \\
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
-        "--revision 69ada542b68fe13d767479db2ab9421baff88681",
+        "--revision 85d46bbaf6ecd844a8ef61991f6e492d4faf4179",
         "--tp 1",
         "--dtype bfloat16",
         "--attention-backend fa3",
@@ -258,7 +281,7 @@ sgl-eval run gsm8k \\
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
-        "--revision e1fd0277713e4eefcd3416348fd6fedacf7f2392",
+        "--revision eff3d24a3a40360c6fd1a1dd5723ce6329d93484",
         "--tp 2",
         "--dtype bfloat16",
         "--attention-backend fa3",
@@ -273,7 +296,7 @@ sgl-eval run gsm8k \\
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
-        "--revision 16d20c739c687c08423422d1a2fbba6c529014cd",
+        "--revision e5c131d4d0ae196f5041284a0f9262d713083901",
         "--tp 2",
         "--dtype bfloat16",
         "--json-model-override-args '{\"xllm_source_router_gemm_partitions\":2}'",
@@ -289,11 +312,67 @@ sgl-eval run gsm8k \\
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
-        "--revision 12812264242a14dce44aa7ae27f931ff4584bcbf",
+        "--revision 70d7c58c1f8a2fc523c861c2cf7d2d339d7a8a0c",
         "--tp 8",
         "--dtype bfloat16",
         "--attention-backend fa3",
         "--model-loader-extra-config '{\"enable_multithread_load\":false}'",
+        "--reasoning-parser k2_horizon",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "0.9b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--tp 6",
+        "--reasoning-parser k2_horizon",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "3.7b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--tp 6",
+        "--reasoning-parser k2_horizon",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "7b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--tp 6",
+        "--reasoning-parser k2_horizon",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "32b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--tp 6",
         "--reasoning-parser k2_horizon",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",

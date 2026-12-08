@@ -306,7 +306,7 @@ class MiniMaxH3AdalnHostTier:
     def _skip_for_pressure(self, group_key) -> None:
         if self.stats is not None:
             self.stats.host_pressure_skips += 1
-        logger.info(
+        logger.debug(
             "MiniMax H3 AdaLN host tier: group of %d plan(s) skipped under "
             "memory pressure; it will recompute on its next occurrence",
             len(group_key),
@@ -614,25 +614,25 @@ class MiniMaxH3AdalnCache(nn.Module):
 
         device = self.block_params.device
         pending_slots = self._allocate_slots(wanted=wanted, missing=missing)
-        slots = []
-        for key, timesteps in missing.items():
-            slot = pending_slots[key]
-            adaln_input = embed(timesteps.to(device))
-            if self.precision == "fp32":
-                # Compute the projections in fp32 once; the slab stays bf16.
-                adaln_input = adaln_input.float()
-            slots.append((slot, timesteps.numel(), adaln_input))
-            self.plan_timesteps[slot, : timesteps.numel()] = timesteps.to(device)
-
-        # adaln_proj is a ColumnParallelLinear: each rank owns a slice of the
-        # output features and all-gathers afterwards. The rebuild has to do the
-        # same rather than read the full width in one go -- a sharded GEMM has a
-        # different N, so cuBLAS picks a different kernel and the outputs stop
-        # matching. It also cuts per-rank checkpoint reads to 1/tp.
-        tp_size = get_tp_world_size()
-        tp_rank = get_tp_rank() if tp_size > 1 else 0
-
         try:
+            slots = []
+            for key, timesteps in missing.items():
+                slot = pending_slots[key]
+                adaln_input = embed(timesteps.to(device))
+                if self.precision == "fp32":
+                    # Compute the projections in fp32 once; the slab stays bf16.
+                    adaln_input = adaln_input.float()
+                slots.append((slot, timesteps.numel(), adaln_input))
+                self.plan_timesteps[slot, : timesteps.numel()] = timesteps.to(device)
+
+            # adaln_proj is a ColumnParallelLinear: each rank owns a slice of the
+            # output features and all-gathers afterwards. The rebuild has to do the
+            # same rather than read the full width in one go -- a sharded GEMM has a
+            # different N, so cuBLAS picks a different kernel and the outputs stop
+            # matching. It also cuts per-rank checkpoint reads to 1/tp.
+            tp_size = get_tp_world_size()
+            tp_rank = get_tp_rank() if tp_size > 1 else 0
+
             with _fp32_gemm_guard(enabled=self.precision == "fp32", device=device):
                 self._project_plans_from_checkpoint(
                     slots, tp_size=tp_size, tp_rank=tp_rank, device=device
@@ -651,7 +651,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         self._slots.update(pending_slots)
         self.rebuilds += 1
         self.stats.built_plans += len(missing)
-        logger.info(
+        logger.debug(
             "MiniMax H3 AdaLN: rebuilt %d plan(s), %d/%d resident, pass #%d",
             len(missing),
             len(self._slots),
@@ -727,7 +727,7 @@ class MiniMaxH3AdalnCache(nn.Module):
             self.plan_lengths[assignments[key]] = timesteps.numel()
         self._slots.update(assignments)
         self.stats.host_hit_plans += len(missing)
-        logger.info(
+        logger.debug(
             "MiniMax H3 AdaLN: %d plan(s) from the host cache, %d/%d resident",
             len(missing),
             len(self._slots),
@@ -838,10 +838,13 @@ class MiniMaxH3AdalnCache(nn.Module):
         num_timesteps: int,
     ) -> tuple[tuple[torch.Tensor, ...], ...]:
         """Every block's AdaLN tuple via one layer-major slab gather."""
-        stacked = self.block_params.permute(2, 0, 1, 3)[
-            :, cache_plan_index, :num_timesteps
-        ]
-        stacked = stacked.reshape(self.num_layers, -1, 6, self.hidden_size)
+        # index_select: indexing by a 0-dim tensor reads it back to the host
+        stacked = (
+            self.block_params[:, :num_timesteps]
+            .index_select(0, cache_plan_index.view(1))
+            .permute(2, 0, 1, 3)
+            .reshape(self.num_layers, -1, 6, self.hidden_size)
+        )
         return tuple(tuple(layer.unbind(dim=1)) for layer in stacked)
 
     def final(
@@ -849,5 +852,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         cache_plan_index: torch.Tensor,
         num_timesteps: int,
     ) -> tuple[torch.Tensor, ...]:
-        params = self.final_params[cache_plan_index, :num_timesteps]
+        params = self.final_params[:, :num_timesteps].index_select(
+            0, cache_plan_index.view(1)
+        )
         return tuple(params.reshape(-1, 2, self.hidden_size).unbind(dim=1))

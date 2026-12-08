@@ -1,7 +1,7 @@
 import sys
 from array import array
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -11,17 +11,18 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.schedule_batch import (  # noqa: E402
-    Modality,
+from sglang.srt.managers.req import Req  # noqa: E402
+from sglang.srt.managers.req_types import (  # noqa: E402
     MultimodalDataItem,
     MultimodalInputs,
-    ReqKvInfo,
-    ScheduleBatch,
 )
+from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.managers.tp_worker import _mm_embedding_validation_indices  # noqa: E402
-from sglang.srt.model_executor.forward_batch_info import ForwardMode  # noqa: E402
+from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.models.llava import LlavaBaseForCausalLM  # noqa: E402
+from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.runtime_context import get_context  # noqa: E402
+from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -41,23 +42,20 @@ def _validation_batch(forward_mode, multimodal_inputs, prefix_lens, extend_lens)
 
 
 def _disagg_req(req_pool_idx, multimodal_inputs):
-    return SimpleNamespace(
-        kv=ReqKvInfo(req_pool_idx=req_pool_idx, kv_committed_len=4, kv_allocated_len=4),
-        prefix_indices=[0, 1],
-        extend_range=SimpleNamespace(length=2),
-        origin_input_ids=[1, 2, 3, 4],
-        output_ids=[5],
-        retracted_stain=False,
-        already_computed=2,
-        cached_tokens=0,
-        cached_tokens_device=0,
-        is_retracted=True,
-        pd_rebootstrap_in_progress=False,
-        multimodal_inputs=multimodal_inputs,
-        beam_group=None,
-        decode_batch_idx=0,
-        kv_committed_len=4,
+    req = Req(
+        rid=str(req_pool_idx),
+        origin_input_text="",
+        origin_input_ids=array("q", [1, 2, 3, 4]),
+        sampling_params=SamplingParams(max_new_tokens=4),
     )
+    req.kv.req_pool_idx = req_pool_idx
+    req.kv.kv_committed_len = req.kv.kv_allocated_len = 4
+    req.prefix_len = req.already_computed = 2
+    req.extend_end = 4
+    req.output_ids.append(5)
+    req.is_retracted = True
+    req.multimodal_inputs = multimodal_inputs
+    return req
 
 
 def _disagg_batch(reqs):
@@ -69,7 +67,6 @@ def _disagg_batch(reqs):
         device="cpu",
         return_logprob=False,
         model_config=SimpleNamespace(vocab_size=32, is_encoder_decoder=False),
-        enable_overlap=False,
         spec_algorithm=SimpleNamespace(is_none=lambda: True),
         hisparse_coordinator=None,
         has_grammar=False,
@@ -131,14 +128,6 @@ def test_batchless_worker_validation_respects_forward_mode(forward_mode, expecte
 def test_disagg_prepare_merge_decode_lifecycle_skips_validation(multimodal_inputs):
     with (
         get_context().override_server_args(tp_size=1),
-        patch(
-            "sglang.srt.disaggregation.decode_schedule_batch_mixin."
-            "SamplingBatchInfo.from_schedule_batch",
-            side_effect=lambda *_args: SimpleNamespace(
-                penalizer_orchestrator=SimpleNamespace(is_required=False),
-                merge_batch=Mock(),
-            ),
-        ),
         patch(
             "sglang.srt.managers.schedule_batch.alloc_for_decode",
             side_effect=lambda batch, **_kwargs: torch.arange(len(batch.reqs)),

@@ -8,8 +8,8 @@ os.environ["SGLANG_SIMULATOR_BOOTSTRAP"] = "1"
 import sglang_simulator.hook as sglang_simulator_hook
 from sglang_simulator.simulation.sglang import (
     cache_controller,
+    disaggregation,
     hicache_storage,
-    hiradix_cache,
     mem_cache_allocator,
     mem_pool_host,
     model_runner,
@@ -27,7 +27,7 @@ _HOOKS_INSTALLED = False
 
 
 def install_simulator_hooks() -> None:
-    """Install hooks once in the current Python interpreter."""
+    """Register lazy class hooks without resolving the SGLang runtime."""
     global _HOOKS_INSTALLED
     if _HOOKS_INSTALLED:
         return
@@ -41,12 +41,14 @@ def install_simulator_hooks() -> None:
             scheduler.C_SchedulerHook,
             scheduler.C_SglangPrefillAdderHook,
             scheduler.C_SchedulerRequestReceiver,
+            disaggregation.C_PrefillBootstrapQueueHook,
+            disaggregation.C_DecodeReceiverHook,
+            disaggregation.C_DecodeTransferQueueHook,
             model_runner.C_ModelRunnerHook,
             model_runner.C_KVCacheConfiguratorHook,
             hicache_storage.C_StorageBackendFactory,
             cache_controller.C_HiCacheController,
             cache_controller.C_HybridCacheController,
-            hiradix_cache.C_HiRadixCacheHook,
             unified_radix_cache.C_UnifiedRadixCacheHook,
             mem_cache_allocator.C_PagedTokenToKVPoolAllocatorHook,
             mem_pool_host.C_MHATokenToKVPoolHostHook,
@@ -58,9 +60,20 @@ def install_simulator_hooks() -> None:
     _HOOKS_INSTALLED = True
 
 
+def install_simulator_runtime_hooks() -> None:
+    """Install transport hooks only when a runtime is actually being started.
+
+    Engine/server startup and spawned schedulers must call this before importing
+    SGLang modules that capture the KV class selector. Configuration probes may
+    import the launcher without choosing a platform or initializing transport.
+    """
+    install_simulator_hooks()
+    disaggregation.install_transport_hooks()
+
+
 def run_simulator_scheduler_process(*args, **kwargs):
     """Spawn-safe scheduler entry point which installs SGLang Simulator before SGLang imports."""
-    install_simulator_hooks()
+    install_simulator_runtime_hooks()
 
     # Spawned workers do not inherit parent-process monkey patches, so import
     # the scheduler only after installing hooks in this process.

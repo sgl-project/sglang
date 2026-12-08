@@ -23,9 +23,14 @@ from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 
+from sglang.kernels.ops.sampling import softmax_sample as sampling_softmax_sample
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    require_attn_tp_gather,
+    require_gathered_buffer,
+    require_mlp_sync,
+    require_mlp_tp_gather,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -35,15 +40,12 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
-    ForwardBatch,
-    ForwardMode,
-)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
     forward_context,
 )
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
 from sglang.srt.model_executor.runner import (
     DecodeCudaGraphRunner,
@@ -60,12 +62,12 @@ from sglang.srt.model_executor.runner_backend_utils import (
     CUDA_GRAPH_CAPTURE_FAILED_MSG,
 )
 from sglang.srt.runtime_context import (
-    get_disagg,
     get_exec,
     get_flags,
     get_parallel,
     get_spec,
 )
+from sglang.srt.speculative.draft_checkpoint import refresh_track_indices, track_indices
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
 from sglang.srt.speculative.multi_layer_eagle_utils import (
@@ -75,22 +77,13 @@ from sglang.srt.speculative.multi_layer_eagle_utils import (
     rotate_input_ids,
     wide_row_softmax_triton,
 )
-from sglang.srt.speculative.spec_utils import (
-    fast_sample,
-    fast_topk,
-    resolve_num_tokens_per_req,
-)
-from sglang.srt.utils import (
-    get_available_gpu_memory,
-    is_npu,
-    require_attn_tp_gather,
-    require_gathered_buffer,
-    require_mlp_sync,
-    require_mlp_tp_gather,
-)
+from sglang.srt.speculative.spec_utils import fast_sample, resolve_num_tokens_per_req
+from sglang.srt.utils import get_available_gpu_memory, is_npu
+from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 if is_npu():
+    from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
     from sglang.srt.speculative.multi_layer_eagle_utils import (
         fill_draft_extend_prepare_buffers_native,
     )
@@ -98,6 +91,7 @@ if is_npu():
     fill_draft_extend_prepare_buffers = fill_draft_extend_prepare_buffers_native
 
 if TYPE_CHECKING:
+    from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
     from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
         MultiLayerEagleDraftWorker,
     )
@@ -116,6 +110,7 @@ class MultiLayerEagleDraftExtendInputBuffers(ForwardInputBuffers):
     seq_lens: torch.Tensor
     seq_lens_cpu: torch.Tensor
     req_pool_indices: torch.Tensor
+    mamba_track_indices: Optional[torch.Tensor]
     num_correct_drafts: torch.Tensor
     num_accept_tokens: torch.Tensor
     extend_seq_lens: torch.Tensor
@@ -129,10 +124,14 @@ class MultiLayerEagleDraftExtendInputBuffers(ForwardInputBuffers):
     next_token_logits_buffer: torch.Tensor
     global_num_tokens_gpu: Optional[torch.Tensor]
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor]
-    # Rejection sampling with the single-CG runner only, else None (the presence
-    # of draft_probs selects the in-graph proposal branch in _run_step_body).
+    # Set when the graphs sample the rejection-sampling proposal (see
+    # samples_in_graph), else None; draft_probs selects that branch in
+    # _run_step_body. sampling_seeds is also None without deterministic inference.
     temperatures: Optional[torch.Tensor]
     draft_probs: Optional[torch.Tensor]
+    sampling_seeds: Optional[torch.Tensor]
+    # Only with the fused proposal (the worker's use_fused_draft_sample), else None.
+    top_ks: Optional[torch.Tensor]
 
 
 class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
@@ -155,8 +154,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         # Fields the parent's capture() reads:
         self.device = model_runner.device
         self.device_module = torch.get_device_module(self.device)
-        self.tp_size = model_runner.ps.tp_size
-        self.dp_size = get_parallel().dp_size
+        self.num_dp_ranks = get_parallel().num_dp_ranks
         self.pp_size = get_parallel().pp_size
         self.enable_torch_compile = get_flags().capture.enable_torch_compile
         self.disable_padding = get_exec().graph.disable_cuda_graph_padding
@@ -164,7 +162,6 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.require_mlp_tp_gather = require_mlp_tp_gather()
         self.require_mlp_sync = require_mlp_sync()
         self.require_attn_tp_gather = require_attn_tp_gather()
-        self.enable_pdmux = get_disagg().enable_pdmux
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.topk = get_spec().speculative_eagle_topk
@@ -180,6 +177,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         # Disable parent paths that don't apply.
         self.compile_bs = []
         self.record_nolora_graph = False
+        self.attention_graph_variants = None
         self.is_dllm = False
 
         self.deepep_adapter = DeepEPCudaGraphRunnerAdapter()
@@ -224,9 +222,10 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             )
 
     def _replay_graph(self, shape_key, forward_batch):
-        return self.backend.replay(shape_key, forward_batch)
+        with self.model_context():
+            return self.backend.replay(shape_key, forward_batch)
 
-    def _make_graph_key(self, bs, stream_idx=None, variant_label=None):
+    def _make_graph_key(self, bs, variant_label=None):
         return ShapeKey(size=bs)
 
     def can_run_graph(self, forward_batch: ForwardBatch):
@@ -283,8 +282,8 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             next_token_logits_buffer = buffers.next_token_logits_buffer[:num_tokens]
 
         if self.require_mlp_tp_gather:
-            global_num_tokens_cpu = [num_tokens] * self.dp_size
-            global_num_tokens_for_logprob_cpu = [num_tokens] * self.dp_size
+            global_num_tokens_cpu = [num_tokens] * self.num_dp_ranks
+            global_num_tokens_for_logprob_cpu = [num_tokens] * self.num_dp_ranks
         elif self.require_attn_tp_gather:
             global_num_tokens_cpu = [num_tokens]
             # DRAFT_EXTEND_V2 produces logits for all tokens, not bs (see mlp branch above)
@@ -334,6 +333,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             batch_size=bs,
             input_ids=input_ids,
             req_pool_indices=req_pool_indices,
+            mamba_track_indices=track_indices(buffers.mamba_track_indices, bs),
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens_cpu,
             next_token_logits_buffer=next_token_logits_buffer,
@@ -357,6 +357,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             global_num_token_non_padded_cpu=self.captured_req_width * bs,
             return_hidden_states_before_norm=True,
         )
+        self.model_runner.runner_ids.bind_runner_slots(forward_batch)
         return forward_batch
 
     def _postprocess_forward_batch(self, forward_batch: ForwardBatch, bs: int):
@@ -377,18 +378,36 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         ret.topk_p, ret.topk_index = fast_topk(probs, self.topk, dim=-1)
 
     def _sample_draft_proposal(self, ret, bs: int):
-        """In-graph Leviathan proposal (single-CG runner + rejection sampling):
+        """In-graph Leviathan proposal (rejection sampling with topk 1):
         q = softmax(logits / T) written straight into this step's draft_probs
         slot, then X ~ q. The accept test coin*q(X) < p(X) is unbiased only if
         q is exactly the distribution X was drawn from -- q here IS the
         stashed tensor."""
         buffers = self.buffers
+        if self.eagle_worker.use_fused_draft_sample:
+            _, ret.topk_p, ret.topk_index = sampling_softmax_sample(
+                self._select_step_logits(ret, bs),
+                buffers.temperatures[:bs],
+                top_ks=buffers.top_ks[:bs],
+                out=buffers.draft_probs[:bs, self.step],
+            )
+            return
         probs = wide_row_softmax_triton(
             self._select_step_logits(ret, bs),
             buffers.temperatures[:bs],
             buffers.draft_probs[:bs, self.step],
         )
-        ret.topk_p, ret.topk_index = fast_sample(probs, num_samples=1)
+        ret.topk_p, ret.topk_index = fast_sample(
+            probs,
+            num_samples=1,
+            sampling_seeds=(
+                buffers.sampling_seeds[:bs]
+                if buffers.sampling_seeds is not None
+                else None
+            ),
+            positions=buffers.seq_lens[:bs],
+            draft_step=self.step,
+        )
 
     def _run_step_body(self, forward_batch: ForwardBatch, num_tokens: int, bs: int):
         """One draft step's body: model forward + chain-hidden write + top-k.
@@ -407,11 +426,12 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         output_cache_loc_backup = forward_batch.out_cache_loc
         hidden_states_backup = forward_batch.spec_info.hidden_states
 
-        ret = self.model_runner.model.forward(
-            forward_batch.input_ids,
-            forward_batch.positions,
-            forward_batch,
-        )
+        with self.model_context():
+            ret = self.model_runner.model.forward(
+                forward_batch.input_ids,
+                forward_batch.positions,
+                forward_batch,
+            )
 
         if self.eagle_worker.chain_mtp_hidden_states and ret.hidden_states is not None:
             buffers.hidden_states[:num_tokens].copy_(ret.hidden_states[:num_tokens])
@@ -429,8 +449,8 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self,
         size: int,
         forward: Callable,
-        stream_idx: Optional[int] = None,
         variant_label: Optional[str] = None,
+        attention_variant: Optional[str] = None,
     ):
         bs = size
 
@@ -443,7 +463,9 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             attn_backend.init_forward_metadata_in_graph(forward_batch)
             return self._run_step_body(forward_batch, num_tokens, bs)
 
-        with forward_context(ForwardContext(attn_backend=attn_backend)):
+        with forward_context(
+            ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
+        ):
             attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
             self.deepep_adapter.capture(is_extend_in_batch=True)
             shape_key = self._make_graph_key(bs)
@@ -469,6 +491,10 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         seq_lens_sum: Optional[int],
         spec_info: EagleDraftExtendInput,
         seq_lens_cpu: Optional[torch.Tensor],
+        *,
+        out_cache_loc_virtual: Optional[torch.Tensor],
+        iteration_ids: Optional[IterationIds],
+        iteration_cols: Optional[Cols],
     ):
         """Init this step's attention metadata for the prepared bucket and
         replay its graph. Buffers must already be populated by the composite
@@ -483,6 +509,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         fb_view = SimpleNamespace(
             batch_size=bs,
             forward_mode=self.forward_mode,
+            ragged_verify_layout=None,
             input_ids=buffers.input_ids[:num_tokens],
             req_pool_indices=buffers.req_pool_indices,
             seq_lens=buffers.seq_lens,
@@ -491,9 +518,17 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             encoder_lens=None,
             # per-step write target; out_cache_loc is frozen at prepare() time.
             out_cache_loc=buffers.out_cache_loc[:num_tokens],
+            # Virtual input stays separate from the backend's physical buffer.
+            mamba_track_indices=track_indices(buffers.mamba_track_indices, bs),
+            out_cache_loc_virtual=out_cache_loc_virtual,
+            iteration_ids=iteration_ids,
+            iteration_cols=iteration_cols,
             spec_info=spec_info,
         )
-        if not self.metadata_captured_in_graph:
+        if (
+            not self.metadata_captured_in_graph
+            and not self.attn_backend.supports_draft_extend_metadata_staging
+        ):
             self.eagle_worker.draft_extend_attn_backend_list[
                 self.step
             ].init_forward_metadata_out_graph(fb_view)
@@ -517,11 +552,21 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
 
     Not itself a DecodeCudaGraphRunner -- it only routes work to the per-step
     runners.
+
+    Under rejection sampling with topk 1, each step's graph also draws the
+    proposal X ~ q (_sample_draft_proposal) and writes q into
+    buffers.draft_probs; prepare() stages the temperatures and sampling seeds
+    sampling_info cannot deliver in-graph. Seeded draws are keyed by request
+    position and draft step; unseeded draws use the graph-registered Philox
+    generator, so each replay gets fresh draws.
     """
 
     rotates_in_graph = False
+    captures_proposal = True
 
     def __init__(self, eagle_worker: MultiLayerEagleDraftWorker):
+        if is_npu():
+            self.captures_proposal = False
         self.eagle_worker = eagle_worker
         self.device = eagle_worker.device
         self.gpu_id = eagle_worker.gpu_id
@@ -536,8 +581,18 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
         self.captured_req_width = 1
         self.num_front_tokens = 0
         self.prune_draft_extend_logits = False
+        self._out_cache_loc_virtual = None
+        self._iteration_ids = None
+        self._iteration_cols = None
+        self.buffers: Optional[MultiLayerEagleDraftExtendInputBuffers] = None
 
         self._init_and_capture()
+
+    @property
+    def samples_in_graph(self) -> bool:
+        """Whether the graphs draw the proposal X ~ q and write q; the worker
+        then neither resamples nor recomputes q."""
+        return self.buffers is not None and self.buffers.draft_probs is not None
 
     def _create_runner(self, step: int) -> MultiLayerEagleDraftExtendCudaGraphRunner:
         return MultiLayerEagleDraftExtendCudaGraphRunner(self.eagle_worker, step)
@@ -574,6 +629,8 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
         allocated/captured (e.g. to allocate shared sconv buffers)."""
 
     def _cuda_graph_disabled(self) -> bool:
+        if is_npu():
+            return cuda_graph_fully_disabled()
         return check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
 
     def _init_and_capture(self):
@@ -659,7 +716,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             )
 
             if (
-                self.rotates_in_graph
+                (self.rotates_in_graph or self.captures_proposal)
                 and self.eagle_worker.use_rejection_sampling
                 and self.eagle_worker.topk == 1
             ):
@@ -668,16 +725,30 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
                     (max_bs, self.speculative_num_steps, vocab_size),
                     dtype=torch.float,
                 )
+                sampling_seeds = (
+                    torch.zeros((max_bs,), dtype=torch.int64)
+                    if get_exec().deterministic.enable_deterministic_inference
+                    else None
+                )
+                top_ks = (
+                    torch.ones((max_bs,), dtype=torch.int32)
+                    if self.eagle_worker.use_fused_draft_sample
+                    else None
+                )
             else:
                 temperatures = None
                 draft_probs = None
+                sampling_seeds = None
+                top_ks = None
 
             if self.require_gathered_buffer:
                 if self.require_mlp_tp_gather:
-                    dp_size = runner.dp_size
-                    global_num_tokens_gpu = torch.zeros((dp_size,), dtype=torch.int32)
+                    num_dp_ranks = runner.num_dp_ranks
+                    global_num_tokens_gpu = torch.zeros(
+                        (num_dp_ranks,), dtype=torch.int32
+                    )
                     global_num_tokens_for_logprob_gpu = torch.zeros(
-                        (dp_size,), dtype=torch.int32
+                        (num_dp_ranks,), dtype=torch.int32
                     )
                 else:
                     global_num_tokens_gpu = torch.zeros((1,), dtype=torch.int32)
@@ -695,6 +766,11 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens_cpu,
             req_pool_indices=req_pool_indices,
+            mamba_track_indices=(
+                torch.zeros(self.max_bs, dtype=torch.int64, device=self.device)
+                if get_exec().mamba.enable_mamba_extra_buffer
+                else None
+            ),
             num_correct_drafts=num_correct_drafts,
             num_accept_tokens=num_accept_tokens,
             extend_seq_lens=extend_seq_lens,
@@ -707,17 +783,80 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
             temperatures=temperatures,
             draft_probs=draft_probs,
+            sampling_seeds=sampling_seeds,
+            top_ks=top_ks,
         )
 
     def _prepare_extra(self, forward_batch: ForwardBatch) -> None:
         """Hook for subclasses to populate extra per-call buffers (e.g. sconv)."""
 
-    def prepare(self, forward_batch: ForwardBatch):
+    def stage_shared_reads(
+        self,
+        *,
+        seq_lens,
+        req_pool_indices,
+        out_cache_loc,
+        positions=None,
+        out_cache_loc_virtual,
+        iteration_ids,
+    ):
+        # Staging runs before `prepare` has a ForwardBatch, so the virtual write
+        # ids and the plan come in here; `prepare` replaces them with the batch's.
+        self._out_cache_loc_virtual = out_cache_loc_virtual
+        self._iteration_ids = iteration_ids
+        self._iteration_cols = None
+        raw_bs = req_pool_indices.shape[0]
+        bs = self.get_runner(0)._pad_to_bucket(raw_bs, self.capture_bs)
+        buffers = self.buffers
+        buffers.seq_lens[:bs].fill_(self.seq_len_fill_value)
+        buffers.seq_lens[:raw_bs].copy_(seq_lens)
+        buffers.req_pool_indices[:bs].zero_()
+        buffers.req_pool_indices[:raw_bs].copy_(req_pool_indices)
+        num_tokens = raw_bs * self.captured_req_width
+        buffers.out_cache_loc[: bs * self.captured_req_width].zero_()
+        buffers.out_cache_loc[:num_tokens].copy_(out_cache_loc)
+        if positions is not None:
+            buffers.positions[:num_tokens].copy_(positions)
+        self._stage_metadata(bs, raw_bs)
+        self._staged_bs = bs
+
+    def _stage_metadata(self, bs: int, raw_bs: int):
+        backends = [
+            b
+            for b in self.draft_extend_attn_backend_list
+            if b.supports_draft_extend_metadata_staging
+            and not b.draft_extend_metadata_captured_in_graph()
+        ]
+        if not backends:
+            return
+        buffers = self.buffers
+        buffers.req_pool_indices[raw_bs:bs].zero_()
+        batch = SimpleNamespace(
+            batch_size=bs,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            ragged_verify_layout=None,
+            req_pool_indices=buffers.req_pool_indices[:bs],
+            seq_lens=buffers.seq_lens[:bs],
+            extend_seq_lens=buffers.extend_seq_lens[:bs],
+            out_cache_loc=buffers.out_cache_loc[: bs * self.captured_req_width],
+            mamba_track_indices=track_indices(buffers.mamba_track_indices, bs),
+            out_cache_loc_virtual=self._out_cache_loc_virtual,
+            iteration_ids=self._iteration_ids,
+            iteration_cols=self._iteration_cols,
+        )
+        for backend in backends:
+            backend.stage_draft_extend_metadata(batch)
+
+    def prepare(self, forward_batch: ForwardBatch, *, staged: bool = False):
         """Populate the shared buffers once from ``forward_batch`` and bucketize
         the batch size. Subsequent ``replay(step)`` calls reuse this state."""
         buffers = self.buffers
         raw_bs = forward_batch.batch_size
         num_tokens = raw_bs * self.captured_req_width
+
+        self._out_cache_loc_virtual = forward_batch.out_cache_loc_virtual
+        self._iteration_ids = forward_batch.iteration_ids
+        self._iteration_cols = forward_batch.iteration_cols
 
         # Bucketize to a captured batch size (padding the tail).
         if self.require_mlp_tp_gather:
@@ -725,6 +864,13 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             bs = self.get_runner(0)._pad_to_bucket(int(max_batch_size), self.capture_bs)
         else:
             bs = self.get_runner(0)._pad_to_bucket(raw_bs, self.capture_bs)
+
+        refresh_track_indices(
+            buffers.mamba_track_indices,
+            forward_batch.mamba_track_indices,
+            raw_bs=raw_bs,
+            bs=bs,
+        )
 
         fill_draft_extend_prepare_buffers(
             buffers.input_ids,
@@ -768,6 +914,13 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             self.seq_len_fill_value,
         )
 
+        if buffers.sampling_seeds is not None:
+            buffers.sampling_seeds[:raw_bs].copy_(
+                forward_batch.sampling_info.sampling_seeds[:raw_bs]
+            )
+        if buffers.top_ks is not None:
+            buffers.top_ks[:raw_bs].copy_(forward_batch.sampling_info.top_ks[:raw_bs])
+
         # Refresh the host mirror only when published; hand replay None
         # otherwise so no consumer reads a stale buffer.
         if forward_batch.seq_lens_cpu is not None:
@@ -801,6 +954,10 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             seq_lens_sum = seq_lens_sum + (bs - raw_bs) * self.seq_len_fill_value
         self.seq_lens_sum = seq_lens_sum
 
+        if staged:
+            assert bs == self._staged_bs
+        else:
+            self._stage_metadata(bs, raw_bs)
         self._prepare_extra(forward_batch)
 
     def replay(self, step: int):
@@ -810,9 +967,14 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
         runner = self.runners[step]
         runner.raw_bs = self.raw_bs
         out = runner.replay(
-            self.bs, self.seq_lens_sum, self._replay_spec_info, self.seq_lens_cpu
+            self.bs,
+            self.seq_lens_sum,
+            self._replay_spec_info,
+            self.seq_lens_cpu,
+            out_cache_loc_virtual=self._out_cache_loc_virtual,
+            iteration_ids=self._iteration_ids,
+            iteration_cols=self._iteration_cols,
         )
-        self._publish_shared_read_done(step)
         raw_bs = self.raw_bs
         raw_num_tokens = self.raw_num_tokens
         num_logit_rows = raw_bs if self.prune_draft_extend_logits else raw_num_tokens
@@ -830,14 +992,6 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             out.topk_index[:raw_bs],
         )
 
-    def _publish_shared_read_done(self, step: int) -> None:
-        if step != self.speculative_num_steps - 1:
-            return
-        runner = self.runners[step]
-        read_done = runner.device_module.Event()
-        read_done.record()
-        runner.model_runner.shared_read_done_event = read_done
-
     def clone_draft_probs(self) -> torch.Tensor:
         """Materialize the in-graph-written proposal q [raw_bs, num_steps, vocab]
         after replay; the clone must land before a later replay rewrites the
@@ -846,9 +1000,6 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
 
     def get_runner(self, step):
         return self.runners[step]
-
-    def get_last_runner(self):
-        return self.runners[-1] if self.runners else None
 
     def can_run_graph(self, forward_batch):
         return self.runners[0].can_run_graph(forward_batch)
@@ -861,18 +1012,12 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
     forwards + the inter-step input_ids rotation in ONE graph per bucket, instead
     of one graph per step. The worker drops its per-step rotation (rotates_in_graph).
 
-    Each step's replay metadata is emitted in-graph via
-    init_forward_metadata_in_graph (no Python may run between
-    captured steps). seq_lens / req_pool_indices / extend_seq_lens are chain-constant
-    (only input_ids rotates), so per-step in-graph metadata is correct.
+    Each step refreshes metadata in-graph or stages it before replay; no Python
+    may run between captured steps. seq_lens / req_pool_indices / extend_seq_lens
+    are chain-constant (only input_ids rotates).
 
-    Rejection sampling is supported by sampling X ~ q inside the graph
-    (_sample_draft_proposal, selected by the draft_probs buffer's presence):
-    the captured rotation then carries the sampled token, prepare() stages the
-    temperatures sampling_info cannot deliver in-graph, and the worker clones
-    the per-step q off buffers.draft_probs after replay. torch.multinomial
-    draws through the graph-registered Philox generator, so each replay gets
-    fresh coins.
+    Under rejection sampling each step samples X ~ q in-graph, as the per-step
+    graphs do, and the captured rotation carries the sampled token.
     """
 
     rotates_in_graph = True
@@ -929,7 +1074,9 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
             forward_batch = r.get_forward_batch(bs)
             forward_batch = r._postprocess_forward_batch(forward_batch, bs)
             attn_backend = self.draft_extend_attn_backend_list[r.step]
-            with forward_context(ForwardContext(attn_backend=attn_backend)):
+            with forward_context(
+                ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
+            ):
                 attn_backend.init_forward_metadata_out_graph(
                     forward_batch, in_capture=True
                 )
@@ -940,7 +1087,10 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
             outs = []
             for i, (r, forward_batch, num_tokens, attn_backend) in enumerate(items):
                 attn_backend.init_forward_metadata_in_graph(forward_batch)
-                with forward_context(ForwardContext(attn_backend=attn_backend)):
+                with forward_context(
+                    ForwardContext(attn_backend=attn_backend),
+                    forward_batch=forward_batch,
+                ):
                     ret = r._run_step_body(forward_batch, num_tokens, bs)
                 outs.append(ret)
                 if i < n - 1:
@@ -988,7 +1138,8 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
             with device_timer_ctx(
                 first.model_runner.device_timer, "eagle_draft_extend"
             ):
-                outs = first.backend.replay(shape_key, self._replay_spec_info)
+                with first.model_context():
+                    outs = first.backend.replay(shape_key, self._replay_spec_info)
             raw_bs = self.raw_bs
             self._cached = {}
             non_null = [r for r in self.runners if r is not None]
@@ -998,6 +1149,4 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
                     out.topk_p[:raw_bs],
                     out.topk_index[:raw_bs],
                 )
-        result = self._cached[step]
-        self._publish_shared_read_done(step)
-        return result
+        return self._cached[step]
