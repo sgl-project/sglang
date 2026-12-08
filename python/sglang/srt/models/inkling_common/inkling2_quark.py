@@ -17,6 +17,7 @@ from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.models.inkling_common.inkling2_moe import Inkling2Experts, RoutedOutput
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_gfx95_supported
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +187,11 @@ class Inkling2QuarkExperts(nn.Module):
         weights shuffled. CPU/meta weights, used by tests, are left alone."""
         if self.expert_format != "mxfp4" or not self.w13_weight.is_cuda:
             return
+        if not is_gfx95_supported():
+            raise ValueError(
+                "Inkling2 MXFP4 experts need the FP4 matrix instructions of gfx950 "
+                "(MI350X/MI355X); on this GPU serve the UINT4-AWQ export"
+            )
         from aiter.ops.shuffle import shuffle_weight
         from aiter.utility.fp4_utils import e8m0_shuffle
 

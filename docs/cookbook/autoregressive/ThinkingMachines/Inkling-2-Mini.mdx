@@ -127,7 +127,7 @@ The DSpark command was verified with GSM8K and an image-input check; AIME26 and 
 
 <a id="quark" />
 
-## 4. Quark-quantized checkpoints on MI355X
+## 4. Quark-quantized checkpoints on AMD GPUs
 
 Inkling-2-Mini checkpoints exported by [AMD Quark](https://quark.docs.amd.com/) with packed weights (`"quant_method": "quark"` in `config.json`) are served natively on MI355X (gfx950). The expert weights stay packed in GPU memory. The method is read from `config.json`, so no `--quantization` flag is needed. UINT4-AWQ experts run on the existing split-K expert GEMM of the native Inkling-2 HIP path, to which this change adds a 4-bit decoder with zero points; MXFP4 experts run on the existing aiter fused MoE kernel. The published `lmsysorg/sglang:inkling-2-mini-mi35x` image does not contain this change yet: use an image built from a tree that includes it.
 
@@ -138,4 +138,4 @@ Inkling-2-Mini checkpoints exported by [AMD Quark](https://quark.docs.amd.com/) 
 | UINT4-AWQ + FP8 attention | as UINT4-AWQ | as UINT4-AWQ | FP8 E4M3, per-channel weight scales, per-token activation scales | 15.3 GiB |
 | MXFP4-RTN + FP8 attention | as MXFP4-RTN | as MXFP4-RTN | as above | 15.8 GiB |
 
-The native release (NVFP4 / MXFP8 experts) takes 18.3 GiB. To launch, select **MI355X** and **Balanced** above, replace the model path with the export directory and, on one GPU, use `--tp 1 --ep 1`. Keep `--ep` equal to `--tp`: the packed experts cannot be split by tensor parallelism. Only MI355X (gfx950) is supported. Not supported: a quantized KV cache and `POST /update_weights_from_disk` on the MXFP4 and FP8-attention exports (the server exits).
+The native release (NVFP4 / MXFP8 experts) takes 18.3 GiB. To launch, select **MI355X** and **Balanced** above, replace the model path with the export directory and, on one GPU, use `--tp 1 --ep 1`. Keep `--ep` equal to `--tp`: the packed experts cannot be split by tensor parallelism. MXFP4 and FP8 attention need MI350X / MI355X (gfx950). UINT4-AWQ also runs on MI300X / MI325X (gfx942, validated on MI325X) and, with BF16 attention, on Strix Halo (gfx1151); no ROCm `sgl-kernel` build exists for gfx1151 yet. Not supported: a quantized KV cache and `POST /update_weights_from_disk` on the MXFP4 and FP8-attention exports (the server exits).

@@ -1,4 +1,5 @@
-"""Quark Inkling-2 on gfx950: UINT4 and MXFP4 experts and FP8 attention vs torch references."""
+"""Quark Inkling-2 on ROCm vs torch references: UINT4 experts on any gfx, MXFP4
+experts and FP8 attention on gfx950."""
 
 import collections
 import contextlib
@@ -19,7 +20,7 @@ from sglang.srt.models.inkling_common.inkling2_quark import (
     Inkling2QuarkLayout,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.cpu_test_utils import native_w8a8_per_token_matmul
 from sglang.test.kernels.gluon_moe_reference import (
@@ -31,7 +32,9 @@ from sglang.test.kernels.moe_lora import rel_l2
 register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 GFX95 = is_gfx95_supported()
-pytestmark = pytest.mark.skipif(not GFX95, reason="needs an AMD gfx95x GPU")
+pytestmark = pytest.mark.skipif(not is_hip(), reason="needs an AMD GPU")
+# MXFP4 (aiter's FP4 MFMA) and the FP8 attention path are gfx950 only; UINT4 runs on any
+gfx95_only = pytest.mark.skipif(not GFX95, reason="needs an AMD gfx95x GPU")
 
 H, I, TOP_K = 2304, 1152, 8  # hidden, intermediate, routed experts per token
 GATE_CAP, UP_CAP, ROUTE_SCALE = 4.0, 25.0, 8.0  # the values of the model
@@ -47,7 +50,10 @@ UINT4 = SimpleNamespace(expert_format="uint4_awq")
 MXFP4 = SimpleNamespace(expert_format="mxfp4")
 # UINT4: 16 experts (top-8 routing needs 8); the real 128 experts for the allocation check
 E = 16
-UINT4_TOL, UINT4_TOL_SUMS = 1e-3, 5e-4  # relative L2 of the BF16 output / the FP32 sums
+# relative L2 of the BF16 output / the FP32 sums; RDNA's WMMA sums in another order than
+# CDNA's MFMA, which moves the BF16 roundings of the sums to 5.5e-4
+CDNA = is_hip() and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx9")
+UINT4_TOL, UINT4_TOL_SUMS = 1e-3, 5e-4 if CDNA else 1e-3
 # MXFP4: aiter quantizes the activations to MXFP4 inside its kernels with the E8M0 scale
 # ceil(log2(amax / 6)); Quark's recipe rounds some blocks one step differently. So aiter
 # matches the oracle with the ceil rule (0.022-0.030 on real weights) and the oracle with
@@ -360,6 +366,7 @@ def mxfp4_oracle_sums(x, ids, gammas, mxfp4, *, rule="ceil", local=None):
     return sums
 
 
+@gfx95_only
 @pytest.mark.parametrize("tokens", (1, 8, 64, 513, 4096))
 def test_mxfp4_forward_equals_the_torch_pipeline(mxfp4, tokens):
     with ep_group():
@@ -380,6 +387,7 @@ def test_mxfp4_forward_equals_the_torch_pipeline(mxfp4, tokens):
             assert rel_l2(combined, sums) < REPEAT_TOL
 
 
+@gfx95_only
 @pytest.mark.parametrize("tokens", (1, 64))
 def test_mxfp4_both_gemms_run_on_mxfp4_activations(mxfp4, tokens):
     """aiter falls back to BF16 activations when quant_dtype_a is not passed per call."""
@@ -395,6 +403,7 @@ def test_mxfp4_both_gemms_run_on_mxfp4_activations(mxfp4, tokens):
     )
 
 
+@gfx95_only
 @pytest.mark.parametrize("tokens", (1, 64, 513))
 def test_mxfp4_expert_parallel_ranks_add_up_to_the_full_result(mxfp4, tokens):
     x, gammas, ids = make_inputs(tokens, 128, tokens)
@@ -411,6 +420,7 @@ def test_mxfp4_expert_parallel_ranks_add_up_to_the_full_result(mxfp4, tokens):
     )
 
 
+@gfx95_only
 def test_mxfp4_decode_forward_allocates_no_weight_sized_scratch(mxfp4):
     """No dequantized copy of the weights: one layer's w13 alone would be 1.36 GB."""
     with ep_group():
@@ -422,8 +432,17 @@ def test_mxfp4_decode_forward_allocates_no_weight_sized_scratch(mxfp4):
             )
 
 
+@pytest.mark.skipif(GFX95, reason="gfx95x runs MXFP4")
+def test_mxfp4_is_refused_with_one_clear_error_off_gfx950(mxfp4):
+    with (
+        ep_group(),
+        pytest.raises(ValueError, match="need the FP4 matrix instructions"),
+    ):
+        build_experts(MXFP4, 128, *mxfp4)
+
+
 # --- one graph-replay check for both formats ---------------------------------------
-@pytest.mark.parametrize("fmt", ("uint4", "mxfp4"))
+@pytest.mark.parametrize("fmt", ("uint4", pytest.param("mxfp4", marks=gfx95_only)))
 @pytest.mark.parametrize("tokens", (1, 64))
 def test_cuda_graph_replay_follows_new_inputs_and_nothing_syncs(
     fmt, tokens, uint4, mxfp4
@@ -597,6 +616,7 @@ def fp8_reference(x, weight, scale):
     )
 
 
+@gfx95_only
 @pytest.mark.parametrize("tokens", (1, 8, 64, 513))
 def test_fp8_attention_projections_match_the_fp8_reference(
     attention, fp8_calls, tokens
