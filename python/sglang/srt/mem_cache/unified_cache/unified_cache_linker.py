@@ -476,7 +476,10 @@ class UnifiedCacheLinkerWrapper:
         self.cache = cache
         self.cache_linker = cache_linker
         self.load_mode = cache_linker.load_mode
-        if self.load_mode not in cache_linker.supported_load_modes:
+        if (
+            isinstance(cache_linker, UnifiedCacheLinker)
+            and self.load_mode not in cache_linker.supported_load_modes
+        ):
             raise ValueError(
                 f"{type(cache_linker).__name__} does not support load_mode={self.load_mode!r}; "
                 f"supported: {cache_linker.supported_load_modes}."
