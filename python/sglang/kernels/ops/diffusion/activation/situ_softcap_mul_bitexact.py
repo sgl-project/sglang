@@ -19,13 +19,9 @@ import threading
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
-from sglang.kernels.numerics import (
-    mul_rn_f32,
-    round_bf16_to_fp32,
-)
-from sglang.kernels.ops.diffusion.common.platform import is_cuda
+from sglang.kernels.numerics import mul_rn_f32, round_bf16_to_fp32
 from sglang.srt.utils.custom_op import register_custom_op
 
 _SITU_TABLES: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -133,13 +129,14 @@ def _situ_kernel(
 
 
 def can_use_fused_situ_softcap_mul(*, device: torch.device, dtype: torch.dtype) -> bool:
-    return is_cuda() and device.type == "cuda" and dtype == torch.bfloat16
+    # "cuda" is also the torch device type on ROCm; both backends use the same
+    # BF16 rounding path, with ROCm arithmetic fallbacks in kernels/numerics.py.
+    return device.type == "cuda" and dtype == torch.bfloat16
 
 
 def _valid_situ_inputs(hidden: torch.Tensor, gate: torch.Tensor) -> bool:
     return (
-        is_cuda()
-        and hidden.is_cuda
+        hidden.is_cuda
         and gate.is_cuda
         and hidden.device == gate.device
         and hidden.dtype == gate.dtype == torch.bfloat16
@@ -168,7 +165,9 @@ def fused_situ_softcap_mul_bitexact(
 ) -> torch.Tensor:
     """Evaluate SiTU for BF16 ``[B, S, D]`` operands with packed or dense rows."""
     if not _valid_situ_inputs(hidden, gate):
-        raise ValueError("SiTU requires matching CUDA BF16 tensors with dense rows.")
+        raise ValueError(
+            "SiTU requires matching CUDA/ROCm BF16 tensors with dense rows."
+        )
     out = torch.empty_like(hidden, memory_format=torch.contiguous_format)
     with torch.cuda.device(hidden.device):
         tables = _get_situ_tables(hidden.device) if hidden.numel() >= 65536 else None
