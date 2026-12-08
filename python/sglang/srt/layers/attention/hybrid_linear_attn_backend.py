@@ -142,8 +142,8 @@ class MambaAttnBackendBase(AttentionBackend):
         self.retrieve_parent_token_list = []
         self.cached_cuda_graph_decode_query_start_loc: torch.Tensor = None
         self.cached_cuda_graph_verify_query_start_loc: torch.Tensor = None
-        # The conv state shape with the conv window length (kernel size - 1) last,
-        # which extra_buffer conv-state tracking reads; set by each backend.
+        # Set by each backend, with the conv window length (kernel_size - 1) last;
+        # extra_buffer conv state tracking reads it.
         self.conv_states_shape: tuple[int, int] = None
         # Constant (== 1) for mamba-like backends; hoisted so the replay path
         # skips the per-cycle method dispatch.
@@ -159,9 +159,9 @@ class MambaAttnBackendBase(AttentionBackend):
         )
 
     def extend_track_slots(self, forward_batch: ForwardBatch) -> Optional[torch.Tensor]:
-        """extra_buffer: each extend row's track slot, -1 for rows not tracked; None
-        when this forward tracks no row. A tracked row's recurrent state after
-        ``forward_batch.mamba_track_aligned_lens()`` of its new tokens goes there."""
+        """extra_buffer: each extend row's track slot (-1 if untracked), or None if
+        no row is tracked. The recurrent state after
+        ``forward_batch.mamba_track_aligned_lens()`` new tokens goes there."""
         if not self.forward_metadata.has_mamba_track_mask:
             return None
         return torch.where(
@@ -175,10 +175,11 @@ class MambaAttnBackendBase(AttentionBackend):
         conv_states: torch.Tensor,
     ) -> None:
         """extra_buffer: copy each tracked extend row's conv state at its tracked
-        position (the conv window of inputs before it) into its track slot.
+        position into its track slot.
 
-        ``inputs`` is ``[num_tokens, dim]``; ``conv_states`` is a layer's conv pool,
-        ``[num_slots, conv_window, dim]``."""
+        ``inputs`` is ``[num_tokens, dim]`` and ``conv_states`` is
+        ``[num_slots, conv_window, dim]``. A pool stored as ``[dim, conv_window]``
+        (as in GDN) must copy itself."""
         md = self.forward_metadata
         if not md.has_mamba_track_mask:
             return
@@ -542,9 +543,8 @@ class MambaAttnBackendBase(AttentionBackend):
         the last complete chunk boundary, mamba_track_mask rows only)."""
         if self.conv_states_shape is None:
             raise ValueError(
-                f"{type(self).__name__} supports the extra_buffer mamba radix cache "
-                "strategy but does not set conv_states_shape (the conv state shape "
-                "with the conv window length last), which conv-state tracking reads"
+                f"{type(self).__name__} must set conv_states_shape to use the "
+                "extra_buffer mamba radix cache strategy"
             )
         conv_state_len = self.conv_states_shape[-1]
 

@@ -1315,15 +1315,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 logical_num_tokens = int(query_start_loc[-1])
         mixed_qkv, a, b = _trim_kda_token_padding(mixed_qkv, a, b, logical_num_tokens)
 
-        if self.forward_metadata.has_mamba_track_mask:
-            # Snapshot the conv sliding window at the last track-aligned chunk
-            # boundary into the ping-pong track slots (the prefix-cache restore
-            # source). The KDA pool stores conv states as [kernel-1, dim], so
-            # rows of the raw [tokens, dim] pre-conv input index in directly
-            # (GDN needs a transpose here; KDA does not).
-            mamba_cache_params.conv[0][
-                self.forward_metadata.conv_states_mask_indices
-            ] = mixed_qkv[self.forward_metadata.track_conv_indices]
+        # The KDA pool stores conv states as [kernel-1, dim], the layout
+        # track_conv_states_extend expects, so the raw pre-conv inputs index in.
+        self.track_conv_states_extend(
+            forward_batch, mixed_qkv, mamba_cache_params.conv[0]
+        )
 
         q, k, v = self._convolve_prefill(
             layer,
