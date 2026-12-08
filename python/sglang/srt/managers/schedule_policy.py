@@ -1457,8 +1457,19 @@ class PrefillAdder:
         if not self.memory_budget.has_state_slots:
             return 0
         slots = self.memory_budget.request_state_slots(req)
-        if include_host_hit:
-            slots += req.mamba_host_hit_length
+        if include_host_hit and req.mamba_host_hit_length > 0:
+            linker = (
+                getattr(self.tree_cache, "linker", None)
+                if isinstance(self.tree_cache, UnifiedRadixCache)
+                else None
+            )
+            direct_linker_hit = linker is not None and linker.has_hit(req.rid) is True
+            if direct_linker_hit and not req.kv.holds_mamba:
+                # Direct external-linker Mamba load writes into the request's
+                # working slot directly, sharing the slot already priced above.
+                slots += max(0, req.mamba_host_hit_length - 1)
+            else:
+                slots += req.mamba_host_hit_length
         return slots
 
     def _request_rows_for_req(self, req: Req) -> int:
@@ -2316,6 +2327,9 @@ class PrefillAdder:
                 return self._run_ignore_eos(req, plan)
             total_tokens, state_slots = plan.total_tokens, plan.state_slots
             admission = plan.admission
+            if not self.memory_budget.prepare_state_slots(state_slots):
+                return AddReqResult.NO_TOKEN
+
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
             if self.kv_shard_scratch_spec is not None:
