@@ -14,7 +14,7 @@ from sglang.kernels import KernelBackend, PlatformInfo
 from sglang.kernels.spec import CapabilityRequirement as Cap
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=26, suite="base-a-test-cpu")
+register_cpu_ci(est_time=16, suite="base-a-test-cpu")
 
 _CPU = PlatformInfo(device_type="cpu")
 _SM90 = PlatformInfo(device_type="cuda", cuda_arch_major=9, cuda_arch_minor=0)
@@ -285,7 +285,7 @@ def test_reclassified_public_entry_points_are_inventoried():
         "kv_canary.write",
         "kv_canary.verify",
         "kv_canary.scatter_req_token_ids",
-        "mm.process.image",
+        "mm.process.resize",
         "speculative.row_argmax",
         "sampling.topk",
     )
@@ -302,6 +302,25 @@ def test_reclassified_public_entry_points_are_inventoried():
             ):
                 continue
             assert f"sglang.kernels.ops.{module}:{node.name}" in targets
+
+
+@pytest.mark.parametrize(
+    "sm, expected",
+    [
+        ((9, 0), False),
+        ((10, 0), True),
+        ((10, 3), True),
+        ((10, 7), True),
+        ((12, 0), False),
+    ],
+)
+def test_fp8_fused_a_gemm_registered_architecture_boundaries(sm, expected):
+    spec = K.registry.get_backend("gemm.dsv3_fused_a_gemm_fp8", KernelBackend.JIT)
+    platform = PlatformInfo(
+        device_type="cuda", cuda_arch_major=sm[0], cuda_arch_minor=sm[1]
+    )
+    assert K.capabilities_satisfied(spec.capabilities, platform) is expected
+    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
 
 
 def test_convrot_int8_specs_match_wrapper_capabilities():
