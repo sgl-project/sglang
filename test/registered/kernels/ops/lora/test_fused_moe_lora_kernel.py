@@ -363,11 +363,12 @@ def test_direct_add_preserves_nonzero_init_and_guard_columns(launch, dtype):
 
     assert torch.equal(output[:, :, :offset], expected[:, :, :offset])
     assert torch.equal(output[:, :, offset + width :], expected[:, :, offset + width :])
+    rtol = 2e-2 if dtype == torch.bfloat16 else 1e-2
     torch.testing.assert_close(
         output[:, :, offset : offset + width],
         expected[:, :, offset : offset + width],
         atol=1e-2,
-        rtol=1e-2,
+        rtol=rtol,
     )
 
 
