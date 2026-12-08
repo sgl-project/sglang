@@ -47,13 +47,13 @@ experimental MXFP4 indexer with:
 
 The indexer stores each 128-element key as 64 bytes of packed E2M1 plus
 four E8M0 scale bytes. It quantizes queries to the same format and uses the
-Ascend QLI DSL operator to select Top-K positions directly from the paged
+CANN QuantLightningIndexerV2 operator to select Top-K positions directly from the paged
 index cache. The main attention KV cache retains its configured dtype.
 
-This path requires compatible `torch-npu` and `sgl-kernel-npu` builds with
-the Ascend 950 FP4 dynamic quantization and QLI DSL operators. It requires
+This path requires Ascend 950 FP4 dynamic quantization in `torch-npu` and the
+V2 quantized lightning indexer and metadata operators in `cann_ops_transformer.ops`. It requires
 head dimension 128 and a non-FP8 main KV cache. Use colocated serving with eager prefill
-and HiCache, KPool, context parallelism and speculative decoding disabled.
+and HiCache, KPool and speculative decoding disabled.
 
 ### INT8 Format (Ascend NPU)
 

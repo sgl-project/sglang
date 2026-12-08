@@ -448,8 +448,6 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
             raise ValueError(
                 "MXFP4 indexer cache currently requires colocated serving."
             )
-        if cfg.enable_prefill_cp or cfg.dcp_size > 1:
-            raise ValueError("MXFP4 indexer cache currently requires CP and DCP off.")
         if cfg.speculative_algorithm is not None:
             raise ValueError(
                 "MXFP4 indexer cache currently requires speculative decoding off."

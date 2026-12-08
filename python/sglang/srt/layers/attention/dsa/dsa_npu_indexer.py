@@ -65,18 +65,18 @@ def _quantize_npu_indexer_activation(x, hadamard, dst_type, scale_type):
 @lru_cache(maxsize=1)
 def load_npu_mxfp4_indexer_ops():
     try:
-        from sgl_kernel_npu.operators.indexer import (
-            quant_lightning_indexer_dsl,
-            quant_lightning_indexer_metadata_dsl,
+        from cann_ops_transformer.ops import (
+            quant_lightning_indexer,
+            quant_lightning_indexer_metadata,
         )
 
         fp4_dtype = torch_npu.float4_e2m1fn_x2
     except (ImportError, AttributeError) as exc:
         raise RuntimeError(
-            "MXFP4 indexer requires the Ascend 950 QLI DSL bindings in "
-            "sgl-kernel-npu and FP4 dynamic quantization in torch-npu."
+            "MXFP4 indexer requires the Ascend 950 QLI V2 bindings in "
+            "cann_ops_transformer and FP4 dynamic quantization in torch-npu."
         ) from exc
-    return fp4_dtype, quant_lightning_indexer_dsl, quant_lightning_indexer_metadata_dsl
+    return fp4_dtype, quant_lightning_indexer, quant_lightning_indexer_metadata
 
 
 def _quantize_npu_mxfp4_indexer(x, hadamard):
@@ -95,7 +95,7 @@ def _quantize_npu_mxfp4_indexer(x, hadamard):
 
 def _plan_npu_mxfp4_indexer(query, seq_lens_q, seq_lens_k, topk):
     _, _, make_metadata = load_npu_mxfp4_indexer_ops()
-    # DSA v1 stores the cumulative ends; the DSL consumes a leading zero too.
+    # DSA v1 stores the cumulative ends; V2 consumes a leading zero too.
     ends_q = seq_lens_q.to(device=query.device, dtype=torch.int32)
     cu_q = torch.cat((ends_q.new_zeros(1), ends_q))
     used_k = seq_lens_k.to(device=query.device, dtype=torch.int32)
@@ -108,6 +108,7 @@ def _plan_npu_mxfp4_indexer(query, seq_lens_q, seq_lens_k, topk):
         num_heads_q=query.shape[1],
         num_heads_k=1,
         head_dim=128,
+        quant_mode=5,
         topk=topk,
         mask_mode=3,
         cmp_ratio=1,
@@ -135,13 +136,14 @@ def _score_npu_mxfp4_indexer(
     if plan is None:
         plan = _plan_npu_mxfp4_indexer(query, seq_lens_q, seq_lens_k, topk)
     cu_q, used_k, metadata = plan
-    # This DSL uses mode 1 for packed FP4, as in the V4.1 A5 path.
     indices, *_ = score(
-        q=query,
-        k=key,
-        w=weights.reshape(-1, query.shape[1]).float(),
-        descale_q=query_scale.reshape(*query.shape[:-1], 2, 2),
-        descale_k=key_scale.view(*key.shape[:-1], 2, 2),
+        query=query,
+        key=key,
+        weights=weights.reshape(-1, query.shape[1]).float(),
+        query_dequant_scale=query_scale.view(torch.float8_e8m0fnu).reshape(
+            *query.shape[:-1], 2, 2
+        ),
+        key_dequant_scale=key_scale.view(torch.float8_e8m0fnu).view(*key.shape[:-1], 2, 2),
         cu_seqlens_q=cu_q,
         cu_seqlens_k=None,
         seqused_q=None,
@@ -151,15 +153,13 @@ def _score_npu_mxfp4_indexer(
         output_idx_offset=None,
         metadata=metadata,
         topk=topk,
-        quant_mode=1,
+        quant_mode=5,
         max_seqlen_q=-1,
         mask_mode=3,
         cmp_ratio=1,
         layout_q="TND",
         layout_k="PA_BBND",
         return_value=False,
-        candidate_topk_blocks=-1,
-        candidate_block_size=-1,
     )
     return indices.view(query.shape[0], topk).to(torch.int32)
 
