@@ -550,6 +550,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         self.video_fps = self.video_config.pop("fps", None)
         self.video_frame_max_size = self.video_config.pop("frame_max_size", None)
         self.video_max_frames = self.video_config.pop("max_frames", None)
+        self._requests_in_flight = 0
 
         self.mm_tokens = MultimodalSpecialTokens(
             image_token=self.IMAGE_TOKEN,
@@ -679,6 +680,17 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         request_obj,
         **kwargs,
     ) -> dict:
+        self._requests_in_flight += 1
+        try:
+            return await self._process_request(
+                image_data=image_data, input_text=input_text, request_obj=request_obj
+            )
+        finally:
+            self._requests_in_flight -= 1
+
+    async def _process_request(
+        self, *, image_data: Optional[list], input_text: str | list[int], request_obj
+    ) -> MultimodalProcessorOutput:
         video_data = request_obj.video_data
         base_output = await self.load_mm_data(
             prompt=input_text,
@@ -689,22 +701,27 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
 
         images_resized, video_metadata = False, None
         if base_output.images or base_output.videos:
-            # Per-image CPU work; on the event loop it stalls every other request.
+            resize = partial(
+                self._resize_loaded_media,
+                images=base_output.images,
+                videos=base_output.videos,
+                image_data=image_data,
+                video_data=video_data,
+            )
+            # On the event loop this per-image work stalls the other requests;
+            # a lone request skips the worker round trip, which costs it latency.
+            if self._requests_in_flight > 1:
+                resized = await asyncio.get_running_loop().run_in_executor(
+                    self.io_executor, resize
+                )
+            else:
+                resized = resize()
             (
                 base_output.images,
                 images_resized,
                 base_output.videos,
                 video_metadata,
-            ) = await asyncio.get_running_loop().run_in_executor(
-                self.io_executor,
-                partial(
-                    self._resize_loaded_media,
-                    images=base_output.images,
-                    videos=base_output.videos,
-                    image_data=image_data,
-                    video_data=video_data,
-                ),
-            )
+            ) = resized
 
         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
             base_output=base_output,

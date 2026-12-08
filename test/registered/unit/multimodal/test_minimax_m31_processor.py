@@ -90,6 +90,7 @@ class _ProcessorCase(CustomTestCase):
         processor.video_fps = 1.0
         processor.video_frame_max_size = None
         processor.video_max_frames = None
+        processor._requests_in_flight = 0
         processor._processor = SimpleNamespace(
             image_processor=self.image_processor,
             video_processor=SimpleNamespace(
@@ -218,8 +219,9 @@ class TestVideoLimits(_ProcessorCase):
 
 class TestMediaWorkOffTheEventLoop(_ProcessorCase):
     def test_resize_and_frame_decode_leave_the_event_loop_free(self):
-        """Resizing images and decoding video frames ran on the tokenizer's event
-        loop, so every other request waited for them."""
+        """With another request in flight, resizing images and decoding video
+        frames must not hold the tokenizer's event loop."""
+        self.processor._requests_in_flight = 1
         resize = self.processor._resize_images_for_request
         decoder = FakeDecoder(30, 10.0, 56, 56)
         decode = decoder.get_frames_as_tensor.side_effect
@@ -256,6 +258,31 @@ class TestMediaWorkOffTheEventLoop(_ProcessorCase):
                     await asyncio.gather(request(blocking), other_request())
 
                 asyncio.run(main())
+
+    def test_lone_request_does_its_media_work_on_the_loop(self):
+        """Alone, a request keeps the media work on the loop thread: a worker round
+        trip only adds to its latency."""
+        loop_thread = threading.get_ident()
+        threads = []
+        resize = self.processor._resize_images_for_request
+        decoder = FakeDecoder(30, 10.0, 56, 56)
+        decode = decoder.get_frames_as_tensor.side_effect
+
+        def record_resize(*args):
+            threads.append(threading.get_ident())
+            return resize(*args)
+
+        def record_decode(*args):
+            threads.append(threading.get_ident())
+            return decode(*args)
+
+        self.processor._resize_images_for_request = record_resize
+        decoder.get_frames_as_tensor.side_effect = record_decode
+        self.run_processor([_image(64, 48)], [ImageData(url="a")])
+        self.run_processor(videos=[decoder], video_data=["v"])
+        self.assertTrue(threads)
+        self.assertEqual(set(threads), {loop_thread})
+        self.assertEqual(self.processor._requests_in_flight, 0)
 
 
 class TestMiniMaxM31Processor(CustomTestCase):
