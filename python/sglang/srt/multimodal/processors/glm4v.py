@@ -630,6 +630,13 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             video_data=video_urls,
             multimodal_tokens=self.mm_tokens,
         )
+        num_images = sum(item is not None for item in image_data or [])
+        if num_images and not base_output.images:
+            raise ValueError(
+                f"Received {num_images} image(s), but the prompt has no "
+                f"{self.IMAGE_TOKEN} placeholder. Check the chat template or "
+                "input token IDs."
+            )
 
         video_metadata = None
         videos_kwargs = None
