@@ -617,9 +617,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # Fused-accept spec path (flashinfer recurrent_kda): the next verify
         # seeds itself in-kernel from the accepted checkpoint slot
         # (num_accepted_tokens), so the per-round SSM commit scatter is skipped.
-        # accept_lens_pool holds last round's accept length per mamba slot;
-        # extend stages fresh requests with 1 (read slot 0). Its presence is the
-        # signal that switches the post-verify commit to conv-only.
+        # accept_lens_pool holds last round's accept length per request-table
+        # row, as the scratch is indexed; extend stages fresh requests with 1
+        # (read step 0). Its presence is the signal that switches the
+        # post-verify commit to conv-only.
         if self._can_fuse_accept_state(verify_backend):
             self.accept_lens_pool = torch.ones(
                 self.req_to_token_pool.size + 1,
@@ -665,20 +666,22 @@ class KDAAttnBackend(MambaAttnBackendBase):
         intermediate_state_cache: torch.Tensor,
         draft_token_num: int,
     ):
-        """Slot-indexed verify rows + accept lengths for this forward.
+        """Request-row-indexed verify rows + accept lengths for this forward.
 
         Every KDA layer of a forward verifies the same requests over the same
         draft window, so the build is hoisted onto the shared forward metadata:
         layer 0 builds, the rest reuse. Under cuda graph the capture then holds
-        a single build reading the static slot buffer, instead of one per layer.
+        a single build reading the static buffers, instead of one per layer.
         """
         metadata = self.forward_metadata
         if metadata.fused_accept_state_indices is None:
             batch_size = query_start_loc.shape[0] - 1
+            assert metadata.request_rows is not None, "fused-accept needs request rows"
             (
                 metadata.fused_accept_state_indices,
                 metadata.fused_accept_num_accepted,
             ) = build_fused_accept_indices(
+                request_rows=metadata.request_rows[:batch_size],
                 slots=cache_indices[:batch_size],
                 scratch_steps=intermediate_state_cache.shape[1],
                 draft_token_num=draft_token_num,
@@ -688,6 +691,33 @@ class KDAAttnBackend(MambaAttnBackendBase):
             metadata.fused_accept_state_indices,
             metadata.fused_accept_num_accepted,
         )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        # warmup and capture share one metadata object; drop the previous run's
+        # build so the capture records its own rather than tensors freed after
+        # warmup
+        super().init_forward_metadata_in_graph(forward_batch)
+        metadata = self.forward_metadata
+        if metadata is not None:
+            metadata.fused_accept_state_indices = None
+            metadata.fused_accept_num_accepted = None
+
+    def _stage_fused_accept(
+        self,
+        *,
+        request_rows: torch.Tensor,
+        cache_indices: torch.Tensor,
+        ssm_states: torch.Tensor,
+        intermediate_ssm: torch.Tensor,
+    ):
+        """Copy each request's freshly written state into step 0 of its
+        request row's scratch and reset its accept length to 1, so the first
+        verify reads step 0. Padded entries land on row 0, which no request
+        holds."""
+        rows = torch.where(cache_indices >= 0, request_rows.to(torch.int64), 0)
+        slots = cache_indices.to(torch.int64)
+        intermediate_ssm[rows, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
+        self.accept_lens_pool[rows] = 1
 
     def supports_prefill_graph_extend(self) -> bool:
         return (
@@ -1334,14 +1364,12 @@ class KDAAttnBackend(MambaAttnBackendBase):
             self.accept_lens_pool is not None
             and not forward_batch.forward_mode.is_draft_extend_v2()
         ):
-            # Fused-accept staging: the extend kernel just wrote this request's
-            # committed state; copy it into scratch slot 0 and reset the accept
-            # length to 1 so the first verify reads slot 0. Runs once per KDA
-            # layer (the nat write is idempotent; the scratch copy is per-layer).
-            slots = cache_indices.to(torch.int64)
-            intermediate_ssm = mamba_cache_params.intermediate_ssm
-            intermediate_ssm[slots, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
-            self.accept_lens_pool[slots] = 1
+            self._stage_fused_accept(
+                request_rows=self.forward_metadata.request_rows,
+                cache_indices=cache_indices,
+                ssm_states=ssm_states,
+                intermediate_ssm=mamba_cache_params.intermediate_ssm,
+            )
 
         return core_attn_out
 
