@@ -169,7 +169,10 @@ struct Dispatched<R> {
 
 /// One attempt on `workers`, sent again once if a PD leg's connection was
 /// closed before it was answered: the engine may have taken the first copy in,
-/// so the pair goes out with a new room and rid rather than as is.
+/// so the pair goes out with a new room and rid rather than as is. Not with a
+/// caller's rid, which the other side may still hold with no abort to clear
+/// it and an engine refuses twice: that close is an ordinary failure, and the
+/// retry loop avoids the whole pair.
 async fn dispatch<T: Transport>(
     transport: T,
     ctx: &AppContext,
@@ -179,6 +182,11 @@ async fn dispatch<T: Transport>(
     request_started_at: Instant,
     duration: &Arc<RequestDurationGuard>,
 ) -> Result<Dispatched<T::Response>, ApiError> {
+    let pd_closed = if request.caller_set_rid {
+        ClosedConnection::Fail
+    } else {
+        ClosedConnection::Redispatch
+    };
     let first = dispatch_once(
         transport.clone(),
         ctx,
@@ -187,7 +195,7 @@ async fn dispatch<T: Transport>(
         headers.clone(),
         request_started_at,
         duration,
-        ClosedConnection::Redispatch,
+        pd_closed,
     )
     .await?;
     if !matches!(first.result, Err(ApiError::UpstreamClosed { .. })) {

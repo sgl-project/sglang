@@ -306,17 +306,22 @@ impl Proxy {
         &self.default_client
     }
 
-    /// The error of a failed send. A connection closed before answering under
-    /// `Redispatch` is the caller's to resend afresh, so it does not count
-    /// against the breaker; every other failure does.
+    /// The error of a failed send. An HTTP/1.1 connection closed before
+    /// answering under `Redispatch` is the caller's to resend afresh, so it
+    /// does not count against the breaker; every other failure does, on h2c
+    /// every failure.
     fn send_error(
         worker: Url,
         e: reqwest::Error,
         path: &str,
+        protocol: WireProtocol,
         on_closed: ClosedConnection,
         breaker: &CircuitBreaker,
     ) -> ApiError {
-        if on_closed == ClosedConnection::Redispatch && closed_before_response(&e) {
+        if protocol == WireProtocol::Http1
+            && on_closed == ClosedConnection::Redispatch
+            && closed_before_response(&e)
+        {
             return ApiError::UpstreamClosed { worker };
         }
         breaker.record_failure();
@@ -392,7 +397,9 @@ impl Proxy {
         let resp = self
             .send_handling_closed_connection(req, worker, protocol, on_closed)
             .await
-            .map_err(|e| Self::send_error(worker_url.clone(), e, path, on_closed, breaker))?;
+            .map_err(|e| {
+                Self::send_error(worker_url.clone(), e, path, protocol, on_closed, breaker)
+            })?;
         let status = resp.status();
         // Defer breaker recording until after the body completes — a
         // worker that returns 2xx headers and then drops mid-body is
@@ -499,7 +506,9 @@ impl Proxy {
         {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
-                return Err(Self::send_error(worker_url, e, path, on_closed, breaker));
+                return Err(Self::send_error(
+                    worker_url, e, path, protocol, on_closed, breaker,
+                ));
             }
             Err(_) => {
                 breaker.record_failure();
@@ -1185,6 +1194,48 @@ mod tests {
                 "sgl_router_worker_closed_connections_total{{worker_url=\"{url}\",action=\"{action}\"}} 1"
             );
             assert_eq!(metrics.render().contains(&counted), !hung, "{case}");
+        }
+    }
+
+    /// On h2c one connection carries many requests, so a closed one is an
+    /// ordinary failure under every policy: breaker-counted and never resent.
+    #[tokio::test]
+    async fn h2c_closed_connection_is_an_ordinary_failure() {
+        use ClosedConnection::{Fail, Redispatch, Resend};
+        for on_closed in [Resend, Redispatch, Fail] {
+            let (url, accepted) = spawn_failing_worker(usize::MAX, Failure::Close).await;
+            let proxy = Proxy::new(Duration::from_millis(500)).unwrap();
+            let metrics = MetricsRegistry::new();
+            proxy.attach_metrics(Arc::clone(&metrics));
+            let breaker = CircuitBreaker::with_config(CircuitBreakerConfig {
+                threshold: NonZeroU32::new(1).unwrap(),
+                cool_down: Duration::from_secs(60),
+            });
+            let result = proxy
+                .forward_json_to(
+                    &url,
+                    WireProtocol::H2c,
+                    on_closed,
+                    &breaker,
+                    "/generate",
+                    &HeaderMap::new(),
+                    Bytes::new(),
+                    None,
+                )
+                .await;
+            let case = format!("{on_closed:?}: {result:?}");
+            assert!(
+                matches!(result, Err(ApiError::UpstreamUnreachable { .. })),
+                "{case}"
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "{case}");
+            assert!(!breaker.would_allow(), "{case}");
+            assert!(
+                !metrics
+                    .render()
+                    .contains("sgl_router_worker_closed_connections_total{worker_url"),
+                "{case}"
+            );
         }
     }
 }

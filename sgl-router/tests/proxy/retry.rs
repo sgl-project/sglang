@@ -515,6 +515,60 @@ async fn pd_leg_closed_twice_is_retried_on_another_decode() {
     }
 }
 
+/// A pair whose rid the caller set is not sent again on a closed connection:
+/// the other side may still hold that rid with no abort to clear it, and an
+/// engine refuses a rid twice. The close is an ordinary failure, and the retry
+/// avoids the whole pair.
+#[tokio::test]
+async fn pd_leg_closed_with_a_caller_rid_is_retried_on_another_pair() {
+    for reorg in [false, true] {
+        let prefills = [
+            MockWorker::start(vec![]).await,
+            MockWorker::start(vec![]).await,
+        ];
+        let (closing_url, closed_bodies) = start_closing_after_read(usize::MAX).await;
+        let decode = MockWorker::start(vec![]).await;
+        let ctx = router_ctx(
+            &[
+                ("p1", &prefills[0].url, WorkerMode::Prefill),
+                ("p2", &prefills[1].url, WorkerMode::Prefill),
+                ("d-closing", &closing_url, WorkerMode::Decode),
+                ("d", &decode.url, WorkerMode::Decode),
+            ],
+            3,
+            reorg,
+        );
+        let app = build_router(ctx.clone());
+        let mut rid = String::new();
+        for i in 0..50 {
+            rid = format!("caller-rid-{i}");
+            let request = chat_with(json!({"rid": rid}));
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "reorg={reorg}");
+            if !closed_bodies.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        let (legs, aborts) = legs_and_aborts(&closed_bodies, 0).await;
+        assert_eq!(legs.len(), 1, "reorg={reorg}: {legs:?}");
+        assert_eq!(legs[0]["rid"], rid, "reorg={reorg}");
+        assert!(aborts.is_empty(), "reorg={reorg}: {aborts:?}");
+        assert!(retries(&ctx) >= 1, "reorg={reorg}");
+        let retried = decode.captured_json().await;
+        assert_eq!(retried["rid"], rid, "reorg={reorg}");
+        assert_ne!(legs[0]["bootstrap_room"], retried["bootstrap_room"]);
+        let mut rooms = Vec::new();
+        for prefill in &prefills {
+            if hit(prefill) {
+                rooms.push(prefill.captured_json().await["bootstrap_room"].clone());
+            }
+        }
+        assert!(rooms.contains(&retried["bootstrap_room"]), "reorg={reorg}");
+        assert_eq!(closed_connections(&ctx, &closing_url, "redispatched"), 0);
+        assert_eq!(closed_connections(&ctx, &closing_url, "failed"), 1);
+    }
+}
+
 /// A caller's rid may still be live on the failed pair's prefill, so the retry
 /// avoids both sides; with a single prefill there is nothing left to retry on.
 #[tokio::test]
