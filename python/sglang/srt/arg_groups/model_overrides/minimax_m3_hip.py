@@ -72,7 +72,9 @@ def rocm_overrides(
 ) -> bool:
     """The other MiniMax-M3 checkpoints on ROCm: the M3.1 Quark export's gfx950 defaults.
     Returns whether custom all-reduce stays on: on gfx950, quark_mxfp4 and the M3.1 Quark
-    export are measured faster with it at equal accuracy; MXFP8 is not."""
+    export are measured faster with it at equal accuracy; MXFP8 is not. On gfx942 the
+    M3.1 Quark export is measured faster with it too, at an attention TP within its KV
+    heads; past that it keeps NCCL as before."""
     gfx950 = get_platform().is_gfx95
     m31_quark = gfx950 and quantization == "quark" and is_m31_quark_export(hf_config)
     if m31_quark:
@@ -80,6 +82,20 @@ def rocm_overrides(
     keeps_custom_all_reduce = m31_quark or (gfx950 and quantization == "quark_mxfp4")
     if keeps_custom_all_reduce:
         _require_attention_tp_within_kv_heads(cfg, hf_config)
+    elif (
+        get_platform().is_gfx942
+        and quantization == "quark"
+        and is_m31_quark_export(hf_config)
+    ):
+        kv_heads = getattr(hf_config, "text_config", hf_config).num_key_value_heads
+        keeps_custom_all_reduce = (
+            derive_attn_tp_size(
+                tp_size=cfg.tp_size,
+                attn_cp_size=cfg.attn_cp_size,
+                attn_dp_size=cfg.attn_dp_size,
+            )
+            <= kv_heads
+        )
     return keeps_custom_all_reduce
 
 

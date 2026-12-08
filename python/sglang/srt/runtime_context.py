@@ -1912,6 +1912,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_blackwell": "is_blackwell_supported",
     "is_integrated_gpu": "is_integrated_gpu",
     "is_gfx95": "is_gfx95_supported",
+    "is_gfx942": "is_gfx942_supported",
     "is_hopper_with_cuda_12_3": "is_hopper_with_cuda_12_3",
     "has_amx": "cpu_has_amx_support",
     "has_flashinfer": "is_flashinfer_available",
