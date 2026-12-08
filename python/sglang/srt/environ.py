@@ -645,6 +645,12 @@ class Envs:
     # call. Same tie-preserving softmax and the same threshold as the switch above; the
     # renorm adds the kept mass in a different order.
     SGLANG_DSPARK_TOP_P_ONE_CALL = EnvBool(False)
+    # With SGLANG_DSPARK_TOP_P_ONE_CALL, on ranks that sample only their own requests
+    # (attention DP with one attention TP rank, where the stock renorm is not the
+    # deterministic one either): FlashInfer's plain AIR radix search instead of its
+    # deterministic one. A row whose kept mass is within float rounding of top_p may get
+    # either neighbouring threshold from call to call.
+    SGLANG_DSPARK_TOP_P_ONE_CALL_PLAIN_RADIX = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
