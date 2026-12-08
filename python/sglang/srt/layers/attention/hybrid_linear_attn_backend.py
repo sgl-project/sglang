@@ -49,7 +49,12 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_exec, get_memory, get_spec
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_memory,
+    get_spec,
+    mamba_cache_chunk_size,
+)
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import is_pin_memory_available
@@ -93,8 +98,8 @@ class MambaAttnBackendBase(AttentionBackend):
     prefill_graph_max_seqs: int
 
     # Whether full prefill CUDA graphs can capture the extend: it reads only
-    # forward_metadata's mamba_cache_indices and query_start_loc, and its launch
-    # grids depend only on the token count.
+    # forward_metadata's mamba_cache_indices, query_start_loc and track fields, and
+    # its launch grids depend only on the token count.
     supports_full_cuda_graph_prefill: bool = False
     # Forward metadata for full prefill CUDA graphs, created on the first capture
     # and refilled in place before every replay.
@@ -474,26 +479,47 @@ class MambaAttnBackendBase(AttentionBackend):
     def _init_full_cg_prefill_metadata(self, forward_batch: ForwardBatch) -> None:
         """Metadata for plain EXTEND under full prefill CUDA graph. The runner pads
         the request axis to its fixed slot count with zero-length sentinel requests;
-        the captured kernels read these buffers, refilled in place each replay."""
+        the captured kernels read these buffers, refilled in place each replay.
+
+        With the extra_buffer prefix cache, the track fields cover every request slot,
+        so the captured track writes do not depend on which requests are tracked:
+        untracked and sentinel rows snapshot their conv window into the padding slot 0
+        and checkpoint no state, as their mamba_track_mask rows are False."""
         if self.full_cg_prefill_metadata is None:
             if not self.supports_full_cuda_graph_prefill:
                 raise ValueError(
                     f"{type(self).__name__} cannot run its extend inside full "
                     "prefill CUDA graphs; use --cuda-graph-backend-prefill breakable"
                 )
-            if get_exec().mamba.enable_mamba_extra_buffer:
-                raise ValueError(
-                    "Full prefill CUDA graphs of linear attention do not support "
-                    "the extra_buffer mamba prefix cache; use "
-                    "--cuda-graph-backend-prefill breakable"
-                )
             req_slots = forward_batch.batch_size
+            # The capture batch carries the runner's track buffers iff it tracks.
+            tracks = forward_batch.mamba_track_mask is not None
             self.full_cg_prefill_metadata = ForwardMetadata(
                 query_start_loc=torch.zeros(
                     (req_slots + 1,), dtype=torch.int32, device=self.device
                 ),
                 mamba_cache_indices=torch.empty(
                     (req_slots,), dtype=torch.int32, device=self.device
+                ),
+                has_mamba_track_mask=tracks,
+                mamba_track_indices=(
+                    torch.zeros((req_slots,), dtype=torch.int64, device=self.device)
+                    if tracks
+                    else None
+                ),
+                mamba_track_mask_indices=(
+                    torch.arange(req_slots, dtype=torch.int64, device=self.device)
+                    if tracks
+                    else None
+                ),
+                track_conv_indices=(
+                    torch.zeros(
+                        (req_slots, self.conv_states_shape[-1]),
+                        dtype=torch.int64,
+                        device=self.device,
+                    )
+                    if tracks
+                    else None
                 ),
             )
         m = self.full_cg_prefill_metadata
@@ -513,7 +539,51 @@ class MambaAttnBackendBase(AttentionBackend):
         torch.cumsum(
             extend_seq_lens, dim=0, dtype=torch.int32, out=m.query_start_loc[1:]
         )
+        if m.has_mamba_track_mask:
+            self._fill_full_cg_track_metadata(m, forward_batch)
         self.forward_metadata = m
+
+    def _fill_full_cg_track_metadata(
+        self, m: ForwardMetadata, forward_batch: ForwardBatch
+    ) -> None:
+        track_indices = m.mamba_track_indices
+        conv_indices = m.track_conv_indices
+        track_mask = forward_batch.mamba_track_mask
+        # At replay the batch's track tensors cover only its live requests.
+        live = 0 if track_mask is None else track_mask.shape[0]
+        track_indices[live:].zero_()
+        conv_indices[live:].zero_()
+        if live == 0:
+            return
+        track_indices[:live].copy_(
+            torch.where(
+                track_mask,
+                self._translate_mamba_indices(forward_batch.mamba_track_indices),
+                0,
+            )
+        )
+        # The boundary of ForwardBatch.mamba_track_aligned_lens, over the live rows.
+        chunk_size = mamba_cache_chunk_size()
+        lens_to_track = (
+            forward_batch.mamba_track_seqlens[:live]
+            - forward_batch.extend_prefix_lens[:live]
+        )
+        start_indices = (
+            m.query_start_loc[:live]
+            + (lens_to_track // chunk_size) * chunk_size
+            - conv_indices.shape[1]
+        )
+        torch.add(
+            start_indices.unsqueeze(-1),
+            torch.arange(conv_indices.shape[1], device=self.device),
+            out=conv_indices[:live],
+        )
+        # A tensor bound: a 0-dim CUDA tensor passed as a Python scalar syncs the host.
+        torch.minimum(
+            conv_indices[:live].clamp_(min=0),
+            m.query_start_loc[-1] - 1,
+            out=conv_indices[:live],
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         self.forward_metadata = self._forward_metadata(forward_batch)
