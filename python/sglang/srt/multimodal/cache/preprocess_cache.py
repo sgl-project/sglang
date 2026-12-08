@@ -234,6 +234,21 @@ class MultimodalPreprocessCache(Generic[K, V]):
             self.current_size_bytes += size_bytes
             return True
 
+    def update_if_present(self, key: K, update: Callable[[V], Optional[V]]) -> bool:
+        """Swap an entry for ``update(value)`` unless that returns None.
+
+        Keeps the entry's LRU position, charged size and hit/miss counters.
+        """
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return False
+            value = update(entry.value)
+            if value is None:
+                return False
+            entry.value = value
+            return True
+
     def pop(self, key: K) -> Optional[V]:
         """Remove and return one entry without changing hit/miss counters."""
         with self._lock:

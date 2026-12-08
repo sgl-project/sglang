@@ -11,7 +11,6 @@ import pickle
 import signal
 import subprocess
 import sys
-import threading
 import time
 import unittest
 import uuid
@@ -34,11 +33,38 @@ from sglang.srt.multimodal.transport import shared_feature
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
 )
-from sglang.srt.multimodal.transport.shared_feature import share_feature
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+# In a child process: the file a first cache hit's dispatch keeps, without the
+# server modules a dispatch needs.
+_CHILD_SHARE = (
+    "import os, torch\n"
+    "from sglang.srt.multimodal.transport import shared_feature\n"
+    "def share_feature(tensor):\n"
+    "    fd = os.open('/dev/shm', os.O_TMPFILE | os.O_RDWR, 0o600)\n"
+    "    try:\n"
+    "        os.write(fd, tensor.numpy().tobytes())\n"
+    "        return shared_feature._share_file(\n"
+    "            fd, shape=tensor.shape, dtype=tensor.dtype\n"
+    "        )\n"
+    "    finally:\n"
+    "        os.close(fd)\n"
+)
+
+
+def share_feature(tensor: torch.Tensor) -> Optional[torch.Tensor]:
+    """Share ``tensor`` as a first cache hit does: its dispatch keeps the segment."""
+    kept = []
+    shared_feature.share_on_dispatch(
+        tensor, key=None, on_shared=lambda _key, _tensor, shared: kept.append(shared)
+    )
+    # No event loop sends this dispatch, so the segment is kept before it returns.
+    _receive(ShmPointerMMData(tensor))
+    return kept[0] if kept else None
 
 
 def _segments(kind: str = "mm") -> set[str]:
@@ -73,10 +99,9 @@ def _shm_room() -> int:
 def _share_and_wait() -> subprocess.Popen:
     """A process that shares one feature, prints its tracker's pid and runs until
     its stdin closes."""
-    code = (
-        "import sys, torch\n"
+    code = _CHILD_SHARE + (
+        "import sys\n"
         "from multiprocessing import resource_tracker\n"
-        "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
         "kept = share_feature(torch.zeros(1024))\n"
         "print(resource_tracker._resource_tracker._pid, flush=True)\n"
         "sys.stdin.read()\n"
@@ -144,10 +169,7 @@ class _Processor(MediaArtifactCacheMixin):
         self.mm_preprocess_cache = MultimodalPreprocessCache(1 << 20)
         self.mm_processor_executor = None
         self.io_executor = ThreadPoolExecutor(max_workers=2)
-        self.transport_mode = "cuda_ipc"
-        self._feature_transport = SimpleNamespace(
-            share_cached_feature=lambda feature, transport_mode: share_feature(feature)
-        )
+        self._feature_transport = SimpleNamespace(shares_cached_features=True)
 
     def decode_media_snapshot(self, snapshot, modality):
         return snapshot.data
@@ -195,9 +217,8 @@ class TestSharedFeatureTransport(CustomTestCase):
 
     def test_a_killed_process_leaves_no_shared_files(self):
         """Files of features shared by a process killed with SIGKILL must go away."""
-        code = (
-            "import time, torch\n"
-            "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
+        code = _CHILD_SHARE + (
+            "import time\n"
             "kept = share_feature(torch.zeros(1024))\n"
             "print(flush=True)\n"
             "time.sleep(60)\n"
@@ -216,7 +237,9 @@ class TestSharedFeatureTransport(CustomTestCase):
             time.sleep(0.1)
         self.assertEqual(named(), [])
 
-    def test_the_next_share_removes_files_of_a_crashed_tree_but_keeps_live_ones(self):
+    def test_a_sharing_process_removes_files_of_a_crashed_tree_but_keeps_live_ones(
+        self,
+    ):
         """A crash kills the server's processes and its resource tracker together,
         which leaves the cache's files in /dev/shm; the next process that shares
         a feature must remove them so they do not fill the mount.
@@ -252,9 +275,8 @@ class TestSharedFeatureTransport(CustomTestCase):
             [
                 sys.executable,
                 "-c",
-                "import torch\n"
-                "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
-                "share_feature(torch.zeros(16))\n",
+                "from sglang.srt.multimodal.transport import shared_feature\n"
+                "shared_feature.prepare_feature_sharing(processes=1)\n",
             ],
             check=True,
             timeout=120,
@@ -268,9 +290,8 @@ class TestSharedFeatureTransport(CustomTestCase):
         """Random cache names can repeat. A share that draws a name in use must
         take another without dropping the tracker entry of the file holding it;
         otherwise freeing that file fails, and a kill leaves it behind."""
-        code = (
-            "import fcntl, gc, os, time, torch, uuid\n"
-            "from sglang.srt.multimodal.transport import shared_feature\n"
+        code = _CHILD_SHARE + (
+            "import fcntl, gc, time, uuid\n"
             "tag = uuid.uuid4().hex[:7]\n"
             "a, b, c = (f'sgl_shm_mmcache_0_{os.getpid()}_{tag}{x}' for x in 'abc')\n"
             "# A file under this pid that the cache did not create, held by its owner.\n"
@@ -280,8 +301,8 @@ class TestSharedFeatureTransport(CustomTestCase):
             "shared_feature.make_shm_name = (\n"
             "    lambda kind: next(names) if kind.startswith('mmcache_') else draw(kind)\n"
             ")\n"
-            "first = shared_feature.share_feature(torch.zeros(16))\n"
-            "second = shared_feature.share_feature(torch.ones(16))\n"
+            "first = share_feature(torch.zeros(16))\n"
+            "second = share_feature(torch.ones(16))\n"
             "assert first is not None and second is not None\n"
             "assert shared_feature._shared_files[id(second)][1] == c\n"
             "del first\n"
@@ -396,13 +417,20 @@ class TestSharedFeatureTransport(CustomTestCase):
             self.skipTest("/dev/shm has no room for the feature")
         names = set(shared_feature._cache_names)
         files = _cache_files_of(os.getpid())
+        register = shared_feature.resource_tracker.register
+        refused = []
+
+        def refuse_cache_names(name, rtype):
+            if name.startswith("/sgl_shm_mmcache_"):
+                refused.append(name)
+                raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+            register(name, rtype)
+
         with patch.object(
-            shared_feature.resource_tracker,
-            "register",
-            side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable"),
-        ) as register:
+            shared_feature.resource_tracker, "register", refuse_cache_names
+        ):
             self.assertIsNone(share_feature(feature))
-        register.assert_called_once()
+        self.assertEqual(len(refused), 1)
         self.assertEqual(shared_feature._cache_names, names)
         self.assertEqual(_cache_files_of(os.getpid()), files)
 
@@ -410,9 +438,7 @@ class TestSharedFeatureTransport(CustomTestCase):
         """Server shutdown kills the resource tracker before the cache frees its
         features; freeing them must still remove the files without starting a
         new tracker that prints an error for every feature."""
-        code = (
-            "import os, torch\n"
-            "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
+        code = _CHILD_SHARE + (
             "from sglang.srt.utils.process import kill_process_tree\n"
             "kept = [share_feature(torch.zeros(1024)) for _ in range(3)]\n"
             "named = [n for n in os.listdir('/dev/shm')\n"
@@ -466,57 +492,88 @@ class TestSharedFeatureTransport(CustomTestCase):
 
     def test_writing_a_shared_feature_faults(self):
         """An in-place write by the tokenizer must not change what dispatches read."""
-        code = (
-            "import torch\n"
-            "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
-            "share_feature(torch.zeros(16)).add_(1)\n"
-        )
+        code = _CHILD_SHARE + "share_feature(torch.zeros(16)).add_(1)\n"
         result = subprocess.run([sys.executable, "-c", code], capture_output=True)
         self.assertEqual(result.returncode, -signal.SIGSEGV, result.stderr[-2000:])
 
-    def test_full_shm_keeps_the_copying_path(self):
-        """Without room in /dev/shm the cache keeps its own tensor, and dispatch copies it."""
+    def test_a_failed_keep_returns_its_reservation(self):
+        """A segment that cannot be kept, such as on a mount out of inodes, leaves
+        the feature in process memory and gives its bytes back to later features."""
         before = shared_feature._shared_bytes
         with patch.object(
-            shared_feature.os,
-            "posix_fallocate",
+            shared_feature,
+            "_link",
             side_effect=OSError(errno.ENOSPC, "No space left on device"),
         ):
             self.assertIsNone(share_feature(torch.ones(16)))
         self.assertEqual(shared_feature._shared_bytes, before)
 
-    def test_no_write_without_room(self):
-        """A feature /dev/shm cannot hold is not written: its dispatch copy would
-        fail the same way, so the write would only make the miss slower."""
-        full = os.statvfs_result((4096, 4096, 100, 0, 0, 0, 0, 0, 0, 255))
-        with (
-            patch.object(shared_feature.os, "statvfs", return_value=full),
-            patch.object(shared_feature.os, "posix_fallocate") as fallocate,
-        ):
-            self.assertIsNone(share_feature(torch.ones(16)))
-        fallocate.assert_not_called()
-
-    def test_a_miss_shares_on_the_dispatching_thread(self):
-        """The write is a torch copy, so it must run where the dispatch copy ran:
-        one OpenMP pool per I/O thread grew the tokenizer to thousands of threads."""
+    def test_a_miss_sends_as_before_and_the_first_hit_keeps_its_segment(self):
+        """A miss must cost what it did without sharing, so it writes no file. The
+        first hit's dispatch writes its segment as before; the file is kept once
+        the request is sent, and later hits link it instead of copying."""
         processor = _Processor()
-        sharing_threads = []
+        image = b"\x07image"
+        files = set(_cache_files_of(os.getpid()))
 
-        def share(feature, transport_mode):
-            sharing_threads.append(threading.get_ident())
-            return share_feature(feature)
+        async def send(feature):
+            pointer = ShmPointerMMData(feature)
+            inode = os.stat(f"/dev/shm/{pointer.shm_name}").st_ino
+            # The tokenizer sends the request before the loop runs anything else.
+            sent = pickle.dumps(pointer)
+            await asyncio.sleep(0)
+            self.assertTrue(torch.equal(pickle.loads(sent).materialize(), feature))
+            return inode
 
-        processor._feature_transport = SimpleNamespace(share_cached_feature=share)
+        async def requests():
+            missed = (await processor.prepare_media_artifacts([image]))[0]
+            await send(missed.feature)
+            self.assertEqual(set(_cache_files_of(os.getpid())), files)
 
-        async def miss():
-            await processor.prepare_media_artifacts([b"\x05image"])
-            return threading.get_ident()
+            first_hit = (await processor.prepare_media_artifacts([image]))[0]
+            self.assertIs(first_hit.feature, missed.feature)
+            kept_inode = await send(first_hit.feature)
+
+            later_hit = (await processor.prepare_media_artifacts([image]))[0]
+            linked_inode = await send(later_hit.feature)
+            return missed, later_hit, kept_inode, linked_inode
 
         try:
-            loop_thread = asyncio.run(miss())
+            missed, later_hit, kept_inode, linked_inode = asyncio.run(requests())
         finally:
             processor.io_executor.shutdown()
-        self.assertEqual(sharing_threads, [loop_thread])
+        self.assertTrue(torch.equal(later_hit.feature, missed.feature))
+        cache_name = shared_feature._shared_files[id(later_hit.feature)][1]
+        self.assertEqual(os.stat(f"/dev/shm/{cache_name}").st_ino, kept_inode)
+        self.assertEqual(linked_inode, kept_inode)
+
+    def test_a_segment_unlinked_before_it_is_kept_is_tried_again(self):
+        """A receiver can unlink the first hit's segment before the tokenizer keeps
+        it; that file cannot be named again, so a later hit keeps its own."""
+        processor = _Processor()
+        image = b"\x09image"
+        before = shared_feature._shared_bytes
+
+        async def requests():
+            await processor.prepare_media_artifacts([image])
+            first_hit = (await processor.prepare_media_artifacts([image]))[0]
+            # Received and unlinked before the loop keeps the segment.
+            _receive(ShmPointerMMData(first_hit.feature))
+            await asyncio.sleep(0)
+            self.assertEqual(shared_feature._shared_bytes, before)
+
+            second_hit = (await processor.prepare_media_artifacts([image]))[0]
+            self.assertIs(second_hit.feature, first_hit.feature)
+            pointer = ShmPointerMMData(second_hit.feature)
+            await asyncio.sleep(0)
+            _receive(pointer)
+            return (await processor.prepare_media_artifacts([image]))[0]
+
+        try:
+            later_hit = asyncio.run(requests())
+        finally:
+            processor.io_executor.shutdown()
+        self.assertIn(id(later_hit.feature), shared_feature._shared_files)
 
     def test_small_features_are_charged_whole_pages(self):
         """tmpfs gives each file whole pages, so the byte limit must count pages."""
@@ -559,16 +616,7 @@ class TestSharedFeatureTransport(CustomTestCase):
         gc.collect()
         feature_bytes = shared_feature._whole_pages(torch.zeros(1024).nbytes)
         limit = shared_feature._shared_bytes + 2 * feature_bytes
-        with (
-            patch.object(shared_feature, "_share_limit", return_value=limit),
-            patch.object(
-                shared_feature.os,
-                "statvfs",
-                return_value=os.statvfs_result(
-                    (4096, 4096, 100, 1, 1, 0, 0, 0, 0, 255)
-                ),
-            ),
-        ):
+        with patch.object(shared_feature, "_share_limit", return_value=limit):
             first = share_feature(torch.zeros(1024))
             second = share_feature(torch.zeros(1024))
             self.assertIsNotNone(first)
@@ -579,27 +627,9 @@ class TestSharedFeatureTransport(CustomTestCase):
             gc.collect()
             self.assertIsNotNone(share_feature(torch.zeros(1024)))
 
-    def test_cache_hit_dispatches_by_link(self):
-        """The miss that fills the cache and later hits send the shared tensor."""
-        processor = _Processor()
-        image = b"\x07image"
-        try:
-            miss = asyncio.run(processor.prepare_media_artifacts([image]))[0]
-            hit = asyncio.run(processor.prepare_media_artifacts([image]))[0]
-        finally:
-            processor.io_executor.shutdown()
-
-        self.assertIs(hit, miss)
-        pointer = ShmPointerMMData(hit.feature)
-        cache_name = shared_feature._shared_files[id(hit.feature)][1]
-        self.assertEqual(
-            os.stat(f"/dev/shm/{pointer.shm_name}").st_ino,
-            os.stat(f"/dev/shm/{cache_name}").st_ino,
-        )
-        self.assertTrue(torch.equal(_receive(pointer), hit.feature))
-
-    def test_only_the_shm_transport_shares(self):
-        """Sharing for a transport that never links the file only pins /dev/shm."""
+    def test_only_a_caching_processor_that_sends_segments_shares(self):
+        """Sharing for a transport that never links the file only pins /dev/shm,
+        and a process that never shares must not sweep /dev/shm at startup."""
         cases = {
             "single-node cpu": ("cpu", True, "cuda_ipc", True),
             "multi-node cpu": ("cpu", False, "default", False),
@@ -608,8 +638,6 @@ class TestSharedFeatureTransport(CustomTestCase):
             "in-process processor": ("cpu", True, "default", False),
         }
         for name, (mode, shm, processor_mode, expected) in cases.items():
-            transport = MultimodalFeatureTransport.__new__(MultimodalFeatureTransport)
-            transport.keep_mm_features_on_device = mode != "cpu"
             with (
                 self.subTest(name),
                 patch(
@@ -620,11 +648,62 @@ class TestSharedFeatureTransport(CustomTestCase):
                     "sglang.srt.multimodal.transport.feature_transport.get_serving",
                     return_value=SimpleNamespace(tokenizer_worker_num=1),
                 ),
+                patch(
+                    "sglang.srt.multimodal.transport.feature_transport."
+                    "prepare_feature_sharing"
+                ) as prepare,
             ):
-                shared = transport.share_cached_feature(
-                    torch.ones(16), transport_mode=processor_mode
+                # Processors without a preprocess cache, such as a scheduler
+                # rank's, only construct the transport.
+                transport = MultimodalFeatureTransport(
+                    mode, base_gpu_id=0, skip_mm_pool=True
                 )
-                self.assertEqual(shared is not None, expected)
+                prepare.assert_not_called()
+                transport.prepare_cached_feature_sharing(transport_mode=processor_mode)
+                self.assertEqual(transport.shares_cached_features, expected)
+                self.assertEqual(prepare.called, expected)
+
+
+class TestLinkingProbe(CustomTestCase):
+    def setUp(self):
+        state = (shared_feature._linking, shared_feature._probe_again_at)
+        self.addCleanup(self._restore, state)
+        shared_feature._linking = None
+        shared_feature._probe_again_at = 0.0
+
+    @staticmethod
+    def _restore(state):
+        shared_feature._linking, shared_feature._probe_again_at = state
+
+    def test_a_transient_probe_failure_is_retried(self):
+        """A probe that fails for lack of descriptors or inodes at startup must not
+        leave every later hit copying until a restart."""
+        failure = OSError(errno.EMFILE, "Too many open files")
+        with patch.object(shared_feature, "_probe_linking", side_effect=failure):
+            self.assertFalse(shared_feature._linking_works())
+        with patch.object(shared_feature, "_probe_linking", return_value=True):
+            self.assertFalse(shared_feature._linking_works())
+            with patch.object(
+                shared_feature.time,
+                "monotonic",
+                return_value=time.monotonic() + shared_feature._PROBE_RETRY_S,
+            ):
+                self.assertTrue(shared_feature._linking_works())
+
+    def test_a_permanent_probe_failure_is_not_retried(self):
+        failure = OSError(errno.EOPNOTSUPP, "Operation not supported")
+        with patch.object(shared_feature, "_probe_linking", side_effect=failure):
+            self.assertFalse(shared_feature._linking_works())
+        with (
+            patch.object(shared_feature, "_probe_linking", return_value=True) as probe,
+            patch.object(
+                shared_feature.time,
+                "monotonic",
+                return_value=time.monotonic() + shared_feature._PROBE_RETRY_S,
+            ),
+        ):
+            self.assertFalse(shared_feature._linking_works())
+        probe.assert_not_called()
 
 
 if __name__ == "__main__":

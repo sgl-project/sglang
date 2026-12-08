@@ -41,9 +41,11 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.transport import determine_tensor_transport_mode
+from sglang.srt.multimodal.transport import (
+    determine_tensor_transport_mode,
+    shared_feature,
+)
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
-from sglang.srt.multimodal.transport.shared_feature import link_shared_feature
 from sglang.srt.runtime_context import (
     get_disagg,
     get_server_args,
@@ -1288,7 +1290,9 @@ class ShmPointerMMData:
         self._shm_handle = None
         self.tensor = None
         self._materialization_error = None
-        shared_name = link_shared_feature(tensor)
+        shared_name = share_offer = None
+        if shared_feature.in_use:
+            shared_name, share_offer = shared_feature.shared_dispatch(tensor)
         if shared_name is not None:
             self.shm_name = shared_name
             self.shape = tensor.shape
@@ -1304,7 +1308,7 @@ class ShmPointerMMData:
         self.precomputed_hash = precomputed_hash
         nbytes = tensor.numel() * tensor.element_size()
         if shared_memory._USE_POSIX:
-            self._create_posix_segment(tensor, nbytes)
+            self._create_posix_segment(tensor, nbytes, share_offer=share_offer)
             return
         shm = shared_memory.SharedMemory(
             create=True, size=nbytes, name=make_shm_name("mm")
@@ -1319,7 +1323,13 @@ class ShmPointerMMData:
         self.shm_name = shm.name
         shm.close()
 
-    def _create_posix_segment(self, tensor: torch.Tensor, nbytes: int) -> None:
+    def _create_posix_segment(
+        self,
+        tensor: torch.Tensor,
+        nbytes: int,
+        *,
+        share_offer: Optional[tuple] = None,
+    ) -> None:
         if nbytes <= 0:
             raise ValueError("Shared memory features must not be empty")
         self.shm_name = make_shm_name("mm")
@@ -1347,7 +1357,11 @@ class ShmPointerMMData:
             dst = None
             mapping.close()
             mapping = None
-            os.close(fd)
+            if share_offer is None:
+                os.close(fd)
+            else:
+                # Takes the descriptor.
+                shared_feature.keep_dispatched_segment(fd, share_offer)
             fd = -1
         except BaseException:
             try:

@@ -1,6 +1,6 @@
 """How preprocessed multimodal features reach the scheduler."""
 
-from typing import List, Optional
+from typing import List
 
 import torch
 
@@ -13,10 +13,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     get_mm_feature_pool_size_per_worker,
 )
 from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
-from sglang.srt.multimodal.transport.shared_feature import (
-    prepare_feature_sharing,
-    share_feature,
-)
+from sglang.srt.multimodal.transport.shared_feature import prepare_feature_sharing
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils import envs, logger
 
@@ -52,31 +49,29 @@ class MultimodalFeatureTransport:
             if self.use_cuda_ipc and not skip_mm_pool
             else None
         )
-        if not self.keep_mm_features_on_device:
-            prepare_feature_sharing()
+        # Set by prepare_cached_feature_sharing, for a processor with a cache.
+        self.shares_cached_features = False
 
-    def share_cached_feature(
-        self, feature: torch.Tensor, *, transport_mode: str
-    ) -> Optional[torch.Tensor]:
-        """Move a feature the preprocess cache keeps into shared memory.
+    def prepare_cached_feature_sharing(self, *, transport_mode: str) -> None:
+        """Let a preprocess cache's features reach the scheduler without a copy per hit.
 
-        Returns None unless the processor's requests send CPU features as
-        shared-memory segments; then a cache hit links the file instead of
-        copying it. A processor built with the "default" transport mode runs in
-        the process that uses its features, such as the Rust server's Python
-        fallback, and never sends them as segments.
+        Applies only when the processor's requests send CPU features as
+        shared-memory segments. A processor built with the "default" transport
+        mode runs in the process that uses its features, such as the Rust
+        server's Python fallback or a scheduler rank, and never sends them as
+        segments.
         """
         from sglang.srt.managers.mm_utils import sends_features_through_shm
 
-        if (
-            transport_mode == "default"
-            or self.keep_mm_features_on_device
-            or not sends_features_through_shm()
-        ):
-            return None
-        return share_feature(
-            feature, processes=max(int(get_serving().tokenizer_worker_num), 1)
+        self.shares_cached_features = (
+            transport_mode != "default"
+            and not self.keep_mm_features_on_device
+            and sends_features_through_shm()
         )
+        if self.shares_cached_features:
+            prepare_feature_sharing(
+                processes=max(int(get_serving().tokenizer_worker_num), 1)
+            )
 
     def precompute_hashes_before_cpu_transfer(
         self, mm_items: List[MultimodalDataItem]

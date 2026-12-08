@@ -158,9 +158,9 @@ class Mm(msgspec.Struct):
                 "artifacts. Unset selects a model-specific default (256 MiB for "
                 "Kimi-K3); 0 disables the cache. The budget is divided across "
                 "tokenizer workers and does not reserve GPU memory. With the cpu "
-                "feature transport on Linux, cached features are held in /dev/shm, "
-                "up to half of its size, and sent to the scheduler without a "
-                "per-request copy."
+                "feature transport on Linux, a cached feature moves to /dev/shm on "
+                "its first hit while cached features fill less than half of it, "
+                "and later hits send it to the scheduler without a per-request copy."
             ),
             resolvable=True,
         ),

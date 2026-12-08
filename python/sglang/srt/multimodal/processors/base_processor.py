@@ -306,6 +306,10 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             max_size_bytes=worker_cache_bytes,
             max_entries=8192,
         )
+        if self.mm_preprocess_cache.enabled:
+            self._feature_transport.prepare_cached_feature_sharing(
+                transport_mode=transport_mode
+            )
         self.trust_mm_content_hashes = bool(get_mm().trust_mm_content_hashes)
         # Compute lazily once for both preprocess and encoder-cache identities.
         self.processor_fingerprint = (
