@@ -153,10 +153,10 @@ test("A5 Cookbook exposes only Python mode and has no A5 Docker recipe", () => {
   assert.deepEqual(config.runModes(selection), ["python"]);
   assert.equal(config.dockerImages.a5, undefined);
   assert.equal(config.dockerRunCommand, undefined);
-  assert.deepEqual(config.dockerMounts?.(selection) ?? [], []);
+  assert.equal(config.dockerMounts, undefined);
 });
 
-test("Vera Rubin Docker recipe mounts only its own local checkpoint path", () => {
+test("Vera Rubin recipe uses the Hugging Face checkpoint and model context default", () => {
   const selection = { hw: "vera-rubin", variant: "flash-1017", quant: "fp4", strategy: "balanced", nodes: "single" };
   const source = readFileSync(new URL("src/snippets/_deployment.jsx", root), "utf8");
   const start = source.indexOf("// ==== COMMAND ENGINE ====");
@@ -171,17 +171,19 @@ test("Vera Rubin Docker recipe mounts only its own local checkpoint path", () =>
   const values = Object.fromEntries(
     Object.entries(config.placeholders).map(([key, placeholder]) => [key, placeholder.default]),
   );
-  values.VR200_MODEL_PATH = "/models/DeepSeek-V4.1-Flash-1017";
   const command = renderCommand(cell, selection, values, "docker");
   for (const part of [
     "docker run --gpus all",
     "--network host",
     "nvcr.io/nvidia/sglang:26.11-py3",
-    '-v "/models/DeepSeek-V4.1-Flash-1017:/models/DeepSeek-V4.1-Flash-1017:ro"',
-    '--model-path "/models/DeepSeek-V4.1-Flash-1017"',
-    "--served-model-name deepseek-ai/DeepSeek-V4.1-Flash-1017",
-    "--tp-size 4",
+    "-v ~/.cache/huggingface:/root/.cache/huggingface",
+    "--model-path deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "--tp 4",
     "--ep-size 4",
   ]) assert.ok(command.includes(part), part);
-  assert.deepEqual(config.dockerMounts({ ...selection, hw: "gb300" }), []);
+  for (const mode of ["docker", "python"]) {
+    const rendered = renderCommand(cell, selection, values, mode);
+    assert.ok(rendered.includes("--model-path deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+    assert.ok(!rendered.includes("--context-length"));
+  }
 });
