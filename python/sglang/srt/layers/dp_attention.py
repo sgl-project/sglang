@@ -1559,6 +1559,13 @@ def attn_tp_all_gather(output_list: List[torch.Tensor], input: torch.Tensor):
     )
 
 
+def lm_head_vp_spans_replicas() -> bool:
+    """Whether a --lm-head-vp-size group holds ranks of more than one attention replica."""
+    parallel = get_parallel()
+    replica_size = parallel.attn_tp_size * parallel.attn_cp_size
+    return parallel.attn_dp_size > 1 and parallel.lm_head_vp_size > replica_size
+
+
 def require_mlp_tp_gather(*, moe_a2a_backend=None):
     """
     Check if the input of MLP is obtained by all-gather rather than all-reduce. This only happens when each MLP TP group contains multiple attention DP groups.
@@ -1616,11 +1623,8 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             # the trim saves. With uniform buckets the per-tier fan-in is exact.
             # Scoped to the opt-in gate so the default path is untouched.
             return True
-        from sglang.srt.distributed.parallel_state import lm_head_vp_spans_dp
-
-        if lm_head_vp_spans_dp():
-            # Cross-DP vocab-parallel LM head gathers hidden states across VP
-            # peers in fixed-size CUDA graphs and requires uniform DP buckets.
+        elif lm_head_vp_spans_replicas():
+            # The LM head's captured row exchange needs the same bucket on every replica.
             return True
         else:
             return (

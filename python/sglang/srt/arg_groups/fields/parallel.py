@@ -226,6 +226,13 @@ class Parallel(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    lm_head_vp_size: A[
+        int,
+        "Shard the LM head over contiguous groups of this many ranks (DeepSeek-V4 "
+        "only). Must divide the TP size and be a divisor or multiple of the "
+        "attention replica size (attention TP x CP); a group wider than one "
+        "replica gathers hidden states from the other replicas. 1 disables it.",
+    ] = 1
     enable_attn_tp_input_scattered: A[
         bool,
         Arg(
@@ -460,3 +467,4 @@ class Parallel(msgspec.Struct):
     attn_cp_group = Derived(doc="The attention context-parallel group.")
     shared_experts_tp_group = Derived(doc=("The shared-expert tensor-parallel group."))
     dcp_group = Derived(doc="The decode context-parallel group.")
+    lm_head_vp_group = Derived(doc="The vocab-parallel LM head group.")

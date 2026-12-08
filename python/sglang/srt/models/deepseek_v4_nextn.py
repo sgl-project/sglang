@@ -8,7 +8,6 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
-from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import prime_rope_cos_sin
 from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
@@ -39,6 +38,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    lm_head_vp_group,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -279,7 +279,7 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         vp_group = (
             None
             if self.pp_group.world_size == 1 and config.tie_word_embeddings
-            else get_lm_head_vp_group()
+            else lm_head_vp_group()
         )
         self.lm_head = ParallelLMHead(
             config.vocab_size,
@@ -291,16 +291,13 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
             ),
             tp_group=vp_group,
         )
-        self.logits_processor = LogitsProcessor(
-            config, lm_head_vp_enabled=vp_group is not None
-        )
+        self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
-        self.lm_head = target_lm_head
-        if self.logits_processor._is_lm_head_vp(target_lm_head):
-            self.logits_processor._sharded_verify_eligible = False
-            self.logits_processor.sharded_verify = False
+        # The draft's singleton PP group can pick a different head group than the target.
+        if lm_head_vp_group() is not None:
+            self.lm_head = target_lm_head
 
     @torch.no_grad()
     def forward(

@@ -250,6 +250,36 @@ def handle_shared_experts_tp(server_args: Any):
         )
 
 
+def handle_lm_head_vp(server_args: Any):
+    cfg = resolving_view(server_args)
+    size = cfg.lm_head_vp_size
+    if size == 1:
+        return
+    view = resolved_view(server_args)
+    replica_size = view.attn_cp_size * derive_attn_tp_size(
+        tp_size=cfg.tp_size,
+        attn_cp_size=view.attn_cp_size,
+        attn_dp_size=cfg.attn_dp_size,
+    )
+    if size < 1 or cfg.tp_size % size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must be a positive divisor of the TP size "
+            f"({cfg.tp_size})."
+        )
+    if replica_size % size != 0 and size % replica_size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must divide or be a multiple of the "
+            f"attention replica size ({replica_size}, attention TP x CP)."
+        )
+    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+        raise ValueError(
+            "--lm-head-vp-size requires a DeepSeek-V4 model configuration."
+        )
+    model_arch = model_config_of(server_args).hf_config.architectures[0]
+    if model_arch != "DeepseekV4ForCausalLM":
+        raise ValueError("--lm-head-vp-size is only supported for DeepSeek-V4.")
+
+
 _KDA_DWDP_LOAD_FORMATS_REFUSED = (
     "sharded_state",
     "presharded",

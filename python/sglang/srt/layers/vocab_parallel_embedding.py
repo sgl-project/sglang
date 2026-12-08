@@ -74,6 +74,12 @@ def vocab_range_from_global_vocab_size(
     )
 
 
+def lm_head_vp_group() -> Optional["GroupCoordinator"]:
+    """The group --lm-head-vp-size shards the LM head over, or None when it is 1."""
+    parallel = get_parallel()
+    return parallel.lm_head_vp_group if parallel.lm_head_vp_size > 1 else None
+
+
 @dataclass
 class VocabParallelEmbeddingShardIndices:
     """Indices for a shard of a vocab parallel embedding."""
@@ -250,6 +256,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         self.use_attn_tp_group = use_attn_tp_group
         self._explicit_tp_group = tp_group is not None
         if tp_group is not None:
+            assert enable_tp and not use_attn_tp_group
             self.tp_group = tp_group
             tp_rank = tp_group.rank_in_group
             self.tp_size = tp_group.world_size

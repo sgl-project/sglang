@@ -191,6 +191,75 @@ def test_shared_tp_spans_pcp_without_crossing_dp_or_pp(tp, cp, dp, pp, shared):
             parallel_state.destroy_model_parallel()
 
 
+@pytest.mark.parametrize(
+    "tp,dp,pp,vp,alias",
+    [(8, 2, 1, 8, "tp"), (8, 2, 1, 4, "attn_tp"), (16, 4, 2, 8, None)],
+)
+def test_lm_head_vp_groups_alias_or_stay_inside_a_pp_stage(tp, dp, pp, vp, alias):
+    from contextlib import ExitStack
+
+    created = {}
+
+    def coordinator(*, group_ranks, group_name, **kwargs):
+        created[group_name] = group_ranks
+        group = Mock()
+        group.world_size = len(group_ranks[0])
+        group.rank_in_group = 0
+        return group
+
+    with ExitStack() as stack:
+        for name in (
+            "_WORLD",
+            "_TP",
+            "_ATTN_CP",
+            "_ATTN_TP",
+            "_PP",
+            "_MOE_EP",
+            "_MOE_TP",
+            "_MOE_DP",
+            "_SHARED_EXPERTS_TP",
+            "_DCP",
+            "_LM_HEAD_VP",
+        ):
+            stack.enter_context(patch.object(parallel_state, name, None))
+        stack.enter_context(
+            patch("torch.distributed.is_initialized", return_value=True)
+        )
+        stack.enter_context(
+            patch("torch.distributed.get_world_size", return_value=tp * pp)
+        )
+        stack.enter_context(patch("torch.distributed.get_rank", return_value=0))
+        stack.enter_context(patch("torch.distributed.get_backend", return_value="nccl"))
+        stack.enter_context(
+            patch.object(parallel_state, "GroupCoordinator", side_effect=coordinator)
+        )
+        stack.enter_context(
+            patch.object(
+                parallel_state, "get_world_group", return_value=Mock(local_rank=0)
+            )
+        )
+        publish_build_topology(
+            tp_size=tp,
+            pp_size=pp,
+            attn_dp_size=dp,
+            lm_head_vp_size=vp,
+        )
+        try:
+            parallel_state.initialize_model_parallel()
+            if alias == "tp":
+                assert parallel_state._LM_HEAD_VP is parallel_state._TP
+            elif alias == "attn_tp":
+                assert parallel_state._LM_HEAD_VP is parallel_state._ATTN_TP
+            else:
+                groups = created["lm_head_vp"]
+                assert groups == [
+                    list(range(start, start + vp)) for start in range(0, tp * pp, vp)
+                ]
+                assert all(len({r // tp for r in ranks}) == 1 for ranks in groups)
+        finally:
+            parallel_state.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("custom_allreduce_enabled", [False, True])
 def test_parallel_group_construction_tp8_attn_cp2(custom_allreduce_enabled):
     """
