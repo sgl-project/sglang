@@ -29,6 +29,7 @@ from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
     LightDecoder,
     maybe_load_light_decoder,
     requested_light_decoder,
+    requested_vae_decoder,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
@@ -511,14 +512,15 @@ class DecodingStage(PipelineStage):
     def _requested_light_decoder(
         self, batch: Req, server_args: ServerArgs
     ) -> LightDecoder | None:
-        # a no-op once loaded; covers a VAE that is still lazily unloaded
-        maybe_load_light_decoder(server_args, self.component_name)
-        light = requested_light_decoder(batch, server_args, self.component_name)
-        if light is not None and not self.supports_light_decoder:
+        if requested_vae_decoder(batch, server_args) != "light":
+            return None
+        if not self.supports_light_decoder:
             raise ValueError(
                 f'{type(self).__name__} does not support vae_decoder="light"'
             )
-        return light
+        # a no-op once loaded; covers a VAE that is still lazily unloaded
+        maybe_load_light_decoder(server_args, self.component_name)
+        return requested_light_decoder(batch, server_args, self.component_name)
 
     @torch.no_grad()
     def _decode_light(self, batch: Req, server_args: ServerArgs, light: LightDecoder):
