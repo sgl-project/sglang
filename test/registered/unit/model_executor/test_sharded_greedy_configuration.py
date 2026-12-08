@@ -130,6 +130,7 @@ def test_active_deferral_refuses_late_observer_registration(monkeypatch, kind):
         "forward_observer",
         "sampling_observer",
         "model_capability",
+        "capable_child_in_wrapper",
         "custom_sampler",
         "greedy_contract",
         "watermark",
@@ -149,6 +150,14 @@ def test_startup_veto_preserves_full_vocabulary_before_consumers(monkeypatch, ve
     if veto in ("forward_observer", "sampling_observer"):
         observer = Mock(is_active=Mock(return_value=False))
         setattr(runner, veto, observer)
+    elif veto == "capable_child_in_wrapper":
+
+        class Wrapper(torch.nn.Module):
+            pass
+
+        wrapper = Wrapper()
+        wrapper.child = runner.model
+        runner.model = wrapper
     elif veto == "custom_sampler":
 
         class CustomSampler(Sampler):
