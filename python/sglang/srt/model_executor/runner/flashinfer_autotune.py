@@ -281,12 +281,14 @@ def uses_flashinfer_managed_autotune_cache() -> bool:
 
 
 def _managed_cache_covers_multi_rank() -> bool:
-    """Fixed TP / EP on one node, with or without DP replicas or DP attention. Pipeline
-    stages, more than one node and elastic EP keep the per-rank JSON cache."""
+    """Fixed TP / EP on one node or several, with or without DP replicas or DP
+    attention. Pipeline stages and elastic EP keep the per-rank JSON cache.
+
+    Across nodes each rank still keeps its own store, named by its global rank, and
+    no rank reads another's, so a node-local ``SGLANG_CACHE_DIR`` works."""
     parallel = get_parallel()
     return (
-        parallel.nnodes == 1
-        and parallel.pp_size == 1
+        parallel.pp_size == 1
         and not parallel.max_ep_size
         and not parallel.ep_join_rank_offset
         and get_exec().moe.elastic_ep_backend is None
