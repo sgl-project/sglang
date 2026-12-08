@@ -420,6 +420,29 @@ def get_token_ids_logprobs_chunk(
     Returns:
         int: Number of remaining tokens to process in next chunk
     """
+
+    def gather_rows(start: int, end: int, ids: List[int]):
+        rows = gather_token_id_logprobs(logprobs, ids, start, end, log_normalizer)
+        return async_d2h(rows) if copy_to_pinned_cpu else rows.tolist()
+
+    # A flat token_ids_logprob is broadcast to every request in a batch.
+    # Gather and copy once, then slice on the host. Bound the shared result
+    # to 1 MiB of fp32 values so large candidate sets keep per-request memory use.
+    shared_rows = None
+    if len(token_ids_logprobs) > 1 and logprobs.shape[0] > 1:
+        # Zero-row requests need placeholders but supply no gather indices.
+        active_ids = [
+            ids for ids, length in zip(token_ids_logprobs, pruned_lens) if length
+        ]
+        first = active_ids[0] if len(active_ids) > 1 else None
+        if (
+            isinstance(first, list)
+            and first
+            and logprobs.shape[0] * len(first) <= 256 * 1024
+            and all(ids == first for ids in active_ids[1:])
+        ):
+            shared_rows = gather_rows(0, logprobs.shape[0], first)
+
     # Empty chunks still walk the slice to emit placeholder entries.
     pt = 0
     next_split_pruned_len = 0
@@ -462,13 +485,13 @@ def get_token_ids_logprobs_chunk(
                     val.extend(span.tolist())
                 idx.extend(wanted)
         elif token_ids is not None and available_len > 0:
-            rows = gather_token_id_logprobs(
-                logprobs, token_ids, pt, pt + available_len, log_normalizer
+            end = pt + available_len
+            rows = (
+                shared_rows[pt:end]
+                if shared_rows is not None
+                else gather_rows(pt, end, token_ids)
             )
-            if copy_to_pinned_cpu:
-                val.append(async_d2h(rows))
-            else:
-                val.extend(rows.tolist())
+            val = [rows] if copy_to_pinned_cpu else rows
             idx.extend([token_ids] * available_len)
 
         # Split-sequence continuations extend; everyone else owns a fresh
