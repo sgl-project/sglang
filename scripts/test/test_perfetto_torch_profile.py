@@ -6,10 +6,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-
 
 class TestPerfettoTorchProfile(unittest.TestCase):
     def test_merges_plain_and_gzipped_profiles(self):
@@ -48,9 +44,7 @@ class TestPerfettoTorchProfile(unittest.TestCase):
             "tid": 0,
         }
         torch_profile = {"baseTimeNanoseconds": 10000, "traceEvents": [torch_event]}
-        script = (
-            Path(__file__).resolve().parents[4] / "scripts/convert_otel_2_perfetto.py"
-        )
+        script = Path(__file__).resolve().parents[1] / "convert_otel_2_perfetto.py"
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
