@@ -86,8 +86,10 @@ class DSAIndexerPoolHost(HostKVCache):
         device: str = "cpu",
         allocator_type: str = "default",
         is_dummy: bool = False,
+        io_backend: str = "kernel",
     ):
         buffers = buffer_info.buffers
+        self.io_backend = io_backend
         if buffers:
             buffer_info.validate()
         if len(layer_mapping) != len(buffers) or set(layer_mapping.values()) != set(
@@ -206,9 +208,14 @@ class DSAIndexerPoolHost(HostKVCache):
             page_stride_bytes=self.indexer_page_stride_size
             * self.indexer_dtype.itemsize,
         )
-        self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
-            page_size=self._jit_rows.page_size,
-            element_size=self._jit_rows.row_bytes,
+        # Direct IO never calls the JIT kernels, so do not build them.
+        self.can_use_jit = (
+            self.io_backend == "kernel"
+            and (_is_cuda or _is_hip)
+            and can_use_hicache_jit_kernel(
+                page_size=self._jit_rows.page_size,
+                element_size=self._jit_rows.row_bytes,
+            )
         )
         self._init_write_back_staging_buffers()
         self.lock = threading.RLock()
