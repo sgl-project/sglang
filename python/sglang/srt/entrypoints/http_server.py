@@ -156,9 +156,10 @@ from sglang.srt.entrypoints.uvicorn_worker_spawn import (
 from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.managers.cancellation_retirement import CancellationReceiptCapacityError
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
-    AbortReq,
+    AbortRequestHttpInput,
     AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
     CheckWeightsReqInput,
@@ -1768,13 +1769,38 @@ async def configure_logging(
 
 
 @app.post("/abort_request")
-async def abort_request(obj: Annotated[AbortReq, Body()], request: Request):
+async def abort_request(
+    obj: Annotated[AbortRequestHttpInput, Body()], request: Request
+):
     """Abort a request."""
     try:
+        if obj.wait_for_retirement:
+            if obj.abort_all:
+                raise ValueError(
+                    "Retirement receipts require one exact rid, not abort_all"
+                )
+            result = await _global_state.tokenizer_manager.abort_request_and_wait(
+                rid=obj.rid,
+                cancellation_id=obj.cancellation_id,
+                timeout_seconds=obj.timeout_seconds,
+            )
+            status_code = {
+                "retired": 200,
+                "pending": 202,
+                "unknown": 409,
+                "unsupported": 422,
+            }[result["status"]]
+            if result["status"] == "unknown" and result["reason"] == "receipt_capacity":
+                status_code = HTTPStatus.TOO_MANY_REQUESTS
+            return ORJSONResponse(result, status_code=status_code)
         _global_state.tokenizer_manager.abort_request(
             rid=obj.rid, abort_all=obj.abort_all
         )
         return Response(status_code=200)
+    except CancellationReceiptCapacityError as e:
+        return ORJSONResponse(
+            {"error": {"message": str(e)}}, status_code=HTTPStatus.TOO_MANY_REQUESTS
+        )
     except Exception as e:
         return _create_error_response(e)
 
