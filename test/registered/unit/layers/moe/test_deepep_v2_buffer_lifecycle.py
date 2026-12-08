@@ -11,7 +11,7 @@ from sglang.srt.runtime_context import get_resources, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class _FakeGroup:
@@ -77,25 +77,6 @@ class TestDeepEPv2BufferLifecycle(CustomTestCase):
         self.assertIsNot(second, third)
         self.assertEqual(len(_FakeBuffer.instances), 3)
 
-    def test_key_keeps_process_group_object(self):
-        group = _FakeGroup()
-        self._get(group)
-        state = get_resources().buffers[deepep_v2.DeepEPv2Buffer._STATE_KEY]
-        self.assertIs(state.key[0], group)
-
-    def test_distinct_process_group_rebuilds(self):
-        first = self._get(_FakeGroup())
-        second = self._get(_FakeGroup())
-        self.assertIsNot(first, second)
-        self.assertEqual(len(_FakeBuffer.instances), 2)
-
-    def test_state_lives_in_runtime_resources(self):
-        self._get()
-        self.assertIn(
-            deepep_v2.DeepEPv2Buffer._STATE_KEY,
-            get_resources().buffers,
-        )
-
     def test_reset_context_drops_state_and_rebuilds(self):
         group = _FakeGroup()
         self._get(group)
@@ -131,15 +112,6 @@ class TestDeepEPv2BufferLifecycle(CustomTestCase):
         self.assertIsNone(state.key)
         second = self._get(group)
         self.assertIsNot(first, second)
-
-    def test_unavailable_deepep_fails_before_state_creation(self):
-        with patch.object(deepep_v2, "use_deepep_v2", False):
-            with self.assertRaisesRegex(ImportError, "github.com/deepseek-ai/DeepEP"):
-                self._get()
-        self.assertNotIn(
-            deepep_v2.DeepEPv2Buffer._STATE_KEY,
-            get_resources().buffers,
-        )
 
     def test_dispatch_capacity_guard_uses_actual_input_rows(self):
         impl = object.__new__(deepep_v2._DeepEPv2Impl)

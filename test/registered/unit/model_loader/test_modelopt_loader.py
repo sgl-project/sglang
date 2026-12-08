@@ -17,8 +17,12 @@ import torch.nn as nn
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.load_config import LoadConfig
-from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.configs.model_config import ModelConfig, ModelImpl
+from sglang.srt.layers.linear import (
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    ReplicatedLinear,
+)
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.fp8 import (
@@ -33,9 +37,14 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptMixedPrecisionConfig,
     ModelOptNvFp4A16LinearMethod,
 )
+from sglang.srt.layers.quantization.nvfp4_online import (
+    ModelOptNvFp4OnlineFusedMoEMethod,
+)
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     ModelOptModelLoader,
+    built_quant_config,
     get_model_loader,
 )
 from sglang.srt.model_loader.weight_utils import (
@@ -45,7 +54,6 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.models.minimax_m3 import MiniMaxM3SparseForCausalLM
 from sglang.srt.models.muse_glimmer import MuseGlimmerForConditionalGeneration
 from sglang.srt.models.nano_nemotron_vl import NemotronH_Omni_Reasoning_V3
-from sglang.srt.models.utils import WeightsMapper
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -391,6 +399,69 @@ class TestModelOptFp4LoaderSelection(CustomTestCase):
 
 
 class TestModelOptMixedPrecisionConfig(CustomTestCase):
+    def test_decision_fused_projections_keep_checkpoint_quantization(self):
+        """Split checkpoint layers must not create BF16 fused runtime weights."""
+        layers = {}
+        for index, (qkv, mlp) in enumerate((("FP8", "NVFP4"), ("NVFP4", "FP8"))):
+            for area, projections, algorithm in (
+                ("self_attn", ("q_proj", "k_proj", "v_proj"), qkv),
+                ("mlp", ("gate_proj", "up_proj"), mlp),
+            ):
+                for projection in projections:
+                    layers[f"encoder.layers.{index}.{area}.{projection}"] = {
+                        "quant_algo": algorithm,
+                        "group_size": 16,
+                    }
+        config = SimpleNamespace(
+            hf_config=PretrainedConfig(
+                architectures=["NemotronForDecision"],
+                quantization_config={
+                    "quant_method": "modelopt_mixed",
+                    "quant_algo": "MIXED_PRECISION",
+                    "kv_cache_quant_algo": None,
+                    "quantized_layers": layers,
+                    "ignore": ["diffusion_head", "encoder.embed_tokens"],
+                },
+            ),
+            quantization="modelopt_mixed",
+            model_impl=ModelImpl.SGLANG,
+            dtype=torch.bfloat16,
+            is_draft_model=False,
+        )
+        quant_config = built_quant_config(config, LoadConfig())
+        for index, (qkv_dtype, mlp_dtype) in enumerate(
+            ((torch.float8_e4m3fn, torch.uint8), (torch.uint8, torch.float8_e4m3fn))
+        ):
+            with self.subTest(layer=index):
+                qkv = QKVParallelLinear(
+                    hidden_size=16,
+                    head_size=8,
+                    total_num_heads=2,
+                    total_num_kv_heads=2,
+                    bias=False,
+                    parallel_group="replicated",
+                    quant_config=quant_config,
+                    params_dtype=torch.bfloat16,
+                    prefix=f"model.layers.{index}.self_attn.qkv_proj",
+                )
+                mlp = MergedColumnParallelLinear(
+                    input_size=16,
+                    output_sizes=[16, 16],
+                    bias=False,
+                    parallel_group="replicated",
+                    quant_config=quant_config,
+                    params_dtype=torch.bfloat16,
+                    prefix=f"model.layers.{index}.mlp.gate_up_proj",
+                )
+                self.assertEqual(qkv.weight.dtype, qkv_dtype)
+                self.assertEqual(mlp.weight.dtype, mlp_dtype)
+                self.assertEqual(
+                    qkv.weight.shape, (48, 8 if qkv_dtype == torch.uint8 else 16)
+                )
+                self.assertEqual(
+                    mlp.weight.shape, (32, 8 if mlp_dtype == torch.uint8 else 16)
+                )
+
     def test_nemotron_h_omni_resolves_fused_qkv_from_split_layers(self):
         quant_config = ModelOptMixedPrecisionConfig.from_config(
             {
@@ -435,6 +506,34 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
         self.assertEqual(method.quant_config.weight_block_size, [128, 128])
         self.assertTrue(method.quant_config.is_checkpoint_fp8_serialized)
         self.assertEqual(method.quant_config.activation_scheme, "dynamic")
+
+    def test_mxfp8_layers_convert_to_block_fp8_off_blackwell(self):
+        config = {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.layers.0.mlp.down_proj": {"quant_algo": "MXFP8"}
+            },
+            "packed_modules_mapping": {},
+        }
+        mq = "sglang.srt.layers.quantization.modelopt_quant"
+        for blackwell in (False, True):
+            with (
+                self.subTest(blackwell=blackwell),
+                patch(f"{mq}.is_cuda", return_value=True),
+                patch(
+                    f"{mq}.get_platform",
+                    return_value=SimpleNamespace(is_blackwell=blackwell),
+                ),
+            ):
+                quant_config = ModelOptMixedPrecisionConfig.from_config(config)
+                linear = ReplicatedLinear.__new__(ReplicatedLinear)
+                method = quant_config.get_quant_method(
+                    linear, "model.layers.0.mlp.down_proj"
+                )
+                self.assertIsInstance(method, Fp8LinearMethod)
+                self.assertEqual(method.convert_mxfp8_to_block, not blackwell)
+                # The MoE methods keep the unconverted MXFP8 config.
+                self.assertIsNone(quant_config.mxfp8_config.convert_mxfp8_to_block_fp8)
 
     def _block_fp8_moe_method(self, algo, group_size=128):
         quant_config = ModelOptMixedPrecisionConfig.from_config(
@@ -484,6 +583,71 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
                     "packed_modules_mapping": {},
                 }
             )
+
+    def _draft_mixed_quant_config(self, *, is_explicit, draft_quantization):
+        model_config = SimpleNamespace(
+            quantization="modelopt_mixed",
+            hf_config=PretrainedConfig(
+                quantization_config={
+                    "quant_method": "modelopt_mixed",
+                    "quant_algo": "MIXED_PRECISION",
+                    "kv_cache_quant_algo": None,
+                    "exclude_modules": [],
+                    "quantized_layers": {
+                        "model.language_model.layers.0.mlp.experts": {
+                            "quant_algo": "NVFP4",
+                            "group_size": 16,
+                        },
+                        "mtp.layers.0.mlp.experts": {
+                            "quant_algo": "FP8_BLOCK_SCALES",
+                            "group_size": 128,
+                        },
+                    },
+                }
+            ),
+            model_path="target-model",
+            revision=None,
+            is_draft_model=True,
+            is_draft_quantization_explicit=is_explicit,
+        )
+        spec = SimpleNamespace(speculative_draft_model_quantization=draft_quantization)
+        with patch("sglang.srt.model_loader.weight_utils.get_spec", return_value=spec):
+            return get_quant_config(model_config, LoadConfig(), {})
+
+    def test_explicit_modelopt_fp4_draft_converts_block_fp8_experts(self):
+        quant_config = self._draft_mixed_quant_config(
+            is_explicit=True, draft_quantization="modelopt_fp4"
+        )
+        online_config = quant_config.block_fp8_moe_online_config
+        self.assertEqual(online_config.get_name(), "modelopt_fp4")
+        self.assertTrue(online_config.is_checkpoint_fp8_serialized)
+        self.assertEqual(online_config.weight_block_size, [128, 128])
+        self.assertFalse(online_config.use_per_token_activation)
+
+        # Type dispatch only; the NVFP4 MoE method needs a Blackwell runtime.
+        layer = FusedMoE.__new__(FusedMoE)
+        with patch.object(
+            ModelOptNvFp4OnlineFusedMoEMethod, "__init__", return_value=None
+        ):
+            method = quant_config.get_quant_method(layer, "mtp.layers.0.mlp.experts")
+        self.assertIsInstance(method, ModelOptNvFp4OnlineFusedMoEMethod)
+
+    def test_other_draft_requests_keep_native_block_fp8_experts(self):
+        cases = (
+            ("inherited target quantization", False, "modelopt_fp4"),
+            ("explicit other quantization", True, "fp8"),
+        )
+        for name, is_explicit, draft_quantization in cases:
+            with self.subTest(name=name):
+                quant_config = self._draft_mixed_quant_config(
+                    is_explicit=is_explicit, draft_quantization=draft_quantization
+                )
+                self.assertIsNone(quant_config.block_fp8_moe_online_config)
+                layer = FusedMoE.__new__(FusedMoE)
+                method = quant_config.get_quant_method(
+                    layer, "mtp.layers.0.mlp.experts"
+                )
+                self.assertIsInstance(method, Fp8MoEMethod)
 
     def test_incomplete_inline_config_falls_back_to_hf_quant_config_file(self):
         packed_modules_mapping = {

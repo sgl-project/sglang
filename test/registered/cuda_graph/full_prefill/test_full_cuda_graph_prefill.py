@@ -15,6 +15,7 @@ implement it; the FA4 case is restricted to Blackwell.
 
 import re
 import unittest
+from types import SimpleNamespace
 
 import requests
 
@@ -27,7 +28,6 @@ from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    SimpleNamespace,
     popen_launch_server,
 )
 
@@ -132,7 +132,13 @@ class TestFullCudaGraphPrefillWithEagle3(Eagle3Base):
             "The capital of France is Paris. Write a concise paragraph about "
             "its history, architecture, food, and culture."
         )
-        input_ids = self.tokenizer.encode(prompt)[:16]
+        tokenized = requests.post(
+            self.base_url + "/tokenize",
+            json={"model": self.model, "prompt": prompt, "add_special_tokens": True},
+            timeout=30,
+        )
+        tokenized.raise_for_status()
+        input_ids = tokenized.json()["tokens"][:16]
         self.assertEqual(len(input_ids), 16)
         graph_count = _prefill_graph_count(self.base_url)
 

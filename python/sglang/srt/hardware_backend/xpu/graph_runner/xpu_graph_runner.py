@@ -15,10 +15,16 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
+    patch_sgl_kernel_scratchpad_buffers,
+    register_graph_scratchpad_owner,
+    unregister_graph_scratchpad_owner,
+)
 from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import register_xpu_device_properties_for_dynamo
@@ -26,6 +32,7 @@ from sglang.srt.utils import register_xpu_device_properties_for_dynamo
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
+logger = logging.getLogger(__name__)
 
 _fake_ops_registered = False
 
@@ -78,8 +85,7 @@ def register_fake_ops():
         # the caller does not request the logsumexp.
         return None
 
-    @torch.library.register_fake("sgl_kernel::flash_mla_decode")
-    def _(
+    def flash_mla_decode_fake(
         out,
         q_nope,
         q_pe,
@@ -91,6 +97,11 @@ def register_fake_ops():
         num_kv_splits,
     ):
         return
+
+    if "sgl_kernel::flash_mla_decode" in torch._C._dispatch_get_all_op_names():
+        torch.library.register_fake("sgl_kernel::flash_mla_decode")(
+            flash_mla_decode_fake
+        )
 
 
 class XPUGraphRunner(DecodeCudaGraphRunner):
@@ -121,6 +132,8 @@ class XPUGraphRunner(DecodeCudaGraphRunner):
         register_fake_ops()
         self._apply_xpu_compile_config()
         register_xpu_device_properties_for_dynamo()
+        patch_sgl_kernel_scratchpad_buffers()
+        register_graph_scratchpad_owner(self)
         super().__init__(model_runner)
 
         assert not self.enable_two_batch_overlap, (
@@ -136,3 +149,10 @@ class XPUGraphRunner(DecodeCudaGraphRunner):
         assert not self.require_gathered_buffer, (
             "XPUGraphRunner does not support gathered buffer yet."
         )
+
+    def cleanup(self) -> None:
+        try:
+            if hasattr(super(), "cleanup"):
+                super().cleanup()
+        finally:
+            unregister_graph_scratchpad_owner(self)
