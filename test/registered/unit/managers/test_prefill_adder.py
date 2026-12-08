@@ -1645,9 +1645,8 @@ class TestPrefillAdder(CustomTestCase):
         return adder, req
 
     def _build_window_bound_admission(self, *, interval, window_rows):
-        """A shared pool limited only by one window sub-pool of ``window_rows``
-        rows: page 64, window 127, prefix sharing, decode retiring every
-        ``interval`` rows with one row allocated ahead."""
+        """A shared pool bounded only by a ``window_rows``-row window sub-pool
+        (page 64, window 127, prefix sharing)."""
         allocator = self.create_token_allocator()
         allocator.pools_share_memory = True
         allocator.mamba_allocator = None
@@ -1678,17 +1677,14 @@ class TestPrefillAdder(CustomTestCase):
         )
 
     def _req_after_cached_prefix(self, rid):
-        # 36 prompt tokens left after a 4224-token cached prefix: an
-        # unaligned tail the extend charge rounds up to a page.
+        # A 36-token tail after a 4224-token cached prefix, not page aligned.
         req = self._create_delayer_req(4260, rid=rid, max_new_tokens=1024)
         req.prefix_len = 4224
         req.kv.cache_protected_len = 4224
         return req
 
     def test_reservation_prices_the_window_as_admission(self):
-        """REGRESSION: an unaligned tail after a cached prefix commits the
-        window rows admission priced it at, not those of a page-ceiled tail,
-        which would invent a prompt page the tree keeps locked."""
+        """An unaligned tail commits the window rows admission priced."""
         for interval, expected in ((128, 256), (256, 384)):
             with self.subTest(interval=interval):
                 adder = self._build_window_bound_admission(
@@ -1709,8 +1705,7 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(budget.window_offsets["swa"], admitted)
 
     def test_a_request_that_fits_at_its_admission_price_is_admitted(self):
-        """REGRESSION: room for two requests at their admission price admits
-        both."""
+        """Room for two requests at their admission price admits both."""
         adder = self._build_window_bound_admission(interval=128, window_rows=2 * 256)
         reqs = [self._req_after_cached_prefix(rid) for rid in ("a", "b")]
 
