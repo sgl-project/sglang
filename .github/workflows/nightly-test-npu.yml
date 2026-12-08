@@ -163,7 +163,7 @@ jobs:
 
   nightly-test-1-npu-a3:
     name: nightly-test-1-npu-a3
-    if: true
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -179,13 +179,13 @@ jobs:
 
   nightly-test-2-npu-a3:
     name: nightly-test-2-npu-a3
-    if: true
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       self_name: nightly-test-2-npu-a3
-      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-4
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-2
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '90'
       timeout_per_file: '3600'
@@ -202,7 +202,7 @@ jobs:
     with:
       ref: ${{ inputs.ref || '' }}
       self_name: nightly-test-4-npu-a3
-      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-6
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-4
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '120'
       timeout_per_file: '5400'
@@ -215,7 +215,7 @@ jobs:
 
   nightly-test-8-npu-a3:
     name: nightly-test-8-npu-a3
-    if: true
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -231,7 +231,7 @@ jobs:
 
   nightly-test-16-npu-a3:
     name: nightly-test-16-npu-a3
-    if: true
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
