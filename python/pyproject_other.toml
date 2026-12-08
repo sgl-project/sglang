@@ -51,7 +51,7 @@ runtime_base = [
   "partial_json_parser",
   # The Rust image pipeline (dynamo-multimodal) reproduces Pillow 12.x bicubic.
   "pillow<13",
-  "prometheus-client>=0.20.0",
+  "prometheus-client>=0.25.0",
   "protobuf>=6.33.5",
   "psutil",
   "py-spy",
