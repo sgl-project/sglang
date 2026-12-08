@@ -7,7 +7,10 @@ import torch
 from torch import nn
 
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
-from sglang.srt.layers.quantization.minimax_m3_nvfp4 import _set_mega_moe_alphas
+from sglang.srt.layers.quantization.minimax_m3_nvfp4 import (
+    _set_mega_moe_alphas,
+    _set_trtllm_swiglu_params,
+)
 from sglang.srt.models.minimax_m3 import MiniMaxM3MoE, collect_routed_experts_weights
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -72,6 +75,65 @@ class TestMegaMoeAlphasMoveWithExperts(CustomTestCase):
         before = experts.mega_l2_act_scales.data.clone()
         experts.w2_input_global_scale.data.fill_(1.0)
         torch.testing.assert_close(experts.mega_l2_act_scales.data, before)
+
+
+def _trtllm_experts(activation="swigluoai", clamp=7.0):
+    experts = _experts()
+    experts.register_parameter(
+        "g1_alphas",
+        nn.Parameter(torch.rand(NUM_LOCAL) + 0.5, requires_grad=False),
+    )
+    experts.moe_runner_config = SimpleNamespace(
+        gemm1_alpha=1.702, gemm1_beta=1.0, gemm1_clamp_limit=clamp, swiglu_limit=None
+    )
+    experts._minimax_activation = activation
+    return experts
+
+
+class TestTrtllmSwigluParamsMoveWithExperts(CustomTestCase):
+    def test_clamp_and_beta_are_per_expert_parameters(self):
+        experts = _trtllm_experts()
+        _set_trtllm_swiglu_params(experts)
+        params = dict(experts.named_parameters())
+        g1 = experts.g1_alphas.data
+        expected = {
+            "gemm1_clamp_limit": 7.0 / g1,
+            "gemm1_beta": 1.0 / g1,
+            "gemm1_alpha": torch.full_like(g1, 1.702),
+        }
+        for name, value in expected.items():
+            self.assertIn(name, params)
+            self.assertTrue(
+                filter_moe_weight_param_global_expert(name, params[name], NUM_LOCAL)
+            )
+            torch.testing.assert_close(params[name].data, value)
+
+    def test_eplb_moves_clamp_and_beta_with_g1(self):
+        experts = _trtllm_experts()
+        _set_trtllm_swiglu_params(experts)
+        # A rebalance permutes every tensor it is handed, in place.
+        perm = torch.tensor([2, 0, 3, 1])
+        for weight in _moe(experts).get_moe_weights():
+            weight.copy_(weight[perm].clone())
+        g1 = experts.g1_alphas.data
+        torch.testing.assert_close(experts.gemm1_clamp_limit.data, 7.0 / g1)
+        torch.testing.assert_close(experts.gemm1_beta.data, 1.0 / g1)
+
+    def test_plain_swiglu_without_a_clamp_registers_nothing(self):
+        experts = _trtllm_experts(activation="swiglu", clamp=None)
+        _set_trtllm_swiglu_params(experts)
+        for name in ("gemm1_clamp_limit", "gemm1_alpha", "gemm1_beta"):
+            self.assertIsNone(getattr(experts, name))
+            self.assertNotIn(name, dict(experts.named_parameters()))
+
+    def test_reprocessing_keeps_parameter_identity(self):
+        experts = _trtllm_experts()
+        _set_trtllm_swiglu_params(experts)
+        clamp = experts.gemm1_clamp_limit
+        experts.g1_alphas.data.mul_(2.0)
+        _set_trtllm_swiglu_params(experts)
+        self.assertIs(experts.gemm1_clamp_limit, clamp)
+        torch.testing.assert_close(clamp.data, 7.0 / experts.g1_alphas.data)
 
 
 class TestRoutedExpertsWeights(CustomTestCase):

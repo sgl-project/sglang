@@ -15,6 +15,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.utils import is_layer_skipped
+from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_hip
 
@@ -260,17 +261,7 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         layer.w2_input_global_scale.data.fill_(1.0)
         super().process_weights_after_loading(layer)
 
-        # TRT-LLM applies the SwiGLU clamp and beta before the g1 dequant scale.
-        cfg = layer.moe_runner_config
-        g1 = layer.g1_alphas.data
-        clamp = cfg.gemm1_clamp_limit or cfg.swiglu_limit
-        layer.gemm1_clamp_limit = (
-            None if clamp is None else (clamp / g1).to(torch.float32)
-        )
-        layer.gemm1_alpha = layer.gemm1_beta = None
-        if layer._minimax_activation == "swigluoai":
-            layer.gemm1_alpha = torch.full_like(g1, cfg.gemm1_alpha)
-            layer.gemm1_beta = (cfg.gemm1_beta / g1).to(torch.float32)
+        _set_trtllm_swiglu_params(layer)
         if self.use_mega_moe_prefill:
             _alias_mega_moe_to_trtllm_weights(layer)
 
@@ -356,6 +347,28 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
                 )
             return self.runner.run(dispatch_output, quant_info)
         raise RuntimeError("M3.1 NVFP4 experts must execute through the MegaMoE path")
+
+
+def _set_trtllm_swiglu_params(layer: torch.nn.Module) -> None:
+    # TRT-LLM applies the SwiGLU clamp and beta before the g1 dequant scale, so
+    # both are per-expert values derived from g1. Parameters, so EPLB moves each
+    # expert's values with its weights.
+    cfg = layer.moe_runner_config
+    g1 = layer.g1_alphas.data
+    clamp = cfg.gemm1_clamp_limit or cfg.swiglu_limit
+    values = {
+        "gemm1_clamp_limit": None if clamp is None else (clamp / g1).float(),
+        "gemm1_alpha": None,
+        "gemm1_beta": None,
+    }
+    if layer._minimax_activation == "swigluoai":
+        values["gemm1_alpha"] = torch.full_like(g1, cfg.gemm1_alpha)
+        values["gemm1_beta"] = (cfg.gemm1_beta / g1).float()
+    for name, value in values.items():
+        if value is None:
+            setattr(layer, name, None)
+        else:
+            copy_or_rebind_param(layer, name, value)
 
 
 def _set_mega_moe_alphas(layer: torch.nn.Module) -> None:
