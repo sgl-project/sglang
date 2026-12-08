@@ -18,8 +18,8 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
     Native MLA/DSA pools can use MLAHostDedupBroadcaster directly. This adapter
     covers multiple physical pools and sparse layers (e.g. DSV4). The caller
     must provide the same pools and logical page order on all ranks; only
-    physical slots may differ. Call on the forward stream after source KV is
-    loaded. Read completion, failure coordination and scheduling stay outside.
+    physical slots may differ. The caller orders source writes before the
+    broadcast and consumption after it.
     """
 
     @classmethod
@@ -75,8 +75,18 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
         prepared = {}
         for name, indices in indices_by_pool.items():
             pool = self.pools[name]
-            rows = torch.tensor(pool.prepare_locations(indices), dtype=torch.int64)
-            rows = (rows[:, None] + torch.arange(pool._row_span)).flatten()
+            # The allocator has already supplied page-aligned slots. Form
+            # their rows on-device so a host read cannot drain the load stream.
+            if indices.is_cuda:
+                indices.record_stream(load_stream)
+            starts = indices.flatten()[:: pool.page_size].to(
+                device=self.device, dtype=torch.int64, non_blocking=True
+            )
+            if pool._row_span == 1:
+                rows = starts // pool.page_size
+            else:
+                offsets = torch.arange(pool._row_span, device=starts.device)
+                rows = (starts[:, None] + offsets).flatten()
             prepared[name] = super().prepare_broadcast(rows, load_stream)
         return prepared
 
