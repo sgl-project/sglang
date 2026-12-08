@@ -1709,7 +1709,13 @@ if __name__ == "__main__":
     parser.add_argument("tests", nargs="*")
     parser.add_argument("-f", "--failfast", action="store_true")
     options = parser.parse_args()
-    targets = [f"{__file__}::{name.replace('.', '::')}" for name in options.tests]
+
+    def node_id(name: str) -> str:
+        # Dotted selectors name nested tests, but parameter text after "[" is literal.
+        path, sep, params = name.partition("[")
+        return path.replace(".", "::") + sep + params
+
+    targets = [f"{__file__}::{node_id(name)}" for name in options.tests]
     pytest_args = targets or [__file__]
     if options.failfast:
         pytest_args.append("-x")
