@@ -833,8 +833,6 @@ class DeepseekSparseAttnBackend(
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
     _is_hy4_flash_sm120: bool = False
-    _validated_triton_prefill: bool = True
-    _validated_triton_decode: bool = True
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1211,19 +1209,27 @@ class DeepseekSparseAttnBackend(
                     False,
                 )
             )
-            self._validated_triton_prefill = (
-                self.dsa_prefill_impl != "triton_sparse_mla"
-            )
-            self._validated_triton_decode = self.dsa_decode_impl != "triton_sparse_mla"
             disagg = get_disagg()
-            if (
-                disagg.disaggregation_mode != "decode" or disagg.enable_pd_role_switch
-            ) and self.dsa_prefill_impl == "triton_sparse_mla":
-                self._validate_triton_phase("prefill")
-            if (
-                disagg.disaggregation_mode != "prefill" or disagg.enable_pd_role_switch
-            ) and self.dsa_decode_impl == "triton_sparse_mla":
-                self._validate_triton_phase("decode")
+            if self.dsa_prefill_impl == "triton_sparse_mla":
+                if (
+                    disagg.disaggregation_mode != "decode"
+                    or disagg.enable_pd_role_switch
+                ):
+                    self._validate_triton_phase("prefill")
+                else:
+                    self._forward_triton_prefill = (
+                        self._validate_then_forward_triton_prefill
+                    )
+            if self.dsa_decode_impl == "triton_sparse_mla":
+                if (
+                    disagg.disaggregation_mode != "prefill"
+                    or disagg.enable_pd_role_switch
+                ):
+                    self._validate_triton_phase("decode")
+                else:
+                    self._forward_triton_decode = (
+                        self._validate_then_forward_triton_decode
+                    )
 
         # Q8KV8 per-call device-tensor caches, populated lazily on the first
         # Q8KV8 dispatch (no-ops for other backends).
@@ -3297,7 +3303,12 @@ class DeepseekSparseAttnBackend(
                         ).to(torch.int32)
                         if q_rope is not None:
                             q_all = concat_mla_absorb_q_general(q_nope, q_rope)
-                        return self._forward_triton_sparse_mla(
+                        forward_triton = (
+                            self._forward_triton_decode
+                            if phase == "decode"
+                            else self._forward_triton_prefill
+                        )
+                        return forward_triton(
                             q_all=q_all,
                             kv_cache=kv_cache,
                             page_table_1=page_table_1,
@@ -3306,7 +3317,6 @@ class DeepseekSparseAttnBackend(
                             topk_length=metadata.dsa_cache_seqlens_int32,
                             attn_sink=attn_sink,
                             union=0 if phase == "decode" else None,
-                            phase=phase,
                         )
 
                 # bf16 path: `flashmla_sparse` and `triton_sparse_mla` take the
@@ -3326,7 +3336,12 @@ class DeepseekSparseAttnBackend(
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if dsa_impl == "triton_sparse_mla":
-                return self._forward_triton_sparse_mla(
+                forward_triton = (
+                    self._forward_triton_decode
+                    if phase == "decode"
+                    else self._forward_triton_prefill
+                )
+                return forward_triton(
                     q_all=q_all,
                     kv_cache=kv_cache,
                     page_table_1=page_table_1,
@@ -3335,7 +3350,6 @@ class DeepseekSparseAttnBackend(
                     topk_length=metadata.dsa_cache_seqlens_int32,
                     attn_sink=attn_sink,
                     union=0 if phase == "decode" else None,
-                    phase=phase,
                 )
             return self._forward_flashmla_sparse(
                 q_all=q_all,
@@ -3549,7 +3563,7 @@ class DeepseekSparseAttnBackend(
         if dsa_impl == "triton_sparse_mla":
             if q_all is None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
-            return self._forward_triton_sparse_mla(
+            return self._forward_triton_decode(
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
@@ -3558,7 +3572,6 @@ class DeepseekSparseAttnBackend(
                 topk_length=metadata.dsa_cache_seqlens_int32,
                 attn_sink=attn_sink,
                 union=0,
-                phase="decode",
             )
         elif dsa_impl == "flashmla_sparse":
             if q_rope is not None:
@@ -4238,7 +4251,6 @@ class DeepseekSparseAttnBackend(
                     f"with FP8 dsa_decode_backend={self.dsa_decode_impl!r} "
                     "because it uses the raw FP8 KV layout and skips eager RoPE."
                 )
-            self._validated_triton_prefill = True
         else:
             if (
                 uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
@@ -4255,7 +4267,16 @@ class DeepseekSparseAttnBackend(
                     "dsa_decode_backend='triton_sparse_mla' does not support "
                     f"attn_dcp_size > 1 (got {get_parallel().attn_dcp_size})."
                 )
-            self._validated_triton_decode = True
+
+    def _validate_then_forward_triton_prefill(self, *args, **kwargs) -> torch.Tensor:
+        self._validate_triton_phase("prefill")
+        self._forward_triton_prefill = self._forward_triton_sparse_mla
+        return self._forward_triton_sparse_mla(*args, **kwargs)
+
+    def _validate_then_forward_triton_decode(self, *args, **kwargs) -> torch.Tensor:
+        self._validate_triton_phase("decode")
+        self._forward_triton_decode = self._forward_triton_sparse_mla
+        return self._forward_triton_sparse_mla(*args, **kwargs)
 
     def _forward_triton_sparse_mla(
         self,
@@ -4267,14 +4288,7 @@ class DeepseekSparseAttnBackend(
         topk_length: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
         union: Optional[int] = None,
-        phase: Literal["prefill", "decode"] = "prefill",
     ) -> torch.Tensor:
-        if phase == "prefill":
-            if not self._validated_triton_prefill:
-                self._validate_triton_phase("prefill")
-        elif not self._validated_triton_decode:
-            self._validate_triton_phase("decode")
-
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill import (
             sparse_mla_prefill,
         )
@@ -4371,6 +4385,9 @@ class DeepseekSparseAttnBackend(
             attn_sink=attn_sink,
             union=union,
         )
+
+    _forward_triton_prefill = _forward_triton_sparse_mla
+    _forward_triton_decode = _forward_triton_sparse_mla
 
     def _forward_flashinfer_sparse_mla(
         self,
