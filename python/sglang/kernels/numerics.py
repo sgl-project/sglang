@@ -8,10 +8,8 @@ have to match the target: CUDA takes PTX with ``f`` constraints, the AMD backend
 needs GCN mnemonics with ``v`` (VGPR) constraints and rejects the PTX form with
 ``couldn't allocate output register for constraint 'f'``. AMD also has no
 inline-asm IEEE divide (LLVM will not expand the ``div.rn.f32`` pseudo
-instruction), so ``div_rn_f32`` uses Triton's ``/`` there.
-
-ROCm/GCN forms mirror sglang#50399; only ``mul_rn_f32`` is exercised by the
-MOSS SiTU kernel in this task.
+instruction), so ``div_rn_f32`` uses Triton's ``/`` there. The ROCm/GCN forms
+mirror sglang#50399.
 """
 
 import torch
