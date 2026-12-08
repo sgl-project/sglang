@@ -106,7 +106,7 @@ test("a fixture with valid tags builds in sidebar order", () => {
   assert.deepEqual(
     failures.filter(
       (f) =>
-        !/(vocabulary (?:modalities|use_cases) tag|missing static anchor id=\x22(?:text|image|audio|3d|ocr|embeddings-reranking|image-generation|video-generation)\x22)/.test(
+        !/(vocabulary (?:modalities|use_cases) tag|missing static anchor id=\x22(?:text|image|audio|3d|ocr|embeddings|reranking|image-generation|video-generation)\x22)/.test(
           f,
         ),
     ),
@@ -127,6 +127,19 @@ test("unknown, missing and stray tags fail", () => {
   has(/Policy\.mdx: unknown modalities tag "actions"/);
   has(/World\.mdx: missing `modalities`/);
   has(/intro\.mdx: declares `modalities` but is not a model page/);
+});
+
+test("capabilities preserve model roles and overlapping document tasks", () => {
+  const { models } = buildIndex();
+  const page = (name) => models.find((m) => m.title === name);
+  for (const name of ["Pi0.5", "LingBot-VLA-2.0"]) assert.ok(page(name).capabilities.includes("vla"));
+  assert.deepEqual(page("LingBot World").capabilities, ["world-model"]);
+  assert.deepEqual(page("FLUX 3 Action").capabilities, ["wam"]);
+  assert.deepEqual(page("PaddleOCR-VL").capabilities, ["text-recognition", "document-parsing"]);
+  assert.deepEqual(page("ModernBERT-base").use_cases, ["embeddings"]);
+  assert.deepEqual(page("Jina-reranker-m0").use_cases, ["reranking"]);
+  const { failures } = fixture({ ...ok, policy: ok.policy + "capabilities: [typo]\n" }, DIRECTORY);
+  assert.ok(failures.some((f) => f.includes('unknown capabilities tag "typo"')));
 });
 
 test("model directory validates index, mode, anchors, vocabulary tags, and robotics roles", () => {

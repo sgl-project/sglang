@@ -2,7 +2,7 @@
 title: "Models by Use Case"
 sidebarTitle: "By Use Case"
 mode: wide
-description: "Browse SGLang Cookbook models for robotics and physical AI, OCR and document parsing, embeddings and reranking, decision making, image generation and editing, and video generation."
+description: "Find deployment recipes for featured tasks, from robot policies and document parsing to retrieval and media generation."
 ---
 
 import { cookbookModelIndex } from "/src/snippets/cookbook/model-index.jsx";
@@ -13,12 +13,13 @@ import { ModelDirectory } from "/src/snippets/_model_directory.jsx"
   <div id="action-policies" />
   <div id="world-models-and-simulation" />
   <div id="ocr" />
-  <div id="embeddings-reranking" />
+  <div id="embeddings" />
+  <div id="reranking" />
   <div id="decision-making" />
   <div id="image-generation" />
   <div id="video-generation" />
 </div>
 
-Lists come from each model page's `use_cases` frontmatter, with `modalities` separating roles inside Robotics and Video Generation.
+Browse featured tasks, or [browse all cookbook models by modality](/cookbook/browse/by-modality).
 
 <ModelDirectory index={cookbookModelIndex} mode="use-cases" />

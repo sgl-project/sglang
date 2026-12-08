@@ -211,6 +211,7 @@ html.dark table tbody tr:nth-child(even) td,
 }
 
 .sgc-dir-search-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -232,6 +233,36 @@ html.dark table tbody tr:nth-child(even) td,
 
 .sgc-dir-search::placeholder {
   color: rgb(100, 116, 139);
+}
+
+.sgc-dir-options {
+  position: absolute;
+  inset: calc(100% + 4px) auto auto 0;
+  z-index: 5;
+  width: min(100%, 28rem);
+  max-height: min(40vh, 18rem);
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid rgb(203, 213, 225);
+  border-radius: 6px;
+  background: white;
+}
+
+html.dark .sgc-dir-options,
+[data-theme="dark"] .sgc-dir-options {
+  background: rgb(30, 30, 30);
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+.sgc-dir-options [role="option"] {
+  padding: 4px 8px;
+  cursor: pointer;
+  font-size: 0.875rem;
+}
+
+.sgc-dir-options [aria-selected="true"],
+.sgc-dir-options [role="option"]:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent);
 }
 
 .sgc-dir-row {

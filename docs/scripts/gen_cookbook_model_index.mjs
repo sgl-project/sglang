@@ -13,6 +13,7 @@
 //
 //   modalities: [video, audio]   # required: what the model outputs
 //   use_cases: [robotics]        # optional
+//   capabilities: [world-model]  # optional searchable tags within a use case
 //
 // Mintlify cannot read another page's frontmatter at runtime, hence a committed index.
 
@@ -38,12 +39,23 @@ export const VOCABULARY = {
   use_cases: {
     robotics: "Robotics & Physical AI",
     ocr: "OCR & Document Parsing",
-    "embeddings-reranking": "Embeddings & Reranking",
-    "decision-making": "Decision Making",
+    embeddings: "Embeddings",
+    reranking: "Reranking",
+    "decision-making": "Decision Scoring",
     "image-generation": "Image Generation & Editing",
     "video-generation": "Video Generation & Enhancement",
   },
 };
+// Display name first, then search aliases. The existing sidebar badges already
+// identify dVLA and WAM policies; those pages do not need another tag.
+const CAPABILITIES = {
+  vla: ["VLA", "vision-language-action"],
+  wam: ["WAM", "world action model"],
+  "world-model": ["World Model", "world simulation"],
+  "text-recognition": ["OCR", "optical character recognition", "text extraction"],
+  "document-parsing": ["Document Parsing", "document parser"],
+};
+const BADGE_CAPABILITIES = { dVLA: "vla", WAM: "wam" };
 // <ModelDirectory> mode prop -> frontmatter field.
 const DIRECTORY_MODES = { modalities: "modalities", "use-cases": "use_cases" };
 const ROLE_SECTIONS = {
@@ -345,18 +357,18 @@ export const buildIndex = (docsDir = DOCS) => {
   const sidebar = modelPagesFromSidebar(docsJson);
   const modelPages = new Set(sidebar.map(({ page }) => page));
 
-  const tagList = (where, data, field, required) => {
+  const tagList = (where, data, field, required, vocabulary = VOCABULARY[field]) => {
     const value = data[field];
     if (value === undefined || value === null) {
       if (required) fail(where, `missing \`${field}\`; add e.g. \`${field}: [text]\` to the frontmatter`);
       return [];
     }
     if (!Array.isArray(value)) {
-      fail(where, `\`${field}\` must be a list, e.g. \`${field}: [${Object.keys(VOCABULARY[field])[0]}]\``);
+      fail(where, `\`${field}\` must be a list, e.g. \`${field}: [${Object.keys(vocabulary)[0]}]\``);
       return [];
     }
     if (required && !value.length) fail(where, `\`${field}\` needs at least one value`);
-    const known = Object.keys(VOCABULARY[field]);
+    const known = Object.keys(vocabulary);
     for (const tag of value) {
       if (!known.includes(tag)) fail(where, `unknown ${field} tag "${tag}"; expected one of ${known.join(", ")}`);
     }
@@ -379,6 +391,8 @@ export const buildIndex = (docsDir = DOCS) => {
       continue;
     }
     const description = data.description || data.metatags?.description || "";
+    const capabilities = tagList(where, data, "capabilities", false, CAPABILITIES);
+    if (Object.hasOwn(BADGE_CAPABILITIES, data.tag)) capabilities.push(BADGE_CAPABILITIES[data.tag]);
     if (!data.title) fail(where, "missing `title`");
     models.push({
       title: data.title || page,
@@ -387,6 +401,7 @@ export const buildIndex = (docsDir = DOCS) => {
       vendor,
       modalities: tagList(where, data, "modalities", true),
       use_cases: tagList(where, data, "use_cases", false),
+      ...(capabilities.length ? { capabilities: [...new Set(capabilities)] } : {}),
       description: typeof description === "string" ? description : "",
     });
   }
@@ -400,7 +415,7 @@ export const buildIndex = (docsDir = DOCS) => {
     const source = readFileSync(path, "utf8");
     const data = parseFrontmatter(source) || {};
     if (!modelPages.has(page)) {
-      for (const field of Object.keys(VOCABULARY)) {
+      for (const field of [...Object.keys(VOCABULARY), "capabilities"]) {
         if (field in data) fail(where, `declares \`${field}\` but is not a model page in the Cookbook sidebar`);
       }
     }
@@ -471,7 +486,7 @@ export const buildIndex = (docsDir = DOCS) => {
     "// Single `export const` literal: Mintlify re-evaluates it at hydration.",
     "",
     "export const cookbookModelIndex = {",
-    `  vocabulary: ${JSON.stringify(VOCABULARY)},`,
+    `  vocabulary: ${JSON.stringify({ ...VOCABULARY, capabilities: CAPABILITIES })},`,
     "  models: [",
     ...models.map((model) => `    ${JSON.stringify(model)},`),
     "  ],",

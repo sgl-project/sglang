@@ -22,6 +22,9 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   const [selected, setSelected] = useState(null);
   const [roleModality, setRoleModality] = useState(null);
   const [query, setQuery] = useState("");
+  const [capability, setCapability] = useState(null);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [cursor, setCursor] = useState(0);
   const [showAllText, setShowAllText] = useState(false);
 
   const parseHash = (rawHash) => {
@@ -78,6 +81,8 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
     setSelected(null);
     setRoleModality(null);
     setQuery("");
+    setCapability(null);
+    setSuggestOpen(false);
     writeHash(null);
   };
 
@@ -96,39 +101,68 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   for (const k of keys) counts[k] = 0;
 
   const baseModels = isUseCases ? models.filter((m) => (m.use_cases || []).length > 0) : models;
-  for (const m of baseModels) {
-    const fieldValues = isUseCases ? m.use_cases || [] : m.modalities || [];
-    for (const t of fieldValues) {
-      if (hasOwn(counts, t)) counts[t] += 1;
-    }
-  }
-
-  const trimmedQuery = query.trim().toLowerCase();
-  const hasFilters = Boolean(selected || roleModality || trimmedQuery);
+  const normalize = (s) => s.toLowerCase().replace(/[-‐‑–_\s]+/g, " ").trim();
+  const trimmedQuery = normalize(query);
+  const hasFilters = Boolean(selected || roleModality || trimmedQuery || capability);
+  const capabilities = vocab.capabilities || {};
+  const tags = isUseCases ? [
+    ...Object.entries(capabilities).map(([id, terms]) => ({ id, terms, field: "capabilities" })),
+    ...useCaseKeys.map((id) => ({
+      id, terms: [useCaseLabels[id], ...(id === "reranking" ? ["reranker"] : [])], field: "use_cases",
+    })),
+  ] : [];
+  const hasTag = (m, tag) => (m[tag.field] || []).includes(tag.id);
+  const exactTag = tags.find((tag) => tag.terms.some((term) => normalize(term) === trimmedQuery));
 
   const matchesQuery = (m) => {
     if (!trimmedQuery) return true;
-    const haystack = [
+    if (exactTag) return hasTag(m, exactTag);
+    const haystack = normalize([
       m.title,
       m.vendor,
       m.section,
       cleanText(m.description),
       ...(m.modalities || []).map((t) => `${t} ${modLabels[t] || ""}`),
       ...(m.use_cases || []).map((u) => `${u} ${useCaseLabels[u] || ""}`),
-    ]
-      .join(" ")
-      .toLowerCase();
+      ...tags.filter((tag) => hasTag(m, tag)).flatMap((tag) => tag.terms),
+    ].join(" "));
     return trimmedQuery.split(/\s+/).every((part) => haystack.includes(part));
   };
 
-  const filtered = baseModels.filter((m) => {
-    if (selected) {
-      const fieldValues = isUseCases ? m.use_cases || [] : m.modalities || [];
-      if (!fieldValues.includes(selected)) return false;
+  const facetField = isUseCases ? "use_cases" : "modalities";
+  const inPreset = (m) => (!selected || m[facetField].includes(selected))
+    && (!roleModality || m.modalities.includes(roleModality));
+  const available = capability ? baseModels.filter((m) => (m.capabilities || []).includes(capability)) : baseModels;
+  const matches = available.filter(matchesQuery);
+  for (const m of matches) for (const id of m[facetField]) counts[id] += 1;
+  const filtered = matches.filter(inPreset);
+
+  const suggestions = [];
+  if (isUseCases && suggestOpen && trimmedQuery) {
+    const scope = available.filter(inPreset);
+    // Exact aliases precede partial matches, e.g. OCR before OCR & Document Parsing.
+    const matchingTags = tags.filter((t) => t.terms.some((s) => normalize(s).includes(trimmedQuery)));
+    for (const t of [...new Set([exactTag, ...matchingTags])]) {
+      if (!t || (t.field === "use_cases" ? selected : capability)) continue;
+      const count = scope.filter((m) => hasTag(m, t)).length;
+      if (count) suggestions.push({ tag: t, label: t.terms[0], detail: t.field === "capabilities" && t.terms[1], count });
     }
-    if (roleModality && !(m.modalities || []).includes(roleModality)) return false;
-    return matchesQuery(m);
-  });
+    for (const m of filtered.filter((m) => normalize(m.title).includes(trimmedQuery)).slice(0, 5)) {
+      suggestions.push({ href: m.href, label: m.title });
+    }
+  }
+  const active = Math.min(cursor, suggestions.length - 1);
+  const choose = (item) => {
+    if (item.href) {
+      window.location.assign(item.href);
+      return;
+    }
+    if (item.tag.field === "use_cases") toggleTag(item.tag.id);
+    else setCapability(item.tag.id);
+    setQuery("");
+    setSuggestOpen(false);
+    setCursor(0);
+  };
 
   const renderModalityBlurb = (tag) => {
     if (tag === "text") {
@@ -256,7 +290,8 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
 
   const useCaseBlurbs = {
     ocr: "Dedicated optical character recognition and document-parsing models for multi-page text, tables, formulas, and charts.",
-    "embeddings-reranking": "Text and multimodal embedding models alongside neural rerankers for retrieval and search pipelines.",
+    embeddings: "Encode each input as a vector for similarity search or retrieval.",
+    reranking: "Score candidate documents against a query to reorder search results.",
     "decision-making": "Models trained to score choices, yes-or-no questions, and ordered ratings without generating text.",
     "image-generation": "Text-to-image generators, instruction-guided image editors, and layered design models.",
     "video-generation": "Text-to-video, image-to-video, joint video-and-audio, character animation, and video super-resolution models.",
@@ -376,7 +411,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       );
     }
 
-    if (trimmedQuery) {
+    if (trimmedQuery || capability) {
       return renderGrid(filtered, false, isUseCases ? null : selected);
     }
 
@@ -471,7 +506,8 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
     !isUseCases && !selected && !trimmedQuery && !showAllText && (counts.text || 0) > textPreviewLimit;
   const statusText = isTextPreview
     ? `${baseModels.length} models (showing first ${textPreviewLimit} of ${counts.text} Text models)`
-    : `Showing ${filtered.length} of ${baseModels.length} models`;
+    : isUseCases && !hasFilters ? `${baseModels.length} models across featured use cases`
+    : `Showing ${filtered.length} of ${baseModels.length} ${isUseCases ? "featured " : ""}models`;
 
   return (
     <div className="not-prose sgc-dir">
@@ -480,21 +516,67 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
           <label htmlFor="sgc-dir-search" className="sr-only">
             Search cookbook models
           </label>
+          {capability ? (
+            <button type="button" className="sgc-pill" aria-label={`Remove ${capabilities[capability][0]} filter`} onClick={() => setCapability(null)}>
+              {capabilities[capability][0]} <span aria-hidden="true">&times;</span>
+            </button>
+          ) : null}
           <input
             id="sgc-dir-search"
             type="search"
             className="sgc-dir-search"
-            placeholder={`Search ${isUseCases ? baseModels.length : models.length} models by name or provider`}
+            placeholder={isUseCases ? "Search by model, provider, or tag" : "Search by model or provider"}
+            role={isUseCases ? "combobox" : undefined}
+            aria-autocomplete={isUseCases ? "list" : undefined}
+            aria-expanded={isUseCases ? suggestions.length > 0 : undefined}
+            aria-controls={suggestions.length ? "sgc-dir-options" : undefined}
+            aria-activedescendant={suggestions.length ? `sgc-dir-option-${active}` : undefined}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onFocus={() => setSuggestOpen(true)}
+            onBlur={() => setSuggestOpen(false)}
+            onChange={(e) => { setQuery(e.target.value); setSuggestOpen(true); setCursor(0); }}
             onKeyDown={(e) => {
-              if (e.key === "Escape" && query) setQuery("");
+              if (e.nativeEvent?.isComposing) return;
+              if (e.key === "Escape") {
+                e.preventDefault();
+                if (suggestions.length) setSuggestOpen(false);
+                else setQuery("");
+              } else if (isUseCases && trimmedQuery && !suggestOpen && e.key === "ArrowDown") {
+                e.preventDefault();
+                setCursor(0);
+                setSuggestOpen(true);
+              } else if (suggestions.length && ["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) {
+                e.preventDefault();
+                if (e.key === "Enter") choose(suggestions[active]);
+                else setCursor((active + (e.key === "ArrowDown" ? 1 : -1) + suggestions.length) % suggestions.length);
+              }
             }}
           />
           {query ? (
             <button type="button" className="sgc-dir-btn" aria-label="Clear search" onClick={() => setQuery("")}>
               Clear
             </button>
+          ) : null}
+          {suggestions.length ? (
+            <div id="sgc-dir-options" role="listbox" aria-label="Search suggestions" className="sgc-dir-options">
+              {["Tags", "Models"].map((group) => {
+                const items = suggestions.filter((item) => group === "Tags" ? item.tag : item.href);
+                return items.length ? (
+                  <div key={group} role="group" aria-label={group}>
+                    <span className="sgc-dir-label" aria-hidden="true">{group}</span>
+                    {items.map((item) => {
+                      const i = suggestions.indexOf(item);
+                      return (
+                        <div key={item.href || item.tag.id} id={`sgc-dir-option-${i}`} role="option" aria-selected={i === active}
+                          onMouseDown={(e) => e.preventDefault()} onClick={() => choose(item)}>
+                          {item.label}{item.detail ? ` · ${item.detail}` : ""}{item.count != null ? ` (${item.count})` : ""}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null;
+              })}
+            </div>
           ) : null}
         </div>
 
@@ -512,8 +594,8 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
                 writeHash(null);
               }}
             >
-              <span>All</span>
-              <span className="sgc-pill-count">{baseModels.length}</span>
+              <span>{isUseCases ? "All use cases" : "All"}</span>
+              {!isUseCases ? <span className="sgc-pill-count">{matches.length}</span> : null}
             </button>
             {keys.map((tag) => (
               <button
