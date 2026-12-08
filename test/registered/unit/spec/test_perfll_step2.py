@@ -268,6 +268,25 @@ class TestPerfllStep5aSeqLens(CustomTestCase):
             counter.take_seq_lens(_batch([5, 9], [whole, whole]), sched_idle=True)
         )
 
+    def test_a_request_reusing_a_freed_slot_without_an_extend_pass_takes_nothing(self):
+        """A PD decode admits a request through a prebuilt batch, not an extend pass, so nothing
+        calls forget(); the req pool hands the slot the last request freed to the next one. Its
+        first decode pass must not take that request's lengths or staged inputs."""
+        counter = Step2Counter(width=7, graph_sizes=[1], needs_next_draft=True)
+        whole = 100 + 21
+        staged, published = object(), torch.tensor([45719])
+        counter.note_extend(
+            _batch([12], [whole]), next_draft=staged, new_seq_lens=published
+        )
+        reused = _batch([12], [whole])
+        reused.reqs[0].rid = "next"
+        reused.forward_mode, reused.perfll_sched_idle = ForwardMode.DECODE, True
+        worker = EAGLEWorkerV2.__new__(EAGLEWorkerV2)
+        worker._step2, worker._step2_uses_staged = counter, True
+        self.assertIsNone(worker.take_staged_seq_lens(reused))
+        self.assertIsNone(counter.count_draft(reused))
+        self.assertEqual(dict(counter.counts), {"batch_changed": 1})
+
     def test_the_worker_hands_over_lengths_only_when_its_draft_takes_the_staging(self):
         """SGLANG_PERFLL_STEP5A_SEQ_LENS rides on STEP2=3: below it the worker returns None and
         the scheduler gathers as before; so does a prefill that reuses the last decode pass's

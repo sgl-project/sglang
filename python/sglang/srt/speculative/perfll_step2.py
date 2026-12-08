@@ -500,6 +500,12 @@ def check_draft_extend_inputs(
     check.counted()
 
 
+def _slots_and_requests(reqs) -> tuple:
+    """A note's key. The slots alone are not enough: a PD decode admits requests without an
+    extend pass (nothing calls forget()), and the req pool hands a freed slot to the next request."""
+    return tuple((r.kv.req_pool_idx, r.rid) for r in reqs)
+
+
 class Step2Counter:
     def __init__(self, width: int, graph_sizes, needs_next_draft: bool = False):
         self.width = width
@@ -525,7 +531,7 @@ class Step2Counter:
         reqs = batch.reqs
         need = 3 * self.width
         self.noted = (
-            tuple(r.kv.req_pool_idx for r in reqs),
+            _slots_and_requests(reqs),
             len(reqs) in self.graph_sizes,
             all(r.kv.kv_allocated_len >= r.kv.kv_committed_len + need for r in reqs),
             next_draft,
@@ -539,7 +545,7 @@ class Step2Counter:
     def _reason(self, noted, batch) -> str:
         if noted is None:
             return "no_previous_decode"
-        if noted[0] != tuple(r.kv.req_pool_idx for r in batch.reqs):
+        if noted[0] != _slots_and_requests(batch.reqs):
             return "batch_changed"
         if not noted[1]:
             return "padded"
