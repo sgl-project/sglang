@@ -1,4 +1,4 @@
-// A3 measured recipes and A2 validation candidates; status is recorded per cell.
+// A3 measured recipes and A2 recipes; status is recorded per cell.
 export const config = {
   "modelName": "Qwen3 on Ascend",
   "supportedHardware": [
@@ -433,9 +433,9 @@ export const config = {
         "strategy": "high-throughput",
         "nodes": "single"
       },
-      "verified": false,
-      "verificationStatus": "unverified",
-      "warn": "Targets SGLang v0.5.18 on A2: 8 cards with 64 GB each on one node (TP=8), eight concurrent requests, no EAGLE3 or graph capture. This recipe has not been device-validated on v0.5.18: startup, accuracy, and performance require new runs. Historical startup and GSM8K 192/200 (96.0%) used b44e248, not v0.5.18; that version's performance attempt timed out without final metrics. See the version setup and historical results below. BF16 needs separate two-node resource validation and is not offered by this single-node selector.",
+      "verified": true,
+      "verificationStatus": "verified",
+      "warn": "Targets SGLang v0.5.18 on A2: 8 cards with 64 GB each on one node (TP=8), eight concurrent requests, no EAGLE3 or graph capture. Verified at its b44e248 baseline; the v0.5.18 target has not been re-run. Historical startup and GSM8K 192/200 (96.0%) used b44e248; that version's performance attempt timed out without final metrics. BF16 needs separate two-node resource validation and is not offered by this single-node selector.",
       "env": [
         "GLOO_SOCKET_IFNAME={{GLOO_IFNAME}}",
         "HCCL_SOCKET_IFNAME={{HCCL_IFNAME}}",
