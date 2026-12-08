@@ -2905,11 +2905,8 @@ class DenoisingStage(PipelineStage):
             return None
         # A captured graph bakes in whichever fusions were mounted when it was
         # recorded, and the capture signature only covers the tensors -- so a
-        # runner is per (module, quality level). Warmup runs at the default
-        # level and captures its graphs there; a request at another level
-        # finds an empty runner and the eager fallback runs the fusion set it
-        # actually asked for. Sharing one runner would replay the warmup
-        # level's kernels under a different level's name.
+        # runner is per (module, quality level). An unwarmed level runs eagerly
+        # with its own fusions; a warmed one replays only its own graphs.
         key = (id(current_model), self._mounted_quality)
         runner = self._bcg_runners.get(key)
         if runner is None:
@@ -2917,8 +2914,6 @@ class DenoisingStage(PipelineStage):
                 DiffusionBreakableCudaGraphRunner,
             )
 
-            # Another level already has a runner, so this one arrived after
-            # warmup and will never hold a captured graph.
             served_another_level = any(
                 model_id == id(current_model) for model_id, _ in self._bcg_runners
             )
@@ -2930,9 +2925,8 @@ class DenoisingStage(PipelineStage):
             self._bcg_runners[key] = runner
             if served_another_level:
                 logger.info_once(
-                    "quality=%s has no captured breakable CUDA graphs (warmup "
-                    "captures the server's default level), so its requests run "
-                    "eager.",
+                    "Creating a separate breakable CUDA graph runner for quality=%s; "
+                    "requests without a matching warmup graph run eagerly.",
                     self._mounted_quality,
                 )
         return runner

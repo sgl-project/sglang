@@ -123,6 +123,10 @@ class AttentionBackend(ABC):
         window capacity binds in its place; none for a leaf."""
         return []
 
+    def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
+        """The full-attention backend that serves a forward in this mode."""
+        return self
+
     min_positive_swa_window: Optional[int] = None
 
     def resolve_min_positive_swa_window(self) -> Optional[int]:
