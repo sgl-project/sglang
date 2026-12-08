@@ -92,6 +92,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         manager = TokenizerManager.__new__(TokenizerManager)
+        manager.is_single_token_read = False
         manager.max_req_len = 100
         manager.max_req_input_len = 94
         manager.num_reserved_tokens = 0
@@ -126,6 +127,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         manager = TokenizerManager.__new__(TokenizerManager)
+        manager.is_single_token_read = False
         manager.max_req_len = 100
         manager.max_req_input_len = 91
         manager.num_reserved_tokens = 3

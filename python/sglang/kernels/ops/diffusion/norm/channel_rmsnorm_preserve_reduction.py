@@ -19,13 +19,19 @@ def _channel_rmsnorm_finish_kernel(
     SPATIAL: tl.constexpr,
     SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
+    PROPAGATE_NAN: tl.constexpr,
 ):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = index < N
     channel = index // SPATIAL % CHANNELS
     norm_index = index // (CHANNELS * SPATIAL) * SPATIAL + index % SPATIAL
     value = tl.load(x_ptr + index, mask, 0).to(tl.float32)
-    norm = tl.maximum(tl.load(norm_ptr + norm_index, mask, 1), 1.0e-12)
+    norm = tl.load(norm_ptr + norm_index, mask, 1)
+    # Kandinsky's FP32 F.normalize propagates a NaN to the whole column.
+    nan_mode: tl.constexpr = (
+        tl.PropagateNan.ALL if PROPAGATE_NAN else tl.PropagateNan.NONE
+    )
+    norm = tl.maximum(norm, 1.0e-12, propagate_nan=nan_mode)
     weight = tl.load(weight_ptr + channel, mask, 0).to(tl.float32)
     # F.normalize divides in FP32, then the original module rounds both the
     # normalized activation and its scale multiply before applying gamma.
@@ -50,7 +56,7 @@ def can_use_channel_rmsnorm(x, weight):
     )
 
 
-def _fake_channel_rmsnorm(x, weight, scale):
+def _fake_channel_rmsnorm(x, weight, scale, propagate_nan=False):
     return torch.empty_like(x)
 
 
@@ -60,7 +66,7 @@ def _fake_channel_rmsnorm(x, weight, scale):
     fake_impl=_fake_channel_rmsnorm,
 )
 def channel_rmsnorm_preserve_reduction(
-    x: torch.Tensor, weight: torch.Tensor, scale: float
+    x: torch.Tensor, weight: torch.Tensor, scale: float, propagate_nan: bool = False
 ) -> torch.Tensor:
     assert can_use_channel_rmsnorm(x, weight)
     # Keep F.normalize's input dtype, shape and native reduction dispatch.
@@ -78,6 +84,7 @@ def channel_rmsnorm_preserve_reduction(
             x.numel() // (x.shape[0] * x.shape[1]),
             scale,
             512,
+            propagate_nan,
             enable_fp_fusion=False,
         )
     return out

@@ -1188,13 +1188,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     def _can_split_prefill_draft_extend(self) -> bool:
         if not _is_cuda:
             return False
-        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
-
-        model = self.draft_runner.model
+        supports_forward_kv_only = getattr(
+            self.draft_runner.model, "supports_forward_kv_only", None
+        )
         kv_cache_dtype = self.draft_runner.kv_cache_dtype
         return (
-            isinstance(model, DeepseekV3ForCausalLMNextN)
-            and model.supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
+            supports_forward_kv_only is not None
+            and supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
             # With an FP8 cache and no prefix, these DSA prefills read fresh KV,
             # while the last-token pass reads the cache; flashmla_auto may pick one.
             and not (
