@@ -2,6 +2,7 @@
 title: MiniMax-M2.7
 metatags:
     description: "Deploy MiniMax-M2.7 with SGLang on NVIDIA GPUs, AMD GPUs, and Intel Xeon CPUs — model self-evolution, professional software engineering, and native agent teams."
+modalities: [text]
 ---
 
 ## 1. Model Introduction
@@ -629,7 +630,7 @@ Accuracy: 92.34%
 
 - Benchmark Command:
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --model MiniMaxAI/MiniMax-M2.7 \
   --dataset-name random \
@@ -671,7 +672,7 @@ Median ITL (ms):                         8.02
 
 - Benchmark Command:
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --model MiniMaxAI/MiniMax-M2.7 \
   --dataset-name random \

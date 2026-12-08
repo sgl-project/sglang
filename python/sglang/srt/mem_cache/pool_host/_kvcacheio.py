@@ -6,12 +6,11 @@ each op is bound on its own: a missing one becomes a stub naming it, is recorded
 in `missing_ops`, and host pools refuse at construction via
 `require_kvcacheio_ops`. `unavailable_reason` is set when the module itself
 does not import. Off XPU nothing is bound and `missing_ops` stays empty.
-`hisparse_memory_pool.py` still imports `transfer_kv_all_layer_mla` directly,
-so on XPU a wheel without that op or without the module fails at import.
 """
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Mapping
 from types import MappingProxyType
 
@@ -91,6 +90,15 @@ def require_kvcacheio_ops(
         )
 
 
+def xpu_transfer_ops_take_row_stride() -> bool:
+    """Whether this sgl-kernel-xpu build's KV transfer ops take device row strides.
+
+    sgl-kernel-xpu#608 added `src_row_stride` / `dst_row_stride` to every
+    kvcacheio transfer op at once, first released in 0.7.0; one op stands for all.
+    """
+    return "src_row_stride" in inspect.signature(transfer_kv_per_layer).parameters
+
+
 missing_ops: dict[str, str] = {}
 unavailable_reason: str | None = None
 if _is_xpu:
@@ -128,3 +136,5 @@ if _is_xpu:
     transfer_kv_per_layer_mla_pf_lf = _bind("transfer_kv_per_layer_mla_pf_lf")
     transfer_kv_per_layer_pf_lf = _bind("transfer_kv_per_layer_pf_lf")
     transfer_kv_per_layer_ph_lf = _bind("transfer_kv_per_layer_ph_lf")
+    transfer_kv_mamba_lf_pf = _bind("transfer_kv_mamba_lf_pf")
+    transfer_kv_mamba_pf_lf = _bind("transfer_kv_mamba_pf_lf")

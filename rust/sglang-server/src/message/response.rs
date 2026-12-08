@@ -2,6 +2,9 @@
 //! boundary ([`ResponseSink`] / [`ResponseItem`]), response frame encodings,
 //! and columnar batch decoding into per-request [`ChunkEvent`]s.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -43,11 +46,13 @@ pub type ResponseSource = mpsc::Receiver<ResponseItem>;
 
 /// Runtime-facing output delivered to the core boundary: a detok-decoded
 /// [`ChunkEvent`], a serialized internal-operation result, or a stage error.
-/// [`crate::api_server::core::CoreHandle`] translates these variants before a
+/// [`crate::api_server::handlers::CoreHandle`] translates these variants before a
 /// transport adapter sees them.
 #[derive(Debug)]
 pub enum ResponseItem {
-    /// An intermediate streamed generation step (only sent for streaming reqs).
+    /// An intermediate generation step: every streamed step of a streaming
+    /// request, and every `SGLANG_FORCE_STREAM_INTERVAL` tokens of a
+    /// non-streaming one.
     Frame(ChunkEvent),
     /// The final generation step.
     Done(ChunkEvent),
@@ -123,6 +128,77 @@ fn take_i32(data: &[u8], off: &mut usize, n: usize) -> Option<Vec<i32>> {
     Some(out)
 }
 
+/// The `n` bytes of `data` at `*off`, as a slice of the same buffer (no copy),
+/// advancing `*off`. `None` past the buffer end (see [`take_f32`]).
+fn take_bytes(data: &Bytes, off: &mut usize, n: usize) -> Option<Bytes> {
+    let start = *off;
+    let end = start.checked_add(n)?;
+    if end > data.len() {
+        return None;
+    }
+    *off = end;
+    Some(data.slice(start..end))
+}
+
+macro_rules! le_elements {
+    ($(#[$doc:meta])* $name:ident, $ty:ty) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        pub struct $name(Bytes);
+
+        impl $name {
+            /// `bytes` holds whole little-endian elements.
+            pub fn from_le_bytes(bytes: Bytes) -> Self {
+                debug_assert_eq!(bytes.len() % 4, 0);
+                Self(bytes)
+            }
+
+            pub fn get(&self, index: usize) -> Option<$ty> {
+                let start = index.checked_mul(4)?;
+                let bytes = self.0.get(start..start.checked_add(4)?)?;
+                Some(<$ty>::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            }
+
+            pub fn iter(&self) -> impl ExactSizeIterator<Item = $ty> + '_ {
+                self.0
+                    .chunks_exact(4)
+                    .map(|c| <$ty>::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            }
+
+            /// The elements as they arrived: little-endian, 4 bytes each.
+            pub fn as_le_bytes(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        impl From<&[$ty]> for $name {
+            fn from(values: &[$ty]) -> Self {
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                Self(Bytes::from(bytes))
+            }
+        }
+    };
+}
+
+le_elements!(
+    /// Little-endian `f32`s held as a slice of the frame they arrived in:
+    /// reading them copies nothing and a clone is a reference-count bump.
+    /// Each element is decoded on access, so the slice needs no alignment.
+    LeF32s,
+    f32
+);
+le_elements!(
+    /// Little-endian `i32`s; see [`LeF32s`].
+    LeI32s,
+    i32
+);
+
+impl LeF32s {
+    pub fn len(&self) -> usize {
+        self.0.len() / 4
+    }
+}
+
 /// Frame a decode batch: `[BATCH tag][u32 header len][header][data cols…]`. The
 /// caller's `data_cols` are concatenated straight into the frame (one copy, no
 /// `b"".join`); `header` is the msgpack [`BatchHeader`].
@@ -187,6 +263,255 @@ pub struct BatchHeader {
     pub hidden_reqlens: Vec<u32>,
     #[serde(default)]
     pub hidden_poslens: Vec<u32>,
+    /// The scheduler's `weight_versions`: a finished request's spans, `None`
+    /// for one still running; empty when no request in the batch finished.
+    #[serde(default)]
+    pub weight_versions: Vec<Option<Vec<WeightVersionSpan>>>,
+    /// Media prompt tokens per modality; empty on a text-only model.
+    #[serde(default)]
+    pub image_tokens: Vec<u32>,
+    #[serde(default)]
+    pub audio_tokens: Vec<u32>,
+    #[serde(default)]
+    pub video_tokens: Vec<u32>,
+    /// A finished non-streaming request's decode latency in seconds, measured
+    /// by the scheduler (`None` for every other row).
+    #[serde(default)]
+    pub decode_latencies: Vec<Option<f64>>,
+    /// Rows the scheduler ended outside the output stream
+    /// (`RustServer.push_abort`), which Python's TokenizerManager answers in
+    /// `_handle_abort_req` without recording request metrics; empty for an
+    /// output-stream batch.
+    #[serde(default)]
+    pub abort_outputs: Vec<bool>,
+    /// The scheduler's `customized_info` as JSON text (see
+    /// [`CustomizedInfoJson`]); empty when no request in the batch carries
+    /// any.
+    #[serde(default)]
+    pub customized_info: CustomizedInfoJson,
+    /// Each row's `cached_tokens` by cache tier, sent by a scheduler whose
+    /// cache has a host or storage tier, or by a PD decode server, which
+    /// takes the split from prefill. Empty otherwise: every cached token is
+    /// on device.
+    #[serde(default)]
+    pub cached_tokens_split: Vec<CachedTokensSplit>,
+    /// The attached storage tier's backend, on a frame that carries
+    /// `cached_tokens_split`: one value for the frame, not a column.
+    #[serde(default)]
+    pub storage_backend: Option<String>,
+    /// A finished request's [`RequestStats`], `None` for one still running;
+    /// empty when no request in the batch finished.
+    #[serde(default)]
+    pub request_stats: Vec<Option<RequestStats>>,
+    /// The f32 elements of each request's input-candidate weights
+    /// (`[rows, k]`, one row per non-null prompt top-logprob row): `None` for a
+    /// request without them, `Some(0)` for weights with no rows. Empty when no
+    /// request in the batch has them.
+    #[serde(default)]
+    pub in_top_weights_lens: Vec<Option<u32>>,
+}
+
+/// The `meta_info` keys Python's TokenizerManager derives from scheduler
+/// state for a finished request (`SchedulerOutputStreamer.get_request_stats`):
+/// the retraction count, the scheduler's timings when metrics are on, and the
+/// speculative-decoding stats. Built by the scheduler with Python's own
+/// helpers, so a native `/generate` terminal frame reports them as they are,
+/// keys and values both, without per-key code here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestStats(pub serde_json::Map<String, serde_json::Value>);
+
+/// The completion tokens `[start, end)` one weight version produced, as the
+/// scheduler's `WeightVersionSpan` encodes it: `[version, start, end]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightVersionSpan {
+    pub version: String,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// The batch's `customized_info` as the JSON text Python's responses carry
+/// it in (orjson, numpy values as lists, a value it has no form for as its
+/// `str`): per key, one list of values per row, a row whose request lacks the
+/// key padded with nulls, one per new output token. Text, so no value a model
+/// puts there can fail the header's decode.
+#[derive(Debug, Default)]
+pub struct CustomizedInfoJson(Vec<u8>);
+
+impl Serialize for CustomizedInfoJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for CustomizedInfoJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// msgpack bin, as Python's `bytes` encode.
+        struct Text;
+
+        impl serde::de::Visitor<'_> for Text {
+            type Value = CustomizedInfoJson;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("customized_info JSON bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                Ok(CustomizedInfoJson(bytes.to_vec()))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(CustomizedInfoJson(bytes))
+            }
+        }
+
+        deserializer.deserialize_bytes(Text)
+    }
+}
+
+impl CustomizedInfoJson {
+    /// Per key, in the scheduler's order, one list of values per row of a
+    /// `rows`-request batch. A text that is not that shape costs the batch its
+    /// `customized_info` (logged), never the frame.
+    fn columns(&self, rows: usize) -> Vec<(Arc<str>, Vec<Vec<serde_json::Value>>)> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        let columns = serde_json::from_slice::<KeyedColumns>(&self.0)
+            .map_err(|error| error.to_string())
+            .and_then(|KeyedColumns(columns)| {
+                if columns.iter().all(|(_, column)| column.len() == rows) {
+                    Ok(columns)
+                } else {
+                    Err(format!("a column without one entry per request ({rows})"))
+                }
+            });
+        match columns {
+            Ok(columns) => columns
+                .into_iter()
+                .map(|(key, column)| (Arc::from(key), column))
+                .collect(),
+            Err(error) => {
+                static DROPPED: AtomicU64 = AtomicU64::new(0);
+                let dropped = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped.is_power_of_two() {
+                    tracing::warn!(dropped, %error, "dropped a batch's unreadable customized_info");
+                }
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// A JSON object of columns, read entry by entry so the key order survives.
+struct KeyedColumns(Vec<(String, Vec<Vec<serde_json::Value>>)>);
+
+impl<'de> Deserialize<'de> for KeyedColumns {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Columns;
+
+        impl<'de> serde::de::Visitor<'de> for Columns {
+            type Value = KeyedColumns;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of customized_info columns")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut columns = Vec::new();
+                while let Some(column) = map.next_entry()? {
+                    columns.push(column);
+                }
+                Ok(KeyedColumns(columns))
+            }
+        }
+
+        deserializer.deserialize_map(Columns)
+    }
+}
+
+/// One request's `customized_info` in one frame: for each key its batch
+/// carried, the values for the request's new output tokens.
+#[derive(Debug, Clone, Default)]
+pub struct CustomizedInfo(pub(crate) Vec<(Arc<str>, Vec<serde_json::Value>)>);
+
+impl CustomizedInfo {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl IntoIterator for CustomizedInfo {
+    type Item = (Arc<str>, Vec<serde_json::Value>);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+/// One row of [`BatchHeader::cached_tokens_split`], encoded
+/// `[device, host, storage]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedTokensSplit {
+    pub device: u32,
+    pub host: u32,
+    pub storage: u32,
+}
+
+/// A request's cached prompt tokens by the cache tier that served them, as
+/// `meta_info.cached_tokens_details` reports them. A chunk carries one only
+/// when it says more than `cached_tokens` does (see [`Self::from_split`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedTokensDetails {
+    pub device: u32,
+    pub host: u32,
+    /// Reported when nonzero or while a storage tier is attached.
+    pub storage: Option<u32>,
+    /// The attached storage tier's backend.
+    pub storage_backend: Option<Arc<str>>,
+}
+
+impl CachedTokensDetails {
+    /// The details a row's split reports, or `None` when they are what
+    /// [`Self::on_device`] makes of `cached_tokens` alone: a split without
+    /// hits falls back to the total, and one with every hit on device and no
+    /// storage tier attached reports just the device count.
+    pub fn from_split(
+        split: CachedTokensSplit,
+        cached_tokens: u32,
+        storage_backend: Option<&Arc<str>>,
+    ) -> Option<Self> {
+        let CachedTokensSplit {
+            device,
+            host,
+            storage,
+        } = split;
+        let device_only = host == 0 && storage == 0 && storage_backend.is_none();
+        if (device == 0 && host == 0 && storage == 0) || (device_only && device == cached_tokens) {
+            return None;
+        }
+        Some(Self {
+            device,
+            host,
+            storage: (storage > 0 || storage_backend.is_some()).then_some(storage),
+            storage_backend: storage_backend.cloned(),
+        })
+    }
+
+    /// The details of a chunk that carries none: every cached token on
+    /// device, or `None` without cached tokens.
+    pub fn on_device(cached_tokens: u32) -> Option<Self> {
+        (cached_tokens > 0).then_some(Self {
+            device: cached_tokens,
+            host: 0,
+            storage: None,
+            storage_backend: None,
+        })
+    }
 }
 
 /// Read a request's flat logprob column (`l` val/idx pairs) from `data` at cursors
@@ -231,6 +556,29 @@ fn take_ragged(
     Some((take_f32(data, cv, nv)?, take_i32(data, ci, nv)?, lens))
 }
 
+/// [`take_ragged`] as slices of the frame: the values and token ids are not
+/// copied.
+fn take_ragged_bytes(
+    data: &Bytes,
+    cv: &mut usize,
+    ci: &mut usize,
+    poslens: &[u32],
+    pcur: &mut usize,
+    np: usize,
+) -> Option<(LeF32s, LeI32s, Vec<u32>)> {
+    let lens = take_poslens(poslens, pcur, np)?;
+    let bytes = lens
+        .iter()
+        .map(|&x| x as usize)
+        .sum::<usize>()
+        .checked_mul(4)?;
+    Some((
+        LeF32s::from_le_bytes(take_bytes(data, cv, bytes)?),
+        LeI32s::from_le_bytes(take_bytes(data, ci, bytes)?),
+        lens,
+    ))
+}
+
 /// Like [`take_ragged`] but for hidden states — a val column + row `poslens`, no
 /// idx column. `None` if either read runs past its buffer (see [`take_poslens`],
 /// [`take_f32`]).
@@ -255,7 +603,10 @@ fn take_hidden(
 /// (see `tokenizer_manager::from_scheduler`), so a rejected frame delivers nothing —
 /// `rids` exists precisely so those requests can be failed rather than left
 /// waiting for a `Done` that no longer exists.
-pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded {
+///
+/// `body` is the frame past its tag. The prompt top-logprob columns and the
+/// input-candidate weights are handed on as slices of it, without a copy.
+pub fn for_each_chunk(body: &Bytes, mut route: impl FnMut(ChunkEvent)) -> Decoded {
     let mut decoded = Decoded::default();
     if body.len() < 4 {
         return decoded;
@@ -273,7 +624,8 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
         }};
     }
 
-    let data = &body[4 + hlen..];
+    let frame_data = body.slice(4 + hlen..);
+    let data: &[u8] = &frame_data;
     let mut h = match rmp_serde::from_slice::<BatchHeader>(header) {
         Ok(h) => h,
         Err(_) => reject!(),
@@ -303,6 +655,15 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
         || !per_req_ok(&h.out_tokids_lp_reqlens)
         || !per_req_ok(&h.in_tokids_lp_reqlens)
         || !per_req_ok(&h.hidden_reqlens)
+        || !(h.weight_versions.is_empty() || h.weight_versions.len() == n)
+        || !per_req_ok(&h.image_tokens)
+        || !per_req_ok(&h.audio_tokens)
+        || !per_req_ok(&h.video_tokens)
+        || !(h.decode_latencies.is_empty() || h.decode_latencies.len() == n)
+        || !(h.abort_outputs.is_empty() || h.abort_outputs.len() == n)
+        || !(h.cached_tokens_split.is_empty() || h.cached_tokens_split.len() == n)
+        || !(h.request_stats.is_empty() || h.request_stats.len() == n)
+        || !(h.in_top_weights_lens.is_empty() || h.in_top_weights_lens.len() == n)
     {
         reject!()
     }
@@ -352,6 +713,12 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
     let mut c_id_v = col(n_id, 4);
     let mut c_id_i = col(n_id, 4);
     let mut c_h_v = col(n_h, 4);
+    let n_w = h
+        .in_top_weights_lens
+        .iter()
+        .map(|w| w.unwrap_or(0) as usize)
+        .sum::<usize>();
+    let mut c_w = col(n_w, 4);
 
     // `col` summed every column's span into `base`, so a truncated frame is caught
     // here — the one rejection that is genuinely whole-frame, since it precedes the
@@ -373,12 +740,17 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
         && h.in_top_reqlens.is_empty()
         && h.out_tokids_lp_reqlens.is_empty()
         && h.in_tokids_lp_reqlens.is_empty()
-        && h.hidden_reqlens.is_empty());
+        && h.hidden_reqlens.is_empty()
+        && h.in_top_weights_lens.is_empty());
 
     // Position cursors into the header's per-request `poslens` (ragged + hidden).
     let (mut p_ot, mut p_it, mut p_od, mut p_id, mut p_h) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
     let lens_i = |v: &[u32], i: usize| v.get(i).copied().unwrap_or(0) as usize;
+    // Each key once per frame, shared by the rows.
+    let mut customized_columns = h.customized_info.columns(n);
+    // Shared by every row whose cached-token details name it.
+    let storage_backend: Option<Arc<str>> = h.storage_backend.take().map(Arc::from);
 
     // Decode one request's slice of every column, advancing the cursors. `None` if a
     // read overruns `data` (belt-and-suspenders past the upfront check, which already
@@ -388,11 +760,57 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
     // which is exactly what the streaming decode avoids.
     let mut decode_one = |i: usize| -> Option<ChunkEvent> {
         let token_ids = take_i64(data, &mut c_ids, lens_i(&h.tok_lens, i))?;
+        // The metadata columns after the extras: per-row values, present when a
+        // request in the frame finished or the model is multimodal.
+        let weight_versions = h
+            .weight_versions
+            .get_mut(i)
+            .and_then(Option::take)
+            .unwrap_or_default();
+        let image_tokens = h.image_tokens.get(i).copied().unwrap_or(0);
+        let audio_tokens = h.audio_tokens.get(i).copied().unwrap_or(0);
+        let video_tokens = h.video_tokens.get(i).copied().unwrap_or(0);
+        let decode_latency = h.decode_latencies.get(i).copied().flatten();
+        let abort_output = h.abort_outputs.get(i).copied().unwrap_or(false);
+        let customized_info = CustomizedInfo(
+            customized_columns
+                .iter_mut()
+                .map(|(key, rows)| (key.clone(), std::mem::take(&mut rows[i])))
+                .collect(),
+        );
+        let cached_tokens = h.cached_tokens.get(i).copied().unwrap_or(0);
+        let cached_tokens_details = h.cached_tokens_split.get(i).and_then(|&split| {
+            CachedTokensDetails::from_split(split, cached_tokens, storage_backend.as_ref())
+        });
+        let request_stats = h.request_stats.get_mut(i).and_then(Option::take);
 
         // Plain decode frame (no request in the batch asked for logprobs/hidden):
-        // the extras columns are all zero-width, so skip reading them entirely.
+        // the extras columns are all zero-width, so skip reading them entirely,
+        // and box the metadata only for a row that carries any.
         let extras = if !has_extras {
-            None
+            let has_metadata = !weight_versions.is_empty()
+                || image_tokens != 0
+                || audio_tokens != 0
+                || video_tokens != 0
+                || decode_latency.is_some()
+                || abort_output
+                || !customized_info.is_empty()
+                || cached_tokens_details.is_some()
+                || request_stats.is_some();
+            has_metadata.then(|| {
+                Box::new(ChunkExtras {
+                    weight_versions,
+                    image_tokens,
+                    audio_tokens,
+                    video_tokens,
+                    decode_latency,
+                    abort_output,
+                    customized_info,
+                    cached_tokens_details,
+                    request_stats,
+                    ..Default::default()
+                })
+            })
         } else {
             let (out_lp_val, out_lp_idx) =
                 take_flat(data, &mut c_olp_v, &mut c_olp_i, lens_i(&h.out_lp_lens, i))?;
@@ -406,8 +824,8 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
                 &mut p_ot,
                 lens_i(&h.out_top_reqlens, i),
             )?;
-            let (in_top_val, in_top_idx, in_top_lens) = take_ragged(
-                data,
+            let (in_top_val, in_top_idx, in_top_lens) = take_ragged_bytes(
+                &frame_data,
                 &mut c_it_v,
                 &mut c_it_i,
                 &h.in_top_poslens,
@@ -430,6 +848,17 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
                 &mut p_id,
                 lens_i(&h.in_tokids_lp_reqlens, i),
             )?;
+            // One weight per prompt top-logprob entry, or the frame is
+            // malformed.
+            let in_top_weights = match h.in_top_weights_lens.get(i).copied().flatten() {
+                None => None,
+                Some(count) if count as usize != in_top_val.len() => return None,
+                Some(count) => Some(LeF32s::from_le_bytes(take_bytes(
+                    &frame_data,
+                    &mut c_w,
+                    count as usize * 4,
+                )?)),
+            };
             let (hidden_val, hidden_lens) = take_hidden(
                 data,
                 &mut c_h_v,
@@ -451,6 +880,7 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
                 in_top_val,
                 in_top_idx,
                 in_top_lens,
+                in_top_weights,
                 out_tid_val,
                 out_tid_idx,
                 out_tid_lens,
@@ -459,6 +889,15 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
                 in_tid_lens,
                 hidden_val,
                 hidden_lens,
+                weight_versions,
+                image_tokens,
+                audio_tokens,
+                video_tokens,
+                decode_latency,
+                abort_output,
+                customized_info,
+                cached_tokens_details,
+                request_stats,
                 // Explicit, NOT `..Default::default()` — same reason as `ChunkEvent`
                 // below: a new column must fail to compile here until it is decoded.
                 out_lp_txt: Vec::new(),
@@ -478,7 +917,7 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
             token_ids,
             finish_reason: h.finish_reasons.get(i).cloned().flatten(),
             prompt_tokens: h.prompt_tokens.get(i).copied().unwrap_or(0),
-            cached_tokens: h.cached_tokens.get(i).copied().unwrap_or(0),
+            cached_tokens,
             reasoning_tokens: h.reasoning_tokens.get(i).copied().unwrap_or(0),
             extras,
             // Listed explicitly, NOT `..Default::default()`: a new column added to
@@ -601,17 +1040,20 @@ pub struct ChunkEvent {
     /// Set by the detok shard when the last of `token_ids` is a matched stop
     /// token kept in `output_ids` but left out of `text`.
     pub stop_token_trimmed: bool,
-    /// Logprob + hidden-state columns — `None` unless the request asked for them.
-    /// Boxed to keep the common token/text/finish frame small at large decode
-    /// batches (the decoder allocates it only when a column is non-empty).
+    /// Logprob + hidden-state columns — `None` unless the request asked for them —
+    /// and the rarer per-request metadata. Boxed to keep the common
+    /// token/text/finish frame small at large decode batches (the decoder
+    /// allocates it only when a column is non-empty).
     pub extras: Option<Box<ChunkExtras>>,
 }
 
 /// Logprob + hidden-state columns for a [`ChunkEvent`], allocated only when the
-/// request enabled logprobs / hidden states. Columnar `val`/`idx` (+ ragged `lens`)
-/// buffers arrive pre-decode; the detok shard fills the parallel `*_txt` columns
-/// when `return_text_in_logprobs` is set. In-process only — no serde (see
-/// [`ChunkEvent`]).
+/// request enabled logprobs / hidden states, finished (its weight-version spans
+/// and request stats), has media prompt tokens, its batch carried
+/// `customized_info` or it reports its cached tokens by tier. Columnar
+/// `val`/`idx` (+ ragged `lens`) buffers arrive pre-decode; the detok shard
+/// fills the parallel `*_txt` columns when `return_text_in_logprobs` is set.
+/// In-process only — no serde (see [`ChunkEvent`]).
 #[derive(Debug, Clone, Default)]
 pub struct ChunkExtras {
     /// Output-token logprobs (parallel `val`/`idx`, one entry per new output token).
@@ -625,9 +1067,12 @@ pub struct ChunkExtras {
     pub out_top_val: Vec<f32>,
     pub out_top_idx: Vec<i32>,
     pub out_top_lens: Vec<u32>,
-    pub in_top_val: Vec<f32>,
-    pub in_top_idx: Vec<i32>,
+    pub in_top_val: LeF32s,
+    pub in_top_idx: LeI32s,
     pub in_top_lens: Vec<u32>,
+    /// An input candidate selector's weights, one per `in_top_val` entry
+    /// (`[rows, k]`); `None` for a request without a selector.
+    pub in_top_weights: Option<LeF32s>,
     /// Token-ids logprobs (same ragged layout); set only when `token_ids_logprob` was.
     pub out_tid_val: Vec<f32>,
     pub out_tid_idx: Vec<i32>,
@@ -639,6 +1084,26 @@ pub struct ChunkExtras {
     /// across chunks (the final message has the full set).
     pub hidden_val: Vec<f32>,
     pub hidden_lens: Vec<u32>,
+    /// Which weight version produced which output tokens; on a finished
+    /// request's chunk only.
+    pub weight_versions: Vec<WeightVersionSpan>,
+    /// Media prompt tokens per modality; zero for a text-only request.
+    pub image_tokens: u32,
+    pub audio_tokens: u32,
+    pub video_tokens: u32,
+    /// A finished non-streaming request's decode latency in seconds, from the
+    /// scheduler.
+    pub decode_latency: Option<f64>,
+    /// The scheduler ended this request outside the output stream (see
+    /// [`BatchHeader::abort_outputs`]).
+    pub abort_output: bool,
+    /// The scheduler's `customized_info` for this frame's new output tokens.
+    pub customized_info: CustomizedInfo,
+    /// This request's cached tokens by cache tier, when they say more than
+    /// `cached_tokens` does.
+    pub cached_tokens_details: Option<CachedTokensDetails>,
+    /// A finished request's stats (see [`BatchHeader::request_stats`]).
+    pub request_stats: Option<RequestStats>,
     /// Decoded logprob token text (`return_text_in_logprobs`), parallel to the
     /// `*_idx` buffers; empty when not requested (the tuple's text slot stays null).
     pub out_lp_txt: Vec<String>,
@@ -650,16 +1115,26 @@ pub struct ChunkExtras {
 }
 
 impl ChunkExtras {
-    /// True when no logprob / hidden column carries data — lets the decoder skip the
-    /// box allocation for the common (extras-free) frame.
+    /// True when no column carries data — lets the decoder skip the box
+    /// allocation for the common (extras-free) frame.
     fn is_empty(&self) -> bool {
         self.out_lp_val.is_empty()
             && self.in_lp_val.is_empty()
             && self.out_top_lens.is_empty()
             && self.in_top_lens.is_empty()
+            && self.in_top_weights.is_none()
             && self.out_tid_lens.is_empty()
             && self.in_tid_lens.is_empty()
             && self.hidden_lens.is_empty()
+            && self.weight_versions.is_empty()
+            && self.image_tokens == 0
+            && self.audio_tokens == 0
+            && self.video_tokens == 0
+            && self.decode_latency.is_none()
+            && !self.abort_output
+            && self.customized_info.is_empty()
+            && self.cached_tokens_details.is_none()
+            && self.request_stats.is_none()
     }
 }
 
@@ -733,7 +1208,7 @@ mod tests {
         let framed = frame_decode_batch_cols(&header, &[&data]);
         assert_eq!(framed[0], DISPATCH_TAG_BATCH);
         let mut events = Vec::new();
-        assert!(for_each_chunk(&framed[1..], |ev| events.push(ev)).ok);
+        assert!(for_each_chunk(&framed.slice(1..), |ev| events.push(ev)).ok);
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].rid, Rid::from("1"));
         assert_eq!(events[0].token_ids, vec![10, 11]);
@@ -789,7 +1264,7 @@ mod tests {
 
         let framed = frame_decode_batch_cols(&header, &[&data]);
         let mut routed = 0usize;
-        let decoded = for_each_chunk(&framed[1..], |_| routed += 1);
+        let decoded = for_each_chunk(&framed.slice(1..), |_| routed += 1);
         assert!(!decoded.ok, "malformed frame must be rejected, not decoded");
         assert_eq!(routed, 0, "no request may be routed from a rejected frame");
         // The rid is still reported, so the caller can fail the request that was
@@ -835,7 +1310,7 @@ mod tests {
         let framed = frame_decode_batch_cols(&header, &[&data]);
         let mut routed = 0usize;
         assert!(
-            !for_each_chunk(&framed[1..], |_| routed += 1).ok,
+            !for_each_chunk(&framed.slice(1..), |_| routed += 1).ok,
             "ragged poslens drift must be rejected, not truncated"
         );
 
@@ -868,7 +1343,7 @@ mod tests {
         let framed = frame_decode_batch_cols(&header, &[&data]);
         let mut routed = 0usize;
         assert!(
-            !for_each_chunk(&framed[1..], |_| routed += 1).ok,
+            !for_each_chunk(&framed.slice(1..), |_| routed += 1).ok,
             "hidden poslens drift must be rejected, not truncated"
         );
     }
@@ -891,7 +1366,7 @@ mod tests {
         rmpv::encode::write_value(&mut header, &header_arr).unwrap();
         let framed = frame_decode_batch_cols(&header, &[&[0u8; 4][..]]);
         let mut routed = 0usize;
-        let decoded = for_each_chunk(&framed[1..], |_| routed += 1);
+        let decoded = for_each_chunk(&framed.slice(1..), |_| routed += 1);
         assert!(!decoded.ok);
         assert_eq!(routed, 0, "fails at request 0 — nothing bucketed");
         assert_eq!(
@@ -919,7 +1394,7 @@ mod tests {
         rmpv::encode::write_value(&mut header, &header_arr).unwrap();
         let data: Vec<u8> = vec![0u8; 16]; // 8 bytes too many
         let framed = frame_decode_batch_cols(&header, &[&data]);
-        let decoded = for_each_chunk(&framed[1..], |_| {});
+        let decoded = for_each_chunk(&framed.slice(1..), |_| {});
         assert!(!decoded.ok, "header and data must agree exactly");
     }
 
@@ -945,7 +1420,7 @@ mod tests {
 
         let framed = frame_decode_batch_cols(&header, &[&data]);
         let mut events = Vec::new();
-        assert!(for_each_chunk(&framed[1..], |ev| events.push(ev)).ok);
+        assert!(for_each_chunk(&framed.slice(1..), |ev| events.push(ev)).ok);
         assert_eq!(events.len(), 1);
         // The equality below reuses `from_rid`, so on its own it would hold for
         // any decoder that hashed *something*. These pin the two failure modes it
@@ -1019,7 +1494,7 @@ mod tests {
 
         let framed = frame_decode_batch_cols(&header, &[&data]);
         let mut events = Vec::new();
-        assert!(for_each_chunk(&framed[1..], |ev| events.push(ev)).ok);
+        assert!(for_each_chunk(&framed.slice(1..), |ev| events.push(ev)).ok);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].token_ids, vec![10]);
         let ex0 = events[0]
@@ -1091,7 +1566,7 @@ mod tests {
             let framed = frame_decode_batch_cols(&header, &[&data]);
             let mut events = Vec::new();
             assert!(
-                for_each_chunk(&framed[1..], |ev| events.push(ev)).ok,
+                for_each_chunk(&framed.slice(1..), |ev| events.push(ev)).ok,
                 "frame rejected (zeros={zeros})"
             );
             events
@@ -1129,6 +1604,114 @@ mod tests {
                 .out_lp_val,
             vec![-0.5, -0.6]
         );
+    }
+
+    /// Prompt top logprobs and input candidate weights as Python's egress
+    /// sends them (`testdata/frame_metadata.json`): rows assembled as arrays
+    /// decode as the nested ones do, both reach the request as slices of the
+    /// frame, and weights must count one per entry.
+    #[test]
+    fn prompt_logprob_columns_are_frame_slices_with_their_weights() {
+        let (_, events) = crate::api_server::core::frame_metadata_case("prompt_logprobs");
+        let [nested, flat, plain] = events.as_slice() else {
+            panic!("three requests");
+        };
+        let (nested, flat) = (
+            nested.extras.as_deref().unwrap(),
+            flat.extras.as_deref().unwrap(),
+        );
+        assert_eq!(nested.in_top_lens, vec![0, 2, 2]);
+        assert_eq!(flat.in_top_lens, nested.in_top_lens);
+        assert_eq!(flat.in_top_val, nested.in_top_val);
+        assert_eq!(
+            flat.in_top_idx.iter().collect::<Vec<_>>(),
+            vec![5, 9, 0, 151_000]
+        );
+        assert_eq!(
+            flat.in_top_weights
+                .as_ref()
+                .map(|w| w.iter().collect::<Vec<_>>()),
+            Some(vec![0.7, 0.3, 1.0, 1e-45])
+        );
+        assert!(
+            plain
+                .extras
+                .as_deref()
+                .is_none_or(|ex| ex.in_top_weights.is_none())
+        );
+
+        use rmpv::Value;
+        let arr_u = |xs: &[u32]| Value::Array(xs.iter().map(|&x| Value::from(x)).collect());
+        let frame = |weights: Value, weight_count: usize| {
+            let mut header = vec![
+                Value::Array(vec![Value::from("1")]), // rids
+                Value::Array(vec![Value::Nil]),       // finish
+                arr_u(&[3]),                          // prompt
+                arr_u(&[0]),                          // tok_lens
+                arr_u(&[0]),                          // cached_tokens
+                arr_u(&[0]),                          // reasoning_tokens
+            ];
+            // The extras: two prompt positions, a null one and one of k=2.
+            for column in [
+                &[][..],
+                &[],
+                &[],
+                &[],
+                &[2],
+                &[0, 2],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            ] {
+                header.push(arr_u(column));
+            }
+            // weight_versions .. request_stats, then the weights.
+            for _ in 0..6 {
+                header.push(arr_u(&[]));
+            }
+            header.extend([
+                Value::Binary(Vec::new()),
+                arr_u(&[]),
+                Value::Nil,
+                arr_u(&[]),
+            ]);
+            header.push(Value::Array(vec![weights]));
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &Value::Array(header)).unwrap();
+            let mut data: Vec<u8> = [-0.5f32, -1.5]
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
+            data.extend([3i32, 4].iter().flat_map(|x| x.to_le_bytes()));
+            data.extend(std::iter::repeat_n(0u8, 4 * weight_count));
+            let framed = frame_decode_batch_cols(&bytes, &[&data]);
+            let body = framed.slice(1..);
+            let mut events = Vec::new();
+            let ok = for_each_chunk(&body, |ev| events.push(ev)).ok;
+            (ok, events, body)
+        };
+        let (ok, events, body) = frame(Value::from(2), 2);
+        assert!(ok);
+        let extras = events[0].extras.as_deref().unwrap();
+        // The values are the frame's own bytes, not a copy.
+        let range = body.as_ptr_range();
+        assert!(range.contains(&extras.in_top_val.as_le_bytes().as_ptr()));
+        assert_eq!(extras.in_top_weights.as_ref().map(LeF32s::len), Some(2));
+        // No selector, unlike weights with no entries.
+        let (ok, events, _) = frame(Value::Nil, 0);
+        assert!(
+            ok && events[0]
+                .extras
+                .as_deref()
+                .unwrap()
+                .in_top_weights
+                .is_none()
+        );
+        // One weight short of the entries: the frame is malformed.
+        assert!(!frame(Value::from(1), 1).0);
     }
 
     /// All SEVEN extras families in one frame, each with a distinct length AND
@@ -1187,7 +1770,7 @@ mod tests {
 
         let framed = frame_decode_batch_cols(&header, &[&data]);
         let mut events = Vec::new();
-        assert!(for_each_chunk(&framed[1..], |ev| events.push(ev)).ok);
+        assert!(for_each_chunk(&framed.slice(1..), |ev| events.push(ev)).ok);
         assert_eq!(events.len(), 1);
         let ex = events[0].extras.as_deref().expect("extras present");
 
@@ -1198,8 +1781,8 @@ mod tests {
         assert_eq!(ex.out_top_val, vec![-3.1, -3.2]);
         assert_eq!(ex.out_top_idx, vec![31, 32]);
         assert_eq!(ex.out_top_lens, vec![2]);
-        assert_eq!(ex.in_top_val, vec![-4.1]);
-        assert_eq!(ex.in_top_idx, vec![41]);
+        assert_eq!(ex.in_top_val.iter().collect::<Vec<_>>(), vec![-4.1]);
+        assert_eq!(ex.in_top_idx.iter().collect::<Vec<_>>(), vec![41]);
         assert_eq!(ex.in_top_lens, vec![1]);
         assert_eq!(ex.out_tid_val, vec![-5.1, -5.2]);
         assert_eq!(ex.out_tid_idx, vec![51, 52]);
@@ -1233,11 +1816,89 @@ mod tests {
         let data: Vec<u8> = [7i64, 8].iter().flat_map(|x| x.to_le_bytes()).collect();
         let framed = frame_decode_batch_cols(&header, &[&data]);
         let mut events = Vec::new();
-        assert!(for_each_chunk(&framed[1..], |ev| events.push(ev)).ok);
+        assert!(for_each_chunk(&framed.slice(1..), |ev| events.push(ev)).ok);
         // Each chunk carries its OWN rid — the value a shard keys its table on.
         assert_eq!(events[0].rid, Rid::from("alice"));
         assert_eq!(events[1].rid, Rid::from("bob"));
         assert_ne!(events[0].rid, events[1].rid);
+    }
+
+    /// A finished request's spans ride the frame without any logprob columns;
+    /// only rows that carry metadata get a `ChunkExtras` box.
+    #[test]
+    fn metadata_columns_box_only_the_rows_that_carry_them() {
+        let span = WeightVersionSpan {
+            version: "v".into(),
+            start: 0,
+            end: 1,
+        };
+        let header = BatchHeader {
+            rids: vec!["a".into(), "b".into(), "c".into()],
+            finish_reasons: vec![None, None, None],
+            prompt_tokens: vec![1, 1, 1],
+            tok_lens: vec![1, 1, 1],
+            cached_tokens: vec![0, 0, 0],
+            reasoning_tokens: vec![0, 0, 0],
+            weight_versions: vec![None, Some(vec![span.clone()]), None],
+            ..Default::default()
+        };
+        let header = rmp_serde::to_vec(&header).unwrap();
+        let data: Vec<u8> = [1i64, 2, 3].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let framed = frame_decode_batch_cols(&header, &[&data]);
+        let mut events = Vec::new();
+        assert!(for_each_chunk(&framed.slice(1..), |ev| events.push(ev)).ok);
+        assert!(events[0].extras.is_none() && events[2].extras.is_none());
+        let extras = events[1].extras.as_deref().unwrap();
+        assert_eq!(extras.weight_versions, [span]);
+        assert!(extras.out_lp_val.is_empty() && extras.image_tokens == 0);
+    }
+
+    /// Whatever text the `customized_info` column holds, the frame decodes:
+    /// a well-formed one splits by row, keeping the key order and any JSON
+    /// value; malformed JSON, a wrong shape or a short column costs the batch
+    /// only its `customized_info`.
+    #[test]
+    fn customized_info_text_never_rejects_the_frame() {
+        let decode = |text: &str| {
+            let header = BatchHeader {
+                rids: vec!["a".into(), "b".into()],
+                finish_reasons: vec![None, None],
+                prompt_tokens: vec![1, 1],
+                tok_lens: vec![1, 0],
+                cached_tokens: vec![0, 0],
+                reasoning_tokens: vec![0, 0],
+                customized_info: CustomizedInfoJson(text.as_bytes().to_vec()),
+                ..Default::default()
+            };
+            let header = rmp_serde::to_vec(&header).unwrap();
+            let framed = frame_decode_batch_cols(&header, &[&7i64.to_le_bytes()]);
+            let mut events = Vec::new();
+            assert!(
+                for_each_chunk(&framed.slice(1..), |ev| events.push(ev)).ok,
+                "{text}"
+            );
+            events
+                .into_iter()
+                .map(|ev| {
+                    ev.extras
+                        .map(|extras| extras.customized_info.0)
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = decode(r#"{"z": [[{"k": 1}], []], "a": [[null], ["b'x'"]]}"#);
+        let keys: Vec<&str> = rows[0].iter().map(|(key, _)| &**key).collect();
+        assert_eq!(keys, ["z", "a"]);
+        assert_eq!(rows[0][0].1, [serde_json::json!({"k": 1})]);
+        assert_eq!(rows[1][1].1, [serde_json::json!("b'x'")]);
+        for odd in [
+            "{not json",
+            r#"["a", "list"]"#,
+            r#"{"k": [1, 2]}"#,
+            r#"{"k": [[1]]}"#,
+        ] {
+            assert_eq!(decode(odd), [vec![], vec![]], "{odd}");
+        }
     }
 
     /// The common frame must stay small: logprob/hidden columns are boxed behind
@@ -1271,7 +1932,7 @@ mod rid_recovery_tests {
             let mut header = Vec::new();
             rmpv::encode::write_value(&mut header, &Value::Array(cols)).unwrap();
             let framed = frame_decode_batch_cols(&header, &[]);
-            let decoded = for_each_chunk(&framed[1..], |_| {});
+            let decoded = for_each_chunk(&framed.slice(1..), |_| {});
             assert!(!decoded.ok, "arity {extra_cols}: must reject");
             assert_eq!(
                 decoded.rids,

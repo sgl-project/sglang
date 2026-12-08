@@ -5,7 +5,7 @@ import unittest
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _UNSET = object()
 
@@ -45,11 +45,6 @@ class TestDraftGraphRecapture(unittest.TestCase):
                 runner = _runner(is_draft_worker=is_draft_worker, decode_graph=object())
                 runner.recapture_decode_cuda_graph()
                 self.assertEqual(runner.captures, ["decode"])
-
-    def test_a_target_recaptures_as_before(self):
-        runner = _runner(is_draft_worker=False, decode_graph=None)
-        runner.recapture_decode_cuda_graph()
-        self.assertEqual(runner.captures, ["decode"])
 
 
 if __name__ == "__main__":

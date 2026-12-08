@@ -6,27 +6,117 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from sglang.srt.arg_groups.overrides import (
+from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
-    declare_resolution,
     model_config_of,
     resolved_view,
     resolving_view,
     use_mla_backend,
 )
-from sglang.srt.configs.model_config import is_deepseek_dsa
+from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.configs.model_config import (
+    dsa_shared_kv_providers,
+    get_dsa_index_kpool,
+    get_dsa_index_kpool_compress,
+    is_deepseek_dsa,
+)
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import attn_dp_enabled_of
-from sglang.srt.utils.common import get_device_memory_capacity
+from sglang.srt.utils.device import get_device_memory_capacity
 
 logger = logging.getLogger(__name__)
+
+# GQA prefill attention backends that implement the logical-page KV-shard
+# contract of layers/attention/kv_shard_hooks.py.
+_KV_SHARD_PREFILL_BACKENDS = {"fa3"}
+# Transfer backends whose prefill senders send only their own pages
+# (filter_kv_indices_for_shard_rank) and pair destinations by position.
+_KV_SHARD_TRANSFER_BACKENDS = {"mooncake", "nixl"}
+
+
+def register_kv_shard_prefill_backend(name: str) -> None:
+    """Admit an out-of-tree prefill attention backend for KV sharding."""
+    _KV_SHARD_PREFILL_BACKENDS.add(name)
+
+
+def register_kv_shard_transfer_backend(name: str) -> None:
+    """Admit an out-of-tree disaggregation transfer backend for KV sharding."""
+    _KV_SHARD_TRANSFER_BACKENDS.add(name)
+
+
+# Built-in HiCache storage backends that use ownership-filtered unified keys.
+KV_SHARD_NATIVE_STORAGE_BACKENDS = frozenset({"file", "mooncake"})
+_KV_SHARD_STORAGE_BACKENDS: set[str] = set(KV_SHARD_NATIVE_STORAGE_BACKENDS)
+
+
+def register_kv_shard_storage_backend(name: str) -> None:
+    """Admit an out-of-tree HiCache storage backend for KV sharding."""
+    _KV_SHARD_STORAGE_BACKENDS.add(name)
+
+
+def kv_shard_storage_backend_supported(name: Optional[str]) -> bool:
+    return name in _KV_SHARD_STORAGE_BACKENDS
 
 
 def validate_kv_shard_attention_backend(server_args: Any, cfg: Any = None) -> None:
     cfg = cfg or resolving_view(server_args)
+    if is_qwen_qsa(model_config_of(server_args).hf_config):
+        # QwenSparseAttnBackend serves every full-attention layer whatever
+        # --attention-backend says; it reads the prefix through the shard
+        # scratch only on the CP-TP group sharing path.
+        if not cfg.enable_cp_tp_group_sharing:
+            raise ValueError(
+                "KV sharding for compressed-QSA models (Qwen4-Exp) requires "
+                "CP-TP group sharing: --enable-prefill-cp with --attn-cp-size "
+                "equal to --tp-size."
+            )
+        return
     prefill_backend, _ = attention_backends_of(resolved_view(server_args))
-    if prefill_backend == "fa3":
+    if prefill_backend == "dsa":
+        hf_config = model_config_of(server_args).hf_config
+        if (
+            cfg.device != "cuda"
+            or not cfg.enable_prefill_cp
+            or cfg.attn_cp_size <= 1
+            or cfg.cp_strategy != "interleave"
+            or cfg.pp_size != 1
+        ):
+            raise ValueError(
+                "DSA KV sharding requires CUDA interleave prefill CP > 1 and PP1."
+            )
+        if (
+            cfg.dsa_prefill_backend != "trtllm"
+            or cfg.dsa_decode_backend != "trtllm"
+            or cfg.kv_cache_dtype != "fp8_e4m3"
+            or cfg.page_size != 64
+        ):
+            raise ValueError(
+                "DSA KV sharding requires TRTLLM prefill/decode with fp8_e4m3 "
+                "KV and page size 64."
+            )
+        if (
+            cfg.disaggregation_transfer_backend not in ("mooncake", "nixl")
+            or cfg.enable_dsa_cache_layer_split
+            or get_dsa_index_kpool(hf_config) != 1
+            or get_dsa_index_kpool_compress(hf_config)
+        ):
+            raise ValueError(
+                "DSA KV sharding requires Mooncake or NIXL, uncompressed index_kpool=1 "
+                "and no DSA cache layer splitting."
+            )
+        # Reader layers read their provider's latent KV, but the two-slot
+        # prefix scratch only keeps the current and next layer resident.
+        if dsa_shared_kv_providers(hf_config):
+            raise ValueError(
+                "DSA KV sharding does not support cross-layer KV sharing "
+                "(kv_sharing_config with non-identity source layers)."
+            )
+        return
+    if is_deepseek_dsa(model_config_of(server_args).hf_config):
+        raise ValueError("DSA KV sharding requires the dsa attention backend.")
+    if prefill_backend in _KV_SHARD_PREFILL_BACKENDS:
         return
     if prefill_backend != "trtllm_mla":
         raise ValueError(
@@ -43,6 +133,31 @@ def validate_kv_shard_attention_backend(server_args: Any, cfg: Any = None) -> No
         )
     if cfg.disable_chunked_prefix_cache:
         raise ValueError("KV sharding with trtllm_mla requires chunked prefix caching.")
+
+
+def check_kv_shard_storage(
+    *,
+    storage_backend: str,
+    host_memory_mode: str,
+    key_scheme: str,
+) -> None:
+    """Validate KV-sharded storage at launch and at runtime attach."""
+    if not kv_shard_storage_backend_supported(storage_backend):
+        raise ValueError(
+            f"HiCache storage backend {storage_backend!r} does not support KV sharding."
+        )
+    if storage_backend not in KV_SHARD_NATIVE_STORAGE_BACKENDS:
+        return
+    if host_memory_mode != "cache":
+        raise ValueError(
+            "--enable-kv-cache-sharding requires --hicache-host-memory-mode "
+            "cache with a storage backend."
+        )
+    if key_scheme != "unified":
+        raise ValueError(
+            "--enable-kv-cache-sharding requires --hicache-storage-key-scheme "
+            f"unified with the {storage_backend} storage backend."
+        )
 
 
 def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) -> None:
@@ -64,9 +179,19 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
             "page, which is incompatible with local decode."
         )
     if cfg.speculative_algorithm is not None:
-        raise ValueError(
-            "--enable-kv-cache-sharding does not support speculative decoding."
-        )
+        model_config = model_config_of(server_args)
+        # PP1 is checked once by the DSA backend gate below.
+        if (
+            cfg.speculative_algorithm != "EAGLE"
+            or model_config.hf_config.architectures[0] != "GlmMoeDsaForCausalLM"
+            or model_config.num_nextn_predict_layers != 1
+            or cfg.speculative_eagle_topk != 1
+            or cfg.enable_multi_layer_eagle
+        ):
+            raise ValueError(
+                "KV sharding supports speculative decoding only for GLM DSA "
+                "single-layer NextN MTP with EAGLE and topk=1."
+            )
     if cfg.dllm_algorithm is not None:
         raise ValueError(
             "--enable-kv-cache-sharding does not support diffusion language "
@@ -80,20 +205,12 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
             "not support "
             f"--radix-cache-backend={cfg.radix_cache_backend!r}."
         )
-    tree_core_backend = envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.get()
-    # A disabled radix cache never matches or inserts, so its tree core never
-    # sees a rotation base; chunked continuations keep the base on the request.
-    if not cfg.disable_radix_cache and tree_core_backend != "python":
+    if (
+        cfg.enable_unified_cache_external_linker
+        and cfg.unified_cache_external_linker_backend != "mooncake"
+    ):
         raise ValueError(
-            "--enable-kv-cache-sharding requires the Python UnifiedTreeCore: "
-            f"SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND={tree_core_backend!r} is "
-            "not supported for sharded KV."
-        )
-    if cfg.enable_unified_cache_external_linker:
-        raise ValueError(
-            "--enable-kv-cache-sharding does not support "
-            "--enable-unified-cache-external-linker: load-back allocates "
-            "through the flat allocator API."
+            "--enable-kv-cache-sharding supports only the Mooncake external linker."
         )
     if cfg.enable_streaming_session:
         raise ValueError(
@@ -120,12 +237,36 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
             "(--dcp-size) are mutually exclusive users of the widened "
             "allocator index space."
         )
-    if cfg.enable_hierarchical_cache:
+    if cfg.enable_prefill_cp and cfg.attn_cp_size > 1 and cfg.cp_kv_layout is not None:
         raise ValueError(
-            "--enable-kv-cache-sharding does not support "
-            "--enable-hierarchical-cache yet: HiCache backup/load assumes "
-            "each rank holds full pages."
+            "--enable-kv-cache-sharding and --cp-kv-layout cannot be combined: "
+            "each sets the KV cache layout across the prefill CP ranks."
         )
+    storage_backend = cfg.hicache_storage_backend
+    if cfg.enable_hierarchical_cache and storage_backend is not None:
+        check_kv_shard_storage(
+            storage_backend=storage_backend,
+            host_memory_mode=cfg.hicache_host_memory_mode,
+            key_scheme=cfg.hicache_storage_key_scheme,
+        )
+    if cfg.enable_hierarchical_cache and is_deepseek_dsa(
+        model_config_of(server_args).hf_config
+    ):
+        if storage_backend in KV_SHARD_NATIVE_STORAGE_BACKENDS:
+            raise ValueError(
+                "--enable-kv-cache-sharding does not support "
+                "--hicache-storage-backend for DSA models: sharded storage "
+                "I/O covers only the KV host pool, not the indexer pool."
+            )
+        if cfg.hicache_host_memory_mode != "cache":
+            raise ValueError("CP-sharded DSA HiCache requires host memory mode cache")
+        if cfg.hicache_io_backend != "kernel" or cfg.hicache_mem_layout not in (
+            "layer_first",
+            "page_first",
+        ):
+            raise ValueError(
+                "CP-sharded DSA HiCache requires kernel I/O with layer_first or page_first"
+            )
     if cfg.enable_lmcache:
         raise ValueError(
             "--enable-kv-cache-sharding does not support --enable-lmcache."
@@ -168,7 +309,7 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
         )
 
     validate_kv_shard_attention_backend(server_args, cfg)
-    if cfg.disaggregation_transfer_backend not in ("mooncake", "nixl"):
+    if cfg.disaggregation_transfer_backend not in _KV_SHARD_TRANSFER_BACKENDS:
         raise ValueError(
             "--enable-kv-cache-sharding currently only supports the mooncake "
             "and nixl transfer backends: both route sends through "
@@ -184,11 +325,6 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
         )
 
     if use_mla_backend(server_args):
-        if is_deepseek_dsa(model_config.hf_config):
-            raise ValueError(
-                "--enable-kv-cache-sharding does not support DSA models yet "
-                "(indexer buffers are not striped)."
-            )
         if cfg.attn_cp_size <= 1:
             if attn_dp_enabled_of(cfg):
                 raise ValueError(
@@ -264,15 +400,20 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
             page_size,
         )
 
-    if cfg.cuda_graph_config.prefill.backend != Backend.DISABLED:
+    graph_config = cfg.cuda_graph_config
+    if graph_config.prefill.backend != Backend.DISABLED:
         logger.warning(
             "Prefill CUDA graph (%s) is incompatible with "
             "--enable-kv-cache-sharding; disabling it.",
             cfg.cuda_graph_config.prefill.backend,
         )
-        declarations["cuda_graph_config"] = with_phase(
-            cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
-        )
+        graph_config = with_phase(graph_config, Phase.PREFILL, backend=Backend.DISABLED)
+    if cfg.speculative_algorithm is not None:
+        # P-side draft-extend uses the request's shard plan; ordinary speculative
+        # graph capture has neither that plan nor logical-page allocations.
+        graph_config = with_phase(graph_config, Phase.DECODE, backend=Backend.DISABLED)
+    if graph_config != cfg.cuda_graph_config:
+        declarations["cuda_graph_config"] = graph_config
 
     if declarations:
         declare_resolution(

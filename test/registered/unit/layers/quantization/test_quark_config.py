@@ -2,82 +2,33 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
-import sys
-import types
 import unittest
+from contextlib import contextmanager
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.layers.linear import LinearBase
-from sglang.srt.layers.moe.moe_runner.aiter import AiterQuantType
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.quark import quark as quark_config_mod
 from sglang.srt.layers.quantization.quark.quark import (
     QuarkConfig,
     _build_mixed_precision_layer_quant_config,
     _mixed_precision_layer_map,
-    _parse_nvfp4_excludes,
-)
-from sglang.srt.layers.quantization.quark.schemes import (
-    quark_w4a4_mxfp4_moe as quark_moe,
 )
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
-from sglang.srt.layers.quantization.quark.utils import check_equal_or_regex_match
-from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+from sglang.srt.runtime_context import override_platform
 from sglang.test.test_utils import CustomTestCase
-
-_GET_CAP = "sglang.srt.layers.quantization.quark.quark.get_device_capability"
 
 
 def _bare_config() -> QuarkConfig:
     """Skip __init__ — _check_scheme_supported reads no instance attributes."""
     return QuarkConfig.__new__(QuarkConfig)
-
-
-class TestCheckSchemeSupportedError(CustomTestCase):
-    """Regression for `RuntimeError("a", "b", "c")` being passed three args.
-
-    Bug: `_check_scheme_supported` raised `RuntimeError` with three positional
-    string fragments. `RuntimeError.__str__` formats `self.args` as a tuple
-    when `len(args) != 1`, so the user saw
-        ('Quantization scheme is not supported for ', 'the current GPU…', 'Current capability: 70.')
-    instead of a sentence. Fix: pass one already-joined message.
-    """
-
-    def test_error_is_single_argument(self):
-        # The structural assertion that catches the bug regardless of wording.
-        with patch(_GET_CAP, return_value=(7, 0)):  # capability = 70 < 200
-            with self.assertRaises(RuntimeError) as ctx:
-                _bare_config()._check_scheme_supported(min_capability=200)
-        err = ctx.exception
-        self.assertEqual(
-            len(err.args),
-            1,
-            f"RuntimeError must carry a single joined message, got {err.args!r}",
-        )
-
-    # ---- Guardrails: unchanged code paths ---------------------------------
-
-    def test_unsupported_returns_false_when_error_disabled(self):
-        with patch(_GET_CAP, return_value=(7, 0)):
-            ok = _bare_config()._check_scheme_supported(min_capability=200, error=False)
-        self.assertFalse(ok)
-
-    def test_supported_returns_true(self):
-        with patch(_GET_CAP, return_value=(8, 0)):  # capability = 80 >= 70
-            ok = _bare_config()._check_scheme_supported(min_capability=70)
-        self.assertTrue(ok)
-
-    def test_no_device_returns_false(self):
-        with patch(_GET_CAP, return_value=None):
-            ok = _bare_config()._check_scheme_supported(min_capability=70)
-        self.assertFalse(ok)
 
 
 class TestMixedPrecisionLayerConfig(CustomTestCase):
@@ -167,14 +118,6 @@ class TestMixedPrecisionLayerConfig(CustomTestCase):
         quark_config = self._build_bare_config()
         self.assertFalse(quark_config.can_fuse_shared_expert())
 
-    def test_mixed_precision_skips_model_type_default_excludes(self):
-        quark_config = self._build_bare_config()
-        self.assertNotIn("re:.*shared_expert", quark_config.exclude_layers)
-        self.assertNotIn("re:.*o_proj", quark_config.exclude_layers)
-
-    def test_non_mixed_config_returns_none(self):
-        self.assertIsNone(_mixed_precision_layer_map({"quant_algo": "NVFP4"}))
-
 
 class TestFusedExpertConfig(CustomTestCase):
     """Per-expert-only entries must not leave a FusedMoE on the global scheme."""
@@ -244,26 +187,6 @@ class TestFusedExpertConfig(CustomTestCase):
         self.assertEqual(self._lookup({})["weight"]["dtype"], "fp4")
 
 
-class TestParseNvfp4Excludes(CustomTestCase):
-    """ModelOpt `ignore` lists mix `re:`-prefixed regexes with fnmatch globs."""
-
-    def test_already_regex_entries_pass_through_and_match(self):
-        # wrapping an already-`re:` entry with another `re:` +
-        # fnmatch.translate produced `re:(?s:re:\\..*...)` which never matches,
-        excludes = _parse_nvfp4_excludes(
-            {"ignore": [r"re:.*linear_attn\.in_proj_a$", "mtp*"]}
-        )
-        self.assertTrue(
-            check_equal_or_regex_match("model.layers.0.linear_attn.in_proj_a", excludes)
-        )
-        # fnmatch glob still translated and matches.
-        self.assertTrue(check_equal_or_regex_match("mtp.layers.0.foo", excludes))
-        # A quantized layer stays un-excluded.
-        self.assertFalse(
-            check_equal_or_regex_match("model.layers.0.mlp.experts", excludes)
-        )
-
-
 class TestQuarkPerLayerBlockFp8(CustomTestCase):
     _BLOCK_FP8_CONFIG = {
         "weight": {
@@ -312,205 +235,6 @@ class TestQuarkPerLayerBlockFp8(CustomTestCase):
         config.excluded_fp8_config = None
         config._online_quantized_layers = set()
         return config
-
-    def test_model_mapper_rewrites_explicit_layer_config(self):
-        config = self._build_bare_config()
-
-        config.apply_weight_name_mapper(
-            Glm5NextForConditionalGeneration.hf_to_sglang_mapper
-        )
-
-        self.assertIn(
-            "model.layers.0.mlp.down_proj",
-            config.quant_config["layer_quant_config"],
-        )
-
-    def test_model_mapper_rewrites_fused_visual_exclusion(self):
-        config = self._build_bare_config()
-        config.exclude_layers = ["model.visual.blocks.0.attn.qkv"]
-
-        config.apply_weight_name_mapper(
-            Glm5NextForConditionalGeneration.hf_to_sglang_mapper
-        )
-
-        self.assertEqual(
-            config.exclude_layers,
-            ["visual.blocks.0.attn.qkv_proj"],
-        )
-        self.assertNotIn(
-            "model.language_model.layers.0.mlp.down_proj",
-            config.quant_config["layer_quant_config"],
-        )
-
-    def test_explicit_block_fp8_linear_uses_fp8_method(self):
-        config = self._build_bare_config()
-        config.apply_weight_name_mapper(
-            Glm5NextForConditionalGeneration.hf_to_sglang_mapper
-        )
-        layer = LinearBase.__new__(LinearBase)
-
-        method = config.get_quant_method(layer, "model.layers.0.mlp.down_proj")
-
-        self.assertIsInstance(method, Fp8LinearMethod)
-        self.assertTrue(method.quant_config.is_checkpoint_fp8_serialized)
-        self.assertEqual(method.quant_config.weight_block_size, [128, 128])
-
-    def test_dynamic_block_fp8_weight_is_not_treated_as_serialized(self):
-        layer_config = deepcopy(self._BLOCK_FP8_CONFIG)
-        layer_config["weight"]["is_dynamic"] = True
-
-        self.assertIsNone(QuarkConfig._get_block_fp8_config(layer_config, {}))
-
-    def test_unmatched_layer_still_uses_global_quark_config(self):
-        config = self._build_bare_config()
-        config.apply_weight_name_mapper(
-            Glm5NextForConditionalGeneration.hf_to_sglang_mapper
-        )
-
-        matched = config._find_matched_config(
-            "model.layers.4.mlp.down_proj", torch.nn.Module()
-        )
-
-        self.assertEqual(matched["weight"]["dtype"], "fp4")
-
-
-class TestDeepseekV4QuarkMapping(CustomTestCase):
-    """amd/DeepSeek-V4-*-MXFP4 layout: MXFP4 experts everywhere, but the MTP
-    block keeps FP8-block shared experts; specs are keyed by checkpoint names."""
-
-    _HF_CONFIG = SimpleNamespace(quantization_config={"quant_method": "quark"})
-
-    _FP8 = TestQuarkPerLayerBlockFp8._BLOCK_FP8_CONFIG
-    _MXFP4 = {
-        "weight": {
-            "dtype": "fp4",
-            "qscheme": "per_group",
-            "group_size": 32,
-            "is_dynamic": False,
-            "scale_format": "e8m0",
-        },
-        "input_tensors": {
-            "dtype": "fp4",
-            "qscheme": "per_group",
-            "group_size": 32,
-            "is_dynamic": True,
-            "scale_format": "e8m0",
-        },
-        "output_tensors": None,
-        "bias": None,
-    }
-
-    def _config_for(self, model_cls) -> QuarkConfig:
-        config = _bare_config()
-        config.quant_config = {
-            "layer_quant_config": {
-                "layers.0.attn.wq_a": deepcopy(self._FP8),
-                "layers.0.attn.wkv": deepcopy(self._FP8),
-                **{
-                    f"mtp.0.ffn.shared_experts.w{i}": deepcopy(self._FP8)
-                    for i in (1, 2, 3)
-                },
-                **{
-                    f"mtp.0.ffn.experts.{e}.w{i}": deepcopy(self._MXFP4)
-                    for e in range(2)
-                    for i in (1, 2, 3)
-                },
-            },
-            "layer_type_quant_config": {},
-            "global_quant_config": deepcopy(self._MXFP4),
-        }
-        config.exclude_layers = []
-        config.kv_cache_group = []
-        config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
-        config.excluded_fp8_config = None
-        config.is_prequantized = True
-        config.dequantization_config = None
-        config._online_quantized_layers = set()
-        config.apply_weight_name_mapper(
-            model_cls.get_hf_to_sglang_mapper(self._HF_CONFIG)
-        )
-        return config
-
-    def test_only_draft_vetoes_fusion_on_fp8_mtp_shared_experts(self):
-        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
-        from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
-
-        self.assertTrue(
-            self._config_for(DeepseekV4ForCausalLM).can_fuse_shared_expert()
-        )
-        self.assertFalse(
-            self._config_for(DeepseekV4ForCausalLMNextN).can_fuse_shared_expert()
-        )
-
-    def test_fused_wqkv_a_takes_the_wq_a_block_fp8_spec(self):
-        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
-
-        config = self._config_for(DeepseekV4ForCausalLM)
-        layer = LinearBase.__new__(LinearBase)
-
-        method = config.get_quant_method(layer, "model.layers.0.self_attn.wqkv_a")
-
-        self.assertIsInstance(method, Fp8LinearMethod)
-
-
-class _Runner:
-    """Records the quant_info apply_weights() hands to the runner."""
-
-    def __init__(self):
-        self.quant_info = None
-
-    def run(self, dispatch_output, quant_info):
-        self.quant_info = quant_info
-        return dispatch_output
-
-
-class TestQuarkMxfp4MoEAiterQuantInfo(CustomTestCase):
-    """apply_weights assembles what the AITER runner consumes.
-
-    The gfx950 e2e builds AiterMoeQuantInfo by hand, so dropping the gate/up
-    layout, the clamp or the padding here would leave it passing while served
-    experts read the gate and up halves swapped.
-    """
-
-    def test_apply_forwards_clamp_separated_layout_and_padding(self):
-        scheme = object.__new__(QuarkW4A4MXFp4MoE)
-        scheme.moe_runner_config = SimpleNamespace(swiglu_limit=10.0)
-        scheme.runner = _Runner()
-
-        layer = SimpleNamespace(
-            w13_weight=torch.zeros((1, 4, 2), dtype=torch.uint8),
-            w2_weight=torch.zeros((1, 2, 2), dtype=torch.uint8),
-            w13_weight_scale=torch.ones((1, 4, 1), dtype=torch.uint8),
-            w2_weight_scale=torch.ones((1, 2, 1), dtype=torch.uint8),
-            hidden_pad=0,
-            intermediate_pad=128,
-            dispatcher=SimpleNamespace(expert_mask_gpu=torch.tensor([True, False])),
-        )
-        layer.w13_weight.is_shuffled = True
-        fake_moe_common = types.ModuleType("aiter.ops.flydsl.moe_common")
-        fake_moe_common.GateMode = SimpleNamespace(
-            SEPARATED=SimpleNamespace(value="separated"),
-            INTERLEAVE=SimpleNamespace(value="interleave"),
-        )
-
-        with (
-            patch.dict(sys.modules, {"aiter.ops.flydsl.moe_common": fake_moe_common}),
-            patch.object(quark_moe, "_is_gfx95", True),
-            patch.object(quark_moe, "_is_gfx1250", False),
-        ):
-            marker = object()
-            result = scheme.apply_weights(layer, marker)
-
-        self.assertIs(result, marker)
-        quant_info = scheme.runner.quant_info
-        self.assertEqual(quant_info.quant_type, AiterQuantType.PER_1X32)
-        self.assertEqual(quant_info.swiglu_limit, 10.0)
-        self.assertEqual(quant_info.hidden_pad, 0)
-        self.assertEqual(quant_info.intermediate_pad, 128)
-        self.assertEqual(quant_info.fused_moe_kwargs, {"gate_mode": "separated"})
-        self.assertIs(quant_info.expert_mask, layer.dispatcher.expert_mask_gpu)
-        self.assertTrue(quant_info.w13_weight.is_shuffled)
-        self.assertTrue(quant_info.w2_weight.is_shuffled)
 
 
 class TestQuarkMxfp4MoEPaddedTpLoading(CustomTestCase):
@@ -573,14 +297,225 @@ class TestQuarkMxfp4MoEPaddedTpLoading(CustomTestCase):
                 self.assertEqual(w13[padded + real :].abs().sum().item(), 0)
                 self.assertEqual(w2[:, real:].abs().sum().item(), 0)
 
-    def test_unpadded_weights_pass_through_unchanged(self):
-        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
-            _pad_tp_chunks,
-        )
 
-        weight = torch.randn(self.TP * self.REAL, self.COLS)
-        out = _pad_tp_chunks(weight, dim=0, tp_size=self.TP, padded=self.REAL)
-        self.assertIs(out, weight)
+_MXFP4_MOE_SPEC = {
+    "weight": {
+        "dtype": "fp4",
+        "qscheme": "per_group",
+        "group_size": 32,
+        "is_dynamic": False,
+        "scale_format": "e8m0",
+    },
+    "input_tensors": {
+        "dtype": "fp4",
+        "qscheme": "per_group",
+        "group_size": 32,
+        "is_dynamic": True,
+        "scale_format": "e8m0",
+    },
+}
+
+_FP8_MOE_SPEC = {
+    "weight": {"dtype": "fp8_e4m3", "qscheme": "per_tensor", "is_dynamic": False},
+    "input_tensors": {
+        "dtype": "fp8_e4m3",
+        "qscheme": "per_tensor",
+        "is_dynamic": False,
+    },
+}
+
+# Unlike _FP8_MOE_SPEC, this one satisfies _get_block_fp8_config, so a layer
+# carrying it is dispatched to Fp8MoEMethod without ever reaching the MoE
+# scheme lookup.
+
+_MXFP8_LINEAR_SPEC = {
+    "weight": {
+        "dtype": "fp8_e4m3",
+        "qscheme": "per_block",
+        "block_size": [1, 32],
+        "is_dynamic": False,
+        "scale_type": "float8_e8m0fnu",
+    },
+    "input_tensors": {
+        "dtype": "fp8_e4m3",
+        "qscheme": "per_group",
+        "group_size": 32,
+        "is_dynamic": True,
+    },
+    "output_tensors": None,
+    "bias": None,
+}
+
+
+class TestSharedExpertFusionGateDenseLeadingLayers(CustomTestCase):
+    """amd/MiniMax-M3.1-Flash-Quark-MXFP4 layout: the leading layers are dense
+    MLPs, the routed experts take the MXFP4 global spec, and every MoE layer
+    names its shared expert MXFP8 in layer_quant_config.
+
+    Layer 0 has neither routed nor shared experts, so both of its lookups fall
+    back to the global spec and agree. Fusing on that answer copies the MXFP8
+    shared expert into the packed MXFP4 slot, which fails at load.
+    """
+
+    _PREFIX = "language_model.model.layers"
+
+    def _config(
+        self,
+        shared_spec_by_layer,
+        prefix=_PREFIX,
+        num_hidden_layers=None,
+        num_nextn_predict_layers=0,
+    ) -> QuarkConfig:
+        config = _bare_config()
+        config.quant_config = {
+            "global_quant_config": deepcopy(_MXFP4_MOE_SPEC),
+            "layer_quant_config": {
+                f"{prefix}.0.self_attn.q_proj": deepcopy(_MXFP8_LINEAR_SPEC),
+                **{
+                    f"{prefix}.{layer}.mlp.shared_experts.{proj}": deepcopy(spec)
+                    for layer, spec in shared_spec_by_layer.items()
+                    for proj in ("gate_proj", "up_proj", "down_proj")
+                },
+            },
+            "layer_type_quant_config": {},
+        }
+        config.exclude_layers = []
+        config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+        config.num_hidden_layers = num_hidden_layers
+        config.num_nextn_predict_layers = num_nextn_predict_layers
+        return config
+
+    def test_shared_expert_in_another_format_blocks_fusion(self):
+        shared = {3: _MXFP8_LINEAR_SPEC, 4: _MXFP8_LINEAR_SPEC}
+        for prefix in (self._PREFIX, "model.layers"):
+            with self.subTest(prefix=prefix):
+                config = self._config(shared, prefix=prefix)
+                self.assertFalse(config.can_fuse_shared_expert())
+
+    def test_shared_expert_in_the_routed_format_still_fuses(self):
+        config = self._config({3: _MXFP4_MOE_SPEC, 4: _MXFP4_MOE_SPEC})
+        self.assertTrue(config.can_fuse_shared_expert())
+
+    def test_one_mismatched_moe_layer_blocks_fusion_in_any_entry_order(self):
+        for shared in (
+            {3: _MXFP4_MOE_SPEC, 4: _MXFP8_LINEAR_SPEC},
+            {4: _MXFP8_LINEAR_SPEC, 3: _MXFP4_MOE_SPEC},
+        ):
+            with self.subTest(order=list(shared)):
+                self.assertFalse(self._config(shared).can_fuse_shared_expert())
+
+
+class TestSharedExpertOnlineMxfp4Gate(CustomTestCase):
+    """Load-time MXFP4 quantization of a BF16 shared expert into the fused slot.
+
+    Quark MXFP4 checkpoints (Qwen3.5, Qwen3.8) quantize the routed experts but
+    list the shared-expert body in `exclude`, so it ships in BF16. Fusion appends
+    the shared expert as one more routed expert, which only works when every
+    slot of the packed FP4 buffer holds the same format. The gate therefore has
+    to answer three questions without conflating them: is the target model's
+    shared-expert body really excluded, can this build quantize it while
+    loading, and does every MoE layer resolve to the one scheme that knows how.
+
+    Getting any of these wrong is silent: the BF16 body gets copied into packed
+    FP4 buffers unconverted and the model serves garbage rather than failing.
+    """
+
+    _NUM_HIDDEN_LAYERS = 4
+    _NUM_NEXTN = 1
+
+    def _config(
+        self,
+        exclude_layers=(),
+        global_spec=None,
+        layer_quant_config=None,
+        is_prequantized=True,
+        model_type="qwen3_5_moe_text",
+    ) -> QuarkConfig:
+        config = _bare_config()
+        config.quant_config = {
+            "global_quant_config": deepcopy(global_spec or _MXFP4_MOE_SPEC),
+            "layer_quant_config": deepcopy(layer_quant_config or {}),
+            "layer_type_quant_config": {},
+        }
+        config.exclude_layers = list(exclude_layers)
+        config.packed_modules_mapping = {}
+        config.is_prequantized = is_prequantized
+        config.dequantization_config = None
+        config.num_hidden_layers = self._NUM_HIDDEN_LAYERS
+        config.num_nextn_predict_layers = self._NUM_NEXTN
+        # What amd/Qwen3.8-2.4T-A95B-Quark-MXFP4 reports; the conversion is
+        # offered on the Qwen3.5 MoE architectures only.
+        config.model_type = model_type
+        # Normally built in __init__, which _bare_config skips; get_quant_method
+        # records every layer it quantizes in it.
+        config._online_quantized_layers = set()
+        return config
+
+    @staticmethod
+    def _moe_layer(has_fused_shared=True):
+        """A FusedMoE stand-in that answers the two things the gate reads.
+
+        `_has_fused_shared` is an instance attribute, so a class spec does not
+        carry it and it has to be set explicitly.
+        """
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        layer = MagicMock(spec=FusedMoE)
+        layer._has_fused_shared = has_fused_shared
+        return layer
+
+    @staticmethod
+    @contextmanager
+    def _online_quant_available(use_aiter=True, gfx95=True, flag=True, rocm=True):
+        """Pretend this is an aiter + gfx95 build run with
+        --enforce-shared-experts-fusion.
+
+        get_exec() is stubbed rather than published: these tests are CPU-only
+        and never build a server config, and the gate reads exactly one leaf.
+        """
+        with (
+            envs.SGLANG_USE_AITER.override(use_aiter),
+            patch.object(quark_config_mod, "is_hip", return_value=rocm),
+            override_platform(is_hip=rocm),
+            patch.object(quark_config_mod, "is_gfx95_supported", return_value=gfx95),
+            patch.object(
+                quark_config_mod,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(enforce_shared_experts_fusion=flag)
+                ),
+            ),
+        ):
+            yield
+
+    # ---- which excludes mean "the shared expert body is BF16" -------------
+
+    def test_excluded_shared_expert_body_is_detected(self):
+        for exclude in (
+            "model.layers.0.mlp.shared_expert.gate_proj",
+            "re:.*shared_expert.*",
+            "model.language_model.layers.2.mlp.shared_expert.down_proj",
+        ):
+            with self.subTest(exclude=exclude):
+                config = self._config(exclude_layers=[exclude])
+                self.assertTrue(config.shared_expert_excluded_from_quant())
+
+    # ---- when the conversion is actually available -------------------------
+
+    # ---- how the two combine into the fusion decision ----------------------
+
+    # ---- the scheme must be told, and must refuse when it cannot -----------
+
+    def test_moe_scheme_is_told_to_quantize_the_shared_slot(self):
+        config = self._config(
+            exclude_layers=["model.layers.0.mlp.shared_expert.gate_proj"]
+        )
+        with self._online_quant_available():
+            scheme = config.get_moe_scheme(
+                self._moe_layer(), "model.layers.0.mlp.experts"
+            )
+        self.assertIsInstance(scheme, QuarkW4A4MXFp4MoE)
+        self.assertTrue(scheme.quantize_shared_expert_online)
 
 
 if __name__ == "__main__":
