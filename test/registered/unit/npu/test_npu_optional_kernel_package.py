@@ -304,6 +304,84 @@ with patch.object(PlatformInfo, "detect", return_value=PlatformInfo(device_type=
             )
         self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
 
+    def test_argmax_resolves_installed_package_once(self):
+        with TemporaryDirectory() as tmp:
+            operators = Path(tmp) / "sgl_kernel_npu" / "operators"
+            operators.mkdir(parents=True)
+            (operators.parent / "__init__.py").touch()
+            (operators / "__init__.py").touch()
+            (operators / "sample.py").write_text(
+                "import torch\n"
+                "\n"
+                "def row_argmax(logits):\n"
+                "    return torch.argmax(logits, dim=-1)\n"
+            )
+            proc = _run(
+                """
+import torch
+from unittest.mock import patch
+
+from sglang.kernels import npu_ops
+from sglang.kernels.ops.sampling import PlatformInfo, argmax
+
+
+class NpuLogits(torch.Tensor):
+    is_cuda = True
+
+
+logits = torch.zeros(2, 4096)
+logits[0, 29] = logits[1, 73] = 1
+logits = logits.as_subclass(NpuLogits)
+with patch.object(npu_ops, "_import_ops", wraps=npu_ops._import_ops) as resolve:
+    with patch.object(PlatformInfo, "detect", return_value=PlatformInfo(device_type="npu")):
+        for _ in range(3):
+            assert argmax(logits).tolist() == [29, 73]
+    assert resolve.call_count == 1, resolve.call_args_list
+""",
+                pythonpath=tmp,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+
+    def test_situ_and_mul_resolves_once(self):
+        proc = _run(
+            """
+import types
+
+import torch
+from unittest.mock import patch
+
+from sglang.kernels import npu_ops
+
+
+def situ_and_mul(x):
+    half = x.shape[-1] // 2
+    return x[..., :half] * x[..., half:]
+
+
+def fake_import(submodule, attr):
+    if attr is None:
+        return types.SimpleNamespace()
+    if isinstance(attr, tuple):
+        return tuple(situ_and_mul for _ in attr)
+    return situ_and_mul
+
+
+# activation.py pulls in the quantization chain, which resolves every NPU op at
+# module level; a real install makes those imports succeed.
+with patch.object(npu_ops, "_import_ops", side_effect=fake_import):
+    from sglang.srt.layers.activation import SituAndMul
+
+op = SituAndMul()
+x = torch.tensor([[1., 2., 3., 4.]])
+expected = torch.tensor([[3., 8.]])
+with patch.object(npu_ops, "_import_ops", side_effect=fake_import) as resolve:
+    for _ in range(3):
+        torch.testing.assert_close(op.forward_npu(x), expected)
+    assert resolve.call_count == 1, resolve.call_args_list
+"""
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
