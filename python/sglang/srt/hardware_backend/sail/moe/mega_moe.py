@@ -19,13 +19,14 @@ from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils import get_device_sm
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
 
+_device_sm = get_device_sm()
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _MEGA_HIT_LOGGER = logging.getLogger("mega_moe")
 

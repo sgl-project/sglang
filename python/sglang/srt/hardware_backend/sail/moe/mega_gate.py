@@ -3,10 +3,11 @@
 import functools
 
 from sglang.srt.environ import envs
-from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.runtime_context import get_forward
+from sglang.srt.utils import get_device_sm
 from sglang.srt.utils.log_utils import print_info_once
 
+_device_sm = get_device_sm()
 _FALLBACK_MSG = "MegaGate fallback: the regular router keeps routing"
 # DeepGEMM bf16_mega_gate scores one token block per launch.
 _MEGA_GATE_MAX_ROWS = 2048

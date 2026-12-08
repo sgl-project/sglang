@@ -2,6 +2,7 @@
 
 import ast
 import copy
+import importlib.util
 import runpy
 import sys
 import unittest
@@ -96,6 +97,22 @@ def quant_config(targets=None, ignore=None):
         },
         ignore=ignore or [],
     )
+
+
+class TestSailMegaMoEImports(CustomTestCase):
+    def test_runtime_modules_probe_the_public_device_api(self):
+        from sglang.srt.hardware_backend.sail.moe import mega_gate
+
+        for module in (sail, mega_gate):
+            with self.subTest(module=module.__name__):
+                spec = importlib.util.spec_from_file_location(
+                    module.__name__, module.__file__
+                )
+                isolated = importlib.util.module_from_spec(spec)
+                with patch("sglang.srt.utils.get_device_sm", return_value=89) as probe:
+                    spec.loader.exec_module(isolated)
+                probe.assert_called_once_with()
+                self.assertEqual(isolated._device_sm, 89)
 
 
 class TestSailMegaMoEQuantization(CustomTestCase):
@@ -634,6 +651,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
             activation_scheme="dynamic",
         )
         method.use_mxfp8 = False
+        method.use_marlin = False
         method.block_quant = True
         method.weight_block_size = [128, 128]
         method.w2_weight_block_size = None
@@ -1083,7 +1101,8 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         )
         x = torch.ones(3, 256, dtype=torch.bfloat16)
         x[2].fill_(float("nan"))
-        minimax = MiniMaxM3MoE.forward_mega_moe(moe, x, batch)
+        minimax, next_residual = MiniMaxM3MoE.forward_mega_moe(moe, x, batch)
+        self.assertIsNone(next_residual)
         self.assertTrue(torch.isfinite(shared_inputs[-1]).all())
         self.assertEqual(shared_inputs[-1][2].count_nonzero().item(), 0)
         torch.testing.assert_close(minimax[:2], torch.full_like(minimax[:2], 4.25))
@@ -1100,7 +1119,8 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         self.assertTrue(torch.all(dispatch.args[2][2] == 0))
         self.assertTrue(torch.isfinite(dispatch.args[0]).all())
         batch.num_token_non_padded = torch.tensor(0)
-        idle = MiniMaxM3MoE.forward_mega_moe(moe, x[:0], batch)
+        idle, next_residual = MiniMaxM3MoE.forward_mega_moe(moe, x[:0], batch)
+        self.assertIsNone(next_residual)
         self.assertEqual(idle.shape, (0, 256))
         self.assertEqual(self.dg.fp8_fp8_mega_moe.call_args.args[0].shape, (1, 256))
         self.assertEqual(

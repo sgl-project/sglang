@@ -642,6 +642,13 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             )
                         ),
                     ),
+                    patch.object(
+                        sail_mxfp4,
+                        "get_exec",
+                        return_value=SimpleNamespace(
+                            moe=SimpleNamespace(enable_eplb=False)
+                        ),
+                    ),
                     envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(precision == "w4a8"),
                     envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(
                         precision == "w4a16"
@@ -935,6 +942,10 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             with (
                 patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
                 patch.object(mega_moe, "run_mega_routed_experts", run_experts),
+                patch(
+                    "sglang.srt.models.minimax_m3.get_platform",
+                    return_value=SimpleNamespace(is_sail=False),
+                ),
                 patch.object(minimax_m3, "get_is_capture_mode", return_value=capture),
                 patch.object(
                     minimax_m3, "is_in_breakable_cuda_graph", return_value=breakable
