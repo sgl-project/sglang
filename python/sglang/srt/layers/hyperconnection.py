@@ -391,6 +391,8 @@ class GatedResidual(nn.Module):
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         ):
             return
+        if not refresh_only and self._sm100_mix_ok:
+            self._sm100_mix_ok = all(p.is_cuda for p in self.parameters())
         if getattr(self, "_jit_mix_ok", False) and hasattr(self, "input_mix_weight_up"):
             w_up = self.input_mix_weight_up.weight
             if (
