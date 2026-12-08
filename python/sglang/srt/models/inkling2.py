@@ -16,7 +16,6 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
-from sglang.srt.layers.quantization.inkling2_quark import Inkling2QuarkLayout
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -58,8 +57,11 @@ from sglang.srt.models.inkling_common.inkling2_moe import (
     Inkling2MoE,
     RoutedOutput,
 )
-from sglang.srt.models.inkling_common.inkling2_moe_quark import Inkling2QuarkExperts
 from sglang.srt.models.inkling_common.inkling2_norm import RMSNorm
+from sglang.srt.models.inkling_common.inkling2_quark import (
+    Inkling2QuarkExperts,
+    Inkling2QuarkLayout,
+)
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
 from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.multimodal.modality import Modality
@@ -87,11 +89,7 @@ class Inkling2DecoderLayer(nn.Module):
             self.fused_norms and get_exec().deterministic.enable_deterministic_inference
         )
         self.attn = Inkling2Attention(
-            config,
-            layer_id,
-            self.is_local,
-            prefix=add_prefix("attn", prefix),
-            quant_config=quant_config,
+            config, layer_id, self.is_local, add_prefix("attn", prefix), quant_config
         )
         self.mlp = Inkling2MoE(
             config, layer_id, add_prefix("mlp", prefix), quant_config
@@ -625,9 +623,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
     def __init__(self, config: Inkling2MMConfig, quant_config=None, prefix: str = ""):
         super().__init__()
         if isinstance(quant_config, QuarkConfig):
-            quant_config = Inkling2QuarkLayout.from_quark_config(
-                quant_config, config.text_config
-            )
+            quant_config = Inkling2QuarkLayout(quant_config)
         if quant_config is not None and not isinstance(
             quant_config, Inkling2QuantConfig
         ):
@@ -870,7 +866,8 @@ class Inkling2ForConditionalGeneration(nn.Module):
             if self._should_skip_weight(name):
                 continue
             if isinstance(self.quant_config, Inkling2QuarkLayout):
-                weight = self.quant_config.checkpoint_tensor(checkpoint_name, weight)
+                if weight.dtype == torch.bfloat16 and name.endswith("weight_scale"):
+                    weight = weight.float()  # Quark's BF16 scales; FP32 parameters
             elif self.quant_config is not None:
                 expected_dtype = self.quant_config.tensor_dtypes[checkpoint_name]
                 if weight.dtype != expected_dtype:
@@ -990,7 +987,6 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 module.scale_queries()
             elif isinstance(module, Inkling2CausalLLM):
                 module.prepare_loop()
-        Inkling2QuarkExperts.log_load_summary(self)
 
     def _kvqr_attention_module(self, param_name: str) -> Inkling2Attention | None:
         if ".attn.kvqr." not in param_name or not param_name.endswith(

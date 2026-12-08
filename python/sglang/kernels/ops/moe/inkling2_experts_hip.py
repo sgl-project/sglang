@@ -284,11 +284,11 @@ def _mxfp8_native_tile(
 
 
 @triton.jit
-def _expand8(w):
+def _unpack_n8_interleaved(w):
     """int32 (R, C) AutoAWQ words -> int32 (R, 8 * C) 4-bit values in column order.
-    Nibble i holds column (0, 2, 4, 6, 1, 3, 5, 7)[i]; tl.join appends a minor
-    dimension, so this nesting flattens to c0, c1, ..., c7
-    (join(join(c0, c1), join(c2, c3)) would permute)."""
+    Column c sits at bit 16 * (c % 2) + 4 * (c // 2). tl.join appends a minor
+    dimension, so this nesting flattens to c0, c1, ..., c7. (A 3-D shift table
+    gives the same bits but a 1.2-1.8x slower expert GEMM at decode sizes.)"""
     c0 = w & 0xF
     c1 = (w >> 16) & 0xF
     c2 = (w >> 4) & 0xF
@@ -305,7 +305,7 @@ def _expand8(w):
 
 
 @triton.jit
-def _uint4_awq_weight_tile(
+def _uint4_npacked_weight_tile(
     W,
     WS,
     WZ,
@@ -318,9 +318,8 @@ def _uint4_awq_weight_tile(
     BK: tl.constexpr,
 ):
     """(BK, BN) BF16 tile of (q - zp) * scale, computed in FP32 and rounded once.
-    W is int32 [E, K, N/8] AutoAWQ words, WS [E, K/128, N] scales, WZ int32
-    [E, K/128, N/8] zero points. The K tile lies inside one 128-wide scale group and N
-    is a multiple of BN."""
+    W is int32 [E, K, N/8] words, WS [E, K/128, N] scales, WZ int32 [E, K/128, N/8]
+    zero points. The K tile lies inside one 128-wide scale group."""
     g = k0 // _GROUP
     krows = expert * K + k0 + tl.arange(0, BK)
     ncols = n0 + tl.arange(0, BN)
@@ -328,8 +327,8 @@ def _uint4_awq_weight_tile(
     sc = tl.load(WS + (expert * (K // _GROUP) + g) * N + ncols)
     zrow = WZ + (expert * (K // _GROUP) + g) * (N // 8)
     words = tl.load(W + krows[:, None] * (N // 8) + wcols[None, :])
-    q = _expand8(words)
-    zp = _expand8(tl.load(zrow + wcols)[None, :])
+    q = _unpack_n8_interleaved(words)
+    zp = _unpack_n8_interleaved(tl.load(zrow + wcols)[None, :])
     return ((q - zp).to(tl.float32) * sc[None, :]).to(tl.bfloat16)
 
 
@@ -353,7 +352,6 @@ def _grouped_dequant_gemm(
     BK: tl.constexpr,
     K_SPLIT: tl.constexpr,
     WZ=None,
-    UINT4: tl.constexpr = False,
     UINT4_N: tl.constexpr = 0,
 ):
     entry = tl.load(Schedule + tl.program_id(0))
@@ -374,8 +372,8 @@ def _grouped_dequant_gemm(
     for k0 in range(split * K_SPLIT, (split + 1) * K_SPLIT, BK):
         k = k0 + tl.arange(0, BK)
         x = tl.load(X + x_rows[:, None] * K + k[None, :], row_mask[:, None], other=0)
-        if UINT4:
-            w = _uint4_awq_weight_tile(
+        if WZ is not None:
+            w = _uint4_npacked_weight_tile(
                 W, WS, WZ, expert, k0, tl.program_id(1) * BN, UINT4_N, K, BN, BK
             )
         elif NVFP4 and MFMA_ORDER:
@@ -391,7 +389,7 @@ def _grouped_dequant_gemm(
         else:
             w = _mxfp8_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         w = w.to(x.dtype)
-        if UINT4:  # the tile is (BK, BN), the others (BN, BK)
+        if WZ is not None:  # the tile is (BK, BN), the others (BN, BK)
             acc = tl.dot(x, w, acc)
         else:
             acc = tl.dot(x, tl.trans(w), acc)
@@ -458,9 +456,8 @@ _UINT4_TABLE = [
 
 
 def uint4_config(rows, num_experts):
-    experts = max(1, num_experts)
     for max_rows, cfg in _UINT4_TABLE:
-        if max_rows is None or rows <= max_rows * experts // 128:
+        if max_rows is None or rows <= max_rows * num_experts // 128:
             return cfg
 
 
@@ -525,14 +522,11 @@ def expert_gemm(
     consumer sums in split order.
     mfma_order: weights and scales in experts_gluon's MFMA order; 16-row tiles then
     run the Gluon kernel, which is bitwise the Triton one.
-    zero_point: UINT4-AWQ weights, as in the checkpoint: int32 (experts, k, n // 8)
-    AutoAWQ words, FP32 (experts, k // 128, n) scales and int32 (experts, k // 128,
-    n // 8) zero points; the tile is (q - zp) * scale rounded once to BF16 and the
-    activations stay BF16 (the consumer's route weight is not applied here)."""
+    zero_point: UINT4-AWQ weights in checkpoint layout (int32 words, FP32 scales, int32
+    zero points); the tile is (q - zp) * scale rounded once to BF16, activations BF16."""
     dst2src, counts, offsets = route_info.dst2src, route_info.counts, route_info.offsets
     uint4 = zero_point is not None
     nvfp4 = weight.dtype == torch.uint8
-    assert not (uint4 and (nvfp4 or mfma_order or out_size % 8))
     assert x.dtype == activation_dtype(weight.dtype), x.dtype
     assert not mfma_order or MFMA_ORDER
     num_local = weight.shape[0]
@@ -542,7 +536,6 @@ def expert_gemm(
         return out.unsqueeze(0)
     if uint4:
         cfg = config or uint4_config(rows, num_experts)
-        assert UINT4_GROUP % cfg.bk == 0 and width % UINT4_GROUP == 0
     else:
         cfg = config or default_config(rows, num_experts, nvfp4, mfma_order)
     if config is None:
@@ -601,7 +594,6 @@ def expert_gemm(
             cfg.bk,
             k_split,
             zero_point,
-            uint4,
             out_size if uint4 else 0,
             num_warps=cfg.warps,
             num_stages=cfg.stages,

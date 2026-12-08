@@ -678,8 +678,7 @@ def _swiglu_fake_quantize_mxfp8(
 def swiglu_fake_quantize_mxfp8(acc, ids, gammas, start, num_local, caps, quantize=True):
     """routed_swiglu of the BF16 w13 output rows (source order) followed by the MXFP8
     fake quantization of the w2 input; rows not routed here are left unset. acc may
-    be (splits, rows, 2 * width) FP32 split-K partials, summed and rounded here.
-    quantize=False leaves the BF16 SwiGLU values as they are (the UINT4 experts)."""
+    be (splits, rows, 2 * width) FP32 split-K partials, summed and rounded here."""
     acc, splits = _splits(acc)
     rows, width = acc.shape[0], acc.shape[1] // 2
     y = torch.empty((rows, width), dtype=torch.bfloat16, device=acc.device)

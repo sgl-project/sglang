@@ -26,10 +26,6 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.moe.utils import is_draft_moe_model
-from sglang.srt.layers.quantization.inkling2_quark import (
-    Inkling2Fp8Qkvr,
-    Inkling2QuarkLayout,
-)
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     get_bf16_gemm_backend,
@@ -49,6 +45,7 @@ from sglang.srt.models.inkling_common.attn import (
     get_inkling_relative_attention_score_mod,
     serving_attention_backend,
 )
+from sglang.srt.models.inkling_common.inkling2_quark import Inkling2Fp8Qkvr
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
 from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.runtime_context import (
@@ -233,13 +230,7 @@ class Inkling2Attention(nn.Module):
         qkvr_pad_size = -sum(self.split_sizes) % 8
         if qkvr_pad_size:
             self.split_sizes.append(qkvr_pad_size)
-        # An AttnFP8 export has q, k, v, gate and wo_ud in FP8 and r and sinks in BF16
-        fp8 = (
-            isinstance(quant_config, Inkling2QuarkLayout)
-            and quant_config.attention_fp8 is not None
-        )
-        if fp8 and (config.q_bias or config.o_bias):
-            raise ValueError("FP8 attention does not support attention biases")
+        fp8 = getattr(quant_config, "attention_fp8", None) is not None
         self.kvqr = (Inkling2Fp8Qkvr if fp8 else MergedColumnParallelLinear)(
             config.hidden_size,
             [size * self.tp_size for size in self.split_sizes],
@@ -634,7 +625,6 @@ class Inkling2Attention(nn.Module):
         if (
             sources.q.shape[0] > 0
             and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
-            # AttnFP8 quantizes activations per token: stacking the sources is exact
             and type(self.kvqr) in (MergedColumnParallelLinear, Inkling2Fp8Qkvr)
         ):
             if get_platform().is_sm120 and self._can_use_qkvr_fast_path():
