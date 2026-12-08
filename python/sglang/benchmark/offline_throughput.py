@@ -22,7 +22,7 @@ import logging
 import os
 import random
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
 
@@ -58,7 +58,7 @@ class BenchArgs:
     extra_request_body: Optional[str] = None
     apply_chat_template: bool = False
     profile: bool = False
-    profile_activities: Tuple[str] = ("CPU", "GPU")
+    profile_activities: Optional[List[str]] = None
     profile_steps: Optional[int] = None
     skip_warmup: bool = False
     do_not_exit: bool = False
@@ -180,9 +180,10 @@ class BenchArgs:
             "--profile-activities",
             type=str,
             nargs="+",
-            default=["CPU", "GPU"],
+            default=BenchArgs.profile_activities,
             choices=["CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU"],
-            help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER. If CPU/GPU/XPU/MLU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
+            help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER. "
+            "By default, the platform chooses.",
         )
         parser.add_argument(
             "--profile-steps",
