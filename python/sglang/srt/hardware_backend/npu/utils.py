@@ -140,6 +140,49 @@ def use_npu_arch35_mxfp8_wo_a(
     return tuple(weight_block_size or ()) == (128, 128)
 
 
+def fake_quant_kv(x: torch.Tensor) -> torch.Tensor:
+    """Custom-dtype KV fake-quantize (quantize-dequantize, "QDQ").
+
+    Stub for the --fake-quant-kv-dtype=custom experiment: replace the body
+    with the actual QDQ of the target KV dtype.
+    Contract: bf16 input of shape (..., D) (the MLA latent D = kv_lora_rank,
+    or the rope D = qk_rope_head_dim); returns a bf16 tensor of the same
+    shape whose values are the dequantization of the quantized storage, so
+    the downstream math runs unchanged on the rounded values.
+    Quantization granularity: per token, over the last dimension (the 950
+    FP8 KV design quantizes per 1x1x128 = the whole latent vector); adapt
+    the scale layout to the target dtype as needed.
+    """
+    raise NotImplementedError(
+        "fake_quant_kv is a stub for the --fake-quant-kv-dtype=custom "
+        "experiment; fill in the QDQ implementation first."
+    )
+
+
+# Registry of --fake-quant-kv-dtype choices. "custom" is the user-supplied
+# QDQ in fake_quant_kv above; add new named recipes here as they appear.
+FAKE_QUANT_KV_FUNCTIONS = {
+    "custom": fake_quant_kv,
+}
+
+
+def resolve_fake_quant_kv(name: Optional[str]) -> Optional[Callable]:
+    """Resolve --fake-quant-kv-dtype to its QDQ function.
+
+    None disables fake quantization (the BF16 KV path); an unknown name is a
+    config error.
+    """
+    if name is None:
+        return None
+    try:
+        return FAKE_QUANT_KV_FUNCTIONS[name]
+    except KeyError:
+        raise ValueError(
+            f"Unknown --fake-quant-kv-dtype: {name!r}. "
+            f"Expected one of: {sorted(FAKE_QUANT_KV_FUNCTIONS)}."
+        ) from None
+
+
 class NPUACLFormat(IntEnum):
     ACL_FORMAT_UNDEFINED = -1
     ACL_FORMAT_ND = 2
