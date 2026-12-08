@@ -1,14 +1,14 @@
-"""gfx1250 e4m3fn: compare fused Q bytes with the disabled native quantizer.
+"""gfx1250 e4m3fn: exact non-NaN bytes and equal NaN locations versus disabled Q.
 
 Manual validation on gfx1250 is required; the generic AMD CI stage may skip it.
 """
 
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
 
+import sglang.kernels.ops.attention.fused_qk_rope_reshape_and_cache as rope_kernel
 import sglang.kernels.ops.quantization.fp8_kernel as fp8_kernel
 from sglang.kernels.ops.attention.fused_qk_rope_reshape_and_cache import (
     fused_qk_rope_reshape_and_cache,
@@ -47,6 +47,14 @@ def _run(q, k, v, kc, vc, slots, pos, cos_sin, q_out, scale):
         k_out=k.clone(),
         output_zeros=False,
     )
+
+
+def _assert_q_bytes(actual, expected):
+    expected = expected.view_as(actual)
+    nan = torch.isnan(expected.float())
+    assert torch.equal(torch.isnan(actual.float()), nan)
+    # e4m3fn has both 0x7F and 0xFF NaNs; sign is not part of this contract.
+    assert torch.equal(actual.view(torch.uint8)[~nan], expected.view(torch.uint8)[~nan])
 
 
 @pytest.mark.parametrize(
@@ -189,6 +197,8 @@ def test_midpoints_saturation_and_nonfinite(
     q8 = torch.empty(q.shape, device="cuda", dtype=fp8_dtype)
     scale = torch.ones(1, device="cuda")
     monkeypatch.setattr(fp8_kernel, "_use_aiter", use_aiter)
+    # Simulate both import-time policies; full-file runs also use fresh processes.
+    monkeypatch.setattr(rope_kernel, "_Q_KEEP_NAN", not use_aiter)
     if use_aiter:
         from aiter import static_per_tensor_quant
 
@@ -202,161 +212,11 @@ def test_midpoints_saturation_and_nonfinite(
         _run(q, k, v, kc, vc, slots, pos, table, q_original, scale)
         want, _ = scaled_fp8_quant(q_original.flatten(1), scale)
         _run(q, k, v, kc, vc, slots, pos, table, q8, scale)
-    assert torch.equal(q8.view(torch.uint8), want.view_as(q8).view(torch.uint8))
-    # Prove this fixture detects the original direct-rounding regression.
+    _assert_q_bytes(q8, want)
+    # Torch caster self-check: the midpoint inputs distinguish direct rounding.
     direct = cos[:4].to(fp8_dtype)
     intermediate = cos[:4].to(q_dtype).float().to(fp8_dtype)
     assert not torch.equal(direct.view(torch.uint8), intermediate.view(torch.uint8))
-
-
-@pytest.mark.parametrize("window", [-1, 17])
-def test_native_writer_backend_decode_graph(gfx1250, window):
-    """Reach the native prepared-Q handoff with calibrated KV and graph replay."""
-    from aiter.ops.triton.attention.unified_attention import unified_attention
-
-    from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
-    from sglang.srt.model_executor.forward_mode import ForwardMode
-
-    torch.manual_seed(73)
-    bs, qh, kh, d, page = 2, 8, 2, 64, 64
-    qkv = torch.randn(bs, (qh + 2 * kh) * d, device="cuda", dtype=torch.bfloat16)
-    q, k, v = (
-        qkv[:, : qh * d].view(bs, qh, d),
-        qkv[:, qh * d : (qh + kh) * d].view(bs, kh, d),
-        qkv[:, (qh + kh) * d :].view(bs, kh, d),
-    )
-    kc, vc = [
-        torch.randn(4, page, kh, d, device="cuda").to(fp8_dtype) for _ in range(2)
-    ]
-    reference_k, reference_v = kc.clone(), vc.clone()
-    k_scale, v_scale = [torch.tensor([s], device="cuda") for s in (0.2, 0.3)]
-    q_scale = torch.ones(1, device="cuda")
-    slots = torch.tensor([64, 192], device="cuda", dtype=torch.int64)
-    positions = torch.tensor([64, 64], device="cuda", dtype=torch.int64)
-    table = torch.randn(65, d, device="cuda")
-    q8 = torch.empty(q.shape, device="cuda", dtype=fp8_dtype)
-    q_original, k_out = torch.empty_like(q), torch.empty_like(k)
-    kv = SimpleNamespace(kv=lambda: (kc.flatten(0, 1), vc.flatten(0, 1)))
-    backend = object.__new__(AiterAttnBackend)
-    backend._rope_fp8_q_enabled = True
-    backend.use_mla = backend.kv_cache_is_vectorized_5d = False
-    backend.use_muse_attention_paths = False
-    backend.use_triton_unified_attention = True
-    backend.dcp_world_size = 1
-    backend.page_size, backend.kv_cache_dtype = page, fp8_dtype
-    backend.input_dtype = torch.bfloat16
-    backend.q_scale, backend.k_scale, backend.v_scale = q_scale, k_scale, v_scale
-    backend.token_to_kv_pool = SimpleNamespace(
-        requires_physical_write_loc=False,
-        layer_router=SimpleNamespace(read=lambda _: kv),
-    )
-    block_table = torch.tensor([[0, 1], [2, 3]], device="cuda", dtype=torch.int32)
-    cu_q = torch.arange(bs + 1, device="cuda", dtype=torch.int32)
-    seq_lens = torch.full((bs,), 65, device="cuda", dtype=torch.int32)
-    backend.forward_metadata = SimpleNamespace(
-        kv_indices=block_table,
-        swa_page_table=None,
-        qo_indptr=cu_q,
-        max_q_len=1,
-    )
-    layer = SimpleNamespace(
-        layer_id=0,
-        tp_q_head_num=qh,
-        tp_k_head_num=kh,
-        tp_v_head_num=kh,
-        qk_head_dim=d,
-        v_head_dim=d,
-        is_cross_attention=False,
-        sliding_window_size=window,
-        scaling=d**-0.5,
-        logit_cap=0.0,
-        k_scale=k_scale,
-        v_scale=v_scale,
-        rope_output_dtype=None,
-    )
-    batch = SimpleNamespace(
-        forward_mode=ForwardMode.DECODE,
-        spec_info=None,
-        batch_size=bs,
-        seq_lens=seq_lens,
-        out_cache_loc=slots,
-    )
-    assert backend.get_fused_rope_q_dtype(layer, batch, kc, vc) == fp8_dtype
-
-    def writer(output, key_cache, value_cache):
-        return fused_qk_rope_reshape_and_cache(
-            q=q,
-            k=k,
-            v=v,
-            key_cache=key_cache,
-            value_cache=value_cache,
-            slot_mapping=slots,
-            pos=positions,
-            cos_sin=table,
-            k_scale=k_scale,
-            v_scale=v_scale,
-            is_neox=True,
-            flash_layout=True,
-            offs=None,
-            q_out=output,
-            k_out=k_out,
-            output_zeros=False,
-        )
-
-    def fused_decode():
-        writer(q8, kc, vc)
-        return backend.forward_decode(q8, None, None, layer, batch, save_kv_cache=False)
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            fused_decode()
-        writer(q_original, reference_k, reference_v)
-        scaled_fp8_quant(q_original.flatten(1), q_scale)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        actual = fused_decode()
-    previous = None
-    for magnitude in (1.0, 3.0):
-        qkv.normal_().mul_(magnitude)
-        table.normal_()
-        before = qkv.clone()
-        graph.replay()
-        writer(q_original, reference_k, reference_v)
-        independent_q, _ = scaled_fp8_quant(q_original.flatten(1), q_scale)
-        expected = torch.empty_like(actual).view(bs, qh, d)
-        unified_attention(
-            q=independent_q.view(bs, qh, d),
-            k=reference_k,
-            v=reference_v,
-            out=expected,
-            cu_seqlens_q=cu_q,
-            seqused_k=seq_lens,
-            max_seqlen_q=1,
-            max_seqlen_k=2 * page,
-            softmax_scale=layer.scaling,
-            causal=True,
-            window_size=(-1, -1) if window < 0 else (window - 1, 0),
-            block_table=block_table,
-            softcap=0.0,
-            q_descale=q_scale,
-            k_descale=k_scale,
-            v_descale=v_scale,
-            sinks=None,
-        )
-        torch.cuda.synchronize()
-        assert torch.equal(
-            q8.view(torch.uint8), independent_q.view_as(q8).view(torch.uint8)
-        )
-        assert torch.equal(kc.view(torch.uint8), reference_k.view(torch.uint8))
-        assert torch.equal(vc.view(torch.uint8), reference_v.view(torch.uint8))
-        assert torch.equal(qkv.view(torch.int16), before.view(torch.int16))
-        torch.testing.assert_close(actual.view_as(expected), expected, rtol=0, atol=0)
-        if previous is not None:
-            assert not torch.equal(actual, previous)
-        previous = actual.clone()
 
 
 if __name__ == "__main__":

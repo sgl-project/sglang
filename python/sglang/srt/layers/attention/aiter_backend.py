@@ -1375,7 +1375,7 @@ class AiterAttnBackend(AttentionBackend):
             and key_cache.ndim == value_cache.ndim == 4
             and key_cache.shape[1] == value_cache.shape[1] == self.page_size
             and key_cache.dtype == value_cache.dtype == self.kv_cache_dtype
-            and getattr(layer, "rope_output_dtype", None) in (None, self.kv_cache_dtype)
+            and layer.rope_output_dtype in (None, self.kv_cache_dtype)
         ):
             return self.kv_cache_dtype
         return None

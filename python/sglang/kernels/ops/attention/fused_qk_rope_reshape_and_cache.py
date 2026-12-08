@@ -3,7 +3,10 @@ import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_gfx1250_supported
+from sglang.srt.utils import is_gfx1250_supported, is_hip
+
+# Match fp8_kernel's import-time quantizer policy; runtime env changes do not apply.
+_Q_KEEP_NAN = not (envs.SGLANG_USE_AITER.get() and is_hip())
 
 # Large-T path: one program per (16 tokens, 8 q heads) and one per 16 tokens
 # for the K rope and the KV cache write, instead of one 1-warp program per
@@ -103,7 +106,7 @@ def _get_neox_rotated_x(
 
 @triton.jit
 def _to_q_out(x, dtype: tl.constexpr, q_dtype: tl.constexpr, keep_nan: tl.constexpr):
-    """Preserve the original Q rounding before unit-scale FP8 quantization."""
+    # The disabled writer stores in Q dtype before the separate quantizer.
     if dtype == tl.float8e4nv or dtype == tl.float8e4b8:
         x = x.to(q_dtype).to(tl.float32)
     if dtype == tl.float8e4nv:
@@ -112,6 +115,7 @@ def _to_q_out(x, dtype: tl.constexpr, q_dtype: tl.constexpr, keep_nan: tl.conste
         else:
             x = tl.clamp(x.to(tl.float32), -448.0, 448.0)
     elif dtype == tl.float8e4b8:
+        # fnuz is unvalidated and is not requested on gfx1250.
         x = tl.clamp(x.to(tl.float32), -240.0, 240.0)
     return x.to(dtype)
 
@@ -974,7 +978,7 @@ def fused_qk_rope_reshape_and_cache(
             HAVE_V_SCALE=(v_scale is not None and apply_scale),
             HAS_SWA=(swa_slot_mapping is not None),
             # The native quantizer uses med3; the PyTorch fallback preserves NaN.
-            Q_KEEP_NAN=not envs.SGLANG_USE_AITER.get(),
+            Q_KEEP_NAN=_Q_KEEP_NAN,
             num_warps=_TILED_WARPS,
         )
         return q_out.view(-1, qh * d), k_out, key_cache, value_cache
@@ -1044,7 +1048,7 @@ def fused_qk_rope_reshape_and_cache(
         HAVE_V_SCALE=(v_scale is not None and apply_scale),
         HAVE_ZEROS=output_zeros,
         HAS_SWA=(swa_slot_mapping is not None),
-        Q_KEEP_NAN=not envs.SGLANG_USE_AITER.get(),
+        Q_KEEP_NAN=_Q_KEEP_NAN,
         num_warps=1,
     )
 

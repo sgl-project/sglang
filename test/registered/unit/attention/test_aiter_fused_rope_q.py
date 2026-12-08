@@ -62,6 +62,7 @@ def case(monkeypatch):
         logit_cap=0.0,
         k_scale=backend.k_scale,
         v_scale=backend.v_scale,
+        rope_output_dtype=None,
     )
     batch = SimpleNamespace(
         forward_mode=ForwardMode.DECODE,
