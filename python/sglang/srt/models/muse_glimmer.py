@@ -974,21 +974,30 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
                 "MuseGlimmerForConditionalGeneration needs a vision_config; a checkpoint "
                 "with no vision tower should declare MuseGlimmerForCausalLM instead."
             )
+        # Keep vision modules unquantized under online quantization (e.g.
+        # --quantization fp8 on a BF16 checkpoint), matching vLLM, while
+        # forwarding quant_config for serialized quantized checkpoints.
+        vision_quant_config = (
+            quant_config
+            if quant_config is not None
+            and getattr(quant_config, "is_checkpoint_fp8_serialized", True)
+            else None
+        )
         self.vision_tower = MuseGlimmerVisionModel(
             config.vision_config,
-            quant_config=quant_config,
+            quant_config=vision_quant_config,
             prefix=add_prefix("vision_tower", prefix),
         )
         self.vision_adapter = MuseGlimmerVisionAdapter(
             config,
-            quant_config=quant_config,
+            quant_config=vision_quant_config,
             prefix=add_prefix("vision_adapter", prefix),
         )
         self.vision_projection = ReplicatedLinear(
             config.projector_hidden_size,
             config.hidden_size,
             bias=False,
-            quant_config=quant_config,
+            quant_config=vision_quant_config,
             prefix=add_prefix("vision_projection", prefix),
         )
         self.perception_emb_norm = RMSNorm(
