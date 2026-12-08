@@ -109,7 +109,10 @@ def _reduce_32_heads(
     tl.store(output + row * width + columns, result, columns < width)
 
 
-def reduce_head_scores(scores: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+def reduce_head_scores(
+    scores: torch.Tensor, weights: torch.Tensor, *, overwrite_scores: bool = False
+) -> torch.Tensor:
+    """Reduce head scores, optionally reusing disposable score storage."""
     assert scores.ndim == 3 and weights.shape == scores.shape[:2]
     rows, heads, width = scores.shape
     # Width 1 uses a different Torch reduction order; width 0 has no columns.
@@ -123,6 +126,15 @@ def reduce_head_scores(scores: torch.Tensor, weights: torch.Tensor) -> torch.Ten
         # Head-contiguous layouts also use Torch's parallel reduction order.
         or scores.stride(1) <= scores.stride(2)
     ):
+        # Keep Torch's reduction layout and dtype promotion for other inputs.
+        if (
+            overwrite_scores
+            and scores.is_contiguous()
+            and scores.dtype == weights.dtype
+            and not (scores.requires_grad or weights.requires_grad)
+        ):
+            scores.relu_().mul_(weights.unsqueeze(-1))
+            return scores.sum(dim=1).float()
         return (scores.relu() * weights.unsqueeze(-1)).sum(dim=1).float()
     out = torch.empty((rows, width), device=scores.device, dtype=torch.float32)
     if rows:

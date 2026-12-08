@@ -363,7 +363,7 @@ def sharded_dense_prefill_topk(
 # ---------- torch ----------
 
 
-# Arbitrary cap on one bf16 [rows, heads, lc] score chunk; transients run ~3x this.
+# Soft cap on one BF16 [rows, heads, lc] score chunk.
 _TORCH_SCORE_BUDGET_BYTES = 1 << 30
 
 

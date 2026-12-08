@@ -10,6 +10,7 @@ from sglang.kernels.ops.attention.dsv4.index_score_reduce import (
     reduce_head_scores,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
@@ -33,7 +34,7 @@ class TestReduceHeadScoresCPU(unittest.TestCase):
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.version.hip is None, "requires NVIDIA CUDA"
 )
-class TestReduceHeadScoresCUDA(unittest.TestCase):
+class TestReduceHeadScoresCUDA(CustomTestCase):
     def _check(self, scores, weights, *, launches=True):
         expected = (scores.relu() * weights.unsqueeze(-1)).sum(1).float()
         with mock.patch.object(
@@ -159,6 +160,22 @@ class TestReduceHeadScoresCUDA(unittest.TestCase):
                 scores = torch.randn(3, heads, 257, device="cuda", dtype=score_dtype)
                 weights = torch.randn(3, heads, device="cuda", dtype=weight_dtype)
                 self._check(scores, weights, launches=False)
+
+    def test_torch_fallback_reuses_score_storage(self):
+        # A 64-head prefill chunk uses the Torch fallback. Its epilogue must
+        # fit without allocating another full score chunk.
+        gen = torch.Generator(device="cuda").manual_seed(42)
+        scores = torch.randn(
+            8, 64, 2048, device="cuda", dtype=torch.bfloat16, generator=gen
+        )
+        weights = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16, generator=gen)
+        expected = (scores.relu() * weights.unsqueeze(-1)).sum(1).float()
+        torch.cuda.reset_peak_memory_stats()
+        allocated_before = torch.cuda.memory_allocated()
+        actual = reduce_head_scores(scores, weights, overwrite_scores=True)
+        extra_peak = torch.cuda.max_memory_allocated() - allocated_before
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        self.assertLess(extra_peak, scores.nbytes)
 
     def test_empty_rows(self):
         scores = torch.empty(0, 32, 257, device="cuda", dtype=torch.bfloat16)

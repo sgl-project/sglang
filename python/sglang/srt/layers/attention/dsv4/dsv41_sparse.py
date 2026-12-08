@@ -298,5 +298,5 @@ class DeepseekV41Indexer(nn.Module):
         self, q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor
     ) -> torch.Tensor:
         """q [t, H, d], k [n, d], weights [t, H] -> [t, n], summed over all heads."""
-        s = torch.einsum("bhd,nd->bhn", q, k)
-        return reduce_head_scores(s, weights)
+        scores = torch.einsum("bhd,nd->bhn", q, k)
+        return reduce_head_scores(scores, weights, overwrite_scores=True)
