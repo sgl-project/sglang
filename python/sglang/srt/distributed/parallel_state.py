@@ -3437,11 +3437,13 @@ def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     from sglang.srt.distributed.bootstrap import reset_parallel_initialised
     from sglang.srt.platforms import current_platform
+    from sglang.srt.runtime_context import get_resources
 
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
     reset_parallel_initialised()
     get_parallel().clear_stamp()
+    get_resources().attn_tp_push_comm = None
     dwdp_mgr = get_global_dwdp_manager()
     if dwdp_mgr is not None:
         dwdp_mgr.cleanup()
