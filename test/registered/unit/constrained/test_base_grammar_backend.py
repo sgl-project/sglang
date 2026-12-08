@@ -29,6 +29,7 @@ from sglang.srt.constrained.base_grammar_backend import (
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(2.0, "base-a-test-cpu")
 
@@ -158,7 +159,7 @@ class TestBaseGrammarBackend(unittest.TestCase):
         self.assertIsInstance(result2.result(timeout=5), InvalidGrammarObject)
 
 
-class TestCreateGrammarBackend(unittest.TestCase):
+class TestCreateGrammarBackend(CustomTestCase):
     """Test create_grammar_backend factory function."""
 
     def setUp(self):
@@ -213,6 +214,27 @@ class TestCreateGrammarBackend(unittest.TestCase):
         args = self._make_server_args("none", enable_strict_thinking=True)
         with self.assertRaisesRegex(ValueError, "enable-strict-thinking"):
             create_grammar_backend(args, None, 32000)
+
+    @patch("sglang.srt.constrained.xgrammar_backend.XGrammarGrammarBackend")
+    def test_prefer_reasoning_text_requires_single_token_end_marker(
+        self, mock_xgrammar_cls
+    ):
+        """A multi-token marker must not silently disable the opted-in feature."""
+        mock_backend = MagicMock(spec=BaseGrammarBackend)
+        mock_backend.is_support_token_filter = True
+        mock_xgrammar_cls.return_value = mock_backend
+        args = self._make_server_args(
+            "xgrammar",
+            reasoning_parser="deepseek-r1",
+            enable_strict_thinking=True,
+            prefer_reasoning_text=True,
+        )
+        tokenizer = MagicMock()
+        tokenizer.eos_token_id = None
+        tokenizer.encode.return_value = [42, 43]
+
+        with self.assertRaisesRegex(ValueError, "single-token reasoning end marker"):
+            create_grammar_backend(args, tokenizer, 32000, think_end_ids=[42, 43])
 
     def test_invalid_backend_raises(self):
         args = self._make_server_args("nonexistent_backend")

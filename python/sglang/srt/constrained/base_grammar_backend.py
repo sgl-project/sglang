@@ -384,12 +384,13 @@ def create_grammar_backend(
     if prefer_reasoning_text and (
         not get_serving().enable_strict_thinking
         or not get_serving().reasoning_parser
-        or not think_end_ids
+        or len(think_end_ids or ()) != 1
         or name in GRAMMAR_BACKEND_REGISTRY
     ):
         raise ValueError(
             "--prefer-reasoning-text requires --enable-strict-thinking, "
-            "a reasoning parser with an end marker, and a built-in grammar backend."
+            "a reasoning parser with a single-token reasoning end marker, "
+            "and a built-in grammar backend."
         )
 
     # Custom grammar backend has the highest priority
