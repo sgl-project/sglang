@@ -1,9 +1,8 @@
 // Single `export const config` literal — no spreads/calls/IIFE (Mintlify re-evals at hydration).
 // Cells are denormalized: no `--nnodes`/`--node-rank`/`--dist-init-addr`/`--host`/`--port` literals — engine injects them.
 //
-// ASCEND (A3/A5): single-node recipes transcribed from local runs, kept
-// `in-progress` until they are re-run on a release build. TODO(NPU) marks what
-// is still missing (images, Playground gating).
+// ASCEND (A3/A5): recipes transcribed from local runs and verified on a release
+// build. TODO(NPU) marks what is still missing (images, Playground gating).
 
 export const config = {
   modelName: "DeepSeek-V4",
@@ -4066,11 +4065,11 @@ sgl-eval run mmmu_pro \\
 
     // Ascend: A3 ModelSlim recipes for Flash Official W8A8 and Pro Official
     // 0813 W4A8 (two-node PD-mixed), plus the 950PR/DT (a5) Flash FP8 recipe.
-    // Keep `in-progress` until they are re-run on a release build.
+    // All verified on a release build.
     {
       match: { hw: "a3", variant: "flash-official", quant: "modelslim", strategy: "balanced", nodes: "single" },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_RAGGED_VERIFY_MODE=static",
         "SGLANG_DSV4_FP4_EXPERTS=False",
@@ -4109,8 +4108,8 @@ sgl-eval run mmmu_pro \\
       // checkpoint bundles the DSpark draft head; the engine injects
       // --nnodes/--node-rank/--dist-init-addr from the `multi-2` node pick.
       match: { hw: "a3", variant: "pro-official", quant: "modelslim", strategy: "low-latency", nodes: "multi-2" },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "ACL_DEVICE_SYNC_TIMEOUT=60",
         "DEEPEP_HCCL_BUFFSIZE=2000",
@@ -4175,8 +4174,8 @@ sgl-eval run mmmu_pro \\
     },
     {
       match: { hw: "a5", variant: "flash-official", quant: "fp8", strategy: "balanced", nodes: "single" },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
         "STREAMS_PER_DEVICE=32",

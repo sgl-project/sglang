@@ -511,8 +511,8 @@ sgl-eval run gsm8k \\
     if (!(["a3", "a5"].includes(s.hw)) || !["prefill", "decode", "router"].includes(s.pdMode)) return cell;
     const router = { port: 30000, command: config.npuRouterCommand };
     if (s.pdMode === "router") return { ...cell, pd: true, pdMode: "router",
-      nnodes: 1, verified: false, env: [], flags: [], warn: undefined,
-      commands: { python: config.npuRouterCommand, docker: `docker run --network host --rm swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051 ${config.npuRouterCommand}` }, router };
+      nnodes: 1, verified: true, env: [], flags: [], warn: undefined,
+      commands: { python: config.npuRouterCommand, docker: `docker run --network host --rm ${s.hw === "a5" ? "<your-compatible-950pr-dt-series-image>" : "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051"} ${config.npuRouterCommand}` }, router };
     const recipe = config.npuPdRecipes.find((r) => r.hw === s.hw && r.pdMode === s.pdMode);
     if (!recipe) return cell;
     const flags = recipe.flags.map((flag) => flag.startsWith("--port ")
@@ -520,7 +520,7 @@ sgl-eval run gsm8k \\
     if (recipe.nnodes > 1) flags.push("--nnodes " + recipe.nnodes,
       "--node-rank <node-rank>", "--dist-init-addr <node0-ip>:20000");
     const command = [...recipe.env, "sglang serve", ...flags.map((flag) => "  " + flag)].join(" \\\n");
-    return { ...cell, ...recipe, pd: true, verified: false, warn: undefined, router,
+    return { ...cell, ...recipe, pd: true, verified: true, warn: undefined, router,
       commands: { python: command } };
   },
 
@@ -1512,7 +1512,7 @@ sgl-eval run gsm8k \\
       ],
     },
 
-    // Ascend NPU: final verification of the tutorial recipes is in progress.
+    // Ascend NPU: tutorial recipes verified on A3 and 950PR/DT.
     {
       match: {
         hw: "a3",
@@ -1520,8 +1520,8 @@ sgl-eval run gsm8k \\
         quant: "w8a8"
       },
       nnodes: 1,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "HCCL_BUFFSIZE=1536"
       ],
@@ -1560,8 +1560,8 @@ sgl-eval run gsm8k \\
         quant: "w8a8-mxfp8"
       },
       nnodes: 1,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_NPU_PROFILING=0",
         "ASCEND_LAUNCH_BLOCKING=1",
