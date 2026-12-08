@@ -666,9 +666,29 @@ def run_flashinfer_megamoe(
     runner_config: MoeRunnerConfig,
 ) -> StandardCombineInput:
     """Run the fused mega kernel and return per-rank outputs (no combine)."""
-    from flashinfer.moe_ep import MoEEpTensors
-
     from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+    from sglang.srt.runtime_context import get_platform
+
+    if get_platform().is_sm90:
+        from sglang.srt.layers.moe.flashinfer_megamoe_sm90 import (
+            make_sm90_megamoe_tensors,
+        )
+
+        assert isinstance(quant_info, FlashInferMegaMoeQuantInfo)
+        t = make_sm90_megamoe_tensors(
+            dispatch_output.hidden_states.to(torch.bfloat16),
+            dispatch_output.topk_output.topk_ids,
+            dispatch_output.topk_output.topk_weights.to(torch.float32),
+        )
+        assert quant_info.mega_forward is not None
+        y = quant_info.mega_forward(quant_info.mega, t)
+        if quant_info.apply_routed_scaling_factor:
+            rsf = runner_config.routed_scaling_factor
+            if rsf is not None and rsf != 1.0:
+                y.mul_(rsf)
+        return StandardCombineInput(hidden_states=y)
+
+    from flashinfer.moe_ep import MoEEpTensors
 
     assert isinstance(quant_info, FlashInferMegaMoeQuantInfo), (
         f"Unexpected quant_info type for flashinfer_megamoe: {type(quant_info)}"
@@ -731,7 +751,14 @@ def warmup_all_flashinfer_megamoe_layers(model: torch.nn.Module) -> None:
 
         # Dispatch mirrors modelopt_quant.py's apply(): only the nvfp4
         # method is wired up here today.
-        if type(module.quant_method).__name__ == "ModelOptNvFp4FusedMoEMethod":
+        if hasattr(module, "_sm90_fi_megamoe_w1"):
+            from sglang.srt.layers.moe.flashinfer_megamoe_sm90 import (
+                ensure_sm90_moe_layer_for_flashinfer_megamoe,
+            )
+
+            ensure_sm90_moe_layer_for_flashinfer_megamoe(module)
+            n_built += 1
+        elif type(module.quant_method).__name__ == "ModelOptNvFp4FusedMoEMethod":
             ensure_nvfp4_moe_layer_for_flashinfer_megamoe(module)
             n_built += 1
         else:

@@ -35,7 +35,7 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
-from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
+from sglang.srt.utils.device import is_gfx1250_supported, is_sm90_supported, is_sm100_supported
 
 logger = logging.getLogger(__name__)
 
@@ -386,8 +386,17 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
 
     quantization = resolved_view(server_args).quantization
+    sm90_fp8_block = (
+        is_sm90_supported()
+        and quantization in ("fp8", "blockwise_int8", None)
+        and getattr(model_config.hf_quant_config, "get", lambda *_: None)(
+            "weight_block_size"
+        )
+        == [128, 128]
+    )
     supports_megamoe_quantization = (
         quantization in ("mxfp8", "modelopt_fp4")
+        or sm90_fp8_block
         or (
             quantization == "nvfp4_online"
             and envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
@@ -540,10 +549,10 @@ def handle_a2a_moe(server_args: Any):
         assert resolved_view(server_args).moe_runner_backend == "flashinfer_megamoe", (
             "FlashInfer MegaMOE a2a backend requires --moe-runner-backend flashinfer_megamoe"
         )
-        if not is_sm100_supported():
+        if not (is_sm100_supported() or is_sm90_supported()):
             raise ValueError(
-                "FlashInfer MegaMOE currently requires an SM100-family "
-                "CUDA device for all supported quantization formats."
+                "FlashInfer MegaMOE requires an SM90 (Hopper) or SM100-family "
+                "CUDA device."
             )
         if cfg.nnodes == 1 and (
             cfg.speculative_algorithm is None

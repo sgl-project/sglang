@@ -86,16 +86,39 @@ class LayerPlacementRefresher:
             mlb_routing_metadata=maps.routing_metadata,
             layer_ids=[layer_id],
         )
-        # Move this layer's expert weights against the still-live placement.
-        self._get_expert_location_updater().update_layer(
-            self._get_model().routed_experts_weights_of_layer[layer_id],
-            layer_metadata,
-            layer_id,
-            nnodes=get_parallel().nnodes,
-            rank=get_parallel().tp_rank,
-        )
+        # Fast path: SM90 FlashInfer MegaMoE in-kernel EPLB updates slot tags on GPU
+        # with zero host sync and overlaps changed redundant-slot copies with resident GEMMs.
+        sm90_mega = self._find_sm90_megamoe_slots_layer(layer_id)
+        if sm90_mega is not None:
+            sm90_mega.update_slot_placement(maps.physical_to_logical_map[0])
+            live_metadata.update(layer_metadata, update_layer_ids=[layer_id])
+        else:
+            # Move this layer's expert weights against the still-live placement.
+            self._get_expert_location_updater().update_layer(
+                self._get_model().routed_experts_weights_of_layer[layer_id],
+                layer_metadata,
+                layer_id,
+                nnodes=get_parallel().nnodes,
+                rank=get_parallel().tp_rank,
+            )
         # Publish the new placement so this layer's routing reads it.
         commit_placement(self._moe_load_balancer, get_context(), [layer_id])
+
+    def _find_sm90_megamoe_slots_layer(self, layer_id: int):
+        cache = getattr(self, "_sm90_megamoe_layers", None)
+        if cache is None:
+            cache = {}
+            for module in self._get_model().modules():
+                mega = getattr(module, "_flashinfer_megamoe_layer", None)
+                mid = getattr(module, "layer_id", None)
+                if (
+                    mega is not None
+                    and getattr(mega, "expert_slots", None) is not None
+                    and mid is not None
+                ):
+                    cache[mid] = mega
+            self._sm90_megamoe_layers = cache
+        return cache.get(layer_id)
 
     def _should_refresh_layer(self, layer_id) -> bool:
         """Whether this layer re-plans on this pass. Every EP rank must reach the
