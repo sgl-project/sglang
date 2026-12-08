@@ -17,7 +17,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @dataclass(frozen=True)
@@ -89,13 +89,72 @@ class _Processor(MediaArtifactCacheMixin):
         self.io_executor.shutdown()
 
 
+class _BatchedTensorProcessor(_Processor):
+    """Preprocesses a batch into one tensor and hands each image a slice of it."""
+
+    image_numel = 1 << 14
+
+    def __init__(self):
+        super().__init__()
+        self.mm_preprocess_cache = MultimodalPreprocessCache(16 << 20)
+
+    def prepare_artifact_batch(self, entries):
+        import torch
+
+        batch = torch.zeros(len(entries), self.image_numel)
+        return [
+            replace(artifact, feature=row)
+            for artifact, row in zip(super().prepare_artifact_batch(entries), batch)
+        ]
+
+
 class TestMediaArtifactProcessor(CustomTestCase):
+    def test_batched_misses_are_charged_and_freed_per_image(self):
+        """Images preprocessed in one batch must each own their bytes in the cache.
+
+        A slice of the batch was charged the whole batch per image, and evicting
+        it freed nothing while another image of the batch was still cached.
+        """
+        processor = _BatchedTensorProcessor()
+        try:
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts([b"\x01first", b"\x02second"])
+            )
+        finally:
+            processor.close()
+
+        image_bytes = processor.image_numel * 4
+        for artifact in artifacts:
+            self.assertEqual(artifact.feature.untyped_storage().nbytes(), image_bytes)
+        self.assertLess(
+            processor.mm_preprocess_cache.current_size_bytes, 3 * image_bytes
+        )
+
+    def test_features_over_the_cache_budget_stay_in_their_batch(self):
+        """A feature larger than the cache budget must not be copied out of its
+        batch only for the cache to reject it."""
+        processor = _BatchedTensorProcessor()
+        image_bytes = processor.image_numel * 4
+        processor.mm_preprocess_cache = MultimodalPreprocessCache(image_bytes - 1)
+        try:
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts([b"\x01first", b"\x02second"])
+            )
+        finally:
+            processor.close()
+
+        for artifact in artifacts:
+            self.assertEqual(
+                artifact.feature.untyped_storage().nbytes(), 2 * image_bytes
+            )
+        self.assertEqual(processor.mm_preprocess_cache.current_size_bytes, 0)
+
     def test_kimi_k3_decoder_preserves_alpha_for_background_compositing(self):
         """Cache misses must keep alpha for K3's post-resize background fill."""
         import torch
 
         from sglang.srt.multimodal.kimi_k3_image_processing import (
-            fill_transparent_bg,
+            composite_transparent_bg,
             to_chw_uint8,
         )
         from sglang.srt.multimodal.processors.kimi_common import unwrap_kimi_images
@@ -103,6 +162,7 @@ class TestMediaArtifactProcessor(CustomTestCase):
 
         processor = KimiK3ImageProcessor.__new__(KimiK3ImageProcessor)
         processor.gpu_image_decode = False
+        unchanged_size = {"new_width": 8, "new_height": 8}
         for mode in ("RGBA", "LA", "P"):
             image = Image.new("RGBA", (8, 8), (80, 160, 240, 0)).convert(mode)
             if mode == "P":
@@ -114,14 +174,18 @@ class TestMediaArtifactProcessor(CustomTestCase):
                     snapshot = snapshot_media(source)
                     actual = processor.decode_media_snapshot(snapshot, Modality.IMAGE)
                     self.assertEqual(actual.mode, mode)
-                    pixels = to_chw_uint8(actual).unsqueeze(0).float()
-                    self.assertEqual(pixels.shape[1], 4)
+                    pixels = to_chw_uint8(actual, unchanged_size)
+                    self.assertEqual(pixels.shape[0], 4)
                     uncached = processor._load_single_item(
                         source, Modality.IMAGE, discard_alpha_channel=False
                     )
                     uncached = unwrap_kimi_images([uncached])[0]
-                    self.assertTrue(torch.equal(pixels[0], to_chw_uint8(uncached)))
-                    composited = fill_transparent_bg(pixels, {"pattern": "white"})
+                    self.assertTrue(
+                        torch.equal(pixels, to_chw_uint8(uncached, unchanged_size))
+                    )
+                    composited = composite_transparent_bg(
+                        pixels.permute(1, 2, 0), {"pattern": "white"}
+                    )
                     self.assertTrue(torch.all(composited == 255).item())
 
     def test_default_image_decoder_rejects_lazy_pil_failure(self):
@@ -130,6 +194,7 @@ class TestMediaArtifactProcessor(CustomTestCase):
         )
         processor = MediaArtifactCacheMixin()
         processor.gpu_image_decode = False
+        processor.apply_exif_orientation = True
 
         with self.assertRaisesRegex(ValueError, "Could not decode image"):
             processor.decode_media_snapshot(
@@ -172,8 +237,8 @@ class TestMediaArtifactProcessor(CustomTestCase):
                         if mode == "RGB" and source is image and not smart:
                             self.assertIs(actual, snapshot.data)
 
-    def test_smart_decoder_applies_exif_orientation_to_rgb_images(self):
-        """Smart conversion transposes RGB like the legacy loader does."""
+    def test_exif_orientation_follows_apply_exif_orientation_not_rgb_mode(self):
+        """EXIF orientation follows apply_exif_orientation in both RGB modes."""
         image = Image.new("RGB", (40, 20), (80, 160, 240))
         exif = image.getexif()
         exif[0x0112] = 6
@@ -181,13 +246,15 @@ class TestMediaArtifactProcessor(CustomTestCase):
         image.save(buf, format="JPEG", exif=exif.tobytes())
         processor = MediaArtifactCacheMixin()
         processor.gpu_image_decode = False
-        for smart, size in ((False, (40, 20)), (True, (20, 40))):
-            with self.subTest(smart=smart):
-                processor.smart_rgb_conversion = smart
-                snapshot = snapshot_media(buf.getvalue())
-                actual = processor.decode_media_snapshot(snapshot, Modality.IMAGE)
-                self.assertEqual(actual.mode, "RGB")
-                self.assertEqual(actual.size, size)
+        for apply_exif, size in ((True, (20, 40)), (False, (40, 20))):
+            for smart in (False, True):
+                with self.subTest(apply_exif=apply_exif, smart=smart):
+                    processor.apply_exif_orientation = apply_exif
+                    processor.smart_rgb_conversion = smart
+                    snapshot = snapshot_media(buf.getvalue())
+                    actual = processor.decode_media_snapshot(snapshot, Modality.IMAGE)
+                    self.assertEqual(actual.mode, "RGB")
+                    self.assertEqual(actual.size, size)
 
     def test_unknown_model_option_is_part_of_artifact_identity(self):
         processor = _Processor()
