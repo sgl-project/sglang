@@ -62,9 +62,15 @@ def forward_triton_dcp_partial(
     # Each rank holds about 1/N of the global top-k; bound rows by their share.
     expected_topk = -(-page_table_1.shape[-1] // backend.attn_dcp_size)
     # gfx950: the MXFP8 opus port instead of Triton split-K for fp8_ds_mla decode
+    prequant_q = layer.__dict__.pop("_prequant_dcp_q", None)
     if _is_gfx95 and supports_sparse_mla_decode_gfx950(
         q_nope, kv_cache, layer.v_head_dim
     ):
+        if prequant_q is not None and (
+            prequant_q[0].shape[0] != q_nope.shape[0]
+            or prequant_q[0].shape[1] != q_nope.shape[1]
+        ):
+            prequant_q = None
         o, lse = sparse_mla_decode_gfx950(
             q_nope=q_nope,
             q_rope=q_rope,
@@ -73,6 +79,7 @@ def forward_triton_dcp_partial(
             sm_scale=layer.scaling,
             topk_length=topk_length,
             expected_topk=expected_topk,
+            prequant_q=prequant_q,
         )
         return o.squeeze(0), lse
 

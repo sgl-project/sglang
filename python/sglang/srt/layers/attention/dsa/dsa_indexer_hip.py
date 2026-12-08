@@ -330,6 +330,7 @@ def hist_topk_paged(
 
 def fuse_index_k_norm(indexer, forward_batch) -> bool:
     """Whether this call's index-K store also applies k_norm (one launch)."""
+    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
     from sglang.srt.layers.cp.utils import is_cp_active
     from sglang.srt.layers.layernorm import LayerNorm
@@ -353,13 +354,35 @@ def fuse_index_k_norm(indexer, forward_batch) -> bool:
         and kn.bias.dtype == torch.float32
         and (mode.is_decode_or_idle() or mode.is_target_verify())
         and not is_cp_active(forward_batch)
-        and _index_k_dcp()[0] == 1
+        and (
+            _index_k_dcp()[0] == 1
+            or (
+                # DCP-sharded index-K: the fused store writes this rank's rows
+                # (_index_k_store_slots), as AITER's store does
+                not indexer.fp4_index_k
+            )
+        )
     ):
         return False
     pool = get_token_to_kv_pool()
-    return pool.index_page_size == 64 and not isinstance(
+    return pool.index_page_size in (16, 32, 64) and not isinstance(
         pool, LayerSplitDSATokenToKVPool
     )
+
+
+def _index_k_store_slots(forward_batch, layer_id: int) -> torch.Tensor:
+    """The fused index-K store's slots: out_cache_loc, or under a DCP-sharded
+    index-K this rank's local rows (-1 skips), the locs AITER's store takes in
+    Indexer._write_index_k_cache."""
+    from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
+
+    dcp_size, dcp_rank = _index_k_dcp()
+    out_loc = forward_batch.out_cache_loc
+    if dcp_size > 1:
+        out_loc = dcp_local_store_loc(
+            forward_batch, layer_id, out_loc, dcp_size, dcp_rank
+        )
+    return out_loc.contiguous()
 
 
 def store_index_k_prenorm(indexer, forward_batch, layer_id: int, key) -> None:
@@ -381,7 +404,47 @@ def store_index_k_prenorm(indexer, forward_batch, layer_id: int, key) -> None:
         kn.bias,
         kn.variance_epsilon,
         pool.get_index_k_with_scale_buffer(layer_id=layer_id).view(fp8_dtype),
-        forward_batch.out_cache_loc.contiguous(),
+        _index_k_store_slots(forward_batch, layer_id),
+        page_size=pool.index_page_size,
+    )
+
+
+def store_index_k_prenorm_and_q_gate(
+    indexer, forward_batch, layer_id: int, key, query, gate
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """store_index_k_prenorm, then indexer_q_quant_head_gate, as one launch."""
+    from sglang.kernels.ops.attention.dsa.head_gate import (
+        indexer_front,
+        indexer_q_quant_head_gate,
+    )
+    from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+    query = query.view(-1, indexer.n_heads, indexer.head_dim)
+    pool = get_token_to_kv_pool()
+    if hasattr(pool, "invalidate_index_buffer_for_layer"):
+        pool.invalidate_index_buffer_for_layer(layer_id)
+    if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
+        return indexer_q_quant_head_gate(
+            query, gate, indexer.softmax_scale, indexer.scale_fmt
+        )
+    kn = indexer.k_norm
+    from sglang.srt.mem_cache.memory_pool import take_deferred_dsa_kv_store
+
+    return indexer_front(
+        query,
+        gate,
+        indexer.softmax_scale,
+        indexer.scale_fmt,
+        key,
+        kn.weight,
+        kn.bias,
+        kn.variance_epsilon,
+        pool.get_index_k_with_scale_buffer(layer_id=layer_id).view(fp8_dtype),
+        _index_k_store_slots(forward_batch, layer_id),
+        # the attention's MLA KV write, when its layer deferred it here
+        mla_kv_store=take_deferred_dsa_kv_store(),
+        page_size=pool.index_page_size,
     )
 
 

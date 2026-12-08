@@ -10,10 +10,14 @@ The BMM absorb steps stay module level to keep ROCm kernel selection localized.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.attention.triton_rope_hip import (
+    try_triton_rotary_embedding_module_hip,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
@@ -55,9 +59,10 @@ from sglang.srt.lora.deepseek_mla_correction import (
     is_kv_b_lora_active,
 )
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, defer_dsa_kv_store
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
     get_kv_layers,
     get_token_to_kv_pool,
 )
@@ -519,6 +524,22 @@ def _fused_rope_cat_and_cache(
     )
 
 
+def _front_kv_store_ok(attn, forward_batch) -> bool:
+    """Whether prepare may write the MLA KV with the indexer front's launch:
+    core would store exactly (k_nope, latent's rope part) through the absorb
+    path's plain attn_mqa / attn_mqa_for_dcp_decode call -- no RoPE or fused
+    rope-and-cache write."""
+    mode = forward_batch.forward_mode
+    return (
+        attn.save_kv_cache
+        and (mode.is_decode_or_idle() or mode.is_target_verify())
+        and attn.rotary_emb is None
+        and attn.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+        and not attn.use_deep_gemm_bmm
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+    )
+
+
 def _dcp_fused_kv_write_matches_pool() -> bool:
     """Whether the fused kernel's KV write is the pool's own: fp8 DSA rows."""
     pool = get_token_to_kv_pool()
@@ -702,6 +723,7 @@ class DeepseekMLARocmForwardMixin:
         )
         q_lora = None
         topk_indices = None
+        q_nope_out_pre = None
         # A monokernel plugin that already ran the projection front (fused_qkv_a,
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
@@ -710,19 +732,36 @@ class DeepseekMLARocmForwardMixin:
             latent_cache = pre["latent"]
             k_nope = pre["k_nope"].unsqueeze(1)
             q_lora = pre["q_lora"]
+            # a forward that stopped between prepare and core must not make this
+            # one skip its KV write
+            self.__dict__.pop("_mla_kv_saved", None)
             if self.should_run_indexer(prev_topk_indices):
-                topk_indices = self.indexer(
-                    x=hidden_states,
-                    q_lora=q_lora,
-                    positions=positions,
-                    forward_batch=forward_batch,
-                    layer_id=self.layer_id,
-                )
+                front_kv_store = _front_kv_store_ok(self, forward_batch)
+                with defer_dsa_kv_store() if front_kv_store else nullcontext():
+                    if front_kv_store:
+                        # the indexer reads no MLA KV, so the write rides its front
+                        # launch and core skips its store
+                        get_kv_layers().layer(self.attn_mqa.layer_id).store_mla(
+                            self.attn_mqa,
+                            KVWriteLoc.for_layer(forward_batch, self.attn_mqa),
+                            k_nope,
+                            latent_cache[..., self.kv_lora_rank :].unsqueeze(1),
+                        )
+                    topk_indices = self.indexer(
+                        x=hidden_states,
+                        q_lora=q_lora,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        layer_id=self.layer_id,
+                    )
+                if front_kv_store:
+                    self.__dict__["_mla_kv_saved"] = True
             else:
                 topk_indices = maybe_capture_indexer_topk(
                     self.layer_id, prev_topk_indices
                 )
         elif self.q_lora_rank is not None:
+            self.__dict__.pop("_mla_kv_saved", None)
             q, latent_cache = (
                 get_attn_tp_context()
                 .fetch_qkv_latent()
@@ -733,15 +772,9 @@ class DeepseekMLARocmForwardMixin:
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
 
-            # overlap qk norm
-            if self.alt_stream is not None and get_is_capture_mode():
-                current_stream = torch.cuda.current_stream()
-                self.alt_stream.wait_stream(current_stream)
-                q = self.q_a_layernorm(q)
-                with torch.cuda.stream(self.alt_stream):
-                    k_nope = self.kv_a_layernorm(k_nope)
-                current_stream.wait_stream(self.alt_stream)
-            elif _use_aiter_gfx95 and self.q_b_proj.weight.dtype == torch.uint8:
+            # Prefer single-launch fused_qk_rmsnorm_bf16 over alt_stream fork/join
+            # on ROCm BF16 layers (cuts 2 graph barriers + 1 launch per DSA layer).
+            if _use_aiter_gfx95 and self.q_b_proj.weight.dtype == torch.uint8:
                 q, _, k_nope, *_ = fused_rms_mxfp4_quant(
                     q,
                     self.q_a_layernorm.weight,
@@ -803,6 +836,13 @@ class DeepseekMLARocmForwardMixin:
                     self.kv_a_layernorm.weight,
                     self.kv_a_layernorm.variance_epsilon,
                 )
+            elif self.alt_stream is not None and get_is_capture_mode():
+                current_stream = torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current_stream)
+                q = self.q_a_layernorm(q)
+                with torch.cuda.stream(self.alt_stream):
+                    k_nope = self.kv_a_layernorm(k_nope)
+                current_stream.wait_stream(self.alt_stream)
             else:
                 q = self.q_a_layernorm(q)
                 k_nope = self.kv_a_layernorm(k_nope)
@@ -842,7 +882,32 @@ class DeepseekMLARocmForwardMixin:
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)
-                if q_replicate_active:
+                run_idx = q_lora is not None and self.should_run_indexer(
+                    prev_topk_indices
+                )
+                merged_qb_w = (
+                    getattr(self, "q_b_wq_b_qrep_weight", None)
+                    if q_replicate_active
+                    and run_idx
+                    and getattr(self.indexer, "rocm_nope_prologue", None) is not None
+                    and self.indexer.rocm_nope_prologue.applies(
+                        hidden_states,
+                        forward_batch,
+                        False,
+                        getattr(self.indexer, "weights_proj_lora", None),
+                    )
+                    else None
+                )
+                if merged_qb_w is not None:
+                    qb_rows = self.q_b_proj_qrep_weight.shape[0]
+                    qb_all = a16w16_linear(q, merged_qb_w)
+                    q = qb_all[..., :qb_rows].view(
+                        -1,
+                        self.num_local_heads * self.dcp_size,
+                        self.qk_head_dim,
+                    )
+                    self.indexer.__dict__["_merged_stage2_q"] = qb_all[..., qb_rows:]
+                elif q_replicate_active:
                     q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
                         -1,
                         self.num_local_heads * self.dcp_size,
@@ -852,14 +917,38 @@ class DeepseekMLARocmForwardMixin:
                     q = self.q_b_proj_forward(q)
 
                 if q_lora is not None:
-                    if self.should_run_indexer(prev_topk_indices):
-                        topk_indices = self.indexer(
-                            x=hidden_states,
-                            q_lora=q_lora,
-                            positions=positions,
-                            forward_batch=forward_batch,
-                            layer_id=self.layer_id,
-                        )
+                    if run_idx:
+                        front_kv_store = _front_kv_store_ok(self, forward_batch)
+                        try:
+                            with (
+                                defer_dsa_kv_store()
+                                if front_kv_store
+                                else nullcontext()
+                            ):
+                                if front_kv_store:
+                                    get_kv_layers().layer(
+                                        self.attn_mqa.layer_id
+                                    ).store_mla(
+                                        self.attn_mqa,
+                                        KVWriteLoc.for_layer(
+                                            forward_batch, self.attn_mqa
+                                        ),
+                                        k_nope,
+                                        latent_cache[
+                                            ..., self.kv_lora_rank :
+                                        ].unsqueeze(1),
+                                    )
+                                topk_indices = self.indexer(
+                                    x=hidden_states,
+                                    q_lora=q_lora,
+                                    positions=positions,
+                                    forward_batch=forward_batch,
+                                    layer_id=self.layer_id,
+                                )
+                        finally:
+                            self.indexer.__dict__.pop("_merged_stage2_q", None)
+                        if front_kv_store:
+                            self.__dict__["_mla_kv_saved"] = True
                     else:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
@@ -900,6 +989,9 @@ class DeepseekMLARocmForwardMixin:
         if pre_qn is not None:
             # the plugin's q_nope @ w_kc, already token-major
             q_nope_out = pre_qn
+        elif q_nope_out_pre is not None:
+            # overlapped on alt_stream while the indexer ran
+            q_nope_out = q_nope_out_pre
         elif q_replicate_active and not is_in_tc_piecewise_cuda_graph():
             # Write token-major directly; a head-major result would need a full
             # [T, H, kv_lora_rank] transpose copy before attention.
@@ -978,7 +1070,10 @@ class DeepseekMLARocmForwardMixin:
                 [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
             )
         elif self._applies_rope_in_prepare(forward_batch):
-            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+            if not try_triton_rotary_embedding_module_hip(
+                self.rotary_emb, positions, q_pe, k_pe
+            ):
+                q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
 
         # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
         if self.dcp_size > 1:
@@ -1079,6 +1174,8 @@ class DeepseekMLARocmForwardMixin:
         asm_q8: bool = False,
     ):
         save_kv_cache = self.save_kv_cache
+        # prepare already wrote this layer's MLA KV (_front_kv_store_ok)
+        kv_saved = self.__dict__.pop("_mla_kv_saved", False)
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
@@ -1170,8 +1267,8 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
-                        # Prepare wrote the KV with the asm query.
-                        save_kv_cache=save_kv_cache and not asm_q8,
+                        # Prepare wrote the KV with the asm query or deferred indexer front.
+                        save_kv_cache=save_kv_cache and not asm_q8 and not kv_saved,
                         asm_q8=asm_q8,
                         **extra_args,
                         **(
@@ -1188,7 +1285,7 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
-                        save_kv_cache=save_kv_cache,
+                        save_kv_cache=save_kv_cache and not kv_saved,
                         **extra_args,
                         **(
                             dict(topk_indices=topk_indices)
@@ -1205,29 +1302,53 @@ class DeepseekMLARocmForwardMixin:
             )
             and self.dcp_size > 1
         ):
-            q = torch.cat([q_nope_out, q_pe], dim=-1)
-            if llama_4_scaling is not None:
-                q[..., : self.kv_lora_rank] *= llama_4_scaling
+            _cur_backend = get_attn_backend()
+            if _cur_backend is not None and hasattr(_cur_backend, "resolve"):
+                _cur_backend = _cur_backend.resolve(forward_batch.forward_mode)
+            use_dcp_win = (
+                forward_batch.forward_mode.is_target_verify()
+                and self.attn_mqa_for_dcp_decode.sliding_window_size is not None
+                and self.attn_mqa_for_dcp_decode.sliding_window_size > -1
+                and getattr(_cur_backend, "mla_dcp_window_verify", None) is not None
+            )
+            if use_dcp_win:
+                if llama_4_scaling is not None:
+                    q_nope_out = q_nope_out * llama_4_scaling
+                q = q_nope_out
+            else:
+                q = torch.cat([q_nope_out, q_pe], dim=-1)
+                if llama_4_scaling is not None:
+                    q[..., : self.kv_lora_rank] *= llama_4_scaling
             get_kv_layers().layer(self.attn_mqa.layer_id).store_mla(
                 self.attn_mqa,
                 KVWriteLoc.for_batch(forward_batch),
                 k_nope,
                 k_pe,
             )
-            if forward_batch.forward_mode.is_target_verify():
+            if forward_batch.forward_mode.is_target_verify() and not use_dcp_win:
                 k_window = torch.cat([k_nope, k_pe], dim=-1)
                 v_window = k_nope
             else:
                 k_window = None
                 v_window = None
-            attn_output, lse = self.attn_mqa_for_dcp_decode(
-                q,
-                k_window,
-                v_window,
-                forward_batch,
-                save_kv_cache=False,
-                **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
-            )
+            if use_dcp_win:
+                self.attn_mqa_for_dcp_decode.__dict__["_dcp_win_q_rope"] = q_pe
+            try:
+                attn_output, lse = self.attn_mqa_for_dcp_decode(
+                    q,
+                    k_window,
+                    v_window,
+                    forward_batch,
+                    save_kv_cache=False,
+                    **(
+                        dict(topk_indices=topk_indices)
+                        if topk_indices is not None
+                        else {}
+                    ),
+                )
+            finally:
+                if use_dcp_win:
+                    self.attn_mqa_for_dcp_decode.__dict__.pop("_dcp_win_q_rope", None)
         else:
             if self._skip_rope_for_aiter_fused_mla() or self._fuse_rope_for_gfx1250_mla(
                 forward_batch

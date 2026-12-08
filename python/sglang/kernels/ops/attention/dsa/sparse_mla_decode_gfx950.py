@@ -122,36 +122,16 @@ def num_splits_for(rows: int, expected_topk: int) -> int:
     if rows >= 32:
         return 1
     tiles = max(1, -(-expected_topk // TILE))
-    per_row = max(1, 64 // max(rows, 1))
+    per_row = max(1, 192 // max(rows, 1))
     return min(triton.next_power_of_2(tiles), 1 << (per_row.bit_length() - 1), 8)
 
 
-def sparse_mla_decode_gfx950(
-    q_nope: torch.Tensor,
-    q_rope: torch.Tensor,
-    kv: torch.Tensor,
-    indices: torch.Tensor,
-    sm_scale: float,
-    topk_length: torch.Tensor,
-    expected_topk: Optional[int] = None,
-    num_splits: Optional[int] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sparse MLA decode of one query per row over fp8_ds_mla KV rows.
-
-    q_nope [R, H, 512] / q_rope [R, H, 64] bf16 (any row / head strides, unit last dim),
-    kv [N, 1, 656] fp8_ds_mla rows, indices [R, 1, topk] int32 slots of which row r reads its
-    first topk_length[r]. Returns ([1, R, H, 512] bf16, [R, H] fp32 natural-log LSE, -inf for
-    rows with no key)."""
+def quantize_q_sparse_mla_decode_gfx950(
+    q_nope: torch.Tensor, q_rope: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize q_nope to MXFP8 and pack q_rope into the dense layout expected by the gfx950 kernel."""
     R, H, _ = q_nope.shape
-    idx = indices.reshape(R, -1)
-    assert idx.is_contiguous() and idx.dtype == torch.int32
-    assert topk_length.dtype == torch.int32 and topk_length.numel() >= R
-    topk = idx.shape[1]
     device = q_nope.device
-    if num_splits is None:
-        num_splits = num_splits_for(R, min(expected_topk or topk, topk))
-    S = num_splits
-
     q8 = torch.empty(R, H, D_V, device=device, dtype=torch.float8_e4m3fn)
     qs = torch.empty(R, H, D_V // 32, device=device, dtype=torch.uint8)
     qr = torch.empty(R, H, D_ROPE, device=device, dtype=torch.bfloat16)
@@ -169,6 +149,40 @@ def sparse_mla_decode_gfx950(
             H,
             HB=16,
         )
+    return q8, qs, qr
+
+
+def sparse_mla_decode_gfx950(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    topk_length: torch.Tensor,
+    expected_topk: Optional[int] = None,
+    num_splits: Optional[int] = None,
+    prequant_q: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sparse MLA decode of one query per row over fp8_ds_mla KV rows.
+
+    q_nope [R, H, 512] / q_rope [R, H, 64] bf16 (any row / head strides, unit last dim),
+    kv [N, 1, 656] fp8_ds_mla rows, indices [R, 1, topk] int32 slots of which row r reads its
+    first topk_length[r]. Returns ([1, R, H, 512] bf16, [R, H] fp32 natural-log LSE, -inf for
+    rows with no key)."""
+    R, H, _ = q_nope.shape
+    idx = indices.reshape(R, -1)
+    assert idx.is_contiguous() and idx.dtype == torch.int32
+    assert topk_length.dtype == torch.int32 and topk_length.numel() >= R
+    topk = idx.shape[1]
+    device = q_nope.device
+    if num_splits is None:
+        num_splits = num_splits_for(R, min(expected_topk or topk, topk))
+    S = num_splits
+
+    if prequant_q is not None:
+        q8, qs, qr = prequant_q
+    else:
+        q8, qs, qr = quantize_q_sparse_mla_decode_gfx950(q_nope, q_rope)
 
     out = torch.empty(R, H, D_V, device=device, dtype=torch.bfloat16)
     lse = torch.empty(R, H, device=device, dtype=torch.float32)

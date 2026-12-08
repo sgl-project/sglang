@@ -73,6 +73,9 @@ if _is_hip:
     from sglang.kernels.ops.attention.fused_qk_rope_reshape_and_cache import (
         fused_qk_rope_reshape_and_cache,
     )
+    from sglang.kernels.ops.attention.triton_rope_hip import (
+        try_triton_rotary_embedding_hip,
+    )
 
 if _is_xpu:
     try:
@@ -526,6 +529,15 @@ class RotaryEmbedding(BaseFusedOp):
                     if self.cos_sin_cache.device != query.device:
                         self.cos_sin_cache = self.cos_sin_cache.to(query.device)
                     cos_sin_cache = self.cos_sin_cache_as(query.dtype)
+                    if try_triton_rotary_embedding_hip(
+                        positions,
+                        query,
+                        key,
+                        self.head_size,
+                        cos_sin_cache,
+                        self.is_neox_style,
+                    ):
+                        return query, key
                 else:
                     self.cos_sin_cache = self.cos_sin_cache.to(
                         query.device, dtype=query.dtype

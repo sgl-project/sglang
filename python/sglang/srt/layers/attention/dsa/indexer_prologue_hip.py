@@ -76,18 +76,31 @@ class RocmNoPEPrologue:
         if pre is not None:
             key, gate, query = pre["k"], pre["w"], pre["q"]
         else:
-            # AITER's fused RMSNorm hands (fp8, scale, bf16); wk and the gate read the bf16
-            if isinstance(x, tuple):
-                x = x[2]
-            if self.k_gate_weight is None:
-                key, gate = indexer.wk(x)[0], indexer.weights_proj(x)[0]
+            merged_kw = indexer.__dict__.pop("_merged_stage1_kw", None)
+            if merged_kw is not None:
+                key, gate = merged_kw
             else:
-                # wk's unquantized route; the K3.1 bf16 GEMM table tunes N = 160
-                layer = SimpleNamespace(weight=self.k_gate_weight)
-                key, gate = indexer.wk.quant_method.apply(layer, x).split(
-                    [indexer.head_dim, indexer.n_heads], dim=-1
-                )
-            query = indexer.wq_b(q_lora)[0]
+                # AITER's fused RMSNorm hands (fp8, scale, bf16); wk and the gate read the bf16
+                if isinstance(x, tuple):
+                    x = x[2]
+                if self.k_gate_weight is None:
+                    key, gate = indexer.wk(x)[0], indexer.weights_proj(x)[0]
+                else:
+                    # wk's unquantized route; the K3.1 bf16 GEMM table tunes N = 160
+                    layer = SimpleNamespace(weight=self.k_gate_weight)
+                    key, gate = indexer.wk.quant_method.apply(layer, x).split(
+                        [indexer.head_dim, indexer.n_heads], dim=-1
+                    )
+            merged_q = indexer.__dict__.pop("_merged_stage2_q", None)
+            if merged_q is not None:
+                query = merged_q
+            else:
+                query = indexer.wq_b(q_lora)[0]
+        if fuse_k_norm and not indexer.fp4_index_k:
+            # the index-K store and the q quantization / head gate, one launch
+            return dsa_indexer_hip.store_index_k_prenorm_and_q_gate(
+                indexer, forward_batch, layer_id, key, query, gate
+            )
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm
             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)

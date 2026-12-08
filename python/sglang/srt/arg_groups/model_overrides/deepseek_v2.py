@@ -227,8 +227,17 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                         "positions owned by different DCP ranks."
                     )
                 # A logical page must own a whole pooled index group so that a
-                # prefix hit never ends inside one.
-                page_size = 64 * index_kpool
+                # prefix hit never ends inside one. On ROCm with preshuffled
+                # paged-MQA (index_kpool=1), allow explicit --page-size 16/32
+                # overrides (16x16 preshuffle tiles) to reduce DCP radix waste.
+                if (
+                    get_platform().is_hip
+                    and index_kpool == 1
+                    and cfg.page_size in (16, 32)
+                ):
+                    page_size = cfg.page_size
+                else:
+                    page_size = 64 * index_kpool
                 overrides["page_size"] = page_size
                 logger.warning(f"Setting page size to {page_size} for DeepSeek DSA.")
         elif get_platform().is_npu:

@@ -1322,6 +1322,7 @@ class ModelRunner:
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.utils import is_gfx95_supported
 
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
@@ -1355,12 +1356,34 @@ class ModelRunner:
                 continue
             if isinstance(qp.quant_method, UnquantizedLinearMethod):
                 local = qp.weight.data
-                m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
+                qrep = dcp_group.all_gather(local.contiguous(), dim=0)
                 # The local q_b_proj rows are this rank's slice of the replica;
                 # alias them so the replica does not double the q_b_proj
                 # footprint.
                 rows = local.shape[0]
                 r = dcp_group.rank_in_group
+                # On gfx950 DSA NoPE layers, merge [q_b_proj_qrep | indexer.wq_b]
+                # into one contiguous weight buffer (0 extra HBM) so DCP decode
+                # computes both projections in one GEMM on q_lora.
+                idx = getattr(m, "indexer", None)
+                if (
+                    is_gfx95_supported()
+                    and getattr(m, "use_dsa", False)
+                    and idx is not None
+                    and getattr(idx, "skip_rope", False)
+                    and getattr(idx, "rocm_nope_prologue", None) is not None
+                    and isinstance(idx.wq_b.quant_method, UnquantizedLinearMethod)
+                    and qrep.dtype == torch.bfloat16
+                    and idx.wq_b.weight.dtype == torch.bfloat16
+                    and qrep.shape[1] == idx.wq_b.weight.shape[1]
+                ):
+                    qrep_rows = qrep.shape[0]
+                    merged = torch.cat([qrep, idx.wq_b.weight.data], dim=0)
+                    m.q_b_wq_b_qrep_weight = merged
+                    m.q_b_proj_qrep_weight = merged[:qrep_rows]
+                    idx.wq_b.weight.data = merged[qrep_rows:]
+                else:
+                    m.q_b_proj_qrep_weight = qrep
                 qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
             elif _is_block_fp8(qp):
                 m.q_b_proj_qrep = _gather_block_fp8_linear(qp, dcp_group)

@@ -63,13 +63,15 @@ def index_k_norm_store(
     eps: float,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
+    page_size: int = 64,
 ) -> None:
     """key [tokens, 128] bf16 (pre-norm), the fp32 LayerNorm weight / bias, the
-    index-K cache as fp8 [pages, 64, 132] (or any view of its bytes) and int64
-    slots."""
+    index-K cache as fp8 [pages, page_size, 132] (or any view of its bytes) and
+    int64 slots."""
     tokens, d = key.shape
     assert d == 128 and key.dtype == torch.bfloat16 and key.stride(-1) == 1
     assert norm_weight.dtype == torch.float32 and norm_bias.dtype == torch.float32
+    assert page_size >= 16 and page_size % 16 == 0, f"unsupported page_size={page_size}"
     if tokens == 0:
         return
     flat = kv_cache.reshape(-1)
@@ -83,6 +85,6 @@ def index_k_norm_store(
         key.stride(0),
         eps,
         D=128,
-        PAGE=64,
+        PAGE=page_size,
         TOK_STRIDE=132,
     )

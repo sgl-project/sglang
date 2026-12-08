@@ -1134,7 +1134,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     dim=-1,
                 )
             with torch.cuda.stream(self.alt_stream):
-                if self.use_dsa_indexer_fusion:
+                merged_kw = self.__dict__.pop("_merged_stage1_kw", None)
+                if merged_kw is not None:
+                    key, weights_raw = merged_kw
+                elif self.use_dsa_indexer_fusion:
                     key, weights_raw = self._fused_k_weights(x)
                 else:
                     key, _ = self.wk(x)
@@ -1153,7 +1156,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             q_rope, _ = torch.split(
                 query, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1
             )
-            if self.use_dsa_indexer_fusion:
+            merged_kw = self.__dict__.pop("_merged_stage1_kw", None)
+            if merged_kw is not None:
+                key, weights_raw = merged_kw
+            elif self.use_dsa_indexer_fusion:
                 key, weights_raw = self._fused_k_weights(x)
             else:
                 key, _ = self.wk(x)
@@ -1216,7 +1222,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     f"_get_k_bf16 received a {len(x)}-tuple; expected a plain tensor "
                     "or a 3-tuple (fp8, scale, bf16) from fused_rms_fp8_group_quant."
                 )
-        if self.use_dsa_indexer_fusion:
+        merged_kw = self.__dict__.pop("_merged_stage1_kw", None)
+        if merged_kw is not None:
+            key, _ = merged_kw
+        elif self.use_dsa_indexer_fusion:
             key, _ = self._fused_k_weights(x)
         else:
             key, _ = self.wk(x)
@@ -2935,6 +2944,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     )
             elif self.use_dsa_indexer_fusion:
                 weights = self._scale_head_gates(weights_raw, q_scale)
+            elif weights_raw is not None:
+                if self.bf16_head_gate:
+                    weights = self._apply_q_scale_and_softmax_scale(
+                        (weights_raw * self.n_heads**-0.5).float(), q_scale
+                    )
+                else:
+                    weights = self._scale_head_gates(weights_raw, q_scale)
             elif weights_proj_lora:
                 weights = self.weights_proj(x_for_gate)[0].float() * self.n_heads**-0.5
                 weights = self._apply_q_scale_and_softmax_scale(weights, q_scale)

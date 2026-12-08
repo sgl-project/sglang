@@ -156,6 +156,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_spec,
+    get_stream,
     linear_attn_parallel_group,
     linear_attn_tp_rank,
     linear_attn_tp_size,
@@ -3043,6 +3044,9 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             # the instance level (weights, reduce_results, loading untouched).
             self._gate_hidden_states = None
             self._gate_pending_stream = None
+            self._merged_stage1_w: Optional[torch.Tensor] = None
+            self._merged_stage1_dims: Optional[Tuple[int, int, int, int]] = None
+            self._merged_stage1_gate: Optional[torch.Tensor] = None
             self._gate_alt_stream = gate_alt_stream
             self._gate_bs_limit = (
                 _k3_side_stream_max_tokens() if self._gate_alt_stream is not None else 0
@@ -3126,12 +3130,143 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             alt.wait_stream(torch.cuda.current_stream())
             self._gate_pending_stream = alt
 
+    def prepare_merged_stage1_weights(self) -> None:
+        """Pack [fused_qkv_a | g_proj | indexer.wk | indexer.weights_proj] into
+        one contiguous bf16 buffer on gfx950 (0 extra HBM; each module's weight
+        becomes a contiguous view). Lets decode/verify compute all 4 projections
+        in one GEMM and prefill merge [fused_qkv_a | g_proj] in one GEMM."""
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        if not (
+            _is_gfx95
+            and self.use_output_gate
+            and self.use_dsa
+            and self.indexer is not None
+            and getattr(self, "has_fused_proj", False)
+            and hasattr(self, "fused_qkv_a_proj_with_mqa")
+            and getattr(self.indexer, "skip_rope", False)
+            and getattr(self.indexer, "bf16_head_gate", False)
+            and getattr(self.indexer, "rocm_nope_prologue", None) is not None
+            and isinstance(
+                self.fused_qkv_a_proj_with_mqa.quant_method, UnquantizedLinearMethod
+            )
+            and isinstance(self.g_proj.quant_method, UnquantizedLinearMethod)
+            and isinstance(self.indexer.wk.quant_method, UnquantizedLinearMethod)
+            and isinstance(
+                self.indexer.weights_proj.quant_method, UnquantizedLinearMethod
+            )
+        ):
+            return
+        w_qkv = self.fused_qkv_a_proj_with_mqa.weight.data
+        w_g = self.g_proj.weight.data
+        w_k = self.indexer.wk.weight.data
+        w_w = self.indexer.weights_proj.weight.data
+        if not (
+            w_qkv.dtype
+            == w_g.dtype
+            == w_k.dtype
+            == w_w.dtype
+            == torch.bfloat16
+            and w_qkv.shape[1] == w_g.shape[1] == w_k.shape[1] == w_w.shape[1]
+        ):
+            return
+        n_qkv, n_g, n_k, n_w = (
+            w_qkv.shape[0],
+            w_g.shape[0],
+            w_k.shape[0],
+            w_w.shape[0],
+        )
+        merged = torch.cat([w_qkv, w_g, w_k, w_w], dim=0)
+        o1 = n_qkv
+        o2 = o1 + n_g
+        o3 = o2 + n_k
+        self.fused_qkv_a_proj_with_mqa.weight.data = merged[:o1]
+        self.g_proj.weight.data = merged[o1:o2]
+        self.indexer.wk.weight.data = merged[o2:o3]
+        self.indexer.weights_proj.weight.data = merged[o3:]
+        self.indexer.rocm_nope_prologue.k_gate_weight = merged[o2:]
+        self._merged_stage1_w = merged
+        self._merged_stage1_dims = (n_qkv, n_g, n_k, n_w)
+
+    def prepare_qkv_latent(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        pre_s1 = self.__dict__.pop("_precomputed_stage1", None)
+        if pre_s1 is not None and self._merged_stage1_dims is not None:
+            n_qkv, n_g, n_k, _ = self._merged_stage1_dims
+            o1 = n_qkv
+            o2 = o1 + n_g
+            o3 = o2 + n_k
+            self._merged_stage1_gate = pre_s1[..., o1:o2]
+            self.indexer.__dict__["_merged_stage1_kw"] = (
+                pre_s1[..., o2:o3],
+                pre_s1[..., o3:],
+            )
+            return pre_s1[..., :o1]
+        merged = getattr(self, "_merged_stage1_w", None)
+        if (
+            merged is not None
+            and self.__dict__.get("_mono_pre") is None
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+                is_in_tc_piecewise_cuda_graph,
+            )
+
+            if is_in_tc_piecewise_cuda_graph():
+                return super().prepare_qkv_latent(hidden_states, forward_batch)
+            from sglang.srt.layers.cp.utils import is_cp_active
+            from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+
+            n_qkv, n_g, n_k, _ = self._merged_stage1_dims
+            o1 = n_qkv
+            o2 = o1 + n_g
+            o3 = o2 + n_k
+            # Decode/verify runs rocm_nope_prologue and eager non-CP prefill runs
+            # _get_q_k_bf16 without TP split on wk/weights_proj, so compute all 4
+            # projections in one GEMM; BCG/CP prefill merges [qkv_a | g_proj].
+            prologue = self.indexer.rocm_nope_prologue
+            weights_proj_lora = getattr(self.indexer, "weights_proj_lora", None)
+            merge_all_four = (
+                prologue is not None
+                and prologue.applies(
+                    hidden_states,
+                    forward_batch,
+                    False,
+                    weights_proj_lora,
+                )
+            ) or (
+                not is_in_breakable_cuda_graph()
+                and not is_cp_active(forward_batch)
+                and not weights_proj_lora
+                and not self.indexer.use_dsa_indexer_fusion
+                and not self.indexer.fp4_index_k
+            )
+            if merge_all_four:
+                out = a16w16_linear(hidden_states, merged)
+                self._merged_stage1_gate = out[..., o1:o2]
+                self.indexer.__dict__["_merged_stage1_kw"] = (
+                    out[..., o2:o3],
+                    out[..., o3:],
+                )
+                return out[..., :o1]
+            out = a16w16_linear(hidden_states, merged[:o2])
+            self._merged_stage1_gate = out[..., o1:o2]
+            return out[..., :o1]
+        return super().prepare_qkv_latent(hidden_states, forward_batch)
+
     def _compute_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
         alt = self._gate_pending_stream
         self._gate_pending_stream = None
         pre = self.__dict__.get("_mono_pre") if _is_gfx95 else None
         if pre is not None and "gate" in pre:
             return mono_output_gate_hip(pre, alt)
+        merged_gate = getattr(self, "_merged_stage1_gate", None)
+        if merged_gate is not None:
+            self._merged_stage1_gate = None
+            if alt is not None:
+                torch.cuda.current_stream().wait_stream(alt)
+            return merged_gate
         if alt is None:
             return self.g_proj(hidden_states)[0]
         with torch.cuda.stream(alt):
@@ -3149,10 +3284,32 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     ):
         if self.use_output_gate:
             self._gate_hidden_states = hidden_states
-            self._fork_output_gate(hidden_states)
-        return super().forward(
-            positions, hidden_states, forward_batch, zero_allocator, **kwargs
-        )
+            self._merged_stage1_gate = None
+            if (
+                self.__dict__.get("_precomputed_stage1") is None
+                and getattr(self, "_merged_stage1_w", None) is None
+            ):
+                self._fork_output_gate(hidden_states)
+            else:
+                self._gate_pending_stream = None
+        try:
+            return super().forward(
+                positions, hidden_states, forward_batch, zero_allocator, **kwargs
+            )
+        finally:
+            self.__dict__.pop("_precomputed_stage1", None)
+            if self.use_output_gate:
+                self._merged_stage1_gate = None
+            if hasattr(self, "attn_mqa") and self.attn_mqa is not None:
+                self.attn_mqa.__dict__.pop("_prequant_dcp_q", None)
+            if (
+                hasattr(self, "attn_mqa_for_dcp_decode")
+                and self.attn_mqa_for_dcp_decode is not None
+            ):
+                self.attn_mqa_for_dcp_decode.__dict__.pop("_prequant_dcp_q", None)
+            if self.indexer is not None:
+                self.indexer.__dict__.pop("_merged_stage1_kw", None)
+                self.indexer.__dict__.pop("_merged_stage2_q", None)
 
     def forward_pre_o_proj(
         self,
@@ -4484,6 +4641,8 @@ class KimiK3LinearForCausalLM(nn.Module):
                 and layer.self_attn.indexer is not None
             ):
                 layer.self_attn.indexer.prepare_merged_k_gate()
+                if _is_gfx95:
+                    layer.self_attn.prepare_merged_stage1_weights()
                 # MI355X, 140k keys: ~0.6 ms/layer unsplit at 512 rows vs ~0.16 ms at 64
                 layer.self_attn.indexer.tp_split_min_rows = 64 if _is_gfx95 else 1024
 

@@ -49,7 +49,7 @@ struct Params {
   const __bf16* q_rope;
   const uint8_t* kv;
   const int32_t* idx;
-  uint32_t kv_bytes;  // KV pool size; rows are addressed by a 32-bit buffer offset
+  int64_t kv_rows;  // KV pool row count; rows are addressed with 64-bit pointers
   __bf16* out;
   float* lse;
   int64_t sqn_t, sqn_h, sqr_t, sqr_h;  // element strides
@@ -161,8 +161,6 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
     return k < p.topk ? v : -1;
   };
   // Invalid rows read through an empty descriptor: out-of-range buffer loads return zeros.
-  const __amdgpu_buffer_rsrc_t rsrc_kv =
-      __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, static_cast<int>(p.kv_bytes), kBufferConfig);
   const __amdgpu_buffer_rsrc_t rsrc_none =
       __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, 0, kBufferConfig);
   auto issue_kv = [&](int stage, int vidx) {
@@ -172,10 +170,13 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
       for (int r = 0; r < kRowsPerWave; ++r) {
         const int id = __builtin_amdgcn_readlane(vidx, r);
         auto* dst = (__attribute__((address_space(3))) void*)&s_kv[stage][(kRowsPerWave * w + r) * kRow];
-        if (id >= 0)
-          __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_kv, dst, 16, l * 16, id * kRow, 0, 0);
-        else
+        if (id >= 0 && static_cast<int64_t>(id) < p.kv_rows) {
+          const __amdgpu_buffer_rsrc_t rsrc_row = __builtin_amdgcn_make_buffer_rsrc(
+              const_cast<uint8_t*>(p.kv + static_cast<int64_t>(id) * kRow), 0, kRow, kBufferConfig);
+          __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_row, dst, 16, l * 16, 0, 0, 0);
+        } else {
           __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_none, dst, 16, l * 16, 0, 0, 0);
+        }
       }
     }
   };
@@ -397,8 +398,7 @@ struct SparseMlaPrefillGfx950Kernel {
     p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
     p.kv = static_cast<const uint8_t*>(kv.data_ptr());
     p.idx = static_cast<const int32_t*>(indices.data_ptr());
-    RuntimeCheck(kv.size(0) * k::kRow <= 0x7fffffffLL, "KV pool must fit a 31-bit buffer offset");
-    p.kv_bytes = static_cast<uint32_t>(kv.size(0) * k::kRow);
+    p.kv_rows = kv.size(0);
     p.out = static_cast<__bf16*>(out.data_ptr());
     p.lse = static_cast<float*>(lse.data_ptr());
     p.sqn_t = q_nope.stride(0);
@@ -449,8 +449,7 @@ struct SparseMlaPrefillGfx950Kernel {
     p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
     p.kv = static_cast<const uint8_t*>(kv.data_ptr());
     p.idx = static_cast<const int32_t*>(indices.data_ptr());
-    RuntimeCheck(kv.size(0) * k::kRow <= 0x7fffffffLL, "KV pool must fit a 31-bit buffer offset");
-    p.kv_bytes = static_cast<uint32_t>(kv.size(0) * k::kRow);
+    p.kv_rows = kv.size(0);
     p.out = static_cast<__bf16*>(out.data_ptr());
     p.lse = static_cast<float*>(lse.data_ptr());
     p.sqn_t = q_nope.stride(0);
