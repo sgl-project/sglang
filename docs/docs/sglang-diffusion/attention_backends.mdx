@@ -180,7 +180,7 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>fp8_fa_sm120</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}><code>FP8_FA_SM120</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>FP8 (E4M3) dense attention for SM120/SM121 GPUs (GeForce RTX 50, RTX PRO Blackwell, DGX Spark GB10), written in CuTe-DSL. Q/K/V are quantized per head on the fly; the output stays BF16. Non-causal, batch 1, head dim 128, BF16 inputs; other calls use <code>torch_cudnn_sdpa</code>. Opt-in only: outputs differ from BF16 attention by about 5% relative RMS per call on random normal inputs. Each new sequence length compiles once (about 10 s).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>FP8 (E4M3) dense attention for SM120/SM121 GPUs (GeForce RTX 50, RTX PRO Blackwell, DGX Spark GB10), written in CuTe-DSL. Q/K/V are quantized per head on the fly; the output stays BF16. Non-causal, batch 1, head dim 128, BF16 inputs; other calls use <code>torch_cudnn_sdpa</code>. Opt-in only: outputs differ from BF16 attention by about 5% relative RMS per call on random normal inputs. Each new sequence length compiles once (about 10 s). Under Ulysses the input exchange carries the E4M3 operands, with the same output bytes (see <a href="/docs/sglang-diffusion/parallelism#the-ulysses-transport">The Ulysses transport</a>).</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>amx_attn</code></td>
@@ -1113,7 +1113,7 @@ accepts the global `--attention-backend` passthrough instead.
 A single server can serve exact and approximate attention side by side: requests
 may switch the DiT denoise attention backend via the `attention_backend_override`
 sampling param. Valid values are the exact/drop-in dense kernels — `fa`,
-`torch_sdpa`, `sage_attn`, `sage_attn_3`. The field participates in the
+`torch_sdpa`, `sage_attn`, `sage_attn_3`, `fp8_fa_sm120`. The field participates in the
 dynamic-batch signature, so requests with different backends never share a batch.
 
 ```bash
@@ -1138,6 +1138,49 @@ attention kernel into a captured/traced graph; sparse server backends
 dense switching; under ring parallelism the target must be ring-capable. Note
 `sage_attn` / `sage_attn_3` are lossy (quantized attention) — validate quality
 on your workload.
+
+### Per-step precision
+
+Quantized attention costs the most quality on the first and last denoising
+steps, where the layout and the fine detail are set. A `quality="high"` request
+can run those steps on 16-bit attention and the others on a quantized backend
+with the `step_precision` sampling param:
+
+```python
+client.videos.create(
+    model="<MODEL_PATH_OR_ID>",
+    prompt="...",
+    extra_body={
+        "quality": "high",
+        "step_precision": {
+            "high_precision_steps": {"first": 2, "last": 2},
+            "low_precision_attention": "sage_attn",
+        },
+    },
+)
+```
+
+- `high_precision_steps` names the high-precision steps (zero-based denoising
+  loop iterations): `{"first": n, "last": m}`, a list such as `[0, 1, 48, 49]`,
+  or a range string such as `"0-1,48-49"`.
+- `low_precision_attention` / `high_precision_attention` are the DiT attention
+  backends for the other steps and for the high-precision steps; either
+  defaults to the request's own backend (the server default or
+  `attention_backend_override`). Values are the per-request backends above plus
+  `fp8_fa_sm120`.
+- `high_precision_linear: true` makes FP8 linears (`--component-quantizations
+  transformer=fp8` or an FP8 checkpoint) dequantize their weights and run 16-bit
+  GEMMs on the high-precision steps: the activations skip quantization there,
+  and no second copy of the weights is kept.
+
+The example above is generic, not tuned: which steps a model needs in 16-bit
+depends on the model, resolution and step count, so compare against a 16-bit
+run before using a schedule. A model may ship a validated schedule as
+`pipeline_config.high_quality_step_precision`, which `quality="high"` requests
+without their own `step_precision` use. Other quality levels reject the field.
+The per-request restrictions above apply (no breakable CUDA graphs or
+`torch.compile` while switching attention or GEMMs), and `skip_softmax_params`
+cannot be combined with it.
 
 ### Request-scoped Skip Softmax
 
