@@ -27,6 +27,9 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
+    batch_invariant_prefill,
+)
 from sglang.kernels.ops.attention.minimax_sparse.prefill.nvfp4_prefill import (
     gather_nvfp4_to_shuffle,
 )
@@ -55,6 +58,18 @@ _PAGE_ELEMS = HEAD_DIM * GLUON_PAGE_SIZE
 # 512 MiB per buffer at bf16 (~2.1M context tokens per forward); past it an NVFP4 batch
 # runs in request groups, others fall back to Triton (reads the pool in place).
 _MAX_SCRATCH_PAGES = (512 * 1024 * 1024) // (_PAGE_ELEMS * 2)
+
+
+# One partition keeps a request's reduction order the same in every forward.
+_BATCH_INVARIANT_PART_NUM = 1
+
+
+def _max_part_num(num_seqs: int) -> int:
+    # The recommended split count follows the number of query tokens in the forward,
+    # so a request's reduction order would depend on its batch and its cached prefix.
+    if batch_invariant_prefill():
+        return _BATCH_INVARIANT_PART_NUM
+    return get_recommended_splits(num_seqs, 1)
 
 
 class GluonPrefillUnavailableError(RuntimeError):
@@ -463,8 +478,13 @@ def can_use_gluon_prefill(
 def _pair_prefill_module(
     q: torch.Tensor, k_cache: Union[torch.Tensor, Nvfp4Cache]
 ) -> Optional[ModuleType]:
-    """The two-queries-per-program kernel module when it serves this forward, else None."""
-    if gluon_prefill_pair_gfx950 is None:
+    """The two-queries-per-program kernel module when it serves this forward, else None.
+
+    Deterministic inference never uses it: it serves forwards from a token count
+    on, and walks the union of two neighbouring queries' blocks, so a query's
+    result would depend on its batch.
+    """
+    if gluon_prefill_pair_gfx950 is None or batch_invariant_prefill():
         return None
     fp8_pool = not isinstance(k_cache, Nvfp4Cache) and k_cache.dtype == _FP8_KV_DTYPE
     return (
@@ -569,7 +589,7 @@ def _gluon_sparse_prefill_group(
     out = torch.empty_like(q)
     num_seqs = total_q
     ctx_part = 256
-    max_part_num = get_recommended_splits(num_seqs, 1)
+    max_part_num = _max_part_num(num_seqs)
     intermediate_shape = (num_seqs, 1, max_part_num, num_q_heads)
     exp_sums = torch.empty(intermediate_shape, dtype=torch.float32, device=q.device)
     max_logits = torch.empty_like(exp_sums)

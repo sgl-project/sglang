@@ -627,19 +627,6 @@ class Wan2_2_S2V_14B_Config(WanT2V480PConfig, WanI2VCommonConfig):
         self.vae_config.use_parallel_decode = True
 
 
-# =============================================
-# ============= Causal Self-Forcing =============
-# =============================================
-@dataclass
-class SelfForcingWanT2V480PConfig(WanT2V480PConfig):
-    is_causal: bool = True
-    flow_shift: float | None = 5.0
-    dmd_denoising_steps: list[int] | None = field(
-        default_factory=lambda: [1000, 750, 500, 250]
-    )
-    warp_denoising_step: bool = True
-
-
 def _is_wan_animate_2_path(p: str) -> bool:
     # Registry probes are lower-cased. Require the "-2-"/"_2" token so a v1
     # Wan2.2-Animate-14B checkpoint (a different model / pipeline) does not route here.
