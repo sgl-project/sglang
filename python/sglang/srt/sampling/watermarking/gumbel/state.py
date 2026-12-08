@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence
 
 import torch
 
@@ -9,6 +9,20 @@ from .algorithm import force_watermark_tokens, hash_contexts
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+
+
+class DraftWatermarkBuffers(NamedTuple):
+    hist: torch.Tensor
+    base_len: torch.Tensor
+    win: torch.Tensor
+    key: torch.Tensor
+    key_b: torch.Tensor
+    mix: torch.Tensor
+    active: torch.Tensor
+    prefix: torch.Tensor
+    dtok: torch.Tensor
+    temps: torch.Tensor
+    dual_key: bool
 
 
 class WatermarkState:
@@ -410,6 +424,111 @@ class WatermarkState:
         )
         return context_hashes, selected
 
+    def alloc_draft_buffers(
+        self, max_bs: int, *, max_steps: int = 16
+    ) -> DraftWatermarkBuffers:
+        device = self.token_ids.device
+        width = max(1, int(max_steps))
+        return DraftWatermarkBuffers(
+            hist=torch.zeros(
+                (max_bs, self.context_window), dtype=torch.int32, device=device
+            ),
+            base_len=torch.zeros((max_bs,), dtype=torch.int32, device=device),
+            win=torch.ones((max_bs,), dtype=torch.int32, device=device),
+            key=torch.zeros((max_bs,), dtype=torch.int64, device=device),
+            key_b=torch.zeros((max_bs,), dtype=torch.int64, device=device),
+            mix=torch.zeros((max_bs,), dtype=torch.int64, device=device),
+            active=torch.zeros((max_bs,), dtype=torch.uint8, device=device),
+            prefix=torch.zeros((max_bs,), dtype=torch.int32, device=device),
+            dtok=torch.zeros((max_bs, width), dtype=torch.int64, device=device),
+            temps=torch.ones((max_bs,), dtype=torch.float32, device=device),
+            dual_key=self.default_key_b is not None,
+        )
+
+    def stage_draft_buffers(
+        self,
+        buffers: DraftWatermarkBuffers,
+        req_pool_indices: torch.Tensor,
+        sampling_info: SamplingBatchInfo,
+        keys: torch.Tensor,
+        context_windows: torch.Tensor,
+        watermark_enabled: torch.Tensor,
+    ) -> None:
+        from sglang.kernels.ops.sampling.textseal_selector import (
+            stage_draft_watermark_triton,
+        )
+
+        bs = req_pool_indices.shape[0]
+        keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
+        stage_draft_watermark_triton(
+            self.token_ids,
+            self.lengths,
+            self.write_positions,
+            self.num_watermarked_contexts,
+            req_pool_indices,
+            context_windows,
+            watermark_enabled,
+            sampling_info.top_ks,
+            keys,
+            keys_b,
+            mixing_thresholds,
+            buffers.hist,
+            buffers.base_len,
+            buffers.win,
+            buffers.key,
+            buffers.key_b,
+            buffers.mix,
+            buffers.active,
+            self.watermarked_context_hashes.shape[1],
+        )
+        torch.clamp(
+            sampling_info.temperatures.reshape(-1)[:bs].to(torch.float32),
+            min=1e-5,
+            out=buffers.temps[:bs],
+        )
+
+    def _ensure_pivot_buffers(
+        self, num_rows: int, vocab_size: int
+    ) -> dict[str, torch.Tensor]:
+        from sglang.kernels.ops.sampling.textseal_selector import (
+            watermark_selector_num_splits,
+        )
+
+        p_sz = num_rows * watermark_selector_num_splits(vocab_size)
+        bufs = getattr(self, "_pivot_buffers", None)
+        if (
+            bufs is None
+            or bufs["split_max"].numel() < p_sz
+            or bufs["tau_u_buf"].numel() < num_rows
+        ):
+            dev = self.token_ids.device
+            bufs = {
+                "split_max": torch.empty((p_sz,), dtype=torch.float32, device=dev),
+                "split_max_u": torch.empty((p_sz,), dtype=torch.int32, device=dev),
+                "split_sum_exp": torch.empty((p_sz,), dtype=torch.float32, device=dev),
+                "tau_u_buf": torch.empty((num_rows,), dtype=torch.int32, device=dev),
+                "max_tie_buf": torch.empty((num_rows,), dtype=torch.int32, device=dev),
+                "row_max_buf": torch.empty(
+                    (num_rows,), dtype=torch.float32, device=dev
+                ),
+                "active_out": torch.empty((num_rows,), dtype=torch.bool, device=dev),
+            }
+            self._pivot_buffers = bufs
+        return bufs
+
+    def _can_use_unsorted_triton(
+        self, logits: torch.Tensor, sampling_info: SamplingBatchInfo
+    ) -> bool:
+        facts = sampling_info.facts
+        return (
+            logits.is_cuda
+            and self.max_probability >= 1.0
+            and facts.max_top_k is None
+            and not facts.need_top_k
+            and not facts.need_top_p
+            and not facts.need_min_p
+        )
+
     def force_speculative_from_tree(
         self,
         logits: torch.Tensor,
@@ -427,12 +546,15 @@ class WatermarkState:
         from sglang.kernels.ops.sampling.textseal_selector import (
             can_use_finite_topk_watermark,
             force_speculative_watermark_tokens_triton,
+            force_watermark_tokens_pivot_triton,
+            force_watermark_tokens_unsorted_triton,
             prepare_speculative_watermark_contexts_triton,
         )
 
-        if not can_use_finite_topk_watermark(
+        finite_top_k = can_use_finite_topk_watermark(
             sampling_info.facts.max_top_k, logits.shape[1]
-        ):
+        )
+        if not finite_top_k and not logits.is_cuda:
             contexts, context_lengths = self.speculative_contexts(
                 req_pool_indices=req_pool_indices,
                 draft_tokens=draft_tokens,
@@ -476,6 +598,45 @@ class WatermarkState:
             draft_token_num,
             full_mask,
         )
+        if not finite_top_k:
+            keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
+            partial_scores, partial_token_ids, output_token_ids = (
+                self._ensure_selection_buffers(num_rows, logits.shape[1])
+            )
+            if self._can_use_unsorted_triton(logits, sampling_info):
+                selected_tokens = force_watermark_tokens_unsorted_triton(
+                    logits=logits,
+                    context_hashes=context_hashes,
+                    eligible=eligible,
+                    temperatures=sampling_info.temperatures,
+                    keys=keys,
+                    keys_b=keys_b,
+                    mixing_thresholds=mixing_thresholds,
+                    rows_per_config=draft_token_num,
+                    partial_scores=partial_scores,
+                    partial_token_ids=partial_token_ids,
+                    output_token_ids=output_token_ids,
+                )
+                return context_hashes, eligible & (selected_tokens >= 0)
+            selected_tokens = force_watermark_tokens_pivot_triton(
+                logits=logits,
+                context_hashes=context_hashes,
+                eligible=eligible,
+                temperatures=sampling_info.temperatures,
+                keys=keys,
+                keys_b=keys_b,
+                mixing_thresholds=mixing_thresholds,
+                top_ks=sampling_info.top_ks,
+                top_ps=sampling_info.top_ps,
+                min_ps=sampling_info.min_ps,
+                max_probability=self.max_probability,
+                rows_per_config=draft_token_num,
+                partial_scores=partial_scores,
+                partial_token_ids=partial_token_ids,
+                output_token_ids=output_token_ids,
+                **self._ensure_pivot_buffers(num_rows, logits.shape[1]),
+            )
+            return context_hashes, eligible & (selected_tokens >= 0)
         keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
         _, _, output_token_ids = self._ensure_selection_buffers(
             num_rows, logits.shape[1]
@@ -589,8 +750,11 @@ class WatermarkState:
         if logits.is_cuda:
             from sglang.kernels.ops.sampling.textseal_selector import (
                 can_use_finite_topk_watermark,
+                force_watermark_tokens_pivot_triton,
+                force_watermark_tokens_unsorted_triton,
                 force_watermark_tokens_with_state_triton,
                 prepare_watermark_contexts_triton,
+                record_watermark_contexts_triton,
             )
 
             batch_size = req_pool_indices.shape[0]
@@ -621,6 +785,7 @@ class WatermarkState:
                     self.max_probability,
                 )
                 return
+            use_unsorted = self._can_use_unsorted_triton(logits, sampling_info)
             prepare_watermark_contexts_triton(
                 self.token_ids,
                 self.lengths,
@@ -635,6 +800,47 @@ class WatermarkState:
                 eligible,
                 record_context=False,
             )
+            if use_unsorted:
+                selected_tokens = force_watermark_tokens_unsorted_triton(
+                    logits=logits,
+                    context_hashes=context_hashes,
+                    eligible=eligible,
+                    temperatures=sampling_info.temperatures,
+                    keys=keys,
+                    keys_b=keys_b,
+                    mixing_thresholds=mixing_thresholds,
+                    rows_per_config=1,
+                    partial_scores=partial_scores,
+                    partial_token_ids=partial_token_ids,
+                    output_token_ids=output_token_ids,
+                )
+            else:
+                selected_tokens = force_watermark_tokens_pivot_triton(
+                    logits=logits,
+                    context_hashes=context_hashes,
+                    eligible=eligible,
+                    temperatures=sampling_info.temperatures,
+                    keys=keys,
+                    keys_b=keys_b,
+                    mixing_thresholds=mixing_thresholds,
+                    top_ks=sampling_info.top_ks,
+                    top_ps=sampling_info.top_ps,
+                    min_ps=sampling_info.min_ps,
+                    max_probability=self.max_probability,
+                    rows_per_config=1,
+                    partial_scores=partial_scores,
+                    partial_token_ids=partial_token_ids,
+                    output_token_ids=output_token_ids,
+                    **self._ensure_pivot_buffers(logits.shape[0], logits.shape[1]),
+                )
+            record_watermark_contexts_triton(
+                self.watermarked_context_hashes,
+                self.num_watermarked_contexts,
+                req_pool_indices,
+                context_hashes,
+                eligible & (selected_tokens >= 0),
+            )
+            return
         else:
             contexts, context_lengths = self.contexts_tail(
                 req_pool_indices, context_windows
