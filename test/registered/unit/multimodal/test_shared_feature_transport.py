@@ -11,6 +11,7 @@ import pickle
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -136,6 +137,20 @@ def _wait_for_exit(pid: int) -> None:
 
 def _open_files() -> int:
     return len(os.listdir("/proc/self/fd"))
+
+
+def _kept_path(shared: torch.Tensor) -> str:
+    return os.path.join("/dev/shm", shared_feature._shared_files[id(shared)][1])
+
+
+def _mapped(inode: int) -> bool:
+    # Maps show the name the file was opened under, the dispatched segment's.
+    with open("/proc/self/maps") as maps:
+        fields = (line.split(maxsplit=5) for line in maps)
+        return any(
+            len(f) == 6 and int(f[4]) == inode and f[5].startswith("/dev/shm/")
+            for f in fields
+        )
 
 
 def _receive(pointer: ShmPointerMMData) -> torch.Tensor:
@@ -666,6 +681,70 @@ class TestSharedFeatureTransport(CustomTestCase):
         with patch.object(shared_feature.os, "statvfs", side_effect=denied) as statvfs:
             self.assertEqual(_hit_burst([torch.zeros(16), torch.ones(16)]), 0)
         statvfs.assert_called_once()
+
+    def test_a_feature_dropped_on_the_event_loop_is_removed_off_it(self):
+        """A miss's eviction drops cached features on the event loop, and removing
+        a kept file and unmapping it free its pages, which takes up to milliseconds.
+        The loop must leave both to another thread, which returns the pages."""
+        gc.collect()
+        before = shared_feature._shared_bytes
+        held = [share_feature(torch.zeros(1024))]
+        path = _kept_path(held[0])
+        inode = os.stat(path).st_ino
+        loop_checked = threading.Event()
+        unlink = os.unlink
+        threads = []
+
+        def unlink_after_the_loop_checks(*args, **kwargs):
+            threads.append(threading.current_thread())
+            if threads[-1] is not threading.main_thread():
+                loop_checked.wait(10)
+            return unlink(*args, **kwargs)
+
+        async def drop():
+            held.clear()
+            left = os.path.exists(path), _mapped(inode)
+            loop_checked.set()
+            return left
+
+        with patch.object(
+            shared_feature.os, "unlink", side_effect=unlink_after_the_loop_checks
+        ):
+            self.assertEqual(asyncio.run(drop()), (True, True))
+            deadline = time.monotonic() + 10
+            while _mapped(inode) and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertFalse(_mapped(inode))
+        self.assertFalse(os.path.exists(path))
+        self.assertIsNot(threads[0], threading.main_thread())
+        self.assertEqual(shared_feature._shared_bytes, before)
+
+    def test_a_view_outliving_a_dropped_feature_keeps_its_pages(self):
+        """The cache can drop a kept feature on the event loop while a view of it is
+        still in use. The view's pages must stay mapped until the view is freed."""
+        held = [
+            share_feature(torch.arange(1024, dtype=torch.float32)),
+            share_feature(torch.zeros(1024)),
+        ]
+        path, later = _kept_path(held[0]), _kept_path(held[1])
+        inode = os.stat(path).st_ino
+        view = held[0][10:20]
+
+        async def drop():
+            del held[0]
+            held.clear()
+
+        asyncio.run(drop())
+        # One remover thread takes files in order: the second file goes after the first.
+        deadline = time.monotonic() + 10
+        while os.path.exists(later) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(os.path.exists(later))
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(_mapped(inode))
+        self.assertEqual(view.tolist(), list(range(10, 20)))
+        del view
+        self.assertFalse(_mapped(inode))
 
     def test_share_limit_counts_only_live_shared_features(self):
         """Sharing stops at the limit and resumes once a shared feature is freed.

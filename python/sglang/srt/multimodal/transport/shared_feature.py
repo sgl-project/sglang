@@ -27,12 +27,14 @@ cache keeps features in process memory and every hit copies them into a segment.
 """
 
 import asyncio
+import atexit
 import errno
 import fcntl
 import functools
 import math
 import mmap
 import os
+import queue
 import resource
 import sys
 import threading
@@ -114,6 +116,7 @@ def prepare_feature_sharing(*, processes: int) -> None:
     _processes = processes
     if _linking_works():
         _remove_files_of_dead_processes()
+        _file_remover()
 
 
 def shared_dispatch(tensor: torch.Tensor) -> tuple[Optional[str], Optional[tuple]]:
@@ -210,7 +213,7 @@ def _share_file(
         warnings.simplefilter("ignore", UserWarning)
         shared = torch.frombuffer(mapping, dtype=dtype).reshape(shape)
     _shared_files[id(shared)] = (weakref.ref(shared), name)
-    weakref.finalize(shared, _close_file, id(shared), name, charged)
+    weakref.finalize(shared, _close_file, id(shared), name, charged, mapping)
     return shared
 
 
@@ -367,9 +370,50 @@ def _shm_dir_fd() -> int:
     return os.open(_SHM_DIR, os.O_RDONLY | os.O_DIRECTORY)
 
 
-def _close_file(key: int, name: str, nbytes: int) -> None:
+def _close_file(key: int, name: str, nbytes: int, mapping: mmap.mmap) -> None:
     # Runs while the tensor is being freed, before its id can be reused.
     _shared_files.pop(key, None)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        # The tensor's storage unmaps the file once this returns.
+        _remove_file(name, nbytes)
+        return
+    # The last unmap frees the file's pages, which takes up to milliseconds, and the
+    # cache drops features on the event loop when a miss evicts them. Holding the
+    # mapping leaves that unmap to the remover, unless a view of the tensor is alive.
+    _file_remover().put((name, nbytes, mapping))
+
+
+@functools.cache
+def _file_remover() -> queue.SimpleQueue:
+    files: queue.SimpleQueue = queue.SimpleQueue()
+
+    def remove_files() -> None:
+        while (item := files.get()) is not None:
+            name, nbytes, mapping = item
+            del item
+            try:
+                _remove_file(name, nbytes)
+            except Exception as error:
+                print_warning_once(f"Removing a cached feature file failed: {error}")
+            # Not close(): torch holds no buffer export, so a live view would lose its pages.
+            del mapping
+
+    thread = threading.Thread(
+        target=remove_files, name="sglang-shm-feature-remover", daemon=True
+    )
+    thread.start()
+
+    def drain() -> None:
+        files.put(None)
+        thread.join()
+
+    atexit.register(drain)
+    return files
+
+
+def _remove_file(name: str, nbytes: int) -> None:
     try:
         os.unlink(name, dir_fd=_shm_dir_fd())
     except FileNotFoundError:
