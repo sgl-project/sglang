@@ -135,6 +135,8 @@ test("capabilities preserve model roles and overlapping document tasks", () => {
   for (const name of ["Pi0.5", "LingBot-VLA-2.0"]) assert.ok(page(name).capabilities.includes("vla"));
   assert.deepEqual(page("LingBot World").capabilities, ["world-model"]);
   assert.deepEqual(page("FLUX 3 Action").capabilities, ["wam"]);
+  assert.ok(page("Kandinsky6 SR").capabilities.includes("upscaling"));
+  assert.ok(!page("LingBot World").capabilities.includes("upscaling"));
   assert.deepEqual(page("PaddleOCR-VL").capabilities, ["text-recognition", "document-parsing"]);
   assert.deepEqual(page("ModernBERT-base").use_cases, ["embeddings"]);
   assert.deepEqual(page("Jina-reranker-m0").use_cases, ["reranking"]);

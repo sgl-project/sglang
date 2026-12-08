@@ -43,7 +43,7 @@ export const VOCABULARY = {
     reranking: "Reranking",
     "decision-making": "Decision Scoring",
     "image-generation": "Image Generation & Editing",
-    "video-generation": "Video Generation & Enhancement",
+    "video-generation": "Video Generation & Upscaling",
   },
 };
 // Display name first, then search aliases. The existing sidebar badges already
@@ -52,6 +52,7 @@ const CAPABILITIES = {
   vla: ["VLA", "vision-language-action"],
   wam: ["WAM", "world action model"],
   "world-model": ["World Model", "world simulation"],
+  upscaling: ["Upscaling", "super-resolution", "SR"],
   "text-recognition": ["OCR", "optical character recognition", "text extraction"],
   "document-parsing": ["Document Parsing", "document parser"],
 };
