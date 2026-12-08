@@ -237,7 +237,11 @@ class SchedulerWeightUpdaterManager:
             return False
         if getattr(scheduler, "prefill_delayer", None) is not None:
             return False
-        if scheduler.pause_state.paused or self.is_serving_blocked():
+        # Only bypass MLP-sync rendezvous when VMM serving is ALREADY blocked
+        # uniformly across all DP ranks (e.g. Mode A Sleep); paused-via-ZMQ
+        # ranks still rendezvous via DPVmmControlVote so [Pause, Swap] arriving
+        # on different ticks across DP ranks can NEVER deadlock!
+        if self.is_serving_blocked():
             return False
         return bool(getattr(scheduler, "require_mlp_sync", False))
 
@@ -1437,23 +1441,34 @@ class SchedulerWeightUpdaterManager:
             or GPU_MEMORY_TYPE_KV_CACHE in req_tags_set
         ):
             # Standalone kv_cache / cuda_graph resume on VMM runners: gather
-            # per-rank errors uniformly so single-rank failure never diverges.
+            # per-rank errors BEFORE mutating offload_tags so every rank keeps
+            # identical offload_tags (and identical Gloo/NCCL group choice) if
+            # any single rank fails.
             standalone_err: Optional[str] = None
+            resumed_cg = False
+            resumed_kv = False
             try:
                 if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
                     self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
-                    self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                    resumed_cg = True
                 if GPU_MEMORY_TYPE_KV_CACHE in tags:
                     self._resume_kv_cache_region()
+                    resumed_kv = True
                     kv_resumed_early = True
             except BaseException as exc:
                 standalone_err = f"Memory resume failed: {exc}"
             gathered_errs = self._vmm_all_gather_object(standalone_err)
             errs = list(dict.fromkeys(e for e in gathered_errs if e is not None))
             if errs:
+                # Keep offload_tags rank-uniform on failure so next tick picks
+                # the same Gloo/NCCL backend on every DP rank.
+                if resumed_kv:
+                    self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
                 return ResumeMemoryOccupationReqOutput(
                     success=False, message=" | ".join(errs)
                 )
+            if resumed_cg:
+                self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
         elif GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
             self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)

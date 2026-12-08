@@ -2526,11 +2526,19 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
             self.assertIsNotNone(mismatch_err)
             self.assertIn("disagreed on VMM control", mismatch_err)
 
-            # Paused -> executes immediately without deferring!
+            # Paused-via-ZMQ STILL defers through DPVmmControlVote (prevents [Pause, Swap] split),
+            # while serving-blocked (uniformly set across all DP ranks by Sleep) executes immediately!
             fake_sched.pause_state.paused = True
+            ret_paused = mgr.update_weights_from_cache(req)
+            self.assertIsNone(ret_paused)
+            self.assertTrue(mgr.has_pending_dp_vmm_control)
+            mgr._pending_dp_vmm_reqs.clear()
+
+            mgr._vmm_weights_suspended = True
             ret2 = mgr.update_weights_from_cache(req)
             self.assertIs(ret2, fake_out)
             self.assertEqual(mock_impl.call_count, 2)
+            mgr._vmm_weights_suspended = False
 
             with mock.patch(
                 "torch.distributed.all_gather_object", side_effect=_fake_all_gather
