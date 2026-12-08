@@ -29,7 +29,10 @@ from sglang.multimodal_gen.runtime.models.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
+from sglang.srt.layers.quantization.fp8_utils import can_auto_enable_marlin_fp8
 
 logger = logging.getLogger(__name__)
 
@@ -232,9 +235,25 @@ def _scaled_mm_fp8_supported() -> bool:
         )
         one = torch.ones(1, dtype=torch.float32, device=device)
         torch._scaled_mm(a, b.t(), scale_a=one, scale_b=one, out_dtype=torch.bfloat16)
+    except torch.OutOfMemoryError:
+        # A tiny probe must not turn memory pressure into a permanent BF16
+        # fallback, which would then make the allocation problem worse.
+        raise
     except Exception:
         return False
     return True
+
+
+def _marlin_fp8_supported() -> bool:
+    """Whether Fp8LinearMethod can preserve FP8 weights through Marlin."""
+    if not current_platform.is_cuda():
+        return False
+    return get_bool_env_var("SGLANG_FORCE_FP8_MARLIN") or can_auto_enable_marlin_fp8()
+
+
+def _comfy_fp8_gemm_supported() -> bool:
+    """Whether this device has a usable FP8 path for legacy Comfy layers."""
+    return _marlin_fp8_supported() or _scaled_mm_fp8_supported()
 
 
 def build_comfy_legacy_fp8_config(
@@ -293,12 +312,12 @@ def build_comfy_legacy_fp8_config(
             "_legacy_scale": bool(scaled),
         }
     config = ComfyFp8Config(
-        markers, dequant_dtype=None if _scaled_mm_fp8_supported() else torch.bfloat16
+        markers, dequant_dtype=None if _comfy_fp8_gemm_supported() else torch.bfloat16
     )
     if config.dequant_dtype is not None:
         logger.info(
-            "torch._scaled_mm cannot run FP8 GEMMs on this device; decoding %d "
-            "ComfyUI FP8 layers to %s during load",
+            "No usable FP8 GEMM (torch._scaled_mm or Marlin) on this device; "
+            "decoding %d ComfyUI FP8 layers to %s during load",
             len(fp8_layers),
             config.dequant_dtype,
         )
