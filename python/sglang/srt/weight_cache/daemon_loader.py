@@ -218,12 +218,27 @@ class DaemonRegistry:
             self._tier0_tag_alias[tier0_tag] = primary_tag
             self._tier0_group_alias[tier0_group_tag] = primary_group_tag
 
+    def has_version(self, tag: str, version: str) -> bool:
+        with self._lock:
+            return (tag, version) in self._staged or version in self._committed
+
     def stage(
         self, tag: str, manifest: SnapshotManifest, transport: WeightTransport
     ) -> None:
+        with self._lock:
+            if (tag, manifest.version) in self._staged:
+                raise RuntimeError(
+                    f"[DaemonRegistry] refusing to overwrite already-staged version "
+                    f"{manifest.version[:12]} for tag {tag[:12]}"
+                )
         if self._on_stage is not None:
             self._on_stage(tag, manifest, transport)
         with self._lock:
+            if (tag, manifest.version) in self._staged:
+                raise RuntimeError(
+                    f"[DaemonRegistry] concurrent stage collision for version "
+                    f"{manifest.version[:12]} on tag {tag[:12]}"
+                )
             self._staged[tag, manifest.version] = (manifest, transport)
             pinned = getattr(transport, "pinned_layout", None)
             if pinned is not None and tag not in self._pinned_layouts:
@@ -329,13 +344,16 @@ class DaemonRegistry:
         tag: Optional[str] = None,
         version: Optional[str] = None,
         keep_visible: bool = False,
+        exclude_keys: Optional[set] = None,
     ) -> List[Tuple[str, str, WeightTransport]]:
         """Remove staged versions matching ``(tag, version)`` (wildcards if None).
 
-        Returns ``[(tag, version, transport), ...]`` removed so the daemon can
-        unpin them in ``VmmAllocationPool`` or close their transport.
+        When ``keep_visible=True``, never removes the currently visible version
+        nor any uncommitted version currently between ``stage()`` and ``show()``.
+        ``exclude_keys`` additionally protects versions with active reader leases.
         """
         evicted: List[Tuple[str, str, WeightTransport]] = []
+        protected = exclude_keys or set()
         with self._lock:
             visible_vals = set(self._visible.values())
             for key in list(self._staged.keys()):
@@ -344,7 +362,9 @@ class DaemonRegistry:
                     continue
                 if version is not None and v != version:
                     continue
-                if keep_visible and v in visible_vals:
+                if key in protected:
+                    continue
+                if keep_visible and (v in visible_vals or v not in self._committed):
                     continue
                 _, transport = self._staged.pop(key)
                 evicted.append((t, v, transport))

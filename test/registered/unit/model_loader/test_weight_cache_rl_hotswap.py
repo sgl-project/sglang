@@ -2537,6 +2537,79 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
                 if daemon._ingest_worker is not None:
                     daemon._ingest_worker.close()
 
+    def test_direct_vmm_audit_hardening_invariants(self):
+        """Regression tests for GPT-6.2 pr-wc-16 audit findings:
+        #1 constructor buffer preservation, #2 same-ptr stride drift caught by
+        check_install, #4 duplicate stage refusal, #5 uncommitted & leased
+        eviction protection, #8 multi-engine explicit version requirement."""
+        from sglang.srt.weight_cache.hotswap import build_direct_vmm_manifest
+        from sglang.srt.weight_cache.rl_client import WeightCacheRLClient
+        from sglang.srt.weight_cache.snapshot_loader import Exported
+
+        # #1: Non-parameter buffer (scale_buf / RoPE cos_sin_cache) snapshotted
+        man0, st0 = _export_toy_manifest(weight_val=1.0, version="v0")
+        exp0 = Exported(
+            storages=st0, spec=_make_toy_spec(), load_diff=man0.load_diff
+        )
+        preserved = WeightCacheDaemon._snapshot_non_param_storages(exp0)
+        self.assertTrue(len(preserved) >= 1)
+
+        # Zero-fill target buffers, restore preserved constructor buffers, write only param
+        rw_zero = {k: torch.zeros_like(v) for k, v in st0.items()}
+        for s_name, raw_bytes in preserved.items():
+            rw_zero[s_name].copy_(torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8))
+        with torch.device("meta"):
+            skel = _ToyRLModel(hidden=8)
+        live = load_diff.install(
+            skeleton=skel,
+            manifest=man0,
+            storages=rw_zero,
+            include_expert_map=False,
+            verify_digests=False,
+        )
+        with torch.no_grad():
+            live.linear.weight.fill_(3.25)
+        # Constructor buffer scale_buf MUST remain 1.0 (NOT zeroed!)
+        self.assertTrue(torch.allclose(live.scale_buf, torch.ones(8)))
+        man1 = build_direct_vmm_manifest(man0, rw_zero, live, new_version="v1-ok")
+        validate_post_hotswap(live, rw_zero, man1, include_expert_map=False)
+
+        # #2: Same-pointer stride/shape drift MUST be caught by check_install!
+        live.linear.weight = nn.Parameter(live.linear.weight.data.t())
+        with self.assertRaises(HotswapIncompatibleError):
+            build_direct_vmm_manifest(man0, rw_zero, live, new_version="v2-drift")
+
+        # #4 & #5: Duplicate stage refused; uncommitted & leased versions protected from evict!
+        reg = DaemonRegistry()
+        tr0 = _FakeDaemonVmmTransport([4096], {})
+        tr1 = _FakeDaemonVmmTransport([4096], {})
+        reg.stage("tag0", man0, tr0)
+        reg.show("grp0", "v0")
+        with self.assertRaises(RuntimeError):
+            reg.stage("tag0", man0, tr1)
+        # Stage v1 WITHOUT calling show() -> evict(keep_visible=True) MUST NOT evict v1!
+        reg.stage("tag0", man1, tr1)
+        evicted_uncommitted = reg.evict(keep_visible=True)
+        self.assertEqual(evicted_uncommitted, [])
+        reg.show("grp0", "v1-ok")
+        # Now v0 is non-visible, but passing exclude_keys={("tag0", "v0")} protects active leases!
+        evicted_leased = reg.evict(
+            keep_visible=True, exclude_keys={("tag0", "v0")}
+        )
+        self.assertEqual(evicted_leased, [])
+        evicted_free = reg.evict(keep_visible=True)
+        self.assertEqual([v for _, v, _ in evicted_free], ["v0"])
+
+        # #8: Multi-engine swap/wake require explicit pinned version
+        with self.assertRaises(ValueError):
+            WeightCacheRLClient.swap_engines(
+                ["http://127.0.0.1:1", "http://127.0.0.1:2"], op_id="op1"
+            )
+        with self.assertRaises(ValueError):
+            WeightCacheRLClient.wake_engines(
+                ["http://127.0.0.1:1", "http://127.0.0.1:2"]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

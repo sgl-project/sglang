@@ -599,6 +599,11 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                 alloc_view.zero_()
             torch.cuda.synchronize(self._device)
         except BaseException:
+            if self._device is not None and self._device.type == "cuda":
+                try:
+                    torch.cuda.synchronize(self._device)
+                except Exception:
+                    pass
             reservation.close(release_handles=True)
             raise
 
@@ -641,7 +646,8 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         return dict(self._pinned_layout.entries)
 
     def abort_direct_vmm_stage(self) -> None:
-        """Abort an in-progress direct-VMM stage and release all physical handles."""
+        """Abort an in-progress or finalized-but-unpublished direct-VMM stage
+        and release all still-owned physical handles without leaking."""
         reservation, self._reservation = self._reservation, None
         if reservation is not None:
             if self._device is not None and self._device.type == "cuda":
@@ -650,6 +656,13 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                 except Exception:
                     pass
             reservation.close(release_handles=True)
+        elif self._handles and self._owned_handle_indices:
+            for idx in sorted(self._owned_handle_indices):
+                if 0 <= idx < len(self._handles) and self._handles[idx] is not None:
+                    try:
+                        _default_release_vmm_handle(self._handles[idx])
+                    except Exception:
+                        pass
         self._handles.clear()
         self._owned_handle_indices.clear()
         self._alloc_sizes.clear()
@@ -1326,6 +1339,22 @@ class VmmAllocationPool:
     def active_lease_count(self) -> int:
         with self._lock:
             return len(self._leases)
+
+    def leased_version_keys(self) -> set:
+        """Return every ``(tag, version)`` key that currently has at least one
+        active reader lease referencing any of its allocations."""
+        with self._lock:
+            leased_allocs: set = set()
+            for lease in self._leases.values():
+                if not lease.closed:
+                    leased_allocs.update(lease.alloc_ids)
+            if not leased_allocs:
+                return set()
+            return {
+                vk
+                for vk, aids in self._version_allocs.items()
+                if any(aid in leased_allocs for aid in aids)
+            }
 
     @property
     def live_alloc_count(self) -> int:

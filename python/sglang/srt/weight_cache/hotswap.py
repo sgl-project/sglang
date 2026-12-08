@@ -1386,13 +1386,16 @@ def build_direct_vmm_manifest(
     model: nn.Module,
     *,
     new_version: str,
+    built_objects: Sequence[Any] = (),
 ) -> SnapshotManifest:
-    """Verify every tensor in ``model`` remained bound to ``rw_storages`` after
-    direct-to-VMM ``model.load_weights()``, recompute BLAKE3-256 digests directly
-    over the populated VMM pages, and emit an updated ``SnapshotManifest`` with
-    identical ``layout_digest`` and ZERO repack copies."""
-    from .load_diff import storage_digests
-    from .load_diff_format import StorageEntry, encode_manifest
+    """Verify via full ``load_diff.check_install(..., verify_digests=False)`` +
+    exact RW VMM pointer checks that ``model`` retained EVERY view, shape,
+    stride, registration, alias place, local tensor, and plain op after
+    direct-to-VMM ``load_weights_and_postprocess()``, recompute BLAKE3-256
+    digests directly over the populated VMM pages, and emit an updated
+    ``SnapshotManifest`` with identical ``layout_digest`` and ZERO repack copy."""
+    from .load_diff import check_install, storage_digests
+    from .load_diff_format import StorageEntry, dtype_name, encode_manifest
     from .schema import StorageMeta
     from .validator import update_attestation_for_eplb
 
@@ -1402,38 +1405,77 @@ def build_direct_vmm_manifest(
         )
     old_m: Manifest = decode_manifest(template_manifest.load_diff)
 
-    # 1. Verify every live tensor stayed at the EXACT RW VMM storage pointer
-    #    (catches any model loader that reallocated a parameter outside the VMM VA).
+    device = torch.device("cpu")
+    for st_t in rw_storages.values():
+        if st_t.device.type != "cpu":
+            device = st_t.device
+            break
+
+    # 1. Verify EVERY TensorEntry at entry.home matches exact dtype, shape,
+    #    stride, AND exact RW VMM storage base + byte offset!
     modules: Dict[str, nn.Module] = {}
     for name, mod in model.named_modules(remove_duplicate=False):
         modules.setdefault(name, mod)
+    live_home_tensors: List[torch.Tensor] = []
     for entry in old_m.tensors:
-        st_entry = old_m.storages[entry.sid]
-        if st_entry.nbytes == 0:
-            continue
-        expected_t = rw_storages.get(str(entry.sid))
-        if expected_t is None:
-            raise HotswapIncompatibleError(
-                f"direct-VMM missing RW storage {entry.sid}"
-            )
         path = decode_path(entry.home)
-        live_t = resolve_path(modules, path)
+        try:
+            live_t = resolve_path(modules, path)
+        except (KeyError, IndexError, AttributeError, TypeError) as exc:
+            raise HotswapIncompatibleError(
+                f"direct-VMM missing tensor at {path!r}: {exc}"
+            ) from exc
         if not isinstance(live_t, torch.Tensor):
             raise HotswapIncompatibleError(
                 f"direct-VMM path {path!r} is not a Tensor"
             )
-        expected_ptr = expected_t.untyped_storage().data_ptr() + entry.offset
-        actual_ptr = (
-            live_t.untyped_storage().data_ptr()
-            + live_t.storage_offset() * live_t.element_size()
-        )
-        if actual_ptr != expected_ptr:
+        if (
+            dtype_name(live_t.dtype) != entry.dtype
+            or list(live_t.shape) != list(entry.shape)
+            or list(live_t.stride()) != list(entry.stride)
+        ):
             raise HotswapIncompatibleError(
-                f"direct-VMM path {path!r} reallocated outside VMM VA "
-                f"(actual={hex(actual_ptr)}, expected={hex(expected_ptr)})"
+                f"direct-VMM view drift at {path!r}: "
+                f"got {dtype_name(live_t.dtype)} {list(live_t.shape)} {list(live_t.stride())}, "
+                f"want {entry.dtype} {entry.shape} {entry.stride}"
             )
+        st_entry = old_m.storages[entry.sid]
+        if st_entry.nbytes > 0:
+            expected_t = rw_storages.get(str(entry.sid))
+            if expected_t is None:
+                raise HotswapIncompatibleError(
+                    f"direct-VMM missing RW storage {entry.sid}"
+                )
+            expected_ptr = expected_t.untyped_storage().data_ptr() + entry.offset
+            actual_ptr = (
+                live_t.untyped_storage().data_ptr()
+                + live_t.storage_offset() * live_t.element_size()
+            )
+            if actual_ptr != expected_ptr:
+                raise HotswapIncompatibleError(
+                    f"direct-VMM path {path!r} reallocated outside VMM VA "
+                    f"(actual={hex(actual_ptr)}, expected={hex(expected_ptr)})"
+                )
+        live_home_tensors.append(live_t)
 
-    # 2. Recompute BLAKE3-256 digests directly over the populated RW VMM pages.
+    # 2. Run full load_diff.check_install(..., verify_digests=False) to prove
+    #    EVERY registration, places alias, local tensor, and plain op in model
+    #    matches old_m with zero drift!
+    try:
+        check_install(
+            model,
+            old_m,
+            live_home_tensors,
+            device,
+            built_objects,
+            verify_digests=False,
+        )
+    except Exception as exc:
+        raise HotswapIncompatibleError(
+            f"direct-VMM post-load structural/view verification failed: {exc}"
+        ) from exc
+
+    # 3. Recompute BLAKE3-256 digests directly over the populated RW VMM pages.
     ordered_names = [
         str(sid)
         for sid, st_e in enumerate(old_m.storages)
