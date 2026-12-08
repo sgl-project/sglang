@@ -206,10 +206,12 @@ class ModernBertSelfAttention(nn.Module):
                 break
 
             cur_len = end - start
-            token_positions = torch.arange(cur_len, device=q.device)
-            local_mask = (
-                token_positions[:, None] - token_positions[None, :]
-            ).abs() <= self.local_attention_window
+            local_mask = None
+            if cur_len - 1 > self.local_attention_window:
+                token_positions = torch.arange(cur_len, device=q.device)
+                local_mask = (
+                    token_positions[:, None] - token_positions[None, :]
+                ).abs() <= self.local_attention_window
 
             q_seq = q[start:end].transpose(0, 1).unsqueeze(0)
             k_seq = k[start:end].transpose(0, 1).unsqueeze(0)
