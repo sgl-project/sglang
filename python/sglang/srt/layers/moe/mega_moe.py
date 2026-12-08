@@ -582,6 +582,12 @@ def run_mega_routed_experts(
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     # min_reserved_num_sms: SMs to leave for kernels the caller overlaps on another stream.
+    if getattr(experts, "checks_balancer_routing", False):
+        from sglang.srt.eplb.moe_routing_ledger import ensure_routed
+
+        # The fused kernel dispatches past the dispatcher's balancer check; an
+        # empty rank's substitute routing is unused (its empty ids are built below).
+        ensure_routed(experts.layer_id, num_tokens, hidden_states.device)
     import deep_gemm
 
     from sglang.srt.runtime_context import get_parallel

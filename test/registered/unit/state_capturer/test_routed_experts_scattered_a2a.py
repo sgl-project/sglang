@@ -315,7 +315,12 @@ class TestOutputRankHostCache(CustomTestCase):
         for layout, shared_columns in (
             (SharedExpertsConfig(), 0),
             (SharedExpertsConfig(num_fused_shared_experts=1), 1),
-            (SharedExpertsConfig(num_fused_shared_experts=1, use_waterfill=True), 1),
+            (
+                SharedExpertsConfig(
+                    num_fused_shared_experts=1, routed_by_load_balancer=True
+                ),
+                1,
+            ),
             (
                 SharedExpertsConfig(num_fused_shared_experts=1, appended_by_layer=True),
                 0,

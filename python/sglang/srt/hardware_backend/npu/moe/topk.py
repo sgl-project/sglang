@@ -4,10 +4,7 @@ import torch
 from sgl_kernel_npu.operators.moe import moe_gating_top_k
 
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.eplb.expert_location_dispatch import (
-    solve_lplb_prob,
-    topk_ids_logical_to_physical,
-)
+from sglang.srt.eplb.expert_location_dispatch import topk_ids_logical_to_physical
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -170,11 +167,7 @@ def _finalize_topk_npu(
     capture_routed_experts_if_allowed(topk_config, layer_id, topk_ids)
 
     # 2) EPLB remaps routed experts only (shared ids live outside its table).
-    # LPLB's solver also takes routed ids, without the shared columns.
-    log2phy_prob = solve_lplb_prob(topk_ids, expert_location_dispatch_info, layer_id)
-    routed_ids = topk_ids_logical_to_physical(
-        topk_ids, expert_location_dispatch_info, log2phy_prob
-    )
+    routed_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
 
     # 3) Append shared columns according to the shared-slot layout.
     if num_shared:
