@@ -17,6 +17,7 @@ from sglang.srt.layers.cp.padding import (
     pad_logical_token_to_physical,
 )
 from sglang.srt.layers.cp.utils import (
+    cp_interleave_input_ids,
     cp_split_before_forward,
 )
 from sglang.srt.layers.cp.zigzag import ZigzagCPStrategy
@@ -751,6 +752,46 @@ class TestCPInterleaveStrategy(CustomTestCase):
                 )
 
             self.assertTrue(torch.equal(gathered, x))
+
+    def test_interleave_input_ids_ignore_prefill_bucket_padding(self):
+        # A prefill-graph bucket pads input_ids but not extend_seq_lens_cpu, so
+        # the padded length can exceed the CP physical size (#56122).
+        cp_size = 4
+        for live_tokens, bucket_tokens, physical_tokens in (
+            (26, 28, 32),
+            (256, 256, 256),
+            (280, 288, 288),
+            (265, 288, 272),
+            (300, 320, 304),
+        ):
+            with self.subTest(live_tokens=live_tokens, bucket_tokens=bucket_tokens):
+                metadata = self._metadata_for_rank(
+                    0,
+                    cp_size=cp_size,
+                    seq_lens=[live_tokens],
+                    extend_seq_lens=[live_tokens],
+                )
+                with get_parallel().override(attn_cp_rank=0, attn_cp_size=cp_size):
+                    pad_logical_token_to_physical(metadata)
+                    self.assertEqual(
+                        sum(metadata.per_rank_actual_token), physical_tokens
+                    )
+                    fb = self._forward_batch(metadata, [live_tokens])
+                    input_ids = torch.zeros(bucket_tokens, dtype=torch.long)
+                    input_ids[:live_tokens] = torch.arange(1, live_tokens + 1)
+                    interleaved = cp_interleave_input_ids(input_ids, fb)
+
+                rows = physical_tokens // cp_size
+                self.assertEqual(interleaved.shape[0], physical_tokens)
+                for rank in range(cp_size):
+                    expected = torch.zeros(rows, dtype=torch.long)
+                    rank_ids = input_ids[:live_tokens][rank::cp_size]
+                    expected[: rank_ids.shape[0]] = rank_ids
+                    self.assertTrue(
+                        torch.equal(
+                            interleaved[rank * rows : (rank + 1) * rows], expected
+                        )
+                    )
 
     def test_interleave_gathers_hidden_states_to_original_order(self):
         cp_size = 4
