@@ -171,7 +171,7 @@ jobs:
   # Dockerfile and the context file it copies into AITER, so pushes that leave
   # both alone reuse the images. They go to a test repo, not the release repo
   # rocm/sgl-dev; a deleted image is simply rebuilt.
-  pr-image:
+  check-dockerfile-change:
     needs: [call-gate]
     # PR runs only: pull_request, or a dispatch for a PR's head commit.
     if: |
@@ -221,8 +221,8 @@ jobs:
           fi
 
   build-pr-image:
-    needs: [pr-image]
-    if: always() && !cancelled() && needs.pr-image.outputs.build == 'true'
+    needs: [check-dockerfile-change]
+    if: always() && !cancelled() && needs.check-dockerfile-change.outputs.build == 'true'
     runs-on: amd-docker-scale
     timeout-minutes: 300
     strategy:
@@ -232,7 +232,7 @@ jobs:
           - { gpu_arch: gfx942-rocm1000, arch: mi30x, build_utlx: 0 }
           - { gpu_arch: gfx950-rocm1000, arch: mi35x, build_utlx: 1 }
     env:
-      IMAGE: ${{ needs.pr-image.outputs.image }}-${{ matrix.arch }}
+      IMAGE: ${{ needs.check-dockerfile-change.outputs.image }}-${{ matrix.arch }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -267,16 +267,16 @@ jobs:
         run: docker push "${IMAGE}"
 
   check-changes:
-    needs: [call-gate, pr-image, build-pr-image]
+    needs: [call-gate, check-dockerfile-change, build-pr-image]
     # Skipped when the PR's image could not be built, which skips every GPU job;
-    # pr-test-amd-finish then fails on pr-image / build-pr-image.
+    # pr-test-amd-finish then fails on check-dockerfile-change / build-pr-image.
     if: |
       always() && needs.call-gate.outputs.opted-in != 'false'
-      && needs.pr-image.result != 'failure' && needs.pr-image.result != 'cancelled'
+      && needs.check-dockerfile-change.result != 'failure' && needs.check-dockerfile-change.result != 'cancelled'
       && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     runs-on: ubuntu-latest
     outputs:
-      pr_image: ${{ needs.pr-image.outputs.image }}
+      pr_image: ${{ needs.check-dockerfile-change.outputs.image }}
       main_package: ${{ steps.filter.outputs.main_package || steps.run-mode.outputs.run_all_tests }}
       sgl_kernel: ${{ steps.filter.outputs.sgl_kernel || steps.run-mode.outputs.run_all_tests }}
       jit_kernel: ${{ steps.filter.outputs.jit_kernel || steps.run-mode.outputs.run_all_tests }}
@@ -1562,7 +1562,7 @@ jobs:
     needs:
       [
         call-gate,
-        pr-image,
+        check-dockerfile-change,
         build-pr-image,
         check-changes,
 
