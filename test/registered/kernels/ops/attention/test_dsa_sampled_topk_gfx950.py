@@ -1,6 +1,8 @@
 """Exactness tests for gfx950 sampled-threshold one-read DSA prefill top-k."""
 
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -216,10 +218,6 @@ def test_sampled_topk_nan_signed_zero_and_graph_replay():
     _assert_exact(g_scores, g_out, g_lengths, row_starts=g_starts)
 
 
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx95_supported()),
-    reason="gfx950 (MI35x) only",
-)
 def test_try_sampled_topk_request_selector_and_paged_graph_replay():
     rows, cols = 64, 65536
     gen = torch.Generator(device="cuda").manual_seed(2025)
@@ -230,19 +228,21 @@ def test_try_sampled_topk_request_selector_and_paged_graph_replay():
     page_table = torch.arange(2 * cols, device="cuda", dtype=torch.int32).view(2, cols)
     cu_q = torch.tensor([0, 32, 64], device="cuda", dtype=torch.int32)
 
-    # Request-level selector [1, 0] with cu_seqlens_q must decline and let caller fall back.
-    assert (
-        try_dsa_sampled_topk_transform(
-            logits=scores,
-            lengths=lengths,
-            topk=2048,
-            is_paged=True,
-            page_table_1=page_table,
-            cu_seqlens_q=cu_q,
-            batch_idx_list=[1, 0],
+    row_to_batch = torch.zeros((rows,), device="cuda", dtype=torch.int32)
+    # Only the chunk caller knows that a tensor is a token map rather than a request selector.
+    for selector, cu in (([1, 0], cu_q), (row_to_batch, None)):
+        assert (
+            try_dsa_sampled_topk_transform(
+                logits=scores,
+                lengths=lengths,
+                topk=2048,
+                is_paged=True,
+                page_table_1=page_table,
+                cu_seqlens_q=cu,
+                batch_idx_list=selector,
+            )
+            is None
         )
-        is None
-    )
 
     # Without batch_idx_list, cu_seqlens_q paged transform succeeds and matches reference.
     out_cu = try_dsa_sampled_topk_transform(
@@ -263,28 +263,15 @@ def test_try_sampled_topk_request_selector_and_paged_graph_replay():
     )
 
     # Per-row device row_to_batch supports CUDA graph capture + in-place mutation replay.
-    row_to_batch = torch.zeros((rows,), device="cuda", dtype=torch.int32)
-    _ = try_dsa_sampled_topk_transform(
-        logits=scores,
-        lengths=lengths,
-        topk=2048,
-        is_paged=True,
-        page_table_1=page_table,
-        cu_seqlens_q=None,
-        batch_idx_list=row_to_batch,
+    _ = dsa_sampled_topk_transform_fused(
+        scores, lengths, page_table, None, SAMPLED_TOPK_K, row_to_batch=row_to_batch
     )
     torch.cuda.synchronize()
 
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        out_g = try_dsa_sampled_topk_transform(
-            logits=scores,
-            lengths=lengths,
-            topk=2048,
-            is_paged=True,
-            page_table_1=page_table,
-            cu_seqlens_q=None,
-            batch_idx_list=row_to_batch,
+        out_g = dsa_sampled_topk_transform_fused(
+            scores, lengths, page_table, None, SAMPLED_TOPK_K, row_to_batch=row_to_batch
         )
     assert out_g is not None
 
@@ -301,5 +288,54 @@ def test_try_sampled_topk_request_selector_and_paged_graph_replay():
     )
 
 
+@pytest.mark.parametrize("rows", [63, 64])
+def test_paged_indexer_row_chunk(rows):
+    """A TP slice crossing a request boundary maps packed score positions to local slots."""
+    from sglang.kernels.ops.attention.dsa import sampled_topk_hip
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa.dsa_indexer_hip import paged_chunk_topk
+    from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    i32 = dict(device="cuda", dtype=torch.int32)
+    width = 65536
+    local = torch.arange(width, **i32)
+    table = torch.stack((local + 2 * width, local.flip([0])))
+    metadata = DSAIndexerMetadata(
+        attn_metadata=SimpleNamespace(page_table_1=table),
+        topk_transform_method=TopkTransformMethod.PAGED,
+    )
+    ids = torch.arange(rows + 4, **i32).ge(31).int()[4:]
+    starts = ids * width
+    lengths = width - torch.arange(rows, **i32)
+    scores = torch.arange(2 * width, device="cuda", dtype=torch.float32)
+    scores = scores.expand(rows, -1).contiguous()
+    with (
+        envs.SGLANG_DSA_FUSE_TOPK.override(True),
+        envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+        patch.object(
+            sampled_topk_hip,
+            "dsa_sampled_topk_transform_fused",
+            wraps=dsa_sampled_topk_transform_fused,
+        ) as sampled,
+    ):
+        got = paged_chunk_topk(
+            metadata,
+            scores,
+            SAMPLED_TOPK_K,
+            row_starts=starts,
+            lengths=lengths,
+            row_to_batch=ids,
+        )
+    if rows >= SAMPLED_TOPK_MIN_ROWS:
+        assert sampled.call_args.kwargs["page_table_size_1"] is table
+        assert sampled.call_args.kwargs["row_to_batch"] is ids
+    else:
+        sampled.assert_not_called()
+    positions = lengths[:, None] - 1 - torch.arange(SAMPLED_TOPK_K, **i32)
+    expected = table[ids[:, None], positions]
+    assert torch.equal(got.sort(dim=1).values, expected.sort(dim=1).values)
+
+
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    sys.exit(pytest.main([__file__]))
