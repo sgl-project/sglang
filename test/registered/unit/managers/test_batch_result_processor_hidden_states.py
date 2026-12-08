@@ -46,7 +46,7 @@ def _make_processor(case, server_mode: str = "full") -> SchedulerBatchResultProc
     metrics_reporter.forward_ct_decode = 0
     # A tree that leases no state slots ahead of the checkpoints.
     tree_cache = SimpleNamespace(
-        lease_checkpoint_state_slots=lambda reqs: nullcontext()
+        lease_checkpoint_state_slots=lambda reqs: nullcontext(), finish=Mock()
     )
     return SchedulerBatchResultProcessor(
         is_generation=True,
@@ -234,19 +234,31 @@ class _DecodeReq(FakeReq):
             self.finished_len = 5
 
 
+def _failed_embedding_row(return_hidden_states):
+    req = Req(
+        "failed",
+        "",
+        [1, 2],
+        SamplingParams(),
+        return_hidden_states=return_hidden_states,
+    )
+    req.kv.req_pool_idx = 0
+    req.inflight_steps = 1
+    req.mm_embedding_abort_pending = True
+    req.mm_embedding_validation_count = 1
+    req.to_finish = FINISH_ABORT("bad embedding", HTTPStatus.INTERNAL_SERVER_ERROR)
+    return req
+
+
 class TestPrefillHiddenStateOffsets(CustomTestCase):
     def test_failed_row_advances_logprob_cursor_for_following_request(self):
-        failed = _PrefillReq(rid="failed", return_hidden_states=False)
-        failed.mm_embedding_abort_pending = True
-        failed.mm_embedding_validation_count = 1
-        failed.to_finish = FINISH_ABORT(
-            "bad embedding", HTTPStatus.INTERNAL_SERVER_ERROR
-        )
+        failed = _failed_embedding_row(return_hidden_states=False)
         failed.return_logprob = True
         good = _PrefillReq(rid="good", return_hidden_states=False)
         good.return_logprob = True
         batch = SimpleNamespace(
             reqs=[failed, good],
+            chunked_req=None,
             decoding_reqs=[],
             return_logprob=True,
             return_hidden_states=False,
@@ -255,7 +267,7 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
             prefill_stats=None,
             dp_cooperation_info=None,
         )
-        logits_output = SimpleNamespace(hidden_states=None, customized_info=None)
+        logits_output = LogitsProcessorOutput(next_token_logits=None)
         result = SimpleNamespace(
             copy_done=None,
             auxiliary_host_output=None,
@@ -300,15 +312,11 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
         self.assertEqual(add_call.args[2], 2)
 
     def test_failed_row_advances_hidden_cursor_without_storing_hidden_state(self):
-        failed = _PrefillReq(rid="failed", return_hidden_states=True)
-        failed.mm_embedding_abort_pending = True
-        failed.mm_embedding_validation_count = 1
-        failed.to_finish = FINISH_ABORT(
-            "bad embedding", HTTPStatus.INTERNAL_SERVER_ERROR
-        )
+        failed = _failed_embedding_row(return_hidden_states=True)
         good = _PrefillReq(rid="good", return_hidden_states="last")
         batch = SimpleNamespace(
             reqs=[failed, good],
+            chunked_req=None,
             decoding_reqs=[],
             return_logprob=False,
             return_hidden_states=True,
@@ -322,9 +330,9 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
             auxiliary_host_output=None,
             routed_experts_output=None,
             indexer_topk_output=None,
-            logits_output=SimpleNamespace(
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=None,
                 hidden_states=torch.tensor([[10.0], [11.0], [20.0], [21.0]]),
-                customized_info=None,
             ),
             next_token_ids=torch.tensor([0, 1]),
             extend_input_len_per_req=[2, 2],

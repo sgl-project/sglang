@@ -50,6 +50,7 @@ def test_eager_private_batch_returns_mm_errors_to_worker(no_copy, pdmux):
     runner = object.__new__(EagerRunner)
     runner.enable_pdmux = pdmux
     runner.model_runner = SimpleNamespace(
+        model_context=contextlib.nullcontext,
         _extend_forward_kwargs=lambda *_: {},
         model=SimpleNamespace(forward=forward),
         device_timer=None,
