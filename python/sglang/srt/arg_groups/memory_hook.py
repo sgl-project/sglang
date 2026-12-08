@@ -129,8 +129,12 @@ def handle_gpu_memory_settings(server_args: Any):
 
     if gpu_mem is not None:
         if gpu_mem < 20 * 1024:
-            # T4, 4080
-            # (chunked_prefill_size 2k, max_bs 8)
+            # T4, 4080, 5070
+            # (chunked_prefill_size 2k, max_bs 64)
+            # Measured on RTX 5070 12 GB with Qwen2.5 0.5B, Qwen3 1.7B and
+            # Qwen3 4B (FP8), default flags: raising 8 -> 64 adds ~0.1 GB of
+            # graph memory, takes 1.7-4.0% of the KV pool and removes eager
+            # decode fallback above bs=8 (#33483, #53433).
             if cfg.chunked_prefill_size is None:
                 declare_resolution(
                     server_args,
@@ -138,7 +142,7 @@ def handle_gpu_memory_settings(server_args: Any):
                     chunked_prefill_size=2048,
                 )
             if decode_cuda_graph_config.max_bs is None:
-                decode_cuda_graph_config.max_bs = 8
+                decode_cuda_graph_config.max_bs = 64
         elif gpu_mem < 35 * 1024:
             # A10, 4090, 5090
             # (chunked_prefill_size 4k, max_bs 128 if tp < 4 else 160)
