@@ -79,6 +79,9 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
+from sglang.srt.speculative.dspark_components.dspark_sps import (
+    build_sps_table_from_graph_latencies,
+)
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
@@ -769,6 +772,58 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if deferred_draft_kv is not None:
                 deferred_draft_kv.disarm()
+        self._maybe_install_auto_profiled_sps_table()
+
+    def _maybe_install_auto_profiled_sps_table(self) -> None:
+        if not self._verify_planner.needs_auto_sps_profile:
+            return
+        if self._simulate_acc_len > 0 and self._simulate_acc_len != 1.0:
+            return
+        target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        tier_latencies = getattr(target_runner, "ragged_tier_latencies_s", None)
+        if not tier_latencies or len(tier_latencies) < 2:
+            if get_parallel().tp_rank == 0:
+                logger.warning(
+                    "DSpark SPS table is uninitialized (flat): auto-profiling "
+                    "found fewer than 2 captured ragged verify CUDA graph tiers, "
+                    "so the verify budget degenerates to verify-all. Pass a "
+                    "profiled --speculative-dspark-sps-table-path."
+                )
+            return
+
+        tiers = sorted(tier_latencies)
+        latency_tensor = torch.tensor(
+            [tier_latencies[tier] for tier in tiers],
+            dtype=torch.float64,
+            device=self.device,
+        )
+        tp_group = get_parallel().tp_group
+        if tp_group.world_size > 1:
+            tp_group.broadcast(latency_tensor, src=0)
+        synced_latencies = {
+            tier: float(latency_s)
+            for tier, latency_s in zip(tiers, latency_tensor.cpu().tolist())
+        }
+        max_batch_tokens = max(
+            tiers[-1],
+            int(get_schedule().max_running_requests or 1)
+            * self.verify_num_draft_tokens,
+        )
+        sps_table = build_sps_table_from_graph_latencies(
+            tier_latencies_s=synced_latencies,
+            max_batch_tokens=max_batch_tokens,
+        )
+        self._verify_planner.install_sps_table(sps_table)
+        if get_parallel().tp_rank == 0:
+            summary = ", ".join(
+                f"{tier}->{1.0 / synced_latencies[tier]:.1f}" for tier in tiers
+            )
+            logger.info(
+                "DSpark auto-profiled SPS table installed from %d captured "
+                "ragged verify CUDA graphs (tokens->sps: %s).",
+                len(tiers),
+                summary,
+            )
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(

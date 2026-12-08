@@ -1,12 +1,25 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
+import torch
+
+from sglang.srt.speculative.dspark_components.dspark_planner import (
+    DSparkScheduleConfig,
+    DSparkVerifyPlanner,
+    HostConfidenceBudgetPlanner,
+    compute_verify_token_budget,
+)
 from sglang.srt.speculative.dspark_components.dspark_sps import (
     SpsCostTable,
+    build_sps_table_from_graph_latencies,
+    build_uninitialized_sps_table,
+    is_uninitialized_sps_table,
     load_sps_table_from_path,
     profile_sps_table,
 )
+from sglang.srt.speculative.ragged_verify import RaggedVerifyMode, round_up_grid
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -42,6 +55,98 @@ class TestProfileSpsTable(CustomTestCase):
         )
         self.assertEqual(table.sample_batch_tokens, [8, 16, 32])
         self.assertEqual(table.sample_steps_per_sec, [1000.0, 950.0, 500.0])
+
+
+class TestBuildSpsTableFromGraphLatencies(CustomTestCase):
+    def test_aligns_floor_lookup_to_round_up_graph_tiers(self):
+        tiers = [8, 16, 32, 64]
+        tier_latencies_s = {8: 0.010, 16: 0.012, 32: 0.018, 64: 0.030}
+        table = build_sps_table_from_graph_latencies(
+            tier_latencies_s=tier_latencies_s,
+            max_batch_tokens=128,
+        )
+        self.assertFalse(is_uninitialized_sps_table(table))
+        self.assertEqual(table.sample_batch_tokens, [1, 9, 17, 33])
+        self.assertEqual(table.max_batch_tokens, 128)
+        for num_tokens in range(1, 65):
+            expected_tier = round_up_grid(num_tokens, tiers)
+            self.assertAlmostEqual(
+                table.lookup(num_tokens),
+                1.0 / tier_latencies_s[expected_tier],
+                places=6,
+            )
+
+    def test_enforces_non_decreasing_latency_envelope_and_draft_offset(self):
+        table = build_sps_table_from_graph_latencies(
+            tier_latencies_s={8: 0.012, 16: 0.011, 32: 0.020},
+            draft_latency_s=0.002,
+        )
+        # Tier 16 is clamped to >= tier 8 (0.012s), plus 0.002s draft offset.
+        self.assertAlmostEqual(table.lookup(8), 1.0 / 0.014, places=6)
+        self.assertAlmostEqual(table.lookup(16), 1.0 / 0.014, places=6)
+        self.assertAlmostEqual(table.lookup(32), 1.0 / 0.022, places=6)
+
+    def test_auto_profiled_table_trims_low_confidence_tail_at_tier_boundary(self):
+        cfg = DSparkScheduleConfig(gamma=7)
+        # 8 requests * 8 tokens = 64 max tokens; only first 2 drafts have high
+        # survival probability, the rest decay sharply.
+        survival = torch.tensor(
+            [[0.95, 0.90, 0.20, 0.10, 0.05, 0.02, 0.01, 0.005]] * 8,
+            dtype=torch.float32,
+        )
+        flat_table = build_uninitialized_sps_table(max_batch_tokens=64)
+        flat_decision = compute_verify_token_budget(
+            history_survival_probs=survival,
+            sps_table=flat_table,
+            cfg=cfg,
+        )
+        auto_table = build_sps_table_from_graph_latencies(
+            tier_latencies_s={8: 0.010, 16: 0.011, 32: 0.015, 64: 0.032},
+        )
+        auto_decision = compute_verify_token_budget(
+            history_survival_probs=survival,
+            sps_table=auto_table,
+            cfg=cfg,
+        )
+        # Flat table verifies all drafts; auto-profiled table trims to a smaller
+        # CUDA graph tier (num_reqs + budget == 32).
+        self.assertGreater(flat_decision.budget, auto_decision.budget)
+        self.assertEqual(8 + auto_decision.budget, 32)
+
+    def test_validation_rejects_invalid_inputs(self):
+        with self.assertRaises(ValueError):
+            build_sps_table_from_graph_latencies(tier_latencies_s={})
+        with self.assertRaises(ValueError):
+            build_sps_table_from_graph_latencies(tier_latencies_s={0: 0.01})
+        with self.assertRaises(ValueError):
+            build_sps_table_from_graph_latencies(tier_latencies_s={8: 0.0})
+        with self.assertRaises(ValueError):
+            build_sps_table_from_graph_latencies(
+                tier_latencies_s={8: 0.01}, draft_latency_s=-0.001
+            )
+
+    def test_planner_install_sps_table_clears_verify_all_and_cache(self):
+        planner = object.__new__(DSparkVerifyPlanner)
+        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
+        planner._is_verify_all = True
+        planner._uniform_layout_cache = {(8, None): object()}
+        planner._budget_planner = HostConfidenceBudgetPlanner(
+            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
+            cfg=DSparkScheduleConfig(gamma=7),
+            model_runner=SimpleNamespace(),
+            relay_lag_steps=0,
+        )
+        self.assertTrue(planner.is_verify_all)
+        self.assertTrue(planner.needs_auto_sps_profile)
+
+        auto_table = build_sps_table_from_graph_latencies(
+            tier_latencies_s={8: 0.010, 32: 0.020, 64: 0.040},
+        )
+        planner.install_sps_table(auto_table)
+        self.assertFalse(planner.is_verify_all)
+        self.assertFalse(planner.needs_auto_sps_profile)
+        self.assertEqual(planner._uniform_layout_cache, {})
+        self.assertIs(planner._budget_planner.sps_table, auto_table)
 
 
 if __name__ == "__main__":

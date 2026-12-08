@@ -23,7 +23,13 @@ from sglang.srt.managers.overlap_utils import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
-from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_schedule,
+    get_spec,
+)
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dspark_components.dspark_sps import (
     SpsAdditiveCostTable,
@@ -187,8 +193,16 @@ class DSparkVerifyPlanner:
                 and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
             )
             if tp_rank == 0:
-                sps_table_source = (
-                    get_spec().speculative_dspark_sps_table_path or "uninitialized"
+                auto_profile_pending = (
+                    self._ragged_verify_mode is RaggedVerifyMode.COMPACT
+                    and is_uninitialized_sps_table(sps_table)
+                    and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
+                    and not get_exec().graph.disable_cuda_graph
+                )
+                sps_table_source = get_spec().speculative_dspark_sps_table_path or (
+                    "auto-profile (pending)"
+                    if auto_profile_pending
+                    else "uninitialized"
                 )
                 logger.info(
                     "DSpark ragged-verify scheduler enabled (mode=%s, lag=%d, "
@@ -205,8 +219,10 @@ class DSparkVerifyPlanner:
                         )
                     ),
                 )
-                if isinstance(sps_table, SpsCostTable) and is_uninitialized_sps_table(
-                    sps_table
+                if (
+                    isinstance(sps_table, SpsCostTable)
+                    and is_uninitialized_sps_table(sps_table)
+                    and not auto_profile_pending
                 ):
                     logger.warning(
                         "DSpark SPS table is uninitialized (flat): the verify "
@@ -235,6 +251,27 @@ class DSparkVerifyPlanner:
             self._budget_planner is None
             or self._budget_planner.forced_budget_frac is None
         )
+
+    @property
+    def needs_auto_sps_profile(self) -> bool:
+        return (
+            self._ragged_verify_mode is RaggedVerifyMode.COMPACT
+            and self._budget_planner is not None
+            and is_uninitialized_sps_table(self._budget_planner.sps_table)
+            and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
+        )
+
+    def install_sps_table(
+        self, sps_table: Union[SpsCostTable, SpsAdditiveCostTable]
+    ) -> None:
+        if self._budget_planner is None:
+            return
+        self._budget_planner.sps_table = sps_table
+        self._is_verify_all = (
+            self._ragged_verify_mode is RaggedVerifyMode.COMPACT
+            and is_uninitialized_sps_table(sps_table)
+        )
+        self._uniform_layout_cache.clear()
 
     @property
     def mode_value(self) -> str:

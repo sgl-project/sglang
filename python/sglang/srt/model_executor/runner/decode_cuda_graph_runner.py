@@ -30,6 +30,7 @@ import dataclasses
 import functools
 import inspect
 import logging
+import statistics
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
@@ -139,7 +140,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
-from sglang.srt.utils import empty_context, get_available_gpu_memory
+from sglang.srt.utils import empty_context, get_available_gpu_memory, is_cuda_alike
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
@@ -485,6 +486,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # Per-tier capture layouts; their verify_lens / qo_indptr tensors are
         # baked into the captured graphs and refreshed in place each replay.
         self._captured_ragged_layouts: dict[int, object] = {}
+        # Median replay latency (seconds) per captured ragged verify token tier,
+        # populated during capture to auto-build the DSpark SPS cost table.
+        self.ragged_tier_latencies_s: dict[int, float] = {}
         if self.ragged_verify_mode and (
             self.enable_two_batch_overlap
             or model_runner.lora_manager is not None
@@ -1642,6 +1646,68 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     run_once,
                     post_warmup_hook,
                 )
+                if self._should_profile_ragged_tier(
+                    num_tokens=num_tokens,
+                    variant_label=variant_label,
+                ):
+                    self._profile_captured_ragged_tier(
+                        shape_key=shape_key,
+                        forward_batch=forward_batch,
+                        num_tokens=num_tokens,
+                        post_warmup_hook=post_warmup_hook,
+                    )
+
+    def _should_profile_ragged_tier(
+        self,
+        *,
+        num_tokens: int,
+        variant_label: Optional[str],
+    ) -> bool:
+        return (
+            self.ragged_verify_mode
+            and is_cuda_alike()
+            and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
+            and not get_spec().speculative_dspark_sps_table_path
+            and num_tokens not in self.ragged_tier_latencies_s
+            and variant_label in (None, "nolora")
+        )
+
+    def _profile_captured_ragged_tier(
+        self,
+        *,
+        shape_key: ShapeKey,
+        forward_batch: ForwardBatch,
+        num_tokens: int,
+        post_warmup_hook: Optional[Callable[[], None]],
+        warmup_iters: int = 1,
+        measure_iters: int = 5,
+    ) -> None:
+        """Time a freshly captured ragged target-verify CUDA graph tier."""
+        torch.cuda.synchronize()
+        get_parallel().tp_group.barrier()
+        stream = torch.cuda.current_stream()
+        events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+        with self.backend.replay_session():
+            for _ in range(warmup_iters):
+                self.backend.replay(shape_key, forward_batch)
+            for _ in range(measure_iters):
+                start_ev = torch.cuda.Event(enable_timing=True)
+                end_ev = torch.cuda.Event(enable_timing=True)
+                start_ev.record(stream)
+                self.backend.replay(shape_key, forward_batch)
+                end_ev.record(stream)
+                events.append((start_ev, end_ev))
+        if events:
+            events[-1][1].synchronize()
+        if post_warmup_hook is not None:
+            post_warmup_hook()
+        samples_s = [
+            start_ev.elapsed_time(end_ev) * 1e-3 for start_ev, end_ev in events
+        ]
+        if samples_s:
+            median_s = float(statistics.median(samples_s))
+            if median_s > 0.0:
+                self.ragged_tier_latencies_s[int(num_tokens)] = median_s
 
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
         # An idle DP rank replays a fabricated batch whose count may not reach
