@@ -1094,15 +1094,13 @@ class SchedulePolicy:
             )
             SchedulePolicy._sort_by_longest_prefix(waiting_queue, deprioritized)
             return
-        order, share = out
+        order, share, led = out
         self.peek_fairness_share = share
         self._peek_ordered = True
-        # An empty queue gives an empty order; the credit stays due. Aged as
-        # peek-kv judges it: an unset (0) or NaN arrival is never aged.
-        if lead and order:
-            a = arrival[order[0]]
-            if a == a and a != 0.0 and now - a >= PEEK_AGE_BUDGET_S:
-                self._peek_led = waiting_queue[order[0]]
+        # peek-kv reports the request it led (none if no request outside a
+        # cluster is past the age budget, or the queue is empty).
+        if led is not None:
+            self._peek_led = waiting_queue[led]
         waiting_queue[:] = [waiting_queue[i] for i in order]
 
     def note_admitted(self, admitted: List[Req]) -> None:
