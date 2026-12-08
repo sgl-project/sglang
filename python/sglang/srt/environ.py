@@ -2672,6 +2672,9 @@ class Envs:
     # EP8 compact A4 verify experts at 16-128 rows (gfx950, 32 local experts, only the a4w4 preshuffled weights kept,
     # pre-quantized input): narrower N tiles below 56 rows, one gate/up + down launch from 56; bitwise the default.
     SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N = EnvBool(False)
+    # EP4 compact A4 verify experts at 16-136 rows (gfx950, 64 local experts, the same conditions): narrower N tiles
+    # at 16 rows, one gate/up + down launch from 24 with 1024-wide down K tiles; bitwise the default.
+    SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N_EP4 = EnvBool(False)
     SGLANG_ROCM_MUSE_A4W4_MOE = EnvBool(True)
     # gfx1250: every Quark MXFP4 expert batch on aiter's A8W4 TDM fused MoE (FP8 activations).
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)

@@ -1,6 +1,7 @@
 """CPU checks (no launch) for the Muse Spark TP8 / EP8 verify MoE options SGLANG_ROCM_MUSE_FINALIZE_AR_TWOSHOT and
-SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N: which rows each serves, the column-split launch geometry and argument layout,
-the split-N fast-path guard on meta tensors, and the split-N load step on a partially quantized model.
+SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N, and its EP4 form SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N_EP4: which rows each serves,
+the column-split launch geometry and argument layout, the split-N fast-path guard on meta tensors, and the split-N
+load step on a partially quantized model.
 """
 
 import contextlib
@@ -157,16 +158,24 @@ class TestCompactA4SplitNGuard(CustomTestCase):
         q = (torch.empty((m, 2048), **meta), torch.empty((m, 128), **meta))
         return x, ids, w13, w2, s13, s2, q
 
-    def applies(self, m, experts=32, shuffled=True, quantized=True, block_m=None):
+    def applies(
+        self, m, experts=32, shuffled=True, quantized=True, block_m=None, local=(32,)
+    ):
         x, ids, w13, w2, s13, s2, q = self.operands(m, experts)
         return self.split_n.fast_path_applies(
             x, ids, w13, w2, s13, s2, shuffled=shuffled, quantized=q if quantized else None,
-            block_m=block_m,
+            block_m=block_m, local_experts=local,
         )  # fmt: skip
 
     def test_fast_path_rows(self):
         self.assertEqual(
             [m for m in range(8, 513, 8) if self.applies(m)], list(range(16, 129, 8))
+        )
+
+    def test_fast_path_rows_ep4(self):
+        self.assertEqual(
+            [m for m in range(8, 513, 8) if self.applies(m, experts=64, local=(64,))],
+            list(range(16, 137, 8)),
         )
 
     def test_fast_path_needs_ep8_preshuffled_prequantized_default_block(self):
@@ -177,6 +186,36 @@ class TestCompactA4SplitNGuard(CustomTestCase):
                 self.assertFalse(self.applies(m, shuffled=False))
                 self.assertFalse(self.applies(m, quantized=False))
                 self.assertFalse(self.applies(m, block_m=16))
+
+    def test_each_local_expert_count_needs_its_own_switch(self):
+        both = (32, 64)
+        for m in (16, 24, 128):
+            with self.subTest(rows=m):
+                self.assertTrue(self.applies(m, experts=64, local=(64,)))
+                self.assertTrue(self.applies(m, experts=64, local=both))
+                self.assertTrue(self.applies(m, experts=32, local=both))
+                self.assertFalse(self.applies(m, experts=32, local=(64,)))
+                self.assertFalse(self.applies(m, experts=64, local=()))
+                self.assertFalse(
+                    self.applies(m, experts=64, local=(64,), shuffled=False)
+                )
+                self.assertFalse(
+                    self.applies(m, experts=64, local=(64,), quantized=False)
+                )
+                self.assertFalse(self.applies(m, experts=64, local=(64,), block_m=32))
+        self.assertTrue(self.applies(136, experts=64, local=both))
+        self.assertFalse(self.applies(136, experts=32, local=both))
+
+    def test_ep4_band_edges(self):
+        sn = self.split_n
+        self.assertEqual(
+            (sn.MIN_ROWS, sn.EP4_FUSED_ROWS, sn.EP4_LARGE_ROWS, sn.EP4_MAX_FAST_ROWS),
+            (16, 24, 40, 136),
+        )
+        # EP8 keeps its own bands and down K tile
+        self.assertEqual(
+            (sn.FUSED_ROWS, sn.MAX_FAST_ROWS, sn.EP4_DOWN_BK), (56, 128, 1024)
+        )
 
 
 class _StopAfterSplitN(Exception):
@@ -218,7 +257,7 @@ class TestCompactA4SplitNLoadStep(CustomTestCase):
         inner.layers = nn.ModuleList(layers)
         return SimpleNamespace(model=inner)
 
-    def post_load(self, *, local_experts=32, keep_native=False):
+    def post_load(self, *, local_experts=32, keep_native=False, enabled=(32,)):
         """Runs the real post_load_weights up to the step after the split-N block; returns the warmup calls."""
         m, warmups = self.m, []
 
@@ -248,6 +287,7 @@ class TestCompactA4SplitNLoadStep(CustomTestCase):
                 (m.mxfp4_moe, "GFX1250_A8W4", False),
                 (m.mxfp4_moe, "A4W4_ENABLED", True),
                 (m.mxfp4_moe, "COMPACT_A4_SPLIT_N", True),
+                (m.mxfp4_moe, "COMPACT_A4_SPLIT_N_LOCAL_EXPERTS", enabled),
                 (m, "_a4w4_keeps_native", lambda experts: keep_native),
                 (m.mxfp4_moe, "prepare_a4w4_weights", a4w4_shuffle),
                 (self.split_n, "warmup", warmup),
@@ -264,8 +304,18 @@ class TestCompactA4SplitNLoadStep(CustomTestCase):
         w13 = (32, 2 * self.HIDDEN, self.HIDDEN // 2)
         self.assertEqual(warmups, [(w13, self.LOCAL_START)])
 
+    def test_ep4_layers_warm_up_with_the_ep4_switch(self):
+        with self.assertNoLogs(self.m.mxfp4_moe.logger, "WARNING"):
+            warmups = self.post_load(local_experts=64, enabled=(64,))
+        w13 = (64, 2 * self.HIDDEN, self.HIDDEN // 2)
+        self.assertEqual(warmups, [(w13, self.LOCAL_START)])
+
     def test_warns_when_no_layer_qualifies(self):
-        for kwargs in ({"keep_native": True}, {"local_experts": 64}):
+        for kwargs in (
+            {"keep_native": True},
+            {"local_experts": 64},
+            {"local_experts": 32, "enabled": (64,)},
+        ):
             with self.subTest(**kwargs):
                 with self.assertLogs(self.m.mxfp4_moe.logger, "WARNING") as logs:
                     warmups = self.post_load(**kwargs)

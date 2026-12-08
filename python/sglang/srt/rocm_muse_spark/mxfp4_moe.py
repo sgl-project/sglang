@@ -13,6 +13,7 @@ with input scale before the route-weighted sum, which a combining MoE epilogue c
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import logging
 import os
@@ -46,10 +47,27 @@ _HAS_FLYDSL = (
 COMPACT_A4_ENABLED = envs.SGLANG_ROCM_MUSE_COMPACT_A4_VERIFY.get() and _HAS_FLYDSL
 A4W4_ENABLED = envs.SGLANG_ROCM_MUSE_A4W4_MOE.get() and _HAS_FLYDSL
 A4W4_MIN_ROWS = 256
-COMPACT_A4_SPLIT_N = envs.SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N.get() and _HAS_FLYDSL
+# Local expert counts the split-N experts serve: 32 (EP8) and 64 (EP4), each behind its own switch.
+COMPACT_A4_SPLIT_N_LOCAL_EXPERTS = (
+    tuple(
+        e
+        for e, on in (
+            (32, envs.SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N.get()),
+            (64, envs.SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N_EP4.get()),
+        )
+        if on
+    )
+    if _HAS_FLYDSL
+    else ()
+)
+COMPACT_A4_SPLIT_N = bool(COMPACT_A4_SPLIT_N_LOCAL_EXPERTS)
 if COMPACT_A4_SPLIT_N:
     from sglang.kernels.ops.moe.mxfp4_compact_a4_moe_split_n import (
-        compact_a4_experts_split_n as compact_a4_verify_experts,
+        compact_a4_experts_split_n,
+    )
+
+    compact_a4_verify_experts = functools.partial(
+        compact_a4_experts_split_n, local_experts=COMPACT_A4_SPLIT_N_LOCAL_EXPERTS
     )
 else:
     compact_a4_verify_experts = compact_a4_experts
@@ -140,13 +158,12 @@ def run_compact_a4(
 
 
 def prepare_compact_a4_split_n(moe_layers) -> None:
-    """Compile the split-N compact A4 kernels on this rank before graph capture (SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N).
+    """Compile the split-N compact A4 kernels on this rank before graph capture (SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N
+    for EP8, SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N_EP4 for EP4).
 
     Their Triton constexprs are the row count, the rank's first local expert and the shapes, the same for every
-    layer of a rank, so one EP8 layer with preshuffled weights compiles every variant this rank serves."""
+    layer of a rank, so one layer with preshuffled weights compiles every variant this rank serves."""
     from sglang.kernels.ops.moe.mxfp4_compact_a4_moe_split_n import (
-        LOCAL_EXPERTS,
-        MAX_FAST_ROWS,
         MIN_ROWS,
         warmup,
     )
@@ -155,22 +172,24 @@ def prepare_compact_a4_split_n(moe_layers) -> None:
         experts = moe.experts
         if (
             experts.native_dropped
-            and experts.num_local_experts == LOCAL_EXPERTS
+            and experts.num_local_experts in COMPACT_A4_SPLIT_N_LOCAL_EXPERTS
             and experts.a4w4_weights is not None
         ):
             warmup(
                 *_compact_a4_operands(experts), local_start=int(moe.local_expert_start)
             )
             logger.info(
-                "Muse compact A4 split-N experts: %d-%d rows, local_start %d",
+                "Muse compact A4 split-N experts: %d local experts from %d rows, local_start %d",
+                experts.num_local_experts,
                 MIN_ROWS,
-                MAX_FAST_ROWS,
                 int(moe.local_expert_start),
             )
             return
     logger.warning(
-        "SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N needs EP8 layers (32 local experts) with only the a4w4 preshuffled "
-        "weights; none on this rank, so the default compact A4 experts serve every call"
+        "SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N needs EP8 layers (32 local experts), SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N_EP4 "
+        "EP4 layers (64), with only the a4w4 preshuffled weights; this rank has %s local experts, so the default "
+        "compact A4 experts serve every call",
+        sorted({moe.experts.num_local_experts for moe in moe_layers}) or "no MXFP4",
     )
 
 

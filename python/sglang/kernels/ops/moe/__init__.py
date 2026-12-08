@@ -393,7 +393,7 @@ _MUSE_SPARK_GFX950_KERNELS = [
     (
         "mxfp4_compact_a4_moe_split_n",
         "compact_a4_experts_split_n",
-        "the same A4W4 experts at EP8, 16-128 rows: split-N tiles or one gate/up + down launch",
+        "the same A4W4 experts at EP8 / EP4, 16-128 / 16-136 rows: split-N tiles or one gate/up + down launch",
     ),
 ]
 for _mod, _fn, _desc in _MUSE_SPARK_GFX950_KERNELS:
