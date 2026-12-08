@@ -2049,7 +2049,7 @@ SGLang supports various environment variables that can be used to configure its 
 
 ### Static FP8 Q for unified prefill
 
-`SGLANG_ENABLE_AITER_FP8_PREFILL_Q` is a HIP-only opt-in (default `false`) for generic AITER unified prefill/extend over an FP8 KV cache. It also affects eligible HIP mixed batches and wider heads on supported HIP architectures using that route. MLA, vectorized 5D caches, CK prefill and speculative verify/draft paths keep their existing policy. Muse models keep their existing dynamic Q policy even when specialized dispatch is unavailable and they fall back to generic attention.
+`SGLANG_ENABLE_AITER_FP8_PREFILL_Q` is a HIP-only opt-in (default `false`) for target-model `EXTEND` and `MIXED` batches using generic AITER unified attention over an FP8 KV cache. Wider heads and nonzero softcap are eligible on supported HIP architectures using that route. Draft backends are excluded even when their initial prefill uses `EXTEND` or `MIXED`; `TARGET_VERIFY`, `DRAFT_EXTEND_V2` and diffusion extend retain their existing Q policy. MLA, vectorized 5D caches and CK prefill are unaffected. Muse models keep their dynamic Q policy even when specialized dispatch is unavailable and they fall back to generic attention.
 
 Enable both the unified route and the option before starting your server:
 
@@ -2059,9 +2059,9 @@ SGLANG_USE_AITER_UNIFIED_ATTN=1 SGLANG_ENABLE_AITER_FP8_PREFILL_Q=1 python3 -m s
 
 To roll back, restart with `SGLANG_ENABLE_AITER_FP8_PREFILL_Q=0`. The option is read once at backend construction; changing the environment of an existing backend does not change its decision. If the configured backend cannot use it, the server logs one startup explanation.
 
-The existing saturated quantizer uses a static unit Q scale and passes its descale separately from calibrated K/V scales. This changes rounding, loses detail for small values and saturates large values. You must validate model and task accuracy before opting in; there is no runtime accuracy check. Speed and task-accuracy evidence is historical and limited to gpt-oss-120b on gfx1250. Other models and architectures, including softcap models, need their own accuracy validation.
+The saturated quantizer uses the backend's fixed unit Q scale, matching its existing decode policy. It does not consume checkpoint-provided Q scales such as a layer's `q_scale_float`. Calibrated K/V scales remain separate. Unit-scale Q saturates at 448 for e4m3fn and 240 for e4m3fnuz, and small values lose precision or underflow. You must validate accuracy with both short and long contexts, including attention sinks and sliding-window layers, before opting in; there is no runtime accuracy check. Historical speed and task-accuracy evidence is limited to gpt-oss-120b on gfx1250. Other models and architectures, including softcap models, need their own task validation.
 
-The smaller Q representation motivates the option. For a strided QKV slice, preparing Q also adds a contiguous copy and a quantizer launch, so short-prefill overhead must be measured. Query bytes alone do not establish the cause of the historical long-prefill gain.
+FP8 Q and FP8 K allow the unified attention kernel to use an FP8-by-FP8 QK matrix multiply instead of upcasting K for BF16 Q. This changes QK arithmetic as well as Q storage. Faster matrix instructions and the avoided K conversion are plausible contributors to the historical gain; their contributions remain unprofiled. For a strided QKV slice, preparation adds a contiguous copy and a quantizer launch, so short-prefill overhead also needs measurement. Reduced Q traffic alone does not explain the long-prefill result.
 
 ## NPU (Ascend)
 

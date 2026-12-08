@@ -10,14 +10,17 @@ is not a model accuracy guarantee. The FP32 reference reads original BF16 Q.
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.kernels.paged_gqa_reference import paged_gqa_fp32
 
 register_amd_ci(est_time=150, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -42,8 +45,8 @@ def _case(
     backend.page_size = page
     backend.input_dtype = torch.bfloat16
     backend.kv_cache_dtype = fp8_dtype
-    monkeypatch.setenv("SGLANG_ENABLE_AITER_FP8_PREFILL_Q", "1" if enabled else "0")
-    backend._configure_fp8_prefill_q("gpt_oss")
+    with envs.SGLANG_ENABLE_AITER_FP8_PREFILL_Q.override(enabled):
+        backend._configure_fp8_prefill_q(model_type="gpt_oss", is_draft_worker=False)
     backend.q_scale = torch.ones(1, device=device)
     backend.k_scale = torch.tensor([0.2], device=device)
     backend.v_scale = torch.tensor([0.3], device=device)
@@ -149,39 +152,21 @@ def test_static_prefill_q_reference(hip_device, monkeypatch, enabled, window, le
 
 
 def _fp32_reference(case, lengths):
-    """Causal GQA from original Q and dequantized KV; no native attention/quantizer."""
     backend, layer, _, q, k, v, _ = case
-    hq, hk, d = layer.tp_q_head_num, layer.tp_k_head_num, layer.qk_head_dim
-    result, offset = [], 0
-    # Page table is sequential with four pages reserved for each request.
-    for request, q_len in enumerate(lengths):
-        kv_len = (64, 128)[request] + q_len
-        keys = (
-            k[request * 4 : (request + 1) * 4].float().reshape(-1, hk, d)[:kv_len]
-            * backend.k_scale
-        )
-        values = (
-            v[request * 4 : (request + 1) * 4].float().reshape(-1, hk, d)[:kv_len]
-            * backend.v_scale
-        )
-        keys = keys.repeat_interleave(hq // hk, dim=1)
-        values = values.repeat_interleave(hq // hk, dim=1)
-        queries = q[offset : offset + q_len].float().reshape(q_len, hq, d)
-        scores = torch.einsum("qhd,khd->hqk", queries, keys) * layer.scaling
-        if layer.logit_cap:
-            scores = layer.logit_cap * torch.tanh(scores / layer.logit_cap)
-        q_positions = kv_len - q_len + torch.arange(q_len, device=q.device)
-        k_positions = torch.arange(kv_len, device=q.device)
-        allowed = k_positions[None, :] <= q_positions[:, None]
-        if layer.sliding_window_size > 0:
-            allowed &= (
-                k_positions[None, :]
-                >= q_positions[:, None] - layer.sliding_window_size + 1
-            )
-        scores.masked_fill_(~allowed[None, :, :], float("-inf"))
-        result.append(torch.einsum("hqk,khd->qhd", scores.softmax(-1), values))
-        offset += q_len
-    return torch.cat(result).reshape_as(q)
+    return paged_gqa_fp32(
+        q=q,
+        k=k,
+        v=v,
+        lengths=lengths,
+        prefix_lengths=(64, 128),
+        block_table=backend.forward_metadata.kv_indices,
+        num_query_heads=layer.tp_q_head_num,
+        k_scale=backend.k_scale,
+        v_scale=backend.v_scale,
+        scaling=layer.scaling,
+        softcap=layer.logit_cap,
+        window_size=layer.sliding_window_size,
+    )
 
 
 def _precision_input(case, profile):
@@ -215,6 +200,7 @@ def _precision_input(case, profile):
 
 
 def _assert_precision(case, actual, lengths, profile):
+    actual = actual.clone()
     reference = _fp32_reference(case, lengths)
     backend, _, _, _, _, v, _ = case
     value_bound = (v.float() * backend.v_scale).abs().amax()
@@ -223,6 +209,11 @@ def _assert_precision(case, actual, lengths, profile):
     error = (actual.float() - reference).abs().amax()
     assert torch.isfinite(actual).all()
     assert error <= tolerance, (profile, error, tolerance)
+    # The off arm uses original BF16 Q through the same outer dispatch.
+    with patch.object(backend, "_fp8_prefill_q_enabled", False):
+        bf16_output = _run(case).clone()
+    bf16_error = (actual.float() - bf16_output.float()).abs().amax()
+    assert bf16_error <= tolerance, (profile, bf16_error, tolerance)
     if profile != "small":
         # A wrong Q sign must fail the same bound, proving fixture sensitivity.
         negated_case = (*case[:3], -case[3], *case[4:])
