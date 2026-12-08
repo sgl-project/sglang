@@ -278,7 +278,9 @@ def _preflight(scheduler, runner, slot):
             "set SGLANG_FORWARD_HOT_RELOAD=1 in the engine's environment"
         )
     parallel = _parallel()
-    if parallel.attn_dp_size > 1 or parallel.pp_size > 1:
+    # Ranks agree within their TP group only, so two DP ranks (replicas or
+    # attention DP groups) could go on serving different forwards.
+    if parallel.num_dp_ranks > 1 or parallel.pp_size > 1:
         raise RuntimeError("forward hot reload supports tensor parallelism only")
     if _has_prefill_graph(runner):
         # Prefill graphs replay the decoder layers and never call model.forward,

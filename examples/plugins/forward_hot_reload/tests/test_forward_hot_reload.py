@@ -145,7 +145,7 @@ def enter_patches(stack, **environ):
         patch.object(
             fhr,
             "_parallel",
-            return_value=types.SimpleNamespace(attn_dp_size=1, pp_size=1),
+            return_value=types.SimpleNamespace(num_dp_ranks=1, pp_size=1),
         )
     )
 
@@ -343,6 +343,15 @@ def rank_main(rank, root):
                 fhr.restore_forward(scheduler)
             assert torch._forward_hot_reload_test_patch is False
             assert runner.forward_hot_reload_slot.broken
+
+            # Ranks agree within their TP group only: more than one DP rank is
+            # refused.
+            runner, scheduler = engine()
+            dp = types.SimpleNamespace(num_dp_ranks=2, pp_size=1)
+            with patch.object(fhr, "_parallel", return_value=dp):
+                with case.assertRaisesRegex(RuntimeError, "tensor parallelism only"):
+                    load(scheduler, "plain")
+            assert runner.replay(x).item() == 6
 
             # A prefill CUDA graph would skip the swapped forward.
             runner, scheduler = engine()

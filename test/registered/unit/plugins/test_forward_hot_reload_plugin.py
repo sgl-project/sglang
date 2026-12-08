@@ -121,7 +121,11 @@ def _tp_rank(rank: int, directory: str):
     try:
         with (
             get_parallel().override(
-                attn_dp_enabled=False, attn_dp_size=1, pp_size=1, tp_group=tp_group
+                attn_dp_enabled=False,
+                attn_dp_size=1,
+                num_dp_ranks=1,
+                pp_size=1,
+                tp_group=tp_group,
             ),
             # The plugin synchronizes the device around a recapture; CPU CI has none.
             patch("torch.cuda.synchronize"),
