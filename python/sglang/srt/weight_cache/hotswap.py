@@ -138,7 +138,7 @@ def compute_manifest_layout_digest(manifest: SnapshotManifest) -> str:
 
 
 def _ops_contain_tensor_or_module_ref(ops: Sequence[list]) -> bool:
-    """True if any op value encodes a tensor/module/built reference rather than plain data."""
+    """True if any op value encodes a tensor/module/ref/built reference rather than plain data."""
     _STRUCTURAL_TAGS = {"tensor", "module", "ref", "built"}
 
     def _scan(node: Any) -> bool:
@@ -146,7 +146,7 @@ def _ops_contain_tensor_or_module_ref(ops: Sequence[list]) -> bool:
             tag = node[0]
             if isinstance(tag, str) and tag in _STRUCTURAL_TAGS:
                 return True
-            return any(_scan(child) for child in node[1:])
+            return any(_scan(child) for child in node)
         return False
 
     for op in ops:
@@ -155,12 +155,45 @@ def _ops_contain_tensor_or_module_ref(ops: Sequence[list]) -> bool:
     return False
 
 
+def _collect_ref_targets(ops: Sequence[list]) -> Set[tuple]:
+    """Return every decoded path targeted by a ``["ref", encoded_path]`` inside ``ops``."""
+    targets: Set[tuple] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, list) and node:
+            if node[0] == "ref" and len(node) >= 2 and isinstance(node[1], list):
+                try:
+                    targets.add(decode_path(node[1]))
+                except Exception:
+                    pass
+                return
+            for child in node:
+                _walk(child)
+
+    for op in ops:
+        if len(op) >= 3:
+            _walk(op[2])
+    return targets
+
+
+def _paths_overlap(a: tuple, b: tuple) -> bool:
+    n = min(len(a), len(b))
+    return a[:n] == b[:n]
+
+
 def _changed_op_paths(
     old_ops: Sequence[list], new_ops: Sequence[list]
-) -> Tuple[Set[tuple], List[list]]:
-    """Return ``(changed_paths, changed_ops)`` containing ONLY ops whose
-    encoded sequence for a path differs between ``old_ops`` and ``new_ops``.
-    Unchanged structural ops (e.g. Mamba/hybrid module refs) are never touched."""
+) -> Tuple[Set[tuple], List[list], bool]:
+    """Return ``(changed_paths, changed_ops, unsafe_change)``.
+
+    ``changed_paths`` / ``changed_ops`` contain ONLY ops whose encoded sequence
+    for a path differs between ``old_ops`` and ``new_ops``.
+    ``unsafe_change`` is True when:
+    - an unchanged op holds a ``["ref", target]`` overlapping a changed path
+      (replaying only changed paths would silently break Python aliasing), OR
+    - per-path ops are identical yet the global op order changed (e.g. dict key
+      insertion order), which cannot be safely replayed path-by-path.
+    """
     old_by_path: Dict[tuple, List[list]] = {}
     for op in old_ops:
         old_by_path.setdefault(decode_path(op[1]), []).append(op)
@@ -170,6 +203,7 @@ def _changed_op_paths(
 
     changed_paths: Set[tuple] = set()
     changed_ops: List[list] = []
+    unchanged_ops: List[list] = []
     for path in old_by_path.keys() | new_by_path.keys():
         o_list = old_by_path.get(path, [])
         n_list = new_by_path.get(path, [])
@@ -177,7 +211,21 @@ def _changed_op_paths(
             changed_paths.add(path)
             changed_ops.extend(o_list)
             changed_ops.extend(n_list)
-    return changed_paths, changed_ops
+        else:
+            unchanged_ops.extend(n_list)
+
+    unsafe_change = False
+    if changed_paths:
+        ref_targets = _collect_ref_targets(unchanged_ops)
+        for target in ref_targets:
+            if any(_paths_overlap(target, cp) for cp in changed_paths):
+                unsafe_change = True
+                break
+    elif msgspec.msgpack.encode(list(old_ops)) != msgspec.msgpack.encode(list(new_ops)):
+        # Identical per-path ops in a different global sequence (e.g. dict key order)
+        unsafe_change = True
+
+    return changed_paths, changed_ops, unsafe_change
 
 
 def diff_manifest_hotswap(
@@ -202,8 +250,14 @@ def diff_manifest_hotswap(
     old_m = decode_manifest(old_manifest.load_diff)
     new_m = decode_manifest(new_manifest.load_diff)
 
-    changed_paths, changed_ops = _changed_op_paths(old_m.ops, new_m.ops)
-    ops_changed = bool(changed_paths)
+    changed_paths, changed_ops, unsafe_ops_change = _changed_op_paths(
+        old_m.ops, new_m.ops
+    )
+    ops_changed = bool(changed_paths) or unsafe_ops_change
+    if unsafe_ops_change:
+        raise HotswapIncompatibleError(
+            "hot-swap refused: plain ops change affects cross-path alias references or op ordering"
+        )
     if ops_changed and _ops_contain_tensor_or_module_ref(changed_ops):
         raise HotswapIncompatibleError(
             "hot-swap refused: plain ops changed with structural tensor/module references"
@@ -372,7 +426,13 @@ def apply_manifest_plain_ops(
     old_ops: List[list] = []
     if old_manifest is not None and old_manifest.load_diff:
         old_ops = decode_manifest(old_manifest.load_diff).ops
-        changed_paths, changed_ops = _changed_op_paths(old_ops, new_m.ops)
+        changed_paths, changed_ops, unsafe_ops_change = _changed_op_paths(
+            old_ops, new_m.ops
+        )
+        if unsafe_ops_change:
+            raise HotswapIncompatibleError(
+                "apply_manifest_plain_ops refuses cross-path alias or op-ordering change"
+            )
         if not changed_paths:
             return
         if _ops_contain_tensor_or_module_ref(changed_ops):
@@ -536,23 +596,30 @@ def check_hotswap_derived_caches(
     for name, module in model.named_modules():
         if callable(getattr(module, "refresh_weights_after_hotswap", None)):
             continue
-        has_cutedsl_scales = (
-            getattr(module, "_cutedsl_scales", None) is not None
-            or getattr(module, "_cutedsl_input_scale", None) is not None
+        cutedsl_wrapper = getattr(module, "_cutedsl_wrapper", None)
+        cutedsl_scales = getattr(module, "_cutedsl_scales", None)
+        cutedsl_input_scale = getattr(module, "_cutedsl_input_scale", None)
+        has_any_cutedsl_state = (
+            cutedsl_wrapper is not None
+            or cutedsl_scales is not None
+            or cutedsl_input_scale is not None
         )
-        if has_cutedsl_scales:
-            if getattr(module, "_cutedsl_wrapper", None) is None:
+        if has_any_cutedsl_state:
+            scales_ready = (
+                isinstance(cutedsl_scales, tuple)
+                and len(cutedsl_scales) == 3
+                and all(isinstance(t, torch.Tensor) for t in cutedsl_scales)
+            )
+            if not (
+                cutedsl_wrapper is not None
+                and scales_ready
+                and isinstance(cutedsl_input_scale, torch.Tensor)
+            ):
                 return (
-                    f"module {name!r} holds CuTe-DSL derived weight scales "
-                    "(_cutedsl_scales) without an initialized _cutedsl_wrapper "
-                    "or refresh hook"
+                    f"module {name!r} holds partially initialized CuTe-DSL state "
+                    "(_cutedsl_wrapper / _cutedsl_scales / _cutedsl_input_scale); "
+                    "only fully lazy or fully initialized CuTe-DSL modules can hot-swap"
                 )
-        elif getattr(module, "use_flashinfer_cutedsl_moe", False) and (
-            getattr(module, "_cutedsl_wrapper", None) is None
-        ):
-            # Lazy CuTe-DSL wrapper not yet initialized: no derived scales exist yet,
-            # safe to hot-swap because first forward will derive scales from new weights.
-            pass
 
         if getattr(module, "q_b_proj_qrep", None) is not None:
             return (
@@ -577,11 +644,16 @@ def check_hotswap_derived_caches(
 
 
 def _is_dcp_rebound_q_proj_weight(
-    modules: Dict[str, nn.Module], path: tuple, live_t: torch.Tensor
+    modules: Dict[str, nn.Module],
+    path: tuple,
+    live_t: torch.Tensor,
+    entry: Any,
+    *,
+    dcp_group: Optional[Any] = None,
 ) -> bool:
-    """True when ``path`` is ``<parent>.(q_b_proj|q_proj).weight`` whose storage
-    was intentionally aliased onto ``parent.q_b_proj_qrep_weight`` by
-    ``ModelRunner._prepare_replicated_q_proj()``."""
+    """True when ``path`` is ``<parent>.(q_b_proj|q_proj).weight`` whose tensor
+    view matches the EXACT rank-local slice of ``parent.q_b_proj_qrep_weight``
+    created by ``ModelRunner._prepare_replicated_q_proj()``."""
     if len(path) != 2 or tuple(path[1]) != ("p", "weight"):
         return False
     mod_name = path[0]
@@ -594,50 +666,193 @@ def _is_dcp_rebound_q_proj_weight(
     if parent is None:
         return False
     qrep = getattr(parent, "q_b_proj_qrep_weight", None)
-    if not isinstance(qrep, torch.Tensor):
+    if not isinstance(qrep, torch.Tensor) or qrep.ndim < 1:
         return False
-    return live_t.untyped_storage().data_ptr() == qrep.untyped_storage().data_ptr()
+    from .load_diff_format import dtype_name
+
+    if dtype_name(live_t.dtype) != entry.dtype or list(live_t.shape) != list(entry.shape):
+        return False
+    if not entry.shape:
+        return False
+    rows = int(entry.shape[0])
+    if dcp_group is None:
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            dcp_group = get_parallel().dcp_group
+        except Exception:
+            dcp_group = None
+    rank = getattr(dcp_group, "rank_in_group", 0) if dcp_group is not None else 0
+    world = getattr(dcp_group, "world_size", 1) if dcp_group is not None else 1
+    if world > 1 and qrep.shape[0] != rows * world:
+        return False
+    start = rank * rows
+    end = (rank + 1) * rows
+    if end > qrep.shape[0]:
+        return False
+    expected_slice = qrep[start:end]
+    return (
+        live_t.data_ptr() == expected_slice.data_ptr()
+        and list(live_t.shape) == list(expected_slice.shape)
+        and live_t.dtype == expected_slice.dtype
+        and list(live_t.stride()) == list(expected_slice.stride())
+    )
 
 
-def refresh_hotswap_derived_caches(
+def _dcp_absorb_16bit(w: Optional[torch.Tensor], w_scale) -> Optional[torch.Tensor]:
+    fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    if w is None:
+        return None
+    if w.dtype in (torch.bfloat16, torch.float16):
+        return w.contiguous()
+    if w.dtype in fp8_dtypes and (
+        isinstance(w_scale, (int, float))
+        or (isinstance(w_scale, torch.Tensor) and w_scale.numel() == 1)
+    ):
+        return (w.to(torch.bfloat16) * w_scale).contiguous()
+    return None
+
+
+def _collect_dcp_refresh_plan(
+    model: nn.Module,
+    *,
+    storages: Optional[Dict[str, torch.Tensor]],
+    manifest: Optional[SnapshotManifest],
+    dcp_group: Optional[Any],
+) -> Tuple[Optional[Any], List[Tuple[str, nn.Module, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]]]:
+    """Pre-validate all DCP q_rep modules, manifest entries, storages, and target
+    replica buffer shapes/dtypes BEFORE entering any collective."""
+    dcp_modules: List[Tuple[str, nn.Module]] = []
+    for name, module in model.named_modules():
+        if callable(getattr(module, "refresh_weights_after_hotswap", None)):
+            continue
+        if getattr(module, "q_b_proj_qrep_weight", None) is not None and (
+            getattr(module, "q_b_proj", None) is not None
+            or getattr(module, "q_proj", None) is not None
+        ):
+            dcp_modules.append((name, module))
+    if not dcp_modules:
+        return None, []
+
+    if dcp_group is None:
+        from sglang.srt.runtime_context import get_parallel
+
+        dcp_group = get_parallel().dcp_group
+    world = getattr(dcp_group, "world_size", 1) if dcp_group is not None else 1
+    if dcp_group is None or world <= 1:
+        return None, []
+    if storages is None or manifest is None or not manifest.load_diff:
+        raise RuntimeError(
+            "[hotswap] DCP q_rep refresh requires active storages and manifest.load_diff"
+        )
+
+    from .load_diff_format import decode_path, parse_dtype
+
+    decoded = decode_manifest(manifest.load_diff)
+    entry_by_path: Dict[tuple, Any] = {}
+    for entry in decoded.tensors:
+        entry_by_path[decode_path(entry.home)] = entry
+    for reg in decoded.registered:
+        for item in reg.entries:
+            if item.tid is not None:
+                entry_by_path[(reg.module, ("p", item.name))] = decoded.tensors[item.tid]
+    for place in decoded.places:
+        entry_by_path[decode_path(place.path)] = decoded.tensors[place.tid]
+
+    plan = []
+    for mod_name, m in dcp_modules:
+        q_leaf = (
+            "q_b_proj"
+            if getattr(m, "has_q_b_proj", False)
+            or getattr(m, "q_b_proj", None) is not None
+            else "q_proj"
+        )
+        q_mod_path = f"{mod_name}.{q_leaf}" if mod_name else q_leaf
+        entry = entry_by_path.get((q_mod_path, ("p", "weight")))
+        if entry is None:
+            raise RuntimeError(
+                f"[hotswap] DCP q_rep refresh cannot locate {q_mod_path}.weight "
+                "in snapshot manifest"
+            )
+        st_t = storages.get(str(entry.sid))
+        if st_t is None:
+            raise RuntimeError(
+                f"[hotswap] DCP q_rep refresh missing remapped storage {entry.sid}"
+            )
+        dt = parse_dtype(entry.dtype)
+        fresh_local = torch.empty(0, dtype=dt, device=st_t.device).set_(
+            st_t.untyped_storage(),
+            entry.offset // dt.itemsize,
+            list(entry.shape),
+            list(entry.stride),
+        )
+        qrep = m.q_b_proj_qrep_weight
+        expected_q_shape = (fresh_local.shape[0] * world, *fresh_local.shape[1:])
+        if not qrep.is_contiguous() or tuple(qrep.shape) != expected_q_shape or qrep.dtype != fresh_local.dtype:
+            raise RuntimeError(
+                f"[hotswap] DCP q_rep buffer mismatch on {mod_name!r}: "
+                f"got {tuple(qrep.shape)} {qrep.dtype}, want {expected_q_shape} {fresh_local.dtype}"
+            )
+
+        w_kc_local = None
+        if getattr(m, "w_kc_qrep", None) is not None:
+            w_kc_local = _dcp_absorb_16bit(getattr(m, "w_kc", None), getattr(m, "w_scale", 1.0))
+            if w_kc_local is None:
+                raise RuntimeError(
+                    f"[hotswap] DCP q_rep refresh: unsupported w_kc on {mod_name!r}"
+                )
+            wkc_dst = m.w_kc_qrep
+            exp_kc = (w_kc_local.shape[0] * world, *w_kc_local.shape[1:])
+            if not wkc_dst.is_contiguous() or tuple(wkc_dst.shape) != exp_kc or wkc_dst.dtype != w_kc_local.dtype:
+                raise RuntimeError(
+                    f"[hotswap] DCP w_kc_qrep mismatch on {mod_name!r}: "
+                    f"got {tuple(wkc_dst.shape)} {wkc_dst.dtype}, want {exp_kc} {w_kc_local.dtype}"
+                )
+
+        w_vc_local = None
+        if getattr(m, "w_vc_qrep", None) is not None:
+            w_vc_local = _dcp_absorb_16bit(getattr(m, "w_vc", None), getattr(m, "w_scale", 1.0))
+            if w_vc_local is None:
+                raise RuntimeError(
+                    f"[hotswap] DCP q_rep refresh: unsupported w_vc on {mod_name!r}"
+                )
+            wvc_dst = m.w_vc_qrep
+            exp_vc = (w_vc_local.shape[0] * world, *w_vc_local.shape[1:])
+            if not wvc_dst.is_contiguous() or tuple(wvc_dst.shape) != exp_vc or wvc_dst.dtype != w_vc_local.dtype:
+                raise RuntimeError(
+                    f"[hotswap] DCP w_vc_qrep mismatch on {mod_name!r}: "
+                    f"got {tuple(wvc_dst.shape)} {wvc_dst.dtype}, want {exp_vc} {w_vc_local.dtype}"
+                )
+        plan.append((mod_name, m, fresh_local, w_kc_local, w_vc_local))
+    return dcp_group, plan
+
+
+def refresh_hotswap_local_derived_caches(
     model: nn.Module,
     *,
     storages: Optional[Dict[str, torch.Tensor]] = None,
     manifest: Optional[SnapshotManifest] = None,
     dcp_group: Optional[Any] = None,
 ) -> Dict[str, int]:
-    """Refresh derived weight caches IN PLACE after Vote 2 (safe for cross-rank
-    collectives; preserves all captured CUDA Graph tensor pointers):
+    """Rank-local derived cache refresh & collective pre-validation (runs BEFORE
+    Vote 2 so any single-rank error votes NO cleanly without stranding peers in
+    post-Vote-2 collectives):
 
-    1. Custom ``module.refresh_weights_after_hotswap()`` hooks.
-    2. FlashInfer CuTe-DSL MoE ``_cutedsl_scales`` / ``_cutedsl_input_scale``
-       via ``refresh_cutedsl_standard_scales_for_weight_update(module)``.
-    3. DeepSeek MLA DCP ``--dcp-replicate-q-proj`` full-head buffers
-       (``q_b_proj_qrep_weight``, ``w_kc_qrep``, ``w_vc_qrep``) via
-       ``dcp_group.all_gather`` reading fresh rank-local ``qp.weight`` bytes
-       directly from the remapped VMM ``storages`` and copying in place.
+    1. FlashInfer CuTe-DSL MoE ``_cutedsl_scales`` / ``_cutedsl_input_scale``
+       in-place refresh via ``refresh_cutedsl_standard_scales_for_weight_update``.
+    2. Pre-validate all DCP ``q_rep`` manifest entries, storage handles, and
+       pre-allocated target buffers before Vote 2.
     """
-    counts = {"custom": 0, "cutedsl": 0, "dcp_qrep": 0}
-
-    # 1. Custom module hooks + 2. CuTe-DSL in-place scale refresh
+    counts = {"cutedsl": 0, "dcp_qrep_checked": 0}
     cutedsl_modules: List[nn.Module] = []
-    dcp_modules: List[Tuple[str, nn.Module]] = []
-    for name, module in model.named_modules():
-        refresh_fn = getattr(module, "refresh_weights_after_hotswap", None)
-        if callable(refresh_fn):
-            refresh_fn()
-            counts["custom"] += 1
+    for _, module in model.named_modules():
+        if callable(getattr(module, "refresh_weights_after_hotswap", None)):
             continue
         if (
             getattr(module, "_cutedsl_scales", None) is not None
             and getattr(module, "_cutedsl_wrapper", None) is not None
         ):
             cutedsl_modules.append(module)
-        if getattr(module, "q_b_proj_qrep_weight", None) is not None and (
-            getattr(module, "q_b_proj", None) is not None
-            or getattr(module, "q_proj", None) is not None
-        ):
-            dcp_modules.append((name, module))
 
     if cutedsl_modules:
         from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
@@ -652,94 +867,67 @@ def refresh_hotswap_derived_caches(
             counts["cutedsl"],
         )
 
-    # 3. DCP --dcp-replicate-q-proj cross-rank in-place refresh
-    if dcp_modules:
-        if dcp_group is None:
-            from sglang.srt.runtime_context import get_parallel
+    _, dcp_plan = _collect_dcp_refresh_plan(
+        model, storages=storages, manifest=manifest, dcp_group=dcp_group
+    )
+    counts["dcp_qrep_checked"] = len(dcp_plan)
+    return counts
 
-            dcp_group = get_parallel().dcp_group
-        if dcp_group is None or getattr(dcp_group, "world_size", 1) <= 1:
-            return counts
-        if storages is None or manifest is None or not manifest.load_diff:
-            raise RuntimeError(
-                "[hotswap] DCP q_rep refresh requires active storages and manifest.load_diff"
-            )
 
-        from .load_diff_format import decode_path, parse_dtype
+def _gather_into_inplace(dcp_group: Any, dst: torch.Tensor, local: torch.Tensor) -> None:
+    """Gather ``local`` across ``dcp_group`` directly into pre-allocated ``dst``
+    using ``all_gather_into_tensor`` when ``device_group`` is available (zero
+    extra full-replica GPU allocation), falling back to ``dcp_group.all_gather``
+    for lightweight CPU test mocks."""
+    local_contig = local.contiguous()
+    dev_group = getattr(dcp_group, "device_group", None)
+    if dev_group is not None:
+        torch.distributed.all_gather_into_tensor(dst, local_contig, group=dev_group)
+    else:
+        dst.copy_(dcp_group.all_gather(local_contig, dim=0))
 
-        decoded = decode_manifest(manifest.load_diff)
-        entry_by_path: Dict[tuple, Any] = {}
-        for entry in decoded.tensors:
-            entry_by_path[decode_path(entry.home)] = entry
-        for reg in decoded.registered:
-            for item in reg.entries:
-                if item.tid is not None:
-                    entry_by_path[(reg.module, ("p", item.name))] = decoded.tensors[
-                        item.tid
-                    ]
-        for place in decoded.places:
-            entry_by_path[decode_path(place.path)] = decoded.tensors[place.tid]
 
-        fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+def refresh_hotswap_derived_caches(
+    model: nn.Module,
+    *,
+    storages: Optional[Dict[str, torch.Tensor]] = None,
+    manifest: Optional[SnapshotManifest] = None,
+    dcp_group: Optional[Any] = None,
+    include_local: bool = True,
+) -> Dict[str, int]:
+    """Refresh derived weight caches IN PLACE (preserves captured CUDA Graph
+    tensor pointers).
 
-        def _absorb_16bit(w: Optional[torch.Tensor], w_scale) -> Optional[torch.Tensor]:
-            if w is None:
-                return None
-            if w.dtype in (torch.bfloat16, torch.float16):
-                return w.contiguous()
-            if w.dtype in fp8_dtypes and (
-                isinstance(w_scale, (int, float))
-                or (isinstance(w_scale, torch.Tensor) and w_scale.numel() == 1)
-            ):
-                return (w.to(torch.bfloat16) * w_scale).contiguous()
-            return None
+    When ``include_local=False`` (production ``post_remap_sync`` path after Vote 2),
+    rank-local CuTe-DSL refresh and DCP pre-checks have already succeeded before
+    Vote 2, so only custom hooks and zero-alloc DCP collectives execute here.
+    """
+    counts = {"custom": 0, "cutedsl": 0, "dcp_qrep": 0}
 
+    if include_local:
+        local_counts = refresh_hotswap_local_derived_caches(
+            model, storages=storages, manifest=manifest, dcp_group=dcp_group
+        )
+        counts["cutedsl"] = local_counts["cutedsl"]
+
+    for _, module in model.named_modules():
+        refresh_fn = getattr(module, "refresh_weights_after_hotswap", None)
+        if callable(refresh_fn):
+            refresh_fn()
+            counts["custom"] += 1
+
+    # Cross-rank DCP --dcp-replicate-q-proj in-place gather into pre-allocated buffers
+    resolved_group, dcp_plan = _collect_dcp_refresh_plan(
+        model, storages=storages, manifest=manifest, dcp_group=dcp_group
+    )
+    if resolved_group is not None and dcp_plan:
         with torch.no_grad():
-            for mod_name, m in dcp_modules:
-                q_leaf = (
-                    "q_b_proj"
-                    if getattr(m, "has_q_b_proj", False)
-                    or getattr(m, "q_b_proj", None) is not None
-                    else "q_proj"
-                )
-                q_mod_path = f"{mod_name}.{q_leaf}" if mod_name else q_leaf
-                entry = entry_by_path.get((q_mod_path, ("p", "weight")))
-                if entry is None:
-                    raise RuntimeError(
-                        f"[hotswap] DCP q_rep refresh cannot locate {q_mod_path}.weight "
-                        "in snapshot manifest"
-                    )
-                st_t = storages.get(str(entry.sid))
-                if st_t is None:
-                    raise RuntimeError(
-                        f"[hotswap] DCP q_rep refresh missing remapped storage {entry.sid}"
-                    )
-                dt = parse_dtype(entry.dtype)
-                fresh_local = torch.empty(0, dtype=dt, device=st_t.device).set_(
-                    st_t.untyped_storage(),
-                    entry.offset // dt.itemsize,
-                    list(entry.shape),
-                    list(entry.stride),
-                )
-                gathered_q = dcp_group.all_gather(fresh_local.contiguous(), dim=0)
-                m.q_b_proj_qrep_weight.copy_(gathered_q)
-
-                if getattr(m, "w_kc_qrep", None) is not None:
-                    w_kc = _absorb_16bit(getattr(m, "w_kc", None), getattr(m, "w_scale", 1.0))
-                    if w_kc is None:
-                        raise RuntimeError(
-                            f"[hotswap] DCP q_rep refresh: unsupported w_kc on {mod_name!r}"
-                        )
-                    m.w_kc_qrep.copy_(dcp_group.all_gather(w_kc, dim=0))
-
-                if getattr(m, "w_vc_qrep", None) is not None:
-                    w_vc = _absorb_16bit(getattr(m, "w_vc", None), getattr(m, "w_scale", 1.0))
-                    if w_vc is None:
-                        raise RuntimeError(
-                            f"[hotswap] DCP q_rep refresh: unsupported w_vc on {mod_name!r}"
-                        )
-                    m.w_vc_qrep.copy_(dcp_group.all_gather(w_vc, dim=0))
-
+            for _, m, fresh_local, w_kc_local, w_vc_local in dcp_plan:
+                _gather_into_inplace(resolved_group, m.q_b_proj_qrep_weight, fresh_local)
+                if w_kc_local is not None:
+                    _gather_into_inplace(resolved_group, m.w_kc_qrep, w_kc_local)
+                if w_vc_local is not None:
+                    _gather_into_inplace(resolved_group, m.w_vc_qrep, w_vc_local)
                 counts["dcp_qrep"] += 1
 
         logger.info(
@@ -894,6 +1082,8 @@ def validate_post_hotswap(
                     f"{path_str(path)}: not a Tensor ({type(live_t).__name__})"
                 )
                 return
+            if _is_dcp_rebound_q_proj_weight(modules, path, live_t, entry):
+                return
             if (
                 dtype_name(live_t.dtype) != entry.dtype
                 or list(live_t.shape) != list(entry.shape)
@@ -918,8 +1108,6 @@ def validate_post_hotswap(
                 + live_t.storage_offset() * live_t.element_size()
             )
             if actual_ptr != expected_ptr:
-                if _is_dcp_rebound_q_proj_weight(modules, path, live_t):
-                    return
                 mismatches.append(
                     f"{path_str(path)}: pointer/slot mismatch "
                     f"(got 0x{actual_ptr:x}, expected storage {entry.sid}+0x{entry.offset:x} = 0x{expected_ptr:x})"

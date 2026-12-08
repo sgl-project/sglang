@@ -2009,7 +2009,16 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
         validated cleanly, and refreshed IN PLACE at identical GPU/CPU addresses."""
         from sglang.srt.weight_cache.hotswap import refresh_hotswap_derived_caches
 
-        # 1. CuTe-DSL with initialized _cutedsl_wrapper is admitted & refreshed in place
+        # 1. CuTe-DSL: half-initialized state (wrapper without scales) MUST be rejected!
+        m_half = nn.Module()
+        m_half._cutedsl_wrapper = SimpleNamespace(quant_mode="w4a4")
+        m_half._cutedsl_scales = None
+        m_half._cutedsl_input_scale = None
+        half_err = check_hotswap_derived_caches(m_half)
+        self.assertIsNotNone(half_err)
+        self.assertIn("partially initialized CuTe-DSL", half_err)
+
+        # Fully initialized CuTe-DSL is admitted & refreshed in place
         m_cute = nn.Module()
         s0 = torch.tensor([1.0])
         s1 = torch.tensor([2.0])
@@ -2117,8 +2126,12 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
             for sid, t in st_v1.items():
                 st_v0[sid].copy_(t)
 
-        # validate_post_hotswap passes despite rebound qp.weight.data!
+        # validate_post_hotswap passes for exact rank-0 slice and REJECTS wrong rank-1 slice!
         validate_post_hotswap(live, st_v0, man1, include_expert_map=False)
+        live.attn.q_b_proj.weight.data = live.attn.q_b_proj_qrep_weight[2:4]
+        with self.assertRaises(HotswapIncompatibleError):
+            validate_post_hotswap(live, st_v0, man1, include_expert_map=False)
+        live.attn.q_b_proj.weight.data = live.attn.q_b_proj_qrep_weight[:2]
 
         fake_dcp_group = SimpleNamespace(
             world_size=2,
@@ -2242,9 +2255,52 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
                 baseline_values=baseline,
             )
 
-    def test_pp_gt_1_topology_allowed_while_local_dp_broadcast_still_rejected(self):
-        """Verifies _vmm_topology_rejection admits pp_size > 1 (per-stage TP vote)
-        while continuing to reject DP-attention local control broadcast."""
+        # Index-0 structural tag inside nested container MUST be detected!
+        self.assertTrue(
+            _ops_contain_tensor_or_module_ref(
+                [["set", [["m", ""], ["a", "x"]], ["list", [["tensor", 0], 1]]]]
+            )
+        )
+
+        # Mutating aliased target (shared_a=[1,2] -> [3,2] while shared_b=ref(shared_a))
+        # MUST be refused so aliasing is never silently broken!
+        m_alias = _HybridScalarModel()
+        base_alias = load_diff.record_construction(m_alias)
+        with torch.no_grad():
+            m_alias.sub.weight.fill_(1.0)
+        m_alias.k_scale_float = 1.5
+        s_mut = [3, 2]
+        m_alias.shared_a = s_mut
+        m_alias.shared_b = s_mut
+        with mock.patch(
+            "sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None
+        ):
+            _, ld_alias = load_diff.export(model=m_alias, constructed=base_alias, spec=spec)
+        dec_alias = decode_manifest(ld_alias)
+        man_alias = SnapshotManifest(
+            version="v3",
+            spec_digest=spec.digest(),
+            policy_digest="pol",
+            source={"kind": VMM_FD_BACKEND},
+            storages={
+                str(sid): StorageMeta(
+                    nbytes=e.nbytes,
+                    device="cpu",
+                    sharing="shared_ro",
+                    digest=f"blake3:{e.digest.hex()}",
+                )
+                for sid, e in enumerate(dec_alias.storages)
+                if e.nbytes > 0
+            },
+            load_diff=ld_alias,
+            attestation=b"",
+        )
+        with self.assertRaises(HotswapIncompatibleError):
+            diff_manifest_hotswap(man_v1_scalar, man_alias)
+
+    def test_pp_gt_1_and_local_dp_broadcast_remain_gated(self):
+        """Verifies _vmm_topology_rejection keeps pp_size > 1 and DP-attention
+        local control broadcast gated until full cross-stage PP consensus lands."""
         mgr = SchedulerWeightUpdaterManager.__new__(SchedulerWeightUpdaterManager)
         mgr.scheduler = SimpleNamespace(
             tree_cache=SimpleNamespace(linker=None, cache_controller=None)
@@ -2259,11 +2315,19 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
                 return_value=False,
             ),
         ):
-            self.assertIsNone(mgr._vmm_topology_rejection())
+            pp_err = mgr._vmm_topology_rejection()
+            self.assertIsNotNone(pp_err)
+            self.assertIn("pipeline parallelism", pp_err)
 
-        with mock.patch(
-            "sglang.srt.distributed.communication_op.is_control_broadcast_local",
-            return_value=True,
+        with (
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
+                return_value=SimpleNamespace(pp_size=1),
+            ),
+            mock.patch(
+                "sglang.srt.distributed.communication_op.is_control_broadcast_local",
+                return_value=True,
+            ),
         ):
             err = mgr._vmm_topology_rejection()
             self.assertIsNotNone(err)

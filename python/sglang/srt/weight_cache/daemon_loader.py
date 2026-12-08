@@ -899,6 +899,13 @@ class CacheDaemonLoader(SnapshotLoader):
                 expert_map_tensor=prepared.expert_map_tensor,
                 include_expert_map=include_expert_map,
             )
+            from .hotswap import refresh_hotswap_local_derived_caches
+
+            refresh_hotswap_local_derived_caches(
+                active_model,
+                storages=self._active_storages,
+                manifest=prepared.manifest,
+            )
 
     def post_remap_sync(
         self,
@@ -917,6 +924,7 @@ class CacheDaemonLoader(SnapshotLoader):
                 active_model,
                 storages=self._active_storages,
                 manifest=prepared.manifest,
+                include_local=False,
             )
 
     def commit_hotswap(self, prepared: PreparedRunnerHotswap) -> None:

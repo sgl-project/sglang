@@ -456,10 +456,18 @@ class SchedulerWeightUpdaterManager:
         )
 
     def _vmm_topology_rejection(self) -> Optional[str]:
-        """Reject topologies whose control vote scope is narrower than the
-        CUDA Graph warmup group."""
+        """Reject topologies not yet coordinated across all stages."""
         from sglang.srt.distributed.communication_op import is_control_broadcast_local
 
+        try:
+            parallel = get_parallel()
+            if getattr(parallel, "pp_size", 1) > 1:
+                return (
+                    "[weight_cache] VMM hot-swap / Sleep-Wake does not yet "
+                    "support pipeline parallelism (--pp-size > 1)."
+                )
+        except (ValueError, RuntimeError):
+            pass
         try:
             if is_control_broadcast_local():
                 return (
