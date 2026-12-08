@@ -24,10 +24,12 @@ def _snapshot_tensors(tensors: dict) -> dict:
     # Eager outputs and exported source pages own storage. Only backend index
     # and candidate metadata can be overwritten by the next virtual stage.
     return {
-        key: value.clone()
-        if isinstance(value, torch.Tensor)
-        and key.startswith(("vpp_index_", "vpp_candidate_"))
-        else value
+        key: (
+            value.clone()
+            if isinstance(value, torch.Tensor)
+            and key.startswith(("vpp_index_", "vpp_candidate_"))
+            else value
+        )
         for key, value in tensors.items()
     }
 
@@ -237,6 +239,16 @@ class SchedulerVPPMixin(SchedulingVPPCore):
         return not remaining_good and not remaining_bad
 
     def _pp_vpp_register_prefix_batch(self, batch):
+        # Validate the actual admission before mutating any prefix plan.
+        # KV visibility still waits for every stage's materialized frontier.
+        for req, start, length in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
+            end = int(start + length)
+            if (
+                req.kv.holds_kv
+                and end > req.prefix_len
+                and end > req.kv.kv_allocated_len
+            ):
+                raise RuntimeError("VPP prefix admission exceeds allocated request row")
         for req, start, length in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
             generation = int(getattr(req, "session_generation", None) or 0)
             entry = self._pp_vpp_prefix_registry.get(req.rid, generation)
@@ -251,21 +263,6 @@ class SchedulerVPPMixin(SchedulingVPPCore):
             if not hasattr(req, "_vpp_original_skip_radix_cache_insert"):
                 req._vpp_original_skip_radix_cache_insert = req.skip_radix_cache_insert
             req.skip_radix_cache_insert = True
-
-    def _pp_vpp_advance_prefix_mapping(self, rid, request_generation, end):
-        req = self._pp_vpp_find_req(rid)
-        if (
-            req is None
-            or int(getattr(req, "session_generation", None) or 0) != request_generation
-        ):
-            return
-        if not req.kv.holds_kv or end <= req.prefix_len:
-            return
-        if end > req.kv.kv_allocated_len:
-            raise RuntimeError("VPP prefix publication exceeds allocated request row")
-        # Publication is tracked by the protocol registry. Main advances prefix_len
-        # through checkpoint_disagg_prefill after global completion, so result
-        # processing still sees the span that actually ran.
 
     def _pp_vpp_prepare_wavefront_batch(
         self, batch_seq, slot_batch_seqs, expected_manifest=None
@@ -466,9 +463,11 @@ class SchedulerVPPMixin(SchedulingVPPCore):
             self.copy_stream.wait_stream(self.schedule_stream)
             self.copy_stream.wait_event(metadata.forward_done)
             output_tensors = {
-                key: value.to(self.device, non_blocking=True)
-                if isinstance(value, torch.Tensor)
-                else value
+                key: (
+                    value.to(self.device, non_blocking=True)
+                    if isinstance(value, torch.Tensor)
+                    else value
+                )
                 for key, value in output_tensors.items()
             }
             result = self._pp_prep_batch_result(
