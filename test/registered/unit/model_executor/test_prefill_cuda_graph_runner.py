@@ -695,6 +695,41 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         forward_batch.extend_prefix_lens_cpu = [9, 1]
         self.assertFalse(runner.can_run_graph(forward_batch))
 
+    def test_qwen_multimodal_batch_replays_on_the_target_only(self):
+        """A multimodal batch replays the Qwen target body graph; the MTP draft,
+        whose composed embeddings arrive unpadded, keeps it eager."""
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._capture_req_slots = 4
+        runner._captured_attn_metadata_max_bs = None
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.max_num_tokens = 32
+        runner.capture_num_tokens = [4]
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner._is_full_backend = False
+        runner._fa4_prefill = False
+        runner.has_mha_companion_layers = False
+        runner._capture_chunked_prefix = False
+
+        def replays(*, target: bool) -> bool:
+            runner._qwen_bcg_hc_sidechannel = target
+            runner._qwen_bcg_mtp_draft = not target
+            return runner.can_replay_locally(
+                batch_size=1,
+                num_tokens=4,
+                input_embeds=None,
+                replace_embeds=None,
+                prefix_lens=[0],
+                is_target_verify=False,
+                capture_hidden_mode=None,
+                return_logprob=False,
+                contains_mm_inputs=True,
+            )
+
+        self.assertTrue(replays(target=True))
+        self.assertFalse(replays(target=False))
+
     def test_bidir_blocks_force_eager_prefill_and_dp_vote(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._capture_req_slots = 4
