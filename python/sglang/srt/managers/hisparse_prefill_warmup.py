@@ -212,33 +212,43 @@ class HiSparsePrefillWarmup:
         buf_size = coordinator.device_buffer_size
         lru_dtype = coordinator.lru_slots.dtype
         lru_dev = coordinator.lru_slots.device
+        buf_arange = torch.arange(buf_size, dtype=torch.int64, device=lru_dev)
 
         for pool_layer in range(self.layer_num):
             src_layer = self._shared_index_anchor.get(pool_layer, pool_layer)
             entry = req_map.get(src_layer)
             if entry is None:
                 continue
-            warm_tokens = entry[0]
-            valid = (warm_tokens >= 0) & (warm_tokens < host_len - 1)
-            warm_tokens = warm_tokens[valid][:buf_size]
-            if warm_tokens.numel() == 0:
+            warm_tokens = entry[0][:buf_size]
+            m = warm_tokens.numel()
+            if m == 0:
                 continue
+            valid = (warm_tokens >= 0) & (warm_tokens < host_len - 1)
 
             if coordinator.spec_swap.enabled:
-                warm_tokens = coordinator.spec_swap.seed_layer_cache(
+                buf_toks, num_placed = coordinator.spec_swap.seed_layer_cache(
                     req_pool_idx=req_pool_idx,
                     layer_id=pool_layer,
                     warm_tokens=warm_tokens,
+                    valid_mask=valid,
                 )
-                if warm_tokens.numel() == 0:
-                    continue
+            else:
+                num_placed = valid.to(torch.int64).sum()
+                fwd = torch.cumsum(valid.to(torch.int64), dim=0) - 1
+                rev_slots = num_placed - 1 - fwd
+                dst_idx = torch.where(valid, rev_slots, m)
+                placed_pad = torch.full(
+                    (m + 1,), -1, dtype=torch.int32, device=warm_tokens.device
+                )
+                placed_pad.scatter_(0, dst_idx, warm_tokens.to(torch.int32))
+                buf_toks = placed_pad[:m]
 
-            n = int(warm_tokens.numel())
-            host_indices = coordinator.req_to_host_pool[
-                req_pool_idx, warm_tokens.to(torch.long)
-            ]
+            # Copy m fixed slots without GPU-CPU sync; -1 tail entries read slot 0
+            # into unused device slots that remain marked -1 in req_device_buffer_tokens.
+            safe_toks = torch.where(buf_toks >= 0, buf_toks, 0).to(torch.long)
+            host_indices = coordinator.req_to_host_pool[req_pool_idx, safe_toks]
             device_locs = coordinator.req_device_buffer_token_locs[
-                pool_layer, req_pool_idx, :n
+                pool_layer, req_pool_idx, :m
             ].to(torch.int64)
 
             mem_layer_id = (
@@ -254,21 +264,16 @@ class HiSparsePrefillWarmup:
                 io_backend="kernel",
             )
 
-            coordinator.req_device_buffer_tokens[pool_layer, req_pool_idx, :n] = (
-                warm_tokens
+            coordinator.req_device_buffer_tokens[pool_layer, req_pool_idx, :m] = (
+                buf_toks
             )
-            if n < buf_size:
+            if m < buf_size:
                 coordinator.req_device_buffer_tokens[
-                    pool_layer, req_pool_idx, n:buf_size
+                    pool_layer, req_pool_idx, m:buf_size
                 ] = -1
-            # hisparse.cuh evicts from index 0 upward: empty slots first, then
-            # warm slots from coldest (n - 1) to hottest (0).
-            lru_order = torch.cat(
-                (
-                    torch.arange(n, buf_size, dtype=lru_dtype, device=lru_dev),
-                    torch.arange(n - 1, -1, -1, dtype=lru_dtype, device=lru_dev),
-                )
-            )
+            # hisparse.cuh evicts from index 0 upward: empty slots [num_placed..buf-1]
+            # come first, followed by warm slots [0..num_placed-1] coldest to hottest.
+            lru_order = ((buf_arange + num_placed) % buf_size).to(lru_dtype)
             coordinator.lru_slots[pool_layer, req_pool_idx, :].copy_(lru_order)
             warmed_any = True
 

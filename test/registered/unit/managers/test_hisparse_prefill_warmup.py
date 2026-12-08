@@ -497,24 +497,56 @@ class TestHiSparsePrefillWarmupCUDA(CustomTestCase):
             running = KeyedReqList(ListKind.DECODING)
             self.assertEqual(len(coord.move_ready_reqs(running)), 1)
 
+            # With n < buf_size, CLOCK cursor must start at the first empty slot n,
+            # and placed warm tokens sit coldest-first in [0..n-1].
+            buf0_before = coord.req_device_buffer_tokens[0, req_idx, :buf_size]
+            n_placed_l0 = int((buf0_before >= 0).sum().item())
+            self.assertGreater(n_placed_l0, 512)
+            self.assertLess(n_placed_l0, buf_size)
+            self.assertEqual(
+                int(coord.spec_swap._cache_policy[0, 0, req_idx].item()),
+                n_placed_l0,
+            )
+            # Hottest warm tokens sit at the tail of [0..n_placed_l0-1].
+            hottest_unselected = buf0_before[n_placed_l0 - 512 : n_placed_l0].clone()
+            colder_warm = buf0_before[:512].clone()
+
             coord.num_real_reqs.fill_(1)
             req_ids = torch.tensor([req_idx], dtype=torch.int64, device=DEVICE)
             seq_lens = torch.tensor(
                 [prompt_len, prompt_len + 1], dtype=torch.int32, device=DEVICE
             )
-            for lid, sal in ((0, salient_l0), (1, salient_l1)):
-                step1_toks = torch.cat(
-                    [sal[10:], torch.arange(50, 60, dtype=torch.int32, device=DEVICE)]
+            # Layer 0 step 1 hits the colder 512 warm tokens and misses 512 new tokens:
+            # misses must consume empty slots [n..n+511], leaving hottest_unselected intact.
+            new_misses = torch.arange(100, 612, dtype=torch.int32, device=DEVICE)
+            mixed_l0 = torch.cat([colder_warm, new_misses])
+            topk_l0 = torch.stack([mixed_l0, mixed_l0], dim=0).unsqueeze(0)
+            dev_locs_l0 = coord.swap_in_selected_pages(req_ids, seq_lens, topk_l0, 0)
+            torch.cuda.synchronize()
+            got_l0 = kv_pool.kv_buffer[0][dev_locs_l0[0, 0].long()].squeeze(1)
+            self.assertTrue(torch.equal(got_l0, gt_kv[0][mixed_l0.long()]))
+            buf0_after = set(
+                coord.req_device_buffer_tokens[0, req_idx, :buf_size].tolist()
+            )
+            for tok in hottest_unselected.tolist():
+                self.assertIn(tok, buf0_after)
+
+            # Layer 1 verifies full multi-step spec verify parity.
+            step1_l1 = torch.cat(
+                [
+                    salient_l1[10:],
+                    torch.arange(50, 60, dtype=torch.int32, device=DEVICE),
+                ]
+            )
+            topk_l1 = torch.stack([salient_l1, step1_l1], dim=0).unsqueeze(0)
+            dev_locs_l1 = coord.swap_in_selected_pages(req_ids, seq_lens, topk_l1, 1)
+            torch.cuda.synchronize()
+            for s_idx, expected_toks in ((0, salient_l1), (1, step1_l1)):
+                got = kv_pool.kv_buffer[1][dev_locs_l1[0, s_idx].long()].squeeze(1)
+                self.assertTrue(
+                    torch.equal(got, gt_kv[1][expected_toks.long()]),
+                    f"SpecSwap KV mismatch on layer 1 step {s_idx}",
                 )
-                topk_3d = torch.stack([sal, step1_toks], dim=0).unsqueeze(0)
-                dev_locs = coord.swap_in_selected_pages(req_ids, seq_lens, topk_3d, lid)
-                torch.cuda.synchronize()
-                for s_idx, expected_toks in ((0, sal), (1, step1_toks)):
-                    got = kv_pool.kv_buffer[lid][dev_locs[0, s_idx].long()].squeeze(1)
-                    self.assertTrue(
-                        torch.equal(got, gt_kv[lid][expected_toks.long()]),
-                        f"SpecSwap KV mismatch on layer {lid} step {s_idx}",
-                    )
 
             coord.release_request(req)
             torch.cuda.synchronize()

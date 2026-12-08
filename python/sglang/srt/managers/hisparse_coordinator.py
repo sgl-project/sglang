@@ -315,18 +315,34 @@ class HiSparseSpecSwapManager:
             self._cache_index[:, req_pool_idx].fill_(-1)
 
     def seed_layer_cache(
-        self, req_pool_idx: int, layer_id: int, warm_tokens: torch.Tensor
-    ) -> torch.Tensor:
-        """Seed one layer's 2-bank SpecSwap hash index on device (mirrors hisparse_spec.cuh)."""
-        if not self.enabled or warm_tokens.numel() == 0:
-            return warm_tokens
+        self,
+        req_pool_idx: int,
+        layer_id: int,
+        warm_tokens: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Seed one layer's 2-bank SpecSwap hash index on device (mirrors hisparse_spec.cuh).
+
+        Returns ``(placed_buf_tokens, num_placed)`` with placed tokens ordered
+        coldest-first in ``[0..num_placed-1]`` and ``-1`` padding after, without
+        CPU-GPU synchronization.
+        """
+        m = warm_tokens.numel()
+        dev = self._cache_index.device
+        buf_size = self._coordinator.device_buffer_size
+        if not self.enabled or m == 0:
+            zero = torch.zeros((), dtype=torch.int64, device=dev)
+            return torch.full((m,), -1, dtype=torch.int32, device=dev), zero
+
         hash_size = self._cache_index.shape[-1]
         mask = hash_size - 1
         u32 = 0xFFFFFFFF
-        dev = self._cache_index.device
-        toks = warm_tokens.to(device=dev, dtype=torch.int64) & u32
-        n = toks.numel()
-        pos = torch.arange(n, dtype=torch.int64, device=dev)
+        valid = valid_mask.to(device=dev, dtype=torch.bool)
+        toks_i32 = warm_tokens.to(device=dev, dtype=torch.int32)
+        toks = toks_i32.to(torch.int64) & u32
+        pos = torch.arange(m, dtype=torch.int64, device=dev)
+        # Invalid entries carry sentinel pos=m so they never win amin reduction.
+        cand_pos = torch.where(valid, pos, m)
 
         # Primary: Knuth multiplicative hash; secondary: Murmur3 32-bit finalizer.
         h0 = (toks * self.HASH_MULTIPLIER) & mask
@@ -336,27 +352,40 @@ class HiSparseSpecSwapManager:
         h1 = (h1 * 0x846CA68B) & u32
         h1 = (h1 ^ (h1 >> 16)) & mask
 
-        # Bank 0 takes the earliest token per h0 bucket; bank 1 takes the earliest remaining per h1.
-        b0_first = torch.full((hash_size,), n, dtype=torch.int64, device=dev)
-        b0_first.scatter_reduce_(0, h0, pos, reduce="amin", include_self=True)
-        in_b0 = b0_first[h0] == pos
+        # Bank 0 takes the hottest (earliest) valid token per h0 bucket; bank 1 takes
+        # the hottest remaining valid token per h1 bucket.
+        b0_first = torch.full((hash_size,), m, dtype=torch.int64, device=dev)
+        b0_first.scatter_reduce_(0, h0, cand_pos, reduce="amin", include_self=True)
+        in_b0 = valid & (b0_first[h0] == pos)
 
-        b1_cand = torch.where(in_b0, n, pos)
-        b1_first = torch.full((hash_size,), n, dtype=torch.int64, device=dev)
+        b1_cand = torch.where(valid & (~in_b0), pos, m)
+        b1_first = torch.full((hash_size,), m, dtype=torch.int64, device=dev)
         b1_first.scatter_reduce_(0, h1, b1_cand, reduce="amin", include_self=True)
-        in_b1 = (~in_b0) & (b1_first[h1] == pos)
+        in_b1 = valid & (~in_b0) & (b1_first[h1] == pos)
 
         placed_mask = in_b0 | in_b1
-        slots = torch.cumsum(placed_mask.to(torch.int64), dim=0) - 1
-        entries_pad = torch.empty((n + 1,), dtype=torch.int64, device=dev)
-        entries_pad[:n] = (slots << 32) | toks
-        entries_pad[n] = -1
+        num_placed = placed_mask.to(torch.int64).sum()
+        # Reverse slot order so slot 0 is coldest and slot num_placed-1 is hottest;
+        # CLOCK cursor starts at num_placed (first empty slot) so misses fill empty
+        # slots first, then evict coldest warm tokens before hottest.
+        fwd = torch.cumsum(placed_mask.to(torch.int64), dim=0) - 1
+        rev_slots = num_placed - 1 - fwd
+
+        entries_pad = torch.empty((m + 1,), dtype=torch.int64, device=dev)
+        entries_pad[:m] = (rev_slots << 32) | toks
+        entries_pad[m] = -1
 
         self._cache_index[layer_id, req_pool_idx, 0].copy_(entries_pad[b0_first])
         self._cache_index[layer_id, req_pool_idx, 1].copy_(entries_pad[b1_first])
-        self._cache_policy[layer_id, 0, req_pool_idx] = 0
+        self._cache_policy[layer_id, 0, req_pool_idx] = (num_placed % buf_size).to(
+            torch.int32
+        )
         self._cache_policy[layer_id, req_pool_idx + 1].zero_()
-        return warm_tokens.to(device=dev, dtype=torch.int32)[placed_mask]
+
+        dst_idx = torch.where(placed_mask, rev_slots, m)
+        placed_pad = torch.full((m + 1,), -1, dtype=torch.int32, device=dev)
+        placed_pad.scatter_(0, dst_idx, toks_i32)
+        return placed_pad[:m], num_placed
 
     def reset(self, req_pool_idx: int) -> None:
         if not self.enabled:
