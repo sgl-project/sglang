@@ -2758,6 +2758,12 @@ class Envs:
     # Fused JIT store (minimax_store_kv_index) of main+index K/V instead of separate
     # set_*_buffer copies; falls back when main/index dtypes differ or non-CUDA.
     SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE = EnvBool(True)
+    # MiniMax-M3.1 TP decode at 1-32 rows: the attention output's all-reduce + residual add + post-attention
+    # RMSNorm on FlashInfer's one-shot Lamport kernel, "trtllm" or "mnnvl" (its own workspace; the push-plane
+    # kernel keeps every batch this declines). Empty (default) leaves the push-plane kernel alone.
+    SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR = EnvStr("")
+    # Debug: also run the push-plane kernel on eager low-batch calls and log the difference.
+    SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR_COMPARE = EnvBool(False)
     # MiniMax-M3 MXFP8 MoE experimental fusion toggles (default off; A/B only).
     SGLANG_MINIMAX_M3_FUSED_SWIGLU_MXFP8 = EnvBool(False)
     SGLANG_MINIMAX_M3_FUSED_MOE_COMBINE = EnvBool(False)
