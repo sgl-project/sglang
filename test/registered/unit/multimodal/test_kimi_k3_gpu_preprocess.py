@@ -1,6 +1,7 @@
 """Kimi checkpoint-exact preprocessing: the parts that are checkable on the CPU."""
 
 import sys
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
     composite_transparent_bg,
     to_chw_uint8,
 )
+from sglang.srt.multimodal.processors import kimi_k3
 from sglang.srt.multimodal.processors.kimi_k3 import _host_preprocess_frames
 from sglang.srt.multimodal.processors.kimi_k25 import (
     navit_resize_config,
@@ -138,7 +140,7 @@ def test_staged_pixels_resize_like_the_checkpoint(mode):
     assert np.array_equal(resized, _checkpoint_resize(image, size))
 
 
-@pytest.mark.parametrize("patch_limit", [16, 16384])
+@pytest.mark.parametrize("patch_limit", [1, 16, 16384])
 def test_video_frames_match_checkpoint_image_preprocessing(patch_limit):
     """Each video frame goes through the checkpoint's image path, resized or not."""
     rng = np.random.default_rng(patch_limit)
@@ -165,6 +167,41 @@ def test_video_frames_match_checkpoint_image_preprocessing(patch_limit):
         frames, config, lut=normalization_lut(mean, std), patch_size=14
     )
     assert np.array_equal(ours.numpy(), np.concatenate(expected))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_video_lut_gather_preserves_small_and_tail_chunks(dtype):
+    """Small gathers keep the original path; a large gather has a non-whole tail."""
+    rng = np.random.default_rng(23)
+    frames = rng.integers(0, 256, (4, 56, 56, 3), dtype=np.uint8)
+    config = {
+        "new_height": 56,
+        "new_width": 56,
+        "pad_height": 14,
+        "pad_width": 14,
+    }
+    mean, std = (
+        (0.48145466, 0.4578275, 0.40821073),
+        (0.26862954, 0.26130258, 0.27577711),
+    )
+    expected = []
+    for frame in frames:
+        pixels = np.pad(frame, ((0, 14), (0, 14), (0, 0)))
+        x = _checkpoint_normalize(pixels, mean, std)
+        patches = x.reshape(5, 14, 5, 14, 3).transpose(0, 2, 4, 1, 3)
+        expected.append(patches.reshape(-1, 3, 14, 14))
+    expected = torch.from_numpy(np.concatenate(expected)).to(dtype)
+    lut = normalization_lut(mean, std).to(dtype)
+
+    # 100 patch rows: the original path, then six chunks with a 15-row tail.
+    with patch.object(kimi_k3, "_LUT_GATHER_ROWS_PER_CHUNK", 100):
+        small = _host_preprocess_frames(frames, config, lut=lut, patch_size=14)
+    with patch.object(kimi_k3, "_LUT_GATHER_ROWS_PER_CHUNK", 17):
+        large = _host_preprocess_frames(frames, config, lut=lut, patch_size=14)
+
+    assert small.dtype == large.dtype == dtype
+    assert torch.equal(small, expected)
+    assert torch.equal(large, expected)
 
 
 if __name__ == "__main__":
