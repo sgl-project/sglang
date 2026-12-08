@@ -85,6 +85,8 @@ try:
 except RuntimeError as exc:
     assert "transfer_kv_all_layer_kv_split" in str(exc), exc
     assert "sgl_kernel_npu" in str(exc), exc
+    assert "SoC" in str(exc), exc
+    assert "torch_npu" in str(exc), exc
 else:
     raise AssertionError("the stub did not raise")
 """

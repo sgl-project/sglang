@@ -47,7 +47,12 @@ def optional_npu_ops(
 
 
 def _missing_op(feature, target):
-    return RuntimeError(f"{feature} requires {_PACKAGE} on Ascend (missing {target})")
+    return RuntimeError(
+        f"{feature} requires {_PACKAGE} on Ascend (missing {target}). "
+        "Check that sgl-kernel-npu is installed and that its wheel matches this "
+        "device's SoC, CANN, and torch_npu versions. If no matching wheel is "
+        "available for this device, this feature is unavailable on this device."
+    )
 
 
 class _MissingModule:
