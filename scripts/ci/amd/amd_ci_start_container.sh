@@ -240,9 +240,9 @@ if [[ -n "${CUSTOM_IMAGE}" ]]; then
   else
     retry_with_backoff 6 docker pull "${IMAGE}"
   fi
-elif [[ -n "${AMD_CI_PR_IMAGE:-}" && "${ROCM_VERSION}" == "rocm10" ]]; then
+elif [[ -n "${AMD_CI_PR_IMAGE:-}" ]]; then
   # PR Test (AMD) built this from the PR's docker/rocm.Dockerfile (build-pr-image).
-  IMAGE="${AMD_CI_PR_IMAGE}-${GPU_ARCH}"
+  IMAGE="${AMD_CI_PR_IMAGE}-${ROCM_VERSION}-${GPU_ARCH}"
   echo "Using the image built from this PR's Dockerfile: ${IMAGE}"
   retry_with_backoff 6 docker pull "${IMAGE}"
 elif [[ -n "${BUILD_FROM_DOCKERFILE}" ]]; then

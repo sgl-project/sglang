@@ -165,8 +165,9 @@ jobs:
     uses: ./.github/workflows/pr-gate.yml
     secrets: inherit
 
-  # A PR that changes docker/rocm.Dockerfile is tested on rocm10 images built
-  # from that Dockerfile: the nightly image predates the change, so testing on
+  # A PR that changes docker/rocm.Dockerfile is tested on images built from that
+  # Dockerfile, for the ROCm versions the run tests (pull_request: rocm10; a
+  # dispatch can pick rocm724, rocm720, or all): the nightly image predates the change, so testing on
   # it would pass while the next nightly image breaks. The tag hashes the
   # Dockerfile and the context file it copies into AITER, so pushes that leave
   # both alone reuse the images. They go to a test repo, not the release repo
@@ -181,7 +182,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.detect.outputs.image }}
-      build: ${{ steps.detect.outputs.build }}
+      # JSON list of the images to build: the build-pr-image matrix.
+      builds: ${{ steps.detect.outputs.builds }}
     steps:
       - name: Detect a Dockerfile change
         id: detect
@@ -201,9 +203,8 @@ jobs:
           base=${BASE:-$(api "repos/${GITHUB_REPOSITORY}/compare/main...${REF}" --jq .merge_base_commit.sha)}
           pr_blob=$(blob docker/rocm.Dockerfile "$REF")
           base_blob=$(blob docker/rocm.Dockerfile "$base")
-          if [[ "$pr_blob" == "$base_blob" || -n "$CUSTOM_IMAGE" ]] \
-             || [[ "$ROCM_VERSION" != "rocm10" && "$ROCM_VERSION" != "all" ]]; then
-            echo "Testing on the nightly image (Dockerfile unchanged, custom image, or not rocm10)."
+          if [[ "$pr_blob" == "$base_blob" || -n "$CUSTOM_IMAGE" ]]; then
+            echo "Testing on the nightly image (Dockerfile unchanged or custom image)."
             exit 0
           fi
           if [[ "$FORK_PR" == "true" ]]; then
@@ -211,35 +212,44 @@ jobs:
             exit 1
           fi
           key=$(echo "${pr_blob} $(blob "$CO_FILE" "$REF")" | sha256sum | cut -c1-12)
-          image="bingxche/sgl-test:rocm-dockerfile-${key}-rocm10"
+          image="bingxche/sgl-test:rocm-dockerfile-${key}"
           echo "image=${image}" >> "$GITHUB_OUTPUT"
-          if docker manifest inspect "${image}-mi30x" >/dev/null 2>&1 \
-             && docker manifest inspect "${image}-mi35x" >/dev/null 2>&1; then
-            echo "Reusing ${image}-{mi30x,mi35x}"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
+          [[ "$ROCM_VERSION" == "all" ]] && versions="rocm10 rocm724 rocm720" || versions="$ROCM_VERSION"
+          builds=()
+          for rocm in $versions; do
+            for arch in mi30x mi35x; do
+              if docker manifest inspect "${image}-${rocm}-${arch}" >/dev/null 2>&1; then
+                echo "Reusing ${image}-${rocm}-${arch}"
+                continue
+              fi
+              # GPU_ARCH and BUILD_UTLX as in the nightly release-docker-amd-*.yml builds.
+              gfx=$([[ "$arch" == "mi30x" ]] && echo gfx942 || echo gfx950)
+              suffix=$([[ "$rocm" == "rocm10" ]] && echo rocm1000 || echo "$rocm")
+              utlx=$([[ "$gfx-$suffix" == "gfx950-rocm1000" ]] && echo 1 || echo 0)
+              builds+=("{\"gpu_arch\":\"${gfx}-${suffix}\",\"tag\":\"${rocm}-${arch}\",\"build_utlx\":${utlx}}")
+            done
+          done
+          echo "builds=[$(IFS=,; echo "${builds[*]}")]" >> "$GITHUB_OUTPUT"
 
   build-pr-image:
     needs: [check-dockerfile-change]
-    if: always() && !cancelled() && needs.check-dockerfile-change.outputs.build == 'true'
+    if: |
+      always() && !cancelled()
+      && needs.check-dockerfile-change.outputs.builds != '' && needs.check-dockerfile-change.outputs.builds != '[]'
     runs-on: amd-docker-scale
     timeout-minutes: 300
     strategy:
       matrix:
-        include:
-          # BUILD_UTLX as in release-docker-amd-rocm10.yml.
-          - { gpu_arch: gfx942-rocm1000, arch: mi30x, build_utlx: 0 }
-          - { gpu_arch: gfx950-rocm1000, arch: mi35x, build_utlx: 1 }
+        include: ${{ fromJson(needs.check-dockerfile-change.outputs.builds) }}
     env:
-      IMAGE: ${{ needs.check-dockerfile-change.outputs.image }}-${{ matrix.arch }}
+      IMAGE: ${{ needs.check-dockerfile-change.outputs.image }}-${{ matrix.tag }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
 
-      # Same build args as the nightly rocm10 image, but from the checkout
+      # Same build args as the nightly images, but from the checkout
       # (BRANCH_TYPE=local). Logging in only after the build keeps the
       # credentials out of the PR's build steps.
       - name: Build the image from this PR's Dockerfile
