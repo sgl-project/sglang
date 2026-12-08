@@ -6,6 +6,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.layers.quantization.marlin_utils import (
+    MARLIN_SUPPORTED_GROUP_SIZES,
     USE_FP32_REDUCE_DEFAULT,
     marlin_make_workspace,
     marlin_permute_scales,
@@ -27,6 +28,21 @@ logger = logging.getLogger(__name__)
 
 # Compensate for the destination exponent bias minus the E4M3 bias (7).
 _FP8_SCALE_COMPENSATION = {torch.float16: 2.0**8, torch.bfloat16: 2.0**120}
+
+# Marlin repack tiles N by 64 columns; GEMM thread configs pair (thread_k, thread_n)
+# as (128, 64), (64, 128), (128, 128), and (64, 256).
+_MARLIN_TILE_N = 64
+_MARLIN_GEMM_THREAD_K = 64
+_MARLIN_GEMM_THREAD_N = 128
+
+
+def _pad_marlin_n(t: torch.Tensor, size_n: int) -> torch.Tensor:
+    if t.shape[-1] == size_n:
+        return t
+    pad = torch.zeros(
+        (*t.shape[:-1], size_n - t.shape[-1]), dtype=t.dtype, device=t.device
+    )
+    return torch.cat((t, pad), dim=-1)
 
 
 def fp8_fused_exponent_bias_into_scales(
@@ -68,9 +84,14 @@ def apply_fp8_marlin_linear(
 
     reshaped_x = input.reshape(-1, input.shape[-1])
     out_shape = input.shape[:-1] + (size_n,)
+    size_n_padded = weight_scale.shape[-1]
 
     use_atomic_add = should_use_atomic_add_reduce(
-        m=reshaped_x.size(0), n=size_n, k=size_k, device=input.device, dtype=input.dtype
+        m=reshaped_x.size(0),
+        n=size_n_padded,
+        k=size_k,
+        device=input.device,
+        dtype=input.dtype,
     )
 
     output = gptq_marlin_gemm(
@@ -85,11 +106,14 @@ def apply_fp8_marlin_linear(
         workspace=workspace,
         b_q_type=scalar_types.float8_e4m3fn,
         size_m=reshaped_x.size(0),
-        size_n=size_n,
+        size_n=size_n_padded,
         size_k=size_k,
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=use_fp32_reduce,
     )
+
+    if size_n_padded != size_n:
+        output = output[:, :size_n].contiguous()
 
     if bias is not None:
         output.add_(bias)
@@ -110,11 +134,32 @@ def prepare_fp8_layer_for_marlin(
     part_size_n = layer.output_size_per_partition
     part_size_k = layer.input_size_per_partition
     weight_block_size = getattr(layer, "weight_block_size", None)
+    group_size = -1 if weight_block_size is None else weight_block_size[1]
 
     if size_k_first:
         assert layer.weight.shape == (part_size_k, part_size_n)
     else:
         assert layer.weight.shape == (part_size_n, part_size_k)
+
+    if part_size_k % _MARLIN_GEMM_THREAD_K != 0:
+        raise ValueError(
+            f"FP8 Marlin requires input_size_per_partition (K) to be divisible "
+            f"by {_MARLIN_GEMM_THREAD_K}, got K={part_size_k}, N={part_size_n}."
+        )
+    if group_size != -1 and (
+        group_size not in MARLIN_SUPPORTED_GROUP_SIZES or part_size_k % group_size != 0
+    ):
+        raise ValueError(
+            f"FP8 Marlin requires group_size in {MARLIN_SUPPORTED_GROUP_SIZES} "
+            f"dividing K={part_size_k}, got group_size={group_size}."
+        )
+
+    n_align = (
+        _MARLIN_TILE_N
+        if part_size_k % _MARLIN_GEMM_THREAD_N == 0
+        else _MARLIN_GEMM_THREAD_N
+    )
+    size_n_padded = -(-part_size_n // n_align) * n_align
 
     device = layer.weight.device
 
@@ -127,12 +172,13 @@ def prepare_fp8_layer_for_marlin(
     qweight = pack_fp8_to_int32(layer.weight, size_k_first)
     if not size_k_first:
         qweight = qweight.T.contiguous()
+    qweight = _pad_marlin_n(qweight, size_n_padded).contiguous()
 
     marlin_qweight = gptq_marlin_repack(
         b_q_weight=qweight,
         perm=perm,
         size_k=part_size_k,
-        size_n=part_size_n,
+        size_n=size_n_padded,
         num_bits=8,
     )
     layer.weight = torch.nn.Parameter(marlin_qweight, requires_grad=False)
@@ -144,8 +190,6 @@ def prepare_fp8_layer_for_marlin(
     elif "weight_scale_inv" in dir(layer):
         scales = layer.weight_scale_inv.to(layer.orig_dtype)
         del layer.weight_scale_inv
-
-    group_size = -1 if weight_block_size is None else weight_block_size[1]
 
     # marlin kernel only support channel-wise and group-wise quantization
     # we need to convert the scales
@@ -177,8 +221,9 @@ def prepare_fp8_layer_for_marlin(
         # size_n may not divisible by block_size[0]
         scales = scales[:, :part_size_n]
 
+    scales = _pad_marlin_n(scales, size_n_padded)
     marlin_scales = marlin_permute_scales(
-        s=scales, size_k=part_size_k, size_n=part_size_n, group_size=group_size
+        s=scales, size_k=part_size_k, size_n=size_n_padded, group_size=group_size
     )
     marlin_scales = fp8_fused_exponent_bias_into_scales(marlin_scales)
     layer.weight_scale = torch.nn.Parameter(marlin_scales, requires_grad=False)
