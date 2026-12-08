@@ -3591,34 +3591,41 @@ def in_the_same_node_as(pg: ProcessGroup, source_rank: int = 0) -> List[bool]:
     shm = None
 
     try:
-        with contextlib.suppress(OSError):
-            if rank == source_rank:
-                # create a shared memory segment
+        if rank == source_rank:
+            # Create the shared memory segment before broadcasting; on failure
+            # broadcast None so peer ranks never hang waiting in broadcast.
+            name = None
+            try:
                 shm = shared_memory.SharedMemory(
                     create=True, size=128, name=make_shm_name("nodecheck")
                 )
                 shm.buf[: len(magic_message)] = magic_message
-                torch.distributed.broadcast_object_list(
-                    [shm.name], src=ranks[source_rank], group=pg
-                )
+                name = shm.name
+            except Exception as e:
+                logger.error("Error ignored in is_in_the_same_node: %s", e)
+            torch.distributed.broadcast_object_list(
+                [name], src=ranks[source_rank], group=pg
+            )
+            if name is not None:
                 is_in_the_same_node[rank] = 1
-            else:
-                # try to open the shared memory segment
-                recv = [None]
-                torch.distributed.broadcast_object_list(
-                    recv, src=ranks[source_rank], group=pg
-                )
-                name = recv[0]
-                # fix to https://stackoverflow.com/q/62748654/9191338
-                # Python incorrectly tracks shared memory even if it is not
-                # created by the process. The following patch is a workaround.
-                with patch(
-                    "multiprocessing.resource_tracker.register",
-                    lambda *args, **kwargs: None,
-                ):
-                    shm = shared_memory.SharedMemory(name=name)
-                if shm.buf[: len(magic_message)] == magic_message:
-                    is_in_the_same_node[rank] = 1
+        else:
+            recv = [None]
+            torch.distributed.broadcast_object_list(
+                recv, src=ranks[source_rank], group=pg
+            )
+            name = recv[0]
+            if name is not None:
+                with contextlib.suppress(OSError):
+                    # fix to https://stackoverflow.com/q/62748654/9191338
+                    # Python incorrectly tracks shared memory even if it is not
+                    # created by the process. The following patch is a workaround.
+                    with patch(
+                        "multiprocessing.resource_tracker.register",
+                        lambda *args, **kwargs: None,
+                    ):
+                        shm = shared_memory.SharedMemory(name=name)
+                    if shm.buf[: len(magic_message)] == magic_message:
+                        is_in_the_same_node[rank] = 1
     except Exception as e:
         logger.error("Error ignored in is_in_the_same_node: %s", e)
     finally:
