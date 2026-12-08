@@ -5,7 +5,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_mps_ci
 
-register_mps_ci(est_time=10, suite="stage-a-unit-test-mps")
+register_mps_ci(est_time=10, suite="extra-unit-test-mps")
 
 pytestmark = pytest.mark.skipif(
     not torch.backends.mps.is_available(), reason="requires Apple MPS"
