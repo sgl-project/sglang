@@ -547,6 +547,20 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
 
+    def prev_embedding_weight(self) -> Optional[torch.Tensor]:
+        if type(self).get_prev_embeddings is not DSparkV4MarkovHead.get_prev_embeddings:
+            return None
+        w1 = self.markov_w1
+        if (
+            getattr(w1, "tp_size", 0) == 1
+            and getattr(w1, "quant_config", None) is None
+            and getattr(w1, "output_dtype", None) is None
+            and getattr(w1, "num_embeddings", -1) == getattr(w1, "org_vocab_size", -2)
+            and isinstance(getattr(w1, "weight", None), torch.Tensor)
+        ):
+            return w1.weight
+        return None
+
     def project_bias(
         self, latent_states: torch.Tensor, *, weight: Optional[torch.Tensor] = None
     ) -> torch.Tensor:

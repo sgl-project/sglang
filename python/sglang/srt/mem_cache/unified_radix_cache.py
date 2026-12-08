@@ -1214,15 +1214,21 @@ class UnifiedRadixCache(BasePrefixCache):
         ):
             self.writing_check(write_back=True)
 
-        # Report full-layer tokens only
-        self.update_eviction_metrics(tracker[BASE_COMPONENT_TYPE], start_time)
+        # Report full-layer tokens in evicted_tokens_total and sliding-window
+        # sub-pool tokens separately in window_evicted_tokens_total.
+        full_evicted = tracker[BASE_COMPONENT_TYPE]
+        window_evicted = {
+            name: tracker.get(ct, 0)
+            for ct, name in self._window_sub_pools_by_slot().items()
+        }
+        self.update_eviction_metrics(full_evicted, start_time)
+        self.update_window_eviction_metrics(
+            window_evicted, start_time, full_recorded=(full_evicted > 0)
+        )
         return EvictResult(
-            num_tokens_evicted=tracker[BASE_COMPONENT_TYPE],
+            num_tokens_evicted=full_evicted,
             mamba_num_evicted=tracker.get(self.slot_id(TREE_STATE), 0),
-            window_num_tokens_evicted={
-                name: tracker.get(ct, 0)
-                for ct, name in self._window_sub_pools_by_slot().items()
-            },
+            window_num_tokens_evicted=window_evicted,
         )
 
     def _free_values(

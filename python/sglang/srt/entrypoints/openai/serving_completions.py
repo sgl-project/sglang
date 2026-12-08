@@ -136,7 +136,9 @@ class OpenAIServingCompletion(OpenAIServingBase):
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
             priority=request.priority,
-            routing_key=self.extract_routing_key(raw_request),
+            routing_key=self.extract_routing_key(
+                raw_request, fallback_key=request.session_id or request.user
+            ),
             custom_labels=custom_labels,
             custom_logit_processor=request.custom_logit_processor,
             images_config=getattr(request, "images_config", None),

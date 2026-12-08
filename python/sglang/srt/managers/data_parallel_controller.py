@@ -20,6 +20,7 @@ import signal
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -234,6 +235,11 @@ class DataParallelController:
         )
 
         self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        self._disable_radix_cache = bool(
+            getattr(server_args, "disable_radix_cache", False)
+        )
+        self._session_affinity: OrderedDict[str, int] = OrderedDict()
+        self._session_affinity_max_entries = 65536
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -939,24 +945,96 @@ class DataParallelController:
         logger.debug(f"Choose worker {slot} for health check")
         sock_send(self.workers[slot], req)
 
+    def _is_slot_routable(self, slot: int) -> bool:
+        return (
+            0 <= slot < len(self.workers)
+            and slot in self._active_workers
+            and slot not in self._draining_slots
+            and self.workers[slot] is not None
+        )
+
+    def _put_session_affinity(self, key: str, slot: int) -> None:
+        if not key:
+            return
+        self._session_affinity[key] = slot
+        self._session_affinity.move_to_end(key)
+        while len(self._session_affinity) > self._session_affinity_max_entries:
+            self._session_affinity.popitem(last=False)
+
+    def _estimate_req_tokens(self, req: Req) -> int:
+        input_ids = getattr(req, "input_ids", None)
+        if input_ids is not None:
+            return len(input_ids)
+        input_embeds = getattr(req, "input_embeds", None)
+        if input_embeds is not None:
+            return len(input_embeds)
+        return 0
+
+    def maybe_session_affinity_routing(self, req: Req) -> bool:
+        if self._disable_radix_cache:
+            return False
+        routing_key = getattr(req, "routing_key", None)
+        if not routing_key or not isinstance(routing_key, str):
+            return False
+        session_key, _, parent_key = routing_key.partition("\x1f")
+        target_slot: int | None = None
+        if session_key:
+            slot = self._session_affinity.get(session_key)
+            if slot is not None:
+                if self._is_slot_routable(slot):
+                    self._session_affinity.move_to_end(session_key)
+                    target_slot = slot
+                else:
+                    self._session_affinity.pop(session_key, None)
+        if target_slot is None and parent_key:
+            pslot = self._session_affinity.get(parent_key)
+            if pslot is not None:
+                if self._is_slot_routable(pslot):
+                    self._session_affinity.move_to_end(parent_key)
+                    if session_key:
+                        self._put_session_affinity(session_key, pslot)
+                    target_slot = pslot
+                else:
+                    self._session_affinity.pop(parent_key, None)
+        if target_slot is None:
+            return False
+        if session_key and parent_key:
+            req.routing_key = session_key
+        if self.refresh_load_budget_on_dispatch:
+            self.dp_budget.total_requests[target_slot] += 1
+            self.dp_budget.total_tokens[target_slot] += self._estimate_req_tokens(req)
+        sock_send(self.workers[target_slot], req)
+        return True
+
+    def _record_session_affinity(self, req: Req, slot: int) -> None:
+        if self._disable_radix_cache:
+            return
+        routing_key = getattr(req, "routing_key", None)
+        if not routing_key or not isinstance(routing_key, str):
+            return
+        session_key, _, parent_key = routing_key.partition("\x1f")
+        if session_key:
+            self._put_session_affinity(session_key, slot)
+            if parent_key:
+                req.routing_key = session_key
+        if parent_key and parent_key not in self._session_affinity:
+            self._put_session_affinity(parent_key, slot)
+
     def maybe_external_dp_rank_routing(self, req: Req):
         if req.routed_dp_rank is not None:
             rank = req.routed_dp_rank
-            if (
-                rank < 0
-                or rank >= len(self.workers)
-                or rank not in self._active_workers
-                or rank in self._draining_slots
-                or self.workers[rank] is None
-            ):
+            if not self._is_slot_routable(rank):
                 raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
+            self._record_session_affinity(req, rank)
             sock_send(self.workers[rank], req)
             return True
         return False
 
     def round_robin_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
+            return
+        if self.maybe_session_affinity_routing(req):
             return
 
         active = self._routable_workers()
@@ -967,6 +1045,7 @@ class DataParallelController:
 
         slot = active[self.round_robin_counter % len(active)]
         self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
+        self._record_session_affinity(req, slot)
         logger.debug(f"Choose worker {slot}")
         sock_send(self.workers[slot], req)
 
@@ -980,25 +1059,32 @@ class DataParallelController:
             self.round_robin_scheduler(req)
             return
         target_rank = req.bootstrap_room % len(self.workers)
-        sock_send(self.workers[self._redirect_if_draining(target_rank)], req)
+        chosen = self._redirect_if_draining(target_rank)
+        self._record_session_affinity(req, chosen)
+        sock_send(self.workers[chosen], req)
 
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
+        if self.maybe_session_affinity_routing(req):
+            return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
-        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+        chosen = self._redirect_if_draining(target_worker)
+        self._record_session_affinity(req, chosen)
+        sock_send(self.workers[chosen], req)
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
-        # input_embeds requests carry input_ids=None.
-        estimated_tokens = (
-            len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
-        )
+        if self.maybe_session_affinity_routing(req):
+            return
+        estimated_tokens = self._estimate_req_tokens(req)
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
-        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+        chosen = self._redirect_if_draining(target_worker)
+        self._record_session_affinity(req, chosen)
+        sock_send(self.workers[chosen], req)
 
     def _redirect_if_draining(self, slot: int) -> int:
         """Move a pick from the full worker set off a draining slot, round-robin."""

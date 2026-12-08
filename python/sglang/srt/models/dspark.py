@@ -10,6 +10,12 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
+from sglang.kernels.ops.speculative.dspark.confidence_head import (
+    can_use_fused_dspark_confidence_head,
+    can_use_fused_dspark_confidence_predict,
+    fused_dspark_confidence_head,
+    fused_dspark_confidence_predict,
+)
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -211,6 +217,12 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
         token's embedding, for the fused greedy kernel; otherwise None."""
         return None
 
+    def prev_embedding_weight(self) -> Optional[torch.Tensor]:
+        """The unsharded embedding weight when ``get_prev_embeddings`` is a
+        plain table lookup ``markov_w1(token_ids)``, for the fused confidence
+        head kernel; otherwise None."""
+        return None
+
     def step_fold(self, prev_tokens, *, hidden_states, state):
         """(latents, (weight, bias), next state) when the step bias is
         torch.addmm(bias, latents, weight.T) over the rank's vocab shard, for the
@@ -317,6 +329,13 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         if self._w2_rows is not None or not self._bias_is_w2_gemv():
             return None
         return self.markov_w2.weight
+
+    def prev_embedding_weight(self) -> Optional[torch.Tensor]:
+        if type(self).get_prev_embeddings is not VanillaMarkov.get_prev_embeddings:
+            return None
+        if isinstance(self.markov_w1, nn.Embedding):
+            return self.markov_w1.weight
+        return None
 
     def _bias_is_w2_gemv(self) -> bool:
         # The fused kernel recomputes this class's bias; a subclass that changes
@@ -498,11 +517,25 @@ class DSparkConfidenceHead(nn.Module):
         hidden_states: torch.Tensor,
         markov_embed_stack: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self.with_markov and markov_embed_stack is None:
+            raise ValueError(
+                "DSparkConfidenceHead(with_markov=True) requires markov_embed_stack."
+            )
+        if can_use_fused_dspark_confidence_head(
+            hidden_states,
+            markov_embed_stack,
+            self.proj.weight,
+            self.proj.bias,
+            with_markov=self.with_markov,
+        ):
+            return fused_dspark_confidence_head(
+                hidden_states,
+                markov_embed_stack,
+                self.proj.weight,
+                self.proj.bias,
+                with_markov=self.with_markov,
+            )
         if self.with_markov:
-            if markov_embed_stack is None:
-                raise ValueError(
-                    "DSparkConfidenceHead(with_markov=True) requires markov_embed_stack."
-                )
             features = torch.cat(
                 [hidden_states, markov_embed_stack.to(dtype=hidden_states.dtype)],
                 dim=-1,
@@ -525,6 +558,31 @@ class DSparkConfidenceHead(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """The [bs, gamma] confidence of a drafted block and its raw logit."""
         bs, gamma = draft_tokens.shape
+        markov_w1_weight = (
+            markov_head.prev_embedding_weight() if self.with_markov else None
+        )
+        if can_use_fused_dspark_confidence_predict(
+            features,
+            anchor_tokens=anchor_tokens,
+            draft_tokens=draft_tokens,
+            markov_w1_weight=markov_w1_weight,
+            weight=self.proj.weight,
+            bias=self.proj.bias,
+            sts_temperatures=self.sts_temperatures,
+            with_markov=self.with_markov,
+        ):
+            confidence, confidence_raw = fused_dspark_confidence_predict(
+                features,
+                anchor_tokens=anchor_tokens,
+                draft_tokens=draft_tokens,
+                markov_w1_weight=markov_w1_weight,
+                weight=self.proj.weight,
+                bias=self.proj.bias,
+                sts_temperatures=self.sts_temperatures,
+                with_markov=self.with_markov,
+            )
+            expect(_CONFIDENCE, confidence)
+            return confidence, confidence_raw
         if self.with_markov:
             prev_tokens = torch.cat(
                 [anchor_tokens.view(-1, 1), draft_tokens[:, : gamma - 1]], dim=1
@@ -532,7 +590,9 @@ class DSparkConfidenceHead(nn.Module):
             markov_embed_stack = markov_head.get_prev_embeddings(prev_tokens)
         else:
             markov_embed_stack = None
-        confidence_raw = self(features.view(bs, gamma, -1), markov_embed_stack)
+        confidence_raw = self(
+            features.view(bs, gamma, features.shape[-1]), markov_embed_stack
+        )
         confidence = self.apply_sts(confidence_raw)
         expect(_CONFIDENCE, confidence)
         return confidence, confidence_raw

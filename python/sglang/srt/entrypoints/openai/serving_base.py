@@ -23,6 +23,56 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+SESSION_LINEAGE_SEP = "\x1f"
+
+_SESSION_ROUTING_HEADERS = (
+    ROUTING_KEY_HEADER,
+    "x-sglang-routing-key",
+    "x-dynamo-session-id",
+    "x-session-id",
+    "session-id",
+    "x-conversation-id",
+    "x-override-conversation-id",
+)
+
+_PARENT_SESSION_ROUTING_HEADERS = (
+    "x-dynamo-parent-session-id",
+    "x-parent-session-id",
+)
+
+
+def extract_session_routing_key(
+    headers: Optional[Any], fallback_key: Optional[str] = None
+) -> Optional[str]:
+    """Extract a cache-affinity routing key (and optional parent-session lineage)
+    from HTTP headers or request body metadata."""
+    session_key: Optional[str] = None
+    parent_key: Optional[str] = None
+    if headers is not None:
+        for hdr in _SESSION_ROUTING_HEADERS:
+            val = headers.get(hdr)
+            if val is not None:
+                val_str = str(val).strip()
+                if val_str:
+                    session_key = val_str
+                    break
+        for hdr in _PARENT_SESSION_ROUTING_HEADERS:
+            val = headers.get(hdr)
+            if val is not None:
+                val_str = str(val).strip()
+                if val_str:
+                    parent_key = val_str
+                    break
+    if session_key is None and fallback_key is not None:
+        fb_str = str(fallback_key).strip()
+        if fb_str:
+            session_key = fb_str
+    if session_key is None:
+        return parent_key
+    if parent_key and parent_key != session_key:
+        return f"{session_key}{SESSION_LINEAGE_SEP}{parent_key}"
+    return session_key
+
 
 # Base class for specific endpoint handlers
 class OpenAIServingBase(ABC):
@@ -258,10 +308,11 @@ class OpenAIServingBase(ABC):
             }
         return custom_labels
 
-    def extract_routing_key(self, raw_request):
-        if raw_request is None:
-            return None
-        return raw_request.headers.get(ROUTING_KEY_HEADER)
+    def extract_routing_key(
+        self, raw_request, fallback_key: Optional[str] = None
+    ) -> Optional[str]:
+        headers = raw_request.headers if raw_request is not None else None
+        return extract_session_routing_key(headers, fallback_key=fallback_key)
 
     def extract_routed_dp_rank_from_header(
         self, raw_request: Request, body_routed_dp_rank: Optional[int] = None
