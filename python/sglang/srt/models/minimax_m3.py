@@ -1698,17 +1698,35 @@ class MiniMaxM3Attention(nn.Module):
                         (num_tokens, self.num_idx_heads, self.idx_head_dim),
                         dtype=torch.float8_e4m3fn,
                     )
-                    minimax_qknorm_rope_grouped_fp8(
-                        fused_out,
-                        groups,
-                        self.rotary_emb.cos_sin_cache,
-                        positions,
-                        self.q_norm.variance_epsilon,
-                        fp8_a=fp8_q,
-                        group_a=_QKNORM_GROUP_MAIN_Q,
-                        fp8_b=fp8_idx_q,
-                        group_b=_QKNORM_GROUP_INDEX_Q,
-                    )
+                    # One launch also stores K, V and index-K
+                    # (SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE); else the stock norm.
+                    stored = False
+                    if _is_cuda and envs.SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE.get():
+                        from sglang.srt.models.minimax_common.nvidia import (
+                            qknorm_store,
+                        )
+
+                        stored = qknorm_store.try_run(
+                            self,
+                            fused_out,
+                            groups,
+                            positions,
+                            forward_batch,
+                            fp8_q,
+                            fp8_idx_q,
+                        )
+                    if not stored:
+                        minimax_qknorm_rope_grouped_fp8(
+                            fused_out,
+                            groups,
+                            self.rotary_emb.cos_sin_cache,
+                            positions,
+                            self.q_norm.variance_epsilon,
+                            fp8_a=fp8_q,
+                            group_a=_QKNORM_GROUP_MAIN_Q,
+                            fp8_b=fp8_idx_q,
+                            group_b=_QKNORM_GROUP_INDEX_Q,
+                        )
                 else:
                     from sglang.kernels.ops.attention.minimax_qknorm_rope import (
                         minimax_qknorm_rope_grouped,

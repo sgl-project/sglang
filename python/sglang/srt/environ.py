@@ -2738,6 +2738,14 @@ class Envs:
     # MiniMax-M3 MXFP8 MoE experimental fusion toggles (default off; A/B only).
     SGLANG_MINIMAX_M3_FUSED_SWIGLU_MXFP8 = EnvBool(False)
     SGLANG_MINIMAX_M3_FUSED_MOE_COMBINE = EnvBool(False)
+    # MiniMax-M3 decode at 1-128 rows: the Q / K / index-Q / index-K head norms and
+    # RoPE and the NVFP4 K / V / index-K store in one launch instead of two.
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE = EnvBool(False)
+    # The combined kernel triggers the next launch when it starts, not after its
+    # last store (the next kernel's own PDL wait still covers the cache writes).
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_EARLY_RELEASE = EnvBool(True)
+    # Debug: also run the two stock kernels on eager calls and log the byte agreement.
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_COMPARE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables
