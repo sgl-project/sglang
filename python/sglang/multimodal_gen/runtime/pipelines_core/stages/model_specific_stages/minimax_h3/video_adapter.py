@@ -70,6 +70,7 @@ class MiniMaxH3VideoModelAdapter:
             "output_mode",
             "imgvid_cond_noise_aug_for_inference",
             "audio_cond_noise_aug_for_inference",
+            "pin_reference_audio",
         }
     )
     supported_tasks = frozenset({"t2va", "fl2va", "ref2va"})
@@ -196,6 +197,11 @@ class MiniMaxH3VideoModelAdapter:
         )
         if reference_resize_mode is not None:
             kwargs["reference_resize_mode"] = reference_resize_mode
+        pin_reference_audio = _parse_extra_value(
+            _extra_value(request, "pin_reference_audio")
+        )
+        if pin_reference_audio is not None:
+            kwargs["pin_reference_audio"] = pin_reference_audio
         if quality is not None:
             kwargs["quality"] = quality
         return kwargs

@@ -16,6 +16,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     _build_local_embedding_layout,
     _minimax_h3_update_target_rows_,
     minimax_h3_denoise_loop,
+    minimax_h3_fit_reference_audio_rows,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence import (
     minimax_h3_packed_sequence,
@@ -497,3 +498,49 @@ def test_grouped_outputs_share_prompt_refinement():
 
     assert model.calls == 1
     assert first.static_kwargs["prompt_embeds"] is second.static_kwargs["prompt_embeds"]
+
+
+def test_fit_reference_audio_rows_trims_and_pads_per_channel():
+    left = torch.arange(3.0).repeat_interleave(2).reshape(3, 2)
+    rows = torch.cat([left, left + 10.0])  # channel-major [2 * 3, 2]
+
+    trimmed = minimax_h3_fit_reference_audio_rows(rows, num_frames=2)
+    assert torch.equal(trimmed, torch.cat([left[:2], left[:2] + 10.0]))
+
+    padded = minimax_h3_fit_reference_audio_rows(rows, num_frames=5)
+    padded_left = torch.cat([left, left[-1:].expand(2, -1)])
+    assert torch.equal(padded, torch.cat([padded_left, padded_left + 10.0]))
+
+    with pytest.raises(ValueError, match="channel-major"):
+        minimax_h3_fit_reference_audio_rows(rows[:5], num_frames=2)
+
+
+@pytest.mark.parametrize("renoise", [False, True])
+def test_pinned_audio_rows_replace_generated_audio(renoise):
+    branch = _branch("t2va")
+    n_audio = branch.audio_pos.numel()
+    target_frames = (n_audio - branch.audio_target_start) // 2
+    pinned = torch.randn(2 * (target_frames + 1), 32)
+
+    def model_forward(_model, _kwargs, _step):
+        return (
+            torch.randn(int(branch.update_mask.sum()), 96),
+            torch.randn(n_audio, 32),
+        )
+
+    _, audio = minimax_h3_denoise_loop(
+        model=SimpleNamespace(prepare_adaln_plans=lambda _: None),
+        model_forward=model_forward,
+        positive=branch,
+        initial_video_rows=torch.randn(branch.img_pos.numel(), 96),
+        initial_audio_rows=torch.randn(n_audio, 32),
+        keyframe_cond_rows=None,
+        sigmas_video=[1.0, 0.5, 0.0],
+        sigmas_audio=[1.0, 0.5, 0.0],
+        device=torch.device("cpu"),
+        renoise_generator=torch.Generator().manual_seed(0) if renoise else None,
+        pinned_audio_rows=pinned,
+    )
+
+    expected = minimax_h3_fit_reference_audio_rows(pinned, num_frames=target_frames)
+    assert torch.allclose(audio[branch.audio_target_slice], expected)

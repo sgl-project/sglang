@@ -149,6 +149,25 @@ def _minimax_h3_renoise_target_rows_(
     state.mul_(1.0 - sigma_next).add_(sigma_next * noise)
 
 
+def minimax_h3_fit_reference_audio_rows(
+    rows: torch.Tensor, *, num_frames: int
+) -> torch.Tensor:
+    """Trim or pad channel-major stereo audio rows ``[2 * T, C]`` to ``num_frames``.
+
+    A shorter track is padded by repeating its last frame on each channel.
+    """
+    if int(rows.shape[0]) % 2 != 0 or int(rows.shape[0]) == 0:
+        raise ValueError(
+            f"audio rows must be non-empty channel-major stereo, got {tuple(rows.shape)}"
+        )
+    channels = rows.reshape(2, int(rows.shape[0]) // 2, -1)
+    fitted = channels[:, :num_frames]
+    missing = num_frames - int(fitted.shape[1])
+    if missing > 0:
+        fitted = torch.cat([fitted, channels[:, -1:].expand(-1, missing, -1)], dim=1)
+    return fitted.reshape(2 * num_frames, -1).contiguous()
+
+
 def _build_local_embedding_layout(
     *,
     seq_len: int,
@@ -517,6 +536,7 @@ def minimax_h3_denoise_loop(
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     rollout_ctx=None,
     renoise_generator: torch.Generator | None = None,
+    pinned_audio_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -529,6 +549,10 @@ def minimax_h3_denoise_loop(
     independently testable with a plain callable. ``renoise_generator``
     switches both modalities from the Euler blend to the few-step re-noising
     update, drawing each step's fresh noise from it, video rows first.
+    ``pinned_audio_rows`` (clean, channel-major ``[2 * T, 32]``) replaces audio
+    generation: after every step the target audio rows are reset to that
+    track at the next sigma, ``(1 - sigma) * clean + sigma * noise``, so the
+    output audio is the given track and the video is denoised against it.
     """
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
@@ -583,6 +607,18 @@ def minimax_h3_denoise_loop(
         video_rows.index_copy_(0, positive.cond_row_idx, cond_anchor)
     if audio_anchor is not None:
         audio_rows.index_copy_(0, positive.audio_ref_row_idx, audio_anchor)
+    if pinned_audio_rows is not None:
+        # Clean target audio plus the loop's own initial noise; every step's
+        # target is re-made from these two at that step's sigma.
+        audio_target = audio_rows[positive.audio_target_slice]
+        pinned_audio = minimax_h3_fit_reference_audio_rows(
+            pinned_audio_rows.to(device=device, dtype=torch.float32),
+            num_frames=int(audio_target.shape[0]) // 2,
+        )
+        pinned_audio_noise = audio_target.clone()
+        audio_target.copy_(
+            torch.lerp(pinned_audio, pinned_audio_noise, float(sigmas_audio[0]))
+        )
 
     num_steps = len(sigmas_video) - 1
     video_target_slice = positive.video_target_slice
@@ -722,6 +758,14 @@ def minimax_h3_denoise_loop(
                         one_minus_sigma_ratio=audio_one_minus_sigma_ratios[step],
                         denoised_scratch=audio_denoised_scratch,
                     )
+            if pinned_audio_rows is not None:
+                audio_rows[audio_target_slice].copy_(
+                    torch.lerp(
+                        pinned_audio,
+                        pinned_audio_noise,
+                        float(sigmas_audio[step + 1]),
+                    )
+                )
             if on_step is not None:
                 on_step(step, video_rows, audio_rows)
 
@@ -869,5 +913,6 @@ __all__ = [
     "MiniMaxH3DenoiseBranch",
     "PackedBranchInputs",
     "minimax_h3_denoise_loop",
+    "minimax_h3_fit_reference_audio_rows",
     "minimax_h3_image_denoise_loop",
 ]

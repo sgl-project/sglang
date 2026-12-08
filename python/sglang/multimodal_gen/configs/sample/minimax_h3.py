@@ -56,6 +56,11 @@ class MiniMaxH3SamplingParams(SamplingParams):
         metadata={"batch_sig_exclude": True},
     )
     reference_resize_mode: str = MINIMAX_H3_DEFAULT_REFERENCE_RESIZE_MODE
+    # Keep the output audio track equal to the first reference audio instead of
+    # generating it: the target audio rows are clamped to that clean latent
+    # (renoised to each step's sigma), so only the video is denoised, against
+    # the real recording. Needs an audio reference.
+    pin_reference_audio: bool = False
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
@@ -71,6 +76,7 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 "imgvid_cond_noise_aug_for_inference",
                 "audio_cond_noise_aug_for_inference",
                 "reference_resize_mode",
+                "pin_reference_audio",
             }
         )
 
@@ -300,6 +306,10 @@ class MiniMaxH3SamplingParams(SamplingParams):
             raise ValueError(
                 "reference_resize_mode must be one of {'match', 'max', 'diffusers'}, "
                 f"got {self.reference_resize_mode!r}"
+            )
+        if not isinstance(self.pin_reference_audio, bool):
+            raise ValueError(
+                f"pin_reference_audio must be a bool, got {self.pin_reference_audio!r}"
             )
 
     def build_request_extra(self, *, _seed_override: int | None = None) -> dict:
