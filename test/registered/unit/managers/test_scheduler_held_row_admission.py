@@ -113,7 +113,7 @@ class _LimitsAdder(_Adder):
 class _HoldFirstAdder(_Adder):
     """Models Hold-First admission through Scheduler._get_new_batch_prefill_raw."""
 
-    def __init__(self, chunk_finishes, ahead_fails_no_token=False, *args, **kwargs):
+    def __init__(self, *args, chunk_finishes, ahead_fails_no_token=False, **kwargs):
         super().__init__()
         self.chunk_finishes = chunk_finishes
         self.ahead_fails_no_token = ahead_fails_no_token

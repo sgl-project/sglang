@@ -423,9 +423,11 @@ class TestPrefillAdder(CustomTestCase):
         short = self.create_shared_req("A")
         short.origin_input_ids = list(range(512))
         short.full_untruncated_fill_ids = short.origin_input_ids
+        short.num_matched_prefix_tokens = 0
         long_behind = self.create_shared_req("D")
         long_behind.origin_input_ids = list(range(8192))
         long_behind.full_untruncated_fill_ids = long_behind.origin_input_ids
+        long_behind.num_matched_prefix_tokens = 0
 
         ahead, behind = policy.split_ahead_of_chunked(
             [short, long_behind], cont, processed_tokens=0
