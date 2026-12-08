@@ -244,11 +244,13 @@ class SchedulerWeightUpdaterManager:
     @staticmethod
     def _dp_vmm_req_identity(kind: str, recv_req: Any) -> Tuple[Any, ...]:
         if kind == "hotswap":
+            tv_map = getattr(recv_req, "target_versions", None) or {}
             return (
                 "hotswap",
                 getattr(recv_req, "op_id", None) or "",
                 getattr(recv_req, "selector", "all"),
                 getattr(recv_req, "target_version", None),
+                tuple(sorted(tv_map.items())),
             )
         if kind == "release":
             tags = getattr(recv_req, "tags", None)
@@ -259,22 +261,30 @@ class SchedulerWeightUpdaterManager:
             )
         if kind == "resume":
             tags = getattr(recv_req, "tags", None)
+            wv_map = getattr(recv_req, "weight_versions", None) or {}
             return (
                 "resume",
                 tuple(sorted(tags)) if tags else tuple(sorted(GPU_MEMORY_ALL_TYPES)),
                 getattr(recv_req, "weight_version", None),
+                tuple(sorted(wv_map.items())),
             )
         return (kind,)
 
-    def _make_mismatch_output(self, kind: str, recv_req: Any, msg: str):
-        if kind == "hotswap":
-            return UpdateWeightsFromCacheReqOutput(
-                success=False, message=msg, op_id=getattr(recv_req, "op_id", "") or ""
+    def _vote_dp_vmm_identity(self, kind: str, recv_req: Any) -> Optional[str]:
+        """When running under DP-attention local control broadcast, verify all
+        ranks across ``tp_group`` are executing the EXACT same control operation
+        before any side effect or follow-up collective."""
+        if not self._use_full_tp_group_for_vmm_control():
+            return None
+        ident = self._dp_vmm_req_identity(kind, recv_req)
+        gathered_idents = self._vmm_all_gather_object(ident)
+        unique_idents = set(gathered_idents)
+        if len(unique_idents) != 1:
+            rendered = sorted(repr(x) for x in unique_idents)
+            return (
+                "[weight_cache] DP-attention ranks disagreed on VMM control "
+                f"operation: {rendered}"
             )
-        if kind == "release":
-            return ReleaseMemoryOccupationReqOutput(success=False, message=msg)
-        if kind == "resume":
-            return ResumeMemoryOccupationReqOutput(success=False, message=msg)
         return None
 
     def execute_pending_dp_vmm_control(self) -> None:
@@ -285,16 +295,7 @@ class SchedulerWeightUpdaterManager:
         if not pending:
             return
         kind, recv_req = pending.popleft()
-        ident = self._dp_vmm_req_identity(kind, recv_req)
-        gathered_idents = self._vmm_all_gather_object(ident)
-        if len(set(gathered_idents)) != 1:
-            output = self._make_mismatch_output(
-                kind,
-                recv_req,
-                f"[weight_cache] DP-attention ranks disagreed on queued VMM control "
-                f"operation: {sorted(set(gathered_idents))}",
-            )
-        elif kind == "hotswap":
+        if kind == "hotswap":
             output = self._update_weights_from_cache_impl(recv_req)
         elif kind == "release":
             output = self._release_memory_occupation_impl(recv_req)
@@ -895,23 +896,38 @@ class SchedulerWeightUpdaterManager:
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         # Under DP-attention local control broadcast on VMM-backed runners,
-        # queue ALL release requests (including kv_cache-only) through the
-        # rendezvous FIFO so ranks never diverge on offload_tags or reorder
-        # release vs resume/hotswap.
-        if self._all_runners_vmm_hotswap(self._select_runners()) and (
-            self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control()
-        ):
-            self._pending_dp_vmm_reqs.append(("release", recv_req))
-            return None
+        # enforce static topology gates BEFORE any collective or memory op,
+        # and queue ALL release requests (including kv_cache-only) through the
+        # rendezvous FIFO so ranks never diverge on offload_tags or reorder.
+        if self._all_runners_vmm_hotswap(self._select_runners()):
+            topo_err = self._vmm_topology_rejection()
+            if topo_err is not None:
+                return ReleaseMemoryOccupationReqOutput(
+                    success=False, message=topo_err
+                )
+            if self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control():
+                self._pending_dp_vmm_reqs.append(("release", recv_req))
+                return None
         return self._release_memory_occupation_impl(recv_req)
 
     def _release_memory_occupation_impl(self, recv_req: ReleaseMemoryOccupationReqInput):
+        use_vmm_group = self._all_runners_vmm_hotswap(self._select_runners())
+        if use_vmm_group:
+            topo_err = self._vmm_topology_rejection()
+            if topo_err is not None:
+                return ReleaseMemoryOccupationReqOutput(
+                    success=False, message=topo_err
+                )
+            ident_err = self._vote_dp_vmm_identity("release", recv_req)
+            if ident_err is not None:
+                return ReleaseMemoryOccupationReqOutput(
+                    success=False, message=ident_err
+                )
         scheduler = self.scheduler
         idle = self.is_fully_idle(
             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
         )
         # A rank refusing alone would leave its peers in the barriers below.
-        use_vmm_group = self._all_runners_vmm_hotswap(self._select_runners())
         gather_fn = (
             self._vmm_all_gather_object
             if use_vmm_group
@@ -1271,6 +1287,11 @@ class SchedulerWeightUpdaterManager:
         self, recv_req: UpdateWeightsFromCacheReqInput
     ) -> Optional[UpdateWeightsFromCacheReqOutput]:
         """Mode B live RL hot-swap: remap VMM weights in place at the exact same VA."""
+        topo_err = self._vmm_topology_rejection()
+        if topo_err is not None:
+            return UpdateWeightsFromCacheReqOutput(
+                success=False, message=topo_err, op_id=recv_req.op_id or ""
+            )
         if self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control():
             self._pending_dp_vmm_reqs.append(("hotswap", recv_req))
             return None
@@ -1279,6 +1300,16 @@ class SchedulerWeightUpdaterManager:
     def _update_weights_from_cache_impl(
         self, recv_req: UpdateWeightsFromCacheReqInput
     ) -> UpdateWeightsFromCacheReqOutput:
+        topo_err = self._vmm_topology_rejection()
+        if topo_err is not None:
+            return UpdateWeightsFromCacheReqOutput(
+                success=False, message=topo_err, op_id=recv_req.op_id or ""
+            )
+        ident_err = self._vote_dp_vmm_identity("hotswap", recv_req)
+        if ident_err is not None:
+            return UpdateWeightsFromCacheReqOutput(
+                success=False, message=ident_err, op_id=recv_req.op_id or ""
+            )
         scheduler = self.scheduler
         idle = self.is_fully_idle(
             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
@@ -1335,51 +1366,66 @@ class SchedulerWeightUpdaterManager:
         self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
-        # Keep strict FIFO ordering with any queued release/hotswap and
-        # rendezvous kv_cache-only resume on VMM runners under local broadcast.
-        if self._all_runners_vmm_hotswap(self._select_runners()) and (
-            self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control()
-        ):
-            self._pending_dp_vmm_reqs.append(("resume", recv_req))
-            return None
+        # Enforce static topology gates BEFORE any collective or memory op,
+        # and keep strict FIFO ordering with any queued release/hotswap on VMM runners.
+        if self._all_runners_vmm_hotswap(self._select_runners()):
+            topo_err = self._vmm_topology_rejection()
+            if topo_err is not None:
+                return ResumeMemoryOccupationReqOutput(
+                    success=False, message=topo_err
+                )
+            if self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control():
+                self._pending_dp_vmm_reqs.append(("resume", recv_req))
+                return None
         return self._resume_memory_occupation_impl(recv_req)
 
     def _resume_memory_occupation_impl(self, recv_req: ResumeMemoryOccupationReqInput):
-        tags = recv_req.tags
+        use_vmm_group = self._all_runners_vmm_hotswap(self._select_runners())
+        if use_vmm_group:
+            topo_err = self._vmm_topology_rejection()
+            if topo_err is not None:
+                return ResumeMemoryOccupationReqOutput(
+                    success=False, message=topo_err
+                )
+            ident_err = self._vote_dp_vmm_identity("resume", recv_req)
+            if ident_err is not None:
+                return ResumeMemoryOccupationReqOutput(
+                    success=False, message=ident_err
+                )
 
-        if tags is None or len(tags) == 0:
-            tags = GPU_MEMORY_ALL_TYPES
+        req_tags = recv_req.tags
+        if req_tags is None or len(req_tags) == 0:
+            req_tags = GPU_MEMORY_ALL_TYPES
+        req_tags_set = set(req_tags)
 
         # Only released tags; each is cleared once its own resume succeeds.
-        tags = self.offload_tags.intersection(tags)
+        tags = self.offload_tags.intersection(req_tags_set)
 
-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
-
-        # For Mode A VMM wake, resume KV cache BEFORE hot-swap so that if
-        # plain scalar attributes changed and CUDA Graph recapture runs during
-        # wake, KV pools are already mapped for warmup. Gather per-rank KV
-        # resume errors across ALL control ranks before entering Vote 1 so a
-        # single-rank failure never strands peers waiting on _execute_vmm_hotswap!
+        # For Mode A VMM wake, resume CUDA Graph & KV cache BEFORE hot-swap and
+        # gather per-rank errors across ALL ranks based on req_tags_set (so even
+        # on retry after a single-rank KV/CG failure, ranks that already cleared
+        # the tag locally still participate in the same pre-wake error ballot!).
         kv_resumed_early = False
-        if (
-            GPU_MEMORY_TYPE_WEIGHTS in tags
-            and self._vmm_weights_suspended
-            and GPU_MEMORY_TYPE_KV_CACHE in tags
-        ):
-            kv_err: Optional[str] = None
+        if GPU_MEMORY_TYPE_WEIGHTS in req_tags_set and self._vmm_weights_suspended:
+            pre_wake_err: Optional[str] = None
             try:
-                self._resume_kv_cache_region()
-                kv_resumed_early = True
+                if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+                    self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                    self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                if GPU_MEMORY_TYPE_KV_CACHE in tags:
+                    self._resume_kv_cache_region()
+                    kv_resumed_early = True
             except BaseException as exc:
-                kv_err = f"KV cache resume failed before VMM wake: {exc}"
-            gathered_kv_errs = self._vmm_all_gather_object(kv_err)
-            errs = list(dict.fromkeys(e for e in gathered_kv_errs if e is not None))
+                pre_wake_err = f"Pre-VMM-wake memory resume failed: {exc}"
+            gathered_pre_errs = self._vmm_all_gather_object(pre_wake_err)
+            errs = list(dict.fromkeys(e for e in gathered_pre_errs if e is not None))
             if errs:
                 return ResumeMemoryOccupationReqOutput(
                     success=False, message=" | ".join(errs)
                 )
+        elif GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             if self._vmm_weights_suspended:

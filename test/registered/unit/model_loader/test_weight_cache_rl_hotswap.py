@@ -2514,19 +2514,17 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
             self.assertEqual(len(sent_outputs), 1)
             self.assertIs(sent_outputs[0][0], fake_out)
 
-            # Mismatched queued op identity across DP ranks -> refused cleanly!
+            # Mismatched queued op identity (including None vs str version) -> refused cleanly!
             def _fake_mismatch_gather(per_rank, obj, group=None):
                 per_rank[0] = obj
-                per_rank[1] = ("release", ("weights",), True)
+                per_rank[1] = ("hotswap", "dp-swap-1", "all", "v1", ())
 
-            mgr._pending_dp_vmm_reqs.append(("hotswap", req))
             with mock.patch(
                 "torch.distributed.all_gather_object", side_effect=_fake_mismatch_gather
             ):
-                mgr.drain_pending_dp_vmm_controls()
-            self.assertEqual(mock_impl.call_count, 1)
-            self.assertFalse(sent_outputs[-1][0].success)
-            self.assertIn("disagreed on queued VMM control", sent_outputs[-1][0].message)
+                mismatch_err = mgr._vote_dp_vmm_identity("hotswap", req)
+            self.assertIsNotNone(mismatch_err)
+            self.assertIn("disagreed on VMM control", mismatch_err)
 
             # Paused -> executes immediately without deferring!
             fake_sched.pause_state.paused = True
