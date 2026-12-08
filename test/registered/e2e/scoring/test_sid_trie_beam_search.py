@@ -23,7 +23,9 @@ class TestSIDTrieBeamSearch(CustomTestCase):
     def test_retrieve_complete_catalog_with_full_vocab_scores(self):
         """Decode valid, unique SIDs and preserve their full-vocabulary scores."""
         snapshot = Path(
-            snapshot_download(MODEL, allow_patterns=["*.json", "*.safetensors"])
+            snapshot_download(
+                MODEL, allow_patterns=["*.json", "*.safetensors", "*.txt"]
+            )
         )
         with tempfile.TemporaryDirectory() as tmpdir:
             model_dir = Path(tmpdir)
