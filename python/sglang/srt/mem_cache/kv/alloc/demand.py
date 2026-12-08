@@ -377,9 +377,6 @@ class _RunningWindow(msgspec.Struct, frozen=True):
     prefill_decoding: int = 0
     # The rows decode retirement keeps past a page-aligned cursor.
     decode_kept: int = 0
-    # What the tree locks beside the decode of the prompt rows the request
-    # writes: a running request has no prompt row left to write.
-    prompt_lock: int = 0
 
 
 class RunningWindowPricing(msgspec.Struct, frozen=True):
@@ -418,12 +415,12 @@ class RunningWindowPricing(msgspec.Struct, frozen=True):
                 if decodes:
                     kept = w.decode_kept
                     if decode_cap is not None:
-                        kept = min(kept, decode_cap) + w.prompt_lock
+                        kept = min(kept, decode_cap)
                     held = min(
                         held, max(0, w.prefill_decoding - own, kept - own - page)
                     )
                 else:
-                    held = min(held, max(0, w.prefill_idle - own, 0 - page))
+                    held = min(held, max(0, w.prefill_idle - own))
             offsets[w.name] += held + page
 
 
@@ -454,19 +451,14 @@ def running_window_pricing(
             priced.append(_RunningWindow(name=name, window=window))
             continue
         retained = retained_window_tokens(window, page_size)
-
-        def beside(retention: int) -> int:
-            rows = max(tail, retention - 1)
-            if checkpoint_interval:
-                rows = max(rows, min(2 * retained - page_size, 0))
-            return rows
-
         priced.append(
             _RunningWindow(
                 name=name,
                 window=window,
-                prefill_idle=retained + beside(0) + 0,
-                prefill_decoding=retained + beside(retention) + decode_retire_lag,
+                prefill_idle=retained + tail,
+                prefill_decoding=retained
+                + max(tail, retention - 1)
+                + decode_retire_lag,
                 decode_kept=_decode_rows_past_the_cursor(
                     window,
                     page_size,
@@ -475,7 +467,6 @@ def running_window_pricing(
                     ahead=decode_retire_lag,
                     shares_prefixes=shares_prefixes,
                 ),
-                prompt_lock=min(0, 2 * retained - page_size),
             )
         )
     return RunningWindowPricing(
