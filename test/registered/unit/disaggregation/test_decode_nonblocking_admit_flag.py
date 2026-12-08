@@ -44,9 +44,11 @@ class _DummyScheduler(SchedulerDisaggregationDecodeMixin):
             resolve_deferred_releases=MagicMock(),
             publish_pending_metadata=MagicMock(),
             move_transferred=MagicMock(return_value=[]),
+            staging_handler=None,
         )
         self.disagg_decode_prealloc_queue = SimpleNamespace(
             publish_pending_destinations=MagicMock(),
+            prefetch_prefill_dp_rank_queries=MagicMock(),
             move_resumed=MagicMock(),
             retracted_queue=[],
         )
@@ -138,6 +140,74 @@ class TestDecodeNonblockingAdmitFlag(CustomTestCase):
                     sched._preallocate_new_requests.assert_called_once()
                 else:
                     sched._preallocate_new_requests.assert_not_called()
+
+    def test_event_loop_overlap_disagg_decode_skips_deferred_prealloc_on_retraction(
+        self,
+    ):
+        disagg_bag = SimpleNamespace(
+            disaggregation_decode_enable_offload_kvcache=False,
+            disaggregation_decode_polling_interval=1,
+            disaggregation_decode_host_receive_threshold=1,
+        )
+        cases = (
+            ("no_retraction", False, ["run_batch", "prealloc"]),
+            ("retracted_during_select", True, ["run_batch"]),
+        )
+        for name, retract_during_select, expected_events in cases:
+            with self.subTest(case=name):
+                events = []
+                sched = _DummyScheduler()
+                sched.gracefully_exit = False
+                sched.forward_ct = 0
+                sched.pause_state = SimpleNamespace(paused=False)
+                sched.running_batch = SimpleNamespace(reqs=[])
+                sched.chunked_req = None
+                sched.increment_scheduler_iterations = MagicMock()
+                sched.ingest_requests = MagicMock()
+                sched.should_process_last_batch_early = MagicMock(return_value=False)
+                sched.ngram_embedding_manager = SimpleNamespace(
+                    prepare_for_forward=lambda batch, chunked_req: batch
+                )
+                sched._apply_war_barrier = MagicMock()
+                sched.on_idle = MagicMock()
+                sched._preallocate_new_requests = MagicMock(
+                    side_effect=lambda: events.append("prealloc")
+                )
+
+                batch = SimpleNamespace(forward_iter=1)
+                batch.copy = MagicMock(return_value=batch)
+
+                def _select_batch(*, running_batch):
+                    if retract_during_select:
+                        sched.disagg_decode_prealloc_queue.retracted_queue.append(
+                            object()
+                        )
+                    return SimpleNamespace(running_batch=batch, batch_to_run=batch)
+
+                def _run_batch(run_b):
+                    events.append("run_batch")
+                    return object()
+
+                def _stop_after_one_iteration(*_args, **_kwargs):
+                    sched.gracefully_exit = True
+
+                sched.get_next_disagg_decode_batch_to_run = MagicMock(
+                    side_effect=_select_batch
+                )
+                sched.run_batch = MagicMock(side_effect=_run_batch)
+                sched.invariant_checker = SimpleNamespace(
+                    run=MagicMock(side_effect=_stop_after_one_iteration)
+                )
+
+                with (
+                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(False),
+                    envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.override(True),
+                    patch.object(decode_mod, "get_disagg", return_value=disagg_bag),
+                ):
+                    sched.event_loop_overlap_disagg_decode()
+
+                sched.run_batch.assert_called_once_with(batch)
+                self.assertEqual(events, expected_events)
 
 
 if __name__ == "__main__":
