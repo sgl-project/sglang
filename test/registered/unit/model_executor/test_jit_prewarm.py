@@ -64,6 +64,34 @@ class TestJitPrewarm(unittest.TestCase):
                 prewarm.wait()
         build.assert_not_called()
 
+    def test_builders_set_device_in_each_worker(self):
+        device = threading.local()
+        ready = threading.Barrier(2)
+        seen = []
+
+        def build():
+            seen.append((threading.current_thread().name, torch.cuda.current_device()))
+            ready.wait(timeout=5)
+
+        _BUILDERS.extend([build, build])
+        with (
+            mock.patch.dict(os.environ, {"SGLANG_JIT_PREWARM_MAX_WORKERS": "2"}),
+            mock.patch.object(
+                torch.cuda.set_device,
+                "side_effect",
+                lambda gpu_id: setattr(device, "index", gpu_id),
+            ),
+            mock.patch.object(
+                torch.cuda, "current_device", lambda: getattr(device, "index", 0)
+            ),
+        ):
+            self._start(gpu_id=3).wait()
+
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(len({name for name, _ in seen}), 2)
+        self.assertTrue(all(name.startswith("jit-build") for name, _ in seen))
+        self.assertEqual([gpu_id for _, gpu_id in seen], [3, 3])
+
     def test_failed_build_only_warns_and_others_run(self):
         done = []
 

@@ -120,13 +120,10 @@ def collect_builders(
 
 def _build_all(builders: List[Builder], gpu_id: Optional[int]) -> None:
     tic = time.perf_counter()
-    if gpu_id is not None:
-        # The CUDA current device is per thread.
-        torch.cuda.set_device(gpu_id)
     failed = [
         name
         for name in parallel_compile(
-            (_guarded(b) for b in builders),
+            (_guarded(b, gpu_id) for b in builders),
             max_workers=envs.SGLANG_JIT_PREWARM_MAX_WORKERS.get(),
         )
         if name is not None
@@ -139,11 +136,14 @@ def _build_all(builders: List[Builder], gpu_id: Optional[int]) -> None:
     )
 
 
-def _guarded(builder: Builder) -> Callable[[], Optional[str]]:
+def _guarded(builder: Builder, gpu_id: Optional[int]) -> Callable[[], Optional[str]]:
     """Run `builder`; return None, or its name if it failed."""
 
     def run() -> Optional[str]:
         try:
+            if gpu_id is not None:
+                # The CUDA current device is per thread.
+                torch.cuda.set_device(gpu_id)
             builder()
             return None
         except Exception:

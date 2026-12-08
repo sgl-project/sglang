@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -11,6 +11,7 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers import scheduler
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -46,6 +47,52 @@ class TestSchedulerHiCacheEvents(unittest.TestCase):
             is_empty=lambda: True,
             batch_size=lambda: 0,
             filter_batch=lambda: None,
+        )
+
+    def test_scheduler_waits_for_prewarm_before_staging(self):
+        worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                token_to_kv_pool=SimpleNamespace(post_capture_active=True)
+            )
+        )
+        state = Mock(
+            tp_worker=worker,
+            draft_worker=None,
+            enable_hierarchical_cache=True,
+            enable_unified_memory=False,
+        )
+        state.jit_prewarm.wait = self.calls.wait
+        state.init_all_cuda_graphs = self.calls.capture
+
+        class EndOfStaging(Exception):
+            pass
+
+        self.calls.stage.side_effect = EndOfStaging
+        with (
+            patch.object(
+                scheduler,
+                "get_memory",
+                return_value=SimpleNamespace(hicache_mem_layout="page_unified"),
+            ),
+            patch.object(
+                scheduler,
+                "get_model",
+                return_value=SimpleNamespace(is_startup_weight_load_overlap=False),
+            ),
+            patch.object(
+                scheduler.kv_cache_builder, "prepare_hicache_staging", self.calls.stage
+            ),
+            self.assertRaises(EndOfStaging),
+        ):
+            Scheduler.init_model_worker(state)
+
+        self.assertEqual(
+            self.calls.mock_calls,
+            [
+                call.capture(),
+                call.wait(),
+                call.stage(tp_worker=worker, draft_plan=None),
+            ],
         )
 
     def test_unified_drains_when_prefill_is_deferred(self):

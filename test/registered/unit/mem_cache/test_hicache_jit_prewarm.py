@@ -16,10 +16,14 @@ _TMA = HiCacheJitKernel("tma", block_quota=hicache.TMA_BLOCK_QUOTA)
 _STAGED = HiCacheJitKernel("staged", 576, 2, 2)
 
 
-def _memory(enabled=True):
+def _memory(enabled=True, *, io_backend="kernel", enable_hisparse=False):
     return mock.patch(
         "sglang.srt.runtime_context.get_memory",
-        return_value=SimpleNamespace(enable_hierarchical_cache=enabled),
+        return_value=SimpleNamespace(
+            enable_hierarchical_cache=enabled,
+            hicache_io_backend=io_backend,
+            enable_hisparse=enable_hisparse,
+        ),
     )
 
 
@@ -41,6 +45,18 @@ class TestHicacheJitPrewarmProvider(unittest.TestCase):
             [(b.func, b.args) for b in builders],
             [(hicache.build_hicache_jit_kernel, (k,)) for k in (_TMA, _STAGED)],
         )
+
+    def test_direct_io_only_prewarms_with_hisparse(self):
+        with mock.patch.object(
+            jit_kernels, "_hicache_pool_keys", return_value=(_TMA,)
+        ) as keys:
+            with _memory(io_backend="direct"):
+                self.assertEqual(jit_kernels.hicache_jit_prewarm_builders(_INPUTS), [])
+            keys.assert_not_called()
+            with _memory(io_backend="direct", enable_hisparse=True):
+                (builder,) = jit_kernels.hicache_jit_prewarm_builders(_INPUTS)
+            self.assertEqual(builder.args, (_TMA,))
+            keys.assert_called_once_with(_INPUTS.model_config)
 
     def test_unknown_pool_keys_build_tma_only_on_sm90_plus(self):
         with (

@@ -199,7 +199,10 @@ def hicache_jit_prewarm_builders(inputs) -> list:
     from sglang.kernels.ops.kvcache.hicache import build_hicache_jit_kernel
     from sglang.srt.runtime_context import get_memory
 
-    if not get_memory().enable_hierarchical_cache:
+    memory = get_memory()
+    if not memory.enable_hierarchical_cache or (
+        memory.hicache_io_backend != "kernel" and not memory.enable_hisparse
+    ):
         return []
     keys = _hicache_pool_keys(inputs.model_config)
     if keys is None:
