@@ -3,7 +3,6 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import torch
-import torch.nn.functional as F
 
 from sglang.srt.layers.moe.utils import (
     speculative_moe_a2a_backend_context,
@@ -13,6 +12,7 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.models.dflash import candidate_topk
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_memory,
     get_model,
     get_parallel,
@@ -24,6 +24,10 @@ from sglang.srt.speculative.dflash_worker_v2 import (
     _SelectorDraftSampler,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
+from sglang.srt.speculative.eagle_megakernel import (
+    STOCK_EAGLE_DRAFT_RUNTIME,
+    EagleDraftRuntime,
+)
 from sglang.srt.speculative.spec_utils import draft_tp_context
 
 logger = logging.getLogger(__name__)
@@ -73,6 +77,70 @@ class _DMTPSelectorDraftSampler(_SelectorDraftSampler):
         out[:, 1:].copy_(tokens)
         self.candidate_out[:bs, 1:].copy_(candidate_ids)
         self.q_out[:bs, 1:].copy_(q_rows)
+
+
+class _HiddenOnlyExtendRuntime(EagleDraftRuntime):
+    def __init__(self):
+        self.in_graph = False
+
+    def extend_tokens(self, *, runner, batch, stock, active=True):
+        del runner, batch, stock
+        self.in_graph = active
+        return None, None, None
+
+
+class _T1Proposer:
+    def __init__(self, *, mixer, lm_head, conditioner, top_k, state, max_bs, device):
+        self.mixer = mixer
+        self.lm_head = lm_head
+        self.conditioner = conditioner
+        self.top_k = top_k
+        self.state = state
+        self.max_bs = max_bs
+        self.slots = torch.arange(top_k, device=device)
+        self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
+        self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
+        self.uniforms = torch.empty((max_bs,), dtype=torch.float32, device=device)
+
+    def stage(self, *, temperatures, greedy_mask):
+        bs = temperatures.shape[0]
+        self.temperatures[:bs].copy_(temperatures)
+        self.greedy_mask[:bs].copy_(greedy_mask)
+
+    def propose(self, mtp_hidden, rows, temperatures, greedy_mask, uniforms):
+        head_hidden, _ = self.mixer.mix(mtp_hidden)
+        candidate_ids, logits, _ = candidate_topk(head_hidden, self.lm_head, self.top_k)
+        argmax = logits.argmax(dim=-1, keepdim=True)
+        greedy = greedy_mask[:, None]
+        q = torch.where(
+            greedy,
+            (self.slots == argmax).float(),
+            torch.softmax(logits.float() / temperatures[:, None], dim=-1),
+        )
+        sampled = (
+            (q.cumsum(dim=-1) < uniforms[:, None])
+            .sum(dim=-1, keepdim=True)
+            .clamp_max_(self.top_k - 1)
+        )
+        choice = torch.where(greedy, argmax, sampled)
+        state = self.state
+        state.tokens.index_copy_(0, rows, candidate_ids.gather(1, choice)[:, 0])
+        state.candidate_ids.index_copy_(0, rows, candidate_ids)
+        state.q.index_copy_(0, rows, q)
+        state.residual.index_copy_(0, rows, self.conditioner(head_hidden))
+
+    def capture_hook(self, runner, out, forward_batch, num_tokens):
+        del runner, num_tokens
+        if not forward_batch.forward_mode.is_draft_extend_v2():
+            return
+        bs = forward_batch.batch_size
+        self.propose(
+            out.hidden_states,
+            forward_batch.req_pool_indices,
+            self.temperatures[:bs],
+            self.greedy_mask[:bs],
+            self.uniforms[:bs].uniform_(),
+        )
 
 
 class DMTPWorkerV2(DFlashWorkerV2):
@@ -126,7 +194,15 @@ class DMTPWorkerV2(DFlashWorkerV2):
                 target_worker=target_worker,
             )
         self._mtp.speculative_num_draft_tokens = self.block_size
+        mtp_model = self._mtp.draft_runner.model
+        if not hasattr(mtp_model, "draft_extend_hidden_only"):
+            raise ValueError(
+                "DMTP needs an MTP model with a hidden-only draft extend, got "
+                f"{type(mtp_model).__name__}."
+            )
+        mtp_model.draft_extend_hidden_only = True
         self._t1_state = None
+        self._t1_proposer = None
         if get_parallel().tp_rank == 0:
             logger.info(
                 "DMTP: native MTP proposes slot 1, the DFlash2 draft slots 2..%d.",
@@ -222,14 +298,29 @@ class DMTPWorkerV2(DFlashWorkerV2):
                 device=self.device,
             ),
         )
+        self._t1_proposer = _T1Proposer(
+            mixer=self._mtp.draft_runner.model.model.hyper_connection_mixer,
+            lm_head=self._lm_head,
+            conditioner=self.draft_model.mtp_prefix_conditioner,
+            top_k=k,
+            state=self._t1_state,
+            max_bs=max(get_exec().graph.cuda_graph_config.decode.bs or [], default=0),
+            device=self.device,
+        )
 
     def init_attention_backends(self):
         super().init_attention_backends()
         with get_spec().override(**self._mtp_spec):
             self._mtp.init_attention_backends()
+        if self._mtp.draft_runtime is not STOCK_EAGLE_DRAFT_RUNTIME:
+            raise ValueError("DMTP needs the stock EAGLE draft runtime for native MTP.")
+        self._mtp.draft_runtime = _HiddenOnlyExtendRuntime()
 
     def init_cuda_graphs(self):
         super().init_cuda_graphs()
+        hooks = self._mtp.draft_runner.capture_tail_hooks
+        if self._t1_proposer.capture_hook not in hooks:
+            hooks.append(self._t1_proposer.capture_hook)
         with get_spec().override(**self._mtp_spec):
             self._mtp.init_cuda_graphs()
 
@@ -338,37 +429,24 @@ class DMTPWorkerV2(DFlashWorkerV2):
             new_seq_lens=new_seq_lens,
             next_draft_input=SimpleNamespace(),
         )
+        bs = batch.req_pool_indices.shape[0]
+        if bs <= self._t1_proposer.max_bs:
+            temperatures, greedy_mask = self._sampling_params(bs, batch.sampling_info)
+            self._t1_proposer.stage(temperatures=temperatures, greedy_mask=greedy_mask)
         with self._keep_batch(batch), self._mtp_scope():
             self._mtp._draft_extend_for_decode(
                 batch, result, iteration_ids=iteration_ids
             )
-        self._propose_t1(batch, result.next_draft_input.hidden_states)
+        if not self._mtp.draft_runtime.in_graph:
+            self._propose_t1(batch, result.next_draft_input.hidden_states)
 
     def _propose_t1(self, batch, mtp_hidden):
-        mixer = self._mtp.draft_runner.model.model.hyper_connection_mixer
-        head_hidden, _ = mixer.mix(mtp_hidden)
-        candidate_ids, logits, _ = candidate_topk(
-            head_hidden, self._lm_head, self._t1_top_k
-        )
-        bs = candidate_ids.shape[0]
+        bs = mtp_hidden.shape[0]
         temperatures, greedy_mask = self._sampling_params(bs, batch.sampling_info)
-        argmax = logits.argmax(dim=-1, keepdim=True)
-        q = torch.where(
-            greedy_mask[:, None],
-            F.one_hot(argmax[:, 0], self._t1_top_k).float(),
-            torch.softmax(logits.float() / temperatures[:, None], dim=-1),
-        )
-        choice = (
-            argmax
-            if _is_all_greedy(batch.sampling_info)
-            else torch.multinomial(q, 1)
-        )
-        tokens = candidate_ids.gather(1, choice)[:, 0]
-        state = self._t1_state
-        rows = batch.req_pool_indices
-        state.tokens.index_copy_(0, rows, tokens)
-        state.candidate_ids.index_copy_(0, rows, candidate_ids)
-        state.q.index_copy_(0, rows, q)
-        state.residual.index_copy_(
-            0, rows, self.draft_model.mtp_prefix_conditioner(head_hidden)
+        self._t1_proposer.propose(
+            mtp_hidden,
+            batch.req_pool_indices,
+            temperatures,
+            greedy_mask,
+            torch.rand(bs, dtype=torch.float32, device=self.device),
         )
