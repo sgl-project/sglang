@@ -408,9 +408,9 @@ struct SiluAndMulClampKernel {
     constexpr uint32_t kVecSize = 16 / sizeof(DType);
     const auto out_dim = static_cast<uint32_t>(H.unwrap());
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
-    if (num_tokens == 0) return;
     RuntimeCheck(out_dim > 0, "out_dim must be positive");
     RuntimeCheck(out_dim % kVecSize == 0, "out_dim must be divisible by vector size");
+    if (num_tokens == 0) return;
     const auto out_vecs = out_dim / kVecSize;
     uint32_t num_threads;
     uint32_t blocks_per_row;

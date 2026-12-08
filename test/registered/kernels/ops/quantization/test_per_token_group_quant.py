@@ -1201,6 +1201,24 @@ def test_silu_and_mul_clamp_multi_row_parity(rows):
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=0.125)
 
 
+def test_silu_and_mul_clamp_zero_rows():
+    """Zero-row inputs still validate out_dim and succeed for valid widths."""
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
+
+    x = torch.empty((0, 512), device="cuda", dtype=torch.bfloat16)
+    out = torch.empty((0, 256), device="cuda", dtype=torch.bfloat16)
+    silu_and_mul_clamp(x, out, 10.0)
+    torch.cuda.synchronize()
+    assert out.shape == (0, 256)
+
+    with pytest.raises(RuntimeError, match="divisible by vector size"):
+        silu_and_mul_clamp(
+            torch.empty((0, 30), device="cuda", dtype=torch.bfloat16),
+            torch.empty((0, 15), device="cuda", dtype=torch.bfloat16),
+            10.0,
+        )
+
+
 if __name__ == "__main__":
     import sys
 
