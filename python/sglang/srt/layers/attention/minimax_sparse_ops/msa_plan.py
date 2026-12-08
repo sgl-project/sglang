@@ -13,13 +13,12 @@ import os
 
 import torch
 
-from sglang.kernels.ops.attention.msa_v1.compact_dequant import (
+from sglang.kernels.ops.attention.msa_v1.decode_plan import update_msa_v1_decode_plan
+from sglang.kernels.ops.attention.msa_v1.flashinfer_decode import FlashInferQ8K8Decode
+from sglang.kernels.ops.kvcache.msa_v1_compact_dequant import (
     dequant_nvfp4_page_table,
     gather_dequant_nvfp4_topk_pages_pair,
 )
-from sglang.kernels.ops.attention.msa_v1.decode_plan import update_msa_v1_decode_plan
-from sglang.kernels.ops.attention.msa_v1.flashinfer_decode import FlashInferQ8K8Decode
-from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -171,8 +170,6 @@ _TOPK = 16
 
 def msa_v1_qmul4_decode_capability() -> tuple[bool, str | None]:
     """Probe prerequisites without compiling the Q8KV4 decode extension."""
-    if envs.SGLANG_DISABLE_MSA_V1_Q8KV4.get():
-        return False, "disabled by SGLANG_DISABLE_MSA_V1_Q8KV4=1"
     if not MSA_V1_DECODE_ATTENTION_AVAILABLE:
         return False, (
             "Q8KV4 wrapper import failed: "
@@ -228,7 +225,9 @@ def build_msa_v1_page_table(
     columns = torch.arange(
         max_pages, device=req_to_token.device, dtype=torch.long
     ).mul_(_PAGE_SIZE)
-    slots = req_to_token[req_pool_indices.long()][:, columns]
+    # One 2-D gather: req_to_token[rows][:, columns] would first copy whole
+    # context-length rows (64 GiB for the 1M-context extend-autotune batch).
+    slots = req_to_token[req_pool_indices.long()[:, None], columns[None, :]]
     return (
         torch.div(slots, _PAGE_SIZE, rounding_mode="floor").to(torch.int32).contiguous()
     )
