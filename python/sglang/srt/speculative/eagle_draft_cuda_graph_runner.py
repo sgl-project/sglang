@@ -388,7 +388,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             self._draft_noseed_cuda_graph
             and self.buffers.dsa_seed_topk is not None
             and forward_batch.spec_info is not None
-            and getattr(forward_batch.spec_info, "dsa_topk_indices", None) is None
+            and forward_batch.spec_info.dsa_topk_indices is None
         )
         return _format_variant_label(base, no_seed)
 

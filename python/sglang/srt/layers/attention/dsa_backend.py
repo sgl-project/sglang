@@ -5784,6 +5784,7 @@ class DeepseekSparseAttnMultiStepBackend:
     needs_cpu_seq_lens: bool = False
     # The runner's RunnerIds, as its per-step backends carry it.
     runner_ids = None
+    _refresh_step0_without_seed: bool = False
 
     def __init__(
         self,
@@ -5795,6 +5796,9 @@ class DeepseekSparseAttnMultiStepBackend:
         self.runner_ids = model_runner.runner_ids
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
+        self._refresh_step0_without_seed = (
+            envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get() and is_cuda()
+        )
         self.attn_backends = []
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends.append(
@@ -5996,10 +6000,9 @@ class DeepseekSparseAttnMultiStepBackend:
                     )
                     backend.forward_metadata = metadata
                 if (
-                    envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
-                    and getattr(forward_batch.spec_info, "dsa_topk_indices", None)
-                    is None
-                    and is_cuda()
+                    self._refresh_step0_without_seed
+                    and forward_batch.spec_info is not None
+                    and forward_batch.spec_info.dsa_topk_indices is None
                 ):
                     first_backend = self.attn_backends[0]
                     seqlens_2d = first_backend._dcp_local_ctx_lens(
