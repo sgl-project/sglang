@@ -907,6 +907,22 @@ def _torch_entmax15(x: torch.Tensor) -> torch.Tensor:
     return torch.clamp(y - tau_star, min=0) ** 2
 
 
+def _torch_entmax15_sorted(x: torch.Tensor) -> torch.Tensor:
+    """1.5-entmax over descending-sorted rows (a topk output)."""
+    m = x[..., :1]
+    y = (x - m) * 0.5
+    n = y.shape[-1]
+    rho = torch.arange(1, n + 1, device=x.device, dtype=x.dtype)
+    mean = y.cumsum(-1) / rho
+    mean_sq = (y * y).cumsum(-1) / rho
+    ss = rho * (mean_sq - mean * mean)
+    delta = torch.clamp((1 - ss) / rho, min=0)
+    tau = mean - torch.sqrt(delta)
+    support = (tau <= y).sum(-1, keepdim=True).clamp(min=1)
+    tau_star = tau.gather(-1, support - 1)
+    return torch.clamp(y - tau_star, min=0) ** 2
+
+
 def _launch_entmax_torch(
     *,
     rows: int,
@@ -930,6 +946,69 @@ def _launch_entmax_torch(
     nd = rows
     dev = scores.device
     n = min(int(block_w), int(scores.shape[1]))
+    if (
+        not has_win
+        and not rel
+        and n <= W
+        and n <= scores.shape[1]
+        and (img is None or img.shape[1] >= n)
+    ):
+        # The decode scan indexes columns directly: the gather and the validity
+        # mask of the general path are identities, and the candidate scale can
+        # be applied to the top-M values instead of every column.
+        if scores.device.type == "npu":
+            from sglang.kernels.ops.attention.unlimited_ocr_dash.npu_route import (
+                launch_entmax_npu,
+            )
+
+            if launch_entmax_npu(
+                rows=nd,
+                scores=scores,
+                img=img,
+                has_img=has_img,
+                out_idx=out_idx,
+                out_bias=out_bias,
+                W=W,
+                idx_scale=idx_scale,
+                prior_floor=prior_floor,
+                sigma=sigma,
+                budget=budget,
+                M=M,
+                block_w=block_w,
+            ):
+                return
+        s = scores[:nd, :n]
+        cand = s > (SCORE_NEG * 0.5)
+        if has_img and img is not None:
+            cand_img = cand & img[:nd, :n].to(torch.bool)
+            empty = ~cand_img.any(dim=-1, keepdim=True)
+            cand = torch.where(empty, cand, cand_img)
+        x = torch.where(cand, s, torch.full_like(s, ENTMAX_NEG))
+        x = torch.nan_to_num(
+            x, nan=ENTMAX_NEG, posinf=ENTMAX_NEG, neginf=ENTMAX_NEG
+        )
+        K = max(1, min(int(budget), M, n))
+        M_eff = max(1, min(M, n))
+        xv, xi = x.topk(M_eff, dim=-1)
+        prior = _torch_entmax15_sorted(xv * idx_scale)
+        is_cand = cand.gather(1, xi)
+        rank_ok = torch.arange(M_eff, device=dev)[None, :] < K
+        keep = is_cand & rank_ok
+
+        idx = torch.where(keep, xi, torch.full_like(xi, -1))
+        logp = torch.log(prior.clamp_min(prior_floor))
+        cnt = keep.sum(dim=-1, keepdim=True).clamp(min=1)
+        mu = torch.where(keep, logp, torch.zeros_like(logp)).sum(
+            dim=-1, keepdim=True
+        ) / cnt
+        bias = torch.where(keep, (logp - mu) * (1.0 / sigma), torch.zeros_like(logp))
+
+        out_idx[:nd].zero_()
+        out_idx[:nd, :M_eff] = idx.to(out_idx.dtype)
+        out_bias[:nd].zero_()
+        out_bias[:nd, :M_eff] = bias.to(out_bias.dtype)
+        return
+
     cols = torch.arange(n, device=dev)
     if has_win:
         off = base[:nd].to(torch.long)[:, None] + cols[None, :]

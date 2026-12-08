@@ -43,6 +43,7 @@ from sglang.kernels.ops.elementwise.window_unpartition_add import (
     can_use_window_unpartition_add,
     window_unpartition_add,
 )
+from sglang.kernels.spec import PlatformInfo
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config, is_ocr2_config
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
@@ -749,6 +750,16 @@ class PatchEmbed(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Ascend's internal-format conv reads the C-to-16 padding: this 3-channel
+        # stem becomes an HBM-bound 68 ms call, the fused operator is 0.2 ms.
+        if (
+            PlatformInfo.detect().device_type == "npu"
+            and self.proj.kernel_size == self.proj.stride
+            and self.proj.padding == (0, 0)
+        ):
+            from sgl_kernel_npu.operators.multimodal import patch_embed
+
+            return patch_embed(x, self.proj.weight, self.proj.bias)
         x = self.proj(x)
         # B C H W -> B H W C
         x = x.permute(0, 2, 3, 1)
