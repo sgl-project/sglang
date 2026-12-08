@@ -19,6 +19,7 @@ from sglang.kernels.ops.kvcache.msa_v1_compact_dequant import (
     dequant_nvfp4_page_table,
     gather_dequant_nvfp4_topk_pages_pair,
 )
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -626,6 +627,8 @@ class MSAV1DecodeAttentionPlan:
 
         self.qmul4_wrapper = None
         self.qmul4_fallback_reason = None
+        # Whether the wrapper's plan carries SGLang's precomputed work list.
+        self.precomputed_work_list = False
         if prefer_qmul4 and self.gqa_group_size in (8, 16):
             try:
                 wrapper = _DecodeAttentionWrapper()
@@ -641,6 +644,8 @@ class MSAV1DecodeAttentionPlan:
                 self.qmul4_wrapper = wrapper
             except Exception as error:
                 self.qmul4_fallback_reason = str(error)
+            if self.qmul4_wrapper is not None:
+                self.precomputed_work_list = self._install_work_list()
         elif prefer_qmul4:
             self.qmul4_fallback_reason = (
                 "Q8KV4 decode requires 8 or 16 local Q heads per KV head, got "
@@ -679,6 +684,31 @@ class MSAV1DecodeAttentionPlan:
                 sm_scale=self.sm_scale,
                 workspace_buffer=workspace_buffer,
             )
+
+    def _install_work_list(self) -> bool:
+        """Swap the package's direct-grid plan for the same items on a
+        precomputed work list (SGLANG_OPT_USE_MSA_DECODE_WORK_LIST); keep the
+        package's plan on any failure (it is untouched until the list is built)."""
+        if not envs.SGLANG_OPT_USE_MSA_DECODE_WORK_LIST.get():
+            return False
+        from sglang.srt.layers.attention.minimax_sparse_ops import msa_work_list
+
+        try:
+            return msa_work_list.maybe_install(
+                self.qmul4_wrapper,
+                batch_size=self.batch_size,
+                query_length=self.query_length,
+                num_kv_heads=self.num_kv_heads,
+                gqa_group_size=self.gqa_group_size,
+                device=self.device,
+            )
+        except Exception as error:
+            logger.warning(
+                "MSA-v1 decode attention keeps the package plan at %d rows: %s",
+                self.num_query_rows,
+                error,
+            )
+            return False
 
     @property
     def uses_qmul4(self) -> bool:
