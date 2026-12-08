@@ -33,6 +33,23 @@ def test_tiled_topk_lse_is_exact_against_the_reference(vocab):
     torch.testing.assert_close(lse.cpu(), ref_lse)
 
 
+@pytest.mark.parametrize("k", [8, 3])  # Triton and the non-power-of-two fallback
+def test_masked_topk_lse(k):
+    """Masking even the entire row must preserve LSE and distinct vocabulary IDs."""
+    # Leave one full scan group masked and one valid lane in the final tile.
+    logits = torch.full((2, 16385), -torch.inf, device="cuda", dtype=torch.float32)
+    logits[0, 42] = 5.0
+    logits[0, -1] = 3.0
+
+    vals, tokens, lse = lilicorr_topk_lse(logits, k)
+
+    torch.testing.assert_close(lse, torch.logsumexp(logits, dim=-1))
+    torch.testing.assert_close(vals, torch.topk(logits, k, dim=-1).values)
+    assert ((tokens >= 0) & (tokens < logits.size(1))).all()
+    assert (tokens.sort(dim=-1).values.diff(dim=-1) > 0).all()
+    torch.testing.assert_close(vals, logits.gather(1, tokens))
+
+
 def test_tied_bf16_logits_return_a_valid_selection():
     torch.manual_seed(6)
     logits = torch.randint(0, 64, (4, 8192), device="cuda").to(torch.bfloat16)
