@@ -46,7 +46,6 @@ class RequestRetirer:
         sampling_params_pool: SamplingParamsPool,
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
-        before_kv_release: Optional[Callable[[], None]] = None,
     ):
         self.tree_cache = tree_cache
         self.beam_coordinator = beam_coordinator
@@ -55,7 +54,6 @@ class RequestRetirer:
         self.sampling_params_pool = sampling_params_pool
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
-        self.before_kv_release = before_kv_release
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
 
@@ -95,10 +93,6 @@ class RequestRetirer:
 
     def release(self, req: Req, *, checkpoint: bool) -> None:
         """Give back what an ended request holds; the caller finishes and streams it."""
-        if self.before_kv_release is not None and (
-            req.kv.holds_kv or req.kv.holds_mamba
-        ):
-            self.before_kv_release()
         _leave_owner_list(req)
         record_exit(req, "release")
         if self.release_observer is not None:
@@ -122,10 +116,6 @@ class RequestRetirer:
 
     def retract(self, req: Req, *, offload_kv: bool) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""
-        if self.before_kv_release is not None and (
-            req.kv.holds_kv or req.kv.holds_mamba
-        ):
-            self.before_kv_release()
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
