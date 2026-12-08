@@ -201,7 +201,6 @@ def _accept_sampling_core(
     uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
     sampling_fn = chain_speculative_sampling_triton
     if block_verification:
-        # Startup validation rejects NPU, whose sampler has no block mode.
         sampling_fn = partial(sampling_fn, block_verification=True)
     sampling_fn(
         predicts=predicts,
