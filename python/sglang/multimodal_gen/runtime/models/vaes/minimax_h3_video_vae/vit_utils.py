@@ -182,8 +182,8 @@ def apply_rotary_pos_emb_qk(
         )
         return query, key
 
-    cos, sin = rotary_pos_emb[:2]
-    if rotary_emb is not None:
+    if rotary_emb is not None and rotary_pos_emb[0].shape[0] == 1:
+        cos, sin = rotary_pos_emb[:2]
         return rotary_emb(
             query=query,
             key=key,
