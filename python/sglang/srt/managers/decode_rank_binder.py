@@ -15,7 +15,9 @@ requests that rank will be decoding when this one starts. With
    binds it has sent that the rank's load report does not show yet.
 4. Home is the answer: it carries on. Another rank is the answer: home drops the
    request without telling prefill, and the controller re-sends its copy of the
-   request to the target, whose receiver takes the room over (``REBIND``).
+   request to the target, whose receiver takes the room over
+   (``BOOTSTRAP_REBIND``, which the prefill must have negotiated; a request
+   whose prefill has not is never asked about and stays home).
 
 Every decode request occupies the same number of batch rows, so the fewest
 requests is also the fewest rows.

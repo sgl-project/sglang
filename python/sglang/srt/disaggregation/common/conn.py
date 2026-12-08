@@ -49,11 +49,7 @@ from sglang.srt.disaggregation.common.header import (
     has_wire_header,
     peek_msg_type,
 )
-from sglang.srt.disaggregation.common.legacy import (
-    ABORT_TAG,
-    BOOTSTRAP_REBIND_TAG,
-    BOOTSTRAP_TAG,
-)
+from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
@@ -313,6 +309,13 @@ class CommonKVManager(BaseKVManager):
         "Failed to get kvcache from prefill instance, it might be dead"
     )
 
+    @classmethod
+    def offered_versions(
+        cls, disaggregation_mode: DisaggregationMode
+    ) -> SupportedVersions:
+        """The versions a manager of this role offers on /route."""
+        return cls.supported_versions
+
     def __init__(
         self,
         args: KVArgs,
@@ -338,7 +341,7 @@ class CommonKVManager(BaseKVManager):
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
         self.transfer_backend = get_disagg().disaggregation_transfer_backend
         self.supported_versions = cap_versions(
-            self.supported_versions,
+            self.offered_versions(disaggregation_mode),
             envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get(),
         )
         self.wire_codec = WireCodec(
@@ -1135,7 +1138,7 @@ class CommonKVManager(BaseKVManager):
             return False
         if has_wire_header(msg[0]):
             return self._handle_versioned_bootstrap_message(msg)
-        if msg[0] not in (BOOTSTRAP_TAG, BOOTSTRAP_REBIND_TAG, ABORT_TAG):
+        if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG):
             return False
         try:
             room = int(msg[1])
@@ -1149,10 +1152,6 @@ class CommonKVManager(BaseKVManager):
             self._notify_bootstrap(
                 room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
             )
-            return True
-        if msg[0] == BOOTSTRAP_REBIND_TAG:
-            self.note_peer_wire_version(endpoint[0], endpoint[1], LEGACY_WIRE)
-            self._rebind_bootstrap_room(room, endpoint)
             return True
         self._fail_bootstrap_room(room)
         return False
@@ -3197,7 +3196,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self._prefill_wait_start: Optional[float] = None
         self.abort_notified: bool = False
         # Late decode-rank binding: this rank takes over a room whose prefill
-        # is already complete, so init() sends REBIND instead of BOOTSTRAP.
+        # is already complete, so init() sends BOOTSTRAP_REBIND, not BOOTSTRAP.
         self.rebind: bool = False
         self._abort_generation: Optional[int] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
@@ -3519,6 +3518,11 @@ class CommonKVReceiver(BaseKVReceiver):
 
     def encode_to_prefill(self, body) -> List[bytes]:
         return self.kv_mgr.encode_shared(body, version=self.wire_version)
+
+    def can_rebind(self) -> bool:
+        """Whether the version negotiated with this receiver's prefill has the
+        message another decode rank needs to take the room over."""
+        return self.kv_mgr.wire_codec.speaks(BootstrapRebind, self.wire_version)
 
     @classmethod
     def _connect_to_bootstrap_server(cls, bootstrap_info: dict):

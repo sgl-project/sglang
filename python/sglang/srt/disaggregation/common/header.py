@@ -116,6 +116,10 @@ class WireCodec:
                 self._headers[(body, version)] = header
                 self._by_header[header[1:]] = (version, decoder)
 
+    def speaks(self, body: Type[msgspec.Struct], version: WireVersion) -> bool:
+        """Whether ``version`` defines a message with this body."""
+        return (body, version) in self._headers
+
     def encode(
         self,
         body: msgspec.Struct,

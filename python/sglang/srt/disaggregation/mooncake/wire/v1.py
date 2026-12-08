@@ -17,7 +17,6 @@ from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
     Bootstrap,
-    BootstrapRebind,
     Inbound,
     KvStatus,
     WireAuxData,
@@ -51,7 +50,6 @@ BODIES = {
     (MsgType.WATERMARK, TRANSPORT_VER): WireWatermark,
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
     (MsgType.BOOTSTRAP, TRANSPORT_VER): Bootstrap,
-    (MsgType.BOOTSTRAP_REBIND, TRANSPORT_VER): BootstrapRebind,
 }
 
 

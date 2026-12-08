@@ -17,7 +17,6 @@ from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
     Bootstrap,
-    BootstrapRebind,
     ChunkReady,
     StagingReq,
     StagingRsp,
@@ -29,7 +28,6 @@ logger = logging.getLogger(__name__)
 ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
 BOOTSTRAP_TAG = b"BOOTSTRAP"
-BOOTSTRAP_REBIND_TAG = b"REBIND"
 CHUNK_READY_TAG = b"CHUNK_READY"
 STAGING_REQ_TAG = b"STAGING_REQ"
 STAGING_RSP_TAG = b"STAGING_RSP"
@@ -122,15 +120,6 @@ def _encode_bootstrap(body: Bootstrap) -> List[bytes]:
         body.host.encode("ascii"),
         _ascii(body.port),
         _ascii(body.required_dst_info_num),
-    ]
-
-
-def _encode_bootstrap_rebind(body: BootstrapRebind) -> List[bytes]:
-    return [
-        BOOTSTRAP_REBIND_TAG,
-        _ascii(body.room),
-        body.host.encode("ascii"),
-        _ascii(body.port),
     ]
 
 
@@ -247,7 +236,6 @@ _ENCODERS: Dict[Type[msgspec.Struct], Callable[..., List[bytes]]] = {
     AbortNotification: _encode_abort,
     AbortAck: _encode_abort_ack,
     Bootstrap: _encode_bootstrap,
-    BootstrapRebind: _encode_bootstrap_rebind,
     ChunkReady: _encode_chunk_ready,
     StagingReq: _encode_staging_req,
     StagingRsp: _encode_staging_rsp,

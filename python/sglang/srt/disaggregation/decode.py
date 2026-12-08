@@ -1212,7 +1212,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # request owns a host KV backup that `retracted_queue` releases, and by
         # this point carries none of the markers `is_unadmitted_reject` reads,
         # so take the caller's word for it rather than sniffing.
-        moved_in = self.late_rank_bind and req.rid in self._moved_in_rids
+        # getattr: the door is also driven with a stand-in for the queue.
+        moved_in = getattr(self, "late_rank_bind", False) and (
+            req.rid in self._moved_in_rids
+        )
         if moved_in:
             self._moved_in_rids.discard(req.rid)
             # Counted even when refused below, so the controller stops
@@ -1755,6 +1758,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and not decode_req.waiting_for_input
             and not decode_req.is_rebootstrap
             and not _is_fake_transfer(decode_req.req)
+            # The prefill must know the message that moves the room.
+            and decode_req.kv_receiver.can_rebind()
         )
 
     def _ask_rank_bind(self, decode_req: DecodeRequest) -> None:

@@ -11,7 +11,6 @@ from unittest.mock import MagicMock, Mock, patch
 import msgspec
 
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import PrefillServerInfo
 from sglang.srt.disaggregation.common.header import (
@@ -21,14 +20,20 @@ from sglang.srt.disaggregation.common.header import (
     peek_msg_type,
 )
 from sglang.srt.disaggregation.common.messages import BootstrapRebind
-from sglang.srt.disaggregation.common.negotiation import WireVersion
+from sglang.srt.disaggregation.common.negotiation import (
+    LEGACY_WIRE,
+    WireVersion,
+    negotiate_versions,
+)
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
-from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVReceiver,
     MooncakeKVSender,
 )
+from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
+from sglang.srt.disaggregation.mooncake.wire import v2 as mooncake_v2
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
@@ -61,6 +66,8 @@ from sglang.test.scheduler_test_utils import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+HV1_TV2 = WireVersion(header_ver=1, transport_ver=2)
 
 
 def _load(rank, bound=0, applied=0, tokens=0, capacity=0, ts=1.0):
@@ -240,6 +247,38 @@ class TestSwitch(CustomTestCase):
                 self.assertFalse(self.enabled(**args))
 
 
+class TestWireVersion(CustomTestCase):
+    """The hand-over message is Mooncake's Transport Ver 2."""
+
+    def test_tv2_is_tv1_plus_the_rebind(self):
+        tv1 = {t: body for (t, ver), body in mooncake_v1.BODIES.items()}
+        tv2 = {t: body for (t, ver), body in mooncake_v2.BODIES.items()}
+        self.assertEqual({ver for _, ver in mooncake_v1.BODIES}, {1})
+        self.assertEqual({ver for _, ver in mooncake_v2.BODIES}, {2})
+        self.assertNotIn(MsgType.BOOTSTRAP_REBIND, tv1)
+        self.assertEqual(tv2, {**tv1, MsgType.BOOTSTRAP_REBIND: BootstrapRebind})
+        self.assertEqual(
+            [f.name for f in msgspec.structs.fields(BootstrapRebind)],
+            ["room", "host", "port"],
+        )
+
+    def test_a_decode_offers_tv2_only_with_the_switch(self):
+        tv1_only, with_tv2 = {0: (0, 0), 1: (1, 1)}, {0: (0, 0), 1: (1, 2)}
+        offered = MooncakeKVManager.offered_versions
+        gate = "sglang.srt.disaggregation.mooncake.conn.late_rank_bind_enabled"
+        with patch(gate, return_value=False):
+            self.assertEqual(offered(DisaggregationMode.DECODE), tv1_only)
+            self.assertEqual(offered(DisaggregationMode.PREFILL), with_tv2)
+        with patch(gate, return_value=True):
+            self.assertEqual(offered(DisaggregationMode.DECODE), with_tv2)
+        # Against a prefill that predates tv2 the pair stays on tv1.
+        self.assertEqual(
+            negotiate_versions(local=with_tv2, remote=tv1_only),
+            WireVersion(header_ver=1, transport_ver=1),
+        )
+        self.assertEqual(negotiate_versions(local=with_tv2, remote=with_tv2), HV1_TV2)
+
+
 class TestRebindTable(CustomTestCase):
     def setUp(self):
         self.table = DeferredBootstrap(timeout=10)
@@ -341,6 +380,11 @@ class TestRoomHandOver(CustomTestCase):
         mgr._send_multipart_locked = lambda endpoint, msg, **kw: self.wire.append(
             (endpoint, msg)
         )
+        mgr.wire_codec = WireCodec(
+            transport=TransportId.MOONCAKE,
+            versions=MooncakeKVManager.supported_versions,
+            bodies=MooncakeKVManager.wire_bodies,
+        )
         return mgr
 
     def flush(self):
@@ -352,10 +396,10 @@ class TestRoomHandOver(CustomTestCase):
                 self.assertTrue(self.prefill._handle_bootstrap_message(msg))
             else:
                 mgr = self.decodes[endpoint]
-                mgr.apply_kv_status(mgr.parse_legacy_kv_status(msg))
+                mgr.apply_kv_status(mgr.wire_codec.decode(msg).body)
         return seen
 
-    def receiver(self, mgr, *, rebind=False, room=1):
+    def receiver(self, mgr, *, rebind=False, room=1, version=HV1_TV2):
         receiver = MooncakeKVReceiver(mgr, "prefill:8998", room)
         receiver.rebind = rebind
         receiver.bootstrap_infos = [{"rank_ip": "prefill", "rank_port": 1}]
@@ -375,6 +419,8 @@ class TestRoomHandOver(CustomTestCase):
                 target_pp_ranks=[0],
                 required_dst_info_num=1,
                 required_prefill_response_num=1,
+                header_ver=version.header_ver,
+                transport_ver=version.transport_ver,
             )
         }
         sock = SimpleNamespace(
@@ -413,7 +459,7 @@ class TestRoomHandOver(CustomTestCase):
         target = self.receiver(self.target, rebind=True)
         self.assertEqual(target.poll(), KVPoll.Bootstrapping)
         seen = self.flush()
-        self.assertEqual(seen[0][1][0], b"REBIND")
+        self.assertEqual(peek_msg_type(seen[0][1][0]), MsgType.BOOTSTRAP_REBIND)
         self.assertEqual(seen[1][0], "tcp://decode:3")
         self.assertEqual(target.poll(), KVPoll.WaitingForInput)
         self.assertNotEqual(sender.poll(), KVPoll.Failed)
@@ -462,36 +508,34 @@ class TestRoomHandOver(CustomTestCase):
         self.assertNotIn(1, self.home.request_status)
         self.assertEqual(self.home.failure_records, {})
 
-    def test_versioned_rebind_moves_the_room_and_is_answered_in_kind(self):
+    def test_the_new_rank_is_answered_in_the_version_it_spoke(self):
         sender, home = self.ready_at_home()
         home.detach()
-        self.prefill.wire_codec = WireCodec(
-            transport=TransportId.MOONCAKE,
-            versions=MooncakeKVManager.supported_versions,
-            bodies=MooncakeKVManager.wire_bodies,
-        )
-        version = WireVersion(header_ver=1, transport_ver=1)
-        frames = self.prefill.wire_codec.encode(
-            BootstrapRebind(room=1, host="decode", port=3), version=version
-        )
-        self.assertEqual(peek_msg_type(frames[0]), MsgType.BOOTSTRAP_REBIND)
-        self.assertTrue(self.prefill._handle_bootstrap_message(frames))
-        self.assertEqual(
-            self.prefill.deferred_bootstrap.rooms[1].endpoints, [("decode", 3)]
-        )
-        self.assertEqual(self.prefill.peer_wire_version("decode", 3), version)
-        # The readiness goes to the new rank, in the version it spoke.
+        self.receiver(self.target, rebind=True)
+        _, rebind = self.wire.popleft()
+        self.assertEqual(self.prefill.wire_codec.decode(rebind).version, HV1_TV2)
+        self.assertTrue(self.prefill._handle_bootstrap_message(rebind))
+        self.assertEqual(self.prefill.peer_wire_version("decode", 3), HV1_TV2)
         ((endpoint, msg),) = self.wire
         self.assertEqual(endpoint, "tcp://decode:3")
-        status = self.prefill.wire_codec.decode(msg).body
-        self.assertEqual((status.room, status.status), (1, KVPoll.WaitingForInput))
+        inbound = self.target.wire_codec.decode(msg)
+        self.assertEqual(inbound.version, HV1_TV2)
+        self.assertEqual(
+            (inbound.body.room, inbound.body.status), (1, KVPoll.WaitingForInput)
+        )
         self.wire.clear()
 
-    def test_legacy_rebind_frames(self):
-        self.assertEqual(
-            legacy.encode(BootstrapRebind(room=7, host="decode", port=3)),
-            [b"REBIND", b"7", b"decode", b"3"],
-        )
+    def test_only_a_version_with_the_message_can_move_a_room(self):
+        for version, expected in (
+            (HV1_TV2, True),
+            (WireVersion(header_ver=1, transport_ver=1), False),
+            (LEGACY_WIRE, False),
+        ):
+            with self.subTest(version=version):
+                receiver = self.receiver(self.home, room=10, version=version)
+                self.assertEqual(receiver.can_rebind(), expected)
+                receiver.detach()
+                self.wire.clear()
 
     def test_rebind_of_a_room_prefill_already_failed_fails_the_target(self):
         sender, home = self.ready_at_home()
@@ -783,6 +827,14 @@ class TestDecodeRank(CustomTestCase):
             ),
         ):
             queue._update_handshake_waiters()
+
+    def test_a_prefill_that_cannot_move_the_room_is_not_asked_about(self):
+        entry = self.entry()
+        entry.kv_receiver.can_rebind.return_value = False
+        queue = self.queue_with(entry)
+        self.poll(queue)
+        self.assertEqual(self.questions, [])
+        self.assertTrue(entry.waiting_for_input)
 
     def test_ready_prefill_asks_once_and_allocates_nothing_yet(self):
         entry = self.entry()

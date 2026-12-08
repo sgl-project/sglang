@@ -101,7 +101,10 @@ the first rank.
 It applies to a decode server with more than one DP rank, attention TP and CP
 size one, no decode context parallelism and pipeline size one, launched by the Python entrypoint, without
 runtime PD role switching or elastic EP; elsewhere the variable has no effect.
-The prefill workers must run a revision that knows the room hand-over message.
+The hand-over message is part of Mooncake's control-plane Transport Ver 2, which
+a decode server offers only with this variable set. Requests whose prefill
+worker negotiated an older version, or uses another transfer backend, stay on
+the rank they arrived on.
 
 ## Profiling in PD Disaggregation Mode
 
