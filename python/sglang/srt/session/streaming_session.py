@@ -10,7 +10,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     TreeLock,
 )
-from sglang.srt.mem_cache.kv.advance import tracking_up_to
+from sglang.srt.mem_cache.kv.advance import TrackingAdvance, tracking_up_to
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils.common import ceil_align
@@ -137,7 +137,8 @@ class StreamingSession:
 
         resumes_from_checkpoint = self._resumes_from_checkpoint(slot.kv)
         if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != prefix_len:
-            # No checkpoint where the record ends: fully prefill.
+            # No checkpoint where the record ends: match the tree like a
+            # first turn.
             self.release_session(req.session.session_id)
             return None
 
@@ -331,12 +332,14 @@ class StreamingSession:
         """The record ends at its latest state checkpoint within the turn; the
         next turn recomputes the tokens after it. With no such checkpoint the
         record keeps its end and names none."""
-        self._storage().advance(
-            req,
-            tracking=tracking_up_to(
-                self.cache.req_to_token_pool, req.kv, req.kv.kv_allocated_len
-            ),
+        tracking = tracking_up_to(
+            self.cache.req_to_token_pool, req.kv, req.kv.kv_allocated_len
         )
+        if self.cache.token_to_kv_pool_allocator.state.ckpt_pool is not None:
+            # The staged copy reads its source from the quantized checkpoint
+            # pool, which holds no tracking slot.
+            tracking = TrackingAdvance(boundary=None, forget_previous=True)
+        self._storage().advance(req, tracking=tracking)
         checkpoint_len = req.kv.mamba_last_track_seqlen
         if checkpoint_len is not None:
             self._free_tail(req.kv, checkpoint_len)

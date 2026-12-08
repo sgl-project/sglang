@@ -51,30 +51,27 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
 def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
     """The tracking of a record cut at ``up_to`` while a forward may still be in
     flight: its latest checkpoint at or before ``up_to``, or none. That forward
-    may write the slot the next checkpoint goes to, so only the kept checkpoint
-    stays named, and the next one goes to the other slot."""
+    may write the other slot, so only the kept checkpoint stays named."""
     position = kv.mamba_last_track_idx
     if kv.mamba_ping_pong_track_buffer is None or position is None:
         return TrackingAdvance()
-    other = table.get_mamba_ping_pong_other_idx(position)
     last_len = kv.mamba_last_track_seqlen
-    if last_len is not None and last_len > up_to:
-        prev_len = kv.mamba_prev_track_seqlen
-        if (
-            other == position
-            or kv.mamba_ping_pong_empty[other]
-            or prev_len is None
-            or prev_len > up_to
-        ):
-            return TrackingAdvance(boundary=None, forget_previous=True)
-        return TrackingAdvance(
-            boundary=prev_len,
-            last_position=other,
-            next_position=position,
-            forget_previous=True,
-        )
+    if last_len is None or last_len <= up_to:
+        return TrackingAdvance(forget_previous=True)
+    other = table.get_mamba_ping_pong_other_idx(position)
+    prev_len = kv.mamba_prev_track_seqlen
+    if (
+        other == position
+        or kv.mamba_ping_pong_empty[other]
+        or prev_len is None
+        or prev_len > up_to
+    ):
+        return TrackingAdvance(boundary=None, forget_previous=True)
+    # The next checkpoint overwrites the one dropped.
     return TrackingAdvance(
-        next_position=position if table.enable_mamba_extra_buffer_lazy else other,
+        boundary=prev_len,
+        last_position=other,
+        next_position=position,
         forget_previous=True,
     )
 

@@ -10,9 +10,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
-def _table(slots: int, lazy: bool = False):
+def _table(slots: int):
     return SimpleNamespace(
-        enable_mamba_extra_buffer_lazy=lazy,
         get_mamba_ping_pong_other_idx=lambda idx: 1 - idx if slots == 2 else idx,
     )
 
@@ -61,8 +60,3 @@ def test_a_cut_record_takes_no_checkpoint_from_a_slot_that_holds_none():
     assert _cut(_table(slots=2), kv, 255)[0] is None
     kv = _kv(256, 128, last_idx=0)
     assert _cut(_table(slots=1), kv, 255)[0] is None
-
-
-def test_a_lazy_record_writes_its_next_checkpoint_over_the_kept_one():
-    kv = _kv(256, None, empty=(True, False))
-    assert _cut(_table(slots=2, lazy=True), kv, 300) == (256, 1, 1, None)
