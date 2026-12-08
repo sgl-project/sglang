@@ -143,6 +143,9 @@ jobs:
           merge-multiple: true
           pattern: flashmla-wheel-${{ matrix.wheel_arch }}
 
+      - name: Set up Python 3.12 venv
+        uses: ./.github/actions/setup-test-venv
+
       - name: Install wheel and deps
         run: |
           python3 -m pip install --upgrade pip

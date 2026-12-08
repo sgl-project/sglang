@@ -39,6 +39,10 @@ KIMI_K3_W4A8_32P_ENVS = {
     "SGLANG_DSPARK_FOLDED_PROPOSAL": "0",
     "SGLANG_DSPARK_STACKED_CTX_KV": "0",
     "SGLANG_DSPARK_EMBED_IN_GRAPH": "0",
+    # L3 MemFabric host-memory allocation (halMemCreate) can stall engine
+    # startup for many minutes on a degraded node; keep headroom above the
+    # warmup POST timeout the HTTP server uses before the engine is ready.
+    "SGLANG_WARMUP_TIMEOUT": "1800",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
