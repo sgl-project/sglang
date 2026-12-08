@@ -209,12 +209,15 @@ def get_default_hidden_dim(
     layer-dependent modules there, and delegate the rest back to this helper
     rather than re-deriving every branch.
     """
-    head_dim = getattr(
-        config, "head_dim", config.hidden_size // config.num_attention_heads
+    head_dim = getattr(config, "head_dim", None) or (
+        config.hidden_size // config.num_attention_heads
     )
     if module_name == "qkv_proj":
+        num_key_value_heads = (
+            getattr(config, "num_key_value_heads", None) or config.num_attention_heads
+        )
         return config.hidden_size, head_dim * (
-            config.num_attention_heads + config.num_key_value_heads * 2
+            config.num_attention_heads + num_key_value_heads * 2
         )
     elif module_name == "o_proj":
         o_head_dim = getattr(config, "v_head_dim", None) or head_dim
