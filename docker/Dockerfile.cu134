@@ -1080,7 +1080,8 @@ ARG GDRCOPY_VERSION=2.5.1
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
-    GDRCOPY_HOME=/usr/src/gdrdrv-${GDRCOPY_VERSION}/
+    GDRCOPY_HOME=/usr/src/gdrdrv-${GDRCOPY_VERSION}/ \
+    SGLANG_RUST_BUILD_MODE=never
 
 # Point Triton at the CUDA 13.4 toolkit's ptxas instead of its bundled copy.
 ENV TRITON_PTXAS_PATH=/usr/local/cuda-13.4/bin/ptxas \
