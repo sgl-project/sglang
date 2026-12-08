@@ -1257,9 +1257,7 @@ class TestPrefillAdder(CustomTestCase):
         budget = object.__new__(ChainPrefillBudget)
         budget.page_size = 16
         budget.windows = ()
-        budget.retirement = SimpleNamespace(
-            prefill_retire_lag=0, decode_retire_lag=0, eviction_interval=1
-        )
+        budget.retirement = WindowRetirement(0, 0, 1)
         budget.checkpoint_interval = 0
         budget._demands = {}
         # 48 owner tokens free; nothing else holds memory to give back.
@@ -1645,6 +1643,76 @@ class TestPrefillAdder(CustomTestCase):
 
         self.mock_tree_cache.init_load_back.side_effect = load_back
         return adder, req
+
+    def _build_window_bound_admission(self, *, interval, window_rows):
+        """A shared pool bounded only by a ``window_rows``-row window sub-pool
+        (page 64, window 127, prefix sharing)."""
+        allocator = self.create_token_allocator()
+        allocator.pools_share_memory = True
+        allocator.mamba_allocator = None
+        allocator.request_allocators = ()
+        allocator.window_pool_names.return_value = ("swa",)
+        allocator.sub_pool_roles.return_value = ("full", ("swa",), None)
+        allocator.pricing_key.return_value = None
+        allocator.admits.side_effect = lambda demand, **kwargs: (
+            demand.window_tokens["swa"] <= window_rows
+        )
+        allocator.create_prefill_budget.side_effect = lambda tree_cache, **kwargs: (
+            ChainPrefillBudget(allocator, tree_cache, **kwargs)
+        )
+        self.mock_token_allocator = allocator
+        tree = self.mock_tree_cache
+        tree.supports_mamba.return_value = False
+        tree.supports_prefix_sharing.return_value = True
+        tree.window_retain_size.side_effect = lambda component: 127
+        tree.transfers_in_flight.return_value = False
+        retirement = patch(
+            "sglang.srt.mem_cache.prefill_budget.window_retirement",
+            return_value=WindowRetirement(0, 1, interval),
+        )
+        retirement.start()
+        self.addCleanup(retirement.stop)
+        return self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=16384
+        )
+
+    def _req_after_cached_prefix(self, rid):
+        # A 36-token tail after a 4224-token cached prefix, not page aligned.
+        req = self._create_delayer_req(4260, rid=rid, max_new_tokens=1024)
+        req.prefix_len = 4224
+        req.kv.cache_protected_len = 4224
+        return req
+
+    def test_reservation_prices_the_window_as_admission(self):
+        """An unaligned tail commits the window rows admission priced."""
+        for interval, expected in ((128, 256), (256, 384)):
+            with self.subTest(interval=interval):
+                adder = self._build_window_bound_admission(
+                    interval=interval, window_rows=10**6
+                )
+                budget = adder.memory_budget
+                admitted = budget.request_demand(
+                    36, 1024, chunk_limit=16384, cached_tokens=4224
+                ).window_tokens["swa"]
+                self.assertEqual(admitted, expected)
+                req = self._req_after_cached_prefix("a")
+
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+
+                self.assertEqual(adder.can_run_list, [req])
+                self.assertEqual(budget.window_offsets["swa"], admitted)
+
+    def test_a_request_that_fits_at_its_admission_price_is_admitted(self):
+        """Room for two requests at their admission price admits both."""
+        adder = self._build_window_bound_admission(interval=128, window_rows=2 * 256)
+        reqs = [self._req_after_cached_prefix(rid) for rid in ("a", "b")]
+
+        for req in reqs:
+            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+
+        self.assertEqual(adder.can_run_list, reqs)
 
     def _unreserved_state_slots(self, adder):
         """Free state slots not yet promised to admitted requests."""
