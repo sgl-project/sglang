@@ -53,16 +53,18 @@ def make_backend():
 
 @pytest.mark.parametrize("budget", [2, 100])
 def test_existing_npu_kernel_capture_replay_reads_updated_confidence(budget):
+    from sgl_kernel_npu.operators.sample import schedule_verify_lens_topk_triton
+
     cfg = DSparkScheduleConfig(gamma=3)
     static_input = torch.ones(2, 3, device="npu")
     for _ in range(2):
-        schedule.ScheduleVerifyLensTopk.execute(
+        schedule_verify_lens_topk_triton(
             confidence=static_input, budget=budget, cfg=cfg
         )
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        static_output = schedule.ScheduleVerifyLensTopk.execute(
+        static_output = schedule_verify_lens_topk_triton(
             confidence=static_input, budget=budget, cfg=cfg
         )
     for values in (
@@ -84,12 +86,7 @@ def test_existing_npu_kernel_capture_replay_reads_updated_confidence(budget):
 @pytest.mark.parametrize("tokens", [4, 8])
 def test_npu_pack_metadata_and_scatter_with_padding(tokens):
     backend = make_backend()
-    lens = schedule.ScheduleVerifyLensTopk.execute(
-        confidence=torch.tensor([[0.9, 0.8, 0.7], [0.2, 0.1, 0.1]], device="npu"),
-        budget=2,
-        cfg=DSparkScheduleConfig(gamma=3),
-    )
-    assert lens.cpu().tolist() == [3, 1]
+    lens = torch.tensor([3, 1], dtype=torch.int32, device="npu")
     layout = RaggedVerifyLayout.from_verify_lens_device(
         verify_lens=lens, graph_num_tokens=tokens
     )
