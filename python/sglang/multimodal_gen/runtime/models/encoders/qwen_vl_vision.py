@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
@@ -11,26 +12,30 @@ import torch.nn.functional as F
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.distributed.utils import divide
-from sglang.srt.layers.attention.vision import (
-    VisionAttention,
-    VisionAttentionBackend,
-    VisionAttentionMetadata,
-    prepare_vision_attention_metadata,
-)
+from sglang.srt.layers.attention.vision import VisionAttention, VisionAttentionBackend
 from sglang.srt.runtime_context import get_parallel
 
 logger = init_logger(__name__)
 
 
-def packed_attention_metadata(cu_seqlens: torch.Tensor) -> VisionAttentionMetadata:
-    """Metadata shared by every layer; segment bounds are read to the host once."""
-    bounds = cu_seqlens.tolist()
-    return prepare_vision_attention_metadata(
-        cu_seqlens,
-        device=cu_seqlens.device,
-        max_seqlen=max(stop - start for start, stop in zip(bounds[:-1], bounds[1:])),
-        actual_seq_lengths_cpu=bounds[1:],
-    )
+@dataclass(frozen=True)
+class PackedSequenceMetadata:
+    """The `forward_metadata` the backends below read; bounds go to the host once."""
+
+    cu_seqlens: torch.Tensor
+    cu_seqlens_host: tuple[int, ...]
+    max_seqlen: int
+
+    @classmethod
+    def from_cu_seqlens(cls, cu_seqlens: torch.Tensor) -> PackedSequenceMetadata:
+        bounds = tuple(int(value) for value in cu_seqlens.tolist())
+        return cls(
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_host=bounds,
+            max_seqlen=max(
+                stop - start for start, stop in zip(bounds[:-1], bounds[1:])
+            ),
+        )
 
 
 class _PackedVarlenAttention(VisionAttentionBackend):
@@ -49,16 +54,16 @@ class _PackedVarlenAttention(VisionAttentionBackend):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        *,
-        forward_metadata: VisionAttentionMetadata,
-        **kwargs: Any,
+        cu_seqlens: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        forward_metadata: Optional[PackedSequenceMetadata] = None,
     ) -> torch.Tensor:
         return self.impl.forward_varlen(
             q,
             k,
             v,
             cu_seqlens=forward_metadata.cu_seqlens,
-            cu_seqlens_host=(0, *forward_metadata.actual_seq_lengths_cpu),
+            cu_seqlens_host=forward_metadata.cu_seqlens_host,
             max_seqlen=forward_metadata.max_seqlen,
         )
 
@@ -78,13 +83,13 @@ class _StridedSdpaAttention(VisionAttentionBackend):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        *,
-        forward_metadata: VisionAttentionMetadata,
-        **kwargs: Any,
+        cu_seqlens: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        forward_metadata: Optional[PackedSequenceMetadata] = None,
     ) -> torch.Tensor:
-        ends = forward_metadata.actual_seq_lengths_cpu
+        bounds = forward_metadata.cu_seqlens_host
         output = torch.empty_like(q)
-        for start, stop in zip((0, *ends[:-1]), ends):
+        for start, stop in zip(bounds[:-1], bounds[1:]):
             if start == stop:
                 continue
             segment = F.scaled_dot_product_attention(
@@ -143,4 +148,5 @@ def qwen_vl_vision_attention(
         prefix=prefix,
         use_data_parallel=replicated,
         eager_rotary=True,
+        packed_input=True,
     )

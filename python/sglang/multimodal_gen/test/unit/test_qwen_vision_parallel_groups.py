@@ -173,7 +173,8 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
         with torch.no_grad():
             for parameter in module.parameters():
                 parameter.copy_(torch.randn(parameter.shape, generator=generator) / 8)
-        x = torch.randn(1, 10, 32, generator=generator)
+        # packed tokens, as the towers pass them
+        x = torch.randn(10, 32, generator=generator)
         cu_seqlens = torch.tensor([0, 4, 10], dtype=torch.int32)
         with (
             torch.no_grad(),
@@ -190,9 +191,10 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                 return_value=nullcontext(),
             ),
         ):
-            metadata = qwen_vl_vision.packed_attention_metadata(cu_seqlens)
-            strided = module(x, cu_seqlens=cu_seqlens, forward_metadata=metadata)
+            metadata = qwen_vl_vision.PackedSequenceMetadata.from_cu_seqlens(cu_seqlens)
+            strided = module(x, forward_metadata=metadata)
             # what VisionAttention hands the "sdpa" string backend: dense copies
             module.pass_strided_qkv = False
-            dense = module(x, cu_seqlens=cu_seqlens, forward_metadata=metadata)
+            dense = module(x, forward_metadata=metadata)
+        self.assertEqual(strided.shape, x.shape)
         torch.testing.assert_close(strided, dense, rtol=0, atol=0)

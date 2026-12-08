@@ -1174,7 +1174,9 @@ def _rotate_in_float(
 class VisionAttentionBackend(nn.Module):
     """A caller-owned kernel passed to `VisionAttention` as `qkv_backend`.
 
-    `forward` takes the `QKV_BACKEND_IMPL` arguments; server args never replace it.
+    VisionAttention calls `forward(q, k, v, cu_seqlens=, attention_mask=,
+    forward_metadata=)` with q/k/v as [tokens, head, head_size] and the caller's
+    `forward_metadata` as given; server args never replace it.
     """
 
     # True when forward reads q/k/v through strides, like STRIDED_QKV_BACKENDS.
@@ -1191,6 +1193,9 @@ class VisionAttention(nn.Module):
         softmax_in_single_precision (bool, default to False):
             if ``True``, the softmax will be performed in single-precision
             Otherwise, it will be performed in half-precision
+        packed_input (bool, default to False): if ``True``, ``x`` is
+            ``[tokens, embed_dim]``; the projections run on it as given and
+            forward returns ``[tokens, embed_dim]``.
 
     """
 
@@ -1226,12 +1231,14 @@ class VisionAttention(nn.Module):
         use_sink: bool = False,
         window_size: Tuple[int, int] = (-1, -1),
         eager_rotary: bool = False,
+        packed_input: bool = False,
         **kwargs,
     ):
         super().__init__()
         self.eager_rotary = eager_rotary
         # read once, as the models that build ViT CUDA graphs read it at init
         self._rotary_eager = eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        self.packed_input = packed_input
         self.tp_size = 1 if use_data_parallel else get_parallel().attn_tp_size
         self.tp_rank = 0 if use_data_parallel else get_parallel().attn_tp_rank
         self.dropout = dropout
@@ -1270,7 +1277,8 @@ class VisionAttention(nn.Module):
         self.customized_position_embedding_applier = (
             customized_position_embedding_applier
         )
-        if isinstance(qkv_backend, VisionAttentionBackend):
+        self._caller_owned_backend = isinstance(qkv_backend, VisionAttentionBackend)
+        if self._caller_owned_backend:
             self.qkv_backend_name: str = type(qkv_backend).__name__
             self.qkv_backend = qkv_backend
             backend_accepts_strided_qkv = qkv_backend.accepts_strided_qkv
@@ -1389,6 +1397,13 @@ class VisionAttention(nn.Module):
             and customized_position_embedding_applier is None
             and self.sinks is None
             and not self._rl_on_policy_target
+        )
+        assert not packed_input or self._fast_qkv_parallel, (
+            "packed_input needs a QKV-parallel layer without qk_normalization, "
+            "a position embedding applier, sinks or an RL on-policy target"
+        )
+        assert not self._caller_owned_backend or self.sinks is None, (
+            "a caller-owned backend gets no sliding window or sinks"
         )
 
     @staticmethod
@@ -1558,9 +1573,12 @@ class VisionAttention(nn.Module):
                 full_attn,
                 kwargs,
             )
-        if x.dim() == 2:
-            x = x.unsqueeze(0)
-        bsz, s, _ = x.shape
+        if self.packed_input:
+            bsz, s = 1, x.shape[0]
+        else:
+            if x.dim() == 2:
+                x = x.unsqueeze(0)
+            bsz, s, _ = x.shape
         tokens = bsz * s
         head = self.num_attention_heads_per_partition
         qkv, _ = self.qkv_proj(x)
@@ -1596,23 +1614,36 @@ class VisionAttention(nn.Module):
             )
             q, k = rotary_fn(q, k, cos, sin)
 
-        output = self.qkv_backend.forward(
-            q=q,
-            k=k,
-            v=v,
-            bsz=bsz,
-            seq_len=s,
-            cu_seqlens=cu_seqlens,
-            attention_mask=attention_mask,
-            forward_metadata=forward_metadata,
-            sequence_lengths=kwargs.get("sequence_lengths"),
-            max_seqlen=kwargs.get("max_seqlen"),
-            output_ws=kwargs.get("output_ws"),
-            softmax_scale=self.softmax_scale,
-            window_size=(-1, -1),
-            s_aux=None,
-        )
-        output, _ = self.proj(output.reshape(bsz, s, -1))
+        if self._caller_owned_backend:
+            output = self.qkv_backend.forward(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_seqlens,
+                attention_mask=attention_mask,
+                forward_metadata=forward_metadata,
+            )
+        else:
+            output = self.qkv_backend.forward(
+                q=q,
+                k=k,
+                v=v,
+                bsz=bsz,
+                seq_len=s,
+                cu_seqlens=cu_seqlens,
+                attention_mask=attention_mask,
+                forward_metadata=forward_metadata,
+                sequence_lengths=kwargs.get("sequence_lengths"),
+                max_seqlen=kwargs.get("max_seqlen"),
+                output_ws=kwargs.get("output_ws"),
+                softmax_scale=self.softmax_scale,
+                window_size=(-1, -1),
+                s_aux=None,
+            )
+        if self.packed_input:
+            output, _ = self.proj(output.reshape(s, -1))
+        else:
+            output, _ = self.proj(output.reshape(bsz, s, -1))
         return output
 
     def _forward_general(
@@ -1770,22 +1801,32 @@ class VisionAttention(nn.Module):
             q_head_end = (self.tp_rank + 1) * self.num_attention_heads_per_partition
             s_aux = self.sinks[q_head_start:q_head_end]
 
-        output = self.qkv_backend.forward(
-            q=q,
-            k=k,
-            v=v,
-            bsz=bsz,
-            seq_len=s,
-            cu_seqlens=cu_seqlens,
-            attention_mask=attention_mask,
-            forward_metadata=forward_metadata,
-            sequence_lengths=sequence_lengths,
-            max_seqlen=max_seqlen,
-            output_ws=attn_output_ws,
-            softmax_scale=self.softmax_scale,
-            window_size=effective_window_size,
-            s_aux=s_aux,
-        )
+        if self._caller_owned_backend:
+            output = self.qkv_backend.forward(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_seqlens,
+                attention_mask=attention_mask,
+                forward_metadata=forward_metadata,
+            )
+        else:
+            output = self.qkv_backend.forward(
+                q=q,
+                k=k,
+                v=v,
+                bsz=bsz,
+                seq_len=s,
+                cu_seqlens=cu_seqlens,
+                attention_mask=attention_mask,
+                forward_metadata=forward_metadata,
+                sequence_lengths=sequence_lengths,
+                max_seqlen=max_seqlen,
+                output_ws=attn_output_ws,
+                softmax_scale=self.softmax_scale,
+                window_size=effective_window_size,
+                s_aux=s_aux,
+            )
 
         if self.use_qkv_parallel:
             # [b * s, h, head_size] --> [b, s, h * head_size]
