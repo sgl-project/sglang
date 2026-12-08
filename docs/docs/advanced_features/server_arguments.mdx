@@ -271,7 +271,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
     <tr>
       <td>`--on-fingerprint-mismatch`</td>
-      <td>Set to `reject` to check the caller's `x-render-fingerprint` on the Rust worker's gRPC Generate RPC (`SGLANG_RUST_SERVER=1` and `--grpc-port`). A mismatch returns `FAILED_PRECONDITION`. Callers may omit the header. With `--enable-metrics`, the `render_fingerprint` label on `sglang:render_info` reports the worker digest. Workers using `--skip-tokenizer-init` have no render fingerprint and fail to start in `reject` mode.</td>
+      <td>Set to `reject` to check the caller's `x-render-fingerprint` on the Rust worker's gRPC Generate RPC (`SGLANG_RUST_SERVER=1` and `--grpc-port`). A mismatch returns `FAILED_PRECONDITION`. Callers may omit the header. With `--enable-metrics`, the `render_fingerprint` label on `sglang:render_info` reports the worker digest. Workers using `--skip-tokenizer-init` have no render fingerprint and fail to start in `reject` mode. Multimodal workers also require resolved local preprocessing configuration in `reject` mode. Python fallback or external encoder configurations without it fail at startup. In `ignore` mode, these workers can start without publishing a render fingerprint.</td>
       <td>`"ignore"`</td>
       <td>`ignore`, `reject`</td>
     </tr>
