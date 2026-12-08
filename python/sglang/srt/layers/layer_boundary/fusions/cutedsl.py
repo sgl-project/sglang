@@ -26,12 +26,12 @@ from sglang.srt.layers.layer_boundary import (
 from sglang.srt.layers.layer_boundary.fusions.moe_finalize import MoeDeferredFinalize
 from sglang.srt.layers.layer_boundary.fusions.norm import fused_norm_gamma
 from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.layers.moe.utils import is_draft_moe_model
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
     get_exec,
-    get_flags,
     get_parallel,
 )
 
@@ -325,7 +325,7 @@ def install_cutedsl_fusion(
     the model must then pass the returned service as
     residual_batch.final_norm(finalize_norm=...).
     """
-    if get_flags().moe.in_speculative_scope:
+    if is_draft_moe_model():
         # A draft shares the target's process, which holds one workspace.
         return None
 
