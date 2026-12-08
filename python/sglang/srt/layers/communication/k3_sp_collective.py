@@ -164,6 +164,31 @@ def _symm_buffer(
     )
 
 
+def push_covers(num_tokens: int, device: torch.device, group=None) -> bool:
+    """Whether both K3 SP collectives over ``num_tokens`` rows on ``group`` push:
+    push output is stream-ordered and never aliases the SP stage boundary's buffers."""
+    state = _init_state()
+    if state is None or (group is not None and group is not state.group):
+        return False
+    if num_tokens <= 0 or num_tokens % state.group.world_size != 0:
+        return False
+    from sglang.kernels.ops.communication import sp_collective
+
+    for kind in ("all_gather", "reduce_scatter"):
+        dispatch = sp_collective.get_dispatch(
+            kind,
+            state.group.world_size,
+            _HIDDEN_SIZE,
+            num_tokens,
+            device,
+            element_size=2,
+            max_push_size=state.push_slot_bytes,
+        )
+        if dispatch is None or dispatch.strategy != "push":
+            return False
+    return True
+
+
 def requires_symmetric_rs(
     num_tokens: int, device: torch.device, element_size: int
 ) -> bool:
@@ -261,10 +286,9 @@ def _eligible(
 
 
 def reduce_scatter_res(
-    tensor: torch.Tensor, residual: Optional[torch.Tensor], *, push_only: bool = False
+    tensor: torch.Tensor, residual: Optional[torch.Tensor]
 ) -> Optional[torch.Tensor]:
-    """Return a fused local shard, or None when the NCCL fallback should run.
-    push_only: also None unless the push kernel, whose buffers are stream-ordered, runs."""
+    """Return a fused local shard, or None when the NCCL fallback should run."""
     state = _init_state()
     if state is None or not _eligible(state, tensor, residual):
         return None
@@ -279,7 +303,7 @@ def reduce_scatter_res(
         element_size=tensor.element_size(),
         max_push_size=state.push_slot_bytes,
     )
-    if dispatch is None or (push_only and dispatch.strategy != "push"):
+    if dispatch is None:
         return None
     output = torch.empty(
         (tensor.shape[0] // state.group.world_size, tensor.shape[1]),
@@ -373,11 +397,8 @@ def reduce_scatter_attn_res(
     return normed, prefix
 
 
-def all_gather(
-    tensor: torch.Tensor, *, push_only: bool = False
-) -> Optional[torch.Tensor]:
-    """Return the reassembled full batch, or None for the NCCL fallback.
-    push_only: also None unless the push kernel, whose output is stream-ordered, runs."""
+def all_gather(tensor: torch.Tensor) -> Optional[torch.Tensor]:
+    """Return the reassembled full batch, or None for the NCCL fallback."""
     state = _init_state()
     if state is None:
         return None
@@ -401,7 +422,7 @@ def all_gather(
         element_size=tensor.element_size(),
         max_push_size=state.push_slot_bytes,
     )
-    if dispatch is None or (push_only and dispatch.strategy != "push"):
+    if dispatch is None:
         return None
     output_shape = (global_tokens, tensor.shape[1])
     if dispatch.strategy == "push":

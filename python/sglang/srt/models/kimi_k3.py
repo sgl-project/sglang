@@ -834,8 +834,7 @@ class KimiK3MoE(nn.Module):
         # MegaMoE: the attention-TP shared experts' AG and RS also leave the main stream.
         self._shared_experts_stream = (
             shared_experts_stream
-            if envs.SGLANG_K3_SHARED_EXPERTS_SIDE_STREAM.get()
-            and self._sbo_shared_overlap
+            if self._sbo_shared_overlap
             and self._use_mega_moe
             and self._shared_experts_tp_group is parallel.attn_tp_group
             else None
@@ -1336,10 +1335,6 @@ class KimiK3MoE(nn.Module):
         return self._latent_norm(tensor_model_parallel_all_reduce(latent))
 
     def _gather_shared_expert_inputs(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self._shared_experts_stream is not None:
-            gathered = k3_sp_collective.all_gather(hidden_states, push_only=True)
-            if gathered is not None:
-                return gathered
         group = self._shared_experts_tp_group
         # The attention DP buffer spans the entire attention-TP replica.
         # Size this buffer from the subgroup's actual token shards instead.
@@ -1353,12 +1348,6 @@ class KimiK3MoE(nn.Module):
     def _reduce_scatter_shared_experts(
         self, shared_output: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        if self._shared_experts_stream is not None:
-            output = k3_sp_collective.reduce_scatter_res(
-                shared_output, None, push_only=True
-            )
-            if output is not None:
-                return output
         output = torch.empty_like(hidden_states)
         self._shared_experts_tp_group.reduce_scatter_tensor(output, shared_output)
         return output
@@ -1419,9 +1408,14 @@ class KimiK3MoE(nn.Module):
         #   current: front ---------- dispatch ---------- routed GEMMs -- tail
         #   alt:     all-gather ----- shared MLP -------- reduce-scatter
         fine_grained_overlap = self._can_overlap_shared_experts_npu(hidden_states)
-        # MegaMoE: AG + shared MLP on their own stream before the front, RS after MegaMoE.
+        # MegaMoE push batch: AG + shared MLP on their own stream before the front, RS after MegaMoE.
+        group = self._shared_experts_tp_group
         shared_on_stream = (
-            self._shared_experts_stream is not None and hidden_states.shape[0] > 0
+            self._shared_experts_stream is not None
+            and hidden_states.is_contiguous()
+            and k3_sp_collective.push_covers(
+                hidden_states.shape[0] * group.world_size, hidden_states.device, group
+            )
         )
         shared_stream = (
             self._shared_experts_stream if shared_on_stream else self.alt_stream
@@ -1440,7 +1434,7 @@ class KimiK3MoE(nn.Module):
             if shared_on_stream:
                 shared_stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(shared_stream):
-                    shared_input = self._gather_shared_expert_inputs(hidden_states)
+                    shared_input = k3_sp_collective.all_gather(hidden_states)
                     shared_gather_event = shared_stream.record_event()
                     shared_output = self.shared_experts(shared_input)
                 return
@@ -1478,8 +1472,8 @@ class KimiK3MoE(nn.Module):
                 )
                 shared_stream.wait_stream(current_stream)
                 with torch.cuda.stream(shared_stream):
-                    shared_output = self._reduce_scatter_shared_experts(
-                        shared_output, hidden_states
+                    shared_output = k3_sp_collective.reduce_scatter_res(
+                        shared_output, None
                     )
                     shared_event = shared_stream.record_event()
                 return expert_output
