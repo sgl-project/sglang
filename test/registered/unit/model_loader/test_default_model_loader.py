@@ -354,6 +354,7 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                 dtype=torch.float32,
                 quantization="modelopt_fp8",
                 _is_already_quantized=lambda: True,
+                is_lm_only=False,
             )
             loader = loader_mod.get_model_loader(
                 LoadConfig(load_format=LoadFormat.SHARDED_STATE), model_config
