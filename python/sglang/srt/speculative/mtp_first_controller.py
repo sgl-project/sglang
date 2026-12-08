@@ -33,9 +33,11 @@ class MTPFirstController:
             backend.forward_extend = backend.mtp_anchor_fa3
             return
         if type(backend).__name__ == "AscendAttnBackend":
+            if window != 4096:
+                raise ValueError("Non-4096 anchor windows are not supported on Ascend")
             from sglang.srt.speculative.mtp_anchor_ascend import AnchorAscendForward
 
-            backend.mtp_anchor_ascend = AnchorAscendForward(backend)
+            backend.mtp_anchor_ascend = AnchorAscendForward(backend, window=window)
             backend.forward_mtp = backend.mtp_anchor_ascend
             return
         if window != 4096:
@@ -233,6 +235,19 @@ class MTPFirstController:
                 row_start = row_end
         return torch.cat(outputs)
 
+    @staticmethod
+    def _request_prefill_complete(req, prefix, length):
+        extend_end = getattr(req, "extend_end", None)
+        if extend_end is not None and extend_end != prefix + length:
+            raise ValueError("Target/MTP prefill chunk boundary mismatch")
+        is_final = getattr(req, "extend_is_final", None)
+        if is_final is not None:
+            return bool(is_final)
+        full_ids = getattr(req, "full_untruncated_fill_ids", None)
+        if extend_end is None or full_ids is None:
+            raise ValueError("Ascend DMTP requires final-chunk metadata")
+        return extend_end == len(full_ids)
+
     @torch.no_grad()
     def prefill(self, batch, anchor, features):
         if getattr(self.native, 'bridge', None) is not None:
@@ -249,9 +264,7 @@ class MTPFirstController:
             self, "ascend_sequential", False
         ):
             complete = [
-                prefix + n == len(req.full_untruncated_fill_ids)
-                if hasattr(req, "full_untruncated_fill_ids")
-                else True
+                self._request_prefill_complete(req, prefix, n)
                 for req, prefix, n in zip(batch.reqs, prefixes, lengths)
             ]
             if not all(complete):

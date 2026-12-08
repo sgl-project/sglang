@@ -252,69 +252,6 @@ class DMTPWorkerV2(DFlashWorkerV2):
     def graph_part_enabled(self, part):
         return part in self.__dict__.get("_graph_enabled_parts", set())
 
-    def _forward_draft_fixed_eager_parity(self, forward_batch):
-        graph_runner = self.draft_model_runner.decode_cuda_graph_runner
-        backend = self.draft_model_runner.attn_backend
-        anchor = backend.mtp_anchor_ascend
-        original_can_run = graph_runner.can_run_graph
-        original_fixed_eager = anchor.fixed_eager
-        original_fixed_mode = anchor.fixed_mode
-        try:
-            anchor.fixed_eager = True
-            graph_runner.can_run_graph = lambda batch: False
-            backend.init_forward_metadata(forward_batch)
-            if not anchor.fixed_mode:
-                raise RuntimeError("DMTP parity did not select fixed-layout eager")
-            return self.draft_model_runner.forward(forward_batch)
-        finally:
-            graph_runner.can_run_graph = original_can_run
-            anchor.fixed_eager = original_fixed_eager
-            anchor.fixed_mode = original_fixed_mode
-
-    def _check_draft_forward_parity(self, forward_batch, bs, graph_logits_output):
-        graph_hidden = graph_logits_output.hidden_states.clone()
-        backend = self.draft_model_runner.attn_backend
-        anchor = backend.mtp_anchor_ascend
-        graph_slots = anchor.visible_slots[:bs].clone()
-        graph_mask = anchor.visible_mask[:bs].clone()
-        eager_out = self._forward_draft_fixed_eager_parity(forward_batch)
-        eager_hidden = eager_out.logits_output.hidden_states
-        slots_equal = torch.equal(graph_slots, anchor.visible_slots[:bs])
-        mask_equal = torch.equal(graph_mask, anchor.visible_mask[:bs])
-        hidden_equal = torch.equal(graph_hidden, eager_hidden)
-        graph_runner = self.draft_model_runner.decode_cuda_graph_runner
-        logger.info(
-            "DMTP_DRAFT_METADATA_DEBUG B=%d graph_seq=%s live_seq=%s "
-            "graph_req=%s live_req=%s graph_blocks=%s eager_blocks=%s "
-            "graph_valid=%s eager_valid=%s graph_out=%s live_out=%s",
-            bs,
-            graph_runner.buffers.seq_lens[:bs].cpu().tolist(),
-            forward_batch.seq_lens.cpu().tolist(),
-            graph_runner.buffers.req_pool_indices[:bs].cpu().tolist(),
-            forward_batch.req_pool_indices.cpu().tolist(),
-            graph_slots[:, -8:].cpu().tolist(),
-            anchor.visible_slots[:bs, -8:].cpu().tolist(),
-            graph_mask.sum(dim=-1).cpu().tolist(),
-            anchor.visible_mask[:bs].sum(dim=-1).cpu().tolist(),
-            graph_runner.buffers.out_cache_loc[: bs * 8].cpu().tolist(),
-            forward_batch.out_cache_loc.cpu().tolist(),
-        )
-        logger.info(
-            "DMTP_DRAFT_FORWARD_PARITY B=%d hidden_exact=%s slots_exact=%s "
-            "mask_exact=%s fixed_mode=%s fixed_eager=%s max_abs_error=%s",
-            bs,
-            hidden_equal,
-            slots_equal,
-            mask_equal,
-            anchor.fixed_mode,
-            anchor.fixed_eager,
-            0.0
-            if hidden_equal
-            else (graph_hidden.float() - eager_hidden.float()).abs().max().item(),
-        )
-        if not (hidden_equal and slots_equal and mask_equal and anchor.fixed_mode):
-            raise RuntimeError("DMTP draft graph/fixed-eager forward parity failed")
-
     def _install_graph_experiment(self):
         if self.__dict__.get("_graph_experiment_installed", False):
             return

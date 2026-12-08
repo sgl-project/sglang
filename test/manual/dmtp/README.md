@@ -72,17 +72,19 @@ controls are experiment interfaces, not production scheduling policy.
 
 The Ascend adapter gathers the most recent 4096 committed-prefix positions plus
 eight draft slots into a right-aligned, statically shaped masked SDPA layout.
-Its slot and mask preparation is captured in the graph, so replay consumes live
-pool mappings rather than capture-time addresses. Ascend graph metadata also
-contains an eight-token verify-length adjustment; the adapter removes that
-adjustment when deriving the committed prefix. The eager path retains its
-original variable-length behavior unless
+Startup rejects any other configured anchor window instead of silently reading
+4096 tokens. Slot and mask preparation is captured in the graph, so replay
+consumes live pool mappings rather than capture-time addresses. Ascend dense
+graph metadata also contains an eight-token verify-length adjustment. Before
+removing that adjustment, the adapter checks that both the live batch and
+attention metadata lengths equal committed prefix + 8; paged, MLA and quantized
+layouts with independent length buffers are rejected rather than shifting the
+window. The eager path retains its original variable-length behavior unless
 `SGLANG_DMTP_ASCEND_FIXED_SDPA_EAGER=1` explicitly selects the same fixed layout.
-`SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK=1` adds a first-pass-per-batch comparison
-of graph and fixed-layout eager hidden states, slots and masks. It explicitly
-selects fixed-layout eager for the reference even when `FIXED_SDPA_EAGER=0`, and
-requires the draft graph switch at startup; use it during warmup, not for
-performance measurements.
+Use separate server processes for fixed-eager/graph A/B and token-parity checks.
+`SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK` is rejected at startup: repeating a live
+batch would write the same KV slots and in-place recurrent state twice, so its
+result is not valid online token-parity evidence.
 
 Ascend native-MTP prefill and prefix-cache hits rebuild all native tokens in
 256-token continuation chunks whenever a prefix is present or the input exceeds
@@ -117,12 +119,11 @@ TPOT speedups are 1.3178x and 1.2925x respectively.
 All 12 measured requests matched the non-speculative reference token for token;
 all six eager/graph pairs matched, with unchanged accept lengths. Both TP ranks
 completed 126 decode rounds at B1 and 90 at B2. Real target and draft replays
-were audited, and no selector or native-MTP graph was used. Full draft hidden
-states, slots and masks matched between graph and fixed-layout eager on both
-ranks. Separate B1/B2 operator probes changed prefix/Q/K/V and found graph and
-same-layout eager output, K-pool and V-pool bitwise equal. Fixed masked SDPA is
-not bitwise equal to the original variable-length eager attention, so this is
-not a claim of bitwise equivalence between those two attention implementations.
+were audited, and no selector or native-MTP graph was used. Separate B1/B2
+operator probes changed prefix/Q/K/V and found graph and same-layout eager
+output, K-pool and V-pool bitwise equal. Fixed masked SDPA is not bitwise equal
+to the original variable-length eager attention, so this is not a claim of
+bitwise equivalence between those two attention implementations.
 
 At commit `9231b39`, the complete manual regression suite passed 79 tests,
 including the eight fixed-graph tests in `test_ascend_fixed_graph.py`. That
@@ -163,10 +164,11 @@ audited in the relevant graph configurations, including both DFlash2 runners.
 This exceeds the 1.10x end-to-end threshold at both measured batch sizes, without
 claiming coverage of other workloads.
 
-B1/B2 first-pass parity passed on both ranks with `DRAFT_PARITY_CHECK=1` and
-`FIXED_SDPA_EAGER=0`: hidden states, slots and masks matched the explicitly
-selected fixed-layout eager reference exactly. The original switch value was
-restored after the check. A separate dummy-weight draft-only startup test showed
+The earlier same-process `DRAFT_PARITY_CHECK` diagnostic is retired: its second
+forward repeated live KV writes and could also mutate recurrent state, so it is
+not accepted as online token-parity evidence. Fixed-eager and graph outputs must
+be compared in separate processes; the KV-safe operator probes above remain
+independent evidence. A separate dummy-weight draft-only startup test showed
 real draft replay with no target replay. The target/fixed-eager run archived 905
 complete phase records per TP rank, including the final EXTEND record, without an
 extra flush request. At commit `2ad2821`, the complete manual suite passed
@@ -237,9 +239,11 @@ reconstruction on the NPU rather than inferring it from the CPU operation
 count.
 
 The 24.1037-second prefix hit includes a **21.94-second first DECODE round**;
-the remaining five rounds took **72–77 ms** per rank. It is therefore not a
-steady-state cache-hit latency claim, and the cause of that first-round tail
-is not established by this test. The second 32K run also required SIGKILL
+the remaining five rounds took **72–77 ms** per rank. That first round includes
+the deferred native-MTP reconstruction: the final target chunk serially replays
+128 chunks of 256 tokens. It is therefore concentrated cold/prefix-rebuild work,
+not an unexplained steady-state cache-hit tail. This run did not separately time
+the native subphase. The second 32K run also required SIGKILL
 during harness shutdown after 180 seconds; all requests and the health check
 had completed, but this is not a successful graceful-shutdown test.
 
@@ -281,3 +285,15 @@ to every workload. No-spec exited normally on SIGTERM. All three speculative
 servers required SIGKILL during harness shutdown after their requests and
 health checks had passed, so graceful speculative shutdown remains an open
 issue. These results do not establish B>2, sampling or production-load SLAs.
+
+
+### Stacked rebase validation, 2026-12-08
+
+The Ascend history was restacked directly onto common DMTP #50270 at `1e6df3d`.
+The original eager and graph commits remain unchanged; only the review fix is
+transplanted after them, without either upstream-main merge commit. The rebased
+source and its #50270 base passed **107 manual tests**, with two CUDA-only skips
+and no failures. This covers the actual stacked-source combination rather than
+the later main-merge combination. It does not establish real NPU operator
+compatibility, token parity, graph replay or performance for the new head;
+same-recipe TP2 validation remains required.
