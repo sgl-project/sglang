@@ -840,6 +840,9 @@ class DeepseekSparseAttnBackend(
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
+    # gfx950 target verify: the BF16 -> FP8 cast table of the sparse-attention
+    # input pack; None keeps the separate launches.
+    _verify_input_pack_table: Optional[torch.Tensor] = None
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1227,6 +1230,8 @@ class DeepseekSparseAttnBackend(
             return_indexer_topk=get_exec().features.enable_return_indexer_topk,
             hisparse_enabled=self.hisparse_coordinator is not None,
         )
+        if _IS_GFX95:
+            self._verify_input_pack_table = dsa_backend_hip.init_verify_input_pack(self)
 
         if self.dsa_prefill_impl == "triton_sparse_mla":
             _validate_triton_sparse_mla_backend(
@@ -3078,6 +3083,28 @@ class DeepseekSparseAttnBackend(
                 f"prefill batches only; got forward_mode={forward_batch.forward_mode.name} "
                 "(DLLM_EXTEND under --dllm-algorithm)."
             )
+
+        # gfx950 target verify: the PAGED page table and the FP8 query of the
+        # TileLang call in one launch, bit-identical to the launches below.
+        if (
+            _IS_GFX95
+            and self._verify_input_pack_table is not None
+            and dsa_impl == "tilelang"
+            and forward_batch.forward_mode.is_target_verify()
+            and topk_transform_method == TopkTransformMethod.PAGED
+        ):
+            packed = dsa_backend_hip.pack_tilelang_verify_inputs(
+                self, q_nope, q_rope, kv_cache, topk_indices, metadata
+            )
+            if packed is not None:
+                q_all, page_table_1 = packed
+                return self._forward_tilelang(
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                )
 
         if self.use_fused_topk and not dcp_gathered:
             if topk_indices is not None:
