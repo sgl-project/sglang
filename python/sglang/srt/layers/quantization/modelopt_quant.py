@@ -65,6 +65,7 @@ from sglang.srt.layers.quantization.utils import (
     is_layer_skipped,
     per_tensor_dequantize,
     requantize_with_max_scale,
+    swap_w13_to_w31,
     swizzle_blockscale,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -1169,22 +1170,28 @@ def _pad_modelopt_fp8_moe_weights(
     w2: torch.Tensor,
     is_gated: bool,
     alignment: int = 16,
+    *,
+    swap_halves: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-pad the intermediate dimension, preserving gated W13 packing."""
+    """Zero-pad the intermediate dimension, optionally swapping gated W13 halves."""
     num_shards = 2 if is_gated else 1
     isp = w13.shape[1] // num_shards
     if isp % alignment == 0:
+        if is_gated and swap_halves:
+            return swap_w13_to_w31(w13).contiguous(), w2
         return w13, w2
 
     pad_amount = round_up(isp, alignment) - isp
     if is_gated:
-        # W13 is [Up, Gate]; pad each half so the half-split stays aligned.
-        up_weight = w13[:, :isp, :]
-        gate_weight = w13[:, isp:, :]
+        # Pad each W13 half independently so the half-split stays aligned.
+        first_half = w13[:, :isp, :]
+        second_half = w13[:, isp:, :]
+        if swap_halves:
+            first_half, second_half = second_half, first_half
         w13 = torch.cat(
             [
-                torch.nn.functional.pad(up_weight, (0, 0, 0, pad_amount)),
-                torch.nn.functional.pad(gate_weight, (0, 0, 0, pad_amount)),
+                torch.nn.functional.pad(first_half, (0, 0, 0, pad_amount)),
+                torch.nn.functional.pad(second_half, (0, 0, 0, pad_amount)),
             ],
             dim=1,
         )
@@ -1283,6 +1290,14 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             )
             layer.register_parameter("w13_input_scale", w13_input_scale)
             layer.register_parameter("w2_input_scale", w2_input_scale)
+
+        layer._w13_cutlass_swapped = False
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        """Undo the gated CUTLASS W13 [Gate, Up] -> [Up, Gate] swap."""
+        if layer._w13_cutlass_swapped:
+            layer.w13_weight.data = swap_w13_to_w31(layer.w13_weight.data).contiguous()
+            layer._w13_cutlass_swapped = False
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Process FP8 MoE weights after loading from serialized checkpoint.
@@ -1385,15 +1400,26 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             )
             layer.fc1_input_dequant = Parameter(input_scale, requires_grad=False)
 
-            # flashinfer_cutlass requires intermediate_size to be a multiple of 16.
+            needs_swap = (
+                layer.moe_runner_config.is_gated and not layer._w13_cutlass_swapped
+            )
+            # FlashInfer CUTLASS gated MoE expects W13 in [Up, Gate] order,
+            # while FusedMoE loads [Gate, Up] (w1 then w3, or gate-first fused
+            # gate_up_proj). Swap after per-shard requantization so w1/w3 scales
+            # match their own rows, and fold swap with padding when unaligned
+            # (flashinfer_cutlass requires intermediate_size % 16 == 0).
             w13, w2 = _pad_modelopt_fp8_moe_weights(
                 layer.w13_weight,
                 layer.w2_weight,
                 is_gated=layer.moe_runner_config.is_gated,
+                swap_halves=needs_swap,
             )
             if w13 is not layer.w13_weight:
                 layer.w13_weight = Parameter(w13, requires_grad=False)
+            if w2 is not layer.w2_weight:
                 layer.w2_weight = Parameter(w2, requires_grad=False)
+            if needs_swap:
+                layer._w13_cutlass_swapped = True
 
             # All-None unless the runner config carries a clamp limit.
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
