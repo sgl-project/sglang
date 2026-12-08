@@ -68,6 +68,71 @@ class TestInkling2PreHopperGates(CustomTestCase):
                 prefer_triton_fallbacks(_rocm(gfx_major)), f"gfx{gfx_major}"
             )
 
+    def test_attn_res_cpu_fallback_forwards_eps(self):
+        import torch
+
+        from sglang.kernels.ops.attention.inkling2_attn_res_ref import attn_res_ref
+        from sglang.kernels.ops.attention.inkling2_attn_res_triton import (
+            attn_res_fused,
+        )
+
+        torch.manual_seed(917)
+        for dtype in (torch.float32, torch.bfloat16):
+            for normalize_values in (False, True):
+                for n_blocks in (2, 5):
+                    for eps in (1e-6, 0.1):
+                        with self.subTest(
+                            dtype=dtype,
+                            normalize_values=normalize_values,
+                            n_blocks=n_blocks,
+                            eps=eps,
+                        ):
+                            blocks = [
+                                torch.randn(3, 8, dtype=torch.float32)
+                                .mul(0.01)
+                                .to(dtype)
+                                for _ in range(n_blocks)
+                            ]
+                            addend = torch.randn(3, 8).mul(0.001).to(dtype)
+                            queries = torch.randn(2, 8).mul(0.5)
+                            actual = attn_res_fused(
+                                blocks,
+                                addend,
+                                queries,
+                                normalize_values=normalize_values,
+                                eps=eps,
+                            )
+                            expected = attn_res_ref(
+                                blocks,
+                                addend,
+                                queries,
+                                normalize_values=normalize_values,
+                                eps=eps,
+                            )
+                            self.assertEqual(len(actual), len(expected))
+                            for actual_q, expected_q in zip(actual, expected):
+                                torch.testing.assert_close(
+                                    actual_q, expected_q, rtol=0, atol=0
+                                )
+
+    def test_attn_res_empty_tokens_forward_eps(self):
+        import torch
+
+        from sglang.kernels.ops.attention.inkling2_attn_res_ref import attn_res_ref
+        from sglang.kernels.ops.attention.inkling2_attn_res_triton import (
+            attn_res_fused,
+        )
+
+        blocks = [torch.empty(0, 8)]
+        queries = torch.randn(1, 8)
+        with patch(
+            "sglang.kernels.ops.attention.inkling2_attn_res_ref.attn_res_ref",
+            wraps=attn_res_ref,
+        ) as reference:
+            actual = attn_res_fused(blocks, None, queries, eps=0.1)
+        self.assertEqual(actual[0].shape, (0, 8))
+        self.assertEqual(reference.call_args.kwargs["eps"], 0.1)
+
     def test_rms_norm_picks_the_triton_kernel_on_sm80(self):
         from sglang.srt.models.inkling_common.inkling2_norm import RMSNorm
 

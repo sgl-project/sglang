@@ -145,7 +145,7 @@ def _attn_res_kernel(
             tl.store(out + q * stride_out + token * H + offs_h, y, mask=mask_h)
 
 
-def _fallback(blocks, partial_addend, queries, normalize_values):
+def _fallback(blocks, partial_addend, queries, normalize_values, eps):
     from sglang.kernels.ops.attention.inkling2_attn_res_ref import attn_res_ref
 
     return attn_res_ref(
@@ -153,6 +153,7 @@ def _fallback(blocks, partial_addend, queries, normalize_values):
         partial_addend,
         queries,
         normalize_values=normalize_values,
+        eps=eps,
     )
 
 
@@ -178,10 +179,10 @@ def attn_res_fused(
         or not queries.is_contiguous()
         or len(blocks) > _MAX_SOURCES
     ):
-        return _fallback(blocks, partial_addend, queries, normalize_values)
+        return _fallback(blocks, partial_addend, queries, normalize_values, eps)
     tokens, width = base.shape
     if tokens == 0 or width == 0:
-        return _fallback(blocks, partial_addend, queries, normalize_values)
+        return _fallback(blocks, partial_addend, queries, normalize_values, eps)
 
     sources = [*blocks, partial_addend] if partial_addend is not None else list(blocks)
     for source in sources:
