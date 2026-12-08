@@ -535,7 +535,6 @@ def handle_dwdp(server_args: Any):
     assert cfg.speculative_algorithm is None, (
         "DWDP does not support speculative decoding (MTP/draft workers)"
     )
-    assert cfg.pp_size == 1, "DWDP requires pp_size == 1"
     assert not cfg.enable_two_batch_overlap, (
         "DWDP's prefetch event protocol does not support two-batch overlap"
     )

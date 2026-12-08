@@ -40,13 +40,31 @@ class DwdpManager:
 
         self._weight_manager: Optional[DWDPWeightManager] = None
         self._moe_layer_indices: List[int] = []
+        self._setup_done: bool = False
 
     def setup(self, model: nn.Module) -> None:
-        if self._weight_manager is not None:
+        if self._setup_done or self._weight_manager is not None:
             return
 
+        parallel = get_parallel()
         moe_layers = self._collect_moe_layers(model)
+        if parallel.pp_size > 1:
+            has_moe: List[bool] = [False] * parallel.pp_size
+            dist.all_gather_object(
+                has_moe, bool(moe_layers), group=parallel.pp_group.cpu_group
+            )
+        else:
+            has_moe = [bool(moe_layers)]
+
         if not moe_layers:
+            if parallel.pp_size > 1 and any(has_moe):
+                logger.info(
+                    f"DWDP: no FusedMoE layers on PP stage "
+                    f"{parallel.pp_rank}/{parallel.pp_size}; "
+                    f"skipping DWDP weight setup on this stage."
+                )
+                self._setup_done = True
+                return
             raise RuntimeError(
                 f"DWDP is enabled but no FusedMoE layers were found in "
                 f"{type(model).__name__}"
@@ -84,7 +102,7 @@ class DwdpManager:
             local_params, self.layout.num_routed_experts
         )
 
-        group = get_parallel().tp_group
+        group = parallel.tp_group
         transport = DWDPTransport.create(
             layer_weight_specs=layer_weight_specs,
             local_params=local_params,
@@ -123,6 +141,7 @@ class DwdpManager:
                 }
             )
         self._allgather_small_params(moe_layers, group)
+        self._setup_done = True
 
         logger.info("DWDP setup complete.")
 
@@ -142,6 +161,9 @@ class DwdpManager:
         if self._weight_manager is not None:
             self._weight_manager.release()
             self._weight_manager = None
+        self.layout = None
+        self._moe_layer_indices.clear()
+        self._setup_done = False
 
     @staticmethod
     def _collect_moe_layers(model: nn.Module) -> List[Tuple[int, FusedMoE]]:
