@@ -3,12 +3,18 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+from sglang.kernels.ops.speculative import spec_tree
 from sglang.srt.arg_groups.speculative_hook import _check_oot_speculative_algorithm
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.speculative import eagle_worker_v2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -97,6 +103,88 @@ class TestOOTSpecGraphRunnerSelection(CustomTestCase):
             worker.cuda_graph_runner_for_draft_extend,
             runners["draft_extend"].return_value,
         )
+
+
+class TestPlatformTreeOps(CustomTestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        for name in (
+            "_is_cpu",
+            "_is_cuda",
+            "_is_hip",
+            "_is_musa",
+            "_is_npu",
+            "_is_xpu",
+        ):
+            self.stack.enter_context(patch.object(spec_tree, name, False))
+        self.platform = Mock(spec=SRTPlatform)
+        self.platform.device_name = "external"
+        self.platform.is_out_of_tree.return_value = True
+        self.stack.enter_context(
+            patch.object(spec_tree, "current_platform", self.platform)
+        )
+        self.build_args = tuple(torch.tensor([i]) for i in range(8)) + (
+            2,
+            3,
+            4,
+            spec_tree.TreeMaskMode.QLEN_ONLY,
+        )
+        self.verify_args = dict(
+            zip(
+                (
+                    "predicts",
+                    "accept_index",
+                    "accept_token_num",
+                    "candidates",
+                    "retrieve_index",
+                    "retrieve_next_token",
+                    "retrieve_next_sibling",
+                    "target_predict",
+                ),
+                (torch.tensor([i]) for i in range(8)),
+            )
+        )
+
+    def test_tree_build_uses_platform_and_rejects_missing_kernel(self):
+        def build(*args):
+            self.assertEqual(len(args), 12)
+            for actual, expected in zip(args, self.build_args):
+                self.assertIs(actual, expected)
+            for output in args[3:8]:
+                output.fill_(42)
+
+        kernel = Mock(side_effect=build)
+        self.platform.get_eagle_tree_build_fn.return_value = kernel
+        self.assertIsNone(spec_tree.build_tree_kernel_efficient_func(*self.build_args))
+        kernel.assert_called_once()
+        for output in self.build_args[3:8]:
+            self.assertEqual(output.item(), 42)
+        self.platform.get_eagle_tree_build_fn.return_value = None
+        with self.assertRaisesRegex(NotImplementedError, "EAGLE tree construction"):
+            spec_tree.build_tree_kernel_efficient_func(*self.build_args)
+
+    def test_greedy_verify_uses_platform_and_rejects_missing_kernel(self):
+        result = object()
+
+        def verify(**kwargs):
+            self.assertEqual(kwargs.keys(), self.verify_args.keys())
+            for name, value in kwargs.items():
+                self.assertIs(value, self.verify_args[name])
+            kwargs["predicts"].fill_(42)
+            return result
+
+        self.platform.get_eagle_tree_verify_greedy_fn.return_value = Mock(
+            side_effect=verify
+        )
+        self.assertIs(spec_tree.verify_tree_greedy_func(**self.verify_args), result)
+        self.platform.get_eagle_tree_verify_greedy_fn.return_value.assert_called_once()
+        self.assertEqual(self.verify_args["predicts"].item(), 42)
+        self.platform.get_eagle_tree_verify_greedy_fn.return_value = None
+        with self.assertRaisesRegex(
+            NotImplementedError, "EAGLE greedy tree verification"
+        ):
+            spec_tree.verify_tree_greedy_func(**self.verify_args)
 
 
 if __name__ == "__main__":
