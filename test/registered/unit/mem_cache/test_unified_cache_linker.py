@@ -941,17 +941,18 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend.prefetch_futures[-1].set_result(True)
         cache.linker.check_prefetch_events()
 
-        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(list(range(1, 7)))))
+        match = self._match(cache, req)
         assert match.device_prefix_len == 6
         assert cache.tree_core.is_external_cache_stored(match.last_device_node)
         assert offloaded == []
 
-        extended = list(range(1, 9))
-        value = torch.arange(8, dtype=torch.int64)
+        prefix = cache.path_device_indices(match.last_device_node)
+        new_slots = allocator.alloc(2)
+        extended = array("q", range(1, 9))
         cache.insert(
             InsertParams(
                 key=RadixKey(extended),
-                value=value,
+                value=torch.cat([prefix, new_slots]),
                 prev_prefix_len=6,
                 inserted_len=6,
             )
@@ -978,7 +979,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
 
         backend.select_prefetch_path = select_path
 
-        cache.prefetch(req)
+        self._enqueue(cache, req, complete_lookup=False)
         backend.lookup_futures[-1].set_exception(RuntimeError("lookup boom"))
         with self.assertLogs(
             "sglang.srt.mem_cache.unified_cache.unified_cache_linker",
