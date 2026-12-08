@@ -99,6 +99,29 @@ def test_gdn_verify_output_is_viewed_as_tokens(conv):
     _assert_compiled_matches_eager(step, pool, window)
 
 
+def test_mamba2_verify_slice_output_is_viewed_as_tokens(conv):
+    """Mamba2 splits the conv channels out of a wider projection."""
+    projection = _randn(BATCH * DRAFT, DIM + 64)
+    pool = _randn(SLOTS, DIM, WIDTH - 1)
+    window = _randn(SLOTS, DRAFT, DIM, WIDTH - 1)
+
+    def step(pool, window):
+        channels = projection[:, 32 : 32 + DIM]
+        out = causal_conv1d_update(
+            channels.view(BATCH, DRAFT, DIM).transpose(1, 2),
+            pool,
+            conv["weight"],
+            conv["bias"],
+            "silu",
+            conv_state_indices=conv["indices"],
+            intermediate_conv_window=window,
+            intermediate_state_indices=conv["indices"],
+        )
+        return out.transpose(1, 2).view(BATCH * DRAFT, DIM)
+
+    _assert_compiled_matches_eager(step, pool, window)
+
+
 def test_kda_verify_writes_the_conv_window_scratch(conv):
     mixed_qkv = _randn(BATCH, DRAFT, DIM)
     pool = _randn(SLOTS, WIDTH - 1, DIM)

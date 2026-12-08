@@ -1431,7 +1431,10 @@ def causal_conv1d_update(
     if compiling:
         x_storage = _launch_storage(x)
         if not _is_dense(x_storage):
-            x = x_storage = x.contiguous()
+            # Token-major, like eager's output for this stride order: Mamba2
+            # verify views the output's transpose as (tokens, dim).
+            x_storage = x.transpose(-1, -2).contiguous()
+            x = x_storage.transpose(-1, -2)
     batch, dim, seqlen = x.shape
     _, width = weight.shape
     # conv_state: (..., dim, state_len), where state_len >= width - 1

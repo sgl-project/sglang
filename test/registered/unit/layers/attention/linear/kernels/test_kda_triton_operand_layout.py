@@ -179,9 +179,31 @@ class TestKDATritonOperandLayout(CustomTestCase):
                 self.assertEqual(out.shape, (2, 8))
                 if compiling:
                     self.assertTrue(launched["x"].is_contiguous())
-                    torch.testing.assert_close(launched["x"].squeeze(-1), x)
+                    torch.testing.assert_close(launched["x"].reshape(2, 8), x)
                 else:
                     self.assertEqual(launched["x"].stride(), (12, 1, 1))
+
+    def test_sliced_verify_input_keeps_the_layout_its_callers_view(self):
+        """Mamba2 verify passes a column slice of a wider projection as the
+        ``(batch, dim, draft)`` transpose and views the output's transpose as
+        ``(tokens, dim)``."""
+        batch, draft, dim = 2, 4, 8
+        projection = torch.randn(batch * draft, dim + 6)
+        channels = projection[:, 2 : 2 + dim]
+        x = channels.view(batch, draft, dim).transpose(1, 2)
+        conv_state = torch.zeros(3, dim, 3 + draft - 1)
+        for compiling in (False, True):
+            with self.subTest(compiling=compiling):
+                out, launched = self._launch_update(compiling, x, conv_state)
+                self.assertEqual(
+                    out.transpose(1, 2).view(batch * draft, dim).shape,
+                    (batch * draft, dim),
+                )
+                if compiling:
+                    self.assertTrue(launched["x"].is_contiguous())
+                    torch.testing.assert_close(
+                        launched["x"].view(batch * draft, dim), channels
+                    )
 
 
 if __name__ == "__main__":
