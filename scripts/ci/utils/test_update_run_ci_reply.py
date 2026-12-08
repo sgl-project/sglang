@@ -1,4 +1,4 @@
-"""Offline tests for writing a re-run's result into its /run-ci reply."""
+"""Offline tests for writing re-runs' results into their /run-ci replies."""
 
 import io
 import json
@@ -13,32 +13,44 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import update_run_ci_reply as reply  # noqa: E402
 
 REPLY = (
-    "🚀 [`PR Test (MLU)`](https://x/runs/11) re-run: ⏳ <!--run-ci-reply:11-->\n"
-    "🚀 [`PR Test (PPU)`](https://x/runs/22) re-run: ⏳ <!--run-ci-reply:22-->\n"
+    "🚀 [`PR Test (MLU)`](https://x/runs/11) re-run: ⏳ <!--run-ci-reply:11:2-->\n"
+    "🚀 [`PR Test (PPU)`](https://x/runs/22) re-run: ⏳ <!--run-ci-reply:22:2-->\n"
 )
 
 
 class FakeGitHub:
-    """The comment and run endpoints the writer calls, over one reply."""
+    """The comment, PR and run-attempt endpoints the writer calls."""
 
-    def __init__(self, body, author=reply.REPLY_AUTHOR, jobs=()):
-        self.comment = {
-            "url": "https://api.github.com/repos/o/r/issues/comments/7",
-            "html_url": "https://github.com/o/r/pull/5#issuecomment-7",
-            "user": {"login": author},
-            "body": body,
-        }
+    def __init__(self, bodies, attempts, author=reply.REPLY_AUTHOR, jobs=(), prs=()):
+        self.comments = [
+            {
+                "url": f"https://api.github.com/repos/o/r/issues/comments/{i}",
+                "html_url": f"https://github.com/o/r/pull/5#issuecomment-{i}",
+                "user": {"login": author},
+                "body": body,
+            }
+            for i, body in enumerate(bodies)
+        ]
+        # (run id, attempt) -> (status, conclusion)
+        self.attempts = attempts
         self.jobs = list(jobs)
+        self.prs = list(prs)
         self.patches = 0
 
     def gh(self, method, path, token, body=None):
         if method == "PATCH":
             self.patches += 1
-            self.comment["body"] = body["body"]
-        return self.comment
+            comment = next(c for c in self.comments if c["url"] == path)
+            comment["body"] = body["body"]
+            return comment
+        if "/pulls?" in path:
+            return [{"number": n} for n in self.prs]
+        run_id, attempt = path.split("/runs/")[1].split("/attempts/")
+        status, conclusion = self.attempts[(int(run_id), int(attempt))]
+        return {"status": status, "conclusion": conclusion}
 
     def paginate(self, path, token, key=None):
-        return self.jobs if key == "jobs" else [self.comment]
+        return self.jobs if key == "jobs" else self.comments
 
 
 def run_main(fake, run):
@@ -58,26 +70,27 @@ def run_main(fake, run):
     return code
 
 
-def mlu_run(conclusion="success"):
+def mlu_run(attempt=2, pull_requests=({"number": 5},)):
     return {
         "id": 11,
-        "run_attempt": 2,
-        "conclusion": conclusion,
-        "pull_requests": [{"number": 5}],
-        "head_sha": "abc",
+        "run_attempt": attempt,
+        "pull_requests": list(pull_requests),
+        "head_repository": {"owner": {"login": "fork-owner"}},
+        "head_branch": "feature",
     }
 
 
 class TestUpdateRunCiReply(unittest.TestCase):
-    def test_update_body_finishes_only_its_own_line(self):
-        body = reply.update_body(body=REPLY, run_id=11, text="✅ success")
+    def test_update_body_finishes_only_the_given_attempts(self):
+        body = reply.update_body(body=REPLY, results={(11, 2): "✅ success"})
         self.assertEqual(
             body.splitlines()[0],
             "🚀 [`PR Test (MLU)`](https://x/runs/11) re-run: ✅ success "
-            "<!--run-ci-reply:11:done-->",
+            "<!--run-ci-reply:11:2:done-->",
         )
         self.assertEqual(body.splitlines()[1], REPLY.splitlines()[1])
-        self.assertIsNone(reply.update_body(body=body, run_id=11, text="❌ failure"))
+        self.assertEqual(reply.waiting_attempts(body), {(22, 2)})
+        self.assertIsNone(reply.update_body(body=body, results={(11, 2): "❌"}))
 
     def test_result_text(self):
         self.assertEqual(reply.result_text("failure", False), "❌ failure")
@@ -92,22 +105,60 @@ class TestUpdateRunCiReply(unittest.TestCase):
         self.assertTrue(reply.skipped_at_gate([ran, gate]))
         self.assertFalse(reply.skipped_at_gate([ran, {"steps": None}]))
 
-    def test_main_writes_the_result(self):
-        fake = FakeGitHub(REPLY)
-        self.assertEqual(run_main(fake, mlu_run("failure")), 0)
-        self.assertIn(
-            "re-run: ❌ failure <!--run-ci-reply:11:done-->", fake.comment["body"]
+    def test_main_finishes_every_completed_line(self):
+        # PPU finished first; whichever writer runs later fills both lines, so
+        # a writer that overwrote another's edit cannot leave it waiting.
+        fake = FakeGitHub(
+            [REPLY],
+            {(11, 2): ("completed", "failure"), (22, 2): ("completed", "success")},
         )
-        self.assertIn("<!--run-ci-reply:22-->", fake.comment["body"])
-
-    def test_main_ignores_a_reply_someone_else_wrote(self):
-        fake = FakeGitHub(REPLY, author="someone")
         self.assertEqual(run_main(fake, mlu_run()), 0)
+        body = fake.comments[0]["body"]
+        self.assertIn("re-run: ❌ failure <!--run-ci-reply:11:2:done-->", body)
+        self.assertIn("re-run: ✅ success <!--run-ci-reply:22:2:done-->", body)
+
+    def test_main_leaves_a_running_attempt_waiting(self):
+        fake = FakeGitHub(
+            [REPLY],
+            {(11, 2): ("completed", "success"), (22, 2): ("in_progress", None)},
+        )
+        run_main(fake, mlu_run())
+        self.assertEqual(reply.waiting_attempts(fake.comments[0]["body"]), {(22, 2)})
+
+    def test_main_finishes_every_reply_waiting_on_the_attempt(self):
+        in_flight = (
+            "🚀 [`PR Test (MLU)`](https://x/runs/11) is already in_progress for "
+            "this commit, so it was not re-run: ⏳ <!--run-ci-reply:11:2-->\n"
+        )
+        fake = FakeGitHub(
+            [REPLY, in_flight],
+            {(11, 2): ("completed", "success"), (22, 2): ("in_progress", None)},
+        )
+        run_main(fake, mlu_run())
+        for comment in fake.comments:
+            self.assertIn("<!--run-ci-reply:11:2:done-->", comment["body"])
+
+    def test_main_does_not_fill_a_newer_attempt_with_an_older_result(self):
+        newer = REPLY.replace(":11:2-->", ":11:3-->")
+        fake = FakeGitHub(
+            [newer], {(11, 3): ("in_progress", None), (22, 2): ("in_progress", None)}
+        )
+        run_main(fake, mlu_run(attempt=2))
         self.assertEqual(fake.patches, 0)
 
-    def test_main_leaves_a_finished_line_alone(self):
-        fake = FakeGitHub(reply.update_body(body=REPLY, run_id=11, text="✅ success"))
-        self.assertEqual(run_main(fake, mlu_run("failure")), 0)
+    def test_main_finds_a_fork_pr_by_its_branch(self):
+        # pull_requests is empty for forks, and the PR head may have moved on.
+        fake = FakeGitHub(
+            [REPLY],
+            {(11, 2): ("completed", "success"), (22, 2): ("in_progress", None)},
+            prs=[5],
+        )
+        run_main(fake, mlu_run(pull_requests=()))
+        self.assertIn("<!--run-ci-reply:11:2:done-->", fake.comments[0]["body"])
+
+    def test_main_ignores_a_reply_someone_else_wrote(self):
+        fake = FakeGitHub([REPLY], {}, author="someone")
+        self.assertEqual(run_main(fake, mlu_run()), 0)
         self.assertEqual(fake.patches, 0)
 
 

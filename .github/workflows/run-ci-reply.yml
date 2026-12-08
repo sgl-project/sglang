@@ -1,6 +1,6 @@
 name: Run CI Reply
-# Writes the result of a run that /run-ci, /run-extra-ci or /run-full-ci
-# re-ran, or found in flight, into the command's reply comment, so the reply
+# Writes the results of runs that /run-ci, /run-extra-ci or /run-full-ci
+# re-ran, or found in flight, into the commands' reply comments, so a reply
 # does not stay at the hourglass (scripts/ci/utils/update_run_ci_reply.py).
 #
 # workflow_run runs this file from the default branch with a write token, fork
@@ -34,6 +34,12 @@ jobs:
   write-back:
     # The handler's re-runs are attempt 2 or later; a first attempt has no reply waiting.
     if: github.event.workflow_run.run_attempt > 1
+    # One writer at a time per PR branch, so two writers never overwrite each
+    # other's edit of a reply. GitHub drops all but the newest pending writer;
+    # that one finishes every completed line, the dropped writers' included.
+    concurrency:
+      group: run-ci-reply-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 """
-Write a re-run's result back into its /run-ci reply comment.
+Write re-runs' results back into their /run-ci reply comments.
 
 /run-ci, /run-extra-ci and /run-full-ci re-run opt-in tier workflows and reply
 with one line per run. The slash-command handler ends the line of each
-label-gated tier's run with an hourglass and a marker naming the run,
-`<!--run-ci-reply:<run id>-->`.
+label-gated tier's run with an hourglass and a marker naming the run attempt
+the line waits for, `<!--run-ci-reply:<run id>:<attempt>-->`.
 
-run-ci-reply.yml runs this when such a run completes: it finds the PR and the
-handler's reply that carries the run's marker, swaps the hourglass for the
-result, and marks the line `:done` so a later attempt leaves it alone.
+run-ci-reply.yml runs this when such a run completes. It does not only finish
+the run that triggered it: it finishes every waiting line on the PR whose
+attempt has completed, reading each attempt's own result, and marks the line
+`:done`. So two commands waiting on one attempt both get the result, and a
+late event for an older attempt never fills a newer attempt's line.
 
-Two runs can finish at once and edit the same reply. Each writer changes only
-its own line, so after the PATCH it reads the reply back and tries again if
-another writer's edit replaced its own.
+run-ci-reply.yml lets one writer run at a time per PR branch. GitHub keeps
+only the newest pending writer, and dropping the others loses nothing, since
+the newest one finishes every line the dropped ones would have.
 """
 
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -28,9 +31,9 @@ API = "https://api.github.com"
 # The handler posts its reply after the re-run calls, so a run the gate skips
 # can finish first.
 FIND_DELAYS_SEC = [0, 10, 20, 30]
-WRITE_ATTEMPTS = 3
 REPLY_AUTHOR = "github-actions[bot]"
 WAITING_ICON = "⏳"
+WAITING = re.compile(r"<!--run-ci-reply:(\d+):(\d+)-->")
 # The pr-gate.yml step that runs only when the gate skipped the tests.
 GATE_SKIP_STEP = "Skip tests"
 
@@ -42,12 +45,12 @@ RESULTS = {
 }
 
 
-def marker(run_id):
-    return f"<!--run-ci-reply:{run_id}-->"
+def marker(run_id, attempt):
+    return f"<!--run-ci-reply:{run_id}:{attempt}-->"
 
 
-def done_marker(run_id):
-    return f"<!--run-ci-reply:{run_id}:done-->"
+def done_marker(run_id, attempt):
+    return f"<!--run-ci-reply:{run_id}:{attempt}:done-->"
 
 
 def result_text(conclusion, skipped_at_gate):
@@ -56,19 +59,26 @@ def result_text(conclusion, skipped_at_gate):
     return RESULTS.get(conclusion, f"❔ {conclusion}")
 
 
-def update_body(body, run_id, text):
-    """body with the run's waiting line finished, or None if it has none."""
-    waiting = marker(run_id)
-    if waiting not in body:
-        return None
-    lines = []
+def waiting_attempts(body):
+    """The (run id, attempt) pairs body has lines waiting for."""
+    return {(int(r), int(a)) for r, a in WAITING.findall(body or "")}
+
+
+def update_body(body, results):
+    """
+    body with each waiting line whose attempt is in results finished, or None
+    if none is. results maps (run id, attempt) to the text to write.
+    """
+    lines, changed = [], False
     for line in body.splitlines(keepends=True):
-        if waiting in line:
-            line = line.replace(WAITING_ICON, text, 1).replace(
-                waiting, done_marker(run_id)
-            )
+        for key, text in results.items():
+            if marker(*key) in line:
+                line = line.replace(WAITING_ICON, text, 1).replace(
+                    marker(*key), done_marker(*key)
+                )
+                changed = True
         lines.append(line)
-    return "".join(lines)
+    return "".join(lines) if changed else None
 
 
 def skipped_at_gate(jobs):
@@ -106,34 +116,40 @@ def _paginate(path, token, key=None):
         page += 1
 
 
-def _pr_number(run, repo, token):
-    """The open PR a workflow_run belongs to, or None."""
-    if run.get("pull_requests"):
-        return run["pull_requests"][0]["number"]
-    # pull_requests is empty for fork PRs; look the PR up by its head.
+def _pr_numbers(run, repo, token):
+    """The open PRs a workflow_run's branch belongs to."""
+    prs = {pr["number"] for pr in run.get("pull_requests") or []}
+    # pull_requests is empty for fork PRs, so also look the PRs up by their
+    # head. No SHA check: the PR may have moved on since the run started, and
+    # its reply still waits for the run.
     head_repo, branch = run.get("head_repository"), run.get("head_branch")
-    if not head_repo or not branch:
+    if head_repo and branch:
+        head = urllib.parse.quote(f"{head_repo['owner']['login']}:{branch}")
+        prs.update(
+            pr["number"]
+            for pr in _gh("GET", f"/repos/{repo}/pulls?state=open&head={head}", token)
+        )
+    return sorted(prs)
+
+
+def _waiting_replies(repo, prs, token):
+    """The handler's replies on prs that still have a line waiting."""
+    return [
+        comment
+        for pr in prs
+        for comment in _paginate(f"/repos/{repo}/issues/{pr}/comments", token)
+        if comment["user"]["login"] == REPLY_AUTHOR
+        and waiting_attempts(comment["body"])
+    ]
+
+
+def _attempt_result(repo, run_id, attempt, token):
+    """The result text of a completed run attempt, or None while it runs."""
+    run = _gh("GET", f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}", token)
+    if run["status"] != "completed":
         return None
-    head = urllib.parse.quote(f"{head_repo['owner']['login']}:{branch}")
-    prs = _gh("GET", f"/repos/{repo}/pulls?state=open&head={head}", token)
-    match = next((p for p in prs if p["head"]["sha"] == run["head_sha"]), None)
-    return match["number"] if match else None
-
-
-def _find_reply(repo, pr, run_id, token):
-    for delay in FIND_DELAYS_SEC:
-        time.sleep(delay)
-        for comment in _paginate(f"/repos/{repo}/issues/{pr}/comments", token):
-            if comment["user"]["login"] == REPLY_AUTHOR and marker(run_id) in (
-                comment["body"] or ""
-            ):
-                return comment
-    return None
-
-
-def _run_result(run, repo, token):
     jobs = _paginate(
-        f"/repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs",
+        f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
         token,
         key="jobs",
     )
@@ -149,26 +165,36 @@ def main():
     token = os.environ["GITHUB_TOKEN"]
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
         run = json.load(f)["workflow_run"]
-    run_id = run["id"]
+    trigger = (run["id"], run["run_attempt"])
 
-    pr = _pr_number(run=run, repo=args.repo, token=token)
-    if pr is None:
-        print(f"Run {run_id} belongs to no open PR; nothing to update.")
+    prs = _pr_numbers(run=run, repo=args.repo, token=token)
+    if not prs:
+        print(f"Run {trigger[0]} belongs to no open PR; nothing to update.")
         return 0
-    text = _run_result(run=run, repo=args.repo, token=token)
 
-    for _ in range(WRITE_ATTEMPTS):
-        comment = _find_reply(repo=args.repo, pr=pr, run_id=run_id, token=token)
-        if comment is None:
-            print(f"No reply on #{pr} waits for run {run_id}; nothing to update.")
-            return 0
-        body = update_body(body=comment["body"], run_id=run_id, text=text)
-        _gh("PATCH", comment["url"], token, body={"body": body})
-        if done_marker(run_id) in _gh("GET", comment["url"], token)["body"]:
-            print(f"Run {run_id}: {text} in {comment['html_url']}")
-            return 0
-        print("Another run edited the reply at the same time; trying again.")
-    print(f"WARNING: could not write run {run_id}'s result in {WRITE_ATTEMPTS} tries.")
+    # Wait for the reply that holds the triggering run's line, then finish
+    # every line whose attempt has completed.
+    for delay in FIND_DELAYS_SEC:
+        time.sleep(delay)
+        replies = _waiting_replies(repo=args.repo, prs=prs, token=token)
+        if any(trigger in waiting_attempts(c["body"]) for c in replies):
+            break
+    if not replies:
+        print(f"No reply on {prs} has a line waiting; nothing to update.")
+        return 0
+
+    results = {}
+    for key in set().union(*(waiting_attempts(c["body"]) for c in replies)):
+        text = _attempt_result(args.repo, *key, token)
+        if text is not None:
+            results[key] = text
+    for comment in replies:
+        body = update_body(body=comment["body"], results=results)
+        if body is not None:
+            _gh("PATCH", comment["url"], token, body={"body": body})
+            print(f"Updated {comment['html_url']}")
+    for (run_id, attempt), text in sorted(results.items()):
+        print(f"Run {run_id} attempt {attempt}: {text}")
     return 0
 
 

@@ -667,9 +667,12 @@ def _rerun_workflow_run(run):
     return True, f"🚀 Re-running [`{run.name}`]({run.html_url})."
 
 
-def _awaiting_result(line, run):
-    """line ending in an hourglass and the marker run-ci-reply.yml writes the result to."""
-    return f"{line}: ⏳ <!--run-ci-reply:{run.id}-->"
+def _awaiting_result(line, run, attempt):
+    """
+    line ending in an hourglass and the marker run-ci-reply.yml writes the
+    result of the run's attempt to.
+    """
+    return f"{line}: ⏳ <!--run-ci-reply:{run.id}:{attempt}-->"
 
 
 def _rerun_tier_workflows(
@@ -730,15 +733,19 @@ def _rerun_tier_workflows(
             )
             # A first attempt was started by a push, not by this bot; nothing
             # writes its result back.
-            if path in reply_workflows and run.raw_data["run_attempt"] > 1:
-                results.append((True, _awaiting_result(line, run)))
+            attempt = run.raw_data["run_attempt"]
+            if path in reply_workflows and attempt > 1:
+                results.append((True, _awaiting_result(line, run, attempt)))
             else:
                 results.append((True, f"{line}; its result shows on the run."))
         else:
             acted, message = _rerun_workflow_run(run)
             if acted and path in reply_workflows:
+                # run was read before the re-run, which starts the next attempt.
                 message = _awaiting_result(
-                    f"🚀 [`{run.name}`]({run.html_url}) re-run", run
+                    f"🚀 [`{run.name}`]({run.html_url}) re-run",
+                    run,
+                    run.raw_data["run_attempt"] + 1,
                 )
             results.append((acted, message))
 
