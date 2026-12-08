@@ -1,4 +1,4 @@
-"""Decode logits a beam-only batch gets in the LM head's dtype, without the fp32 copy."""
+"""Decode logits returned in the LM head's dtype, without the fp32 copy."""
 
 import unittest
 from types import SimpleNamespace
@@ -35,7 +35,7 @@ def _decode_logits(*, softcap, in_lm_head_dtype):
             LogitsMetadata(
                 forward_mode=ForwardMode.DECODE,
                 next_token_logits_buffer=graph_buffer,
-                beam_logits_in_lm_head_dtype=in_lm_head_dtype,
+                logits_in_lm_head_dtype=in_lm_head_dtype,
             ),
         )
     return output.next_token_logits, graph_buffer
@@ -44,7 +44,7 @@ def _decode_logits(*, softcap, in_lm_head_dtype):
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
 class TestLogitsInLmHeadDtype(CustomTestCase):
     def test_same_values_as_the_fp32_copy(self):
-        """The beams must not depend on whether the forward copied the logits to fp32."""
+        """The reader must not depend on whether the forward copied the logits to fp32."""
         fp32_copy, _ = _decode_logits(softcap=None, in_lm_head_dtype=False)
         logits, graph_buffer = _decode_logits(softcap=None, in_lm_head_dtype=True)
         self.assertEqual(logits.dtype, torch.bfloat16)

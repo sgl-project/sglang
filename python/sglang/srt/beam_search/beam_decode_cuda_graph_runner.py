@@ -30,7 +30,7 @@ import torch
 from sglang.srt.beam_search import shared_context_attention
 from sglang.srt.beam_search.forward_inputs import (
     BeamForwardInputs,
-    uses_fast_vocab_selection,
+    asks_logits_in_lm_head_dtype,
 )
 from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
@@ -335,9 +335,10 @@ class BeamGraphInputs:
         return cls(
             trie_levels_input=trie_levels_input,
             shared_context_input=shared_context_input,
-            # As build_beam_forward_inputs sets it for a shared-context batch.
-            logits_in_lm_head_dtype=shared_context_input is not None
-            and uses_fast_vocab_selection(model_runner.model_config),
+            logits_in_lm_head_dtype=asks_logits_in_lm_head_dtype(
+                model_runner.model_config,
+                shared_context_attention=shared_context_input is not None,
+            ),
         )
 
 

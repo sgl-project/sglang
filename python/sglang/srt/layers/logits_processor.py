@@ -424,8 +424,9 @@ class LogitsMetadata:
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
     beam_trie_levels: Optional[torch.Tensor] = None
-    # Beam search: the only reader of these logits takes them in the LM head's dtype.
-    beam_logits_in_lm_head_dtype: bool = False
+    # The only reader of these logits takes them in the LM head's dtype: skip the
+    # fp32 copy (not under softcapping or the tensor-parallel gather).
+    logits_in_lm_head_dtype: bool = False
 
     # Carried from ForwardBatch so logits pruning can reconstruct the SP gather.
     attn_tp_sequence_sharded: bool = False
@@ -496,7 +497,7 @@ class LogitsMetadata:
             beam_trie_levels=(
                 None if forward_batch.beam is None else forward_batch.beam.trie_levels
             ),
-            beam_logits_in_lm_head_dtype=(
+            logits_in_lm_head_dtype=(
                 forward_batch.beam is not None
                 and forward_batch.beam.logits_in_lm_head_dtype
             ),
@@ -1362,7 +1363,7 @@ class LogitsProcessor(nn.Module):
 
     def _keeps_lm_head_dtype(self, logits_metadata: LogitsMetadata) -> bool:
         return (
-            logits_metadata.beam_logits_in_lm_head_dtype
+            logits_metadata.logits_in_lm_head_dtype
             # Softcapping writes fp32; the tensor-parallel gather is not supported.
             and not self.final_logit_softcapping
             and not self.do_tensor_parallel_all_gather

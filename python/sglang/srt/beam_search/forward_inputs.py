@@ -38,15 +38,20 @@ class BeamForwardInputs:
     trie_levels: Optional[torch.Tensor] = None
     # Shared-context attention metadata for all-beam decode batches.
     attention_metadata: Optional[BeamAttentionMetadata] = None
-    # The forward returns the logits as the LM head wrote them, without an fp32 copy.
+    # Ask for the logits as the LM head wrote them, without an fp32 copy; the
+    # LogitsProcessor still returns fp32 under softcapping or a TP gather.
     logits_in_lm_head_dtype: bool = False
 
 
-def uses_fast_vocab_selection(model_config: ModelConfig) -> bool:
-    """Whether beam selection takes the row normalizer kernel path: the switch is
-    on and the model has no trie. That path reads logits in any dtype."""
+def asks_logits_in_lm_head_dtype(
+    model_config: ModelConfig, *, shared_context_attention: bool
+) -> bool:
+    """Whether a beam forward asks for its logits in the LM head's dtype: only a
+    batch of beam requests runs shared-context attention, nothing samples it, and
+    the selection of a model without a trie reads logits in any dtype."""
     return (
-        envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+        shared_context_attention
+        and envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
         and get_beam_trie_config(model_config) is None
     )
 
@@ -61,7 +66,8 @@ def build_beam_forward_inputs(
     return BeamForwardInputs(
         trie_levels=trie_levels,
         attention_metadata=attention_metadata,
-        # Only a batch of beam requests has attention metadata; nothing samples it.
-        logits_in_lm_head_dtype=attention_metadata is not None
-        and uses_fast_vocab_selection(model_runner.model_config),
+        logits_in_lm_head_dtype=asks_logits_in_lm_head_dtype(
+            model_runner.model_config,
+            shared_context_attention=attention_metadata is not None,
+        ),
     )
