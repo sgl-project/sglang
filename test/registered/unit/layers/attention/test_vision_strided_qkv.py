@@ -149,7 +149,7 @@ def test_inline_path_hands_the_backend_what_the_general_path_does(
     )
     torch.manual_seed(0)
     layer = _build(backend, num_kv_heads=num_kv_heads)
-    assert layer._fast_qkv_parallel and not layer._fast_needs_host_bounds
+    assert layer._fast_qkv_parallel
     angles = torch.randn(TOKENS, EMBED_DIM // NUM_HEADS // 2)
     cos, sin = angles.cos(), angles.sin()
     x = torch.randn(1, TOKENS, EMBED_DIM)
@@ -172,44 +172,16 @@ def test_inline_path_hands_the_backend_what_the_general_path_does(
         assert torch.equal(inline_tensor, general_tensor)
 
 
-def test_sdpa_calls_that_read_bounds_on_the_host_keep_the_general_path(
-    monkeypatch, single_rank
-):
-    layer = _build("sdpa")
-    assert isinstance(layer.qkv_backend, vision.VisionSdpaAttention)
-    assert layer._fast_qkv_parallel and layer._fast_needs_host_bounds
-    inline_calls = []
-    fast = layer._forward_fast
-
-    def recording_fast(*args):
-        inline_calls.append(args[1] is not None)
-        return fast(*args)
-
-    monkeypatch.setattr(layer, "_forward_fast", recording_fast)
-    host_bounds = vision.VisionAttentionMetadata(
-        cu_seqlens=CU_SEQLENS,
-        seq_lens=CU_SEQLENS[1:] - CU_SEQLENS[:-1],
-        max_seqlen=TOKENS,
-        actual_seq_lengths_cpu=[TOKENS],
-    )
-    x = torch.randn(1, TOKENS, EMBED_DIM)
-
-    with torch.no_grad():
-        general = layer(x, cu_seqlens=CU_SEQLENS)
-        assert inline_calls == []
-        inline = layer(x, cu_seqlens=CU_SEQLENS, forward_metadata=host_bounds)
-        assert inline_calls == [True]
-        layer(x)
-        assert inline_calls == [True, False]
-
-    assert torch.equal(inline, general)
-
-
-def test_flashinfer_cudnn_layers_keep_the_general_path(monkeypatch, single_rank):
-    # the backend only stores its workspace at init; it syncs on every call
+@pytest.mark.parametrize("backend", ["sdpa", "flashinfer_cudnn"])
+def test_backends_that_sync_keep_the_general_path(monkeypatch, single_rank, backend):
+    # sdpa reads cu_seqlens back with .tolist(), FlashInfer cuDNN checks its bounds
+    # on the host; the cuDNN backend only stores its workspace at init
     monkeypatch.setattr(vision, "_is_cuda", True)
-    layer = _build("flashinfer_cudnn")
-    assert isinstance(layer.qkv_backend, vision.VisionFlashInferAttention)
+    layer = _build(backend)
+    assert isinstance(
+        layer.qkv_backend,
+        (vision.VisionSdpaAttention, vision.VisionFlashInferAttention),
+    )
     assert not layer._fast_qkv_parallel
 
 
