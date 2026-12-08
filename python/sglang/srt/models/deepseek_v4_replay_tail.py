@@ -128,10 +128,13 @@ bcg_tail_kv_store = eager_on_graph(True)(_tail_kv_store)
 def _flatten_state(state: HcState):
     """The state's row tensors, whether ``pre`` is among them, and the inverse.
     The normed input and mix stats are dropped (the first tail layer rebuilds
-    them), so every step keys the same graphs. Out of the HIP fused boundary the
-    streams are the previous layer's outstanding post, its four row tensors."""
+    them), so every step keys the same graphs."""
     has_pre = state.pre is not None
     if isinstance(state.streams, HcPending):
+        # HIP only: the fused mHC boundary (forward_layer_fused_boundary) hands the
+        # next layer the previous layer's FFN post still pending, as its four row
+        # tensors, instead of one residual streams tensor.
+        assert is_hip(), "a pending mHC post comes only from the HIP fused boundary"
         streams = list(state.streams)
         assert all(isinstance(t, torch.Tensor) for t in streams), streams
         num_streams = len(streams)
@@ -630,7 +633,7 @@ class DecoderReplayTail:
         capture_dspark: bool,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
         """The graphs' body; mirrors the model loop past the tail switch."""
-        if not is_cuda():
+        if is_hip():
             return self._layer_stack_hip(
                 state,
                 positions=positions,
