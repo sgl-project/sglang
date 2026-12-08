@@ -8,6 +8,7 @@ import sglang.srt.layers.moe.topk as topk_module
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.ep_remap import (
+    EpRemapPolicy,
     build_ep_remap_kwargs,
     can_fuse_ep_local_expert_remap,
     resolve_ep_remap_policy,
@@ -622,6 +623,32 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
                         routing_overridden=False,
                     )
                 )
+
+    def test_ep_remap_skips_ep_rank_when_ep_size_le_1(self):
+        class _ServerOnlyParallel:
+            moe_ep_size = 1
+
+            @property
+            def moe_ep_rank(self):
+                raise RuntimeError("moe_ep_rank not published")
+
+        base_cfg = TopKConfig(
+            top_k=8, runner_backend=MoeRunnerBackend.TRITON, layer_id=0
+        )
+        with patch(
+            "sglang.srt.layers.moe.ep_remap.get_parallel",
+            return_value=_ServerOnlyParallel(),
+        ):
+            policy = self._resolve_policy(base_cfg)
+        self.assertEqual(
+            policy,
+            EpRemapPolicy(
+                allow_padded_row_mask=True,
+                can_fuse_static=False,
+                ep_size=1,
+                ep_rank=0,
+            ),
+        )
 
     def test_ep_local_mapped_no_double_remap_on_default_mapping(self):
         cfg = MoeRunnerConfig(
