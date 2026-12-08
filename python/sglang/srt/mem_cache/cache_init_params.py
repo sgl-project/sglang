@@ -45,9 +45,13 @@ class CacheInitParams:
 
     enable_mamba_extra_buffer: bool = False
     enable_mamba_extra_buffer_lazy: bool = False
+    request_mamba_only: bool = False
 
     pp_rank: int = 0
     pp_size: int = 1
+    # Rounds the PP loop lets a rank run ahead of the next (its pp_loop_size is
+    # pp_size + this); the HiCache PP-sync window matches it.
+    pp_async_batch_depth: int = 0
 
     attn_cp_rank: int = 0
     attn_cp_size: int = 1
@@ -71,6 +75,9 @@ class CacheInitParams:
     # Draft KV pools that share the target KV slots but are stored apart from it.
     sidecar_draft_device_pools: tuple[object, ...] = ()
     mtp_draft_mamba_pools: tuple[object, ...] = ()
+
+    # native MM trees retain full causal media identities in addition to raw tokens
+    enable_media_prefix: bool = False
 
     @property
     def tree_components(self) -> Optional[tuple[ComponentType, ...]]:

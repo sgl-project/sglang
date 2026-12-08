@@ -33,7 +33,7 @@ from sglang.test.unified_allocator_fixtures import (
     unified_layout_summary,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 _DENSE_DRAFT = DenseDraftRegion(
@@ -56,7 +56,7 @@ def _draft(*hosts: str) -> FusedDraftPlacement:
         counts={h: [1] for h in hosts},
         regions=regions,
         # The target's window sub-pool hosts as a window.
-        hosted={h: "swa" for h in hosts if h.startswith("window")},
+        hosted={h: "window" for h in hosts if h.startswith("window_")},
     )
 
 
