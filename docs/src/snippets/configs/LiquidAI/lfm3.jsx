@@ -15,7 +15,10 @@ export const config = {
 
   supportedHardware: [
     "h100", "h200", "b200", "b300", "gb200", "gb300", "dgx-spark",
-    "mi300x", "mi325x", "mi350x", "mi355x",
+    "mi300x", "mi325x", "mi350x", "mi355x", "arc_b",
+  ],
+  hardware: [
+    { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
   ],
 
   variants: [
@@ -82,7 +85,7 @@ sgl-eval run gsm8k \\
     // yet, so `runModes` below hides the Docker tab on AMD.
   },
 
-  runModes: (s) => (["mi300x", "mi325x", "mi350x", "mi355x"].includes(s.hw)
+  runModes: (s) => (["mi300x", "mi325x", "mi350x", "mi355x", "arc_b"].includes(s.hw)
     ? ["python"] : ["python", "docker"]),
 
   // Prefills the issue template's `model` field on "Submit verified cell".
@@ -92,14 +95,17 @@ sgl-eval run gsm8k \\
 
   // No speculative axis: the server rejects speculative decoding for LFM3.
   playgroundFeatures: {
+    normalizeDeltas: (deltas, derived, base) => base.hw === "arc_b" ? {} : deltas,
     // Both variants are served at TP=1 in the cells; TP=2 is verified on the
     // text model.
     attention: {
+      showWhen: (base) => base.hw !== "arc_b",
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, { value: 2, disable: { hw: ["dgx-spark"] } }] },
       ],
     },
     pdDisagg: {
+      showWhen: (base) => base.hw !== "arc_b",
       modes: [
         { id: "off",     label: "Off" },
         { id: "prefill", label: "Prefill role", hide: { hw: ["dgx-spark"] } },
@@ -120,6 +126,7 @@ sgl-eval run gsm8k \\
       },
     },
     hicache: {
+      showWhen: (base) => base.hw !== "arc_b",
       backends: [
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },
@@ -460,6 +467,40 @@ sgl-eval run gsm8k \\
         "--attention-backend aiter",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
+    // ====================================================================
+    // Intel Arc Pro B-Series (BMG / arc_b) — TP=1 native XPU recipes
+    // ====================================================================
+    {
+      match: { hw: "arc_b", variant: "1.7b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--page-size 1",
+        "--mem-fraction-static 0.85",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "vl", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--page-size 1",
+        "--mem-fraction-static 0.85",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
