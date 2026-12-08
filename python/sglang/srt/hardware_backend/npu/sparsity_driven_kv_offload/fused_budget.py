@@ -95,34 +95,36 @@ class BudgetPlan:
         self.kv_cache_dim = kv_lora_rank + qk_rope_head_dim
         self.prefill_workspace_tokens = prefill_workspace_tokens
         metadata_dtype = torch.int32
-        self.resident_buffers = {
-            "device_k_buffer": BufferSpec(
-                (resident_rows, cache_tokens, kv_head_num, kv_lora_rank),
-                kv_dtype,
-                num_layers,
-            ),
-            "device_v_buffer": BufferSpec(
-                (resident_rows, cache_tokens, kv_head_num, qk_rope_head_dim),
-                kv_dtype,
-                num_layers,
-            ),
-            "device_slot_map": BufferSpec(
+        if uses_fp8_kv:
+            self.resident_buffers = {
+                "device_k_buffer": BufferSpec(
+                    (resident_rows, cache_tokens, 1, FP8_KV_ROW_BYTES),
+                    torch.int8,
+                    num_layers,
+                )
+            }
+        else:
+            self.resident_buffers = {
+                "device_k_buffer": BufferSpec(
+                    (resident_rows, cache_tokens, kv_head_num, kv_lora_rank),
+                    kv_dtype,
+                    num_layers,
+                ),
+                "device_v_buffer": BufferSpec(
+                    (resident_rows, cache_tokens, kv_head_num, qk_rope_head_dim),
+                    kv_dtype,
+                    num_layers,
+                ),
+            }
+        self.resident_buffers.update(
+            device_slot_map=BufferSpec(
                 (resident_rows + _SLOT_MAP_EXTRA_ROWS, context_len),
                 _SLOT_MAP_DTYPE,
                 num_layers,
             ),
-            "short_resident_end": BufferSpec(
-                (num_layers, request_rows), metadata_dtype
-            ),
-            "last_prefix": BufferSpec((resident_rows + 1,), metadata_dtype),
-        }
-        if uses_fp8_kv:
-            self.resident_buffers["device_k_buffer"] = BufferSpec(
-                (resident_rows, cache_tokens, 1, FP8_KV_ROW_BYTES),
-                torch.int8,
-                num_layers,
-            )
-            del self.resident_buffers["device_v_buffer"]
+            short_resident_end=BufferSpec((num_layers, request_rows), metadata_dtype),
+            last_prefix=BufferSpec((resident_rows + 1,), metadata_dtype),
+        )
         if resident_rows < request_rows:
             self.resident_buffers["request_to_resident"] = BufferSpec(
                 (request_rows,), metadata_dtype
