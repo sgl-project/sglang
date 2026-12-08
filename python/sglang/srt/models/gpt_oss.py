@@ -31,10 +31,6 @@ from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
-from sglang.srt.layers.attention.fused_set_kv_buffer import (
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -92,7 +88,6 @@ from sglang.srt.utils import (
     is_cuda,
     is_flashinfer_available,
     is_gfx1250_supported,
-    is_hip,
     is_npu,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -100,7 +95,6 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_is_hip = is_hip()
 _is_cuda = is_cuda()
 _is_tinygemm_supported = (
     _is_cuda
@@ -466,6 +460,7 @@ class GptOssAttention(nn.Module):
             layer_id=layer_id,
             prefix=add_prefix("attn", prefix),
             sliding_window_size=(sliding_window_size if use_sliding_window else -1),
+            rotary_emb=self.rotary_emb,
         )
         self.layer_id = layer_id
 
@@ -479,33 +474,15 @@ class GptOssAttention(nn.Module):
             return hidden_states, forward_batch, None
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-
-        extra_args = {}
-        if not _is_npu:
-            extra_args = {
-                "fused_set_kv_buffer_arg": (
-                    create_fused_set_kv_buffer_arg(
-                        value=v,
-                        layer=self.attn,
-                        forward_batch=forward_batch,
-                    )
-                    if enable_fused_set_kv_buffer(forward_batch)
-                    else None
-                ),
-            }
-        q, k = self.rotary_emb(positions, q, k, **extra_args)
-        inner_state = q, k, v, forward_batch
+        inner_state = q, k, v, forward_batch, positions
         return None, forward_batch, inner_state
 
     def forward_core(self, intermediate_state):
-        hidden_states, forward_batch, inner_state = intermediate_state
+        hidden_states, _, inner_state = intermediate_state
         if inner_state is None:
             return hidden_states
-        attn_output = self.attn(
-            *inner_state,
-            sinks=self.sinks,
-            save_kv_cache=not enable_fused_set_kv_buffer(forward_batch),
-        )
+        q, k, v, fb, positions = inner_state
+        attn_output = self.attn(q, k, v, fb, positions=positions, sinks=self.sinks)
         output, _ = self.o_proj(attn_output)
         return output
 
