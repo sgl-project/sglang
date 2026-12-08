@@ -262,6 +262,7 @@ class TestVariableWidthSharedContextAttention(CustomTestCase):
                     first, stream_k=stream_k
                 ).stream_k_grid,
             ),
+            logits_in_lm_head_dtype=False,
         )
         graph_metadata = beam_graph_inputs.prepare_capture_inputs(
             graph_size

@@ -308,6 +308,7 @@ def _variable_width_graph_inputs(max_rows, *, trie_head=True):
             req_to_token=torch.zeros(4, 8, dtype=torch.int32),
             stream_k_grid=None,
         ),
+        logits_in_lm_head_dtype=False,
     )
 
 
