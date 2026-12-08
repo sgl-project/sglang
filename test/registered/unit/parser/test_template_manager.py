@@ -55,6 +55,44 @@ _GRANITE_42_TEMPLATE = (
 )
 
 
+# The lines of Qwen4-35B-A3B's tokenizer-compat/chat_template.jinja that set it
+# apart: the effort system line, its thinking kwargs, and the XML tool-call form.
+_QWEN4_COMPAT_TEMPLATE = (
+    "{%- set enable_thinking = enable_thinking | default(none) -%}\n"
+    "{%- set reasoning_effort = reasoning_effort | default(none) -%}\n"
+    "{%- if enable_thinking is none -%}\n"
+    "    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n"
+    "{%- elif enable_thinking -%}\n"
+    "    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n"
+    "{%- else -%}\n"
+    "    {%- set effort = 'off' -%}\n"
+    "{%- endif -%}\n"
+    "{%- set preserve_thinking = preserve_thinking | default(true) -%}\n"
+    "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}\n"
+    "{{- '<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n"
+    "{parameter-value}\\n</parameter>\\n</function>\\n</tool_call>' -}}\n"
+    "{{- '<think>' + reasoning + '</think>' + content -}}\n"
+    "{%- if add_generation_prompt -%}\n"
+    "    {{- '<|im_start|>assistant\\n' -}}{{- '<think>' -}}\n"
+    "    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}\n"
+    "{%- endif -%}\n"
+)
+# Neighbours sharing its tool-call form or its think tags.
+_QWEN3_CODER_TEMPLATE = (
+    "{{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}"
+    "{{- '<parameter=' + args_name + '>\\n' }}{{- '</parameter>\\n' }}"
+)
+_QWEN35_TEMPLATE = (
+    "{%- if enable_thinking is defined and enable_thinking is false %}"
+    "{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}\n"
+    "{%- set preserve_thinking = preserve_thinking | default(false) %}\n"
+    + _QWEN3_CODER_TEMPLATE
+)
+_DEEPSEEK_R1_TEMPLATE = (
+    "{{'<｜Assistant｜><think>\\n'}}{{ content.split('</think>')[-1] }}"
+)
+
+
 class TestTemplateManagerReasoningDetection(CustomTestCase):
     def _detect(self, template, vocab):
         force, config = detect_reasoning_pattern(template)
@@ -938,6 +976,72 @@ class TestResolveAutoParsers(CustomTestCase):
 
         self.assertIsNone(_declared(args, "reasoning_parser"))
         self.assertIsNone(_declared(args, "tool_call_parser"))
+
+    def test_qwen4_compat_template_resolves_qwen4_parsers(self):
+        """The checkpoint's Jinja template shares Qwen3-Coder's tool-call form
+        and DeepSeek-R1's think tags; it must resolve to neither, and thinking
+        must stay a per-request toggle rather than always on."""
+        force, config = detect_reasoning_pattern(_QWEN4_COMPAT_TEMPLATE)
+        self.assertFalse(force)
+        self.assertEqual(
+            config,
+            ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=True),
+        )
+
+        cases = (
+            (_QWEN4_COMPAT_TEMPLATE, "qwen4", "qwen4"),
+            (_QWEN3_CODER_TEMPLATE, None, "qwen3_coder"),
+            (_QWEN35_TEMPLATE, "qwen3", "qwen3_coder"),
+            (self.qwen3_template, "qwen3", "qwen"),
+            (_DEEPSEEK_R1_TEMPLATE, "deepseek-r1", None),
+        )
+        for template, reasoning, tool_call in cases:
+            with self.subTest(reasoning=reasoning, tool_call=tool_call):
+                args = self._make_server_args(
+                    reasoning_parser="auto", tool_call_parser="auto"
+                )
+                tokenizer = _DummyTokenizer([], chat_template=template)
+                config = SimpleNamespace(architectures=None, model_type="")
+                with _patch_hf_transformers(
+                    Mock(return_value=tokenizer), Mock(return_value=config)
+                ):
+                    resolve_auto_parsers(args)
+                self.assertEqual(_declared(args, "reasoning_parser"), reasoning)
+                self.assertEqual(_declared(args, "tool_call_parser"), tool_call)
+
+    def test_qwen4_checkpoints_use_qwen4_parsers(self):
+        cases = (
+            SimpleNamespace(architectures=None, model_type="qwen4_moe"),
+            SimpleNamespace(
+                architectures=["Qwen4ExpForConditionalGeneration"],
+                model_type="qwen4_exp",
+                text_config=SimpleNamespace(source_model_type="qwen4"),
+            ),
+        )
+        for config in cases:
+            with self.subTest(model_type=config.model_type):
+                args = self._make_server_args(
+                    reasoning_parser="auto", tool_call_parser="auto"
+                )
+                with _patch_hf_transformers(
+                    Mock(return_value=_DummyTokenizer([])), Mock(return_value=config)
+                ):
+                    resolve_auto_parsers(args)
+
+                self.assertEqual(_declared(args, "reasoning_parser"), "qwen4")
+                self.assertEqual(_declared(args, "tool_call_parser"), "qwen4")
+
+        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
+        config = SimpleNamespace(
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            model_type="qwen4_exp",
+            text_config=SimpleNamespace(source_model_type=None),
+        )
+        with _patch_hf_transformers(
+            Mock(return_value=_DummyTokenizer([])), Mock(return_value=config)
+        ):
+            resolve_auto_parsers(args)
+        self.assertIsNone(_declared(args, "reasoning_parser"))
 
     def test_explicit_non_jinja_template_skips_architecture_fallback(self):
         args = self._make_server_args(
