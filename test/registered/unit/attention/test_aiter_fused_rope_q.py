@@ -28,6 +28,7 @@ def case(monkeypatch):
     backend.use_triton_unified_attention = True
     backend.kv_cache_is_vectorized_5d = False
     backend.use_sliding_window_kv_pool = False
+    backend.use_muse_attention_paths = False
     backend.page_size = 64
     backend.kv_cache_dtype = aiter_backend.fp8_dtype
     backend.input_dtype = torch.bfloat16
@@ -187,10 +188,15 @@ def test_unrequested_fp8_q_is_rejected_before_reshape(case, wrong_dtype):
 
 @pytest.mark.parametrize("window", [-1, 2047])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_writer_to_unified_attention_contract(case, monkeypatch, window, enabled):
+@pytest.mark.parametrize("output_dtype", [None, torch.bfloat16])
+def test_writer_to_unified_attention_contract(
+    case, monkeypatch, window, enabled, output_dtype
+):
     backend, layer, batch, _, _ = case
     backend._rope_fp8_q_enabled = enabled
     layer.sliding_window_size = window
+    layer.rope_output_dtype = output_dtype
+    fused_q = enabled and output_dtype is None
     monkeypatch.setattr(model_utils, "_is_hip", True)
     monkeypatch.setattr(model_utils, "get_attn_backend", lambda: backend)
     monkeypatch.setattr(
@@ -226,7 +232,7 @@ def test_writer_to_unified_attention_contract(case, monkeypatch, window, enabled
         rotary, torch.arange(2), q, k, fused_set_kv_buffer_arg=args
     )
     torch.testing.assert_close(q, before)
-    assert ("q_out_dtype" in args) is enabled  # the writer never mutates args
+    assert ("q_out_dtype" in args) is fused_q  # the writer never mutates args
     quant = Mock(return_value=(q_out.to(backend.kv_cache_dtype), backend.k_scale))
     attention = Mock()
     monkeypatch.setattr(aiter_backend, "scaled_fp8_quant", quant)
@@ -234,7 +240,7 @@ def test_writer_to_unified_attention_contract(case, monkeypatch, window, enabled
     # Views/copies between RoPE and attention keep the stateless contract.
     q_out = q_out.view(2, 4, 64).clone()
     backend.forward_decode(q_out, None, None, layer, batch, save_kv_cache=False)
-    assert quant.call_count == (0 if enabled else 1)
+    assert quant.call_count == (0 if fused_q else 1)
     observed = attention.call_args.kwargs
     assert observed["q"].dtype == backend.kv_cache_dtype
     assert observed["q_descale"] is backend.q_scale
