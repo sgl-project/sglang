@@ -52,7 +52,7 @@ from sglang.srt.mem_cache.kv.requests import RowState
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+    from sglang.srt.managers.req import Req, ReqKvInfo
 
 
 def window_tail_len(
@@ -782,6 +782,16 @@ class KVStorage:
             for s in self._plan.owner_first()
         )
 
+    def kv_bytes_usage(self, full_tokens: int, swa_tokens: int) -> Optional[float]:
+        """The arena's byte share of the pages that hold ``full_tokens`` owner
+        tokens and ``swa_tokens`` window tokens. None unless the chain is the
+        owner band and exactly one window band, with no state band."""
+        allocator = self._allocator
+        if len(allocator.window_allocators) != 1 or allocator.roles.state is not None:
+            return None
+        used_bytes = allocator.shared_bytes(full_tokens, swa_tokens)
+        return used_bytes / allocator.arena.total_bytes
+
     def page_envelope_pair(self) -> Optional[Tuple[str, str]]:
         """The two sub-pools whose host pools may share one page-envelope
         backing, owner first (kv/memory/host.py)."""
@@ -930,15 +940,6 @@ class KVStorage:
         )
 
     def regions(self, sub_pool: str, *, part: Optional[str] = None) -> Region:
-        derived = [
-            d.part
-            for d in self._plan.derived_parts
-            if d.sub_pool == sub_pool
-            and (d.part.name == part or d.wire == part)
-            and part is not None
-        ]
-        if derived:
-            return self._allocator.arena.page_parts[sub_pool].regions(derived)
         if part not in (None, "kv", "state"):
             raise KeyError(f"sub-pool {sub_pool!r} has no transfer part {part!r}")
         view = self._views[sub_pool]

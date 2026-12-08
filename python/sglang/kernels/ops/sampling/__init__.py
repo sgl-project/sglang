@@ -65,6 +65,22 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="sampling.verify_penalties",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.sampling.verify_penalties:apply_verify_penalties",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="sampling.accumulate_penalty_counts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.sampling.penalty_counts:accumulate_penalty_counts",
+        capabilities=CUDA_ONLY,
+    )
+)
 
 
 @functools.cache
@@ -167,7 +183,19 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
     return torch.argmax(logits, dim=-1)
 
 
-__all__ = ["argmax", "cake_softmax", "softmax"]
+def nemotron_diffusion_step(
+    blocks: torch.Tensor,
+    logits_2d: torch.Tensor,
+    mask_id: int,
+    threshold: float,
+) -> list[int]:
+    """Greedy Nemotron block-diffusion update over CUDA logits."""
+    return get_kernel("sampling.nemotron_diffusion_step", KernelBackend.TRITON)(
+        blocks, logits_2d, mask_id, threshold
+    )
+
+
+__all__ = ["argmax", "cake_softmax", "nemotron_diffusion_step", "softmax"]
 
 
 # Migrated from srt/layers/utils/hash.py (RFC #29630, Phase 2.5).
@@ -180,6 +208,14 @@ register_kernel(
 )
 
 
+register_kernel(
+    KernelSpec(
+        op="sampling.nemotron_diffusion_step",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.nemotron_diffusion_step_triton:nemotron_diffusion_step",
+        capabilities=CUDA_ONLY,
+    )
+)
 register_kernel(
     KernelSpec(
         op="sampling.denoiser_statistics",
@@ -242,5 +278,21 @@ register_kernel(
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.sampling.synthid_triton:synthid_commit_state_triton",
         capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="sampling.gather_logit_bias",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.logit_bias:gather_logit_bias",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="sampling.add_logit_bias",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.logit_bias:add_logit_bias",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     )
 )
