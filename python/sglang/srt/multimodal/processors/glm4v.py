@@ -584,6 +584,65 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             return [offset for offset in all_offsets if is_video_offset(offset)]
         return [offset for offset in all_offsets if not is_video_offset(offset)]
 
+    def get_mm_data(self, prompt, embeddings, img_grid_thw):
+        prompt_tokens = (
+            prompt if isinstance(prompt, list) else self._tokenizer.encode(prompt)
+        )
+        if self.VIDEO_START_TOKEN_ID in prompt_tokens:
+            raise ValueError(
+                "get_mm_data only accepts images; use the async video path for "
+                "GLM4V video inputs"
+            )
+
+        input_ids, offsets, _ = self.build_input_ids(prompt, img_grid_thw=img_grid_thw)
+        image_embeddings = (
+            embeddings.get(Modality.IMAGE, embeddings)
+            if isinstance(embeddings, dict)
+            else embeddings
+        )
+        mm_items = []
+        consumed = 0
+        for start, end in offsets:
+            num_tokens = end - start + 1
+            next_consumed = consumed + num_tokens
+            if next_consumed > image_embeddings.shape[0]:
+                raise ValueError(
+                    "Precomputed image embeddings do not cover the prompt image "
+                    f"tokens: need {next_consumed} rows, got "
+                    f"{image_embeddings.shape[0]}"
+                )
+            mm_items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=[(start, end)],
+                    precomputed_embeddings=image_embeddings[consumed:next_consumed],
+                )
+            )
+            consumed = next_consumed
+        if consumed != image_embeddings.shape[0]:
+            raise ValueError(
+                "Precomputed image embeddings have "
+                f"{image_embeddings.shape[0] - consumed} unused rows"
+            )
+
+        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
+            input_ids=torch.tensor(input_ids, dtype=torch.long).unsqueeze(0),
+            hf_config=self.hf_config,
+            image_grid_thw=img_grid_thw,
+            video_grid_thw=None,
+            attention_mask=None,
+        )
+
+        return MultimodalProcessorOutput(
+            input_ids=input_ids,
+            mm_items=mm_items,
+            im_start_id=self.IM_START_TOKEN_ID,
+            im_end_id=self.IM_END_TOKEN_ID,
+            im_token_id=self.IM_TOKEN_ID,
+            mrope_positions=mrope_positions.squeeze(1),
+            mrope_position_delta=mrope_position_delta,
+        )
+
     def compute_mrope_positions(self, input_ids, mm_items):
         image_grid_thw = None
         video_grid_thw = None
