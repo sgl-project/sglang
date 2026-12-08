@@ -11,7 +11,8 @@ export const GLMGlyphDeployment = () => {
         { id: 'h200', label: 'H200', default: false },
         { id: 'mi300x', label: 'MI300X', default: false },
         { id: 'mi325x', label: 'MI325X', default: false },
-        { id: 'mi355x', label: 'MI355X', default: false }
+        { id: 'mi355x', label: 'MI355X', default: false },
+        { id: 'xeon', label: 'XEON', default: false }
       ]
     },
     quantization: {
@@ -20,6 +21,16 @@ export const GLMGlyphDeployment = () => {
       items: [
         { id: 'bf16', label: 'BF16', default: true },
         { id: 'fp8', label: 'FP8', default: false }
+      ],
+      getDynamicItems: (values) => [
+        { id: 'bf16', label: 'BF16', default: true },
+        {
+          id: 'fp8',
+          label: 'FP8',
+          default: false,
+          disabled: values.hardware === 'xeon',
+          disabledReason: values.hardware === 'xeon' ? 'FP8 is not available on XEON' : ''
+        }
       ]
     },
     reasoning: {
@@ -49,7 +60,8 @@ export const GLMGlyphDeployment = () => {
     h200: { tp: 4, bf16: true, fp8: true },
     mi300x: { tp: 4, bf16: true, fp8: true },
     mi325x: { tp: 4, bf16: true, fp8: true },
-    mi355x: { tp: 2, bf16: true, fp8: true }
+    mi355x: { tp: 2, bf16: true, fp8: true },
+    xeon: { tp: 2, bf16: true, fp8: false }
   };
 
   const generateCommand = (values) => {
@@ -73,6 +85,9 @@ export const GLMGlyphDeployment = () => {
     } else {
       cmd = 'python -m sglang.launch_server \\\n';
       cmd += `  --model ${modelName}`;
+      if (hardware === 'xeon') {
+        cmd += ' \\\n  --device cpu \\\n  --disable-overlap-schedule';
+      }
       if (hwConfig.tp > 1) {
         cmd += ` \\\n  --tp ${hwConfig.tp}`;
       }
@@ -150,7 +165,13 @@ export const GLMGlyphDeployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues((prev) => ({ ...prev, [optionName]: value }));
+    setValues((prev) => {
+      const next = { ...prev, [optionName]: value };
+      if (optionName === 'hardware' && value === 'xeon') {
+        next.quantization = 'bf16';
+      }
+      return next;
+    });
   };
 
   const handleCheckboxChange = (optionName, itemId, isChecked) => {
