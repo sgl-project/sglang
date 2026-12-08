@@ -1500,8 +1500,7 @@ class SchedulerBatchResultProcessor:
 
         if not result.output_emitted:
             if auxiliary_output is not None:
-                # The consumer may defer a finished response, which deferred_output
-                # allows only after its release.
+                # A consumer may defer_response a finished request: release first.
                 run_release_ops(release_ops)
                 self.consume_auxiliary_output(
                     batch,
