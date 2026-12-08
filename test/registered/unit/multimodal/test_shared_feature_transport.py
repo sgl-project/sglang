@@ -656,6 +656,17 @@ class TestSharedFeatureTransport(CustomTestCase):
             with self.subTest(name), patch.object(shared_feature, attribute, value):
                 self.assertEqual(_hit_burst([feature]), 0)
 
+    def test_a_hit_is_sent_as_a_miss_when_the_size_of_dev_shm_is_unknown(self):
+        """A sandbox may allow linking but deny statfs. Cache hits must then be
+        sent as misses are, without failing or retrying the lookup per hit."""
+        share_feature(torch.zeros(16))
+        shared_feature._share_limit.cache_clear()
+        self.addCleanup(shared_feature._share_limit.cache_clear)
+        denied = OSError(errno.EPERM, "Operation not permitted")
+        with patch.object(shared_feature.os, "statvfs", side_effect=denied) as statvfs:
+            self.assertEqual(_hit_burst([torch.zeros(16), torch.ones(16)]), 0)
+        statvfs.assert_called_once()
+
     def test_share_limit_counts_only_live_shared_features(self):
         """Sharing stops at the limit and resumes once a shared feature is freed.
 

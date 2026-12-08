@@ -335,7 +335,11 @@ def _whole_pages(nbytes: int) -> int:
 
 @functools.cache
 def _share_limit(processes: int) -> int:
-    stats = os.statvfs(_SHM_DIR)
+    try:
+        stats = os.statvfs(_SHM_DIR)
+    except OSError:
+        # A sandbox may deny statfs; then nothing is kept and hits copy as on main.
+        return 0
     # Arbitrary: leave half of /dev/shm for per-request segments and other users such as NCCL.
     allowance = stats.f_blocks * stats.f_frsize // 2 // processes
     # tmpfs charges whole pages; a partial page cannot fund another feature
