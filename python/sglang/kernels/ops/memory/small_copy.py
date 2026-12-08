@@ -22,7 +22,9 @@ def _small_copy_kernel(
     BIT_WIDTHS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    # sizes, cols and both strides arrive encoded by _no_specialize.
+    # sizes, cols and row strides follow the batch (a contiguous 2-D source's row
+    # stride is its width), so they arrive encoded by _no_specialize. Column strides
+    # depend only on the buffers; Triton still specializes them (1 for a dense row).
     field = tl.program_id(0)
     offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     for i in tl.static_range(len(BIT_WIDTHS)):
@@ -30,12 +32,8 @@ def _small_copy_kernel(
             size = sizes[i] >> 4
             row = offsets // (cols[i] >> 4)
             col = offsets % (cols[i] >> 4)
-            src_row_stride = source_strides[i][0] >> 4
-            src_col_stride = source_strides[i][1] >> 4
-            dst_row_stride = dest_strides[i][0] >> 4
-            dst_col_stride = dest_strides[i][1] >> 4
-            src_offset = row * src_row_stride + col * src_col_stride
-            dst_offset = row * dst_row_stride + col * dst_col_stride
+            src_offset = row * (source_strides[i][0] >> 4) + col * source_strides[i][1]
+            dst_offset = row * (dest_strides[i][0] >> 4) + col * dest_strides[i][1]
             src = sources[i]
             dst = destinations[i]
             if BIT_WIDTHS[i] == 8:
@@ -135,8 +133,8 @@ def try_small_copy(dsts, srcs):
             tuple(dsts),
             tuple(_no_specialize(n) for n in sizes),
             tuple(_no_specialize(c) for c in cols),
-            tuple((_no_specialize(a), _no_specialize(b)) for a, b in src_strides),
-            tuple((_no_specialize(a), _no_specialize(b)) for a, b in dst_strides),
+            tuple((_no_specialize(row), col) for row, col in src_strides),
+            tuple((_no_specialize(row), col) for row, col in dst_strides),
             tuple(bit_widths),
             BLOCK=256,
         )

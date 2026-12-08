@@ -151,33 +151,36 @@ class TestSmallCopy(CustomTestCase):
         self.assertTrue(bool((mrope[:, 4:] == -1).all()))
 
     def test_dynamic_metadata_compiles_once(self):
-        """Sizes and strides that equal 1 or divide by 16 (decode batches as requests
-        finish) reuse the kernel compiled for the first call."""
+        """Sizes and row strides that equal 1 or divide by 16 (decode batches as requests
+        finish) reuse the kernel compiled for the first call of a buffer layout."""
         kernel_cache = _small_copy_kernel.device_caches[torch.cuda.current_device()][0]
-        specialization_count = None
-        for n in [*range(1, 130), 255, 256, 511, 512, 1023, 1024, 2048, 2730]:
-            step = 1 + n % 3
-            source = torch.arange(n * step, device="cuda", dtype=torch.int64)[::step]
-            backing = torch.full((n * step,), -7, device="cuda", dtype=torch.int32)
-            destination = backing[::step]
-            matrix = torch.arange(
-                3 * (n + 3), device="cuda", dtype=torch.int32
-            ).reshape(3, n + 3)[:, :n]
-            matrix_backing = torch.full(
-                (3, n + 5), -7, device="cuda", dtype=torch.int64
-            )
-            matrix_destination = matrix_backing[:, :n]
-            self.assertTrue(
-                try_small_copy([destination, matrix_destination], [source, matrix])
-            )
-            self.assertTrue(torch.equal(destination, source.int()))
-            self.assertTrue(torch.equal(matrix_destination, matrix.long()))
-            self.assertTrue(bool((matrix_backing[:, n:] == -7).all()))
-            for offset in range(1, step):
-                self.assertTrue(bool((backing[offset::step] == -7).all()))
-            if specialization_count is None:
-                specialization_count = len(kernel_cache)
-            self.assertEqual(len(kernel_cache), specialization_count, f"n={n}")
+        for step in (1, 2):
+            specialization_count = None
+            for n in [*range(1, 130), 255, 256, 511, 512, 1023, 1024, 2048, 2730]:
+                values = torch.arange(n * step, device="cuda", dtype=torch.int64)
+                source = values[::step]
+                backing = torch.full((n * step,), -7, device="cuda", dtype=torch.int32)
+                destination = backing[::step]
+                matrix = torch.arange(
+                    3 * (n + 3), device="cuda", dtype=torch.int32
+                ).reshape(3, n + 3)[:, :n]
+                matrix_backing = torch.full(
+                    (3, n + 5), -7, device="cuda", dtype=torch.int64
+                )
+                matrix_destination = matrix_backing[:, :n]
+                self.assertTrue(
+                    try_small_copy([destination, matrix_destination], [source, matrix])
+                )
+                self.assertTrue(torch.equal(destination, source.int()))
+                self.assertTrue(torch.equal(matrix_destination, matrix.long()))
+                self.assertTrue(bool((matrix_backing[:, n:] == -7).all()))
+                for offset in range(1, step):
+                    self.assertTrue(bool((backing[offset::step] == -7).all()))
+                if specialization_count is None:
+                    specialization_count = len(kernel_cache)
+                self.assertEqual(
+                    len(kernel_cache), specialization_count, f"step={step} n={n}"
+                )
 
 
 def _raw_bits(tensor):
