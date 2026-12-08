@@ -21,6 +21,12 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 )
 from transformers.vision_utils import get_vision_position_ids
 
+from sglang.multimodal_gen.runtime.distributed import get_tp_group
+from sglang.multimodal_gen.runtime.layers.linear import (
+    ColumnParallelLinear,
+    RowParallelLinear,
+)
+
 
 @dataclass(frozen=True)
 class ExpertConfig:
@@ -35,6 +41,93 @@ class ExpertConfig:
     align_tokens: int = 256
     release_cuda_experts: bool = False
     release_cuda_norm: bool = False
+
+
+class _ColumnProjection(ColumnParallelLinear):
+    """Expose the rank's contiguous output features with nn.Linear semantics."""
+
+    def __init__(self, fan_in, fan_out, bias, group):
+        super().__init__(fan_in, fan_out, bias=bias, tp_group=group)
+        self.weight.lingbot_tp_dim = 0
+        if self.bias is not None:
+            self.bias.lingbot_tp_dim = 0
+
+    def forward(self, x):
+        return super().forward(x)[0]
+
+
+class _RowProjection(RowParallelLinear):
+    """Add FP32 partial dot products across ranks before the release dtype cast."""
+
+    def __init__(self, fan_in, fan_out, bias, group, *, reduce_results=True):
+        super().__init__(
+            fan_in,
+            fan_out,
+            bias=bias,
+            tp_group=group,
+            reduce_results=reduce_results,
+        )
+        self.weight.lingbot_tp_dim = 1
+
+    def forward(self, x):
+        if x.dtype == torch.bfloat16 and x.is_cuda:
+            output = torch.mm(
+                x.flatten(0, -2), self.weight.T, out_dtype=torch.float32
+            ).view(*x.shape[:-1], self.output_size)
+        else:
+            output = F.linear(x.float(), self.weight.float())
+        if not self.reduce_results:
+            return output
+        output = self.tp_group.all_reduce(output)
+        if self.bias is not None:
+            output = output + self.bias
+        return output.to(x.dtype)
+
+
+def resolve_tp_group(config, expert, tp_size):
+    if tp_size == 1:
+        return None
+    text = config.text_config
+    for name, size in (
+        ("query heads", text.num_attention_heads),
+        ("KV heads", text.num_key_value_heads),
+        ("language intermediate size", text.intermediate_size),
+        ("routed expert intermediate size", expert.expert_size),
+        ("shared expert intermediate size", expert.shared_size),
+    ):
+        if tp_size < 1 or size % tp_size:
+            raise ValueError(
+                f"LingBot {name} ({size}) must be divisible by TP size {tp_size}"
+            )
+    group = get_tp_group()
+    if group.world_size != tp_size:
+        raise ValueError(
+            f"LingBot TP group size {group.world_size} differs from requested {tp_size}"
+        )
+    return group
+
+
+def _parallelize_projections(module, columns, row, group):
+    for name in columns:
+        linear = getattr(module, name)
+        setattr(
+            module,
+            name,
+            _ColumnProjection(
+                linear.in_features, linear.out_features, linear.bias is not None, group
+            ),
+        )
+    linear = getattr(module, row)
+    setattr(
+        module,
+        row,
+        _RowProjection(
+            linear.in_features,
+            linear.out_features,
+            linear.bias is not None,
+            group,
+        ),
+    )
 
 
 def _attention(q, k, v, mask):
@@ -127,11 +220,24 @@ class ReleaseTextNorm(nn.Module):
 
 
 class PrefixModel(nn.Module):
-    def __init__(self, config, expert):
+    def __init__(self, config, expert, group=None):
         super().__init__()
         self.qwen = Qwen3VLModel(config)
         for block in self.qwen.visual.blocks:
             block.attn = ReleaseVisionAttention(config.vision_config)
+        # Vision returns the same patch embeddings on every rank; the language
+        # layers keep contiguous local GQA heads all the way into the action KV.
+        if group is not None:
+            for layer in self.qwen.language_model.layers:
+                _parallelize_projections(
+                    layer.self_attn,
+                    ("q_proj", "k_proj", "v_proj"),
+                    "o_proj",
+                    group,
+                )
+                _parallelize_projections(
+                    layer.mlp, ("gate_proj", "up_proj"), "down_proj", group
+                )
         if expert.release_cuda_norm:
             for layer in self.qwen.language_model.layers:
                 layer.input_layernorm = ReleaseTextNorm(layer.input_layernorm)
@@ -287,8 +393,11 @@ class AdaptiveNorm(nn.Module):
 
 
 class RoutedMLP(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, group=None):
         super().__init__()
+        self.tp_group = group
+        tp_size = group.world_size if group is not None else 1
+        expert_width = c.expert_size // tp_size
         self.use_batched_experts = False
         self.release_cuda_experts = c.release_cuda_experts
         self.top_k = c.top_k
@@ -299,19 +408,28 @@ class RoutedMLP(nn.Module):
         self.shared_expert = nn.Module()
         for name in ("up_proj", "gate_proj", "down_proj"):
             fan_in, fan_out = (
-                (c.expert_size, c.width)
+                (expert_width, c.width)
                 if name == "down_proj"
-                else (c.width, c.expert_size)
+                else (c.width, expert_width)
             )
-            self.experts.register_parameter(
-                name, nn.Parameter(torch.empty(c.experts, fan_out, fan_in))
-            )
+            bank = nn.Parameter(torch.empty(c.experts, fan_out, fan_in))
+            if group is not None:
+                bank.lingbot_tp_dim = 2 if name == "down_proj" else 1
+            self.experts.register_parameter(name, bank)
             fan_in, fan_out = (
                 (c.shared_size, c.width)
                 if name == "down_proj"
                 else (c.width, c.shared_size)
             )
-            setattr(self.shared_expert, name, nn.Linear(fan_in, fan_out, bias=False))
+            if group is None:
+                projection = nn.Linear(fan_in, fan_out, bias=False)
+            elif name == "down_proj":
+                projection = _RowProjection(
+                    fan_in, fan_out, False, group, reduce_results=False
+                )
+            else:
+                projection = _ColumnProjection(fan_in, fan_out, False, group)
+            setattr(self.shared_expert, name, projection)
 
     def forward(self, hidden):
         x = hidden.flatten(0, 1)
@@ -337,15 +455,22 @@ class RoutedMLP(nn.Module):
                 self.experts.gate_proj,
                 self.experts.up_proj,
                 self.experts.down_proj,
-            ).to(x.dtype)
+            )
         elif self.use_batched_experts:
             routed = self._batched_experts(x, choice, weights)
         else:
             routed = self._selected_experts(x, choice, weights)
         shared = self.shared_expert
-        return (
-            routed + shared.down_proj(F.silu(shared.gate_proj(x)) * shared.up_proj(x))
-        ).view_as(hidden)
+        shared_output = shared.down_proj(
+            F.silu(shared.gate_proj(x)) * shared.up_proj(x)
+        )
+        if self.tp_group is not None:
+            # Both paths round independently in the release. Pack their FP32
+            # partials for one collective, then round before adding the paths.
+            routed, shared_output = self.tp_group.all_reduce(
+                torch.stack((routed, shared_output))
+            ).unbind(0)
+        return (routed.to(x.dtype) + shared_output.to(x.dtype)).view_as(hidden)
 
     def _batched_experts(self, x, choice, weights):
         # The release weights the SiLU product before the down projection.
@@ -366,7 +491,7 @@ class RoutedMLP(nn.Module):
         intermediate[choice, tokens] = (F.silu(gate) * up * weights[..., None]).to(
             x.dtype
         )
-        return project(intermediate, experts.down_proj).sum(0).to(x.dtype)
+        return project(intermediate, experts.down_proj).sum(0)
 
     def _selected_experts(self, x, choice, weights):
         # Promote one active expert at a time and retain only the selected routes.
@@ -387,11 +512,11 @@ class RoutedMLP(nn.Module):
         routed = partial[:, 0]
         for slot in range(1, self.top_k):
             routed = routed + partial[:, slot]
-        return routed.to(x.dtype)
+        return routed.to(x.dtype) if self.tp_group is None else routed
 
 
 class ActionLayer(nn.Module):
-    def __init__(self, text, c):
+    def __init__(self, text, c, group=None):
         super().__init__()
         self.input_layernorm = AdaptiveNorm(c.width, c.release_cuda_norm)
         self.post_attention_layernorm = AdaptiveNorm(c.width, c.release_cuda_norm)
@@ -403,7 +528,14 @@ class ActionLayer(nn.Module):
         self.self_attn.k_proj = nn.Linear(c.width, kv_width)
         self.self_attn.v_proj = nn.Linear(c.width, kv_width)
         self.self_attn.o_proj = nn.Linear(q_width, c.width, bias=False)
-        self.mlp = RoutedMLP(c)
+        if group is not None:
+            _parallelize_projections(
+                self.self_attn,
+                ("q_proj", "k_proj", "v_proj"),
+                "o_proj",
+                group,
+            )
+        self.mlp = RoutedMLP(c, group)
 
     def forward(self, hidden, time, kv, mask, cos, sin):
         x = self.input_layernorm(hidden, time)
@@ -423,10 +555,10 @@ class ActionLayer(nn.Module):
 
 
 class ActionModel(nn.Module):
-    def __init__(self, config, c):
+    def __init__(self, config, c, group=None):
         super().__init__()
         self.layers = nn.ModuleList(
-            ActionLayer(config.text_config, c)
+            ActionLayer(config.text_config, c, group)
             for _ in range(config.text_config.num_hidden_layers)
         )
         self.norm = Qwen3VLTextRMSNorm(c.width, eps=1e-6)

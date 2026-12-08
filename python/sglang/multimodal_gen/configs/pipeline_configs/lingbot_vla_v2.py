@@ -98,15 +98,19 @@ class LingBotVLA2PipelineConfig(PipelineConfig):
 
     def validate_server_args(self, server_args: Any) -> None:
         if (
-            server_args.num_gpus != 1
+            server_args.num_gpus != (getattr(server_args, "tp_size", None) or 1)
             or getattr(server_args, "disagg_role", "monolithic") != "monolithic"
             or getattr(server_args, "enable_cfg_parallel", False)
+            or getattr(server_args, "use_fsdp_inference", False)
             or any(
                 getattr(server_args, name, 1) not in (None, 1)
-                for name in ("tp_size", "sp_degree", "pp_size", "dp_size")
+                for name in ("sp_degree", "pp_size", "dp_size")
             )
         ):
-            raise ValueError("LingBot-VLA-2.0 requires monolithic inference on one GPU")
+            raise ValueError(
+                "LingBot-VLA-2.0 uses monolithic tensor parallel inference: "
+                "--num-gpus must equal --tp-size with SP, PP, DP, CFG parallelism and FSDP disabled"
+            )
         if (
             self.dit_precision not in ("bf16", "fp32")
             or self.enable_autocast

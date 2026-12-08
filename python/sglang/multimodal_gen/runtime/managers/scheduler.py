@@ -1433,6 +1433,12 @@ class Scheduler(
             and not self._batch_admission.batch_is_full(compatible_reqs)
             and oldest_wait_s < self._batching_delay_s
         )
+        if self._batching_delay_s > 0 and self.server_args.tp_size > 1:
+            # Only the ingress rank polls the socket. Use its deadline decision
+            # so peers cannot enter the next receive while it runs the model.
+            (should_wait_for_more,) = self._broadcast_to_all_ranks(
+                [should_wait_for_more]
+            )
         if should_wait_for_more:
             return None
 
@@ -1651,7 +1657,11 @@ class Scheduler(
                     oldest_ts = self.waiting_queue[0][2]
                     elapsed_ms = (time.monotonic() - oldest_ts) * 1000.0
                     remaining_ms = max(0, self._batching_delay_s * 1000.0 - elapsed_ms)
-                    if remaining_ms > 0:
+                    # TP peers wait in the next request broadcast. Sleeping
+                    # here would stall the driver even when more requests arrive.
+                    if remaining_ms > 0 and (
+                        self.receiver is not None or self.server_args.tp_size == 1
+                    ):
                         self._wait_idle(remaining_ms / 1000.0)
                 elif self._inflight_finalizes:
                     # An idle hot spin convoys the finalize thread: each of its

@@ -1780,6 +1780,7 @@ STANDALONE_FILES = {
         "../single_test_file/test_update_weights_from_disk.py",
     ],
     "2-gpu": [
+        "../single_test_file/test_lingbot_vla_v2.py",
         "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py",
         "../single_test_file/test_disagg_server.py",
         "../single_test_file/test_ar_models.py",
@@ -1822,6 +1823,10 @@ if not current_platform.is_cuda():
 # These files also contain single-rank tests covered by the unit suite.
 # Keep each file as one partition item and one pytest process.
 TWO_GPU_UNIT_NODES = {
+    "../single_test_file/test_lingbot_vla_v2.py": [
+        "test_lingbot_vla_v2_http[base-tp2]",
+        "test_lingbot_vla_v2_http[robotwin-tp2]",
+    ],
     "../unit/test_async_output_save.py": [
         "test_finalize_materializes_pixels_on_nonzero_worker_device"
     ],
@@ -1869,6 +1874,8 @@ STANDALONE_FILE_EST_TIMES = {
         "../single_test_file/test_update_weights_from_disk.py": 200.0,
     },
     "2-gpu": {
+        # Initial scheduling estimate based on the corresponding 1-GPU launches.
+        "../single_test_file/test_lingbot_vla_v2.py": 320.0,
         "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py": 450.0,
         "../single_test_file/test_disagg_server.py": 780.0,
         "../single_test_file/test_ar_models.py": 120.0,

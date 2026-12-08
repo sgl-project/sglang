@@ -35,6 +35,7 @@ def test_mixed_queue_respects_request_and_server_policy(
         batching_max_size=cap,
         batching_config=None,
         batching_delay_ms=60000,
+        tp_size=1,
         has_layerwise_offload_components=lambda: False,
     )
     requests = [
@@ -86,3 +87,29 @@ def test_mixed_queue_respects_request_and_server_policy(
 
     for expected in dispatches:
         assert dispatch() == expected
+
+
+@pytest.mark.parametrize("driver_waits", [False, True])
+def test_tp_batch_deadline_follows_driver(driver_waits):
+    scheduler = object.__new__(Scheduler)
+    scheduler.server_args = SimpleNamespace(
+        pipeline_config=FluxPipelineConfig(), batching_mode="dynamic", tp_size=2
+    )
+    scheduler._batch_admission = SimpleNamespace(
+        enabled=True,
+        batch_is_full=lambda reqs: False,
+        limit_reason_for_batch=lambda reqs: None,
+        max_admissible_batch_size=lambda req: 4,
+    )
+    scheduler._batch_metrics_enabled = False
+    scheduler._batching_max_size = 4
+    scheduler._batching_delay_s = 1
+    scheduler._broadcast_to_all_ranks = Mock(return_value=[driver_waits])
+    req = Req(request_id="a", sampling_params=SamplingParams(prompt="a"))
+    # Simulate a peer whose local timer is on the other side of the deadline.
+    now = time.monotonic()
+    scheduler.waiting_queue = deque([(None, req, now - 2 if driver_waits else now)])
+    result = scheduler.get_next_batch_to_run()
+    scheduler._broadcast_to_all_ranks.assert_called_once_with([not driver_waits])
+    assert (result is None) == driver_waits
+    assert bool(scheduler.waiting_queue) == driver_waits

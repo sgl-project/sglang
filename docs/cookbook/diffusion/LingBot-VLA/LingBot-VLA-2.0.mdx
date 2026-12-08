@@ -1,6 +1,6 @@
 ---
 title: LingBot-VLA-2.0
-description: Serve Robbyant's LingBot-VLA-2.0 Base and RoboTwin action policies on a single GPU.
+description: Serve Robbyant's LingBot-VLA-2.0 Base and RoboTwin action policies with SGLang Diffusion.
 tag: dVLA
 modalities: [action]
 use_cases: [robotics]
@@ -41,6 +41,8 @@ sglang serve robbyant/lingbot-vla-v2-6b-robotwin --host 127.0.0.1 --port 30000 -
 ```
 
 For Base, pass `robbyant/lingbot-vla-v2-6b` to the same command. Base was not bit-exact against the unmodified release. It matched the two tested observations in BF16 and FP32 after the reference implementation used the same expert accumulation order. Pass `--revision <tag-or-commit>` to select a policy snapshot.
+
+To distribute either policy across two GPUs, add `--num-gpus 2 --tp-size 2`. For four GPUs, use `--num-gpus 4 --tp-size 4`. Tensor parallelism distributes the language and action attention heads and feed-forward weights across ranks. Each rank keeps a copy of the vision encoder and action router.
 
 Both policies load all weights from the LingBot checkpoint. Transformers fetches only the config and preprocessing files from a [pinned Qwen revision](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct/tree/ebb281ec70b05090aa6165b016eac8ec08e71b17) and caches them. Use the same revision when recording reference actions.
 

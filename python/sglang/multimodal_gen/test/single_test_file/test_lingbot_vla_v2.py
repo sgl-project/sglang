@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import requests
+import torch
 
 from sglang.multimodal_gen.test.server.test_server_utils import ServerManager
 from sglang.multimodal_gen.test.test_utils import get_dynamic_server_port
@@ -21,28 +22,30 @@ def _observation(seed, cameras, state_dim):
 
 
 @pytest.mark.parametrize(
-    ("model_id", "cameras", "output_dim"),
+    ("variant", "tp_size"),
     [
-        pytest.param(
-            "robbyant/lingbot-vla-v2-6b",
-            ("camera_top", "camera_wrist_left", "camera_wrist_right"),
-            55,
-            id="base",
-        ),
-        pytest.param(
-            "robbyant/lingbot-vla-v2-6b-robotwin",
-            ("cam_high", "cam_left_wrist", "cam_right_wrist"),
-            14,
-            id="robotwin",
-        ),
+        pytest.param("base", 1, id="base"),
+        pytest.param("robotwin", 1, id="robotwin"),
+        pytest.param("base", 2, id="base-tp2"),
+        pytest.param("robotwin", 2, id="robotwin-tp2"),
     ],
 )
-def test_lingbot_vla_v2_http(model_id, cameras, output_dim):
+def test_lingbot_vla_v2_http(variant, tp_size):
     """Both the cached graph and eager path must use the latest observation."""
+    if tp_size > 1 and torch.cuda.device_count() < tp_size:
+        pytest.skip("requires two GPUs")
+    model_id = "robbyant/lingbot-vla-v2-6b"
+    if variant == "robotwin":
+        model_id += "-robotwin"
+        cameras = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+        output_dim = 14
+    else:
+        cameras = ("camera_top", "camera_wrist_left", "camera_wrist_right")
+        output_dim = 55
     manager = ServerManager(
         model=model_id,
         port=get_dynamic_server_port(),
-        extra_args="--model-type diffusion --num-gpus 1 --strict-ports",
+        extra_args=f"--model-type diffusion --num-gpus {tp_size} --tp-size {tp_size} --strict-ports",
     )
     ctx = manager.start()
     try:
@@ -84,5 +87,15 @@ def test_lingbot_vla_v2_http(model_id, cameras, output_dim):
         assert not np.array_equal(image_only, second), "state update was ignored"
         np.testing.assert_array_equal(second, eager)
         np.testing.assert_array_equal(predict(first_observation), first)
+        if tp_size > 1:
+            metadata = requests.get(f"{url}/actions/metadata", timeout=60)
+            metadata.raise_for_status()
+            available = metadata.json()["capabilities"]["cuda_graph"]
+            if variant == "robotwin":
+                assert available
+            if available:
+                log = ctx.stdout_file.read_text(encoding="utf-8", errors="replace")
+                assert "Captured VLA LingBot action CUDA graph" in log
+                assert "VLA LingBot action CUDA graph disabled" not in log
     finally:
         ctx.cleanup()
