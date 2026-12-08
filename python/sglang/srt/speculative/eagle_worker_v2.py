@@ -10,6 +10,7 @@ from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_postprocess,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
@@ -27,11 +28,6 @@ from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
-)
-from sglang.srt.layers.moe.utils import (
-    draft_model_build_scope,
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -236,9 +232,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
-            draft_model_build_scope(),
+            draft_model_scope(),
         ):
             self.draft_worker = TpModelWorker(
                 server_args=server_args,
@@ -351,8 +345,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
+            draft_model_scope(),
         ):
             self.draft_worker.init_attention_backends()
             self.init_attention_backend()
@@ -365,8 +358,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
+            draft_model_scope(),
         ):
             self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
             if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
@@ -1212,13 +1204,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     def _can_split_prefill_draft_extend(self) -> bool:
         if not _is_cuda:
             return False
-        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
-
-        model = self.draft_runner.model
+        supports_forward_kv_only = getattr(
+            self.draft_runner.model, "supports_forward_kv_only", None
+        )
         kv_cache_dtype = self.draft_runner.kv_cache_dtype
         return (
-            isinstance(model, DeepseekV3ForCausalLMNextN)
-            and model.supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
+            supports_forward_kv_only is not None
+            and supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
             # With an FP8 cache and no prefix, these DSA prefills read fresh KV,
             # while the last-token pass reads the cache; flashmla_auto may pick one.
             and not (
@@ -1805,8 +1797,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             else:
                 with (
                     draft_tp_context(self.draft_worker.parallel_layout),
-                    speculative_moe_backend_context(),
-                    speculative_moe_a2a_backend_context(),
+                    draft_model_scope(),
                     spec_stage_span("draft"),
                 ):
                     verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
@@ -1824,8 +1815,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             else:
                 with (
                     draft_tp_context(self.draft_worker.parallel_layout),
-                    speculative_moe_backend_context(),
-                    speculative_moe_a2a_backend_context(),
+                    draft_model_scope(),
                     spec_stage_span("draft_extend"),
                 ):
                     self.draft_worker._draft_extend_for_decode(
@@ -1859,8 +1849,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
                 with (
                     draft_tp_context(self.draft_worker.parallel_layout),
-                    speculative_moe_backend_context(),
-                    speculative_moe_a2a_backend_context(),
+                    draft_model_scope(),
                     spec_stage_span("draft"),
                 ):
                     next_verify_input, parent_list, top_scores_index = (
@@ -1919,8 +1908,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # Draft prefill
         with (
             draft_tp_context(self.draft_worker.parallel_layout),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
+            draft_model_scope(),
             spec_stage_span("draft_extend"),
         ):
             batch_output.next_draft_input = self.draft_worker._draft_extend_for_prefill(
@@ -1953,7 +1941,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch.token_to_kv_pool_allocator,
                 batch.tree_cache,
                 batch.model_config,
-                batch.enable_overlap,
                 batch.spec_algorithm,
             )
             draft_batch.prepare_for_idle()
@@ -1975,8 +1962,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         plan.apply(draft_batch, "draft", rank, local_only=draft_local_only)
         with (
             draft_tp_context(self.draft_worker.parallel_layout),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
+            draft_model_scope(),
             spec_stage_span("draft"),
         ):
             verify_input = self.draft_worker.draft(draft_batch)
@@ -1999,8 +1985,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         plan.apply(batch, "draft_extend", rank, local_only=draft_local_only)
         with (
             draft_tp_context(self.draft_worker.parallel_layout),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
+            draft_model_scope(),
             spec_stage_span("draft_extend"),
         ):
             self.draft_worker._draft_extend_for_decode(batch, result)
@@ -2050,7 +2035,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         positions = batch.seq_lens.to(torch.int64)
 
         return EagleVerifyInput(
-            draft_token=draft_input.bonus_tokens,
+            # bonus_tokens is int32; both verify kernels take int64 candidates.
+            draft_token=draft_input.bonus_tokens.to(torch.int64),
             custom_mask=custom_mask,
             positions=positions,
             retrieve_index=retrieve_index,
@@ -2127,8 +2113,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             # Draft overrides must end before target resources are constructed.
             with (
                 draft_tp_context(self._draft_worker.parallel_layout),
-                speculative_moe_backend_context(),
-                speculative_moe_a2a_backend_context(),
+                draft_model_scope(),
             ):
                 self._draft_worker.init_attention_backend()
                 self._draft_worker._capture_cuda_graphs()

@@ -357,6 +357,7 @@ def test_qsa_glue_builds_compressed_indexer(monkeypatch):
 
 
 def test_qsa_glue_fetches_indexer_metadata_without_model_unwrap():
+    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
         HybridLinearAttnBackend,
     )
@@ -369,18 +370,20 @@ def test_qsa_glue_fetches_indexer_metadata_without_model_unwrap():
         runner_ids=None,
         needs_cpu_seq_lens=True,
     )
+    full.resolve = lambda forward_mode: full
     hybrid = HybridLinearAttnBackend(
         full_attn_backend=full,
         linear_attn_backend=SimpleNamespace(needs_cpu_seq_lens=True),
         full_attn_layers=[3],
     )
-    # Full-attention layers fetch through the hybrid wrapper directly.
-    assert get_qsa_indexer_metadata(hybrid, 3, object()) == "meta-3"
+    forward_batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+    # Full-attention layers fetch from the backend the hybrid wrapper resolves to.
+    assert get_qsa_indexer_metadata(hybrid, 3, forward_batch) == "meta-3"
     # A backend that provides no indexer metadata anywhere must surface an
     # explicit error instead of silently running without sparse selection.
-    empty = SimpleNamespace(get_indexer_metadata=lambda layer_id, batch: None)
+    empty = AttentionBackend()
     try:
-        get_qsa_indexer_metadata(empty, 3, object())
+        get_qsa_indexer_metadata(empty, 3, forward_batch)
     except RuntimeError as exc:
         assert "indexer metadata" in str(exc)
     else:

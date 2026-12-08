@@ -48,7 +48,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     is_cuda,
-    is_hip,
     is_npu,
     is_xpu,
     next_power_of_2,
@@ -58,7 +57,6 @@ from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_cuda = is_cuda()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 
@@ -933,6 +931,12 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
             "lazy spec verify without a track plan: mamba_lazy_spec_prepare "
             "must run in prepare_for_decode for every spec decode iteration"
         )
+    elif batch.has_bidir_reqs:
+        # No slot (-1): a verify must not overwrite the state-block checkpoint.
+        track_positions = [
+            -1 if req.bidir_prefix_len >= 0 else req.kv.mamba_next_track_idx
+            for req in batch.reqs
+        ]
     if track_positions is None and _VERIFY_TRACK_INDICES is not None:
         _VERIFY_TRACK_INDICES.set_from_reqs(batch)
     else:
