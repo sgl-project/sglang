@@ -60,7 +60,18 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe import post_experts_output_is_complete
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.layers.moe.utils import (
+    get_moe_a2a_backend,
+    get_num_fused_shared_experts,
+)
+from sglang.srt.layers.ple_host_table import (
+    PLE_FILE_PREFETCH_MIN_ROWS,
+    advise_rows_willneed,
+    allocate_ple_host_table,
+    device_faults_pageable_pages,
+    make_ple_file_prefetcher,
+    make_ple_file_rss_trimmer,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
@@ -96,25 +107,16 @@ from sglang.srt.models.qwen3_5 import (
     _qwen3_5_is_moe,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.models.qwen4_exp_ple_table import (
-    PLE_FILE_PREFETCH_MIN_ROWS,
-    advise_rows_willneed,
-    allocate_ple_host_table,
-    device_faults_pageable_pages,
-    make_ple_file_prefetcher,
-    make_ple_file_rss_trimmer,
-)
 from sglang.srt.runtime_context import (
     get_forward,
     get_memory,
     get_parallel,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu, logger
+from sglang.srt.utils import is_cuda, is_npu, logger
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
@@ -122,33 +124,6 @@ if _is_npu:
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
-
-_QWEN4_EXP_FUSED_SHARED_EXPERT_MAPPING = (
-    ("gate_proj", "w13", "w1"),
-    ("up_proj", "w13", "w3"),
-    ("down_proj", "w2", "w2"),
-)
-
-
-def _qwen4_exp_fused_shared_expert_mapping(
-    name: str, params_dict: dict, num_experts: int
-) -> tuple[str, str, int] | None:
-    """Map a separate shared-expert checkpoint tensor to its fused MoE slot."""
-    if ".mlp.shared_expert." not in name or "visual" in name:
-        return None
-
-    for projection, fused_param, shard_id in _QWEN4_EXP_FUSED_SHARED_EXPERT_MAPPING:
-        checkpoint_fragment = f".mlp.shared_expert.{projection}."
-        if checkpoint_fragment not in name:
-            continue
-        target_name = name.replace(
-            checkpoint_fragment,
-            f".mlp.experts.{fused_param}_",
-            1,
-        )
-        if target_name in params_dict:
-            return target_name, shard_id, num_experts
-    return None
 
 
 def _ple_table_is_fp8(
@@ -2154,13 +2129,9 @@ class Qwen4ExpAttentionDecoderLayer(
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        from sglang.srt.layers.attention.qsa.glue import (
-            get_qsa_indexer_metadata,
-            resolve_qsa_sparse_backend,
-        )
+        from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
 
-        backend = get_attn_backend()
-        sparse_backend = resolve_qsa_sparse_backend(backend)
+        sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
         if should_reuse is not None and should_reuse(forward_batch):
             # MTP decode steps reuse the draft-extend's target-aligned
@@ -2169,7 +2140,7 @@ class Qwen4ExpAttentionDecoderLayer(
                 forward_batch, self.layer_id
             )
         indexer_metadata = get_qsa_indexer_metadata(
-            backend, self.layer_id, forward_batch
+            sparse_backend, self.layer_id, forward_batch
         )
         indexer_kwargs = {}
         if _shards_rows_over_cp(forward_batch):
@@ -2236,13 +2207,9 @@ class Qwen4ExpAttentionDecoderLayer(
             attention_kwargs["topk_indices"] = topk_indices
         elif self.is_qsa:
             if _shards_rows_over_cp(forward_batch) and not get_is_capture_mode():
-                from sglang.srt.layers.attention.qsa.glue import (
-                    resolve_qsa_sparse_backend,
-                )
-
                 # Every CP rank issues the K/V gather before the index-key
                 # gather, overlapping it with the indexer's local computation.
-                resolve_qsa_sparse_backend(get_attn_backend()).prefetch_cp_kv(
+                get_attn_backend().resolve(forward_batch.forward_mode).prefetch_cp_kv(
                     self.attn, k, v, forward_batch
                 )
             attention_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
@@ -2556,11 +2523,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if prepare is not None:
             prepare(model_runner)
 
+    shared_experts_appended_by_layer = True
+
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         return Qwen4ExpVLModel.shared_experts_fusion_disable_reason(
             hf_config, quant_config
         )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return Qwen4ExpVLModel.num_fusable_shared_experts(hf_config)
 
     def __init__(
         self,
@@ -2570,6 +2543,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         language_model_cls=Qwen4ExpVLModel,
     ) -> None:
         super().__init__(config, quant_config, prefix, language_model_cls)
+        # A fused shared expert is loaded into routed slot `num_experts`.
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}
         )
@@ -2657,13 +2632,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         num_experts = getattr(self.config, "num_experts", None)
         # A fused shared expert lives in routed slot `num_experts`, so the
         # mapping has to cover one more expert than the config declares.
-        num_fused_shared_experts = 0
-        if _use_aiter:
-            for module in self.modules():
-                fused = getattr(module, "num_fused_shared_experts", 0)
-                if fused:
-                    num_fused_shared_experts = fused
-                    break
+        num_fused_shared_experts = self.num_fused_shared_experts
         expert_params_mapping = (
             FusedMoE.make_expert_params_mapping(
                 ckpt_gate_proj_name="gate_proj",
@@ -2804,10 +2773,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         buffers = dict(self.named_buffers())
 
-        modules_dict = dict(self.named_modules())
         ple_modules = {
             mod_name: mod
-            for mod_name, mod in modules_dict.items()
+            for mod_name, mod in self.named_modules()
             if isinstance(mod, Qwen4ExpNGramEmbedding)
         }
         text_config = getattr(self.config, "text_config", self.config)
@@ -2877,11 +2845,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ):
                 continue
 
-            if (
-                _use_aiter
-                and num_fused_shared_experts > 0
-                and "mlp.shared_expert." in name
-            ):
+            if num_fused_shared_experts > 0 and "mlp.shared_expert." in name:
                 # Map mlp.shared_expert.xx_proj to mlp.experts.{num_experts}.xx_proj
                 name = name.replace(
                     "mlp.shared_expert.",
@@ -2891,26 +2855,6 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             is_fused_expert = (
                 "experts.gate_up_proj" in name or "experts.down_proj" in name
             )
-
-            mlp_prefix = name.split(".shared_expert.", 1)[0]
-            mlp = modules_dict.get(mlp_prefix)
-            shared_expert_mapping = (
-                _qwen4_exp_fused_shared_expert_mapping(name, params_dict, num_experts)
-                if getattr(mlp, "enable_shared_expert_fusion", False)
-                else None
-            )
-            if shared_expert_mapping is not None:
-                mapped_name, shard_id, expert_id = shared_expert_mapping
-                param = params_dict[mapped_name]
-                param.weight_loader(
-                    param,
-                    loaded_weight,
-                    mapped_name,
-                    shard_id=shard_id,
-                    expert_id=expert_id,
-                )
-                loaded_params.add(mapped_name)
-                continue
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:

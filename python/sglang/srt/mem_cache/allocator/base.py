@@ -61,6 +61,10 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
 
     # Whether freed pages can wait for in-flight KV writes before PD reuse.
     supports_reuse_guard = False
+    # Whether a freed page's next writer runs behind the forward stream's later work.
+    frees_follow_forward_stream = False
+    # Whether a free changes its pages' state on the freeing stream at once.
+    frees_act_at_once = False
 
     @abc.abstractmethod
     def __init__(
@@ -141,6 +145,7 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         checkpoint_interval: int = 0,
         decode_retire_lag: int = 0,
         chunk_align: int | None = None,
+        shares_prefixes: bool = True,
     ) -> int | None:
         """Clip generation to the empty-pool budget; None means prompt cannot fit.
 

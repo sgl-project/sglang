@@ -56,7 +56,7 @@ class HiCacheStorageConfig:
     rank_replicated: Optional[bool] = None
     # The controller filters storage I/O to pages owned by this rank.
     kv_sharded_store: bool = False
-    # Page-interleaved File storage elects writers according to page placement.
+    # Page-interleaved storage elects writers according to page placement.
     storage_writer_override: Optional[bool] = None
 
     def __post_init__(self):

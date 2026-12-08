@@ -14,7 +14,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestCompensatedMhcUpdateGuard(CustomTestCase):
@@ -37,13 +37,17 @@ class TestCompensatedMhcUpdateGuard(CustomTestCase):
                     setattr(model[0], field, (torch.ones(1), torch.zeros(1)))
                     model.load_weights = Mock()
                     updater = SimpleNamespace(
-                        get_model=lambda: model,
-                        _assert_weight_cache_inactive=Mock(),
-                        weight_scope=contextlib.nullcontext,
+                        get_model=lambda: model, weight_scope=contextlib.nullcontext
                     )
-                    with patch(
-                        "sglang.srt.model_executor.model_runner_components.weight_updater.default_weight_loader"
-                    ) as loader:
+                    with (
+                        patch(
+                            "sglang.srt.weight_cache.utils.get_model",
+                            return_value=SimpleNamespace(weight_cache_mode="off"),
+                        ),
+                        patch(
+                            "sglang.srt.model_executor.model_runner_components.weight_updater.default_weight_loader"
+                        ) as loader,
+                    ):
                         ok, message = getattr(WeightUpdater, method)(updater, *args)
                     self.assertFalse(ok)
                     self.assertIn("compensated mHC", message)
