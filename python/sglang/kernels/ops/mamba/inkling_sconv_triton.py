@@ -170,7 +170,8 @@ def _causal_conv1d_fwd_with_prefix_kernel(
     IS_DECODE (constexpr): when True, the prefix-mask multiply is omitted entirely
     (the decode mask is all-ones, so the multiply was a bit-exact no-op).
     """
-    t_off = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    # 64-bit so that t_off * stride_x_t and t_off * stride_y_t do not wrap past 2**31.
+    t_off = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
     d_off = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
     t_mask = t_off < T
     d_mask = d_off < D
