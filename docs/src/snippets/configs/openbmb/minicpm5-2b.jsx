@@ -123,7 +123,8 @@ export const config = {
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
+    normalizeDeltas: (deltas, derived, base) =>
+      base.hw === "xeon" ? { parsers: deltas.parsers } : deltas,
     // The model fits one GPU on every supported card, so TP=1 is the verified
     // shape; TP=2 is exposed for experimentation only.
     attention: {

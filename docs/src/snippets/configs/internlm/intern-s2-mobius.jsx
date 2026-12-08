@@ -97,7 +97,8 @@ sgl-eval run gpqa \\
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
+    normalizeDeltas: (deltas, derived, base) =>
+      base.hw === "xeon" ? { parsers: deltas.parsers } : deltas,
     // ----- Card: "Attention Parallelism" -----
     attention: {
       showWhen: (base) => base.hw !== "xeon",
