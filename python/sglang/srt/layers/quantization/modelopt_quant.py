@@ -70,7 +70,13 @@ from sglang.srt.layers.quantization.utils import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_platform
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_lora,
+    get_parallel,
+    get_platform,
+    get_spec,
+)
 from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.device import get_cuda_version, get_device_capability, is_cuda
@@ -1124,11 +1130,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return Fp8LinearMethod(self.mxfp8_linear_config)
             if quant_algo == "NVFP4":
                 return _sm90_humming_method(
-                    layer, self.nvfp4_config
+                    layer, prefix, self.nvfp4_config
                 ) or ModelOptFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
                 return _sm90_humming_method(
-                    layer, self.nvfp4a16_config
+                    layer, prefix, self.nvfp4a16_config
                 ) or ModelOptNvFp4A16LinearMethod(self.nvfp4a16_config)
             return UnquantizedLinearMethod()
 
@@ -1166,7 +1172,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                     else self.nvfp4_config
                 )
                 return _sm90_humming_method(
-                    layer, config
+                    layer, prefix, config
                 ) or ModelOptNvFp4FusedMoEMethod(config)
             return None
 
@@ -1805,9 +1811,11 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         return self._get_quant_method(
             layer,
             prefix,
-            Linear=lambda config: _sm90_humming_method(layer, config) or linear(config),
+            Linear=lambda config: (
+                _sm90_humming_method(layer, prefix, config) or linear(config)
+            ),
             Moe=lambda config: (
-                _sm90_humming_method(layer, config)
+                _sm90_humming_method(layer, prefix, config)
                 or ModelOptNvFp4FusedMoEMethod(config)
             ),
         )
@@ -2466,8 +2474,73 @@ _HUMMING_MOE_IGNORED_DEFAULTS = {
 }
 
 
+def _lora_sources() -> Optional[Tuple[Optional[Tuple[str, ...]], Tuple[str, ...]]]:
+    """The --lora-target-modules and adapter paths of the LoRAManager that
+    will wrap this model's layers, or None when none will. Besides
+    --enable-lora, UNO builds one for its draft adapter, with the targets
+    taken from that adapter."""
+    from sglang.srt.arg_groups.lora_hook import _adapter_paths
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    lora = get_lora()
+    if lora.enable_lora:
+        targets = lora.lora_target_modules
+        return (
+            tuple(sorted(targets)) if targets else None,
+            tuple(_adapter_paths(lora.lora_paths)),
+        )
+    spec = get_spec()
+    if SpeculativeAlgorithm.from_string(spec.speculative_algorithm).is_uno():
+        return None, (spec.uno_lora_path,)
+    return None
+
+
+def _lora_wraps_experts(prefix: str, sources) -> bool:
+    """Whether LoRAManager wraps the FusedMoE layer at ``prefix`` in
+    FusedMoEWithLoRA: its targets hold gate_up_proj and down_proj, or all, or
+    name the layer itself. The targets are --lora-target-modules or, without
+    it, the union of the adapters' own targets, as LoRAManager resolves them.
+    Targets it cannot read, or a layer without a prefix to match, count as
+    wrapped."""
+    names = _lora_target_names(*sources)
+    if names is None or not prefix:
+        return True
+    parts = prefix.split(".")
+    return (
+        "all" in names
+        or {"gate_up_proj", "down_proj"} <= names
+        or parts[-1] in names
+        or ".".join(parts[-2:]) in names
+    )
+
+
+@lru_cache(maxsize=None)
+def _lora_target_names(
+    targets: Optional[Tuple[str, ...]], adapter_paths: Tuple[str, ...]
+) -> Optional[frozenset]:
+    # Every MoE layer asks, and reading an adapter's config may reach the Hub.
+    # None for targets LoRAManager itself refuses (a PEFT regex, for one), so
+    # the layer keeps ModelOpt's method and LoRAManager reports the error.
+    from sglang.srt.lora.lora_config import (
+        get_normalized_target_modules,
+        load_adapter_config,
+    )
+
+    try:
+        if targets:
+            return frozenset(get_normalized_target_modules(targets))
+        names = set()
+        for path in adapter_paths:
+            names |= get_normalized_target_modules(
+                load_adapter_config(path).get("target_modules") or []
+            )
+    except ValueError:
+        return None
+    return frozenset(names)
+
+
 def _sm90_humming_method(
-    layer: torch.nn.Module, quant_config: ModelOptFp4Config
+    layer: torch.nn.Module, prefix: str, quant_config: ModelOptFp4Config
 ) -> Optional[QuantizeMethodBase]:
     """Humming's W4A16 method for a serialized NVFP4 linear or MoE layer when
     auto picks its GEMM on SM90 with TP 1, else None. Humming's WGMMA kernels
@@ -2476,7 +2549,9 @@ def _sm90_humming_method(
     runner, as does anything Humming does not implement: AWQ's pre-quant
     scale, the MoE options in _HUMMING_MOE_IGNORED_DEFAULTS, non-gated or
     other activations, fused shared experts, paged and KT CPU experts,
-    deterministic inference, LoRA and pipeline parallelism."""
+    deterministic inference and pipeline parallelism. Under LoRA, from
+    --enable-lora or UNO's draft adapter, the linear layers keep ModelOpt's
+    method, and so do the experts when the LoRA targets include them."""
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
     from sglang.srt.layers.quantization.humming import (
@@ -2496,14 +2571,17 @@ def _sm90_humming_method(
         # Humming picks its tiles and stream-K split from the batch size, so
         # batch-invariant mode keeps Marlin.
         or get_exec().deterministic.enable_deterministic_inference
-        # FusedMoEWithLoRA builds its runner from the ModelOpt method's Marlin
-        # quant info, which Humming does not provide, and LoRA on Humming's
-        # linear layers is unmeasured.
-        or get_lora().enable_lora
     ):
         return None
     if isinstance(layer, LinearBase):
         if get_exec().kernel.fp4_gemm_runner_backend != "auto":
+            return None
+        if _lora_sources() is not None:
+            logger.info_once(
+                "ModelOpt NVFP4 on SM90: LoRA keeps the linear layers on "
+                "ModelOpt's method, since LoRA over Humming's linear layers is "
+                "unmeasured"
+            )
             return None
         method = HummingLinearMethod
     elif isinstance(layer, FusedMoE):
@@ -2521,6 +2599,14 @@ def _sm90_humming_method(
             or moe.enable_paged_experts
             or moe.kt_weight_path is not None
         ):
+            return None
+        lora = _lora_sources()
+        if lora is not None and _lora_wraps_experts(prefix, lora):
+            logger.info_once(
+                "ModelOpt NVFP4 on SM90: the LoRA targets include the routed "
+                "experts, so they keep ModelOpt's method, whose Marlin quant info "
+                "FusedMoEWithLoRA needs"
+            )
             return None
         method = HummingMoEMethod
     else:
