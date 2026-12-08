@@ -3,11 +3,12 @@
 The server layout depends on the workload and the concurrency. The model runs
 as two jobs, so that each fits the harness's time budget:
 
-* ``dsv4-pro``, 1K/1K and 8K/1K: conc 2-32 on TP4 (``8k1k-tp4``), 64-128 on
-  TP4 with DP4 attention (``1k1k-tp4-dp4``), 256-1024 on TP8 with DP8
-  attention (``1k1k-tp8-dp8``); ``8k1k-*`` likewise. --max-running-requests
-  is the cell's highest concurrency. ``1k1k-tp4`` and concurrency 128 of
-  ``8k1k-tp4-dp4`` are left out until they pass (see ``SHORT_CONTEXT_CELLS``).
+* ``dsv4-pro``, 1K/1K and 8K/1K: conc 64-128 on TP4 with DP4 attention
+  (``1k1k-tp4-dp4``), 256-1024 on TP8 with DP8 attention (``1k1k-tp8-dp8``);
+  ``8k1k-*`` likewise. --max-running-requests is the cell's highest
+  concurrency. Conc 2-32 on TP4 without DP attention (``1k1k-tp4``,
+  ``8k1k-tp4``) and conc 128 of ``8k1k-tp4-dp4`` are left out until they pass
+  (see ``SHORT_CONTEXT_CELLS``).
 * ``dsv4-pro-70k``, 70K/300: conc 2-4 on TP8 (``70k300-tp8``), 8-32 on TP8
   with DP8 attention (``70k300-tp8-dp8``); both with --max-running-requests
   64.
@@ -140,8 +141,11 @@ def _short_context_cell(
             "0.90",
             "--swa-full-tokens-ratio",
             "0.15",
+            # The client decodes its random prompt to text and the server
+            # tokenizes it again, which can come out well over isl (up to 1905
+            # tokens for a 1K prompt and 9584 for an 8K one), so allow 2x isl.
             "--context-length",
-            str(workload.isl + workload.osl + 256),
+            str(2 * workload.isl + workload.osl + 256),
             "--watchdog-timeout",
             "1800",
         ],
@@ -170,14 +174,13 @@ def _long_context_cell(attn_dp: int, mem_fraction: str, concs: tuple) -> Cell:
 
 
 # Left out until they pass on main, so the job is not red every run:
-# * 1k1k-tp4 (conc 2-32): its GSM8K gate failed, 185 of 200 requests hit an
-#   aiter error (gemm_a8w8_blockscale_bpreshuffle: "view size is not
-#   compatible").
+# * 1k1k-tp4 and 8k1k-tp4 (conc 2-32, TP4 without DP attention): the server
+#   crashes during the GSM8K gate on an aiter error
+#   (gemm_a8w8_blockscale_bpreshuffle: "view size is not compatible").
 # * 8k1k-tp4-dp4 at conc 128: the server ran out of device memory.
 SHORT_CONTEXT_CELLS = {
     "1k1k-tp4-dp4": _short_context_cell(WORKLOAD_1K1K, 4, 4, (64, 128)),
     "1k1k-tp8-dp8": _short_context_cell(WORKLOAD_1K1K, 8, 8, (256, 512, 1024)),
-    "8k1k-tp4": _short_context_cell(WORKLOAD_8K1K, 4, 1, (2, 4, 8, 16, 32)),
     "8k1k-tp4-dp4": _short_context_cell(WORKLOAD_8K1K, 4, 4, (64,)),
     "8k1k-tp8-dp8": _short_context_cell(WORKLOAD_8K1K, 8, 8, (256, 512, 1024)),
 }

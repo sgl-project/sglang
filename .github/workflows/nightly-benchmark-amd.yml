@@ -75,7 +75,7 @@ on:
         type: choice
         options: [none, all, qwen35-fp8, qwen35-mxfp4, minimax-m3-mxfp8, minimax-m3-mxfp4, dsv4-pro, dsv4-pro-70k]
       fixed_length_bench_cell:
-        description: 'One server cell of that model, e.g. tp4-c16, tp4-8k1k or 8k1k-tp4 (empty: every cell)'
+        description: 'One server cell of that model, e.g. tp4-c16, tp4-8k1k or 8k1k-tp4-dp4 (empty: every cell)'
         required: false
         default: ''
         type: string
