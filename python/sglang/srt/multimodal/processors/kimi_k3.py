@@ -75,6 +75,7 @@ _FRAME_RESIZE_POOL = ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="sglang-k3-frame-resize"
 )
 _LUT_CHANNELS = torch.arange(3).view(1, 3, 1, 1)
+_LUT_GATHER_ROWS_PER_CHUNK = 1024
 
 
 def _encode_k3_special_tokens(tokenizer, text: str) -> list[int]:
@@ -238,14 +239,18 @@ def _host_preprocess_frames(
     height, width = resize_config["new_height"], resize_config["new_width"]
     canvas_height = height + resize_config["pad_height"]
     canvas_width = width + resize_config["pad_width"]
-    # torch zero-fills (and faults in) the canvas on its intra-op threads.
-    padded = torch.zeros((count, canvas_height, canvas_width, 3), dtype=torch.uint8)
+    padded = torch.empty((count, canvas_height, canvas_width, 3), dtype=torch.uint8)
     canvas = padded.numpy()
     if frames.shape[1:3] == (height, width):
         canvas[:, :height, :width] = frames
     else:
         resize = functools.partial(_resize_frame_into, size=(width, height))
         list(_FRAME_RESIZE_POOL.map(resize, canvas, frames))
+    # The central image has been written on every path. Only the padding needs zeroing.
+    if resize_config["pad_height"]:
+        canvas[:, height:, :, :] = 0
+    if resize_config["pad_width"]:
+        canvas[:, :height, width:, :] = 0
     patches = (
         padded.view(
             count,
@@ -259,7 +264,14 @@ def _host_preprocess_frames(
         .reshape(-1, 3, patch_size, patch_size)
     )
     # Normalize after patchifying so the gather writes the output layout directly.
-    return lut[_LUT_CHANNELS, patches.long()]
+    if patches.shape[0] <= _LUT_GATHER_ROWS_PER_CHUNK:
+        return lut[_LUT_CHANNELS, patches.long()]
+    # Bound the temporary int64 indices without changing the LUT gather or output dtype.
+    output = torch.empty(patches.shape, dtype=lut.dtype, device=lut.device)
+    for start in range(0, patches.shape[0], _LUT_GATHER_ROWS_PER_CHUNK):
+        end = min(start + _LUT_GATHER_ROWS_PER_CHUNK, patches.shape[0])
+        output[start:end] = lut[_LUT_CHANNELS, patches[start:end].long()]
+    return output
 
 
 def _preprocess_k3_video(
