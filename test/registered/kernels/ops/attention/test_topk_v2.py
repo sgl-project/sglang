@@ -40,6 +40,7 @@ import torch
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
     topk_transform_candidates_v2,
+    topk_transform_kpool_v2,
     topk_transform_packed_v2,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
@@ -1215,6 +1216,168 @@ def test_topk_v2_split_short_row_zero_bin_page_table(lens, width) -> None:
     our_raw = _run(scores, seq_lens, page_table, inv_cpu, k)
     for row, n in enumerate(rows):
         _assert_topk_values(scores[row, :n], torch.tensor(our_raw[row]), k)
+
+
+KPOOL, KPOOL_GROUPS = 4, 512
+# split_floor for up to 8 rows: a split launch runs rows at or below it in one block.
+KPOOL_SPLIT_FLOOR = 40960
+
+
+def _kpool_scores(kind, rows, width, seed):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    if kind == "zeros":
+        return torch.zeros(rows, width, device="cuda")
+    if kind == "duplicates":
+        # 64 distinct values: thousands of exact ties at the cut-off.
+        return torch.randint(0, 64, (rows, width), generator=g, device="cuda").float()
+    return torch.randn(rows, width, generator=g, device="cuda")
+
+
+def _kpool_run(scores, pool_lens, seq_lens, *, split, page_table=None):
+    cols = KPOOL_GROUPS * KPOOL + KPOOL - 1
+    out = torch.full((scores.shape[0], cols), -2, dtype=torch.int32, device="cuda")
+    topk_transform_kpool_v2(
+        scores,
+        pool_lens,
+        out,
+        KPOOL,
+        _plan(pool_lens),
+        token_seq_lens=seq_lens,
+        page_table=page_table,
+        split_long_rows=split,
+    )
+    torch.cuda.synchronize()
+    return out.cpu()
+
+
+def _assert_kpool_rows(scores, pool_lens, seq_lens, out, inverse=None):
+    """The selected pools as a legal top-k (slot order and ties at the cut-off are
+    unspecified), each expanded in place; the tail and padding are positional.
+    ``inverse[row]`` maps a page-table slot back to its token."""
+    scores = scores.cpu()
+    for row, (n, seq) in enumerate(zip(pool_lens.tolist(), seq_lens.tolist())):
+        hist = min(n, KPOOL_GROUPS) * KPOOL
+        used = hist + seq % KPOOL
+        assert (out[row, used:] == -1).all(), f"row {row}: padding"
+        tokens = out[row, :used].long()
+        assert (tokens >= 0).all(), f"row {row}: hole"
+        if inverse is not None:
+            tokens = inverse[row][tokens]
+        assert tokens[hist:].tolist() == list(range(n * KPOOL, seq)), f"row {row}: tail"
+        slots = tokens[:hist].view(-1, KPOOL)
+        pools = slots[:, 0] // KPOOL
+        assert torch.equal(slots, pools[:, None] * KPOOL + torch.arange(KPOOL)), (
+            f"row {row}: a pool is not expanded in place"
+        )
+        _assert_topk_values(scores[row, :n], pools, min(n, KPOOL_GROUPS))
+
+
+@pytest.mark.skipif(not is_hip(), reason="ROCm split path")
+@pytest.mark.parametrize("kind", ["randn", "duplicates", "zeros"])
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize(
+    "pool_lens,width",
+    [
+        # six verify rows of one request, on both sides of the floor
+        ([KPOOL_SPLIT_FLOOR + d for d in (-2, -1, 0, 1, 2, 3)], 65536),
+        # the one-block levels of short rows, next to a split row
+        ([1, 511, 513, 8193, 16385, 65536], 65536),
+        # the score width of a 1M-token decode graph
+        ([250000] * 3 + [262144] * 3, 262144),
+        # the narrowest score width that takes the split launch
+        ([KPOOL_SPLIT_FLOOR + d for d in (-1, 0, 1, 2, 3, 4)], KPOOL_SPLIT_FLOOR + 4),
+        # twelve rows: the floor is 49152
+        ([49152, 49153] * 3 + [KPOOL_SPLIT_FLOOR + 1] * 3 + [65536] * 3, 65536),
+    ],
+)
+@torch.inference_mode()
+def test_topk_v2_kpool_split(pool_lens, width, paged: bool, kind: str) -> None:
+    """KPOOL rows on the split path: pools are selected into the output row that
+    pool expansion then overwrites, so the epilogue must stage them first. Rows
+    of a split launch at or below the floor take the one-block paths on rank 0.
+    """
+    rows = len(pool_lens)
+    scores = _kpool_scores(kind, rows, width, seed=width + rows)
+    lens = torch.tensor(pool_lens, dtype=torch.int32, device="cuda")
+    # Open tail pools of 0 to 3 tokens.
+    seq_lens = lens * KPOOL + torch.arange(rows, dtype=torch.int32, device="cuda") % 4
+    page_table = inverse = None
+    if paged:
+        # Page size 1: a token maps to its own slot.
+        page_table = torch.stack(
+            [torch.randperm(width * KPOOL + KPOOL, device="cuda") for _ in range(rows)]
+        ).int()
+        inverse = torch.argsort(page_table.cpu().long(), dim=1)
+    for split in (True, False):
+        out = _kpool_run(scores, lens, seq_lens, split=split, page_table=page_table)
+        _assert_kpool_rows(scores, lens, seq_lens, out, inverse)
+
+
+@pytest.mark.skipif(not is_hip(), reason="ROCm split path")
+@torch.inference_mode()
+def test_topk_v2_kpool_split_graph_replay() -> None:
+    """A verify graph is captured at a short dummy batch, in a score width fixed
+    by the context: every replay must split the rows that are long by then and
+    leave nothing behind in the split scratch its launches share.
+    """
+    rows, width, layers = 6, 262144, 2
+    scores = [torch.zeros(rows, width, device="cuda") for _ in range(layers)]
+    lens = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    seq_lens = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    cols = KPOOL_GROUPS * KPOOL + KPOOL - 1
+    outs = [
+        torch.full((rows, cols), -2, dtype=torch.int32, device="cuda")
+        for _ in range(layers)
+    ]
+    # Without clusters the plan is not read, so it need not follow the lengths.
+    metadata = _plan(lens)
+
+    def load(tokens, kind, seed):
+        seq = torch.arange(tokens + 1, tokens + 1 + rows, dtype=torch.int32)
+        seq_lens.copy_(seq)
+        lens.copy_(seq // KPOOL)
+        for layer, layer_scores in enumerate(scores):
+            layer_scores.copy_(_kpool_scores(kind, rows, width, seed + layer))
+
+    def step():
+        for layer_scores, out in zip(scores, outs):
+            topk_transform_kpool_v2(
+                layer_scores,
+                lens,
+                out,
+                KPOOL,
+                metadata,
+                token_seq_lens=seq_lens,
+                split_long_rows=True,
+            )
+
+    load(7, "randn", seed=0)
+    # Compile and allocate the split scratch outside graph capture.
+    for _ in range(2):
+        step()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+
+    # Short, straddling the floor, long, short again, long with ties.
+    for i, (tokens, kind) in enumerate(
+        [
+            (10, "randn"),
+            (KPOOL_SPLIT_FLOOR * KPOOL - 2, "randn"),
+            (999990, "randn"),
+            (4100, "randn"),
+            (524288, "duplicates"),
+        ]
+    ):
+        load(tokens, kind, seed=10 * (i + 1))
+        for _ in range(2):
+            for out in outs:
+                out.fill_(-2)
+            graph.replay()
+            torch.cuda.synchronize()
+            for layer_scores, out in zip(scores, outs):
+                _assert_kpool_rows(layer_scores, lens, seq_lens, out.cpu())
 
 
 if __name__ == "__main__":

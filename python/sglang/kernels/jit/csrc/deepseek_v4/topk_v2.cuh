@@ -1238,7 +1238,16 @@ TOPK_KERNEL void topk_split_select(const __grid_constant__ TopKPagedParams param
 
   TopKSplit::clear_row(row_hist);
   TopKSplit::finish_ties(problem, ties, split_smem);
-  if constexpr (kNeedStaging) {
+  if constexpr (kMode == TopKMode::KPOOL) {
+    // Pool expansion overwrites the slots the pools were selected into, so
+    // stage them first; select_chunk is done with `staged`.
+    __syncthreads();
+    for_each_item(problem.topk, [&](uint32_t tx, uint32_t) { split_smem->staged[tx] = problem.out[tx]; });
+    __syncthreads();
+    const auto out = problem.out;
+    problem.out = split_smem->staged;
+    paged_transform<kMode>(problem, out, params.get_transform<kMode>(row));
+  } else if constexpr (kNeedStaging) {
     // problem.out is already the destination, and paged_transform reads every
     // slot into registers before writing any, so transforming in place is safe.
     __syncthreads();
@@ -1370,8 +1379,14 @@ struct TopKKernel {
     }
   }
 
+  /// \param kpool_split ROCm KPOOL only: let rows above split_floor take the
+  /// split path, as every other mode does. See `transform_kpool_split`.
   template <TopKMode kMode>
-  static void launch(const TopKPagedParams& params, const uint32_t max_seq_len, const DLDevice device) {
+  static void launch(
+      const TopKPagedParams& params,
+      const uint32_t max_seq_len,
+      const DLDevice device,
+      [[maybe_unused]] const bool kpool_split = false) {
     using namespace host;
     const auto batch_size = params.batch_size;
 #if SUPPORT_CLUSTER
@@ -1435,7 +1450,8 @@ struct TopKKernel {
     // Split dispatch. One block per row leaves a long row latency bound on one
     // CU however idle the rest is; split_plan decides where a second launch pays.
     // PDL stays off: the hist -> select kernel boundary is the barrier.
-    if constexpr (kMode != TopKMode::KPOOL) {
+    // KPOOL splits only on request (transform_kpool_split).
+    if (kMode != TopKMode::KPOOL || kpool_split) {
       if (const auto [split, split_ws] = split_plan(batch_size, max_seq_len, device); split >= kSplitMin) {
         LaunchKernel({batch_size, split}, kBlockSize, device)
             .config({.use_pdl = false})
@@ -1603,6 +1619,42 @@ struct TopKKernel {
       const uint32_t page_size,
       const uint32_t pool_size,
       const tvm::ffi::TensorView metadata) {
+    transform_kpool_impl(
+        scores, pool_lens, token_seq_lens, page_table, out_offsets, out, page_size, pool_size, metadata, false);
+  }
+
+#ifdef USE_ROCM
+  /**
+   * \brief `transform_kpool` that lets `split_plan` spread rows above
+   * `split_floor` over several blocks. Same arguments and selection contract;
+   * uses the per-device, single-stream split scratch.
+   */
+  static void transform_kpool_split(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView pool_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> token_seq_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
+      const tvm::ffi::TensorView out,
+      const uint32_t page_size,
+      const uint32_t pool_size,
+      const tvm::ffi::TensorView metadata) {
+    transform_kpool_impl(
+        scores, pool_lens, token_seq_lens, page_table, out_offsets, out, page_size, pool_size, metadata, true);
+  }
+#endif
+
+  static void transform_kpool_impl(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView pool_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> token_seq_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
+      const tvm::ffi::TensorView out,
+      const uint32_t page_size,
+      const uint32_t pool_size,
+      const tvm::ffi::TensorView metadata,
+      const bool split_long_rows) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
     auto L = SymbolicSize{"max_seq_len"};
@@ -1687,7 +1739,7 @@ struct TopKKernel {
         .pool_bits = static_cast<uint32_t>(std::countr_zero(pool_size)),
         .out_cols = out_cols,
     };
-    launch<TopKMode::KPOOL>(params, static_cast<uint32_t>(L.unwrap()), device_.unwrap());
+    launch<TopKMode::KPOOL>(params, static_cast<uint32_t>(L.unwrap()), device_.unwrap(), split_long_rows);
   }
 
   /**

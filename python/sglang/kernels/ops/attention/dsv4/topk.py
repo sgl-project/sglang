@@ -73,6 +73,11 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
         ("topk_transform_kpool", f"{kernel}::transform_kpool"),
         ("topk_transform_kpool_ragged", f"{kernel}::transform_kpool_ragged"),
     ]
+    if is_hip_runtime():
+        # The split path is the ROCm stand-in for clusters, so only HIP builds it.
+        wrappers.append(
+            ("topk_transform_kpool_split", f"{kernel}::transform_kpool_split")
+        )
     return load_jit(
         make_name("topk_v2"),
         *args,
@@ -405,14 +410,25 @@ def topk_transform_kpool_v2(
     page_table: Optional[torch.Tensor] = None,
     page_size: int = 1,
     out_offsets: Optional[torch.Tensor] = None,
+    split_long_rows: bool = False,
 ) -> None:
     """GLM k-pool top-k over per-pool scores, fused with pool expansion, the
     ``token_seq_lens % pool_size`` tail and the page-table or offset transform.
 
     ``metadata`` is :func:`plan_topk_v2` over ``pool_lens``. The kernel reads it
     before its PDL wait, so plan before launching the kernel that writes ``scores``.
+
+    ``split_long_rows`` (ROCm only, ignored elsewhere) lets rows above the
+    kernel's split floor span several blocks. Same selection contract; uses the
+    per-device split scratch, so one stream per device.
     """
-    _jit_topk_v2_module().topk_transform_kpool(
+    module = _jit_topk_v2_module()
+    transform = (
+        module.topk_transform_kpool_split
+        if split_long_rows and is_hip_runtime()
+        else module.topk_transform_kpool
+    )
+    transform(
         scores,
         pool_lens,
         token_seq_lens,

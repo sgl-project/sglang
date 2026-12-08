@@ -54,6 +54,7 @@ from sglang.srt.layers.attention.graph_variants import (
     DSV41_EARLY_VERIFY_VARIANTS,
     AttentionGraphVariants,
     Dsv41CandidateGraphVariants,
+    KpoolSplitTopkGraphVariants,
     create_attention_graph_variants,
     create_dsv41_candidate_graph_variants,
 )
@@ -429,6 +430,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.attention_graph_variants = megakernel_tensor_graph_variants(
             self.model_runner.model, self.attention_graph_variants
         )
+        if isinstance(self.attention_graph_variants, KpoolSplitTopkGraphVariants):
+            self.attention_variant_sizes = (
+                self.attention_graph_variants.capture_batch_sizes
+            )
 
         if (
             self.dllm_attention is not None
