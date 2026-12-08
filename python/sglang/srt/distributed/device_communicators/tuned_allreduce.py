@@ -223,15 +223,42 @@ def _fly_algorithm(table: AllreduceTuneTable) -> str:
 
 
 class _TableSpec:
-    """One class named by the tune table, and the collective that row timed."""
+    """One class named by the tune table."""
 
     # Split ``module.Class`` into the module and the class name.
-    def __init__(self, class_name: str, method: str) -> None:
+    def __init__(self, class_name: str) -> None:
         module, _, name = class_name.rpartition(".")
         self.class_name: str = class_name
         self.module: str = module
         self.name: str = name
-        self.method: str = method
+
+
+# The collectives a communicator class can define, as the tuner's source scan
+# names them.
+_COLLECTIVE_METHODS = (
+    "allreduce",
+    "quick_all_reduce",
+    "custom_all_reduce",
+    "outplace_all_reduce",
+    "all_reduce",
+)
+
+
+# The collective the tuner timed on this class. The tune table names only the
+# class, so this repeats the tuner's choice: FlyDSL quant classes and any class
+# with ``allreduce`` but no ``quick_all_reduce`` time ``allreduce``, then
+# ``quick_all_reduce``, ``custom_all_reduce``, ``outplace_all_reduce`` and
+# ``all_reduce``, in that order. Empty when the class defines none of them.
+def _collective_method(cls: type) -> str:
+    defined = {name for name in _COLLECTIVE_METHODS if callable(getattr(cls, name, None))}
+    if _QUANT_CLASS.search(cls.__name__):
+        return "allreduce"
+    if "allreduce" in defined and "quick_all_reduce" not in defined:
+        return "allreduce"
+    for name in _COLLECTIVE_METHODS[1:]:
+        if name in defined:
+            return name
+    return ""
 
 
 # Run FlyDSL ``allreduce(inp, out)`` and return the output.
@@ -518,7 +545,7 @@ def _restore_quick_env(
             os.environ[_QR_CAST_ENV] = previous_cast
 
 
-# Construct the class. None when QuickReduce has no codec or the constructor fails.
+# Construct the class. None when the constructor fails.
 def _construct_comm(
     cls: type,
     group: _TuneGroup,
@@ -531,19 +558,15 @@ def _construct_comm(
     previous_cast: Optional[str] = None
     try:
         if method == "quick_all_reduce":
-            if not table.qr_quant:
-                logger.warning(
-                    "[AR] Tune table %s names %s but records no qr_quant.",
-                    table.source,
-                    qualname,
-                )
-                return None
+            # The table does not carry the codec: QuickReduce reads the same
+            # environment variables the server was started with.
             previous_cast = os.environ.get(_QR_CAST_ENV)
             if table.qr_cast_bf16_to_fp16 is not None:
                 os.environ[_QR_CAST_ENV] = "1" if table.qr_cast_bf16_to_fp16 else "0"
-            previous = {name: os.environ.get(name) for name in _QR_QUANT_ENVS}
-            for name in _QR_QUANT_ENVS:
-                os.environ[name] = table.qr_quant
+            if table.qr_quant:
+                previous = {name: os.environ.get(name) for name in _QR_QUANT_ENVS}
+                for name in _QR_QUANT_ENVS:
+                    os.environ[name] = table.qr_quant
         comm: Comm = cls(**_constructor_kwargs(cls, group, _fly_algorithm(table)))
         # Compile a FlyDSL communicator before the first call or a capture.
         if method == "allreduce" or quant:
@@ -631,8 +654,7 @@ class TunedAllReduce:
         self.group: _TuneGroup = group
         self.table: AllreduceTuneTable = table
         self.specs: List[_TableSpec] = [
-            _TableSpec(class_name, table.method_for(class_name))
-            for class_name in table.class_names()
+            _TableSpec(class_name) for class_name in table.class_names()
         ]
         self.comms: Dict[str, Comm] = {}
         self._fallback_logged: bool = False
@@ -659,20 +681,19 @@ class TunedAllReduce:
     # Import, reuse, or construct the class this row timed. None when it cannot open.
     def _open_class(self, spec: _TableSpec) -> Optional[Comm]:
         qualname = spec.class_name
-        method = spec.method
         if not spec.module or not spec.name:
             logger.warning("[AR] Tune table names %s, which is not a class.", qualname)
             return None
+        cls = _import_class(spec)
+        if cls is None:
+            return None
+        method = _collective_method(cls)
         if not method:
             logger.warning(
-                "[AR] Tune table %s names %s but records no method. Re-run the "
-                "tuner so the row carries the collective it timed.",
+                "[AR] Tune table %s names %s, which defines no all-reduce collective.",
                 self.table.source,
                 qualname,
             )
-            return None
-        cls = _import_class(spec)
-        if cls is None:
             return None
         quant = bool(_QUANT_CLASS.search(spec.name))
         existing: Optional[GroupComm] = _group_comm(self.group, cls)
