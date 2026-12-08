@@ -68,6 +68,7 @@ _validate_mamba_replay_state_indices = (
 # use the portable form: a separate rounded multiply feeding an explicit fma.
 # Both are bit-exact against the verify kernel (H100 and MI325X).
 _REPLAY_USE_PTX = torch.version.hip is None
+_FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 
 class MambaAttnBackendBase(AttentionBackend):
@@ -453,7 +454,7 @@ class MambaAttnBackendBase(AttentionBackend):
         # passes EXTEND (and MIXED, which replays the EXTEND graphs); the decode,
         # verify and draft graph runners pass the other modes, which
         # _replay_metadata handles.
-        if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+        if forward_batch.forward_mode in _FULL_CG_PREFILL_MODES:
             self._init_full_cg_prefill_metadata(forward_batch)
         else:
             self.forward_metadata = self._replay_metadata(
