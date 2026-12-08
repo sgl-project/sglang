@@ -393,13 +393,18 @@ for _symbol in (
     "rmsnorm_indexed_scale_bitexact",
 ):
     _register(_symbol, KernelBackend.TRITON)
+_register(
+    "rmsnorm_cast_before_weight_scale_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="rmsnorm_cast_before_weight_scale",
+)
 for _op in (
     "rmsnorm_cast_before_weight",
-    "rmsnorm_cast_before_weight_scale",
     "rmsnorm_cast_before_weight_modulate",
     "rmsnorm_cast_before_weight_rope",
 ):
-    _register(f"{_op}_bitexact", KernelBackend.TRITON, op=_op)
+    _register(f"{_op}_bitexact", KernelBackend.TRITON, spec.CUDA_OR_HIP, op=_op)
 for _symbol in (
     "apply_group_norm_silu",
     "group_norm_silu_4d",
