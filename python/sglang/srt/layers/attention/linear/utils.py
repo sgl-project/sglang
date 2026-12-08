@@ -105,9 +105,7 @@ def select_verify_intermediate_state_indices(
     if callable(valid):
         valid = valid()
     req_rows = req_pool_indices[: valid.shape[0]]
-    # Padded entries still write a scratch row. Request tables hand out rows
-    # 1..pool_size, so the last row may be a request's; row 0 is never handed
-    # out.
+    # padded entries still write a scratch row; row 0 is the one no request holds
     return torch.where(valid, req_rows, torch.zeros_like(req_rows)).to(torch.int32)
 
 

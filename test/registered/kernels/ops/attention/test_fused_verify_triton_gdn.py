@@ -398,8 +398,7 @@ def test_verify_scratch_pitch_uses_allocated_steps():
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
 def test_pp_spec_padded_entry_writes_no_request_row():
-    """With stable rows, scratch is indexed by request row, and the table hands
-    out rows 1..pool_size: a padded verify entry must not write any of them."""
+    """A padded verify entry must not write a scratch row a request holds."""
     from sglang.srt.layers.attention.linear import utils as linear_utils
 
     pool_size, T = 3, 4
@@ -409,7 +408,7 @@ def test_pp_spec_padded_entry_writes_no_request_row():
     )
     indices[1] = -1  # the second entry pads the batch
     req_pool_indices = torch.tensor([1, 0], dtype=torch.int64, device="cuda")
-    # One scratch row per request row plus row 0, as both pool kinds allocate.
+    # one scratch row per request row (1..pool_size) plus row 0
     buffer = torch.full(
         (pool_size + 1, T, HV, V, K), float("nan"), dtype=torch.float32, device="cuda"
     )
