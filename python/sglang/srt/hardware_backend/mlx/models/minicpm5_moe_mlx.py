@@ -226,12 +226,23 @@ class MiniCPM5Router(nn.Module):
         self.e_score_correction_bias = mx.zeros(
             (args.n_routed_experts,), dtype=mx.float32
         )
+        # Cached float32 copy of ``weight``, filled on the first call.  The
+        # router runs once per layer per step, and an ``astype`` inside it
+        # re-reads and re-writes the whole (n_experts, hidden) table every
+        # time -- 27 layers x 1.3 MB on MiniCPM5, a measurable slice of a
+        # bandwidth-bound decode step.  ``object.__setattr__`` keeps it out of
+        # the parameter tree (it is derived state, not a weight), and it is
+        # built lazily so a load-time dtype cast done through ``update()``
+        # still lands before the copy exists.
+        object.__setattr__(self, "_weight_f32", None)
 
     def __call__(self, x: mx.array) -> mx.array:
         # Reference: F.linear(hidden.float(), weight.float()).
-        return mx.matmul(
-            x.astype(mx.float32), self.weight.astype(mx.float32).T
-        )
+        weight = self._weight_f32
+        if weight is None:
+            weight = self.weight.astype(mx.float32)
+            object.__setattr__(self, "_weight_f32", weight)
+        return mx.matmul(x.astype(mx.float32), weight.T)
 
 
 class MiniCPM5MoE(nn.Module):
