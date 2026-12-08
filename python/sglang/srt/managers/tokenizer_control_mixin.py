@@ -1077,7 +1077,12 @@ class TokenizerControlMixin:
         else:
             results = reader.read_all()
 
-        return results
+        # Each snapshot plus what was sent to its rank that it has not taken
+        # in: the requests that sit in the scheduler's input while it is busy.
+        pushed = self.all_pushed_to_ranks
+        if pushed is None:
+            return results
+        return [pushed.fill(load) for load in results]
 
     async def open_session(
         self: TokenizerManager,
