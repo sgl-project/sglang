@@ -2766,6 +2766,16 @@ class Envs:
     SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ = EnvBool(False)
     # Debug: also run the stock o_proj on eager low-batch calls and log the output error.
     SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ_COMPARE = EnvBool(False)
+    # TP4 or TP8 MiniMax-M3.1 decode at 1-32 rows: index scores, then page ranking + sparse attention +
+    # o_proj's MXFP8 input, in two PDL-chained CuTe DSL launches a layer instead of the MSA-v1 indexer
+    # GEMM, top-k and Q8KV4 FMHA. Needs SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ.
+    SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN = EnvBool(False)
+    # Debug: also run the MSA-v1 path on eager low-batch calls and log the output error.
+    SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN_COMPARE = EnvBool(False)
+    # With SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN: a row's eight attention CTAs run as one thread block
+    # cluster (each ranks an eighth of the pages; partials go CTA to CTA, not through global memory).
+    # Same output bit for bit.
+    SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN_CLUSTER = EnvBool(False)
     # Fused JIT store (minimax_store_kv_index) of main+index K/V instead of separate
     # set_*_buffer copies; falls back when main/index dtypes differ or non-CUDA.
     SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE = EnvBool(True)

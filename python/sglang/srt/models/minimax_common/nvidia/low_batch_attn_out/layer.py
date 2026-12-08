@@ -139,6 +139,8 @@ def get_low_batch_o_proj(attn) -> Optional[LowBatchOProj]:
     attn._low_batch_o_proj = LowBatchOProj(
         weight, attn.o_proj.weight_scale_inv_swizzled.data.view(torch.uint8)
     )
+    # The low-batch sparse attention prefetches these into L2 past eight rows.
+    attn.attn.low_batch_o_proj_weights = tuple(attn._low_batch_o_proj)
     return attn._low_batch_o_proj
 
 
