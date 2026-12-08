@@ -5,27 +5,23 @@
 from __future__ import annotations
 
 import logging
-from functools import cache, partial
+from functools import partial
 from typing import Iterable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.communication import sp_collective
-from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
     selector_walk_triton,
 )
-from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.communication import k3_ar_fusion
 from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -37,13 +33,10 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
-    should_apply_lm_head_quant_method,
 )
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
-    bf16_gemm_dispatch,
-    get_bf16_gemm_backend,
     register_gfx950_unquantized_gemm_shapes,
 )
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -59,11 +52,14 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.speculative.dflash_candidate_topk import (
+    candidate_topk,
+    muse_gfx95_like,
+)
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
     get_dflash_layer_types,
-    is_dense_head_weight,
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
@@ -83,33 +79,13 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 _is_gfx95 = is_hip() and is_gfx95_supported()
-
-
-def _gfx1250_try_gfx95():
-    import os as _os
-
-    if _os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1":
-        return False
-    try:
-        import torch as _t
-
-        return "gfx1250" in _t.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
-
-
-_muse_gfx95_like = _is_gfx95 or (is_hip() and _gfx1250_try_gfx95())
-if _muse_gfx95_like:
+if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         rowmajor_gemm,
         rowmajor_gemm_applies,
         rowmajor_gemm_partials,
     )
-    from sglang.kernels.ops.speculative.dflash_candidates import (
-        MAX_PACKED_ID,
-        merge_candidates,
-        topk_packed,
-    )
+    from sglang.kernels.ops.speculative.dflash_candidates import MAX_PACKED_ID
     from sglang.kernels.ops.speculative.dflash_grouped_conv import (
         conv_applies,
         conv_finish_add_rmsnorm,
@@ -142,187 +118,6 @@ def _logical_linear_weight_shape(
     if logical_numel % output_features == 0:
         return (output_features, logical_numel // output_features)
     return (logical_numel,)
-
-
-def _project_candidate_logits(
-    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
-) -> torch.Tensor:
-    """Project draft hiddens through the target head, restricted to the org vocab."""
-    if not use_quant_head:
-        weight = lm_head.weight
-        h = hidden.to(weight.dtype)
-        if _muse_gfx95_like and not _is_gfx95 and h.dim() == 2:
-            # gfx1250: hipBLASLt is slow at these widths; the split-K head GEMM
-            # (BF16 out) is bandwidth-bound.
-            from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
-                applies,
-                lmhead_fp32,
-            )
-
-            w = weight[:num_org]
-            if applies(h.contiguous(), w):
-                return lmhead_fp32(h.contiguous(), w, out_dtype=weight.dtype)
-        # Tuned bf16 dispatch (kernel chosen by GEMM shape); bf16 CUDA only.
-        backend = get_bf16_gemm_backend()
-        if (
-            (backend.is_cutedsl() or backend.is_gemv())
-            and h.is_cuda
-            and weight.dtype == torch.bfloat16
-        ):
-            return bf16_gemm_dispatch(h, weight[:num_org], None)
-        return torch.matmul(h, weight[:num_org].T)
-    # A packed weight can't be row-sliced to the org vocab like the dense path,
-    # and flashinfer's radix top-k only reads dense rows (a crop view would be
-    # copied), so mask the padded tail out of the top-k instead.
-    logits = lm_head.quant_method.apply(lm_head, hidden, None).contiguous()
-    if logits.shape[-1] > num_org:
-        logits[:, num_org:] = float("-inf")
-    return logits
-
-
-def _candidate_ag_ready(group) -> bool:
-    # The kernel barriers on k3_ar_fusion's communicator, so only the TP group works.
-    return (
-        envs.SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG.get()
-        and k3_ar_fusion.enabled()
-        and group is get_parallel().tp_group
-        and _candidate_ag_registered()
-    )
-
-
-@cache
-def _candidate_ag_registered() -> bool:
-    if not k3_ar_fusion.register_sp_collective_comm():
-        logger.warning(
-            "DFLASH fused candidate all-gather: another communicator owns "
-            "TP%d; using NCCL.",
-            get_parallel().tp_size,
-        )
-        return False
-    logger.info(
-        "DFLASH fused candidate all-gather enabled (TP%d, one direct multicast "
-        "all-gather of the top-k values and ids)",
-        get_parallel().tp_size,
-    )
-    return True
-
-
-def _fused_candidate_all_gather(
-    group, vals: torch.Tensor, global_ids: torch.Tensor
-) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """[N, K] vals/ids -> [N, tp*K] fp32 vals, int32 ids, rank-major; None for NCCL."""
-    if not _candidate_ag_ready(group):
-        return None
-
-    rows, k = vals.shape
-    tp = group.world_size
-    # Each rank's [N, 2K] int32 shard must be whole 16 B vectors.
-    if (rows * k) % 2:
-        return None
-    # The kernel copies raw 16 B vectors; bf16 is only its host-side dtype check.
-    # One buffer per k: a symm_buffer name fixes its width.
-    out = k3_ar_fusion.try_symm_buffer(
-        f"dflash_candidate_ag_k{k}", rows, tp * 4 * k, torch.bfloat16
-    )
-    if out is None:
-        return None
-    payload = torch.empty((rows, 2 * k), dtype=torch.int32, device=vals.device)
-    payload[:, :k].view(torch.float32).copy_(vals)
-    payload[:, k:].copy_(global_ids)
-    sp_collective.all_gather_direct(
-        tp,
-        payload.view(torch.bfloat16),
-        out,
-        output_mc_ptr=k3_ar_fusion.get_mc_ptr(out),
-        # One CTA covers the few hundred bytes each rank sends.
-        tuning=sp_collective.Tuning(num_blocks=1, block_size=128),
-    )
-    # [tp, N, 2K] rank-major -> [N, tp, 2K]; reshape copies each half contiguous.
-    gathered = out.view(torch.int32).view(tp, rows, 2 * k).transpose(0, 1)
-    gathered_vals = gathered[..., :k].view(torch.float32).reshape(rows, tp * k)
-    gathered_ids = gathered[..., k:].reshape(rows, tp * k)
-    return gathered_vals, gathered_ids
-
-
-def candidate_topk(
-    hidden: torch.Tensor,
-    lm_head: nn.Module,
-    k: int,
-    *,
-    with_partition: bool = False,
-    merged_unary_transform: Optional[Tuple[float, Optional[float]]] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
-
-    Under TP (vocab-sharded lm_head): local top-k per shard, all-gather K logits/ids (not
-    the full vocab), then a global top-k -- identical candidates at O(tp*K) instead of
-    O(vocab) gather bandwidth. with_partition also returns the full-vocabulary lse [N] fp32.
-    merged_unary_transform (TP > 1 without the partition, power-of-two TP, gfx950 kernels):
-    ``(multiplier, softcap)``; the local top-k packs values and ids for one FP32 all-gather,
-    one kernel merges them and returns ``tanh(v * multiplier / softcap) * softcap`` as the values.
-    """
-    # The worker screens the head before capture, but the eager fallbacks attach
-    # whatever the target has.
-    weight = getattr(lm_head, "weight", None)
-    quant_method = getattr(lm_head, "quant_method", None)
-    use_quant_head = should_apply_lm_head_quant_method(lm_head, quant_method)
-    if not use_quant_head and not is_dense_head_weight(weight):
-        raise RuntimeError(
-            "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
-            "or a supported lm_head.quant_method."
-        )
-    # A head tied to a plain nn.Embedding (Gemma-4) holds the whole vocabulary on
-    # every rank, so it has no tp_size, org_vocab_size or shard_indices.
-    replicated = isinstance(lm_head, nn.Embedding)
-    if (
-        not replicated
-        and lm_head.tp_size > 1
-        and lm_head.tp_size != get_parallel().tp_size
-    ):
-        raise RuntimeError(
-            "DFlash candidate top-k: the target lm_head is vocab-sharded over a "
-            "group other than the draft's; with dp attention, pass "
-            "--enable-dp-lm-head."
-        )
-    tp = replicated or lm_head.tp_size == 1
-    if replicated:
-        num_org = int(weight.shape[0])
-    elif tp:
-        num_org = int(lm_head.org_vocab_size)
-    else:
-        num_org = int(lm_head.shard_indices.num_org_elements)
-    logits = _project_candidate_logits(
-        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
-    )
-    if merged_unary_transform is not None and not tp and not with_partition:
-        multiplier, softcap = merged_unary_transform
-        start = int(lm_head.shard_indices.org_vocab_start_index)
-        gathered = lm_head.tp_group.all_gather(topk_packed(logits, k, start), dim=-1)
-        ids, vals = merge_candidates(
-            gathered, k, multiplier=multiplier, softcap=softcap
-        )
-        return ids, vals, None
-    lse = None
-    if with_partition:
-        vals, ids, lse = lilicorr_topk_lse(logits, k)
-    else:
-        # The selector's largest single cost: it reads the whole logits tensor.
-        vals, ids = radix_topk(logits, k)
-    if tp:
-        return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered = _fused_candidate_all_gather(lm_head.tp_group, vals, global_ids)
-    if gathered is not None:
-        gathered_vals, gathered_ids = gathered
-    else:
-        gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
-        gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
-    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
-    if lse is not None:
-        lse = torch.logsumexp(
-            lm_head.tp_group.all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
-        )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
 
 
 def _is_pow2_above_one(n: int) -> bool:
@@ -566,7 +361,7 @@ class DFlashAttention(nn.Module):
                 # ROCm Muse path: K and V land in their own contiguous rows, which the
                 # attention backend would otherwise copy them into.
                 kv_out = None
-                if _muse_gfx95_like:
+                if muse_gfx95_like:
                     kv_out = (
                         qkv.new_empty((qkv.shape[0], self.kv_size)),
                         qkv.new_empty((qkv.shape[0], self.kv_size)),
@@ -971,7 +766,7 @@ class DFlashGroupedConv(nn.Module):
         )
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
-        self.fused = _muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
+        self.fused = muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
         return self.fused and conv_applies(
@@ -1226,7 +1021,7 @@ class DFlashDraftModel(nn.Module):
                 prefix=embed_prefix,
             )
 
-        if _muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get():
+        if muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get():
             register_gfx950_unquantized_gemm_shapes(
                 rowmajor_weights=_GFX950_ROWMAJOR_WEIGHTS
             )
@@ -1386,6 +1181,17 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def supports_stacked_mla_context_kv(self) -> bool:
+        """Whether one GEMM can write every layer's context KV: each layer reads
+        the same projected context row into a low-rank-q MLA attention."""
+        return type(self).prepare_context_hidden_for_kv is (
+            DFlashDraftModel.prepare_context_hidden_for_kv
+        ) and all(
+            isinstance(layer.self_attn, DFlashMLAAttention)
+            and layer.self_attn.q_lora_rank is not None
+            for layer in self.layers
+        )
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
@@ -1404,7 +1210,7 @@ class DFlashDraftModel(nn.Module):
             projected = self._gather_fc_columns(self.fc(target_hidden))
         elif (
             self.shards_context_fc
-            and _muse_gfx95_like
+            and muse_gfx95_like
             and get_parallel().tp_size > 1
             and not get_parallel().attn_dp_enabled
             and self.fc.out_features % get_parallel().tp_size == 0
@@ -1460,7 +1266,7 @@ class DFlashDraftModel(nn.Module):
         parallel = get_parallel()
         rows = weight.shape[0] // parallel.tp_size
         shard = weight[parallel.tp_rank * rows : (parallel.tp_rank + 1) * rows]
-        if _muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
+        if muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
             y = rowmajor_gemm(target_hidden, shard)
         else:
             y = F.linear(target_hidden, shard)
@@ -1949,7 +1755,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # worker rewrites the block's committed cache rows from the target's hidden states
         # after verify; no later step reads the rest. So the block's K/V never need to reach
         # the cache there. Other backends read the block's K/V from the cache.
-        if _muse_gfx95_like:
+        if muse_gfx95_like:
             for layer in self.layers:
                 layer.self_attn.save_kv_cache = False
         draft_config = self.draft_config
@@ -1970,7 +1776,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # travel in one all-gather and one kernel merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
         self.merge_candidates_fused = (
-            _muse_gfx95_like
+            muse_gfx95_like
             and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES.get()
             and int(config.vocab_size) < MAX_PACKED_ID
         )
