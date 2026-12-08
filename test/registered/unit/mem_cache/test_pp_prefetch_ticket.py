@@ -141,7 +141,7 @@ class TestPPTicketSpanAgreement(unittest.TestCase):
     match expected size"), and a shifted start would restore different tokens
     on each rank."""
 
-    def _run(self, token_ids_by_rank, pp_broadcast=True):
+    def _run(self, token_ids_by_rank, pp_broadcast=True, is_bigram=False):
         group = _TwoRankMin()
         results, calls, verdicts = [None, None], [0, 0], [None, None]
         kda = PoolTransfer(
@@ -159,11 +159,12 @@ class TestPPTicketSpanAgreement(unittest.TestCase):
                 group.reduce(index, tensor)
 
             c._all_reduce = all_reduce
-            token_ids = token_ids_by_rank[index]
-            pages = len(token_ids) // 4
+            # A ticket's span is the RadixKey that submit_prefetch built.
+            key = RadixKey(array("q", token_ids_by_rank[index]), is_bigram=is_bigram)
+            pages = len(key) // 4
             operation = SimpleNamespace(
                 request_id="r",
-                token_ids=array("q", token_ids),
+                token_ids=key,
                 last_hash="h",
                 pool_transfers=[kda],
                 pool_storage_result=SimpleNamespace(
@@ -202,6 +203,15 @@ class TestPPTicketSpanAgreement(unittest.TestCase):
 
     def test_spans_of_equal_length_but_shifted_start_are_a_miss(self):
         results, calls, _ = self._run([range(4, 20), range(16)])
+        self.assertEqual(results, [0, 0])
+        self.assertEqual(calls, [1, 1])
+
+    def test_bigram_ticket_span_is_compared_by_raw_tokens(self):
+        # EAGLE keeps is_bigram on the ticket key; iterating it yields pairs.
+        results, calls, _ = self._run([range(17), range(17)], is_bigram=True)
+        self.assertEqual(results, [16, 16])
+        self.assertEqual(calls, [2, 2])
+        results, calls, _ = self._run([range(1, 18), range(17)], is_bigram=True)
         self.assertEqual(results, [0, 0])
         self.assertEqual(calls, [1, 1])
 

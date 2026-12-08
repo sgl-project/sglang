@@ -1811,7 +1811,9 @@ class HybridCacheController(BaseHiCacheController):
         first with a fixed-shape collective: MIN over (pages, -pages, digest,
         -digest) gives every rank the same min and max of each."""
         pages = len(operation.token_ids) // self.page_size
-        head = array("q", operation.token_ids[: self.page_size]).tobytes()
+        # A ticket's span is a RadixKey; iterating a bigram key yields token
+        # pairs, so the start is fingerprinted from its raw token ids.
+        head = operation.token_ids.raw_token_ids()[: self.page_size].tobytes()
         digest = zlib.crc32(head, zlib.crc32(str(operation.last_hash).encode()))
         span = torch.tensor([pages, -pages, digest, -digest], dtype=torch.int64)
         self._all_reduce(
