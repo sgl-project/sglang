@@ -1784,15 +1784,15 @@ async def abort_request(
                 cancellation_id=obj.cancellation_id,
                 timeout_seconds=obj.timeout_seconds,
             )
-            return ORJSONResponse(
-                result,
-                status_code={
-                    "retired": 200,
-                    "pending": 202,
-                    "unknown": 409,
-                    "unsupported": 422,
-                }[result["status"]],
-            )
+            status_code = {
+                "retired": 200,
+                "pending": 202,
+                "unknown": 409,
+                "unsupported": 422,
+            }[result["status"]]
+            if result["status"] == "unknown" and result["reason"] == "receipt_capacity":
+                status_code = HTTPStatus.TOO_MANY_REQUESTS
+            return ORJSONResponse(result, status_code=status_code)
         _global_state.tokenizer_manager.abort_request(
             rid=obj.rid, abort_all=obj.abort_all
         )

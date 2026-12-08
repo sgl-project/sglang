@@ -436,6 +436,10 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.tm._release_req_states_on_failure({state.obj.rid: state})
         self._receipt(control, status="unknown", reason="receipt_capacity")
 
+        capacity = await self._cancel()
+        self.assertEqual(capacity.status_code, 429)
+        self.assertEqual(capacity.json()["status"], "unknown")
+        self.assertEqual(capacity.json()["reason"], "receipt_capacity")
         replayed = await self._next_request()
         self.assertIsInstance(replayed, AbortReq)
         self.assertEqual(replayed.rid, state.obj.rid)
@@ -515,6 +519,24 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self._receipt(control, status="unsupported", reason="unsupported_request_queue")
         rejected = await self._cancel()
         self.assertEqual(rejected.status_code, 422)
+        self.assertTrue(old_state.abort_sent)
+        self.assertTrue(new_state.abort_sent)
+        self.tm.abort_request(new_state.obj.rid)
+        await self._no_request()
+
+    async def test_scheduler_capacity_does_not_clear_reused_rid_abort(self):
+        old_state = self._state(instance="instance-a")
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        control = await self._next_request()
+        new_state = self._state(instance="instance-b")
+        new_state.abort_sent = True
+
+        self._receipt(control, status="unknown", reason="receipt_capacity")
+        capacity = await self._cancel()
+        self.assertEqual(capacity.status_code, 429)
+        self.assertEqual(capacity.json()["status"], "unknown")
+        self.assertEqual(capacity.json()["reason"], "receipt_capacity")
         self.assertTrue(old_state.abort_sent)
         self.assertTrue(new_state.abort_sent)
         self.tm.abort_request(new_state.obj.rid)
