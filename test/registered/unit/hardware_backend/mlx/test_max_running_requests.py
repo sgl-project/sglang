@@ -118,6 +118,8 @@ def _hybrid_stub_for_initialize(
         num_hidden_layers=1,
         num_attention_layers=1,
         context_len=64,
+        # initialize() sizes the sampling table from the model config now.
+        vocab_size=1024,
         use_ngram_embedding=False,  # short-circuits NgramEmbeddingManager
         ngram_embedding_n=0,
         use_engram=False,
