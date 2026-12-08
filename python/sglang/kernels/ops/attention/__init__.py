@@ -882,6 +882,17 @@ register_kernel(
     )
 )
 
+_SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
+
+register_kernel(
+    KernelSpec(
+        op="attention.sm120_qsa_bf16_prefill",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.sm120_qsa_bf16_prefill:sm120_qsa_bf16_prefill",
+        capabilities=_SM12X,
+    )
+)
+
 
 for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
     register_kernel(

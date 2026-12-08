@@ -16,7 +16,12 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.sm120_qsa_bf16_prefill import (
+    can_use_sm120_qsa_bf16_prefill,
+    sm120_qsa_bf16_prefill,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -1796,6 +1801,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ]
             return self._pad_extend_output(output, num_output_rows)
 
+        sm120_output, cached_kv = self._try_sm120_qsa_bf16_prefill(
+            q, k, v, layer, forward_batch, topk_indices, layout, save_kv_cache
+        )
+        if sm120_output is not None:
+            return self._pad_extend_output(sm120_output, num_output_rows)
+
         topk_indices = topk_indices.to(torch.int32).contiguous()
         extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
         sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
@@ -1824,12 +1835,18 @@ class QwenSparseAttnBackend(AttentionBackend):
             sequence_lens, dtype=torch.int32, device=q.device
         )
         max_seqlen = max(sequence_lens, default=1)
+
+        def _get_pool_kv():
+            if cached_kv is not None:
+                return cached_kv
+            kv_entry = pool.layer_router.read(layer.layer_id)
+            return kv_entry.key(), kv_entry.value()
+
         if save_kv_cache:
             # Every selected token, prefix or new, is in the pool now, so read
             # it in place instead of packing each request's whole context per
             # layer.
             batch_size = len(sequence_lens)
-            kv_layer = pool.layer_router.read(layer.layer_id)
             if self._kv_shard_pool is not None:
                 slot_table = self._resolve_metadata(forward_batch).kv_shard_slot_table[
                     :batch_size
@@ -1848,10 +1865,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ]
             if slot_table.stride(-1) != 1:
                 slot_table = slot_table.contiguous()
+            pool_k, pool_v = _get_pool_kv()
             output = sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
-                kv_layer.key(),
-                kv_layer.value(),
+                pool_k,
+                pool_v,
                 slot_table,
                 topk_indices,
                 cu_seqlens_q,
@@ -1870,9 +1888,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             req_indices = torch.arange(
                 req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
             )
+        pool_k, pool_v = _get_pool_kv()
         packed_k, packed_v = pack_qsa_prefill_kv(
-            k=pool.layer_router.read(layer.layer_id).key(),
-            v=pool.layer_router.read(layer.layer_id).value(),
+            k=pool_k,
+            v=pool_v,
             req_to_token=req_to_token,
             req_indices=req_indices,
             cu_k=cu_seqlens_k,
@@ -1891,6 +1910,217 @@ class QwenSparseAttnBackend(AttentionBackend):
             layer.scaling,
         )
         return self._pad_extend_output(output, num_output_rows)
+
+    def _try_sm120_qsa_bf16_prefill(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        layer,
+        forward_batch,
+        topk_indices: torch.Tensor,
+        layout: Optional[QSAPrefillTPLayout],
+        save_kv_cache: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+        """Run SM120 tile-union BF16 sparse GQA prefill when eligible.
+
+        Returns ``(output, None)`` on dispatch, ``(None, None)`` on zero-alloc
+        early fallback, or ``(None, (k_cache, v_cache))`` if the paged pool
+        read already occurred so the fallback path can reuse it without reading
+        the layer cache twice.
+        """
+        # Phase A: zero-alloc static / compile / arch / Q / topk checks.
+        if torch.compiler.is_compiling():
+            return None, None
+        if not envs.SGLANG_ENABLE_SM120_QSA_BF16_PREFILL.get():
+            return None, None
+        if not is_sm120():
+            return None, None
+        if layout is not None or is_batch_invariant_mode_enabled():
+            return None, None
+        if not q.is_cuda or torch.cuda.is_current_stream_capturing():
+            return None, None
+        if (
+            q.dtype != torch.bfloat16
+            or q.ndim != 3
+            or q.shape[0] <= 0
+            or q.shape[2] != 256
+            or q.stride(2) != 1
+            or q.stride(1) % 8 != 0
+            or q.stride(0) % 8 != 0
+            or (q.data_ptr() % 16) != 0
+        ):
+            return None, None
+        if (
+            not isinstance(topk_indices, torch.Tensor)
+            or not topk_indices.is_cuda
+            or topk_indices.device != q.device
+            or topk_indices.ndim != 2
+            or topk_indices.shape[0] != q.shape[0]
+            or topk_indices.shape[1] < 1
+            or topk_indices.dtype not in (torch.int32, torch.int64)
+        ):
+            return None, None
+
+        # Phase B: pure-Python batch length validation (zero allocations).
+        ext_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        seq_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        ext_gpu = getattr(forward_batch, "extend_seq_lens", None)
+        if (
+            ext_cpu is None
+            or seq_cpu is None
+            or not isinstance(ext_gpu, torch.Tensor)
+            or not ext_gpu.is_cuda
+            or ext_gpu.device != q.device
+            or ext_gpu.ndim != 1
+        ):
+            return None, None
+        extend_lens = [int(x) for x in ext_cpu]
+        sequence_lens = [int(x) for x in seq_cpu]
+        num_reqs = len(extend_lens)
+        if (
+            num_reqs == 0
+            or len(sequence_lens) != num_reqs
+            or ext_gpu.numel() != num_reqs
+            or sum(extend_lens) != q.shape[0]
+            or any(e < 0 or s < e for s, e in zip(sequence_lens, extend_lens))
+        ):
+            return None, None
+        has_prefix = any(s > e for s, e in zip(sequence_lens, extend_lens))
+
+        def _build_seq_tensors():
+            ext_i32 = (
+                ext_gpu
+                if ext_gpu.dtype == torch.int32
+                else ext_gpu.to(q.device, dtype=torch.int32)
+            )
+            cu_q = F.pad(ext_i32.cumsum(0, dtype=torch.int32), (1, 0)).contiguous()
+            seq_gpu = getattr(forward_batch, "seq_lens", None)
+            if (
+                isinstance(seq_gpu, torch.Tensor)
+                and seq_gpu.is_cuda
+                and seq_gpu.device == q.device
+                and seq_gpu.ndim == 1
+                and seq_gpu.numel() >= num_reqs
+            ):
+                seq_slice = seq_gpu[:num_reqs]
+                seq_t = (
+                    seq_slice
+                    if seq_slice.dtype == torch.int32 and seq_slice.is_contiguous()
+                    else seq_slice.to(dtype=torch.int32).contiguous()
+                )
+            else:
+                seq_t = torch.tensor(sequence_lens, dtype=torch.int32, device=q.device)
+            return cu_q, seq_t
+
+        # Phase C: branch-specific checks before any allocation or pool read.
+        if not has_prefix:
+            if (
+                not isinstance(k, torch.Tensor)
+                or not isinstance(v, torch.Tensor)
+                or k.ndim != 3
+                or v.ndim != 3
+                or k.shape[0] < q.shape[0]
+                or v.shape[0] < q.shape[0]
+            ):
+                return None, None
+            k_view = k[: q.shape[0]]
+            v_view = v[: q.shape[0]]
+            if not can_use_sm120_qsa_bf16_prefill(q, k_view, v_view, topk_indices):
+                return None, None
+            if getattr(layer, "tp_k_head_num", k_view.shape[1]) != k_view.shape[1]:
+                return None, None
+            cu_seqlens_q, sequence_lens_tensor = _build_seq_tensors()
+            output = sm120_qsa_bf16_prefill(
+                q,
+                k_view,
+                v_view,
+                topk_indices,
+                cu_seqlens_q,
+                sequence_lens_tensor,
+                layer.scaling,
+                cu_seqlens_k=cu_seqlens_q,
+                max_kv_len=max(sequence_lens),
+            )
+            return output, None
+
+        # Prefix / chunked prefill: validate pool & slot table metadata before reading KV.
+        if not save_kv_cache:
+            return None, None
+        pool = self.token_to_kv_pool
+        if pool is None or not hasattr(pool, "layer_router"):
+            return None, None
+        base_pool = getattr(pool, "full_kv_pool", pool)
+        if (
+            getattr(base_pool, "is_quantized_kv_cache", False)
+            or getattr(base_pool, "use_hnd", False)
+            or getattr(base_pool, "kv_cache_layout", "nhd") != "nhd"
+            or getattr(base_pool, "dtype", torch.bfloat16) != torch.bfloat16
+            or getattr(base_pool, "store_dtype", torch.bfloat16) != torch.bfloat16
+        ):
+            return None, None
+
+        if self._kv_shard_pool is not None:
+            metadata = self._resolve_metadata(forward_batch)
+            req_to_token = getattr(metadata, "kv_shard_slot_table", None)
+            if (
+                not isinstance(req_to_token, torch.Tensor)
+                or not req_to_token.is_cuda
+                or req_to_token.device != q.device
+                or req_to_token.ndim != 2
+                or req_to_token.dtype != torch.int32
+                or req_to_token.stride(-1) != 1
+                or req_to_token.shape[0] < num_reqs
+            ):
+                return None, None
+            req_indices_raw = None
+        else:
+            if self.req_to_token_pool is None:
+                return None, None
+            req_to_token = getattr(self.req_to_token_pool, "req_to_token", None)
+            req_indices_raw = getattr(forward_batch, "req_pool_indices", None)
+            if (
+                not isinstance(req_to_token, torch.Tensor)
+                or not req_to_token.is_cuda
+                or req_to_token.device != q.device
+                or req_to_token.ndim != 2
+                or req_to_token.dtype != torch.int32
+                or req_to_token.stride(-1) != 1
+                or not isinstance(req_indices_raw, torch.Tensor)
+                or not req_indices_raw.is_cuda
+                or req_indices_raw.device != q.device
+                or req_indices_raw.ndim != 1
+                or req_indices_raw.numel() < num_reqs
+                or req_indices_raw.dtype not in (torch.int32, torch.int64)
+            ):
+                return None, None
+
+        kv_entry = pool.layer_router.read(layer.layer_id)
+        k_cache, v_cache = kv_entry.key(), kv_entry.value()
+        if not can_use_sm120_qsa_bf16_prefill(q, k_cache, v_cache, topk_indices):
+            return None, (k_cache, v_cache)
+        if getattr(layer, "tp_k_head_num", k_cache.shape[1]) != k_cache.shape[1]:
+            return None, (k_cache, v_cache)
+
+        cu_seqlens_q, sequence_lens_tensor = _build_seq_tensors()
+        if self._kv_shard_pool is not None:
+            req_indices = torch.arange(num_reqs, dtype=torch.int32, device=q.device)
+        else:
+            assert req_indices_raw is not None
+            req_indices = req_indices_raw[:num_reqs]
+        output = sm120_qsa_bf16_prefill(
+            q,
+            k_cache,
+            v_cache,
+            topk_indices,
+            cu_seqlens_q,
+            sequence_lens_tensor,
+            layer.scaling,
+            req_to_token=req_to_token,
+            req_indices=req_indices,
+            max_kv_len=max(sequence_lens),
+        )
+        return output, None
 
     def prefetch_cp_kv(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):
         """Run ``layer``'s prefill-CP K/V gather on a side stream; the layer's

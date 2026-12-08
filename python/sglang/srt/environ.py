@@ -1877,6 +1877,10 @@ class Envs:
     # SM120: fuse SiLU-and-mul into unquantized bf16 gate_up GEMMs (quack) through
     # DualGemm, for MLPs built on LlamaMLP or Qwen2MLP.
     SGLANG_USE_QUACK_SWIGLU_GEMM = EnvBool(False)
+    # SM120: direct-paged / flat bitmasked tile-union sparse GQA prefill for BF16
+    # KV pools in QwenSparseAttnBackend (head_dim=256, G in {4, 8, 12, 16}); set 0
+    # to fall back to the Triton sparse GQA prefill paths.
+    SGLANG_ENABLE_SM120_QSA_BF16_PREFILL = EnvBool(True)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
 
