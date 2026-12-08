@@ -116,9 +116,6 @@ def _pp_validate_batch_layout(
 
 def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
     """Check if output send/recv can be skipped for this batch."""
-    overlaps_mm_placeholder = bool(
-        batch is not None and batch.mm_embedding_validation_indices()
-    )
     return (
         envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.get()
         # The output message carries every chunk's routed experts to stage 0.
@@ -130,7 +127,7 @@ def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
         and not batch.pp_linker_load
         and not batch.contains_last_prefill_chunk
         and not batch.return_logprob
-        and not overlaps_mm_placeholder
+        and not batch.mm_embedding_validation_indices()
     )
 
 

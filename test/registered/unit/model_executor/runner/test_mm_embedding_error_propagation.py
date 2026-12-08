@@ -36,9 +36,8 @@ def _batch():
 
 
 @pytest.mark.parametrize("no_copy", [False, True])
-@pytest.mark.parametrize("pdmux", [False, True])
 @published_topology(tp_size=1)
-def test_eager_private_batch_returns_mm_errors_to_worker(no_copy, pdmux):
+def test_eager_private_batch_returns_mm_errors_to_worker(no_copy):
     batch = _batch()
     errors = [(0, 576, 575)]
     seen_batches = []
@@ -49,7 +48,6 @@ def test_eager_private_batch_returns_mm_errors_to_worker(no_copy, pdmux):
         return "logits"
 
     runner = object.__new__(EagerRunner)
-    runner.enable_pdmux = pdmux
     runner.model_runner = SimpleNamespace(
         model_context=contextlib.nullcontext,
         _extend_forward_kwargs=lambda *_: {},
@@ -73,7 +71,11 @@ def test_eager_private_batch_returns_mm_errors_to_worker(no_copy, pdmux):
     ):
         assert runner.execute(batch) == "logits"
         assert batch.mm_embedding_errors == [(0, 576, 575)]
-        assert (seen_batches[0] is batch) == pdmux
+        assert seen_batches[0] is not batch
+        shares_input = (
+            seen_batches[0].input_ids.data_ptr() == batch.input_ids.data_ptr()
+        )
+        assert shares_input == no_copy
 
         # Buffer reuse must not carry a previous request's error into a healthy one.
         errors = []
