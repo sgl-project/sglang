@@ -791,8 +791,27 @@ class GatedResidual(nn.Module):
         return updated_residuals
 
 
-def prepare_hc_weights(model: nn.Module, *, refresh_only: bool = False) -> None:
+_HC_PACKED_PARAM_SUFFIXES = (
+    "input_mix_weight_down.weight",
+    "input_mix_weight_up.weight",
+    "block_inject_weight.weight",
+)
+
+
+def prepare_hc_weights(
+    model: nn.Module,
+    *,
+    refresh_only: bool = False,
+    loaded_params: Optional[set[str]] = None,
+) -> None:
     """Prepare or refresh packed HyperConnection weights across ``model``."""
-    for module in model.modules():
-        if isinstance(module, GatedResidual):
+    if loaded_params is not None and not loaded_params:
+        return
+    for mod_name, module in model.named_modules():
+        if not isinstance(module, GatedResidual):
+            continue
+        prefix = f"{mod_name}." if mod_name else ""
+        if loaded_params is None or any(
+            f"{prefix}{s}" in loaded_params for s in _HC_PACKED_PARAM_SUFFIXES
+        ):
             module.prepare_fused_weights(refresh_only=refresh_only)

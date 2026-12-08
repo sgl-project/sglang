@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import unittest
-from contextlib import ExitStack
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -12,10 +11,8 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm import hc_mix_sm100 as hc_sm100
 from sglang.srt.layers import hyperconnection as hc_mod
-from sglang.srt.layers.hyperconnection import (
-    GatedResidual,
-    GroupedGemmaRMSNorm,
-    HyperConnectionConfig,
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _direct_weight_update_error,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -49,7 +46,7 @@ def _ref_comb(y, r, inj, nw, eps=1e-6, hc=4, hs=2560):
 
 
 def _make_gr(dev, *, hc=4, hs=2560, lr=320, comb=True, pbn=True, mtp=False, role=None):
-    cfg = HyperConnectionConfig(
+    cfg = hc_mod.HyperConnectionConfig(
         hc_count=hc,
         hidden_size=hs,
         params_dtype=BF16,
@@ -58,21 +55,20 @@ def _make_gr(dev, *, hc=4, hs=2560, lr=320, comb=True, pbn=True, mtp=False, role
         rms_norm_eps=1e-6,
         hc_per_branch_norm=pbn,
     )
-    gr = GatedResidual(cfg, use_mix=True, use_combine=comb, role=role).to(dev, BF16)
+    gr = hc_mod.GatedResidual(cfg, use_mix=True, use_combine=comb, role=role).to(
+        dev, BF16
+    )
     with torch.no_grad():
-        for w, std in (
-            (gr.hc_norm.weight, 0.1),
-            (gr.input_mix_weight_down.weight, 0.02),
-            (gr.input_mix_weight_up.weight, 0.05),
-        ):
-            w.normal_(0, std)
+        gr.hc_norm.weight.normal_(0, 0.1)
+        gr.input_mix_weight_down.weight.normal_(0, 0.02)
+        gr.input_mix_weight_up.weight.normal_(0, 0.05)
         if gr.block_inject_weight is not None:
             gr.block_inject_weight.weight.normal_(0, 0.02)
     return gr
 
 
 def _make_norm(dev, k=10240, hs=2560):
-    nm = GroupedGemmaRMSNorm(k, eps=1e-6, group_size=hs).to(dev, BF16)
+    nm = hc_mod.GroupedGemmaRMSNorm(k, eps=1e-6, group_size=hs).to(dev, BF16)
     with torch.no_grad():
         nm.weight.normal_(0, 0.1)
     return nm
@@ -83,23 +79,20 @@ def _r(shape, std, dev):
 
 
 def _ptrs(gr):
-    return tuple(
-        t.data_ptr() if t is not None else 0
-        for t in (
-            gr._sm100_w_down_packed,
-            gr._sm100_w_up_interleaved,
-            gr._mix_up_weight_padded,
-        )
+    ts = (
+        gr._sm100_w_down_packed,
+        gr._sm100_w_up_interleaved,
+        gr._mix_up_weight_padded,
     )
+    return tuple(t.data_ptr() if t is not None else 0 for t in ts)
 
 
 def _patch_sm100(arch, bi=False):
-    st = ExitStack()
-    st.enter_context(patch.object(hc_sm100, "current_arch", return_value=arch))
-    st.enter_context(
-        patch.object(hc_sm100, "is_batch_invariant_mode_enabled", return_value=bi)
+    return patch.multiple(
+        hc_sm100,
+        current_arch=lambda: arch,
+        is_batch_invariant_mode_enabled=lambda: bi,
     )
-    return st
 
 
 class TestHcMixSm100Gating(CustomTestCase):
@@ -129,51 +122,48 @@ class TestHcMixSm100Gating(CustomTestCase):
             with _patch_sm100(bad):
                 self.assertFalse(ok(x, wd, wu, 4, 2560))
 
-        from sglang.srt.model_executor.model_runner_components.weight_updater import (
-            _direct_weight_update_error,
-        )
-
         gr = _make_gr(dev, hs=512, lr=64)
         det = NS(deterministic=NS(enable_deterministic_inference=True))
-        with (
-            patch.object(hc_mod, "is_batch_invariant_mode_enabled", return_value=False),
-            patch.object(hc_mod, "get_exec", return_value=det),
+        with patch.multiple(
+            hc_mod,
+            is_batch_invariant_mode_enabled=lambda: False,
+            get_exec=lambda: det,
         ):
             gr.prepare_fused_weights()
-        self.assertEqual(_ptrs(gr), (0, 0, 0))
-        self.assertIsNone(_direct_weight_update_error(gr))
+        self.assertEqual(
+            (_ptrs(gr), _direct_weight_update_error(gr)), ((0, 0, 0), None)
+        )
 
     def test_pack_weights_in_place_preserves_data_ptr(self):
         torch.manual_seed(0)
         hc, hs, lr, k = 4, 512, 64, 2048
-        wd, wu, wi = (
-            torch.randn((lr, k), dtype=BF16),
-            torch.randn((k, lr), dtype=BF16),
-            torch.randn((hc, k), dtype=BF16),
+        pack_d, pack_u = (
+            hc_sm100.pack_hc_down_inject_weight,
+            hc_sm100.pack_hc_up_interleaved_weight,
         )
-        pd = hc_sm100.pack_hc_down_inject_weight(wd, wi)
-        pu = hc_sm100.pack_hc_up_interleaved_weight(wu, hc)
+        wd = torch.randn((lr, k), dtype=BF16)
+        wu = torch.randn((k, lr), dtype=BF16)
+        wi = torch.randn((hc, k), dtype=BF16)
+        pd, pu = pack_d(wd, wi), pack_u(wu, hc)
         ptrs = (pd.data_ptr(), pu.data_ptr())
         wd2, wi2, wu2 = torch.randn_like(wd), torch.randn_like(wi), torch.randn_like(wu)
-        pd2 = hc_sm100.pack_hc_down_inject_weight(wd2, wi2, out=pd)
-        pu2 = hc_sm100.pack_hc_up_interleaved_weight(wu2, hc, out=pu)
+        pd2, pu2 = pack_d(wd2, wi2, out=pd), pack_u(wu2, hc, out=pu)
         self.assertEqual((pd2.data_ptr(), pu2.data_ptr()), ptrs)
-        self.assertTrue(
-            torch.equal(pd2[:lr], wd2) and torch.equal(pd2[lr : lr + hc], wi2)
-        )
+        self.assertTrue(torch.equal(pd2[:lr], wd2))
+        self.assertTrue(torch.equal(pd2[lr : lr + hc], wi2))
         self.assertEqual(pd2[lr + hc :].abs().sum().item(), 0.0)
         ref_u = wu2.view(hc, hs, lr).transpose(0, 1).contiguous().view(k, -1)
         self.assertTrue(torch.equal(pu2, ref_u))
-        pd3 = hc_sm100.pack_hc_down_inject_weight(wd2, None, out=pd)
+        pd3 = pack_d(wd2, None, out=pd)
         self.assertEqual((pd3.data_ptr(), pd3[lr:].abs().sum().item()), (ptrs[0], 0.0))
 
 
 class TestHcMixSm100Cuda(CustomTestCase):
     def _need_sm100(self):
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
             (10, 0),
             (10, 3),
-        ):
+        }:
             self.skipTest("Blackwell SM100/SM103 required")
 
     def _diff(self, a, b):
@@ -187,14 +177,8 @@ class TestHcMixSm100Cuda(CustomTestCase):
             else gr.hc_norm(x.unflatten(-1, (hc, hs))).flatten(-2)
         )
         wi = gr.block_inject_weight.weight if gr.block_inject_weight else None
-        rm, ri = _ref_mix(
-            xn,
-            gr.input_mix_weight_down.weight,
-            gr.input_mix_weight_up.weight,
-            wi,
-            hc,
-            hs,
-        )
+        wd, wu = gr.input_mix_weight_down.weight, gr.input_mix_weight_up.weight
+        rm, ri = _ref_mix(xn, wd, wu, wi, hc, hs)
         if y is None:
             return rm, ri, None, None
         rr, rn = _ref_comb(y, x, ri, nm.weight if nm else None, hc=hc, hs=hs)
@@ -204,11 +188,8 @@ class TestHcMixSm100Cuda(CustomTestCase):
         self._need_sm100()
         torch.manual_seed(42)
         dev, hc, hs, lr, k = torch.device("cuda"), 4, 2560, 320, 10240
-        wd, wu, wi = (
-            _r((lr, k), 0.02, dev),
-            _r((k, lr), 0.05, dev),
-            _r((hc, k), 0.02, dev),
-        )
+        wd, wu = _r((lr, k), 0.02, dev), _r((k, lr), 0.05, dev)
+        wi = _r((hc, k), 0.02, dev)
         wd_p = hc_sm100.pack_hc_down_inject_weight(wd, wi)
         wu_p = hc_sm100.pack_hc_up_interleaved_weight(wu, hc)
         # fmt: off
@@ -279,15 +260,13 @@ class TestHcMixSm100Cuda(CustomTestCase):
         dev = torch.device("cuda")
         gr, nm = _make_gr(dev), _make_norm(dev)
         with torch.inference_mode():
-            specs = (
+            for attr, sh, std in (
                 ("input_mix_weight_down", (320, 10240), 0.02),
                 ("input_mix_weight_up", (10240, 320), 0.05),
                 ("block_inject_weight", (4, 10240), 0.02),
-            )
-            for attr, sh, std in specs:
-                getattr(gr, attr).weight = torch.nn.Parameter(
-                    _r(sh, std, dev), requires_grad=False
-                )
+            ):
+                p = torch.nn.Parameter(_r(sh, std, dev), requires_grad=False)
+                getattr(gr, attr).weight = p
             self.assertTrue(gr.input_mix_weight_down.weight.is_inference())
             x, y = _r((193, 10240), 0.5, dev), _r((193, 2560), 0.5, dev)
             mixed, res = gr.mix(x)
@@ -295,7 +274,6 @@ class TestHcMixSm100Cuda(CustomTestCase):
             rm, _, rr, rn = self._gr_ref(gr, x, y, nm)
         for a, b, tol in zip((mixed, out_r, out_n), (rm, rr, rn), (0.03, 0.03, 0.04)):
             self.assertLess(self._diff(a, b), tol)
-
         self.assertFalse(
             gr._sm100_w_down_packed.is_inference()
             or gr._sm100_w_up_interleaved.is_inference()
@@ -313,15 +291,14 @@ class TestHcMixSm100Cuda(CustomTestCase):
             self.assertEqual(_ptrs(gr_f)[:2], (0, 0))
         self.assertLess(self._diff(m_fb, self._gr_ref(gr_f, xc)[0]), 0.03)
 
-        from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+        from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration as Q4
 
         tgt = torch.nn.Module()
         tgt.hc = _make_gr(dev)
-        Qwen4ExpForConditionalGeneration.post_load_weights(tgt)
+        Q4.post_load_weights(tgt)
         g2 = tgt.hc
-        # Daemon / initial post_load_weights must not allocate packed HC buffers.
         self.assertEqual(_ptrs(g2), (0, 0, 0))
-        Qwen4ExpForConditionalGeneration.prepare_serving_weights(tgt)
+        Q4.prepare_serving_weights(tgt)
         p2 = _ptrs(g2)
         self.assertTrue(all(p2))
         m1, _ = g2.mix(xc)
@@ -335,9 +312,6 @@ class TestHcMixSm100Cuda(CustomTestCase):
 
     def test_mtp_draft_weight_reload_replays_existing_cuda_graph(self):
         self._need_sm100()
-        from sglang.srt.model_executor.model_runner_components.weight_updater import (
-            _direct_weight_update_error,
-        )
         from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
         from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
 
@@ -389,14 +363,11 @@ class TestHcMixSm100Cuda(CustomTestCase):
         before = tuple(t.clone() for t in cur)
 
         def _fake_load(self, weights, is_mtp=False):
-            mp = {
-                "down": self.hc.input_mix_weight_down.weight,
-                "up": self.hc.input_mix_weight_up.weight,
-                "inject": self.hc.block_inject_weight.weight,
-            }
+            mp = dict(self.named_parameters())
             with torch.inference_mode():
                 for name, t in weights:
-                    mp[name].data.copy_(t)
+                    if name in mp:
+                        mp[name].data.copy_(t)
             return {name for name, _ in weights}
 
         def _verify_reloaded(prev_m, prev_8, prev_all=None):
@@ -421,17 +392,30 @@ class TestHcMixSm100Cuda(CustomTestCase):
             self.assertGreater(self._diff(cg_m, prev_m), 0.01)
             self.assertGreater(self._diff(cg_m8, prev_8), 0.01)
 
+        # 0) Unrelated update buckets skip repacking untouched HC modules.
+        with (
+            patch.object(Qwen3_5ForCausalLMMTP, "load_weights", _fake_load),
+            patch.object(gr, "prepare_fused_weights") as mock_refresh,
+        ):
+            mtp.load_weights([("model.layers.0.mlp.w", x8)])
+        mock_refresh.assert_not_called()
+
         # 1) Draft reload via Qwen4ExpForCausalLMMTP.load_weights() in inference_mode.
         torch.manual_seed(142)
         nd = _r(gr.input_mix_weight_down.weight.shape, 0.02, dev)
         nu = _r(gr.input_mix_weight_up.weight.shape, 0.05, dev)
         ni = _r(gr.block_inject_weight.weight.shape, 0.02, dev)
+        hc_items = [
+            ("hc.input_mix_weight_down.weight", nd),
+            ("hc.input_mix_weight_up.weight", nu),
+            ("hc.block_inject_weight.weight", ni),
+        ]
         with (
             patch.object(Qwen3_5ForCausalLMMTP, "load_weights", _fake_load),
             torch.inference_mode(),
         ):
-            loaded = mtp.load_weights([("down", nd), ("up", nu), ("inject", ni)])
-        self.assertEqual(loaded, {"down", "up", "inject"})
+            loaded = mtp.load_weights(hc_items)
+        self.assertEqual(loaded, {n for n, _ in hc_items})
         _verify_reloaded(before[0], before[4], before)
 
         # 2) Post-load-only refresh path (peer/RDMA copy + post_load_weights).

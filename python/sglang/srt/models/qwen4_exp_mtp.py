@@ -232,8 +232,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         )
         return logits_output
 
-    def post_load_weights(self) -> None:
-        prepare_hc_weights(self, refresh_only=True)
+    def post_load_weights(self, loaded_params: Optional[set[str]] = None) -> None:
+        prepare_hc_weights(self, refresh_only=True, loaded_params=loaded_params)
 
     def prepare_serving_weights(self) -> None:
         prepare_hc_weights(self, refresh_only=False)
@@ -242,7 +242,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
         loaded_params = super().load_weights(weights, is_mtp=is_mtp)
-        self.post_load_weights()
+        self.post_load_weights(loaded_params=loaded_params)
         return loaded_params
 
 
