@@ -80,6 +80,13 @@ def get_dcp_lens(
     if interleave_size < 1:
         raise ValueError(f"interleave_size must be positive, got {interleave_size}")
 
+    if lens.is_cuda:
+        from sglang.kernels.ops.attention.dcp_lens import dcp_lens, dcp_lens_fused_ok
+
+        if dcp_lens_fused_ok(lens, start):
+            # one launch for the ops below
+            return dcp_lens(lens, dcp_size, dcp_rank, start, interleave_size)
+
     cycle_size = dcp_size * interleave_size
 
     def _count_before(end: torch.Tensor) -> torch.Tensor:

@@ -356,12 +356,12 @@ SGL_DEVICE int local_chunk_count(int len, int min_chunks, int max_chunks) {
   return n < min_chunks ? 1 : min(n, max_chunks);
 }
 
-// Chunked local step for rows longer than one block holds in registers: block (row, c) takes the
-// top-2048 of chunk c (kPer * kThreads scores; the last chunk takes the rest of the row). A row of
-// one chunk writes its result directly; longer rows write per-chunk candidates for the merge kernel.
-// The top-k of the union of the chunks' top-k sets is the row's top-k, so the result is exact.
+// Block (row, c) of a chunked local step: the top-2048 of chunk c (kPer * kThreads scores; the last
+// chunk takes the rest of the row). A row of one chunk writes its result directly; longer rows write
+// per-chunk candidates for the merge. Returns the row's chunk count (0: this block has no chunk).
 template <int kPer>
-__global__ __launch_bounds__(kThreads) void dcp_local_chunk_kernel(
+SGL_DEVICE int local_chunk_step(
+    Smem& sm,
     const float* __restrict__ logits,
     int64_t stride,
     const int32_t* __restrict__ lengths,
@@ -374,12 +374,11 @@ __global__ __launch_bounds__(kThreads) void dcp_local_chunk_kernel(
     int world,
     int rank) {
   constexpr int kChunk = kPer * kThreads;
-  __shared__ Smem sm;
   const int64_t row = blockIdx.x;
   const int c = static_cast<int>(blockIdx.y);
   const int len = lengths[row];
   const int nch = local_chunk_count<kPer>(len, min_chunks, max_chunks);
-  if (c >= nch) return;
+  if (c >= nch) return 0;
   const int begin = c * kChunk;
   const int end = c == nch - 1 ? len : begin + kChunk;
   float* os;
@@ -400,7 +399,7 @@ __global__ __launch_bounds__(kThreads) void dcp_local_chunk_kernel(
       os[e] = in ? keys.s[e] : __uint_as_float(kNegInfBits);
       op[e] = in ? (begin + e) * world + rank : -1;
     }
-    return;
+    return nch;
   }
   keys.load();
   uint32_t nvalid;
@@ -418,24 +417,22 @@ __global__ __launch_bounds__(kThreads) void dcp_local_chunk_kernel(
         os[e] = __uint_as_float(kNegInfBits);
         op[e] = -1;
       });
+  return nch;
 }
 
-// Merge for rows of more than one chunk: the top-2048 of the chunks' candidates (nch * 2048 scores,
-// contiguous per row), carrying each winner's global position.
+// The merge of a row of nch > 1 chunks: the top-2048 of the chunks' candidates (nch * 2048 scores,
+// contiguous per row), carrying each winner's global position. The top-k of the union of the chunks'
+// top-k sets is the row's top-k, so the result is exact.
 template <int kPer>
-__global__ __launch_bounds__(kThreads) void dcp_local_merge_kernel(
-    const int32_t* __restrict__ lengths,
+SGL_DEVICE void local_merge_step(
+    Smem& sm,
+    int64_t row,
+    int nch,
     const float* __restrict__ chunk_scores,
     const int32_t* __restrict__ chunk_positions,
     float* __restrict__ scores,
     int32_t* __restrict__ positions,
-    int min_chunks,
     int max_chunks) {
-  __shared__ Smem sm;
-  const int64_t row = blockIdx.x;
-  const int len = lengths[row];
-  const int nch = local_chunk_count<kPer>(len, min_chunks, max_chunks);
-  if (nch == 1) return;
   const int64_t base = row * max_chunks * kTopK;
   float* os = scores + row * kTopK;
   int32_t* op = positions + row * kTopK;
@@ -460,7 +457,101 @@ __global__ __launch_bounds__(kThreads) void dcp_local_merge_kernel(
       });
 }
 
+template <int kPer>
+__global__ __launch_bounds__(kThreads) void dcp_local_chunk_kernel(
+    const float* __restrict__ logits,
+    int64_t stride,
+    const int32_t* __restrict__ lengths,
+    float* __restrict__ scores,
+    int32_t* __restrict__ positions,
+    float* __restrict__ chunk_scores,
+    int32_t* __restrict__ chunk_positions,
+    int min_chunks,
+    int max_chunks,
+    int world,
+    int rank) {
+  __shared__ Smem sm;
+  local_chunk_step<kPer>(
+      sm, logits, stride, lengths, scores, positions, chunk_scores, chunk_positions, min_chunks, max_chunks, world,
+      rank);
+}
+
+// Merge for rows of more than one chunk (dcp_local_chunk_kernel's second launch).
+template <int kPer>
+__global__ __launch_bounds__(kThreads) void dcp_local_merge_kernel(
+    const int32_t* __restrict__ lengths,
+    const float* __restrict__ chunk_scores,
+    const int32_t* __restrict__ chunk_positions,
+    float* __restrict__ scores,
+    int32_t* __restrict__ positions,
+    int min_chunks,
+    int max_chunks) {
+  __shared__ Smem sm;
+  const int64_t row = blockIdx.x;
+  const int nch = local_chunk_count<kPer>(lengths[row], min_chunks, max_chunks);
+  if (nch == 1) return;
+  local_merge_step<kPer>(sm, row, nch, chunk_scores, chunk_positions, scores, positions, max_chunks);
+}
+
+// The chunked local step and its merge in one launch: the last of a row's chunk blocks to finish
+// (a per-row arrival counter, reset by that block for the next launch) merges the row. The
+// agent-scope fences order the chunks' candidate stores before the count (release) and the
+// merge's loads after it (acquire), across XCDs.
+template <int kPer>
+__global__ __launch_bounds__(kThreads) void dcp_local_chunk_merge_kernel(
+    const float* __restrict__ logits,
+    int64_t stride,
+    const int32_t* __restrict__ lengths,
+    float* __restrict__ scores,
+    int32_t* __restrict__ positions,
+    float* __restrict__ chunk_scores,
+    int32_t* __restrict__ chunk_positions,
+    uint32_t* __restrict__ arrivals,
+    int min_chunks,
+    int max_chunks,
+    int world,
+    int rank) {
+  __shared__ Smem sm;
+  __shared__ uint32_t last;
+  const int nch = local_chunk_step<kPer>(
+      sm, logits, stride, lengths, scores, positions, chunk_scores, chunk_positions, min_chunks, max_chunks, world,
+      rank);
+  if (nch <= 1) return;
+  const int64_t row = blockIdx.x;
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const uint32_t prev = atomicAdd(&arrivals[row], 1u);
+    last = prev + 1 == static_cast<uint32_t>(nch);
+    if (last) arrivals[row] = 0;
+  }
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  local_merge_step<kPer>(sm, row, nch, chunk_scores, chunk_positions, scores, positions, max_chunks);
+}
+
+// dsa_dcp_sharded._localize_compact_kernel on the block's slots (LDS `sl`, all kTopK written): this
+// rank's rows (slot % kWorld == rank, as slot // kWorld) first in slot order, -1 after, and their count.
+// Thread t takes slots 2t and 2t + 1, so one exclusive scan of the owned counts gives every rank.
 template <int kWorld>
+SGL_DEVICE void localize_compact(const int32_t* sl, int rank, Smem& sm, int32_t* lo, int32_t* lens, int64_t row) {
+  static_assert(kTopK == 2 * kThreads, "two slots a thread");
+  const int e0 = 2 * static_cast<int>(threadIdx.x);
+  const int32_t x0 = sl[e0], x1 = sl[e0 + 1];
+  const uint32_t own0 = (x0 >= 0 && x0 % kWorld == rank) ? 1u : 0u;
+  const uint32_t own1 = (x1 >= 0 && x1 % kWorld == rank) ? 1u : 0u;
+  uint32_t before, unused_b, n, unused_t;
+  block_exclusive_scan2(own0 + own1, 0u, sm, &before, &unused_b, &n, &unused_t);
+  const uint32_t d0 = own0 ? before : n + e0 - before;
+  const uint32_t b1 = before + own0;
+  const uint32_t d1 = own1 ? b1 : n + (e0 + 1) - b1;
+  lo[d0] = own0 ? x0 / kWorld : -1;
+  lo[d1] = own1 ? x1 / kWorld : -1;
+  if (threadIdx.x == 0) lens[row] = static_cast<int32_t>(n);
+}
+
+template <int kWorld, bool kLocalize = false>
 __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
     const float* __restrict__ gathered,
     const int32_t* __restrict__ positions,
@@ -470,9 +561,12 @@ __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
     const int32_t* __restrict__ page_table,
     int64_t page_table_stride,
     int span,
-    int32_t* __restrict__ out) {
+    int32_t* __restrict__ out,
+    int32_t* __restrict__ local_out = nullptr,
+    int32_t* __restrict__ local_lens = nullptr) {
   using Keys = CandidateKeys<kWorld>;
   __shared__ Smem sm;
+  __shared__ int32_t sl[kLocalize ? kTopK : 1];
   const int tid = threadIdx.x;
   const int row = blockIdx.x;
   const int len = global_lens[row];
@@ -503,14 +597,22 @@ __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
       sm,
       [&](uint32_t e, uint32_t, int j) {
         const int c = j * kThreads + tid;
+        int32_t v = -1;
         if (c / kTopK == rank) {
           const int p = pos[c % kTopK];
-          o[e] = pt[p / span] * span + p % span;
-        } else {
-          o[e] = -1;
+          v = pt[p / span] * span + p % span;
         }
+        o[e] = v;
+        if constexpr (kLocalize) sl[e] = v;
       },
-      [&](int e) { o[e] = -1; });
+      [&](int e) {
+        o[e] = -1;
+        if constexpr (kLocalize) sl[e] = -1;
+      });
+  if constexpr (kLocalize) {
+    lds_barrier();
+    localize_compact<kWorld>(sl, rank, sm, local_out + static_cast<int64_t>(row) * kTopK, local_lens, row);
+  }
 }
 
 }  // namespace dcp_topk_hip_detail
@@ -609,6 +711,61 @@ struct DcpLocalCandidatesChunkedHip {
   }
 };
 
+template <int kPer>
+struct DcpLocalCandidatesChunkedFusedHip {
+  // DcpLocalCandidatesChunkedHip in one launch (dcp_local_chunk_merge_kernel); ``arrivals`` is a
+  // zeroed uint32 [>= rows] that every launch leaves zeroed.
+  static void
+  run(const tvm::ffi::TensorView logits,
+      const tvm::ffi::TensorView lengths,
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView chunk_scores,
+      const tvm::ffi::TensorView chunk_positions,
+      const tvm::ffi::TensorView arrivals,
+      const int64_t min_chunks,
+      const int64_t world,
+      const int64_t rank) {
+    using namespace host;
+    using namespace dcp_topk_hip_detail;
+    const int64_t rows = lengths.size(0);
+    const int64_t max_chunks = chunk_scores.size(1);
+    RuntimeCheck(logits.stride(1) == 1, "logits rows must be contiguous");
+    RuntimeCheck(logits.size(0) >= rows, "one logits row per length");
+    RuntimeCheck(
+        scores.size(0) == rows && scores.size(1) == kTopK && scores.is_contiguous(),
+        "scores must be a dense [rows, 2048]");
+    RuntimeCheck(
+        positions.size(0) == rows && positions.size(1) == kTopK && positions.is_contiguous(),
+        "positions must be a dense [rows, 2048]");
+    RuntimeCheck(
+        chunk_scores.size(0) == rows && chunk_scores.size(2) == kTopK && chunk_scores.is_contiguous(),
+        "chunk_scores must be a dense [rows, max_chunks, 2048]");
+    RuntimeCheck(
+        chunk_positions.size(0) == rows && chunk_positions.size(1) == max_chunks && chunk_positions.size(2) == kTopK &&
+            chunk_positions.is_contiguous(),
+        "chunk_positions must be a dense [rows, max_chunks, 2048]");
+    RuntimeCheck(arrivals.size(0) >= rows && arrivals.is_contiguous(), "one arrival counter per row");
+    RuntimeCheck(max_chunks >= 1 && max_chunks * kTopK <= kPer * kThreads, "max_chunks out of range");
+    RuntimeCheck(min_chunks >= 1, "min_chunks must be positive");
+    if (rows == 0) return;
+    LaunchKernel(dim3(static_cast<uint32_t>(rows), static_cast<uint32_t>(max_chunks)), kThreads, logits.device())(
+        dcp_local_chunk_merge_kernel<kPer>,
+        static_cast<const float*>(logits.data_ptr()),
+        logits.stride(0),
+        static_cast<const int32_t*>(lengths.data_ptr()),
+        static_cast<float*>(scores.data_ptr()),
+        static_cast<int32_t*>(positions.data_ptr()),
+        static_cast<float*>(chunk_scores.data_ptr()),
+        static_cast<int32_t*>(chunk_positions.data_ptr()),
+        static_cast<uint32_t*>(arrivals.data_ptr()),
+        static_cast<int>(min_chunks),
+        static_cast<int>(max_chunks),
+        static_cast<int>(world),
+        static_cast<int>(rank));
+  }
+};
+
 template <int kWorld>
 struct DcpGlobalSlotsHip {
   static void
@@ -643,7 +800,56 @@ struct DcpGlobalSlotsHip {
         static_cast<const int32_t*>(page_table.data_ptr()),
         page_table.stride(0),
         static_cast<int>(span),
-        static_cast<int32_t*>(out.data_ptr()));
+        static_cast<int32_t*>(out.data_ptr()),
+        static_cast<int32_t*>(nullptr),
+        static_cast<int32_t*>(nullptr));
+  }
+};
+
+template <int kWorld>
+struct DcpGlobalSlotsLocalizedHip {
+  // DcpGlobalSlotsHip, then dsa_dcp_sharded.dcp_localize_compact of its slots, in one launch.
+  static void
+  run(const tvm::ffi::TensorView gathered,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView global_lens,
+      const tvm::ffi::TensorView page_table,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView local_out,
+      const tvm::ffi::TensorView local_lens,
+      const int64_t span,
+      const int64_t rank) {
+    using namespace host;
+    using namespace dcp_topk_hip_detail;
+    const int64_t rows = out.size(0);
+    RuntimeCheck(
+        gathered.size(0) == kWorld * rows && gathered.size(1) == kTopK && gathered.is_contiguous(),
+        "gathered must be a dense rank-major [world * rows, 2048]");
+    RuntimeCheck(
+        positions.size(0) == rows && positions.size(1) == kTopK && positions.is_contiguous(),
+        "positions must be this rank's dense [rows, 2048]");
+    RuntimeCheck(rank >= 0 && rank < kWorld, "rank out of range");
+    RuntimeCheck(global_lens.size(0) >= rows, "one length per row");
+    RuntimeCheck(page_table.stride(1) == 1 && page_table.size(0) >= rows, "page table rows must be contiguous");
+    RuntimeCheck(out.size(1) == kTopK && out.is_contiguous(), "out must be a dense [rows, 2048]");
+    RuntimeCheck(
+        local_out.size(0) == rows && local_out.size(1) == kTopK && local_out.is_contiguous(),
+        "local_out must be a dense [rows, 2048]");
+    RuntimeCheck(local_lens.size(0) >= rows && local_lens.is_contiguous(), "one local length per row");
+    if (rows == 0) return;
+    LaunchKernel(static_cast<uint32_t>(rows), kThreads, out.device())(
+        dcp_global_slots_kernel<kWorld, true>,
+        static_cast<const float*>(gathered.data_ptr()),
+        static_cast<const int32_t*>(positions.data_ptr()),
+        static_cast<int>(rows),
+        static_cast<int>(rank),
+        static_cast<const int32_t*>(global_lens.data_ptr()),
+        static_cast<const int32_t*>(page_table.data_ptr()),
+        page_table.stride(0),
+        static_cast<int>(span),
+        static_cast<int32_t*>(out.data_ptr()),
+        static_cast<int32_t*>(local_out.data_ptr()),
+        static_cast<int32_t*>(local_lens.data_ptr()));
   }
 };
 

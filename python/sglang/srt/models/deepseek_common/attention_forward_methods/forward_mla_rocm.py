@@ -25,6 +25,7 @@ from sglang.srt.layers.dcp import (
     all_gather_q_for_mla_decode,
     cp_lse_ag_out_rs_mla,
     dcp_a2a_lse_reduce,
+    dcp_ll_push_combine_covers,
 )
 from sglang.srt.layers.dcp.layout import (
     dcp_projects_before_merge,
@@ -651,6 +652,13 @@ class DeepseekMLARocmForwardMixin:
     """
 
     save_kv_cache: bool = True
+
+    def take_output_gate_for_dcp_combine(
+        self, rows: int, width: int
+    ) -> Optional[torch.Tensor]:
+        """A [rows, width] output gate for dcp_ll_push_combine to apply in its
+        epilogue, or None (the default: this attention has no such gate)."""
+        return None
 
     def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
@@ -1280,12 +1288,25 @@ class DeepseekMLARocmForwardMixin:
                     # Project-before-merge: the LSE merge is linear in the
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
+                    projected = self._dcp_project_partials(attn_output)
+                    _dcp_gate = None
+                    if dcp_comm_backend == "a2a" and dcp_ll_push_combine_covers(
+                        projected, lse
+                    ):
+                        _dcp_gate = self.take_output_gate_for_dcp_combine(
+                            projected.shape[0],
+                            self.num_local_heads * self.v_head_dim,
+                        )
+                        lse_in = lse
+                    else:
+                        lse_in = lse.contiguous()
                     attn_bmm_output = dcp_a2a_lse_reduce(
-                        self._dcp_project_partials(attn_output),
-                        lse.contiguous(),
+                        projected,
+                        lse_in,
                         get_parallel().dcp_group,
                         is_lse_base_on_e=is_lse_base_on_e,
                         comm_backend=dcp_comm_backend,
+                        gate=_dcp_gate,
                     ).flatten(1, 2)
                     output, _ = self.o_proj(attn_bmm_output)
                     if self.next_skip_topk is None:

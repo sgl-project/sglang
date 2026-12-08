@@ -3126,6 +3126,24 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             alt.wait_stream(torch.cuda.current_stream())
             self._gate_pending_stream = alt
 
+    def take_output_gate_for_dcp_combine(
+        self, rows: int, width: int
+    ) -> Optional[torch.Tensor]:
+        """Output gate [rows, width] bf16 (unit last stride) for dcp_ll_push_combine
+        to fuse in registers, clearing the pending gate for the o_proj wrapper."""
+        if not self.use_output_gate or self._gate_hidden_states is None:
+            return None
+        gate_input = self._gate_hidden_states
+        gate = self._compute_output_gate(gate_input)
+        if (
+            gate.dtype != torch.bfloat16
+            or tuple(gate.shape) != (rows, width)
+            or gate.stride(-1) != 1
+        ):
+            return None
+        self._gate_hidden_states = None
+        return gate
+
     def _compute_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
         alt = self._gate_pending_stream
         self._gate_pending_stream = None
