@@ -887,6 +887,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
 
     def _init_kv_manager(self) -> CommonKVManager:
+        kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
+        # HiSparse receives directly into host pages. A timeout cannot prove
+        # remote writes have stopped, so the backend must acknowledge drain.
+        if self.scheduler.enable_hisparse and (
+            not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
+            or not kv_manager_class.supports_deferred_decode_kv_release
+        ):
+            raise ValueError(
+                "HiSparse decode host receive requires transfer drain acknowledgments: "
+                "enable SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE and use "
+                "a backend supporting deferred decode KV release."
+            )
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
 
@@ -1136,7 +1148,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
-        kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager = kv_manager_class(
             kv_args,
             DisaggregationMode.DECODE,
