@@ -26,6 +26,8 @@ def _server_args(model_path, **overrides):
         weight_loader_prefetch_checkpoints=False,
         startup_weight_load_mode="serial",
         weight_cache_mode="off",
+        weight_loader_drop_cache_after_load=False,
+        encoder_only=False,
     )
     args.update(overrides)
     return SimpleNamespace(**args)
@@ -61,12 +63,14 @@ class TestCheckpointWarmup(CustomTestCase):
         return cw.maybe_start_checkpoint_warmup(_server_args(self.dir, **overrides))
 
     def test_modes_that_own_loading_skip(self):
-        """Prefetch, overlapped load and the weight cache own the reads; warm only otherwise."""
+        """Modes that own the reads, evict them, or load part of the checkpoint skip; others warm."""
         self.assertTrue(self._start())
         self.assertFalse(self._start(weight_loader_prefetch_checkpoints=True))
         self.assertFalse(self._start(startup_weight_load_mode="overlap"))
         self.assertFalse(self._start(weight_cache_mode="client"))
         self.assertFalse(self._start(weight_cache_mode="daemon"))
+        self.assertFalse(self._start(weight_loader_drop_cache_after_load=True))
+        self.assertFalse(self._start(encoder_only=True))
         self.assertFalse(self._start(load_format="pt"))
 
     def test_index_entries_outside_the_shards_are_ignored(self):

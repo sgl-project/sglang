@@ -60,6 +60,10 @@ def maybe_start_checkpoint_warmup(server_args) -> bool:
         or server_args.weight_cache_mode != "off"
     ):
         return False
+    # Drop-cache-after-load evicts each shard once loaded, which a late reader
+    # would undo; an encoder-only server loads only part of the checkpoint.
+    if server_args.weight_loader_drop_cache_after_load or server_args.encoder_only:
+        return False
     try:
         return _start_checkpoint_warmup(server_args.model_path)
     except (OSError, ValueError, KeyError, RuntimeError) as error:
