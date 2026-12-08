@@ -1158,6 +1158,8 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
 
 
 class PrefillAdder:
+    detached_hicache = None
+
     def __init__(
         self,
         page_size: int,
@@ -2332,6 +2334,14 @@ class PrefillAdder:
                             req, pool="load_back_budget"
                         )
                         return AddReqResult.NO_TOKEN
+                    split = (
+                        self.detached_hicache is not None
+                        and not has_chunked_req
+                        and self.detached_hicache.can_split(req, self.log_input_tokens)
+                    )
+                    if split and self.detached_hicache.mode == "split":
+                        req.hicache_split_once = True
+                        return AddReqResult.OTHER
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
@@ -2342,6 +2352,9 @@ class PrefillAdder:
                             )
                         )
                 if loaded is None:
+                    return AddReqResult.OTHER
+                if split and loaded[0] > 0:
+                    self.detached_hicache.submit(req, loaded[0])
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)

@@ -1,7 +1,9 @@
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from sglang.srt.managers.hicache_prefill import DetachedHiCachePrefill
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policy import (
@@ -31,6 +33,69 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
         sampling_params,
         **kwargs,
     )
+
+
+class TestDetachedHiCachePrefill(CustomTestCase):
+    def test_shared_partial_page_path_survives_owner_abort_until_ack(self):
+        cache = SimpleNamespace(
+            page_size=2,
+            ongoing_load_back={17: object()},
+            ready_to_load_host_cache=lambda: 0,
+        )
+        policy = DetachedHiCachePrefill(cache, "prefetch", 2, 8)
+        owner = _make_req("owner", "", range(9))
+        owner.full_untruncated_fill_ids = owner.origin_input_ids
+        owner.best_match_node = 17
+        owner.prefix_len = 2
+        policy.submit(owner, 6)
+        self.assertTrue(policy.is_pending_owner(owner))
+        del owner
+
+        def follower(tokens, **kwargs):
+            req = _make_req("follower", "", tokens, **kwargs)
+            req.full_untruncated_fill_ids = req.origin_input_ids
+            return req
+
+        partial = follower([0, 1, 2, 3, 99])
+        self.assertFalse(policy.is_pending_owner(partial))
+        self.assertTrue(policy.waiting(partial))
+        self.assertFalse(policy.waiting(follower([0, 1, 99, 99])))
+        self.assertFalse(policy.waiting(follower([0, 1, 2, 3, 99], cache_salt="other")))
+        cache.ongoing_load_back.pop(17)
+        self.assertFalse(policy.waiting(partial))
+
+    def test_fcfs_head_can_only_be_bypassed_once(self):
+        policy = DetachedHiCachePrefill(None, "split", 2, 8)
+        head, a, b = [_make_req(str(i), "", range(10)) for i in range(3)]
+        with patch.object(
+            policy, "_probe", side_effect=lambda req: 8 if req is head else 0
+        ):
+            queue = [head, a, b]
+            self.assertEqual(list(policy.order(queue, available_rows=1)), [head, a, b])
+            self.assertEqual(list(policy.order(queue, available_rows=2)), [a, head, b])
+            self.assertEqual(list(policy.order(queue, available_rows=2)), [head, a, b])
+
+    def test_split_requires_enough_admitted_work_and_eligible_host_tokens(self):
+        cache = SimpleNamespace(
+            cache_controller=SimpleNamespace(load_queue=[], ack_load_queue=[]),
+            full_load_back_tokens=lambda node: 8,
+            has_free_load_back_slot=lambda: True,
+        )
+        policy = DetachedHiCachePrefill(cache, "prefetch", 2, 8, min_ready_tokens=4)
+        req = _make_req("owner", "", range(9))
+        req.host_hit_length = 8
+        self.assertFalse(policy.can_split(req, ready_tokens=3))
+        self.assertTrue(policy.can_split(req, ready_tokens=4))
+        req.host_hit_length = 1
+        self.assertFalse(policy.can_split(req, ready_tokens=4))
+
+    def test_rematch_counts_only_the_retained_prefetch_span(self):
+        req = _make_req("request", "", range(17))
+        req.hicache_prefetched_span = (4, 12)
+        req.prefix_len = 10
+        self.assertEqual(req.materialized_host_hit_len(), 6)
+        req.host_hit_length = req.host_loaded_length = 4
+        self.assertEqual(req.materialized_host_hit_len(), 6)
 
 
 class TestSchedulePolicyMediaIdentity(CustomTestCase):

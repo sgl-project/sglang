@@ -128,7 +128,8 @@ class TestHeldRowAdmission(CustomTestCase):
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
         move(waiting, s.waiting_queue)
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        move([final_chunk], s.chunked_reqs)
+        if final_chunk is not None:
+            move([final_chunk], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
         s.policy = Mock(
@@ -170,7 +171,9 @@ class TestHeldRowAdmission(CustomTestCase):
         s.spec_algorithm = None
         # The final chunk and the running requests hold rows; one row is free.
         s.req_to_token_pool = SimpleNamespace(
-            available_size=lambda: NUM_ROWS - len(running) - 1
+            available_size=lambda: (
+                NUM_ROWS - len(running) - int(final_chunk is not None)
+            )
         )
         s.beam_coordinator = SimpleNamespace(
             pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
@@ -214,6 +217,55 @@ class TestHeldRowAdmission(CustomTestCase):
                 can_run_list, batch_is_full, final_chunk, waiting = self._admitted(mode)
                 self.assertEqual(can_run_list, [final_chunk, waiting])
                 self.assertFalse(batch_is_full)
+
+    def test_detached_restore_keeps_one_row_only_while_its_owner_waits(self):
+        owner = _Req(False, rid="B")
+        ready = [_Req(False, rid=rid) for rid in ("A", "A1", "A2", "A3")]
+        second_load = _Req(False, rid="B2")
+        for req in ready + [owner, second_load]:
+            req.needs_host_load_back = lambda req=req: req is second_load
+
+        for phase, expected in (
+            ("spare rows", ["A1", "A2"]),
+            ("in flight", []),
+            ("ack", ["B"]),
+            ("canceled", ["A3"]),
+        ):
+            with self.subTest(phase=phase):
+                if phase == "spare rows":
+                    running, waiting = ready[:1], [owner, second_load, *ready[1:]]
+                else:
+                    running = ready[:3]
+                    waiting = [ready[3]] if phase == "canceled" else [owner, ready[3]]
+                batch = ScheduleBatch(reqs=running)
+                s = self._scheduler(running, None, waiting)
+                s.detached_hicache = SimpleNamespace(
+                    order=lambda reqs, available_rows: reqs,
+                    waiting=lambda req: (
+                        phase in ("spare rows", "in flight") and req is owner
+                    ),
+                    is_pending_owner=lambda req: req is owner,
+                )
+                s._maybe_log_schedule_decision = Mock()
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    if expected:
+                        with self.assertRaises(_BatchBuilt):
+                            s._get_new_batch_prefill_raw(None, batch)
+                    else:
+                        new_batch, _ = s._get_new_batch_prefill_raw(None, batch)
+                        self.assertIsNone(new_batch)
+                admitted = s._maybe_log_schedule_decision.call_args.kwargs[
+                    "can_run_list"
+                ]
+                self.assertEqual([r.rid for r in admitted], expected)
+                if phase in ("spare rows", "in flight"):
+                    self.assertFalse(batch.batch_is_full)
 
     def test_parked_chunk_admits_no_waiting_request(self):
         running = [_Req(holds_row=True)]

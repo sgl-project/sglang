@@ -565,6 +565,9 @@ class Req(ReqDllmMixin):
         # admission; less than host_hit_length when the load-back was declined
         # or the staged splice dropped (that shortfall is re-prefilled).
         self.host_loaded_length = 0
+        self.hicache_bypassed_once = False
+        self.hicache_split_once = False
+        self.hicache_prefetched_span: Optional[tuple[int, int]] = None
         # Buffer-mode host memory is transport staging, not an L2 cache tier.
         self.host_hit_is_storage = False
         self.storage_prefetch_retry_attempts = 0
@@ -886,7 +889,12 @@ class Req(ReqDllmMixin):
         """Host-hit tokens that actually reached the device: the metrics tier
         split must not credit host/storage for a declined or dropped
         load-back, whose span was re-prefilled and counted as input."""
-        return min(self.host_hit_length, self.host_loaded_length)
+        regular = min(self.host_hit_length, self.host_loaded_length)
+        if self.hicache_prefetched_span is None:
+            return regular
+        start, end = self.hicache_prefetched_span
+        # A rematch can lose a suffix to eviction and synchronously reload it.
+        return regular + max(0, min(end, self.prefix_len - regular) - start)
 
     def fulfilled_storage_hit_len(self, prefix_len: int) -> int:
         """L3-fetched tokens covered by the admitted cached prefix."""
