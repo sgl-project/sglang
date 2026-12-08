@@ -104,6 +104,60 @@ class TestResizeRGB(CustomTestCase):
                         self.assertEqual(output.dtype, torch.uint8)
                         self.assertTrue(output.is_contiguous())
 
+    def test_rgba_matches_pillow_premultiplied_resize(self):
+        """RGBA resamples alpha-premultiplied values and divides them back out."""
+        rng = np.random.default_rng(4096)
+        for filter in _PILLOW_FILTERS:
+            for source, target in _SHAPES:
+                array = rng.integers(0, 256, (*source, 4), dtype=np.uint8)
+                # Transparent and opaque regions take Pillow's no-divide branch.
+                array[..., 3][rng.random(source) < 0.2] = 0
+                array[..., 3][rng.random(source) < 0.2] = 255
+                with self.subTest(filter=filter, source=source, target=target):
+                    output = resize_rgb(
+                        torch.from_numpy(array).cuda(),
+                        *target,
+                        filter=filter,
+                        reference="pillow",
+                    )
+                    expected = Image.fromarray(array, "RGBA").resize(
+                        target[::-1], _PILLOW_FILTERS[filter]
+                    )
+                    self.assertTrue(
+                        torch.equal(output.cpu(), torch.from_numpy(np.array(expected)))
+                    )
+                    self.assertEqual(output.shape, (*target, 4))
+
+    def test_pad_fills_lut_zero_in_navit_patches(self):
+        """Padding is uint8 zero before the LUT, so padded pixels map to lut[c][0]."""
+        rng = np.random.default_rng(14)
+        patch = 14
+        array = rng.integers(0, 256, (97, 61, 3), dtype=np.uint8)
+        lut = torch.randn(3, 256)
+        height, width, pad = 50, 33, (6, 9)
+        output = resize_rgb(
+            torch.from_numpy(array).cuda(),
+            height,
+            width,
+            filter="bicubic",
+            reference="pillow",
+            pad=pad,
+            lut=lut,
+            patches=(patch, 1, 1),
+        )
+        padded = np.pad(
+            pillow_reference(array, height, width, filter="bicubic").numpy(),
+            ((0, pad[0]), (0, pad[1]), (0, 0)),
+        )
+        values = lut[torch.arange(3), torch.from_numpy(padded).long()]
+        grid_h, grid_w = (height + pad[0]) // patch, (width + pad[1]) // patch
+        expected = (
+            values.reshape(grid_h, patch, grid_w, patch, 3)
+            .permute(0, 2, 4, 1, 3)
+            .reshape(grid_h * grid_w, 3 * patch * patch)
+        )
+        self.assertTrue(torch.equal(output.cpu(), expected))
+
     def test_torchvision_reference_matches_cpu_uint8_resize(self):
         """Torchvision's CPU uint8 weights carry int16 precision, not Pillow's 22 bits."""
         rng = np.random.default_rng(31)
@@ -275,6 +329,16 @@ class TestResizeRGB(CustomTestCase):
                 resize_rgb(image, 4, 4, filter=filter, reference=reference)
         with self.assertRaises(ValueError):
             resize_rgb(image, 6, 8, patches=(4, 2, 2), **options)
+        with self.assertRaises(ValueError):
+            resize_rgb(image, 8, 8, pad=(-1, 0), **options)
+        rgba = torch.zeros((8, 8, 4), device="cuda", dtype=torch.uint8)
+        for extra in (
+            dict(filter="bicubic", reference="torchvision"),
+            dict(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5), **options),
+            dict(pad=(0, 8), **options),
+        ):
+            with self.subTest(**extra), self.assertRaises(ValueError):
+                resize_rgb(rgba, 4, 4, **extra)
 
     def test_tables_start_on_16_byte_boundaries(self):
         """Table views must not change Triton's pointer specialization with image size."""
