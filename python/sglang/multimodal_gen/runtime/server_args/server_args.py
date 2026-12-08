@@ -726,6 +726,19 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_minimax_h3_adaln()
         parse_request_time_limits(self.request_time_limit)
         self.pipeline_config.validate_server_args(self)
+        self._validate_light_decoder()
+
+    def _validate_light_decoder(self) -> None:
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            validate_light_decoder_config,
+        )
+
+        if (
+            self.pipeline_config.light_decoder_path
+            and self.backend == Backend.DIFFUSERS
+        ):
+            raise ValueError("Light decoders require the native SGLang backend")
+        validate_light_decoder_config(self.pipeline_config)
 
     def _validate_minimax_h3_adaln(self) -> None:
         # Warn, not raise: config-file and from_kwargs construction mark every
@@ -883,7 +896,13 @@ class ServerArgs(DisaggServerArgsMixin):
             )
         # ComfyUI requests carry the sampler's tensors, which a synthetic warmup
         # cannot build; the ComfyUI step stage captures on its first real step.
-        if not self.warmup_resolutions and not self.comfyui_mode:
+        # Pipelines that capture on repeated shapes at serve time need no
+        # warmup resolution.
+        if (
+            not self.warmup_resolutions
+            and not self.comfyui_mode
+            and not getattr(self.pipeline_config, "bcg_captures_on_repeat", False)
+        ):
             self._default_bcg_warmup_resolution()
 
     def _breakable_cuda_graph_default(self) -> bool:
