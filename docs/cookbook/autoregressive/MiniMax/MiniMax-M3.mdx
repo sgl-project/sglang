@@ -442,7 +442,6 @@ sgl-router \
   --model-id <model-path> \
   --no-tokenizer \
   --worker-urls http://<prefill-host>:30000 http://<decode-host>:30001 \
-  --policy round_robin \
   --host 0.0.0.0 --port 8000
 ```
 

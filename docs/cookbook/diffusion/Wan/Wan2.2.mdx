@@ -55,7 +55,7 @@ See [Performance Optimization](/docs/sglang-diffusion/performance-optimization) 
 - `--sp-degree {SP_SIZE}`: Sequence parallelism size (typically should match the number of GPUs)
 - `--ulysses-degree {ULYSSES_DEGREE}`: The degree of DeepSpeed-Ulysses-style SP in USP
 - `--ring-degree {RING_DEGREE}`: The degree of ring attention-style SP in USP
-- `--quantization convrot_int8 --quantization-ignored-layers proj_out`: Data-free INT8 for both A14B experts; at 832x480x81 on 1 GPU it reduces peak VRAM from 87.5 to 60.6 GiB (T2V) and from 88.1 to 61.8 GiB (I2V) and generation is about 1.2x faster; see [ConvRot INT8 Quantization](#4-2-4-convrot-int8-quantization)
+- `--quantization convrot_int8 --quantization-ignored-layers proj_out`: Data-free INT8 for both A14B experts; at 832x480x81 on 1 GPU it reduces peak VRAM from 87.5 to 60.6 GiB (T2V) and from 88.1 to 61.8 GiB (I2V) and generation is about 1.2x faster; see [ConvRot INT8 Quantization](#4-2-5-convrot-int8-quantization)
 
 Wan2.2 also supports the optional [UMT5 padding trim](/cookbook/diffusion/Wan/Wan2.1#optional-umt5-padding-trim).
 `SGLANG_DIFFUSION_WAN_TEXT_PADDING=max` remains the default; `longest` and
@@ -291,7 +291,23 @@ curl -X POST http://localhost:3000/v1/set_lora -H "Content-Type: application/jso
 
 For `lightx2v/Wan2.2-Distill-Loras` with Wan2.2-I2V-A14B, use `wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022.safetensors` and `wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022.safetensors` the same way.
 
-#### 4.2.4 ConvRot INT8 Quantization
+#### 4.2.4 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.2-TI2V-5B-Diffusers \
+  --transformer-weights-path QuantStack/Wan2.2-TI2V-5B-GGUF/Wan2.2-TI2V-5B-Q4_K_M.gguf \
+  --height 480 --width 832 \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) at 480x832, 33 frames: `Q4_K_M` (3.2 GiB) peaks at 14.0 GB, 20.1 dB PSNR against BF16 with the same seed. The two-expert A14B models take one file per expert: `--component-weights-paths.transformer <HighNoise.gguf>` and `--component-weights-paths.transformer_2 <LowNoise.gguf>`.
+
+#### 4.2.5 ConvRot INT8 Quantization
 
 `--quantization convrot_int8` quantizes both A14B experts online at load time
 (data-free W8A8 [ConvRot](/docs/sglang-diffusion/quantization#convrot-int8)) from
