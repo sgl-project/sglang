@@ -591,6 +591,65 @@ def ragged_mqa_logits(
     return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
 
 
+# Prefill extends whose rows all see at least this many keys take the filter top-k:
+# below it the dense path costs little.
+_FILTER_TOPK_MIN_KEYS = 16384
+
+
+def filter_topk_usable(indexer, metadata, forward_batch) -> bool:
+    """Whether this extend's ragged top-k can come from prefill_filter_topk_hip
+    (gfx950, fp8 index K): the positions fast_topk_transform_ragged_fused selects
+    from FlyDSL fp8_mqa_logits, without the logits matrix."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    if not (
+        _is_gfx95
+        and not indexer.fp4_index_k
+        and indexer.n_heads == filter_hip.NUM_HEADS
+        and indexer.head_dim == filter_hip.HEAD_DIM
+        and indexer.index_topk == filter_hip.TOPK
+        and indexer.num_init_tokens == 0
+        and indexer.num_local_tokens == 0
+        and envs.SGLANG_DSA_FUSE_TOPK.get()
+        and metadata.topk_backend.is_sgl_kernel()
+        and not metadata.force_unfused_topk
+        and metadata.topk_transform_method == TopkTransformMethod.RAGGED
+        and metadata.attn_metadata.topk_indices_offset is not None
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    # row i of a request sees its cached prefix and the new tokens up to itself
+    cached = min(
+        int(seq_len) - int(extend_len)
+        for seq_len, extend_len in zip(
+            forward_batch.seq_lens_cpu, forward_batch.extend_seq_lens_cpu
+        )
+    )
+    return cached + 1 >= _FILTER_TOPK_MIN_KEYS
+
+
+def filter_topk(
+    indexer,
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    kv_fp8,
+    ks: torch.Tensor,
+    ke: torch.Tensor,
+    offsets: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Write the rows' ragged top-k to ``out`` (see filter_topk_usable)."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+
+    kv, scale = kv_fp8
+    filter_hip.prefill_filter_topk(
+        q.contiguous(), weights.contiguous(), kv, scale, ks, ke,
+        indexer.index_topk, out, offsets,
+    )  # fmt: skip
+
+
 def tp_split_topk_rows(
     tp_split, rows: int, topk: int, device
 ) -> Tuple[torch.Tensor, torch.Tensor]:
