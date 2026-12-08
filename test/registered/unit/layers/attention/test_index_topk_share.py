@@ -11,7 +11,10 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mha
+from sglang.srt.models.deepseek_common.attention_forward_methods import (
+    forward_mha,
+    forward_mla,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -162,6 +165,96 @@ def test_paged_and_unfused_seed_contracts_are_preserved(fused, ragged, path):
 def test_invalid_ragged_indices_are_not_clamped(invalid, path):
     with pytest.raises((IndexError, RuntimeError)):
         _capture(torch.tensor([[invalid, -1]], dtype=torch.int32), path=path)
+
+
+class _DirectQueryAttention(
+    forward_mla.DeepseekMLAForwardMixin, forward_mha.DeepseekMHAForwardMixin
+):
+    q_lora_rank = None
+    num_local_heads = 1
+    kv_lora_rank = 2
+    qk_nope_head_dim = 2
+    qk_rope_head_dim = 2
+    qk_head_dim = 4
+    is_nextn = False
+    layer_id = 1
+
+    def __init__(self, hidden_states, *, use_dsa, skip_topk):
+        self.use_dsa = use_dsa
+        self.skip_topk = skip_topk
+        self.q_proj = Mock(return_value=(torch.ones_like(hidden_states),))
+        self.kv_a_proj_with_mqa = Mock(
+            return_value=(torch.full_like(hidden_states, 2),)
+        )
+        self.kv_a_layernorm = torch.nn.Identity()
+        self.run_mla_indexer = Mock()
+
+
+@pytest.fixture(
+    params=[(True, False), (True, True), (False, False)],
+    ids=["source", "shared", "dense"],
+)
+def direct_query_case(request):
+    use_dsa, skip_topk = request.param
+    hidden_states = torch.zeros(2, 4)
+    attention = _DirectQueryAttention(
+        hidden_states, use_dsa=use_dsa, skip_topk=skip_topk
+    )
+    return attention, hidden_states, torch.arange(2)
+
+
+def test_direct_query_mla_dsa_topk(direct_query_case):
+    attention, hidden_states, positions = direct_query_case
+    batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+    previous_topk = torch.zeros(2, 1, dtype=torch.int32)
+    computed_topk = torch.ones_like(previous_topk)
+    attention.run_mla_indexer.return_value = computed_topk
+
+    _, _, _, topk_indices = attention.prepare_q_latent_without_q_lora(
+        positions=positions,
+        hidden_states=hidden_states,
+        forward_batch=batch,
+        q_replicate_active=False,
+        prev_topk_indices=previous_topk,
+    )
+
+    if attention.use_dsa and not attention.skip_topk:
+        assert topk_indices is computed_topk
+        attention.run_mla_indexer.assert_called_once_with(
+            hidden_states=hidden_states,
+            q_lora=hidden_states,
+            positions=positions,
+            forward_batch=batch,
+        )
+    else:
+        assert topk_indices is (previous_topk if attention.use_dsa else None)
+        attention.run_mla_indexer.assert_not_called()
+
+
+def test_direct_query_mha_prefill_fills_indexer_cache(direct_query_case):
+    attention, hidden_states, positions = direct_query_case
+    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND, spec_info=None)
+    backend = Mock()
+    backend.resolve.return_value.prepare_prefill_qkv.return_value = (None, None, None)
+
+    with patch.object(forward_mha, "get_attn_backend", return_value=backend):
+        attention.forward_normal_prepare(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=batch,
+            zero_allocator=None,
+        )
+
+    if attention.use_dsa and not attention.skip_topk:
+        attention.run_mla_indexer.assert_called_once_with(
+            hidden_states=hidden_states,
+            q_lora=hidden_states,
+            positions=positions,
+            forward_batch=batch,
+            return_indices=False,
+        )
+    else:
+        attention.run_mla_indexer.assert_not_called()
 
 
 if __name__ == "__main__":
