@@ -279,6 +279,7 @@ def _attend(q, k, v, out):
 
 
 def test_attend_packed_segments_batched_matches_per_segment_calls(monkeypatch):
+    monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: False)
     monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: True)
     torch.manual_seed(0)
     bounds = (0, 5, 5, 10, 15, 22)  # three 5s batched, the 7 alone
@@ -302,11 +303,20 @@ def test_attend_packed_segments_batched_matches_per_segment_calls(monkeypatch):
             torch.testing.assert_close(actual[start:stop], expected)
 
 
+def test_cudnn_bypasses_layout_planning(monkeypatch):
+    monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: True)
+    build = Mock(side_effect=AssertionError("cuDNN always uses the segment loop"))
+    monkeypatch.setattr(vision_utils, "_batch_plan", build)
+    assert vision_utils._plan_if_batched(None, [256] * 4, "lengths") is None
+    build.assert_not_called()
+
+
 def test_attend_packed_segments_batched_leaves_other_layouts_to_the_caller(
     monkeypatch,
 ):
     q, k, v = torch.randn(3, 20, 2, 8)
     batched = vision_utils.attend_packed_segments_batched
+    monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: False)
     monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: False)
     assert batched(q, k, v, (0, 5, 10, 15, 20), _attend) is None
     # a layout that does not halve the calls never asks about the device
@@ -353,6 +363,7 @@ def test_sdpa_packed_segments_keeps_the_layout_of_one_call_per_segment(
         return real_sdpa(q, k, v, **kwargs)
 
     monkeypatch.setattr(F, "scaled_dot_product_attention", recording_sdpa)
+    monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: False)
     monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: batch)
     monkeypatch.setattr(vision_utils, "_on_nvidia", lambda q: nvidia)
     vision_utils.release_packed_segment_indices()

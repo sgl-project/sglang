@@ -120,8 +120,10 @@ def _attend_plan(query, key, value, plan: _SegmentPlan, attend) -> torch.Tensor:
 
 
 def _plan_if_batched(query, layout, kind) -> _SegmentPlan | None:
-    # the cached host plan first: it rejects most layouts before any device query
-    plan = _batch_plan(layout, _flash_key_block(query.shape[-1]), kind)
+    if torch.backends.cuda.cudnn_sdp_enabled():
+        return None
+    # Reject unprofitable layouts before querying the device.
+    plan = _batch_plan(tuple(layout), _flash_key_block(query.shape[-1]), kind)
     if plan is not None and can_batch_packed_segments(query):
         return plan
     return None
@@ -150,7 +152,7 @@ def attend_packed_segments_batched(
     """
     if len(bounds) < 4:  # a batch needs three segments
         return None
-    plan = _plan_if_batched(query, tuple(bounds), "offsets")
+    plan = _plan_if_batched(query, bounds, "offsets")
     return None if plan is None else _attend_plan(query, key, value, plan, attend)
 
 
@@ -178,7 +180,7 @@ def sdpa_packed_segments(
     """
     num_segments = len(lengths)
     if num_segments > 2 and not dropout_p:  # a batch needs three segments
-        plan = _plan_if_batched(query, tuple(lengths), "lengths")
+        plan = _plan_if_batched(query, lengths, "lengths")
         if plan is not None:
             attend = functools.partial(_sdpa_into, scale=scale)
             return _attend_plan(query, key, value, plan, attend)
