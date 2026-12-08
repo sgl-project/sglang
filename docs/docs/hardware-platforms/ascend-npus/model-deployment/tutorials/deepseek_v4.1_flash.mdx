@@ -845,7 +845,7 @@ After the Router starts, open another terminal on the same host and send this ex
 ```bash
 curl http://127.0.0.1:6688/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"dsv41","messages":[{"role":"user","content":"你好"}],"max_tokens":64}'
+  -d '{"model":"dsv41","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
 This is an example request for checking the PD service. A successful request returns an OpenAI-compatible Chat Completions response like the one shown below. The response fields and values are illustrative. The response ID, creation time, generated content, and token counts vary between requests.
@@ -861,7 +861,7 @@ This is an example request for checking the PD service. A successful request ret
       "index": 0,
       "message": {
         "role": "assistant",
-        "content": "你好！有什么我可以帮忙的吗？",
+        "content": "Hello! How can I help you?",
         "reasoning_content": null
       },
       "logprobs": null,
