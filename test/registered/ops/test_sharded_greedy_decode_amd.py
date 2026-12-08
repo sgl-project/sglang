@@ -31,7 +31,7 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.sampler import Sampler
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.models.gemma4 import Gemma4ForConditionalGeneration
+from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
 from sglang.srt.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
 from sglang.srt.models.gpt_oss import GptOssForCausalLM
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts

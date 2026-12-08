@@ -139,6 +139,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         pipeline, output, batch = self._deferred_decode_case()
         batch.sampling_info.logit_bias = torch.zeros(1, VOCAB_SIZE)
         batch.sampling_info.logit_bias[0, VOCAB_SIZE - 2] = 100.0
+        batch.sampling_info.facts = SamplingFacts(all_greedy=True, logit_bias=True)
         with patch("sglang.srt.layers.sampler.SYNC_TOKEN_IDS_ACROSS_TP", False):
             ids = pipeline.sample(output, batch, observer=None, graph_token_ids=None)
         self.assertEqual(ids.tolist(), [VOCAB_SIZE - 2])
@@ -346,7 +347,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         ):
             verify_logits, _ = step.adjust(
                 SimpleNamespace(
-                    next_token_logits=logits, gather_vocab_shard=lambda: logits
+                    next_token_logits=logits, resolve_next_token_logits=lambda: logits
                 ),
                 host_tree=SimpleNamespace(
                     uncommitted_output_ids=lambda pending: uncommitted_output_ids

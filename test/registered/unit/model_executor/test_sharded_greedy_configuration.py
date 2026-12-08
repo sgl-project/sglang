@@ -98,5 +98,67 @@ def test_noncapable_model_preserves_forward_observer_registration(monkeypatch):
     assert not processor.defer_decode_gather
 
 
+@pytest.mark.parametrize(
+    "veto",
+    [
+        "custom_sampler",
+        "greedy_contract",
+        "watermark",
+        "uocr_graph",
+        "uocr_model",
+        "SGLANG_SANITIZE_NAN_LOGITS",
+        "SGLANG_ENABLE_NAN_LOGITS_CHECK",
+        "SGLANG_ENABLE_ASYNC_ASSERT",
+        "SGLANG_TRACE_LOGITS_E2E",
+        "SGLANG_TRACE_LOGITS_E2E_SYNC",
+    ],
+)
+def test_startup_veto_disables_actual_processor_and_pipeline(monkeypatch, veto):
+    runner, processor = _runner(monkeypatch)
+    if veto == "custom_sampler":
+
+        class CustomSampler(Sampler):
+            pass
+
+        sampler = CustomSampler.__new__(CustomSampler)
+        torch.nn.Module.__init__(sampler)
+        runner.sampling_pipeline = SamplingPipeline(sampler=sampler, watermark=None)
+    elif veto == "greedy_contract":
+        monkeypatch.setattr(Sampler, "supports_torch_greedy_argmax", lambda _: False)
+    elif veto == "watermark":
+        runner.sampling_pipeline = SamplingPipeline(
+            sampler=runner.sampling_pipeline.sampler, watermark=Mock()
+        )
+    elif veto == "uocr_graph":
+        runner.uocr_greedy_graph = Mock()
+    elif veto == "uocr_model":
+        runner.model_config.hf_config = SimpleNamespace(
+            architectures=["UnlimitedOCRV2ForCausalLM"],
+            sparse_attention_config={"training_stage": "dash"},
+        )
+    else:
+        monkeypatch.setenv(veto, "1")
+    runner.freeze_sharded_greedy_configuration()
+    assert not processor.defer_decode_gather
+    assert not runner.sampling_pipeline.sharded_greedy_allowed
+
+
+@pytest.mark.parametrize("missing_pipeline", [False, True])
+def test_flag_off_freezes_safely_without_replacing_pipeline(
+    monkeypatch, missing_pipeline
+):
+    runner, processor = _runner(monkeypatch)
+    monkeypatch.setenv("SGLANG_ENABLE_SHARDED_GREEDY_DECODE", "0")
+    pipeline = runner.sampling_pipeline
+    if missing_pipeline:
+        del runner.sampling_pipeline
+    runner.freeze_sharded_greedy_configuration()
+    assert not processor.defer_decode_gather
+    if missing_pipeline:
+        assert not hasattr(runner, "sampling_pipeline")
+    else:
+        assert runner.sampling_pipeline is pipeline
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

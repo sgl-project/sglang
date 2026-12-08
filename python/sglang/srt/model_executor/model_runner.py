@@ -793,10 +793,13 @@ class ModelRunner:
         from sglang.srt.layers.logits_processor import initialize_deferred_decode_logits
         from sglang.srt.layers.sampler import Sampler
 
+        pipeline = getattr(self, "sampling_pipeline", None)
         local_allowed = (
-            type(self.sampling_pipeline.sampler) is Sampler
-            and self.sampling_pipeline.sampler.supports_torch_greedy_argmax()
-            and self.sampling_pipeline.watermark is None
+            envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.get()
+            and pipeline is not None
+            and type(pipeline.sampler) is Sampler
+            and pipeline.sampler.supports_torch_greedy_argmax()
+            and pipeline.watermark is None
             and self.sampling_observer is None
             and self.forward_observer is None
             and self.uocr_greedy_graph is None
@@ -815,11 +818,12 @@ class ModelRunner:
         allowed = initialize_deferred_decode_logits(
             self.model, local_allowed=local_allowed
         )
-        self.sampling_pipeline = SamplingPipeline(
-            sampler=self.sampling_pipeline.sampler,
-            watermark=self.sampling_pipeline.watermark,
-            sharded_greedy_allowed=allowed,
-        )
+        if pipeline is not None and pipeline.sharded_greedy_allowed != allowed:
+            self.sampling_pipeline = SamplingPipeline(
+                sampler=pipeline.sampler,
+                watermark=pipeline.watermark,
+                sharded_greedy_allowed=allowed,
+            )
         self._sharded_greedy_configuration_frozen = allowed
         self._sharded_greedy_initialized = True
         if (

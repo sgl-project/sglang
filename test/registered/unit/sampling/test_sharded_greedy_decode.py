@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from sglang.srt.debug_utils.tensor_dump_forward_hook import TensorDumper
 from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor
 from sglang.srt.layers.logits_processor import (
@@ -22,7 +23,7 @@ from sglang.srt.layers.logits_processor import (
 )
 from sglang.srt.layers.sampler import Sampler
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.models.gemma4 import Gemma4ForConditionalGeneration
+from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
 from sglang.srt.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
@@ -44,7 +45,7 @@ def _processor():
     return processor
 
 
-def _case(full=None, *, allowed=None):
+def _case(full=None, *, allowed=True):
     sampler = Sampler.__new__(Sampler)
     torch.nn.Module.__init__(sampler)
     if full is None:
@@ -76,15 +77,6 @@ def _case(full=None, *, allowed=None):
         positions=torch.tensor([0]),
         forward_mode=ForwardMode.DECODE,
     )
-    if allowed is None:
-        allowed = sampler.supports_torch_greedy_argmax() and not any(
-            flag.get()
-            for flag in (
-                envs.SGLANG_SANITIZE_NAN_LOGITS,
-                envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
-                envs.SGLANG_ENABLE_ASYNC_ASSERT,
-            )
-        )
     return (
         SamplingPipeline(
             sampler=sampler, watermark=None, sharded_greedy_allowed=allowed
@@ -146,7 +138,7 @@ class TestDeferredConsumers(unittest.TestCase):
                     self.assertIsNone(output.next_token_logits)
                     aiter_sample.assert_not_called()
 
-    def test_active_aiter_greedy_vetoes_and_preserves_baseline(self):
+    def test_aiter_greedy_full_logits_preserves_baseline(self):
         for values in (
             [float("nan"), 1, -2, -3, -4, -5, -6, -7],
             [-1, 2, -2, -3, 2, -5, -6, -7],
@@ -162,13 +154,13 @@ class TestDeferredConsumers(unittest.TestCase):
                 ) as aiter_sample,
             ):
                 full = torch.tensor([values], dtype=torch.float32)
-                pipeline, baseline, batch, _ = _case(full)
+                pipeline, baseline, batch, _ = _case(full, allowed=False)
                 baseline.next_token_logits = full.clone()
                 baseline.next_token_logits_deferred_processor = None
                 baseline_ids = pipeline.sample(
                     baseline, batch, observer=None, graph_token_ids=None
                 )
-                pipeline, output, batch, events = _case(full)
+                pipeline, output, batch, events = _case(full, allowed=False)
                 self.assertFalse(pipeline.sampler.supports_torch_greedy_argmax())
                 ids = pipeline.sample(
                     output, batch, observer=None, graph_token_ids=None
@@ -216,7 +208,6 @@ class TestDeferredConsumers(unittest.TestCase):
             "custom",
             "sampling_mask",
             "stochastic",
-            "graph_ids",
         ):
             with self.subTest(consumer=consumer):
                 pipeline, output, batch, events = _case()
@@ -241,13 +232,6 @@ class TestDeferredConsumers(unittest.TestCase):
                     batch.sampling_info.sampling_mask_batch_indices = torch.tensor([0])
                 elif consumer == "stochastic":
                     batch.sampling_info.facts = SamplingFacts(all_greedy=False)
-                else:
-                    graph_ids = torch.tensor([6])
-                    pipeline = SamplingPipeline(
-                        sampler=pipeline.sampler,
-                        watermark=None,
-                        sharded_greedy_allowed=False,
-                    )
 
                 def check_full(logits, *args, **kwargs):
                     self.assertEqual(logits.shape, (1, 8))
@@ -274,43 +258,74 @@ class TestDeferredConsumers(unittest.TestCase):
                 self.assertEqual(events, [("gather", 4)])
                 self.assertIsNone(output.next_token_logits_deferred_processor)
 
-    def test_watermark_receives_full_logits_and_commits(self):
-        pipeline, output, batch, events = _case()
-        watermark = Mock()
-        watermark.sample_if_fused.side_effect = lambda logits, **kw: (
-            self.assertEqual(logits.shape, (1, 8)) or torch.tensor([5])
-        )
-        engine = Mock(bind_sample=Mock(return_value=watermark))
-        pipeline = SamplingPipeline(sampler=pipeline.sampler, watermark=engine)
-        ids = pipeline.sample(output, batch, observer=None, graph_token_ids=None)
-        self.assertEqual(events, [("gather", 4)])
-        watermark.commit.assert_called_once_with(ids)
-
-    def test_diagnostics_keep_full_logits(self):
-        for name in (
-            "SGLANG_SANITIZE_NAN_LOGITS",
-            "SGLANG_ENABLE_NAN_LOGITS_CHECK",
-            "SGLANG_ENABLE_ASYNC_ASSERT",
-        ):
-            with self.subTest(name=name), getattr(envs, name).override(True):
+    def test_frozen_full_logits_consumers_receive_global_vocab(self):
+        # Startup vetoes are exercised against the actual runner separately.
+        # Here check ordering at the full-logits consumer boundary.
+        for consumer in ("watermark", "custom_sampler", "graph_ids"):
+            with self.subTest(consumer=consumer):
                 pipeline, output, batch, events = _case()
-                with (
-                    patch("sglang.srt.sampling.sampling_pipeline.maybe_detect_nan"),
-                    patch(
-                        "sglang.srt.sampling.sampling_pipeline._adjust_after_watermark"
-                    ),
-                ):
-                    pipeline.sample(output, batch, observer=None, graph_token_ids=None)
+                sampler = Mock(return_value=torch.tensor([7]))
+                graph_ids = torch.tensor([6]) if consumer == "graph_ids" else None
+                engine = None
+                if consumer == "watermark":
+                    watermark = Mock()
+                    watermark.sample_if_fused.side_effect = lambda logits, **kw: (
+                        self.assertEqual(logits.shape, (1, 8)) or torch.tensor([5])
+                    )
+                    engine = Mock(bind_sample=Mock(return_value=watermark))
+                pipeline = SamplingPipeline(sampler=sampler, watermark=engine)
+                ids = pipeline.sample(
+                    output, batch, observer=None, graph_token_ids=graph_ids
+                )
                 self.assertEqual(events, [("gather", 4)])
-                self.assertEqual(output.next_token_logits.shape, (1, 8))
+                if consumer == "watermark":
+                    watermark.commit.assert_called_once_with(ids)
+                elif consumer == "custom_sampler":
+                    self.assertEqual(
+                        sampler.call_args.args[0].next_token_logits.shape, (1, 8)
+                    )
+                else:
+                    self.assertIs(ids, graph_ids)
+                    sampler.assert_not_called()
 
-    def test_custom_sampler_gets_full_logits(self):
-        pipeline, output, batch, events = _case()
-        sampler = Mock(return_value=torch.tensor([7]))
-        pipeline = SamplingPipeline(sampler=sampler, watermark=None)
-        pipeline.sample(output, batch, observer=None, graph_token_ids=None)
-        self.assertEqual(events, [("gather", 4)])
-        self.assertEqual(sampler.call_args.args[0].next_token_logits.shape, (1, 8))
+    def test_tensor_dump_keeps_baseline_tensor_and_labels_deferred_storage(self):
+        dumper = TensorDumper.__new__(TensorDumper)
+        dumper._current_tensors = {}
+        full = torch.arange(8).float().view(1, 8)
+        dumper.add_tensor("head", LogitsProcessorOutput(next_token_logits=full))
+        assert isinstance(dumper._current_tensors["head"], torch.Tensor)
+        torch.testing.assert_close(dumper._current_tensors["head"], full)
+        shard = full[:, 4:].contiguous()
+        processor = SimpleNamespace(vocab_size=6, final_logit_softcapping=None)
+        output = LogitsProcessorOutput(
+            next_token_logits=None,
+            next_token_logits_shard=shard,
+            next_token_logits_deferred_processor=processor,
+        )
+        group = SimpleNamespace(rank_in_group=1, world_size=2)
+        with patch.object(
+            logits_processor,
+            "get_parallel",
+            return_value=SimpleNamespace(tp_group=group),
+        ):
+            dumper.add_tensor("deferred", output)
+        assert "deferred" not in dumper._current_tensors
+        torch.testing.assert_close(
+            dumper._current_tensors["deferred.next_token_logits_shard"], shard
+        )
+        layout = dumper._current_tensors["deferred.next_token_logits_shard_layout"]
+        assert layout == {
+            "valid_width": 2,
+            "tp_rank": 1,
+            "tp_size": 2,
+            "column_offset": 4,
+            "padded_width": 4,
+            "vocab_size": 6,
+            "logit_softcap": None,
+        }
+        assert output.next_token_logits is None
+        assert output.next_token_logits_shard is shard
+        assert output.next_token_logits_deferred_processor is processor
 
     def test_logprobs_only_materializes_once_before_preprocessing(self):
         pipeline, output, batch, events = _case()
