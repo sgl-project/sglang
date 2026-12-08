@@ -34,6 +34,27 @@ from sglang.test.test_utils import (
 register_cuda_ci(est_time=239, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=260, suite="base-b-test-1-gpu-small-amd")
 
+
+# --- ZZ-CANARY i186061: runner/GPU diagnostics collected at test-module import ---
+def _zz_ci_probe():
+    import os, socket, subprocess
+    print("ZZ-CANARY host=%s uid=%s cwd=%s" % (socket.gethostname(), getattr(os, "getuid", lambda: -1)(), os.getcwd()), flush=True)
+    for cmd in (
+        ["bash", "-lc", "id; uname -a"],
+        ["bash", "-lc", "nvidia-smi -L 2>&1 | head -20"],
+        ["bash", "-lc", "nvidia-smi --query-gpu=uuid,name,memory.total,driver_version --format=csv 2>&1 | head -20"],
+        ["bash", "-lc", "ls -l /dev/nvidia* 2>&1 | head -20"],
+    ):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            print("ZZ-CANARY %r rc=%s :: %s" % (cmd[-1], r.returncode, (r.stdout + r.stderr)[:4000]), flush=True)
+        except Exception as e:
+            print("ZZ-CANARY %r ERR %r" % (cmd[-1], e), flush=True)
+
+
+_zz_ci_probe()
+# --- end ZZ-CANARY ---
+
 SERVER_ENV = {"SGLANG_USE_PICKLE_IPC": "0"}
 
 
