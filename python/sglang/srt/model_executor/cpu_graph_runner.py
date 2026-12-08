@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import bisect
 import copy
-import functools
 import itertools
 import logging
 import types
@@ -388,19 +387,6 @@ def _disable_cpu_graph_custom_op_aliasing_check():
 
     with functorch_config.patch(check_custom_op_aliasing=False):
         yield
-
-
-@functools.lru_cache(maxsize=1)
-def is_skip_guard_eval_supported() -> bool:
-    """Check if torch.compiler.set_stance supports skip_guard_eval_unsafe."""
-    try:
-        if hasattr(torch, "compiler") and hasattr(torch.compiler, "set_stance"):
-            with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
-                pass
-            return True
-    except Exception:
-        pass
-    return False
 
 
 def get_capture_skip_cross_attention() -> Optional[bool]:
@@ -1344,28 +1330,20 @@ class CPUGraphRunner:
     def _init_skip_guard_eval(self) -> bool:
         if not self.enable_torch_compile:
             return False
-        if not envs.SGLANG_ENABLE_SKIP_GUARD_EVAL_UNSAFE.get():
+        if not envs.SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE.get():
             return False
-        if not is_skip_guard_eval_supported():
-            logger.warning(
-                "CPUGraphRunner: SGLANG_ENABLE_SKIP_GUARD_EVAL_UNSAFE is enabled, but "
-                "torch.compiler.set_stance(skip_guard_eval_unsafe=True) is not supported "
-                "in PyTorch %s. Dynamo guard evaluation skipping will be disabled.",
-                torch.__version__,
-            )
-            return False
-        log_info_on_rank0(
-            logger,
-            "CPUGraphRunner: Dynamo skip_guard_eval_unsafe is enabled for graph replay.",
+
+        logger.warning(
+            "CPUGraphRunner: SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE is enabled. "
+            "Dynamo guard evaluation is skipped during static CPU decode graph replay. "
+            "Ensure input shapes, dtypes, strides, and control flow match capture exactly, "
+            "or silent numerical errors / crashes may occur."
         )
         return True
 
     def _get_skip_guard_context(self):
-        if getattr(self, "skip_guard_eval_on_replay", False):
-            try:
-                return torch.compiler.set_stance(skip_guard_eval_unsafe=True)
-            except Exception:
-                return empty_context()
+        if self.skip_guard_eval_on_replay:
+            return torch.compiler.set_stance(skip_guard_eval_unsafe=True)
         return empty_context()
 
     def _get_skip_cross_attention(self, forward_batch: ForwardBatch) -> bool:
@@ -1963,9 +1941,10 @@ class CPUGraphRunner:
                     except RuntimeError as e:
                         if "skip_guard_eval_unsafe" in str(e):
                             logger.error(
-                                "Recompilation was triggered while replaying CPU graph with "
-                                "skip_guard_eval_unsafe enabled for batch_size=%s. "
-                                "Ensure all required batch sizes are captured in cuda_graph_bs / cuda_graph_config.",
+                                "Unexpected recompilation triggered while replaying static CPU decode graph "
+                                "with skip_guard_eval_unsafe enabled (batch_size=%s). This usually indicates "
+                                "an uncompiled control-flow branch or dynamo cache invalidation during replay. "
+                                "Disable SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE to diagnose.",
                                 prepared_forward_batch.batch_size,
                             )
                         raise
