@@ -1685,6 +1685,39 @@ class TestNemotronFastDiffuser(CustomTestCase):
 
 
 class TestNemotronLinearSpec(CustomTestCase):
+    def test_beam_shared_context_preserves_flashinfer_graph_variants(self):
+        """Self-speculation needs both attention modes when beam sharing is enabled."""
+        from sglang.srt.beam_search.shared_context_backend import (
+            BeamSharedContextFlashInferAttnBackend,
+        )
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.attention_registry import (
+            create_flashinfer_backend,
+        )
+        from sglang.srt.layers.attention.nemotron_linear_spec_backend import (
+            NemotronLinearSpecFlashInferBackend,
+        )
+
+        runner = SimpleNamespace(
+            use_mla_backend=False,
+            init_new_workspace=False,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["NemotronLabsDiffusionModel"]),
+            ),
+        )
+        with (
+            get_context().override_server_args(dllm_algorithm="NemotronLinearSpec"),
+            envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(True),
+            patch.object(
+                NemotronLinearSpecFlashInferBackend, "__init__", return_value=None
+            ),
+            patch.object(
+                BeamSharedContextFlashInferAttnBackend, "__init__", return_value=None
+            ),
+        ):
+            backend = create_flashinfer_backend(runner)
+            self.assertIsInstance(backend, NemotronLinearSpecFlashInferBackend)
+
     def test_verification_commits_only_matching_prefix_and_carries_correction(self):
         algorithm = NemotronLinearSpec(
             DllmConfig(
