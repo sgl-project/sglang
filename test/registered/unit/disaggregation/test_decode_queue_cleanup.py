@@ -1,4 +1,5 @@
 import unittest
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,7 @@ from sglang.srt.disaggregation.decode import (
     _PendingPublish,
 )
 from sglang.srt.disaggregation.decode_hicache_mixin import (
+    DecodePrefixMatch,
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
@@ -26,7 +28,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_disagg, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
@@ -410,6 +412,118 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertFalse(decode_req.awaiting_publish)
         self.assertEqual(queue._pending_publish, [])
         self.assertFalse(queue.has_published_destinations)
+
+    def test_new_request_reclaims_evictable_pages_before_taking_a_slot(self):
+        """A decode radix cache credits evictable pages to a full-attention
+        admission; a reclaim shortfall must reject the request before _pre_alloc."""
+        receiver = _PollingReceiver()
+        receiver.abort = MagicMock()
+        decode_req = self._decode_req(receiver)
+        decode_req.req.return_logprob = False
+        queue = self._deferring_queue([decode_req])
+        queue.request_retirer = leaving_retirer()
+        queue.kv_manager.enable_deferred_decode_kv_release = False
+        queue._match_prefix_and_lock = MagicMock(
+            return_value=DecodePrefixMatch(
+                prefix_indices=torch.empty(0, dtype=torch.int64),
+                l2_host_hit_length=0,
+                l3_storage_hit_length=0,
+                last_device_node=None,
+            )
+        )
+        queue._reclaim_prealloc_capacity = MagicMock(
+            return_value="KV eviction insufficient: needed=8, available=4"
+        )
+        with (
+            get_disagg().override(disaggregation_decode_enable_radix_cache=True),
+            patch("sglang.srt.disaggregation.decode.prepare_abort") as abort,
+        ):
+            self.assertEqual(
+                queue.move_preallocated(queue.transfer_queue.queue),
+                ([], [decode_req]),
+            )
+
+        queue._reclaim_prealloc_capacity.assert_called_once()
+        queue._pre_alloc.assert_not_called()
+        self.assertEqual(
+            abort.call_args.kwargs["status_code"], HTTPStatus.SERVICE_UNAVAILABLE
+        )
+        receiver.abort.assert_called_once()
+        self.assertTrue(receiver.clear_called)
+
+    def test_resume_reclaims_evictable_pages_before_taking_a_slot(self):
+        """A separate-pool budget credits evictable radix pages; resume must
+        free them before _pre_alloc, and keep the request queued if it cannot."""
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+        for pages_freed_by_eviction, resumes in ((1, True), (0, False)):
+            with self.subTest(pages_freed_by_eviction=pages_freed_by_eviction):
+                allocator = PagedTokenToKVPoolAllocator(
+                    size=64,
+                    page_size=16,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    kvcache=SimpleNamespace(page_size=16),
+                    need_sort=False,
+                )
+                cached = allocator.alloc(48)
+                tree_cache = MagicMock()
+                tree_cache.supports_prefix_sharing.return_value = True
+                tree_cache.full_evictable_size.return_value = 48
+                tree_cache.evict_for_alloc.side_effect = lambda _demand: allocator.free(
+                    cached[: 16 * pages_freed_by_eviction]
+                )
+                # 31 prompt + 2 written outputs = 32 tokens, two pages; 16 are free.
+                req = FakeReq(
+                    rid="r",
+                    is_retracted=True,
+                    origin_input_ids=[0] * 31,
+                    output_ids=[1, 2],
+                    kv=SimpleNamespace(req_pool_idx=3),
+                )
+                queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+                queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
+                move([req], queue.retracted_queue)
+                queue.req_to_token_pool = SimpleNamespace(available_size=lambda: 4)
+                queue.token_to_kv_pool_allocator = allocator
+                queue.tree_cache = tree_cache
+                queue.draft_kv_ring = None
+                queue.corrector_context = None
+                queue._uses_swa_reservation = MagicMock(return_value=False)
+                queue._allocatable_token_budgets = MagicMock(return_value=64)
+                queue._prealloc_required = MagicMock(return_value=(32, {}))
+                queue._pending_state_slots = MagicMock(return_value=0)
+                queue._prealloc_demand = MagicMock(
+                    side_effect=lambda _req, tokens, **_: KVDemand(full_tokens=tokens)
+                )
+                queue._pre_alloc = MagicMock(
+                    side_effect=lambda _req: self.assertGreaterEqual(
+                        allocator.available_size(), 32
+                    )
+                )
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.decode.ensure_mamba_capacity",
+                        return_value=True,
+                    ),
+                    patch("sglang.srt.disaggregation.decode.restore_kv_cache"),
+                    patch(
+                        "sglang.srt.disaggregation.decode.get_schedule",
+                        return_value=SimpleNamespace(launches_before_result=False),
+                    ),
+                ):
+                    resumed = queue.move_resumed(IndexedReqList(ListKind.WAITING))
+
+                tree_cache.evict_for_alloc.assert_called_once()
+                if resumes:
+                    self.assertEqual(resumed, [req])
+                    queue._pre_alloc.assert_called_once_with(req)
+                else:
+                    self.assertEqual(resumed, [])
+                    self.assertTrue(req.is_retracted)
+                    self.assertIn(req, list(queue.retracted_queue))
+                    queue._pre_alloc.assert_not_called()
 
     def test_deferred_publish_waits_for_a_page_move_since_its_allocation(self):
         """A page move between the allocation and the deferred publish rebinds

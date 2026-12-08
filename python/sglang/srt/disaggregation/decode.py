@@ -1969,7 +1969,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     decode_req.req.lock = None
                 break
 
-            if window_allocatable_tokens is not None:
+            # Admission includes evictable pages; allocation needs them physically
+            # free. A decode radix cache reclaims full-attention pages too.
+            if window_allocatable_tokens is not None or (
+                get_disagg().disaggregation_decode_enable_radix_cache
+                and not self.scheduler.enable_hisparse
+            ):
                 reclaim_error = self._reclaim_prealloc_capacity(
                     self._prealloc_demand(
                         decode_req.req,
@@ -1995,6 +2000,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.scheduler.output_streamer.stream_output(
                         [decode_req.req], decode_req.req.return_logprob
                     )
+                    # Tell prefill before dropping the receiver.
+                    decode_req.kv_receiver.abort()
                     decode_req.kv_receiver.clear()
                     decode_req.kv_receiver = None
                     failed_reqs.append(decode_req)
