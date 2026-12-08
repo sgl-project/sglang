@@ -952,6 +952,28 @@ class TestDSAIndexerCPBCGStore(unittest.TestCase):
         self.assertEqual(recorded[1][0], 10)
         self.assertTrue(torch.equal(recorded[1][1], explicit_loc))
 
+    def test_store_index_k_cache_handles_stub_without_cp_attr(self):
+        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+        recorded = []
+
+        class _Stub:
+            _store_index_k_cache = Indexer._store_index_k_cache
+
+            def _write_index_k_cache(
+                self, fb, pool, layer_id, key, act_quant, out_cache_loc
+            ):
+                recorded.append((key.shape[0], out_cache_loc.shape[0]))
+
+        fb = SimpleNamespace(out_cache_loc=torch.arange(12, dtype=torch.int64))
+        with patch(
+            "sglang.srt.layers.attention.dsa.dsa_indexer.get_token_to_kv_pool",
+            return_value=SimpleNamespace(),
+        ):
+            _Stub()._store_index_k_cache(fb, layer_id=0, key=torch.randn(12, 128))
+
+        self.assertEqual(recorded, [(12, 12)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2443,7 +2443,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
-            if self.dsa_enable_prefill_cp and is_cp_active(forward_batch):
+            if getattr(self, "dsa_enable_prefill_cp", False) and is_cp_active(
+                forward_batch
+            ):
                 n_store = cp_live_store_rows(forward_batch, key.shape[0], "indexer K")
                 key = key[:n_store]
                 out_cache_loc = out_cache_loc[:n_store]
