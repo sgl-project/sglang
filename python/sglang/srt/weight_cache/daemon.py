@@ -1378,8 +1378,9 @@ class WeightCacheDaemon:
             del model
             model = None
             rw_storages.clear()
-            direct_backend.finalize_direct_vmm_stage(release_owner_va=True)
+            entries = direct_backend.finalize_direct_vmm_stage(release_owner_va=True)
             new_transport = VmmFdTransport(backend=direct_backend)
+            new_transport.attach_direct_vmm_stage(entries, pinned)
         except BaseException as exc:
             ingest_error = f"direct_vmm ingest_from_stream failed: {exc}"
             if model is not None:

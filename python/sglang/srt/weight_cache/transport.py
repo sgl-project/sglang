@@ -1731,6 +1731,16 @@ class VmmFdTransport(WeightTransport):
     def is_suspended(self) -> bool:
         return self._backend is not None and not self._backend.is_mapped
 
+    def attach_direct_vmm_stage(
+        self,
+        entries: Dict[str, Dict[str, Any]],
+        pinned: PinnedVmmLayout,
+    ) -> None:
+        """Bind already-populated direct-VMM entries onto this transport."""
+        self._host = {}
+        self._entries = dict(entries)
+        self._pinned_layout = pinned
+
     def publish(
         self,
         *,
