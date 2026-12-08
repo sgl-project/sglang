@@ -2399,6 +2399,10 @@ class Envs:
     # Debug: also score each OPUS prefill chunk with the FlyDSL kernel and log the max difference
     # (of the row max) and NaN count inside the rows' windows; the top-k still takes OPUS's logits.
     SGLANG_DEBUG_FP4_INDEXER_OPUS = EnvBool(False)
+    # V4.1 interleaved aiter_sparse attention, from MIN_TOKENS rows: the query RoPE moves from
+    # the K store launch into the attention's q MXFP8 quant (q read once); bit-equal.
+    SGLANG_HIP_DSV41_Q_ROPE_QUANT = EnvBool(False)
+    SGLANG_HIP_DSV41_Q_ROPE_QUANT_MIN_TOKENS = EnvInt(4096)
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
