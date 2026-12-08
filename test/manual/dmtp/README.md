@@ -285,7 +285,7 @@ issue. These results do not establish B>2, sampling or production-load SLAs.
 
 ### Latest-main merge validation, 2026-12-08
 
-The DMTP stack was merged with upstream main `8e7ea124`. The merged source
+The DMTP stack was merged with upstream main `994642f`. The merged source
 passed **104 manual tests**, with two CUDA-only cases skipped and no failures.
 The run used the same upstream-main source tree for runtime and tests, with an
 explicit CPU-only `sgl_kernel_npu` stub matching the upstream CPU-test approach.
