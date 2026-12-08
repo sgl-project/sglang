@@ -279,11 +279,11 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
             patch.object(SchedulerBatchResultProcessor, "move_logprobs_to_cpu"),
             patch(
                 "sglang.srt.managers.scheduler_components."
-                "batch_result_processor.release_kv_cache"
+                "request_retirer.release_kv_cache"
             ),
             patch(
                 "sglang.srt.managers.scheduler_components."
-                "batch_result_processor.maybe_cache_unfinished_req"
+                "batch_result_processor.checkpoint_kv_cache"
             ),
             patch(
                 "sglang.srt.managers.scheduler_components."
@@ -340,11 +340,11 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
         with (
             patch(
                 "sglang.srt.managers.scheduler_components."
-                "batch_result_processor.release_kv_cache"
+                "request_retirer.release_kv_cache"
             ) as release_kv_cache,
             patch(
                 "sglang.srt.managers.scheduler_components."
-                "batch_result_processor.maybe_cache_unfinished_req"
+                "batch_result_processor.checkpoint_kv_cache"
             ),
             patch(
                 "sglang.srt.managers.scheduler_components."
@@ -360,7 +360,7 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
             failed.finished_reason.status_code, HTTPStatus.INTERNAL_SERVER_ERROR
         )
         release_kv_cache.assert_called_once_with(
-            failed, processor.tree_cache, is_insert=False
+            failed, processor.tree_cache, checkpoint=False
         )
 
     def test_active_middle_chunk_advances_before_new_last_request(self):

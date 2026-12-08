@@ -89,7 +89,13 @@ def _make_beam_failure():
     req_to_token_pool.req_to_token = torch.arange(12).reshape(3, 4)
     allocator = Mock()
     coordinator = BeamCoordinator(
-        model_config=None,
+        model_config=Mock(
+            hf_config=SimpleNamespace(),
+            model_path="",
+            vocab_size=0,
+            revision=None,
+            is_draft_model=False,
+        ),
         spec_algorithm=None,
         dllm_enabled=False,
         max_req_len=0,
@@ -275,7 +281,7 @@ def test_short_mm_embedding_failure_cannot_enter_unfinished_radix_or_hicache():
 
 
 def test_failed_validation_while_parked_restores_pool_without_kv_send():
-    req = Mock(owner_list=None)
+    req = Mock(owner_list=None, pp_linker_verdict_pending=False)
     req.mm_embedding_validation_count = 1
     req.mm_embedding_abort_pending = False
     req.inflight_steps = 0
@@ -534,7 +540,8 @@ def test_pp_disagg_prefill_drains_pending_abort_before_chunk_processing():
         _pp_ingest_requests=Mock(return_value=[]),
         _pp_check_capacity_digest=Mock(),
         enable_unified_cache_external_linker=False,
-        pp_group=SimpleNamespace(is_last_rank=True),
+        pp_group=SimpleNamespace(is_last_rank=True, cpu_group=None),
+        _pp_pd_early_send_enabled=lambda: False,
         process_bootstrapped_queue=Mock(),
         process_pending_chunked_abort=Mock(side_effect=lambda: order.append("abort")),
         process_prefill_chunk=Mock(side_effect=stop_after_chunk),
@@ -542,6 +549,11 @@ def test_pp_disagg_prefill_drains_pending_abort_before_chunk_processing():
 
     with (
         get_context().override_server_args(pp_size=1),
+        patch.object(
+            torch.distributed,
+            "all_gather_object",
+            side_effect=lambda votes, local, group: votes.__setitem__(0, local),
+        ),
         pytest.raises(RuntimeError, match="stop loop"),
     ):
         inspect.unwrap(SchedulerPPMixin.event_loop_pp_disagg_prefill)(scheduler)
