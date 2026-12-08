@@ -57,6 +57,7 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache,
     quantize_k_cache_separate,
+    quantize_k_cache_store,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
@@ -2074,6 +2075,36 @@ def layer_window_locs(
         return None
     sub_pool = pool.layer_router.route(layer_id).sub_pool
     return {getattr(sub_pool, "value", sub_pool): ids}
+
+
+_deferred_dsa_kv_stores: Optional[List[dict]] = None
+
+
+@contextmanager
+def defer_dsa_kv_store():
+    """Inside, the fp8_ds_mla one-launch KV store (quantize_k_cache_store) is
+    recorded instead of launched; a later kernel may take a record
+    (take_deferred_dsa_kv_store) and write it with its own launch. Records left
+    at exit are launched then, so every store lands before the block ends."""
+    global _deferred_dsa_kv_stores
+    assert _deferred_dsa_kv_stores is None, "defer_dsa_kv_store is not re-entrant"
+    pending: List[dict] = []
+    _deferred_dsa_kv_stores = pending
+    try:
+        yield pending
+    finally:
+        _deferred_dsa_kv_stores = None
+        for store in pending:
+            quantize_k_cache_store(**store)
+        pending.clear()
+
+
+def take_deferred_dsa_kv_store() -> Optional[dict]:
+    """The one deferred DSA KV store, removed from the pending list, or None."""
+    pending = _deferred_dsa_kv_stores
+    if pending is None or len(pending) != 1:
+        return None
+    return pending.pop()
 
 
 def unwrap_write_loc(loc_info):
@@ -5397,6 +5428,33 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 dcp_world_size=self._write_loc_dcp_span,
                 dcp_rank=get_parallel().attn_dcp_rank,
             )
+        elif (
+            self.dsa_kv_cache_store_fp8
+            and _is_hip
+            and cache_k_nope.dtype == torch.bfloat16
+            and (
+                cache_k_rope is None
+                or cache_k_rope.numel() == 0
+                or cache_k_rope.dtype == torch.bfloat16
+            )
+        ):
+            # quantize_k_cache_separate + the row scatter as one launch
+            world = self._write_loc_dcp_span
+            store = dict(
+                kv_buffer=dst_buffer,
+                loc=loc,
+                k_nope=cache_k_nope,
+                k_rope=cache_k_rope,
+                scale_ue8m0=self.kv_scale_ue8m0,
+                dcp_world_size=world,
+                dcp_rank=get_parallel().attn_dcp_rank if world > 1 else 0,
+            )
+            if _deferred_dsa_kv_stores is not None:
+                # a later launch (the DSA indexer front) takes it; see
+                # defer_dsa_kv_store
+                _deferred_dsa_kv_stores.append(store)
+            else:
+                quantize_k_cache_store(**store)
         elif self.dsa_kv_cache_store_fp8:
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
