@@ -15,6 +15,7 @@ from sglang.kernels.ops.speculative.dspark.markov_sample import (
     MarkovFold,
     MarkovSampleStep,
     markov_fold_step,
+    resolve_draft_params_by_slot_triton,
     use_fold,
 )
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
@@ -40,12 +41,14 @@ from sglang.srt.speculative.spec_info import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import draft_tp_context
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import is_npu, is_pin_memory_available
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 if TYPE_CHECKING:
     from sglang.srt.models.dspark import BaseDSparkMarkovHead, VocabShard
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
+
+_is_npu = is_npu()
 
 
 # Draft step logits: NaN is a bug, but -inf is legitimate (masking).
@@ -145,6 +148,66 @@ def resolve_draft_params(
     return DraftParams(temperatures, greedy_mask, step_temperatures)
 
 
+def _try_resolve_by_slot_triton(
+    table: SamplingParamsTable,
+    slots: torch.Tensor,
+    *,
+    force_greedy: torch.Tensor,
+    temperatures: torch.Tensor,
+    greedy_mask: torch.Tensor,
+    step_temperatures: Optional[torch.Tensor] = None,
+) -> bool:
+    values = table.values
+    if (
+        _is_npu
+        or not values.is_cuda
+        or values.dtype != torch.int32
+        or values.ndim != 2
+        or values.stride(1) != 1
+    ):
+        return False
+    dev = values.device
+    shape = slots.shape
+    if (
+        slots.device != dev
+        or slots.ndim != 1
+        or slots.dtype not in (torch.int32, torch.int64)
+        or not slots.is_contiguous()
+        or force_greedy.device != dev
+        or force_greedy.dtype != torch.bool
+        or force_greedy.numel() != 1
+        or temperatures.device != dev
+        or temperatures.dtype != torch.float32
+        or temperatures.shape != shape
+        or not temperatures.is_contiguous()
+        or greedy_mask.device != dev
+        or greedy_mask.dtype != torch.bool
+        or greedy_mask.shape != shape
+        or not greedy_mask.is_contiguous()
+        or (
+            step_temperatures is not None
+            and (
+                step_temperatures.device != dev
+                or step_temperatures.dtype != torch.float32
+                or step_temperatures.shape != shape
+                or not step_temperatures.is_contiguous()
+            )
+        )
+    ):
+        return False
+    resolve_draft_params_by_slot_triton(
+        values,
+        slots,
+        force_greedy=force_greedy,
+        temperatures=temperatures,
+        greedy_mask=greedy_mask,
+        step_temperatures=step_temperatures,
+        temp_row=table.TEMPERATURE,
+        topk_row=table.TOP_K,
+    )
+    return True
+
+
 def resolve_greedy_rows_by_slot(
     table: SamplingParamsTable,
     slots: torch.Tensor,
@@ -158,6 +221,14 @@ def resolve_greedy_rows_by_slot(
     row greedy at temperature 1. It is set for an all-greedy info: a greedy
     stand-in's rows are not in the table, and nothing reads a greedy row's
     temperature."""
+    if _try_resolve_by_slot_triton(
+        table,
+        slots,
+        force_greedy=force_greedy,
+        temperatures=temperatures,
+        greedy_mask=greedy_mask,
+    ):
+        return
     torch.clamp(table.temperatures(slots), min=1e-5, out=temperatures)
     temperatures.masked_fill_(force_greedy, 1.0)
     torch.le(table.top_ks(slots), 1, out=greedy_mask)
@@ -175,6 +246,15 @@ def resolve_draft_params_by_slot(
     temperatures, greedy_mask, step_temperatures = (
         buf[: slots.shape[0]] for buf in out
     )
+    if _try_resolve_by_slot_triton(
+        table,
+        slots,
+        force_greedy=force_greedy,
+        temperatures=temperatures,
+        greedy_mask=greedy_mask,
+        step_temperatures=step_temperatures,
+    ):
+        return
     resolve_greedy_rows_by_slot(
         table,
         slots,
