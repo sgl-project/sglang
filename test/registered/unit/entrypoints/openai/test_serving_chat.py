@@ -2851,14 +2851,30 @@ class ServingChatTestCase(CustomTestCase):
         req = ChatCompletionRequest(
             model="ling",
             messages=[{"role": "user", "content": "test"}],
-            tools=[{"type": "function", "function": {"name": "get_date"}}],
+            tools=[
+                {"type": "function", "function": {"name": "get_date"}},
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                        },
+                    },
+                },
+            ],
             stream=True,
         )
-        call = "<tool_call>get_date</tool_call>"
+        zero_arg_call = "<tool_call>get_date</tool_call>"
+        arg_call = (
+            "<tool_call>get_weather\n"
+            "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
+        )
 
         async def read_stream(chunks):
             parsers, has_calls = {}, {}
-            order, arguments = [], {}
+            order, arguments, completed_before_content = [], {}, set()
             for i, chunk in enumerate(chunks):
                 async for line in self.chat._process_tool_call_stream(
                     index=0,
@@ -2874,9 +2890,15 @@ class ServingChatTestCase(CustomTestCase):
                         "delta"
                     ]
                     if delta.get("content"):
+                        # Every prior call must have complete JSON arguments
+                        # before any subsequent content delta arrives.
+                        for raw in arguments.values():
+                            json.loads(raw)
+                        completed_before_content.update(arguments)
                         order.extend(delta["content"])
                     for item in delta.get("tool_calls") or []:
                         index, fn = item["index"], item["function"]
+                        self.assertNotIn(index, completed_before_content)
                         if fn.get("name"):
                             order.append((index, fn["name"]))
                         arguments[index] = arguments.get(index, "") + fn["arguments"]
@@ -2884,12 +2906,12 @@ class ServingChatTestCase(CustomTestCase):
 
         cases = [
             (
-                f"A \n{call}B{call}尾文 <tool_",
-                ["A", (0, "get_date"), "B", (1, "get_date"), *"尾文 <tool_"],
-                {0: "{}", 1: "{}"},
+                f"A \n{arg_call}B{zero_arg_call}尾文 <tool_",
+                ["A", (0, "get_weather"), "B", (1, "get_date"), *"尾文 <tool_"],
+                {0: '{"city": "Paris"}', 1: "{}"},
             ),
             (
-                f"{call}Done.\n",
+                f"{zero_arg_call}Done.\n",
                 [(0, "get_date"), *"Done.\n"],
                 {0: "{}"},
             ),

@@ -4251,6 +4251,20 @@ class TestLing3Detector(unittest.TestCase):
             (["hello <tool_"], "hello <tool_", []),
             (["hello ", "<tool_"], "hello <tool_", []),
             (["hello!\n<tool_call>get_da"], "hello!", []),
+            (
+                [
+                    "hello!\n<tool_call>get_weather\n<arg_key>city</arg_key><arg_value>SF"
+                ],
+                "hello!",
+                ["get_weather"],
+            ),
+            (
+                list(
+                    "hello!\n<tool_call>get_weather\n<arg_key>city</arg_key><arg_value>SF"
+                ),
+                "hello!",
+                ["get_weather"],
+            ),
             (["hello!\n", call], "hello!", ["get_date"]),
             (["ok\u3000", call, "\u00a0"], "ok", ["get_date"]),
             ([call + "\n"], "", ["get_date"]),
@@ -4258,6 +4272,9 @@ class TestLing3Detector(unittest.TestCase):
             (list(call + "Done.\n"), "Done.\n", ["get_date"]),
             ([call, "\nDone.\n"], "\nDone.\n", ["get_date"]),
             ([call + " <tool_"], " <tool_", ["get_date"]),
+            ([call + "Done.<"], "Done.<", ["get_date"]),
+            (["A ", "B<"], "A B<", []),
+            (["A ", "B <", "tool_call>get_date</tool_call>"], "A B", ["get_date"]),
             (["a\n", call + call, "b"], "ab", ["get_date", "get_date"]),
             (["a\n", call, "\nb"], "a\nb", ["get_date"]),
             (["a", "\n", "b", "\n"], "a\nb\n", []),
@@ -4275,6 +4292,34 @@ class TestLing3Detector(unittest.TestCase):
                     expected_names,
                 )
                 self.assertEqual(parser.parse_stream_end(), ("", []))
+
+    def test_streaming_flushes_confirmed_prefix_before_partial_opener(self):
+        # Without parse_stream_end() (e.g. graceful abort), prose before a
+        # trailing partial opener must already be flushed.
+        for chunks, expected_before_end, expected_after_end in [
+            (["A ", "B<"], "A B", "A B<"),
+            (["A ", "B", "<"], "A B", "A B<"),
+            (["A ", "B <"], "A B", "A B <"),
+            (["A ", "<tool_"], "A", "A <tool_"),
+            (["hello!\n<tool_"], "hello!", "hello!\n<tool_"),
+        ]:
+            with self.subTest(chunks=chunks):
+                parser = FunctionCallParser(self.tools, "ling3")
+                emitted = "".join(
+                    parser.parse_stream_chunk(chunk)[0] for chunk in chunks
+                )
+                self.assertEqual(emitted, expected_before_end)
+                end_text, end_calls = parser.parse_stream_end()
+                self.assertEqual(end_calls, [])
+                self.assertEqual(emitted + end_text, expected_after_end)
+
+        # Unresolved whitespace before a partial opener still resolves as
+        # inter-word prose if the next chunk breaks the opener match.
+        parser = FunctionCallParser(self.tools, "ling3")
+        emitted = "".join(
+            parser.parse_stream_chunk(chunk)[0] for chunk in ["A ", "B <", "x"]
+        )
+        self.assertEqual(emitted, "A B <x")
 
     def test_detect_and_parse_newline_and_compact_tool_call(self):
         cases = {

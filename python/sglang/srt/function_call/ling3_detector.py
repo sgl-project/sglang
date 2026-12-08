@@ -53,15 +53,22 @@ class Ling3Detector(Glm4MoeDetector):
             result.normal_text = pre_text + result.normal_text
             return result
 
-        result = super().parse_streaming_increment("", tools)
+        partial_len = self._ends_with_partial_token(self._buffer, self.bot_token)
+        if partial_len:
+            confirmed = self._buffer[:-partial_len]
+            self._buffer = self._buffer[-partial_len:]
+        else:
+            confirmed = self._buffer
+            self._buffer = ""
+
         # Hold trailing whitespace until we know whether normal text or a
         # tool call follows.
-        text = self._pending_whitespace + result.normal_text
-        result.normal_text = text.rstrip()
-        self._pending_whitespace = text[len(result.normal_text) :]
-        if result.normal_text:
+        text = self._pending_whitespace + confirmed.replace(self.eot_token, "")
+        normal_text = text.rstrip()
+        self._pending_whitespace = text[len(normal_text) :]
+        if normal_text:
             self._after_tool_call = False
-        return result
+        return StreamingParseResult(normal_text=normal_text)
 
     def finish(self, tools: list[Tool]) -> StreamingParseResult:
         # A partial opening tag is ordinary text at EOF. A full opening tag
