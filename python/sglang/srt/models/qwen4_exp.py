@@ -1405,43 +1405,76 @@ class Qwen4ExpPLELayer(nn.Module):
                 short_conv.view_layer_id
             )
             if intermediate_cache is not None:
-                if self.short_conv_state_len:
-                    intermediate_state = (
-                        conv_input.unfold(2, self.short_conv_state_len, 1)[
-                            :, :, 1 : batch.tokens_per_seq + 1
-                        ]
-                        .permute(0, 2, 1, 3)
-                        .contiguous()
+                if _is_npu and self.short_conv_state_len and batch.tokens_per_seq > 0:
+                    # Avoid 4D unfold().permute().contiguous() + zeros_like() on
+                    # Ascend (~2 ms at B=32, W=4); stack contiguous narrow slices
+                    # and scatter with index_copy_ (~0.5 ms).
+                    intermediate_state = torch.stack(
+                        [
+                            conv_input[
+                                :, :, w + 1 : w + 1 + self.short_conv_state_len
+                            ]
+                            for w in range(batch.tokens_per_seq)
+                        ],
+                        dim=1,
+                    ).to(dtype=intermediate_cache.dtype)
+                    valid_steps = batch.valid_tokens.reshape(
+                        batch.lengths.shape[0], batch.tokens_per_seq, 1, 1
                     )
-                else:
-                    intermediate_state = x.new_empty(
-                        (
-                            batch.lengths.shape[0],
-                            batch.tokens_per_seq,
-                            self.conv_channels,
+                    intermediate_state = torch.where(
+                        valid_steps,
+                        intermediate_state,
+                        intermediate_state.new_zeros(()),
+                    )
+                    dst_indices_raw = batch.intermediate_state_indices
+                    if dst_indices_raw is None:
+                        intermediate_cache[
+                            : batch.lengths.shape[0], : batch.tokens_per_seq
+                        ].copy_(intermediate_state)
+                    else:
+                        intermediate_cache[:, : batch.tokens_per_seq].index_copy_(
                             0,
+                            dst_indices_raw.to(dtype=torch.long),
+                            intermediate_state,
                         )
-                    )
-                valid_steps = batch.valid_tokens.reshape(
-                    batch.lengths.shape[0], batch.tokens_per_seq, 1, 1
-                )
-                intermediate_state = torch.where(
-                    valid_steps,
-                    intermediate_state,
-                    torch.zeros_like(intermediate_state),
-                )
-                intermediate_state = intermediate_state.to(
-                    dtype=intermediate_cache.dtype
-                )
-                dst_indices_raw = batch.intermediate_state_indices
-                if dst_indices_raw is None:
-                    intermediate_cache[
-                        : batch.lengths.shape[0], : batch.tokens_per_seq
-                    ].copy_(intermediate_state)
                 else:
-                    intermediate_cache[
-                        dst_indices_raw.to(dtype=torch.long), : batch.tokens_per_seq
-                    ] = intermediate_state
+                    if self.short_conv_state_len:
+                        intermediate_state = (
+                            conv_input.unfold(2, self.short_conv_state_len, 1)[
+                                :, :, 1 : batch.tokens_per_seq + 1
+                            ]
+                            .permute(0, 2, 1, 3)
+                            .contiguous()
+                        )
+                    else:
+                        intermediate_state = x.new_empty(
+                            (
+                                batch.lengths.shape[0],
+                                batch.tokens_per_seq,
+                                self.conv_channels,
+                                0,
+                            )
+                        )
+                    valid_steps = batch.valid_tokens.reshape(
+                        batch.lengths.shape[0], batch.tokens_per_seq, 1, 1
+                    )
+                    intermediate_state = torch.where(
+                        valid_steps,
+                        intermediate_state,
+                        torch.zeros_like(intermediate_state),
+                    )
+                    intermediate_state = intermediate_state.to(
+                        dtype=intermediate_cache.dtype
+                    )
+                    dst_indices_raw = batch.intermediate_state_indices
+                    if dst_indices_raw is None:
+                        intermediate_cache[
+                            : batch.lengths.shape[0], : batch.tokens_per_seq
+                        ].copy_(intermediate_state)
+                    else:
+                        intermediate_cache[
+                            dst_indices_raw.to(dtype=torch.long), : batch.tokens_per_seq
+                        ] = intermediate_state
         else:
             state_cols = torch.arange(
                 self.short_conv_state_len, device=x.device, dtype=torch.long
@@ -2160,7 +2193,15 @@ class Qwen4ExpAttentionDecoderLayer(
         backend = get_attn_backend()
         sparse_backend = resolve_qsa_sparse_backend(backend)
         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
+        is_dense_fia_fn = getattr(sparse_backend, "is_npu_dense_fia_active", None)
+        is_dense_fia = is_dense_fia_fn is not None and is_dense_fia_fn(forward_batch)
         if should_reuse is not None and should_reuse(forward_batch):
+            if is_dense_fia:
+                return torch.empty(
+                    (hidden_states.shape[0], 0),
+                    dtype=torch.int32,
+                    device=hidden_states.device,
+                )
             # MTP decode steps reuse the draft-extend's target-aligned
             # selection; the indexer never runs inside the decode graph.
             return sparse_backend.lookup_mtp_sparse_indices(
@@ -2170,6 +2211,12 @@ class Qwen4ExpAttentionDecoderLayer(
             backend, self.layer_id, forward_batch
         )
         indexer_kwargs = {}
+        should_capture = getattr(
+            sparse_backend, "should_capture_mtp_sparse_indices", None
+        )
+        need_capture = should_capture is not None and should_capture(forward_batch)
+        if is_dense_fia and not need_capture and not _shards_rows_over_cp(forward_batch):
+            indexer_kwargs["skip_scoring"] = True
         if _shards_rows_over_cp(forward_batch):
             # Prefill CP: this rank's rows select against the index keys of the
             # whole sequence, gathered in token order with the RoPE positions
@@ -2186,10 +2233,7 @@ class Qwen4ExpAttentionDecoderLayer(
             indexer_metadata,
             **indexer_kwargs,
         )
-        should_capture = getattr(
-            sparse_backend, "should_capture_mtp_sparse_indices", None
-        )
-        if should_capture is not None and should_capture(forward_batch):
+        if need_capture:
             sparse_backend.capture_mtp_sparse_indices(
                 topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
             )
@@ -2203,6 +2247,7 @@ class Qwen4ExpAttentionDecoderLayer(
     ) -> torch.Tensor:
         overlap_indexer = (
             self.is_qsa
+            and not _is_npu
             and self.alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
@@ -2249,7 +2294,7 @@ class Qwen4ExpAttentionDecoderLayer(
 
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if gate is not None:
-            if attn_output.is_cuda:
+            if attn_output.is_cuda and not _is_npu:
                 # The strided 3D gate view feeds the kernel directly, so the
                 # gate reshape copy disappears along with the sigmoid + mul.
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)

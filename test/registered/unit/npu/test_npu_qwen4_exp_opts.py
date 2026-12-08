@@ -16,6 +16,7 @@ def _clear_hyperconnection_caches(hc_mod):
     hc_mod._npu_norm_supports_general_shapes.cache_clear()
     hc_mod._npu_hc_mix_supports_general_shapes.cache_clear()
     hc_mod._npu_hc_combine_supports_general_shapes.cache_clear()
+    hc_mod._npu_hc_fused_down_supported.cache_clear()
 
 
 class TestNPUQwen4ExpOpts(CustomTestCase):
@@ -320,6 +321,283 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
 
         self.assertEqual(act.dtype, ref.dtype)
         torch.testing.assert_close(act.view(torch.uint8), ref.view(torch.uint8))
+
+    def test_gated_residual_npu_fused_down_and_precomputed_gates(self):
+        from sglang.srt.layers import hyperconnection as hc_mod
+
+        cfg = hc_mod.HyperConnectionConfig(
+            hc_count=4,
+            hidden_size=64,
+            params_dtype=torch.bfloat16,
+            hc_lowrank=16,
+            rms_norm_eps=1e-6,
+            hc_per_branch_norm=True,
+        )
+        with patch.object(hc_mod, "_is_npu", True):
+            gr = hc_mod.GatedResidual(cfg).to(torch.bfloat16)
+        next_norm = hc_mod.GroupedGemmaRMSNorm(
+            hidden_size=256, eps=1e-6, group_size=64
+        ).to(torch.bfloat16)
+
+        # M=8 triggers fused down+bw weight path; M=4 uses unfused hc_mix.
+        hyper_8 = torch.randn((8, 256), dtype=torch.bfloat16)
+        block_8 = torch.randn((8, 64), dtype=torch.bfloat16)
+        hyper_4 = torch.randn((4, 256), dtype=torch.bfloat16)
+        fake_gates = torch.randn((8, 4), dtype=torch.float32)
+
+        calls = []
+
+        def fake_hc_mix(x, down, up, hc, hs, *, return_extra_rows=0):
+            calls.append(("mix", x.shape[0], down.shape[0], return_extra_rows))
+            out = torch.zeros((x.shape[0], hs), dtype=x.dtype)
+            if return_extra_rows > 0:
+                return out, fake_gates
+            return out
+
+        def fake_hc_combine(
+            block,
+            residual,
+            normed,
+            weight,
+            hc,
+            hs,
+            *,
+            norm_weight=None,
+            norm_eps=1e-6,
+            precomputed_gates=None,
+        ):
+            calls.append(
+                ("combine", norm_weight is not None, precomputed_gates is not None)
+            )
+            if norm_weight is not None:
+                return residual.clone(), residual.clone()
+            return residual.clone()
+
+        fake_hc_mix.SUPPORTS_GENERAL_SHAPES = True
+        fake_hc_combine.SUPPORTS_GENERAL_SHAPES = True
+        mod_hc = types.ModuleType("sgl_kernel_npu.operators.hyper_conn")
+        mod_hc.hc_mix = fake_hc_mix
+        mod_hc.hc_combine = fake_hc_combine
+
+        try:
+            _clear_hyperconnection_caches(hc_mod)
+            with (
+                patch.object(hc_mod, "_is_npu", True),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=False,
+                ),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "sgl_kernel_npu.operators.hyper_conn": mod_hc,
+                        "sgl_kernel_npu.operators.norm": None,
+                    },
+                ),
+                torch.inference_mode(),
+            ):
+                # 16 (lowrank) + 4 (hc_count) = 20 -> padded to 32 (multiple of 16)
+                fused_w = gr._get_npu_fused_down_weight()
+                self.assertIsNotNone(fused_w)
+                self.assertEqual(tuple(fused_w.shape), (32, 256))
+                torch.testing.assert_close(
+                    fused_w[:16], gr.input_mix_weight_down.weight
+                )
+                torch.testing.assert_close(
+                    fused_w[16:20], gr.block_inject_weight.weight
+                )
+                self.assertEqual(fused_w[20:].abs().max().item(), 0.0)
+                # Cached by (down.data_ptr(), bw.data_ptr())
+                self.assertIs(gr._get_npu_fused_down_weight(), fused_w)
+
+                _, res_8 = gr.mix(hyper_8)
+                self.assertIs(res_8[2], fake_gates)
+                gr.combine(block_8, res_8)
+                gr.combine_and_normalize(block_8, res_8, next_norm)
+
+                _, res_4 = gr.mix(hyper_4)
+                self.assertIsNone(res_4[2])
+
+            self.assertEqual(
+                calls,
+                [
+                    ("mix", 8, 32, 4),
+                    ("combine", False, True),
+                    ("combine", True, True),
+                    ("mix", 4, 16, 0),
+                ],
+            )
+        finally:
+            _clear_hyperconnection_caches(hc_mod)
+
+    def test_fused_qwen4_short_conv_state_npu_fast_path_and_slot0_immutable(self):
+        if not (hasattr(torch, "npu") and torch.npu.is_available()):
+            self.skipTest("Requires Ascend NPU")
+        from sglang.kernels.ops.mamba.qwen4_short_conv import (
+            fused_qwen4_short_conv_state,
+        )
+
+        dev = torch.device("npu")
+        state_init = torch.randn((8, 16, 9), dtype=torch.bfloat16, device=dev)
+        slot0_before = state_init[0].clone()
+        state_indices = torch.tensor([0, 3, 5, 0], dtype=torch.int64, device=dev)
+        x = torch.randn((4, 16), dtype=torch.bfloat16, device=dev)
+
+        state = state_init.clone()
+        conv_input = fused_qwen4_short_conv_state(state, state_indices, x)
+
+        expected_old = state_init.index_select(0, state_indices)
+        expected_conv = torch.cat([expected_old, x.unsqueeze(-1)], dim=-1)
+        torch.testing.assert_close(conv_input, expected_conv, atol=0.0, rtol=0.0)
+        # Slot 0 must remain untouched
+        torch.testing.assert_close(state[0], slot0_before, atol=0.0, rtol=0.0)
+        # Non-zero slots shift left by 1 and append x
+        torch.testing.assert_close(state[3], expected_conv[1, :, 1:], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(state[5], expected_conv[2, :, 1:], atol=0.0, rtol=0.0)
+
+    def test_qwen2_moe_npu_fused_gate_sigmoid_mul_add_dispatch_and_fallback(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.models import qwen2_moe
+
+        class _DummyBlock(qwen2_moe.Qwen2MoeSparseMoeBlock):
+            def __init__(self, with_bias=False):
+                torch.nn.Module.__init__(self)
+                self._use_mega_moe = False
+                self.moe_a2a_backend = SimpleNamespace(
+                    is_deepep=lambda: False,
+                    is_ascend_ops=lambda: False,
+                    is_deepep_v2=lambda: False,
+                    is_mori=lambda: False,
+                    is_ascend_fuseep=lambda: False,
+                )
+                self.shared_expert = lambda h: h * 0.5
+                self.shared_expert_gate = torch.nn.Linear(
+                    8, 1, bias=with_bias, dtype=torch.bfloat16
+                )
+                self.alt_stream = None
+                self.reduce_results = False
+
+            def _forward_shared_experts(self, hidden_states, apply_gate=True):
+                out = self.shared_expert(hidden_states)
+                if apply_gate:
+                    out = torch.sigmoid(self.shared_expert_gate(hidden_states)) * out
+                return out
+
+            def _forward_router_experts(self, hidden_states, defer_finalize=False):
+                return hidden_states.clone()
+
+        hidden = torch.randn((4, 8), dtype=torch.bfloat16)
+        block = _DummyBlock(with_bias=False)
+        calls = []
+
+        def fake_npu_fused(h, gate_w, shared_out, out):
+            calls.append((tuple(h.shape), tuple(gate_w.shape)))
+            g = torch.sigmoid(torch.matmul(h.float(), gate_w.float())).unsqueeze(-1)
+            out.add_((shared_out.float() * g).to(out.dtype))
+
+        with (
+            patch.object(qwen2_moe, "_is_npu", True),
+            patch.object(
+                qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", fake_npu_fused
+            ),
+            patch.object(
+                qwen2_moe, "use_intel_amx_backend", return_value=False
+            ),
+        ):
+            out_fused = block.forward(hidden.clone())
+        self.assertEqual(calls, [((4, 8), (8,))])
+
+        with (
+            patch.object(qwen2_moe, "_is_npu", True),
+            patch.object(qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", None),
+            patch.object(
+                qwen2_moe, "use_intel_amx_backend", return_value=False
+            ),
+        ):
+            out_fallback = block.forward(hidden.clone())
+        torch.testing.assert_close(out_fused, out_fallback, atol=2e-2, rtol=2e-2)
+
+    def test_qwen4_exp_qsa_dense_fia_skip_scoring_and_reuse(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.attention.qsa import glue as qsa_glue
+        from sglang.srt.models import qwen4_exp
+
+        indexer_calls = []
+        captured = []
+
+        class _FakeIndexer:
+            def __call__(self, hidden_states, positions, forward_batch, meta, **kw):
+                indexer_calls.append(dict(kw))
+                return torch.zeros((hidden_states.shape[0], 4), dtype=torch.int32)
+
+        layer = object.__new__(qwen4_exp.Qwen4ExpAttentionDecoderLayer)
+        layer.layer_id = 0
+        layer.indexer = _FakeIndexer()
+
+        hidden = torch.zeros((6, 16), dtype=torch.bfloat16)
+        pos = torch.arange(6, dtype=torch.int64)
+        fb = SimpleNamespace(forward_mode=SimpleNamespace())
+
+        # Case 1: dense FIA active + not capturing -> skip_scoring=True
+        sparse_dense = SimpleNamespace(
+            should_reuse_mtp_sparse_indices=lambda _fb: False,
+            is_npu_dense_fia_active=lambda _fb: True,
+            should_capture_mtp_sparse_indices=lambda _fb: False,
+        )
+        with (
+            patch.object(qwen4_exp, "get_attn_backend", return_value=sparse_dense),
+            patch.object(
+                qsa_glue, "resolve_qsa_sparse_backend", return_value=sparse_dense
+            ),
+            patch.object(
+                qsa_glue, "get_qsa_indexer_metadata", return_value=SimpleNamespace()
+            ),
+            patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=False),
+        ):
+            layer._compute_qsa_topk_indices_eager(hidden, pos, fb)
+        self.assertEqual(indexer_calls, [{"skip_scoring": True}])
+
+        # Case 2: dense FIA active + capturing MTP -> must NOT skip scoring
+        indexer_calls.clear()
+        sparse_cap = SimpleNamespace(
+            should_reuse_mtp_sparse_indices=lambda _fb: False,
+            is_npu_dense_fia_active=lambda _fb: True,
+            should_capture_mtp_sparse_indices=lambda _fb: True,
+            capture_mtp_sparse_indices=lambda *a, **kw: captured.append(a[2]),
+        )
+        with (
+            patch.object(qwen4_exp, "get_attn_backend", return_value=sparse_cap),
+            patch.object(
+                qsa_glue, "resolve_qsa_sparse_backend", return_value=sparse_cap
+            ),
+            patch.object(
+                qsa_glue, "get_qsa_indexer_metadata", return_value=SimpleNamespace()
+            ),
+            patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=False),
+        ):
+            layer._compute_qsa_topk_indices_eager(hidden, pos, fb)
+        self.assertEqual(indexer_calls, [{}])
+        self.assertEqual(captured, [0])
+
+        # Case 3: dense FIA active + reuse MTP -> returns empty (N, 0) without lookup
+        sparse_reuse = SimpleNamespace(
+            should_reuse_mtp_sparse_indices=lambda _fb: True,
+            is_npu_dense_fia_active=lambda _fb: True,
+            lookup_mtp_sparse_indices=lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("lookup must not be called in dense FIA reuse")
+            ),
+        )
+        with (
+            patch.object(qwen4_exp, "get_attn_backend", return_value=sparse_reuse),
+            patch.object(
+                qsa_glue, "resolve_qsa_sparse_backend", return_value=sparse_reuse
+            ),
+        ):
+            res = layer._compute_qsa_topk_indices_eager(hidden, pos, fb)
+        self.assertEqual(tuple(res.shape), (6, 0))
+        self.assertEqual(res.dtype, torch.int32)
 
 
 if __name__ == "__main__":

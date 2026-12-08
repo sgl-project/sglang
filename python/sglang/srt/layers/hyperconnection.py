@@ -62,6 +62,23 @@ def _npu_hc_combine_supports_general_shapes() -> bool:
 
 
 @lru_cache(None)
+def _npu_hc_fused_down_supported() -> bool:
+    if not _is_npu:
+        return False
+    try:
+        from sgl_kernel_npu.operators.hyper_conn import hc_combine, hc_mix
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        return (
+            not is_npu_arch35()
+            and "return_extra_rows" in inspect.signature(hc_mix).parameters
+            and "precomputed_gates" in inspect.signature(hc_combine).parameters
+        )
+    except Exception:
+        return False
+
+
+@lru_cache(None)
 def _hc_gate_stream(device: int) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
 
@@ -239,6 +256,7 @@ class GatedResidual(nn.Module):
         self._fused_hc_weight_key = None
 
         self._gate_stream = None
+        self._npu_fused_down_cache = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
                 self.hidden_size * self.hc_count,
@@ -369,6 +387,39 @@ class GatedResidual(nn.Module):
         # The fused combine never reads the normed slot.
         return mixed_input, (hyper_input, hyper_input, inject_logits)
 
+    def _get_npu_fused_down_weight(self) -> Optional[torch.Tensor]:
+        if (
+            not _npu_hc_fused_down_supported()
+            or not hasattr(self, "input_mix_weight_down")
+            or not hasattr(self, "block_inject_weight")
+        ):
+            return None
+        down = self.input_mix_weight_down.weight
+        bw = self.block_inject_weight.weight
+        if (
+            down.dtype != torch.bfloat16
+            or bw.dtype != torch.bfloat16
+            or not down.is_contiguous()
+            or not bw.is_contiguous()
+            or down.ndim != 2
+            or bw.ndim != 2
+            or down.shape[1] != bw.shape[1]
+            or bw.shape[0] != self.hc_count
+        ):
+            return None
+        key = (down.data_ptr(), bw.data_ptr())
+        cached = self._npu_fused_down_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        total_rows = down.shape[0] + bw.shape[0]
+        pad = (16 - (total_rows % 16)) % 16
+        parts = [down, bw]
+        if pad > 0:
+            parts.append(down.new_zeros((pad, down.shape[1])))
+        fused = torch.cat(parts, dim=0).contiguous()
+        self._npu_fused_down_cache = (key, fused)
+        return fused
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -403,6 +454,7 @@ class GatedResidual(nn.Module):
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
         mixed_input = None
+        partials = None
         if (
             _is_npu
             and self.hc_count >= 1
@@ -428,13 +480,29 @@ class GatedResidual(nn.Module):
             except ImportError:
                 hc_mix = None
             if hc_mix is not None:
-                mixed_input = hc_mix(
-                    hyper_input_normed,
-                    self.input_mix_weight_down.weight,
-                    self.input_mix_weight_up.weight,
-                    self.hc_count,
-                    self.hidden_size,
-                ).to(self.params_dtype)
+                fused_down = (
+                    self._get_npu_fused_down_weight()
+                    if hyper_input_normed.shape[0] >= 8
+                    else None
+                )
+                if fused_down is not None:
+                    mixed_input, partials = hc_mix(
+                        hyper_input_normed,
+                        fused_down,
+                        self.input_mix_weight_up.weight,
+                        self.hc_count,
+                        self.hidden_size,
+                        return_extra_rows=self.hc_count,
+                    )
+                    mixed_input = mixed_input.to(self.params_dtype)
+                else:
+                    mixed_input = hc_mix(
+                        hyper_input_normed,
+                        self.input_mix_weight_down.weight,
+                        self.input_mix_weight_up.weight,
+                        self.hc_count,
+                        self.hidden_size,
+                    ).to(self.params_dtype)
         if mixed_input is not None:
             pass
         elif (
@@ -494,10 +562,10 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
-        partials = None
         stream = self._gate_stream
         if (
-            stream is not None
+            not _is_npu
+            and stream is not None
             and hyper_input.shape[0] == 1
             and hyper_input.dtype == torch.bfloat16
             and not torch.compiler.is_compiling()
@@ -536,7 +604,8 @@ class GatedResidual(nn.Module):
             )
             return out, (sumsq if next_norm is not None else None)
         if (
-            partials is not None
+            not _is_npu
+            and partials is not None
             and next_norm is not None
             and next_norm.group_size == self.hidden_size
             and next_norm.weight.dtype == torch.bfloat16
@@ -586,6 +655,12 @@ class GatedResidual(nn.Module):
         ):
             from sgl_kernel_npu.operators.hyper_conn import hc_combine
 
+            combine_kwargs = dict(
+                norm_weight=next_norm.weight,
+                norm_eps=next_norm.variance_epsilon,
+            )
+            if partials is not None and _npu_hc_fused_down_supported():
+                combine_kwargs["precomputed_gates"] = partials
             return hc_combine(
                 block_output,
                 hyper_input,
@@ -593,8 +668,7 @@ class GatedResidual(nn.Module):
                 self.block_inject_weight.weight,
                 self.hc_count,
                 self.hidden_size,
-                norm_weight=next_norm.weight,
-                norm_eps=next_norm.variance_epsilon,
+                **combine_kwargs,
             )
         return self.combine(block_output, residuals), None
 
@@ -610,7 +684,7 @@ class GatedResidual(nn.Module):
             return hc_apply_inject(
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )[0]
-        if partials is not None:
+        if not _is_npu and partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,
             )
@@ -649,6 +723,9 @@ class GatedResidual(nn.Module):
             except ImportError:
                 hc_combine = None
             if hc_combine is not None:
+                combine_kwargs = {}
+                if partials is not None and _npu_hc_fused_down_supported():
+                    combine_kwargs["precomputed_gates"] = partials
                 return hc_combine(
                     block_output,
                     hyper_input,
@@ -656,6 +733,7 @@ class GatedResidual(nn.Module):
                     self.block_inject_weight.weight,
                     self.hc_count,
                     self.hidden_size,
+                    **combine_kwargs,
                 ).to(self.params_dtype)
 
         if (
