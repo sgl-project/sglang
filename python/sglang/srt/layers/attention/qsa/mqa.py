@@ -868,15 +868,19 @@ _DECODE_UNIFORM_BLOCK_N = 64
 _SM100_103_CAPABILITIES = ((10, 0), (10, 3))
 
 
-def _uniform_decode_tiles_per_program(num_requests: int, columns: int) -> int:
-    programs = num_requests * triton.cdiv(columns, _DECODE_UNIFORM_BLOCK_N)
-    if programs < 16384:
+def _uniform_decode_grid_n(
+    num_requests: int, columns: int, device: torch.device
+) -> int:
+    num_tiles = triton.cdiv(columns, _DECODE_UNIFORM_BLOCK_N)
+    if num_tiles <= 1:
         return 1
-    if programs < 32768:
-        return 2
-    if programs < 131072:
-        return 4
-    return 8
+    num_sms = (
+        torch.cuda.get_device_properties(device).multi_processor_count
+        if device.type == "cuda"
+        else 128
+    )
+    max_n_programs = max(1, triton.cdiv(num_sms * 4, max(num_requests, 1)))
+    return min(num_tiles, max_n_programs)
 
 
 @triton.jit
@@ -903,18 +907,18 @@ def _qsa_mqa_paged_uniform_kernel(
     DECODE_QUERY_LEN: tl.constexpr,
     N_DOT: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    TILES_PER_PROG: tl.constexpr,
     MIN_SCORED_LEN: tl.constexpr,
     STAGES: tl.constexpr,
 ) -> None:
     """Share compressed K-cache loads across all verify rows of each request.
 
-    Each CTA handles one request (``DECODE_QUERY_LEN`` consecutive rows) over
-    ``TILES_PER_PROG * BLOCK_N`` compressed key positions, reading each K page
-    once instead of ``DECODE_QUERY_LEN`` times.
+    Each CTA handles one request (``DECODE_QUERY_LEN`` consecutive rows) and
+    strides across visible ``BLOCK_N`` compressed key tiles with step
+    ``tl.num_programs(1)``, bounding launch grids even for long-context tables.
     """
     request = tl.program_id(0)
-    tile_start = tl.program_id(1) * TILES_PER_PROG
+    prog_n = tl.program_id(1)
+    num_progs_n = tl.num_programs(1)
     N_ROWS: tl.constexpr = N_DOT // NUM_HEADS_PADDED
     query_offsets = tl.arange(0, N_ROWS)
     valid_query_offsets = query_offsets < DECODE_QUERY_LEN
@@ -923,12 +927,11 @@ def _qsa_mqa_paged_uniform_kernel(
     max_visible = tl.max(visible, axis=0)
     if max_visible <= MIN_SCORED_LEN:
         return
-    if tile_start * BLOCK_N >= max_visible:
-        return
 
     num_columns = tl.minimum(PAGE_TABLE_WIDTH * PAGE_SIZE, MAX_MODEL_LEN)
-    tile_end = tl.minimum(tile_start + TILES_PER_PROG, tl.cdiv(max_visible, BLOCK_N))
-    tile_end = tl.minimum(tile_end, tl.cdiv(num_columns, BLOCK_N))
+    num_visible_tiles = tl.cdiv(tl.minimum(max_visible, num_columns), BLOCK_N)
+    if prog_n >= num_visible_tiles:
+        return
 
     dims = tl.arange(0, BLOCK_D)
     n = tl.arange(0, N_DOT)
@@ -948,7 +951,7 @@ def _qsa_mqa_paged_uniform_kernel(
     # all pages visible to the request (matching TileLang's grouped contract).
     table_row = (request * DECODE_QUERY_LEN + (DECODE_QUERY_LEN - 1)).to(tl.int64)
     column_offsets = tl.arange(0, BLOCK_N)
-    for tile in tl.range(tile_start, tile_end, num_stages=STAGES):
+    for tile in tl.range(prog_n, num_visible_tiles, num_progs_n, num_stages=STAGES):
         columns = tile * BLOCK_N + column_offsets
         live = (columns < max_visible) & (columns < num_columns)
         logical_page = tl.minimum(columns // PAGE_SIZE, PAGE_TABLE_WIDTH - 1)
@@ -1030,7 +1033,11 @@ def triton_qsa_mqa_decode_uniform(
         return logits
 
     scoring_dtype = _scoring_dtype(q, k_cache)
-    q_in = q[:, :num_heads, :].to(scoring_dtype).contiguous()
+    q_in = q[:, :num_heads, :]
+    if q_in.dtype != scoring_dtype:
+        q_in = q_in.to(scoring_dtype)
+    if q_in.stride(2) != 1:
+        q_in = q_in.contiguous()
     k_in = k_cache.to(scoring_dtype).contiguous()
     pt_in = page_table.to(device=q.device, dtype=torch.int32).contiguous()
     lens_in = context_lens.to(device=q.device, dtype=torch.int32).contiguous()
@@ -1039,10 +1046,9 @@ def triton_qsa_mqa_decode_uniform(
     page_table_width = int(pt_in.shape[1])
     num_requests = num_rows // rows_per_request
     columns = min(page_table_width * page_size, max_model_len)
-    tiles_per_prog = _uniform_decode_tiles_per_program(num_requests, columns)
     grid = (
         num_requests,
-        triton.cdiv(columns, _DECODE_UNIFORM_BLOCK_N * tiles_per_prog),
+        _uniform_decode_grid_n(num_requests, columns, q.device),
     )
     inv_scale = 1.0 / float(score_scale or math.sqrt(head_dim))
     dql_pad = triton.next_power_of_2(rows_per_request)
@@ -1073,7 +1079,6 @@ def triton_qsa_mqa_decode_uniform(
         DECODE_QUERY_LEN=rows_per_request,
         N_DOT=n_dot,
         BLOCK_N=_DECODE_UNIFORM_BLOCK_N,
-        TILES_PER_PROG=tiles_per_prog,
         MIN_SCORED_LEN=min_scored_len,
         STAGES=2,
         num_warps=1 if scoring_dtype == torch.float8_e4m3fn else 2,

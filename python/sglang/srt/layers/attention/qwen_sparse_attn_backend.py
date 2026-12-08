@@ -1612,7 +1612,27 @@ class QwenSparseAttnBackend(AttentionBackend):
             self.qsa_profile.budget,
         )
 
-    def _try_fused_kv_attention(self, q, k, v, layer, forward_batch, indices):
+    def _resolve_fused_pool_decode_views(
+        self, q_3d: torch.Tensor, layer
+    ) -> Tuple[Optional[Tuple[torch.Tensor, torch.Tensor]], Optional[bool]]:
+        if not self._fused_kv_pool_eligible or self.token_to_kv_pool is None:
+            return None, None
+        layer_kv = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+        kv_views = (layer_kv.key(), layer_kv.value())
+        return kv_views, is_qsa_fp8_decode_supported(q_3d, kv_views[0], kv_views[1])
+
+    def _try_fused_kv_attention(
+        self,
+        q,
+        k,
+        v,
+        layer,
+        forward_batch,
+        indices,
+        *,
+        kv_views: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        fp8_decode_supported: Optional[bool] = None,
+    ):
         if not self._fused_kv_pool_eligible or not q.is_cuda or k is None or v is None:
             return None
         mode = forward_batch.forward_mode
@@ -1622,15 +1642,20 @@ class QwenSparseAttnBackend(AttentionBackend):
             width = int(forward_batch.spec_info.draft_token_num)
         else:
             return None
-        pool = self.token_to_kv_pool
-        if pool is None:
-            return None
-        layer_kv = pool.layer_router.read(layer.layer_id)
-        kc = layer_kv.key()
-        vc = layer_kv.value()
-        if is_qsa_fp8_decode_supported(
-            q.reshape(-1, layer.tp_q_head_num, layer.head_dim), kc, vc
-        ):
+        if kv_views is None:
+            pool = self.token_to_kv_pool
+            if pool is None:
+                return None
+            layer_kv = pool.layer_router.read(layer.layer_id)
+            kc = layer_kv.key()
+            vc = layer_kv.value()
+        else:
+            kc, vc = kv_views
+        if fp8_decode_supported is None:
+            fp8_decode_supported = is_qsa_fp8_decode_supported(
+                q.reshape(-1, layer.tp_q_head_num, layer.head_dim), kc, vc
+            )
+        if fp8_decode_supported:
             # Blackwell FP8 int16-pair decode reads straight from the KV
             # pool without packing scratch; let caller store new KV only.
             return None
@@ -1707,17 +1732,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._forward_extend_cp(
                 q, k, v, layer, forward_batch, topk_indices, save_kv_cache
             )
-        if save_kv_cache:
-            fused_output = self._try_fused_kv_attention(
-                q, k, v, layer, forward_batch, topk_indices
-            )
-            if fused_output is not None:
-                return fused_output
-            self.kv_layers.layer(layer.layer_id).store(
-                layer, forward_batch.out_cache_loc, k, v
-            )
-        q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
-        num_output_rows = q.shape[0]
+        q_3d = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+        num_output_rows = q_3d.shape[0]
         metadata = self.forward_metadata
         layout = None
         if self.qsa_profile is not None and metadata is not None:
@@ -1738,12 +1754,41 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         # DP attention may pad q beyond the indexer's query rows.
         # The kernels see only valid rows; the output is zero-padded to q's row count.
-        q = q[:num_valid_rows]
-        if layout is None and self._is_speculative_paged_mode(
+        q_valid = q_3d[:num_valid_rows]
+        spec_paged = layout is None and self._is_speculative_paged_mode(
             forward_batch.forward_mode
-        ):
+        )
+        kv_views, use_fp8_decode = (
+            self._resolve_fused_pool_decode_views(q_valid, layer)
+            if spec_paged
+            else (None, None)
+        )
+        if save_kv_cache:
+            if not use_fp8_decode:
+                fused_output = self._try_fused_kv_attention(
+                    q,
+                    k,
+                    v,
+                    layer,
+                    forward_batch,
+                    topk_indices,
+                    kv_views=kv_views,
+                    fp8_decode_supported=use_fp8_decode,
+                )
+                if fused_output is not None:
+                    return fused_output
+            self.kv_layers.layer(layer.layer_id).store(
+                layer, forward_batch.out_cache_loc, k, v
+            )
+        q = q_valid
+        if spec_paged:
             output = self._forward_paged_attention(
-                q, layer, forward_batch, topk_indices
+                q,
+                layer,
+                forward_batch,
+                topk_indices,
+                kv_views=kv_views,
+                fp8_decode_supported=use_fp8_decode,
             )
             return self._pad_extend_output(output, num_output_rows)
         if _is_npu or not q.is_cuda:
@@ -2260,17 +2305,33 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
+        q_3d = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+        kv_views, use_fp8_decode = self._resolve_fused_pool_decode_views(q_3d, layer)
         if save_kv_cache:
-            fused_output = self._try_fused_kv_attention(
-                q, k, v, layer, forward_batch, topk_indices
-            )
-            if fused_output is not None:
-                return fused_output
+            if not use_fp8_decode:
+                fused_output = self._try_fused_kv_attention(
+                    q,
+                    k,
+                    v,
+                    layer,
+                    forward_batch,
+                    topk_indices,
+                    kv_views=kv_views,
+                    fp8_decode_supported=use_fp8_decode,
+                )
+                if fused_output is not None:
+                    return fused_output
             self.kv_layers.layer(layer.layer_id).store(
                 layer, forward_batch.out_cache_loc, k, v
             )
-        q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
-        return self._forward_paged_attention(q, layer, forward_batch, topk_indices)
+        return self._forward_paged_attention(
+            q_3d,
+            layer,
+            forward_batch,
+            topk_indices,
+            kv_views=kv_views,
+            fp8_decode_supported=use_fp8_decode,
+        )
 
     def _get_fp8_decode_workspace(
         self,
@@ -2318,13 +2379,21 @@ class QwenSparseAttnBackend(AttentionBackend):
         layer,
         forward_batch,
         topk_indices: torch.Tensor,
+        *,
+        kv_views: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        fp8_decode_supported: Optional[bool] = None,
     ) -> torch.Tensor:
-        pool = self.token_to_kv_pool
-        layer_kv = pool.layer_router.read(layer.layer_id)
-        k_buffer = layer_kv.key()
-        v_buffer = layer_kv.value()
+        if kv_views is None:
+            pool = self.token_to_kv_pool
+            layer_kv = pool.layer_router.read(layer.layer_id)
+            k_buffer = layer_kv.key()
+            v_buffer = layer_kv.value()
+        else:
+            k_buffer, v_buffer = kv_views
         metadata = self._resolve_metadata(forward_batch)
-        if is_qsa_fp8_decode_supported(q, k_buffer, v_buffer):
+        if fp8_decode_supported is None:
+            fp8_decode_supported = is_qsa_fp8_decode_supported(q, k_buffer, v_buffer)
+        if fp8_decode_supported:
             is_blk = self._uses_block_indices(topk_indices)
             token_topk = (
                 self.qsa_profile.budget
