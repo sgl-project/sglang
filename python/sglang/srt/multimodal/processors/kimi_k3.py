@@ -26,6 +26,7 @@ from sglang.srt.models.kimi_k3 import (
     KimiK3ForConditionalGeneration,
     KimiK31ForConditionalGeneration,
 )
+from sglang.srt.multimodal import kimi_float_image_preprocess
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash, snapshot_media
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
@@ -67,7 +68,7 @@ from sglang.srt.multimodal.processors.kimi_k25 import (
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_hip
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 # Pillow releases the GIL while resizing; one worker per frame of a temporal chunk.
@@ -354,7 +355,7 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
     def __call__(self, text=None, images=None, **kwargs):
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
-        if images and is_cuda():
+        if images and (is_cuda() or is_hip()):
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -391,6 +392,15 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         }
 
     def _gpu_preprocess(self, images, resize_configs):
+        if not is_cuda():
+            return kimi_float_image_preprocess.preprocess_k3_images(
+                images,
+                resize_configs,
+                image_mean=self._image_mean,
+                image_std=self._image_std,
+                patch_size=self._patch_size,
+                transparent_bg_config=self._transparent_bg_config,
+            )
         return _gpu_preprocess_images(
             images,
             resize_configs,
@@ -480,7 +490,7 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             for width, height in image_sizes
         ]
 
-        if images and is_cuda():
+        if images and (is_cuda() or is_hip()):
             pixel_values, grid_thws = self._gpu_preprocess(images, resize_configs)
         else:
             # The checkpoint CPU processor couples prompt composition with media

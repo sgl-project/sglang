@@ -11,6 +11,7 @@ from sglang.kernels.ops.mm.process import resize_rgb
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.kimi_k25 import KimiK25ForConditionalGeneration
+from sglang.srt.multimodal import kimi_float_image_preprocess
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -22,7 +23,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.runtime_context import get_mm
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_hip
 
 _FORCE_CPU_IMAGE_PREPROCESSING = envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
 
@@ -257,7 +258,7 @@ class KimiGPUProcessorWrapper:
             "image_std": self._image_std,
             "hf_media_config": self.media_processor.media_proc_cfg,
             "force_cpu": _FORCE_CPU_IMAGE_PREPROCESSING,
-            "cuda_available": is_cuda(),
+            "cuda_available": is_cuda() or is_hip(),
         }
 
     def __call__(self, text=None, images=None, **kwargs):
@@ -265,7 +266,7 @@ class KimiGPUProcessorWrapper:
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
 
-        if images and not _FORCE_CPU_IMAGE_PREPROCESSING and is_cuda():
+        if images and not _FORCE_CPU_IMAGE_PREPROCESSING and (is_cuda() or is_hip()):
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -313,8 +314,13 @@ class KimiGPUProcessorWrapper:
             input_text, resize_configs, original_input_ids
         )
 
-        # 3. GPU image preprocessing
-        pixel_values, grid_thws = _gpu_preprocess_images(
+        # 3. GPU image preprocessing; mm.resize_rgb runs on NVIDIA CUDA only.
+        preprocess = (
+            _gpu_preprocess_images
+            if is_cuda()
+            else kimi_float_image_preprocess.preprocess_images
+        )
+        pixel_values, grid_thws = preprocess(
             images,
             resize_configs,
             image_mean=self._image_mean,

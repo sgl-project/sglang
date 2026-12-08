@@ -46,6 +46,8 @@ from sglang.srt.multimodal.cache import (
 from sglang.srt.multimodal.encoder_preprocessing import LOCAL_PREPROCESSED_KEY
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
+    DEFERRED_PREPROCESSING_VERSION,
+    FLOAT_PREPROCESSING_VERSION,
     KimiK3DeferredPreprocessing,
     prepare_kimi_k3_encoder_inputs,
 )
@@ -678,6 +680,7 @@ def test_kimi_k3_model_accepts_mixed_cached_eager_and_deferred_artifacts():
 
     with (
         get_parallel().override(tp_size=1),
+        patch("sglang.srt.models.kimi_k3.is_cuda", return_value=True),
         patch(
             "sglang.srt.multimodal.processors.kimi_k25._gpu_preprocess_images",
             return_value=(torch.full((1, 3), 2.0), torch.tensor([[1, 1, 1]])),
@@ -1069,9 +1072,9 @@ def test_kimi_k3_cpu_transport_defers_gpu_preprocessing():
     assert [config.resize_config["new_width"] for config in deferred] == [4, 2]
 
 
-@pytest.mark.parametrize("cuda, backend", [(False, "cpu"), (True, "gpu")])
-def test_kimi_k3_encoder_gpu_preprocessing_needs_cuda(cuda, backend):
-    """Off CUDA (ROCm), the encoder GPU-preprocessing switch must use the CPU path."""
+@pytest.mark.parametrize("cuda", [False, True])
+def test_kimi_k3_encoder_gpu_preprocessing_stages_for_its_backend(cuda):
+    """Off CUDA (ROCm) the owner keeps the float path, so staging and version follow it."""
     image = Image.fromarray(np.zeros((28, 56, 3), dtype=np.uint8))
     image_processor = _HFProcessor().media_processor
     with patch(
@@ -1081,9 +1084,59 @@ def test_kimi_k3_encoder_gpu_preprocessing_needs_cuda(cuda, backend):
             [image], image_processor, use_gpu_preprocessing=True
         )
     (item,) = output.mm_items
-    assert item.model_specific_data[DEFERRED_PREPROCESSING_KEY].backend == backend
-    assert (item.feature is image) == (backend == "cpu")
-    assert (output.materialize_local_items is not None) == (backend == "cpu")
+    config = item.model_specific_data[DEFERRED_PREPROCESSING_KEY]
+    assert config.backend == "gpu"
+    assert config.version == (
+        DEFERRED_PREPROCESSING_VERSION if cuda else FLOAT_PREPROCESSING_VERSION
+    )
+    assert torch.equal(item.feature, torch.zeros((3, 28, 56), dtype=torch.uint8))
+    assert output.materialize_local_items is None
+
+
+def test_kimi_k3_deferred_images_run_the_float_path_off_cuda():
+    """A ROCm owner preprocesses deferred images on its device without mm.resize_rgb."""
+
+    class _Tower(nn.Module):
+        device = torch.device("cpu")
+        patch_size = 14
+
+        def __init__(self):
+            super().__init__()
+            self.patch_embed = SimpleNamespace(
+                proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.float32))
+            )
+
+        def forward(self, pixel_values, _grid_thws):
+            return pixel_values
+
+    colors = [(0, 128, 255), (51, 102, 204)]
+    images = [Image.new("RGB", (56, 28), colors[0]), Image.new("LA", (28, 28))]
+    images[1].putdata([(colors[1][0], 255)] * (28 * 28))
+    image_processor = _HFProcessor().media_processor
+    with patch(
+        "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=False
+    ):
+        output = prepare_kimi_k3_encoder_inputs(
+            images, image_processor, use_gpu_preprocessing=True
+        )
+
+    model = KimiK3ForConditionalGeneration.__new__(KimiK3ForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.use_data_parallel = False
+    model.vision_tower = _Tower()
+    model.mm_projector = _Projector()
+    with (
+        patch("sglang.srt.models.kimi_k3.is_cuda", return_value=False),
+        get_parallel().override(tp_size=1),
+    ):
+        features = model.get_image_feature(output.mm_items)
+
+    # The opaque LA image is gray in every channel.
+    rgb = [colors[0], (colors[1][0],) * 3]
+    levels = [c for c, n in zip(rgb, output.item_sizes) for _ in range(n)]
+    expected = torch.tensor(levels, dtype=torch.float32) / 255 / 0.5 - 1
+    expected = expected[:, :, None, None].expand(-1, -1, 14, 14)
+    torch.testing.assert_close(features.reshape(-1, 3, 14, 14), expected)
 
 
 def test_kimi_k3_deferred_identity_changes_with_preprocessing_version():
