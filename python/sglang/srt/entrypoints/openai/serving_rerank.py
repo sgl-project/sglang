@@ -327,7 +327,7 @@ class OpenAIServingRerank(OpenAIServingBase):
             tokenizer_manager.tokenizer
         )
         self._is_jina_listwise = (
-            "JinaForRanking" in tokenizer_manager.model_config.hf_config.architectures
+            tokenizer_manager.model_config.embedding_model_spec.family == "jina_ranking"
         )
 
     # NOTE: /v1/rerank is not an official OpenAI endpoint. This module may be moved
