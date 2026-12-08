@@ -6,6 +6,7 @@ Decoding stage for diffusion pipelines.
 """
 
 import weakref
+from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
@@ -28,6 +29,7 @@ from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
     LightDecoder,
     maybe_load_light_decoder,
     requested_light_decoder,
+    requested_vae_decoder,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
@@ -122,7 +124,11 @@ def _ensure_tensor_decode_output(decode_output):
 
 def _to_unit_range(image: torch.Tensor, *, in_place: bool = False) -> torch.Tensor:
     if in_place:
-        return image.div_(2).add_(0.5).clamp_(0, 1)
+        # A VAE can return inference tensors even when offload hooks require
+        # the surrounding stage to run with inference mode disabled.
+        context = torch.inference_mode() if image.is_inference() else nullcontext()
+        with context:
+            return image.div_(2).add_(0.5).clamp_(0, 1)
     return (image / 2 + 0.5).clamp(0, 1)
 
 
@@ -506,14 +512,15 @@ class DecodingStage(PipelineStage):
     def _requested_light_decoder(
         self, batch: Req, server_args: ServerArgs
     ) -> LightDecoder | None:
-        # a no-op once loaded; covers a VAE that is still lazily unloaded
-        maybe_load_light_decoder(server_args, self.component_name)
-        light = requested_light_decoder(batch, server_args, self.component_name)
-        if light is not None and not self.supports_light_decoder:
+        if requested_vae_decoder(batch, server_args) != "light":
+            return None
+        if not self.supports_light_decoder:
             raise ValueError(
                 f'{type(self).__name__} does not support vae_decoder="light"'
             )
-        return light
+        # a no-op once loaded; covers a VAE that is still lazily unloaded
+        maybe_load_light_decoder(server_args, self.component_name)
+        return requested_light_decoder(batch, server_args, self.component_name)
 
     @torch.no_grad()
     def _decode_light(self, batch: Req, server_args: ServerArgs, light: LightDecoder):
