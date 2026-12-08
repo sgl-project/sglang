@@ -238,7 +238,9 @@ class OneDRotaryEmbedding(torch.nn.Module):
     def forward_from_grid(
         self, seq_len: int, start_pos: int, device_str: str
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if getattr(self, "_cpu_compile_safe_context", False):
+        if torch.compiler.is_compiling() or getattr(
+            self, "_cpu_compile_safe_context", False
+        ):
             return self._forward_from_grid_uncached(seq_len, start_pos, device_str)
         return self._forward_from_grid_cached(seq_len, start_pos, device_str)
 
@@ -433,7 +435,9 @@ class NDRotaryEmbedding(torch.nn.Module):
         # Caching wrapper: use grid parameters directly as the key.
         # grid_tuple = _to_tuple(grid_size, dim=self.ndim)
         device_str = str(device) if device is not None else "cpu"
-        if getattr(self, "_cpu_compile_safe_context", False):
+        if torch.compiler.is_compiling() or getattr(
+            self, "_cpu_compile_safe_context", False
+        ):
             return self._forward_from_grid_uncached(
                 grid_size, shard_dim, start_frame, device_str
             )
@@ -466,7 +470,9 @@ class NDRotaryEmbedding(torch.nn.Module):
         This method is wrapped by an LRU cache.
         """
         device = torch.device(device_str)
-        if getattr(self, "_cpu_compile_safe_context", False):
+        if torch.compiler.is_compiling() or getattr(
+            self, "_cpu_compile_safe_context", False
+        ):
             sp_rank = 0
             sp_world_size = 1
         else:

@@ -1,7 +1,17 @@
+from types import SimpleNamespace
+
 import torch
 from torch import nn
 
-from sglang.multimodal_gen.runtime.utils.cpu_compile import DiffusionCPUCompileRunner
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context,
+    set_forward_context,
+)
+from sglang.multimodal_gen.runtime.utils.cpu_compile import (
+    DiffusionCPUCompileRunner,
+    can_run_cpu_compile,
+    in_cpu_compile_context,
+)
 
 
 class _ToyTransformer(nn.Module):
@@ -145,3 +155,173 @@ def test_cpu_compile_runner_marks_ti2v_and_nested_conditioning_axes(monkeypatch)
         ((2, 4, 32), 0),
         ((2, 4, 32), 1),
     }
+
+
+def test_cpu_compile_runner_static_mode_falls_back_on_unseen_serving_shape(monkeypatch):
+    compiled_invocations = []
+    compile_configs = []
+
+    class _TrackingTransformer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.eager_calls = 0
+
+        def forward(self, hidden_states, timestep):
+            if not in_cpu_compile_context():
+                self.eager_calls += 1
+            return hidden_states + timestep
+
+    transformer = _TrackingTransformer()
+
+    def fake_compile(module, **kwargs):
+        compile_configs.append(kwargs)
+
+        def _wrapped(**call_kwargs):
+            compiled_invocations.append(tuple(call_kwargs["hidden_states"].shape))
+            return module(**call_kwargs)
+
+        return _wrapped
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "0")
+    runner = DiffusionCPUCompileRunner(transformer, mode="default")
+
+    warmup_req = SimpleNamespace(
+        is_warmup=True,
+        extra={},
+        enable_teacache=False,
+        enable_spectrum=False,
+    )
+    serving_req = SimpleNamespace(
+        is_warmup=False,
+        extra={},
+        enable_teacache=False,
+        enable_spectrum=False,
+    )
+
+    # Warmup captures (1, 16, 5, 8, 8)
+    with set_forward_context(
+        current_timestep=0, attn_metadata=None, forward_batch=warmup_req
+    ):
+        runner(
+            hidden_states=torch.ones(1, 16, 5, 8, 8),
+            timestep=torch.ones(1),
+        )
+
+    assert len(compile_configs) == 1
+    assert len(compiled_invocations) == 1
+    assert transformer.eager_calls == 0
+
+    # Serving same shape -> hits compiled graph
+    with set_forward_context(
+        current_timestep=0, attn_metadata=None, forward_batch=serving_req
+    ):
+        runner(
+            hidden_states=torch.ones(1, 16, 5, 8, 8),
+            timestep=torch.ones(1),
+        )
+        assert len(compile_configs) == 1
+        assert len(compiled_invocations) == 2
+        assert transformer.eager_calls == 0
+
+        # Serving unseen shape -> falls back to eager without static recompile
+        out = runner(
+            hidden_states=torch.ones(1, 16, 21, 16, 16),
+            timestep=torch.ones(1),
+        )
+        assert out.shape == (1, 16, 21, 16, 16)
+        assert len(compile_configs) == 1
+        assert len(compiled_invocations) == 2
+        assert transformer.eager_calls == 1
+
+
+def test_cpu_compile_runner_dynamic_reuses_across_spatiotemporal_shapes(monkeypatch):
+    compile_calls = []
+
+    def fake_compile(module, **kwargs):
+        compile_calls.append(kwargs)
+        return module
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    runner = DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
+
+    for shape in [(1, 16, 5, 8, 8), (1, 16, 21, 30, 52), (1, 16, 31, 44, 80)]:
+        runner(
+            hidden_states=torch.ones(*shape),
+            timestep=torch.ones(1),
+        )
+
+    assert len(compile_calls) == 1
+
+
+def test_cpu_compile_runner_preserves_quality_and_bypasses_incompatible_requests(
+    monkeypatch,
+):
+    observed_qualities = []
+
+    class _QualityProbe(nn.Module):
+        def forward(self, hidden_states, timestep):
+            del timestep
+            observed_qualities.append(
+                (in_cpu_compile_context(), get_forward_context().quality)
+            )
+            return hidden_states
+
+    monkeypatch.setattr(torch, "compile", lambda module, **kwargs: module)
+    runner = DiffusionCPUCompileRunner(_QualityProbe(), mode="default")
+
+    normal_req = SimpleNamespace(
+        is_warmup=False,
+        extra={},
+        enable_teacache=False,
+        enable_spectrum=False,
+    )
+    teacache_req = SimpleNamespace(
+        is_warmup=False,
+        extra={},
+        enable_teacache=True,
+        enable_spectrum=False,
+    )
+
+    with set_forward_context(
+        current_timestep=0,
+        attn_metadata=None,
+        forward_batch=normal_req,
+        quality="lossless",
+    ):
+        runner(hidden_states=torch.ones(1, 4), timestep=torch.ones(1, 4))
+
+    with set_forward_context(
+        current_timestep=0,
+        attn_metadata=None,
+        forward_batch=teacache_req,
+        quality="high",
+    ):
+        runner(hidden_states=torch.ones(1, 4), timestep=torch.ones(1, 4))
+
+    assert observed_qualities == [(True, "lossless"), (False, "high")]
+    assert can_run_cpu_compile(
+        _ToyTransformer(),
+        server_args=SimpleNamespace(sp_degree=2, ulysses_degree=1, ring_degree=1),
+    ) == (False, "sequence parallelism is configured")
+    assert can_run_cpu_compile(_ToyTransformer(), cache_dit_enabled=True) == (
+        False,
+        "Cache-DiT hooks are active",
+    )
+
+
+def test_shm_collective_fake_ops_accept_group_handle():
+    DiffusionCPUCompileRunner._register_cpu_compile_ops(tp_size=2)
+    if not hasattr(torch.ops, "sgl_kernel"):
+        return
+
+    with torch._subclasses.FakeTensorMode():
+        x = torch.empty((2, 4), dtype=torch.bfloat16)
+        if hasattr(torch.ops.sgl_kernel, "shm_allgather"):
+            gathered = torch.ops.sgl_kernel.shm_allgather(x, 0, 3)
+            assert gathered.shape == (4, 4)
+        if hasattr(torch.ops.sgl_kernel, "shm_alltoall"):
+            out = torch.empty_like(x)
+            ret = torch.ops.sgl_kernel.shm_alltoall(out, x, 3)
+            assert ret is None
