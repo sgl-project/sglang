@@ -714,11 +714,15 @@ class SchedulerWeightUpdaterManager:
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            # Before any tag moves, so that a refusal leaves every tag in place.
+            # Vote pre-check across all control ranks BEFORE any tag moves or
+            # _vmm_weights_suspended flips, so a single-rank refusal never leaves
+            # peers hanging at the Sleep barrier.
             rejection = self._weights_memory_rejection("release_memory_occupation")
-            if rejection is not None:
+            all_rejections = control_request_all_gather_object(rejection)
+            errors = list(dict.fromkeys(r for r in all_rejections if r is not None))
+            if errors:
                 return ReleaseMemoryOccupationReqOutput(
-                    success=False, message=rejection
+                    success=False, message=" | ".join(errors)
                 )
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:

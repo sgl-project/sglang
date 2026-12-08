@@ -137,43 +137,67 @@ def compute_manifest_layout_digest(manifest: SnapshotManifest) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+def _iter_encoded_values(node: Any):
+    """Yield every encoded ``load_diff_format`` value node inside ``node`` strictly
+    following ``decode_value()`` grammar — never confusing dict keys with value
+    tags and never skipping element 0 of containers."""
+    if not (isinstance(node, list) and node and isinstance(node[0], str)):
+        return
+    tag = node[0]
+    args = node[1:]
+    yield tag, args
+    if tag in ("tuple", "list", "set", "fset"):
+        if args and isinstance(args[0], list):
+            for item in args[0]:
+                yield from _iter_encoded_values(item)
+    elif tag == "ntuple":
+        if len(args) >= 3 and isinstance(args[2], list):
+            for item in args[2]:
+                yield from _iter_encoded_values(item)
+    elif tag in ("dict", "odict", "ddict"):
+        if args and isinstance(args[-1], list):
+            for pair in args[-1]:
+                if isinstance(pair, list) and len(pair) == 2:
+                    # pair[0] is an encoded dict key (decode_key), pair[1] is the encoded value!
+                    yield from _iter_encoded_values(pair[1])
+
+
 def _ops_contain_tensor_or_module_ref(ops: Sequence[list]) -> bool:
     """True if any op value encodes a tensor/module/ref/built reference rather than plain data."""
     _STRUCTURAL_TAGS = {"tensor", "module", "ref", "built"}
 
-    def _scan(node: Any) -> bool:
-        if isinstance(node, list) and node:
-            tag = node[0]
-            if isinstance(tag, str) and tag in _STRUCTURAL_TAGS:
-                return True
-            return any(_scan(child) for child in node)
-        return False
-
     for op in ops:
-        if len(op) >= 3 and _scan(op[2]):
-            return True
+        if len(op) < 3:
+            continue
+        for tag, _ in _iter_encoded_values(op[2]):
+            if tag in _STRUCTURAL_TAGS:
+                return True
     return False
 
 
 def _collect_ref_targets(ops: Sequence[list]) -> Set[tuple]:
     """Return every decoded path targeted by a ``["ref", encoded_path]`` inside ``ops``."""
     targets: Set[tuple] = set()
-
-    def _walk(node: Any) -> None:
-        if isinstance(node, list) and node:
-            if node[0] == "ref" and len(node) >= 2 and isinstance(node[1], list):
+    for op in ops:
+        if len(op) < 3:
+            continue
+        for tag, args in _iter_encoded_values(op[2]):
+            if tag == "ref" and args and isinstance(args[0], list):
                 try:
-                    targets.add(decode_path(node[1]))
+                    targets.add(decode_path(args[0]))
                 except Exception:
                     pass
-                return
-            for child in node:
-                _walk(child)
-
-    for op in ops:
-        if len(op) >= 3:
-            _walk(op[2])
     return targets
+
+
+def _ops_contain_keep(ops: Sequence[list]) -> bool:
+    for op in ops:
+        if len(op) < 3:
+            continue
+        for tag, _ in _iter_encoded_values(op[2]):
+            if tag == "keep":
+                return True
+    return False
 
 
 def _paths_overlap(a: tuple, b: tuple) -> bool:
@@ -189,10 +213,10 @@ def _changed_op_paths(
     ``changed_paths`` / ``changed_ops`` contain ONLY ops whose encoded sequence
     for a path differs between ``old_ops`` and ``new_ops``.
     ``unsafe_change`` is True when:
-    - an unchanged op holds a ``["ref", target]`` overlapping a changed path
-      (replaying only changed paths would silently break Python aliasing), OR
-    - per-path ops are identical yet the global op order changed (e.g. dict key
-      insertion order), which cannot be safely replayed path-by-path.
+    - an unchanged op holds a ``["ref", target]`` overlapping a changed path, OR
+    - an unchanged op's path overlaps (ancestor/descendant of) a changed path
+      (e.g. a parent container ``fill`` changed while a child ``set`` did not), OR
+    - per-path ops are identical yet the global op order changed.
     """
     old_by_path: Dict[tuple, List[list]] = {}
     for op in old_ops:
@@ -202,6 +226,7 @@ def _changed_op_paths(
         new_by_path.setdefault(decode_path(op[1]), []).append(op)
 
     changed_paths: Set[tuple] = set()
+    unchanged_paths: Set[tuple] = set()
     changed_ops: List[list] = []
     unchanged_ops: List[list] = []
     for path in old_by_path.keys() | new_by_path.keys():
@@ -212,17 +237,25 @@ def _changed_op_paths(
             changed_ops.extend(o_list)
             changed_ops.extend(n_list)
         else:
+            unchanged_paths.add(path)
             unchanged_ops.extend(n_list)
 
     unsafe_change = False
     if changed_paths:
-        ref_targets = _collect_ref_targets(unchanged_ops)
-        for target in ref_targets:
-            if any(_paths_overlap(target, cp) for cp in changed_paths):
+        # 1. Parent/child overlap between a changed path and any unchanged op
+        for up in unchanged_paths:
+            if any(_paths_overlap(up, cp) for cp in changed_paths):
                 unsafe_change = True
                 break
+        # 2. Any unchanged ["ref", target] overlapping a changed path
+        if not unsafe_change:
+            ref_targets = _collect_ref_targets(unchanged_ops)
+            for target in ref_targets:
+                if any(_paths_overlap(target, cp) for cp in changed_paths):
+                    unsafe_change = True
+                    break
     elif msgspec.msgpack.encode(list(old_ops)) != msgspec.msgpack.encode(list(new_ops)):
-        # Identical per-path ops in a different global sequence (e.g. dict key order)
+        # Identical per-path ops in a different global sequence
         unsafe_change = True
 
     return changed_paths, changed_ops, unsafe_change
@@ -450,13 +483,25 @@ def apply_manifest_plain_ops(
     for name, mod in model.named_modules(remove_duplicate=False):
         modules.setdefault(name, mod)
 
-    # First revert ONLY changed paths modified by old_manifest.ops back to their
-    # construction baseline so unchanged structural ops are never disturbed.
+    # First revert ONLY changed paths that are removed in new_m.ops OR whose
+    # new ops contain ["keep"] (so direct in-place "set" updates on dict keys
+    # overwrite without pop+reinsert, preserving Python dict insertion order).
+    new_ops_by_path: Dict[tuple, List[list]] = {}
+    for op in new_m.ops:
+        new_ops_by_path.setdefault(decode_path(op[1]), []).append(op)
     if old_ops:
         reverted: Set[tuple] = set()
         for op in reversed(old_ops):
             path = decode_path(op[1])
             if path not in changed_paths or path in reverted:
+                continue
+            n_ops = new_ops_by_path.get(path, [])
+            if (
+                len(n_ops) == 1
+                and n_ops[0][0] == "set"
+                and not _ops_contain_keep(n_ops)
+            ):
+                # Direct overwrite in ops_to_apply below preserves dict key order
                 continue
             reverted.add(path)
             if baseline_values is None or path not in baseline_values:
@@ -785,7 +830,7 @@ def _collect_dcp_refresh_plan(
             entry.offset // dt.itemsize,
             list(entry.shape),
             list(entry.stride),
-        )
+        ).contiguous()
         qrep = m.q_b_proj_qrep_weight
         expected_q_shape = (fresh_local.shape[0] * world, *fresh_local.shape[1:])
         if not qrep.is_contiguous() or tuple(qrep.shape) != expected_q_shape or qrep.dtype != fresh_local.dtype:
@@ -833,15 +878,16 @@ def refresh_hotswap_local_derived_caches(
     storages: Optional[Dict[str, torch.Tensor]] = None,
     manifest: Optional[SnapshotManifest] = None,
     dcp_group: Optional[Any] = None,
-) -> Dict[str, int]:
+    return_dcp_plan: bool = False,
+) -> Any:
     """Rank-local derived cache refresh & collective pre-validation (runs BEFORE
-    Vote 2 so any single-rank error votes NO cleanly without stranding peers in
-    post-Vote-2 collectives):
+    Vote 2 so any single-rank error or OOM votes NO cleanly without stranding
+    peers in post-Vote-2 collectives):
 
     1. FlashInfer CuTe-DSL MoE ``_cutedsl_scales`` / ``_cutedsl_input_scale``
        in-place refresh via ``refresh_cutedsl_standard_scales_for_weight_update``.
-    2. Pre-validate all DCP ``q_rep`` manifest entries, storage handles, and
-       pre-allocated target buffers before Vote 2.
+    2. Pre-validate and pre-materialize contiguous Q/K/V inputs for all DCP
+       ``q_rep`` layers BEFORE Vote 2 so post-Vote-2 gathers do zero allocation.
     """
     counts = {"cutedsl": 0, "dcp_qrep_checked": 0}
     cutedsl_modules: List[nn.Module] = []
@@ -867,19 +913,20 @@ def refresh_hotswap_local_derived_caches(
             counts["cutedsl"],
         )
 
-    _, dcp_plan = _collect_dcp_refresh_plan(
+    resolved_group, dcp_plan = _collect_dcp_refresh_plan(
         model, storages=storages, manifest=manifest, dcp_group=dcp_group
     )
     counts["dcp_qrep_checked"] = len(dcp_plan)
+    if return_dcp_plan:
+        return counts, (resolved_group, dcp_plan)
     return counts
 
 
-def _gather_into_inplace(dcp_group: Any, dst: torch.Tensor, local: torch.Tensor) -> None:
-    """Gather ``local`` across ``dcp_group`` directly into pre-allocated ``dst``
-    using ``all_gather_into_tensor`` when ``device_group`` is available (zero
-    extra full-replica GPU allocation), falling back to ``dcp_group.all_gather``
+def _gather_into_inplace(dcp_group: Any, dst: torch.Tensor, local_contig: torch.Tensor) -> None:
+    """Gather pre-materialized contiguous ``local_contig`` across ``dcp_group``
+    directly into pre-allocated ``dst`` using ``all_gather_into_tensor`` (ZERO
+    post-Vote-2 GPU allocation), falling back to ``dcp_group.all_gather`` only
     for lightweight CPU test mocks."""
-    local_contig = local.contiguous()
     dev_group = getattr(dcp_group, "device_group", None)
     if dev_group is not None:
         torch.distributed.all_gather_into_tensor(dst, local_contig, group=dev_group)
@@ -894,21 +941,29 @@ def refresh_hotswap_derived_caches(
     manifest: Optional[SnapshotManifest] = None,
     dcp_group: Optional[Any] = None,
     include_local: bool = True,
+    prepared_dcp_plan: Optional[Any] = None,
 ) -> Dict[str, int]:
     """Refresh derived weight caches IN PLACE (preserves captured CUDA Graph
     tensor pointers).
 
-    When ``include_local=False`` (production ``post_remap_sync`` path after Vote 2),
-    rank-local CuTe-DSL refresh and DCP pre-checks have already succeeded before
-    Vote 2, so only custom hooks and zero-alloc DCP collectives execute here.
+    When ``include_local=False`` and ``prepared_dcp_plan`` is provided (production
+    ``post_remap_sync`` path after Vote 2), rank-local CuTe-DSL refresh and all
+    contiguous DCP Q/K/V inputs were already materialized BEFORE Vote 2, so post-
+    Vote-2 execution performs zero GPU allocations before entering NCCL.
     """
     counts = {"custom": 0, "cutedsl": 0, "dcp_qrep": 0}
 
     if include_local:
-        local_counts = refresh_hotswap_local_derived_caches(
-            model, storages=storages, manifest=manifest, dcp_group=dcp_group
+        local_counts, dcp_tuple = refresh_hotswap_local_derived_caches(
+            model,
+            storages=storages,
+            manifest=manifest,
+            dcp_group=dcp_group,
+            return_dcp_plan=True,
         )
         counts["cutedsl"] = local_counts["cutedsl"]
+        if prepared_dcp_plan is None:
+            prepared_dcp_plan = dcp_tuple
 
     for _, module in model.named_modules():
         refresh_fn = getattr(module, "refresh_weights_after_hotswap", None)
@@ -917,9 +972,12 @@ def refresh_hotswap_derived_caches(
             counts["custom"] += 1
 
     # Cross-rank DCP --dcp-replicate-q-proj in-place gather into pre-allocated buffers
-    resolved_group, dcp_plan = _collect_dcp_refresh_plan(
-        model, storages=storages, manifest=manifest, dcp_group=dcp_group
-    )
+    if prepared_dcp_plan is not None:
+        resolved_group, dcp_plan = prepared_dcp_plan
+    else:
+        resolved_group, dcp_plan = _collect_dcp_refresh_plan(
+            model, storages=storages, manifest=manifest, dcp_group=dcp_group
+        )
     if resolved_group is not None and dcp_plan:
         with torch.no_grad():
             for _, m, fresh_local, w_kc_local, w_vc_local in dcp_plan:

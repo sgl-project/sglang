@@ -368,6 +368,7 @@ class PreparedRunnerHotswap:
     need_graph_recapture: bool
     expert_map_tensor: Optional[Any] = None  # Optional[torch.Tensor] from check_expert_map
     is_eplb_only_swap: bool = False
+    dcp_refresh_plan: Optional[Any] = None  # Pre-materialized contiguous Q/K/V plan before Vote 2
 
 
 class CacheDaemonLoader(SnapshotLoader):
@@ -901,10 +902,11 @@ class CacheDaemonLoader(SnapshotLoader):
             )
             from .hotswap import refresh_hotswap_local_derived_caches
 
-            refresh_hotswap_local_derived_caches(
+            _, prepared.dcp_refresh_plan = refresh_hotswap_local_derived_caches(
                 active_model,
                 storages=self._active_storages,
                 manifest=prepared.manifest,
+                return_dcp_plan=True,
             )
 
     def post_remap_sync(
@@ -919,17 +921,22 @@ class CacheDaemonLoader(SnapshotLoader):
         active_model = model
         if active_model is None and self._active_model_ref is not None:
             active_model = self._active_model_ref()
-        if active_model is not None:
-            refresh_hotswap_derived_caches(
-                active_model,
-                storages=self._active_storages,
-                manifest=prepared.manifest,
-                include_local=False,
-            )
+        try:
+            if active_model is not None:
+                refresh_hotswap_derived_caches(
+                    active_model,
+                    storages=self._active_storages,
+                    manifest=prepared.manifest,
+                    include_local=False,
+                    prepared_dcp_plan=prepared.dcp_refresh_plan,
+                )
+        finally:
+            prepared.dcp_refresh_plan = None
 
     def commit_hotswap(self, prepared: PreparedRunnerHotswap) -> None:
         """Finalize after Vote 3: release old lease FD and advance active manifest."""
         assert isinstance(self._active_transport, VmmFdTransport)
+        prepared.dcp_refresh_plan = None
         self._active_transport.commit_hotswap(prepared.vmm_swap)
         self._active_manifest = prepared.manifest
         if self._served:
@@ -937,6 +944,7 @@ class CacheDaemonLoader(SnapshotLoader):
 
     def abort_hotswap(self, prepared: PreparedRunnerHotswap) -> None:
         """Abort a staged hot-swap before or after failure (closes unconsumed FDs)."""
+        prepared.dcp_refresh_plan = None
         prepared.vmm_swap.abort()
 
     # -- owner (the daemon) ---------------------------------------------------
