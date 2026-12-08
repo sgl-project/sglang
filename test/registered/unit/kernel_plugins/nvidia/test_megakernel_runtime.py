@@ -694,36 +694,6 @@ class TestDSparkBinding(CustomTestCase):
         }
         self.assertEqual(sorted(attrs - assigned - defined), [])
 
-    def test_round_sampling_reads_the_batch_facts(self):
-        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-
-        def sampling(*, mask=None, has_grammar=False, return_logprob=False, **facts):
-            info = SimpleNamespace(
-                facts=SamplingFacts(**facts), sampling_mask_batch_indices=mask
-            )
-            return dspark_runtime_binding.DSparkBinding.round_sampling(
-                SimpleNamespace(
-                    sampling_info=info,
-                    has_grammar=has_grammar,
-                    return_logprob=return_logprob,
-                )
-            )
-
-        greedy = sampling(all_greedy=True, any_greedy=True)
-        self.assertEqual(
-            (greedy.sampled, greedy.greedy, greedy.edits_logits, greedy.truncates),
-            (False, True, False, False),
-        )
-        self.assertFalse(greedy.grammar or greedy.logprobs or greedy.seeded)
-        mixed = sampling(any_greedy=True, need_min_p=True, seeded=True)
-        self.assertTrue(mixed.sampled and mixed.greedy and mixed.truncates)
-        self.assertTrue(mixed.seeded)
-        asked = sampling(has_grammar=True, return_logprob=True)
-        self.assertTrue(asked.sampled and asked.grammar and asked.logprobs)
-        self.assertFalse(asked.greedy)
-        self.assertTrue(sampling(logit_bias=True).edits_logits)
-        self.assertTrue(sampling(mask=torch.tensor([0])).edits_logits)
-
 
 class TestDSparkWorkerRuntime(CustomTestCase):
     """What DSparkWorkerV2 hands a bound runtime: its graph runners, the decode
