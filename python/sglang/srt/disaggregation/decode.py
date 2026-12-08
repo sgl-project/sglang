@@ -1468,6 +1468,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.gloo_group,
             )
 
+        bootstrap_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
+        now = time.perf_counter()
+
         for decode_req, poll in zip(self.queue.items(), polls):
             if poll is None:
                 continue
@@ -1475,7 +1478,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if poll == KVPoll.Bootstrapping:
-                pass
+                entry_time = (
+                    decode_req.req.time_stats.decode_prealloc_queue_entry_time
+                )
+                if entry_time > 0 and now - entry_time > bootstrap_timeout:
+                    error_message = (
+                        f"Decode prealloc timeout for request rank={self.tp_rank} "
+                        f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=} "
+                        f"after {bootstrap_timeout}s"
+                    )
+                    logger.error(error_message)
+                    prepare_abort(
+                        decode_req.req,
+                        error_message,
+                        status_code=HTTPStatus.GATEWAY_TIMEOUT,
+                    )
+                    if self.scheduler.metrics_reporter.enable_metrics:
+                        self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
             elif poll == KVPoll.WaitingForInput:
                 decode_req.waiting_for_input = True
                 decode_req.req.time_stats.set_bootstrap_done_time()
@@ -3680,6 +3699,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         admission_stats = None
         num_host_staged_landed = 0
         queue = list(self.queue.items())
+        transfer_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
+        now = time.perf_counter()
         for i, (decode_req, poll) in enumerate(zip(queue, polls)):
             if rids_to_check is not None:
                 if decode_req.req.rid not in rids_to_check:
@@ -3810,7 +3831,17 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 KVPoll.WaitingForInput,
                 KVPoll.Transferring,
             ]:
-                pass
+                entry_time = decode_req.req.time_stats.decode_transfer_queue_entry_time
+                if entry_time > 0 and now - entry_time > transfer_timeout:
+                    logger.error(
+                        "Decode transfer timeout for request rank=%s rid=%s room=%s "
+                        "after %ss",
+                        self.tp_rank,
+                        decode_req.req.rid,
+                        decode_req.req.bootstrap_room,
+                        transfer_timeout,
+                    )
+                    decode_req.kv_receiver.abort()
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
 
