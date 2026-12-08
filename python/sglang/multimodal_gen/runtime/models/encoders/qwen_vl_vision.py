@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -14,7 +15,6 @@ from sglang.srt.layers.attention.vision import (
     VisionAttention,
     VisionAttentionBackend,
     VisionAttentionMetadata,
-    VisionSdpaAttention,
     prepare_vision_attention_metadata,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -64,18 +64,39 @@ class _PackedVarlenAttention(VisionAttentionBackend):
 
 
 class _StridedSdpaAttention(VisionAttentionBackend):
-    """SRT's SDPA backend, for a selected kernel without a packed varlen path."""
+    """Torch SDPA per segment, for a selected kernel without a packed varlen path."""
 
-    # diffusion turns cuDNN SDPA off at import; the remaining SDPA kernels read q/k/v
-    # through strides, so the dense copies VisionAttention makes for "sdpa" are not needed
+    # SDPA reads q/k/v through strides
     accepts_strided_qkv = True
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, softmax_scale: float) -> None:
         super().__init__()
-        self.impl = VisionSdpaAttention(**kwargs)
+        self.softmax_scale = softmax_scale
 
-    def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
-        return self.impl(*args, **kwargs)
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        forward_metadata: VisionAttentionMetadata,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        ends = forward_metadata.actual_seq_lengths_cpu
+        output = torch.empty_like(q)
+        for start, stop in zip((0, *ends[:-1]), ends):
+            if start == stop:
+                continue
+            segment = F.scaled_dot_product_attention(
+                q[start:stop].transpose(0, 1).unsqueeze(0),
+                k[start:stop].transpose(0, 1).unsqueeze(0),
+                v[start:stop].transpose(0, 1).unsqueeze(0),
+                dropout_p=0.0,
+                is_causal=False,
+                scale=self.softmax_scale,
+            )
+            output[start:stop] = segment.squeeze(0).transpose(0, 1)
+        return output
 
 
 def qwen_vl_vision_attention(
@@ -108,13 +129,7 @@ def qwen_vl_vision_attention(
             f"{model_name} vision attention uses torch SDPA because "
             f"{backend.get_enum().name.lower()} does not support packed sequences"
         )
-        qkv_backend = _StridedSdpaAttention(
-            head_dim=head_dim,
-            num_heads=local_heads,
-            num_kv_heads=local_heads,
-            flatten_batch=True,
-            softmax_scale=softmax_scale,
-        )
+        qkv_backend = _StridedSdpaAttention(softmax_scale)
     return VisionAttention(
         embed_dim=config.hidden_size,
         num_heads=config.num_heads,
