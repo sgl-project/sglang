@@ -164,8 +164,7 @@ if TYPE_CHECKING:
 def _extend_row_kv(
     seq_lens_cpu: torch.Tensor, extend_lens: list[int], num_rows: int
 ) -> Optional[torch.Tensor]:
-    """Each extend row's KV length (int64, >= 1), or None when the request
-    lengths do not describe ``num_rows`` rows."""
+    """Each extend row's KV length (int64, >= 1), or None for bad metadata."""
     seq = seq_lens_cpu.to(torch.int64)
     if not (
         len(extend_lens) == seq.numel()
@@ -178,6 +177,63 @@ def _extend_row_kv(
     row_pos = torch.arange(num_rows, dtype=torch.int64) - row_req_start
     row_kv = torch.repeat_interleave(seq - ext, ext) + row_pos + 1
     return row_kv.clamp_(min=1)
+
+
+def _extend_sparse_costs(
+    bounds: list[int],
+    seq_lens_cpu: torch.Tensor,
+    extend_lens: list[int],
+    top_k: int,
+) -> Optional[list[int]]:
+    """Cumulative sparse-attention cost at each row bound, without row tensors."""
+    seq = seq_lens_cpu.to(torch.int64)
+    if not (
+        len(extend_lens) == seq.numel()
+        and sum(extend_lens) == bounds[-1]
+        and min(extend_lens) >= 0
+    ):
+        return None
+    if top_k <= 0:
+        # clamp(max=top_k) maps every positive KV length to top_k here.
+        return [2 * top_k * bound for bound in bounds]
+
+    rows = [0]
+    costs = [0]
+    plans = []
+    for length, ext in zip(seq.tolist(), extend_lens):
+        prefix = length - ext
+        flat = min(ext, max(0, -prefix))
+        first = prefix + flat + 1
+        ramp = min(ext - flat, max(0, top_k - first + 1))
+        capped = ext - flat - ramp
+        plans.append((flat, first, ramp))
+        rows.append(rows[-1] + ext)
+        costs.append(
+            costs[-1]
+            + ext * top_k
+            + flat
+            + ramp * (2 * first + ramp - 1) // 2
+            + capped * top_k
+        )
+
+    def cost_at(bound: int) -> int:
+        if bound == rows[-1]:
+            return costs[-1]
+        req = bisect_right(rows, bound) - 1
+        local = bound - rows[req]
+        flat, first, ramp = plans[req]
+        in_flat = min(local, flat)
+        in_ramp = min(max(local - flat, 0), ramp)
+        capped = max(local - flat - in_ramp, 0)
+        return (
+            costs[req]
+            + local * top_k
+            + in_flat
+            + in_ramp * (2 * first + in_ramp - 1) // 2
+            + capped * top_k
+        )
+
+    return [cost_at(bound) for bound in bounds]
 
 
 def kv_balanced_row_bounds(
@@ -241,14 +297,25 @@ def sparse_attention_balanced(
     """Whether row ``bounds`` split the sparse attention within ``tolerance`` x
     the even share. A row costs about top_k + min(KV length, top_k): a fixed
     per-row part near top_k keys (measured on SM107) plus its selected keys."""
-    row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, bounds[-1])
-    if row_kv is None:
+    if len(extend_lens) * 128 >= bounds[-1]:
+        # Many small extends make the Python request loop more expensive than
+        # the original vectorized row construction. Keep that path unless the
+        # average extend exceeds 128 rows; long-context shapes still avoid all
+        # per-row tensors without a high-request-count regression.
+        row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, bounds[-1])
+        if row_kv is None:
+            return False
+        cum = torch.cat(
+            [row_kv.new_zeros(1), torch.cumsum(row_kv.clamp_(max=top_k) + top_k, 0)]
+        )
+        block = torch.diff(cum[torch.tensor(bounds, dtype=torch.int64)])
+        return block.max().item() * (len(bounds) - 1) <= tolerance * cum[-1].item()
+
+    costs = _extend_sparse_costs(bounds, seq_lens_cpu, extend_lens, top_k)
+    if costs is None:
         return False
-    cum = torch.cat(
-        [row_kv.new_zeros(1), torch.cumsum(row_kv.clamp_(max=top_k) + top_k, 0)]
-    )
-    block = torch.diff(cum[torch.tensor(bounds, dtype=torch.int64)])
-    return block.max().item() * (len(bounds) - 1) <= tolerance * cum[-1].item()
+    block = [right - left for left, right in zip(costs, costs[1:])]
+    return max(block) * (len(bounds) - 1) <= tolerance * costs[-1]
 
 
 def compute_dsa_seqlens(original_seq_lens, dsa_index_topk: int, index_kpool: int = 1):

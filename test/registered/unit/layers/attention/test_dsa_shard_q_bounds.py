@@ -67,6 +67,50 @@ class TestDsaShardQBounds(CustomTestCase):
             [0, 16, 32, 48, 64],
         )
 
+    def test_sparse_balance_matches_explicit_row_costs(self):
+        cases = [
+            ([32768 + 117], [117], [0, 1, 8, 32, 64, 117], 8),
+            ([9, 32, 128, 7], [0, 5, 17, 0], [0, 1, 5, 6, 17, 22], 4),
+            ([0, 5], [6, 7], [0, 6, 7, 13], 2),
+            ([1048576, 16384], [32768, 512], [0, 1, 512, 32768, 33280], 2048),
+            ([32, 33, 34, 35], [1, 1, 1, 1], [0, 1, 2, 3, 4], 1),
+            ([9, 32, 128, 7], [0, 5, 17, 0], [0, 1, 5, 22], 0),
+            ([9, 32, 128, 7], [0, 5, 17, 0], [0, 1, 5, 22], -2),
+            ([0, 0], [0, 0], [0, 0, 0], 2048),
+        ]
+        for lengths, extend_lens, bounds, top_k in cases:
+            row_costs = [
+                top_k + min(max(length - ext + pos + 1, 1), top_k)
+                for length, ext in zip(lengths, extend_lens)
+                for pos in range(ext)
+            ]
+            cumulative = [0, *accumulate(row_costs)]
+            block = [
+                cumulative[right] - cumulative[left]
+                for left, right in zip(bounds, bounds[1:])
+            ]
+            for tolerance in (0.5, 1.0, 1.1, 2.0):
+                with self.subTest(
+                    lengths=lengths,
+                    extend_lens=extend_lens,
+                    bounds=bounds,
+                    top_k=top_k,
+                    tolerance=tolerance,
+                ):
+                    expected = (
+                        max(block) * (len(bounds) - 1) <= tolerance * cumulative[-1]
+                    )
+                    self.assertEqual(
+                        sparse_attention_balanced(
+                            bounds,
+                            torch.tensor(lengths, dtype=torch.int32),
+                            extend_lens,
+                            top_k,
+                            tolerance,
+                        ),
+                        expected,
+                    )
+
     def test_cold_prefill_is_not_shared(self):
         for rows in (2048, 4096, 16384):
             with self.subTest(rows=rows):
