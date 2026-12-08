@@ -236,6 +236,17 @@ class SchedulePolicy:
         self._bounded_next_selected = False
         self._bounded_skipped: set[int] = set()
         self.policy = self._validate_and_adjust_policy(policy, tree_cache)
+        self._lpm_with_priority = (
+            self.policy == CacheAwarePolicy.LPM and enable_priority_scheduling
+        )
+        # A fixed bounded batch could hold a new higher-priority request behind
+        # committed lower-priority members, so lpm with priority sorts per pass instead.
+        if self._lpm_with_priority and bounded_lpm_enabled:
+            logger.warning(
+                "Disabling bounded LPM because --schedule-policy lpm is combined "
+                "with --enable-priority-scheduling."
+            )
+            self._bounded_lpm_enabled = False
         if not math.isfinite(shortest_prefill_aging_factor) or (
             shortest_prefill_aging_factor < 0
         ):
@@ -352,6 +363,9 @@ class SchedulePolicy:
                 + [r for r in tail if id(r) not in next_ids]
             )
 
+        if self._lpm_with_priority:
+            return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
+
         policy = self._determine_active_policy(waiting_queue)
 
         # Cache-agnostic policies sort without matching; match anyway so the load
@@ -417,6 +431,42 @@ class SchedulePolicy:
 
         self._touch_waiting_prefixes(policy, waiting_queue, bootstrap_queue)
         return waiting_queue
+
+    def _sort_lpm_with_priority(
+        self, waiting_queue: List[Req], bootstrap_queue: Iterable[Req]
+    ) -> List[Req]:
+        """Priority first, then longest cached prefix within a priority.
+
+        Only the first WAITING_QUEUE_PREFIX_MATCH_MAX requests in (priority, arrival)
+        order are prefix-matched; the tail keeps that order, so priority still holds
+        where plain lpm falls back to unsorted FCFS.
+        """
+        SchedulePolicy._sort_by_priority_and_fcfs(waiting_queue, self.priority_sign)
+        # NOTE: a decode server's prefix_len and last_node come from prealloc or
+        # retraction; matching here would overwrite them.
+        if get_disagg().disaggregation_mode == "decode":
+            return waiting_queue
+        head = waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]
+        tail = waiting_queue[WAITING_QUEUE_PREFIX_MATCH_MAX:]
+        if tail:
+            # As for the bounded batch: touch the tail before matching the head, so
+            # the head's prefixes are the most recent; fast-match caches still see
+            # a prefix length for the tail.
+            if self.tree_cache.supports_fast_match_prefix():
+                for r in tail:
+                    r.init_next_round_input(self.tree_cache)
+            self._touch_waiting_prefixes(
+                CacheAgnosticPolicy.FCFS, tail, bootstrap_queue
+            )
+        deprioritized = self._compute_prefix_matches(head, CacheAwarePolicy.LPM)
+        head.sort(
+            key=lambda r: (
+                r.priority * self.priority_sign,
+                r.rid in deprioritized,
+                -r.num_matched_prefix_tokens,
+            )
+        )
+        return head + tail
 
     def _should_start_bounded_batch(self, waiting_queue: List[Req]) -> bool:
         from sglang.srt.managers.lpm_opportunity import (
@@ -1193,11 +1243,13 @@ class PrefillAdder:
 
         if running_batch is not None:
             # Estimate the offset in the remaining token space
-            self.memory_budget.total_offset += sum(
-                [
-                    self._get_running_request_total_token_offset(r)
-                    for r in running_batch.reqs
-                ]
+            running_new_tokens = [
+                self._get_running_request_total_token_offset(r)
+                for r in running_batch.reqs
+            ]
+            self.memory_budget.total_offset += sum(running_new_tokens)
+            self.memory_budget.reserve_running_windows(
+                running_batch.reqs, max_new_tokens=running_new_tokens
             )
 
         self.is_hybrid_swa = self.token_to_kv_pool_allocator.has_window_pool
@@ -1356,8 +1408,19 @@ class PrefillAdder:
         if not self.memory_budget.has_state_slots:
             return 0
         slots = self.memory_budget.request_state_slots(req)
-        if include_host_hit:
-            slots += req.mamba_host_hit_length
+        if include_host_hit and req.mamba_host_hit_length > 0:
+            linker = (
+                getattr(self.tree_cache, "linker", None)
+                if isinstance(self.tree_cache, UnifiedRadixCache)
+                else None
+            )
+            direct_linker_hit = linker is not None and linker.has_hit(req.rid) is True
+            if direct_linker_hit and not req.kv.holds_mamba:
+                # Direct external-linker Mamba load writes into the request's
+                # working slot directly, sharing the slot already priced above.
+                slots += max(0, req.mamba_host_hit_length - 1)
+            else:
+                slots += req.mamba_host_hit_length
         return slots
 
     def _request_rows_for_req(self, req: Req) -> int:
@@ -1375,6 +1438,12 @@ class PrefillAdder:
 
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
+
+    @staticmethod
+    def _cuts_bidir_prompt(req: Req, cut: int) -> bool:
+        # Only the prompt is indivisible;
+        # replayed output attends causally, so a later chunk may continue it.
+        return req.bidir_prefix_len >= 0 and cut < len(req.origin_input_ids)
 
     def floor_chunked_tokens(self, trunc_len: int, remaining: int) -> int:
         """Round a *truncated* chunk down to the mamba kernel chunk grid.
@@ -1962,6 +2031,19 @@ class PrefillAdder:
             )
             if not can_admit:
                 return self._refused()
+        if (
+            req.bidir_prefix_len >= 0
+            and chunk_limit is not None
+            and cand_extend_input_len > chunk_limit
+            and self._cuts_bidir_prompt(
+                req=req,
+                cut=req.prefix_len
+                + self.floor_chunked_tokens(
+                    trunc_len=chunk_limit, remaining=cand_extend_input_len
+                ),
+            )
+        ):
+            return AddReqResult.OTHER
         fits = self.memory_budget.can_allocate_prefill(
             state_slots=self._state_slots_for_req(req),
             request_rows=self._request_rows_for_req(req),
@@ -2192,6 +2274,9 @@ class PrefillAdder:
                 )
             ):
                 return AddReqResult.OTHER
+
+            if not self.memory_budget.prepare_state_slots(state_slots):
+                return AddReqResult.NO_TOKEN
 
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
@@ -2427,7 +2512,9 @@ class PrefillAdder:
                     )
                 end = (prefix_len + extend_len) // self.page_size * self.page_size
                 extend_len = end - prefix_len
-            if extend_len <= 0:
+            if extend_len <= 0 or self._cuts_bidir_prompt(
+                req=req, cut=prefix_len + extend_len
+            ):
                 return AddReqResult.OTHER
             is_chunked = True
             max_new_tokens = 0

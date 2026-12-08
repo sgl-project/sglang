@@ -19,7 +19,7 @@ from test_deferred_decode_kv_release import (
 )
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.conn import AckTarget
+from sglang.srt.disaggregation.common.messages import AckTarget
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.nixl import conn as nixl_conn
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager

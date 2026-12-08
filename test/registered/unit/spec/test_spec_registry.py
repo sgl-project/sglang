@@ -135,6 +135,59 @@ class TestServerArgsHook(_RegistryIsolated):
         self.assertEqual(server_args.speculative_num_draft_tokens, 7)
 
 
+class TestDecodeRadixCacheOptIn(_RegistryIsolated):
+    """A registered algorithm reaches the PD decode radix cache only by declaring
+    supports_decode_radix_cache(); builtins keep their allowlist."""
+
+    def _decode_radix_args(self, algorithm):
+        return SimpleNamespace(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            speculative_draft_model_path=None,
+            speculative_draft_model_revision=None,
+            speculative_moe_runner_backend=None,
+            moe_runner_backend="auto",
+            _moe_runner_backend_explicitly_set=False,
+            _speculative_moe_runner_backend_explicitly_set=None,
+            speculative_algorithm=algorithm,
+            speculative_use_block_verification=False,
+            decrypted_draft_config_file=None,
+            trust_remote_code=False,
+            speculative_draft_window_size=None,
+            speculative_draft_sink_size=None,
+            speculative_adaptive=False,
+        )
+
+    def test_a_registered_algorithm_opts_in(self):
+        class DecodeRadixSafe(CustomSpecAlgo):
+            def supports_decode_radix_cache(self):
+                return True
+
+        @SpeculativeAlgorithm.register(
+            "MY_RADIX_SAFE", supports_overlap=True, spec_class=DecodeRadixSafe
+        )
+        def _factory(server_args):
+            return MagicMock
+
+        handle_speculative_decoding(self._decode_radix_args("my_radix_safe"))
+
+    def test_a_registered_algorithm_is_refused_by_default(self):
+        @SpeculativeAlgorithm.register("MY_RADIX_UNSAFE", supports_overlap=True)
+        def _factory(server_args):
+            return MagicMock
+
+        with self.assertRaisesRegex(ValueError, "incompatible with speculative"):
+            handle_speculative_decoding(self._decode_radix_args("my_radix_unsafe"))
+
+    def test_builtins_keep_their_allowlist(self):
+        allowed = {
+            algo.name
+            for algo in SpeculativeAlgorithm
+            if algo.supports_decode_radix_cache()
+        }
+        self.assertEqual(allowed, {"DFLASH", "DSPARK", "EAGLE", "EAGLE3"})
+
+
 class TestConformanceGuard(_RegistryIsolated):
     """register_algorithm rejects spec classes that drift from the enum's
     is_*() / supports_*() duck-typing interface."""
