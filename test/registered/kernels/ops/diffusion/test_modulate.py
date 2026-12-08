@@ -187,6 +187,14 @@ def test_scale_shift_3d_tiling_is_bit_exact(shape, scale_constant):
     )
 
 
+def test_scale_shift_scalar_zero_honors_scale_constant():
+    """Zero scalar scale and shift with scale_constant=0 give zeros, not x."""
+    x = torch.randn(2, 4, 16, device=DEVICE)
+    zero = torch.zeros(1, device=DEVICE)
+    out = fuse_scale_shift_kernel(x, zero, zero, scale_constant=0)
+    assert torch.equal(out, torch.zeros_like(x))
+
+
 # ---------------------------------------------------------------------------
 # residual + gate * update
 # ---------------------------------------------------------------------------
@@ -578,6 +586,49 @@ def test_layernorm_scale_shift_gate_select01(dtype, shape, with_residual):
     torch.testing.assert_close(gate, gate_ref, atol=tol, rtol=tol)
     if with_residual:
         torch.testing.assert_close(residual_out, residual_ref, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_layernorm_scale_shift_gate_select01_strided_inputs(with_residual):
+    """Non-contiguous modulation rows (adaLN chunk views) and a strided index
+    give the same result as contiguous inputs for every batch row."""
+    batch_size, seq_len, hidden_size = 3, 6, 64
+    x = torch.randn(batch_size, seq_len, hidden_size, device=DEVICE)
+    weight = torch.randn(hidden_size, device=DEVICE)
+    bias = torch.randn(hidden_size, device=DEVICE)
+    index = torch.randint(0, 2, (batch_size, 2 * seq_len), device=DEVICE)[:, ::2]
+    mod0 = torch.randn(batch_size, 3 * hidden_size, device=DEVICE)
+    mod1 = torch.randn(batch_size, 3 * hidden_size, device=DEVICE)
+    mods = (*mod0.chunk(3, dim=-1), *mod1.chunk(3, dim=-1))
+    assert not mods[0].is_contiguous() and not index.is_contiguous()
+    kwargs = dict(
+        weight=weight,
+        bias=bias,
+        **dict(zip(("scale0", "shift0", "gate0", "scale1", "shift1", "gate1"), mods)),
+        index=index,
+        eps=EPS,
+    )
+
+    if with_residual:
+        residual = torch.randn_like(x)
+        residual_gate = torch.randn_like(x)
+        x_ref = residual + residual_gate * x
+        out, residual_out, gate = (
+            fuse_residual_layernorm_scale_shift_gate_select01_kernel(
+                x, residual=residual, residual_gate=residual_gate, **kwargs
+            )
+        )
+        torch.testing.assert_close(residual_out, x_ref, atol=1e-5, rtol=1e-5)
+    else:
+        x_ref = x
+        out, gate = fuse_layernorm_scale_shift_gate_select01_kernel(x, **kwargs)
+
+    normalized = norm_infer(
+        x_ref.flatten(0, 1), weight, bias, eps=EPS, is_rms_norm=False
+    ).view_as(x_ref)
+    out_ref, gate_ref = _select01_reference(normalized, mods, index)
+    torch.testing.assert_close(out, out_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(gate, gate_ref, atol=1e-5, rtol=1e-5)
 
 
 # ---------------------------------------------------------------------------
