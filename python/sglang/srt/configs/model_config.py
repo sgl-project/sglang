@@ -279,6 +279,14 @@ def glm_dsa_shards_index_k(config, dcp_size: int) -> bool:
     return dcp_size > 1 and is_glm_moe_dsa(config) and get_platform().is_sm90
 
 
+def is_llada_image_text_encoder(config) -> bool:
+    """Whether ``config`` is LLaDA-Image's conditioning text encoder."""
+    return (
+        _hf_arch(config) == "LLaDA2MoeModelLM"
+        and _hf_attr(config, "model_type") == "llada2_moe_veomni"
+    )
+
+
 def is_q8_raw_fp8_nope_layout(
     *,
     prefill_backend: Optional[str],
