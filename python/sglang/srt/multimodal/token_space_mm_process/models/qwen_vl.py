@@ -1,6 +1,5 @@
 import re
 from dataclasses import replace
-from functools import partial
 from types import MappingProxyType
 
 import torch
@@ -196,23 +195,18 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
             Modality.AUDIO: audio_kwargs,
         }
 
-    def _run_processor(self, call, call_kwargs, what):
-        """Run one HF processor call, retrying it with `device="cpu"` after a
-        GPU OOM. The processor moves its inputs to the `device` kwarg itself,
-        so both attempts share the same tensors."""
-        return retry_on_cpu_after_gpu_oom(
-            lambda: dict(call(**call_kwargs)),
-            lambda: dict(call(**{**call_kwargs, "device": "cpu"})),
-            device=call_kwargs.get("device")
-            if self.retry_on_cpu_after_gpu_oom
-            else None,
-            what=what,
-        )
-
     def process_image(self, image, processor, preprocess_kwargs, **kwargs):
-        return self._run_processor(
-            partial(processor.image_processor, [image]),
-            {**kwargs, **preprocess_kwargs},
+        return retry_on_cpu_after_gpu_oom(
+            lambda: dict(
+                processor.image_processor([image], **{**kwargs, **preprocess_kwargs})
+            ),
+            lambda: dict(
+                processor.image_processor(
+                    [image],
+                    **{**kwargs, **preprocess_kwargs, "device": "cpu"},
+                )
+            ),
+            device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
             what="Qwen-VL image processing",
         )
 
@@ -293,13 +287,24 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                 }
             )
         processor_kwargs["return_metadata"] = True
-        output = self._run_processor(
-            partial(
-                processor.video_processor,
-                [frames],
-                video_metadata=None if metadata is None else [metadata],
+        output = retry_on_cpu_after_gpu_oom(
+            lambda: dict(
+                processor.video_processor(
+                    [frames],
+                    video_metadata=None if metadata is None else [metadata],
+                    **processor_kwargs,
+                )
             ),
-            processor_kwargs,
+            lambda: dict(
+                processor.video_processor(
+                    [frames],
+                    video_metadata=None if metadata is None else [metadata],
+                    **{**processor_kwargs, "device": "cpu"},
+                )
+            ),
+            device=processor_kwargs.get("device")
+            if self.retry_on_cpu_after_gpu_oom
+            else None,
             what="Qwen-VL video processing",
         )
         if self.model_type == "qwen2_5_vl":
@@ -392,9 +397,20 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         processor_kwargs.update(
             do_sample_frames=False, do_resize=False, return_metadata=True
         )
-        return self._run_processor(
-            partial(video_processor, [frames], video_metadata=[metadata]),
-            processor_kwargs,
+        return retry_on_cpu_after_gpu_oom(
+            lambda: dict(
+                video_processor([frames], video_metadata=[metadata], **processor_kwargs)
+            ),
+            lambda: dict(
+                video_processor(
+                    [frames],
+                    video_metadata=[metadata],
+                    **{**processor_kwargs, "device": "cpu"},
+                )
+            ),
+            device=processor_kwargs.get("device")
+            if self.retry_on_cpu_after_gpu_oom
+            else None,
             what="Qwen3-VL video processing",
         )
 
