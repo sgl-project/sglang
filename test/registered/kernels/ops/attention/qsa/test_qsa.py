@@ -2546,8 +2546,10 @@ def test_qsa_rejects_hnd_kv_cache_early_and_in_paged_prefill(monkeypatch):
     pb = object.__new__(QwenSparseAttnBackend)
     pb._token_to_kv_pool = vec5d
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for b in (None, ns(resolve=lambda _m: object())):
+        prewarm_qsa_prefill_kernels(attn_backend=b, model=torch.nn.Module())
     with pytest.raises(ValueError, match="vectorized_5d"):
-        prewarm_qsa_prefill_kernels(attn_backend=pb, model=torch.nn.Module())
+        prewarm_qsa_prefill_kernels(attn_backend=ns(resolve=lambda _m: pb), model=None)
 
     orig, calls = qsa_backend_module._require_supported_kv_pool_layout, []
     monkeypatch.setattr(

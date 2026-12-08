@@ -3352,7 +3352,6 @@ def prewarm_qsa_prefill_kernels(
     serving-time chunked/prefix prefills incur zero JIT compilation stalls."""
     import time
 
-    from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
     from sglang.srt.layers.attention.qsa.kernel import gather_qsa_compressed_keys
     from sglang.srt.layers.attention.qsa.mqa import (
         HAS_TILELANG,
@@ -3363,10 +3362,10 @@ def prewarm_qsa_prefill_kernels(
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.utils.log_utils import rank0_log
 
-    if _is_npu or not torch.cuda.is_available():
+    if _is_npu or not torch.cuda.is_available() or attn_backend is None:
         return
-    sparse_backend = resolve_qsa_sparse_backend(attn_backend)
-    if sparse_backend is None:
+    sparse_backend = attn_backend.resolve(ForwardMode.EXTEND)
+    if not isinstance(sparse_backend, QwenSparseAttnBackend):
         return
     pool = getattr(sparse_backend, "token_to_kv_pool", None)
     if pool is None or not hasattr(pool, "qsa_token_topk"):
