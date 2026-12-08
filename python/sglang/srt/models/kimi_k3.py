@@ -101,6 +101,9 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.batch_invariant_quant import (
+    use_flashinfer_bi_quantizers,
+)
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -123,6 +126,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -137,7 +141,6 @@ from sglang.srt.models.kimi_k3_vl import (
     KimiK3VisionTower,
 )
 from sglang.srt.models.transformers import maybe_prefix
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
@@ -614,6 +617,7 @@ class KimiK3MoE(nn.Module):
         layer_idx: int = 0,
         alt_stream: Optional[torch.cuda.Stream] = None,
         kda_dwdp: Optional[KdaDwdp] = None,
+        shared_experts_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
@@ -828,6 +832,14 @@ class KimiK3MoE(nn.Module):
             self._ep_a2a
             and self.shared_experts is not None
             and self.alt_stream is not None
+        )
+        # MegaMoE: the attention-TP shared experts' AG and RS also leave the main stream.
+        self._shared_experts_stream = (
+            shared_experts_stream
+            if self._sbo_shared_overlap
+            and self._use_mega_moe
+            and self._shared_experts_tp_group is parallel.attn_tp_group
+            else None
         )
 
         if self.use_latent_moe:
@@ -1049,12 +1061,32 @@ class KimiK3MoE(nn.Module):
             mma_type=_mega_moe_mma_type(self.experts),
         )
 
+    def _can_fuse_mega_moe_norm(self) -> bool:
+        """Whether `routed_expert_norm` can be fused into MegaMoE's combine epilogue."""
+        cached = getattr(self, "_mega_moe_norm_fusable", None)
+        if cached is not None:
+            return cached
+        fusable = (
+            self.routed_expert_norm is not None
+            and (
+                self.experts.should_fuse_routed_scaling_factor_in_topk
+                or self.routed_scaling_factor is None
+                or self.routed_scaling_factor == 1.0
+            )
+            and self.routed_expert_norm.weight.dtype == torch.bfloat16
+            and self.routed_expert_norm.weight.is_contiguous()
+            and self.routed_expert_norm.weight.data_ptr() % 16 == 0
+        )
+        self._mega_moe_norm_fusable = fusable
+        return fusable
+
     def _forward_mega_experts(
         self,
         routed_input: torch.Tensor,
         topk_output,
         *,
         valid_token_count: Optional[torch.Tensor] = None,
+        fuse_norm: bool = False,
     ) -> torch.Tensor:
         """Routed experts via deep_gemm MegaMoE: fused a2a dispatch + grouped
         GEMMs + SiTU + combine over the EP-group symmetric buffer. Semantically
@@ -1137,6 +1169,12 @@ class KimiK3MoE(nn.Module):
             dtype=torch.bfloat16,
             device=routed_input.device,
         )
+        epilogue_kwargs = {}
+        if fuse_norm:
+            epilogue_kwargs["combine_epilogue"] = deep_gemm.MegaMoECombineEpilogue(
+                rms_weights=self.routed_expert_norm.weight,
+                rms_eps=float(self.routed_expert_norm.variance_epsilon),
+            )
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
             deep_gemm.fp8_fp4_mega_moe(
                 y,
@@ -1147,6 +1185,7 @@ class KimiK3MoE(nn.Module):
                 activation="situ",
                 fast_math=True,
                 global_num_tokens=_mega_moe_global_tokens_hint(buf),
+                **epilogue_kwargs,
             )
         y = y[:num_tokens]
         # fp8xfp4: the pre-dispatch routes rows past valid_token_count to -1 and
@@ -1398,15 +1437,35 @@ class KimiK3MoE(nn.Module):
         #   current: front ---------- dispatch ---------- routed GEMMs -- tail
         #   alt:     all-gather ----- shared MLP -------- reduce-scatter
         fine_grained_overlap = self._can_overlap_shared_experts_npu(hidden_states)
+        # MegaMoE push batch: AG + shared MLP on their own stream before the front, RS after MegaMoE.
+        group = self._shared_experts_tp_group
+        shared_on_stream = (
+            self._shared_experts_stream is not None
+            and hidden_states.is_contiguous()
+            and k3_sp_collective.push_covers(
+                hidden_states.shape[0] * group.world_size, hidden_states.device, group
+            )
+        )
+        shared_stream = (
+            self._shared_experts_stream if shared_on_stream else self.alt_stream
+        )
         shared_input = None
         shared_output = None
         shared_event = None
+        shared_gather_event = None
         shared_compute_event = None
         shared_alt_output = None
 
         def issue_shared():
-            nonlocal shared_input, shared_output, shared_event
+            nonlocal shared_input, shared_output, shared_event, shared_gather_event
             if self.shared_experts is None or hidden_states.shape[0] == 0:
+                return
+            if shared_on_stream:
+                shared_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(shared_stream):
+                    shared_input = k3_sp_collective.all_gather(hidden_states)
+                    shared_gather_event = shared_stream.record_event()
+                    shared_output = self.shared_experts(shared_input)
                 return
             if fine_grained_overlap:
                 # Fork before the routed front so HCCL's completion wait is
@@ -1431,11 +1490,38 @@ class KimiK3MoE(nn.Module):
             else:
                 shared_output = self._forward_shared_experts(hidden_states)
 
+        fuse_mega_norm = (
+            self._use_mega_moe
+            and not fine_grained_overlap
+            and self._can_fuse_mega_moe_norm()
+        )
+
         def run_experts(expert_input, topk_output):
+            nonlocal shared_output, shared_event
+            if shared_on_stream:
+                current_stream = torch.cuda.current_stream()
+                # MegaMoE's whole-grid launch must not co-run with a collective.
+                current_stream.wait_event(shared_gather_event)
+                expert_output = self._forward_mega_experts(
+                    expert_input,
+                    topk_output,
+                    valid_token_count=valid_token_count,
+                    fuse_norm=fuse_mega_norm,
+                )
+                shared_stream.wait_stream(current_stream)
+                with torch.cuda.stream(shared_stream):
+                    shared_output = k3_sp_collective.reduce_scatter_res(
+                        shared_output, None
+                    )
+                    shared_event = shared_stream.record_event()
+                return expert_output
             if not fine_grained_overlap:
                 return (
                     self._forward_mega_experts(
-                        expert_input, topk_output, valid_token_count=valid_token_count
+                        expert_input,
+                        topk_output,
+                        valid_token_count=valid_token_count,
+                        fuse_norm=fuse_mega_norm,
                     )
                     if self._use_mega_moe
                     else self.experts(expert_input, topk_output)
@@ -1490,7 +1576,11 @@ class KimiK3MoE(nn.Module):
                 shared_output.record_stream(current_stream)
             else:
                 shared_alt_output = shared_output
-            if self._shared_experts_tp_comm and not fine_grained_overlap:
+            if (
+                self._shared_experts_tp_comm
+                and not fine_grained_overlap
+                and not shared_on_stream
+            ):
                 shared_output = self._reduce_scatter_shared_experts(
                     shared_output, hidden_states
                 )
@@ -1500,12 +1590,12 @@ class KimiK3MoE(nn.Module):
         def release_shared_output():
             nonlocal shared_alt_output
             if shared_alt_output is not None:
-                self.alt_stream.wait_stream(torch.cuda.current_stream())
+                shared_stream.wait_stream(torch.cuda.current_stream())
                 shared_alt_output = None
 
         # Give the NPU shared-expert branch a head start. At this point
         # hidden_states is the decoder layer's post-attention RMSNorm output.
-        if _is_npu and self._sbo_shared_overlap:
+        if (_is_npu and self._sbo_shared_overlap) or shared_on_stream:
             issue_shared()
 
         # Front: gate + TopK (+ latent down-proj when merged). Strategy table:
@@ -1525,7 +1615,7 @@ class KimiK3MoE(nn.Module):
             # fp32 logits reach the radix router from moe_fused_gate.
             router_logits = self.gate(hidden_states)
             topk_output = self.topk(hidden_states, router_logits)
-        if not (_is_npu and self._sbo_shared_overlap):
+        if not ((_is_npu and self._sbo_shared_overlap) or shared_on_stream):
             issue_shared()
 
         if not self.use_latent_moe:
@@ -1559,7 +1649,9 @@ class KimiK3MoE(nn.Module):
             # launches; the collective itself has already completed above.
             out = hidden_states.new_empty((0, hidden_states.shape[1]))
         else:
-            latent = self._reduce_latent(expert_output)
+            latent = (
+                expert_output if fuse_mega_norm else self._reduce_latent(expert_output)
+            )
             # up_proj is replicated, so the routed output is now fully reduced.
             out, _ = self.routed_expert_up_proj(latent)
         wait_and_finalize_shared_experts()
@@ -1636,12 +1728,20 @@ class KimiK3MoE(nn.Module):
             and self.experts.moe_runner_config.activation == "situ"
         )
 
+    def _stages_route_quant(self, routed_input: torch.Tensor) -> bool:
+        """Whether this forward stages routed_input for the fused launch: the
+        runner consumes it, and the deterministic mode, which quantizes in the
+        MoE layer with FlashInfer's batch-invariant kernel, is off."""
+        return self._route_quant_fuse_eligible and not use_flashinfer_bi_quantizers(
+            routed_input.device
+        )
+
     def _forward_routed(self, hidden_states, router_logits, routed_input, latent):
         if _is_gfx95 and self._hip.forward_routed_a8w4(
             hidden_states, router_logits, routed_input, latent
         ):
             return
-        if self._route_quant_fuse_eligible:
+        if self._stages_route_quant(routed_input):
             route_quant_handoff.stage(routed_input, layer=self.experts)
         try:
             topk_output = self.topk(hidden_states, router_logits)
@@ -1657,7 +1757,7 @@ class KimiK3MoE(nn.Module):
         FlashInferTrtllmDeferredFinalizeOutput triple (permuted gemm2 output,
         expanded_idx_to_permuted_idx, expert_weights) for the finalize-fused
         all-reduce."""
-        if self._route_quant_fuse_eligible:
+        if self._stages_route_quant(routed_input):
             route_quant_handoff.stage(routed_input, layer=self.experts)
         try:
             topk_output = self.topk(hidden_states, router_logits)
@@ -3299,6 +3399,9 @@ class KimiK3DecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
                 alt_stream=alt_streams[0] if alt_streams is not None else None,
                 kda_dwdp=kda_dwdp,
+                shared_experts_stream=(
+                    alt_streams[3] if alt_streams is not None else None
+                ),
             )
         else:
             self.mlp = KimiK3MLP(
@@ -3546,8 +3649,9 @@ class KimiK3LinearModel(nn.Module):
         #   [0] MoE dual-stream shared-expert tail
         #   [1] DeepseekV2AttentionMLA base internals (forwarded; unused by K3)
         #   [2] MLA output-gate GEMM, overlaps the attention core
+        #   [3] MegaMoE shared-expert AG / MLP / RS
         # Disable on HIP code path.
-        self.alt_streams = None if _is_hip else [torch.cuda.Stream() for _ in range(3)]
+        self.alt_streams = None if _is_hip else [torch.cuda.Stream() for _ in range(4)]
 
         # The attention-residual bank of one forward, which every layer's
         # stage boundaries read.
