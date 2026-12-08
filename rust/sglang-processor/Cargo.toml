@@ -9,7 +9,14 @@ publish = false
 [features]
 default = ["mm", "parser", "render", "tokenizer"]
 mm = ["dep:dynamo-multimodal"]
-parser = ["dep:dynamo-parsers", "dep:dynamo-protocols", "dep:regex", "dep:uuid"]
+parser = [
+    "dep:dynamo-parsers",
+    "dep:dynamo-protocols",
+    "dep:jsonschema",
+    "dep:percent-encoding",
+    "dep:regex",
+    "dep:uuid",
+]
 render = [
     "dep:anyhow",
     "dep:dynamo-protocols",
@@ -22,7 +29,7 @@ render = [
 ]
 tokenizer = ["dep:dynamo-tokenizers"]
 # OpenAI endpoints served through `/generate`.
-openai = ["dep:regex", "dep:uuid", "dep:sglang-api-types"]
+openai = ["dep:jsonschema", "dep:percent-encoding", "dep:regex", "dep:sglang-api-types", "dep:uuid"]
 
 [dependencies]
 sglang-api-types = { version = "0.2.0", path = "../sglang-api-types", optional = true }
@@ -48,6 +55,8 @@ dynamo-renderer = { version = "10.4.3", optional = true }
 # The result type of Dynamo's formatter trait.
 anyhow = { version = "1", optional = true }
 hf-hub = { version = "0.4", default-features = false }
+jsonschema = { version = "0.58.6", default-features = false, optional = true }
+percent-encoding = { version = "2", optional = true }
 regex = { version = "1", optional = true }
 uuid = { workspace = true, optional = true }
 minijinja = { version = "2.24.0", features = ["unstable_machinery"], optional = true }

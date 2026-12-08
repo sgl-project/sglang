@@ -43,7 +43,14 @@
             "flag": {"enum": [true, false]},
             "nested": {"properties": {"a": {"type": "string"}}},
             "list": {"items": {"type": "integer"}},
-            "both": {"allOf": [{"type": "string"}, {"type": "integer"}]}
+            "both": {"allOf": [{"type": "string"}, {"type": "integer"}]},
+            "location": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Location"}]},
+            "locations": {
+              "oneOf": [{"type": "array", "items": {"$ref": "#/$defs/Location"}}, {"type": "string"}]
+            }
+          },
+          "$defs": {
+            "Location": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
           }
         }
       }
@@ -354,6 +361,14 @@
     [
       "Sure", "<", "tool_call>\n<function=calc>\n<parameter=x>\n2\n</param",
       "eter>\n</function>\n</tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=location>", "{\"city\":\"Paris\"}",
+      "</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=locations>", "[{\"city\":\"Paris\"}]",
+      "</parameter>", "</function></tool_call>"
     ]
   ],
   "cases": [
@@ -1733,6 +1748,34 @@
         ["", [[0, null, "{"], [0, null, "\"x\": 2"], [0, null, "}"]]]
       ],
       "unary": ["Sure", [[0, "calc", "{\"x\": 2}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=location>", "{\"city\":\"Paris\"}",
+        "</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"location\": {\"city\": \"Paris\"}"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"location\": {\"city\": \"Paris\"}}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=locations>", "[{\"city\":\"Paris\"}]",
+        "</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"locations\": [{\"city\": \"Paris\"}]"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"locations\": [{\"city\": \"Paris\"}]}"]]]
     }
   ]
 }
