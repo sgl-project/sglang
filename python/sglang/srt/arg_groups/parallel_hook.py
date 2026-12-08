@@ -95,6 +95,30 @@ def _validate_xpu_prefill_cp(server_args: Any, cfg: Any) -> None:
         )
 
 
+def _validate_xpu_prefill_cp_graph(server_args: Any, cfg: Any) -> None:
+    """A prefill graph captured without CP rows would replay unsharded inputs,
+    so XPU admits prefill graphs under CP only through the zigzag CP BCG."""
+    from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
+
+    graph = cfg.cuda_graph_config
+    if graph is None:
+        return
+    backend = graph.prefill.backend
+    if backend == Backend.FULL:
+        raise ValueError(
+            "Prefill CP on XPU does not support --cuda-graph-backend-prefill full: "
+            "the CP split and K/V all-gather are planned per batch on the host. "
+            "Use breakable or disabled."
+        )
+    if backend == Backend.BREAKABLE and not supports_prefill_cp_bcg(server_args):
+        raise ValueError(
+            "Breakable prefill graph with prefill CP on XPU needs --attn-cp-size "
+            f"equal to --tp-size (got attn_cp_size="
+            f"{resolved_view(server_args).attn_cp_size}, tp_size={cfg.tp_size}); "
+            "otherwise use --cuda-graph-backend-prefill disabled."
+        )
+
+
 def handle_context_parallelism(server_args: Any):
     # Through the registry, not a bare call: an out-of-tree replacement of
     # `validate_prefill_cp_platform` registered at its own (earlier) pipeline
@@ -225,6 +249,8 @@ def handle_context_parallelism(server_args: Any):
         cp_strategy=cfg.cp_strategy,
         cp_kv_layout=cfg.cp_kv_layout,
     )
+    if cfg.enable_prefill_cp and view.attn_cp_size > 1 and get_platform().is_xpu:
+        _validate_xpu_prefill_cp_graph(server_args, cfg)
     if cfg.enable_unified_memory and is_cp_sharded_padded():
         raise ValueError(
             f"--cp-kv-layout {cfg.cp_kv_layout} keeps each rank's KV sharded "

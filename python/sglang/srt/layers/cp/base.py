@@ -71,6 +71,7 @@ class CPAttentionBackendKind(IntEnum):
     TRTLLM_MHA = 2
     DSV4 = 3
     FLASHINFER = 4
+    INTEL_XPU = 5
 
     @classmethod
     def from_string(cls, value: str) -> CPAttentionBackendKind:
@@ -84,9 +85,11 @@ class CPAttentionBackendKind(IntEnum):
             return cls.TRTLLM_MHA
         if value == "dsv4":
             return cls.DSV4
+        if value == "intel_xpu":
+            return cls.INTEL_XPU
         raise ValueError(
             f"Unsupported attention_backend={value!r} for CP strategy; expected one "
-            "of {'fa3', 'fa4', 'flashinfer', 'dsa', 'trtllm_mha', 'dsv4'}"
+            "of {'fa3', 'fa4', 'flashinfer', 'dsa', 'trtllm_mha', 'dsv4', 'intel_xpu'}"
         )
 
 

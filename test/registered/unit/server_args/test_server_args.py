@@ -2662,6 +2662,47 @@ class TestContextParallelServerArgs(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "zigzag only"):
             handle_context_parallelism(server_args)
 
+    @override_platform(is_hip=False, is_npu=False, is_xpu=True)
+    def test_xpu_prefill_cp_admits_only_the_cp_breakable_prefill_graph(self):
+        """A prefill graph captured without CP rows replays unsharded inputs, so
+        XPU must refuse full prefill graphs and breakable ones the CP BCG cannot
+        run, and must not switch a prefill graph on by default."""
+        from sglang.srt.arg_groups.cuda_graph_hook import (
+            apply_prefill_cp_cuda_graph_default,
+        )
+
+        # (tp_size, prefill backend, expected error or None)
+        cases = (
+            (2, Backend.FULL, "does not support --cuda-graph-backend-prefill full"),
+            (4, Backend.BREAKABLE, "equal to --tp-size"),
+            (2, Backend.BREAKABLE, None),
+            (2, Backend.DISABLED, None),
+        )
+        for tp_size, backend, error in cases:
+            with self.subTest(tp_size=tp_size, backend=backend):
+                server_args = self._new_cp_args(
+                    enable_prefill_cp=True,
+                    cp_strategy="zigzag",
+                    attn_cp_size=2,
+                    tp_size=tp_size,
+                    device="xpu",
+                    attention_backend="intel_xpu",
+                    cuda_graph_config=CudaGraphConfig(
+                        prefill=PhaseConfig(backend=backend)
+                    ),
+                )
+                if error is not None:
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_context_parallelism(server_args)
+                    continue
+                handle_context_parallelism(server_args)
+                server_args._cuda_graph_config_locked = set()
+                apply_prefill_cp_cuda_graph_default(server_args)
+                self.assertEqual(
+                    resolution_result(server_args, "cuda_graph_config").prefill.backend,
+                    backend,
+                )
+
     def test_sharded_padded_cp_kv_layout_refuses_unified_memory(self):
         for unified in (False, True):
             with (
