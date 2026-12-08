@@ -43,8 +43,16 @@ class ShortestPrefillFirstRanker(BaseRanker):
         self.clock_now: Optional[float] = None
         self._sort_calls = 0
         # The first of a shared-prefix group runs: make it the shortest, or a
-        # short request waits behind a long one that SPF defers.
-        self.match_plan = QueueMatch(leader_key=partial(prefill_work, tree_cache))
+        # short request waits behind a long one that SPF defers. Under the tiers
+        # it is the member they admit first, or an aged request waits behind a
+        # newer one it shares a prefix with.
+        self.match_plan = QueueMatch(
+            leader_key=(
+                partial(prefill_work, tree_cache)
+                if tiers is None
+                else lambda r: self.tier_rank(r, prefill_work(tree_cache, r))
+            )
+        )
 
     def prefill_rank(self, r: Req, work: int, processed_tokens: int) -> float:
         # Aging lowers the rank by the prefill work done while the request

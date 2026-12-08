@@ -39,6 +39,7 @@ from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
     PrefillChunkSharer,
 )
 from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    HARD_AGED,
     ShortestPrefillTiers,
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -616,9 +617,12 @@ class SchedulePlanner:
             return None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunked_rank = self.ranker.tier_rank(chunked_req, remaining)
-        keep = max(
-            page_size, ceil_div(self._chunk_share_min_tokens, page_size) * page_size
-        )
+        floor = self._chunk_share_min_tokens
+        if not floor and chunked_rank[0] == HARD_AGED:
+            # Arbitrary: half the pass, so the small class cannot hold a hard-aged
+            # prompt to one page a pass and its wait stays bounded.
+            floor = budget // 2
+        keep = max(page_size, ceil_div(floor, page_size) * page_size)
         reserved = 0
         joiners: List[Req] = []
         for req in waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]:

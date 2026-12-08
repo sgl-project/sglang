@@ -141,7 +141,7 @@ class Schedule(msgspec.Struct):
     ] = 0.0
     shortest_prefill_hard_age_cap_s: A[
         Optional[float],
-        "With --shortest-prefill-age-cap-s, requests that waited at least this many seconds go oldest first ahead of every other request, the small class included. Unset: twice --shortest-prefill-age-cap-s.",
+        "With --shortest-prefill-age-cap-s, requests that waited at least this many seconds go oldest first ahead of every other request, the small class included. Once one is prefilled in chunks, small requests share each batch with it only beyond --prefill-chunk-share-min-tokens, or beyond half the batch when that is 0. Unset: twice --shortest-prefill-age-cap-s.",
     ] = None
     uniboost_gamma: A[
         float,
