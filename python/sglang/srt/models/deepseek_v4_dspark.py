@@ -1044,7 +1044,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
         remap = (
             _model_ops.stage_local_draft_weight_mapper()
-            if self.uses_own_vocab_modules
+            if _uses_stage_local_draft_weights()
             else self._remap_dspark_weight_name
         )
         for name, loaded_weight in weights:
