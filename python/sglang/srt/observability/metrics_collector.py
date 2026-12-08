@@ -399,6 +399,39 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
         )
+        # InflightPrefixGate: deferral of followers whose shared prefix a live
+        # prefill is already computing.
+        self.inflight_prefix_gate_decisions_total = Counter(
+            name="sglang:inflight_prefix_gate_decisions_total",
+            documentation="InflightPrefixGate candidate decisions by outcome.",
+            labelnames=[*labels.keys(), "outcome"],
+        )
+        self.inflight_prefix_gate_deferred_tokens_total = Counter(
+            name="sglang:inflight_prefix_gate_deferred_tokens_total",
+            documentation="Prompt tokens a deferred request avoids recomputing.",
+            labelnames=labels.keys(),
+        )
+        self.inflight_prefix_gate_wait_tokens_total = Counter(
+            name="sglang:inflight_prefix_gate_wait_tokens_total",
+            documentation="Leader prefill tokens a deferred request waits for.",
+            labelnames=labels.keys(),
+        )
+        self.inflight_prefix_gate_published_total = Counter(
+            name="sglang:inflight_prefix_gate_published_total",
+            documentation="Inflight spans whose leader published its KV and retired.",
+            labelnames=labels.keys(),
+        )
+        self.inflight_prefix_gate_promotions_total = Counter(
+            name="sglang:inflight_prefix_gate_promotions_total",
+            documentation="Waiting requests promoted after the span they waited on published.",
+            labelnames=labels.keys(),
+        )
+        self.inflight_prefix_gate_entries = Gauge(
+            name="sglang:inflight_prefix_gate_entries",
+            documentation="Inflight prefix spans currently tracked by the gate.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
         self.gen_throughput = Gauge(
             name="sglang:gen_throughput",
             documentation="The generation throughput (token/s).",
@@ -1630,6 +1663,36 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
     def increment_retraction_aborts(self, num_reqs: int) -> None:
         self.num_retraction_aborted_reqs_total.labels(**self.labels).inc(num_reqs)
+
+    def observe_inflight_prefix_gate_decision(
+        self, outcome: str, saved_tokens: int, wait_tokens: int
+    ) -> None:
+        self.inflight_prefix_gate_decisions_total.labels(
+            **self.labels, outcome=outcome
+        ).inc(1)
+        # saved/wait describe the deferral only; a rejected candidate must not
+        # contribute to either total even though it carries the numbers.
+        if outcome != "defer":
+            return
+        if saved_tokens > 0:
+            self.inflight_prefix_gate_deferred_tokens_total.labels(**self.labels).inc(
+                saved_tokens
+            )
+        if wait_tokens > 0:
+            self.inflight_prefix_gate_wait_tokens_total.labels(**self.labels).inc(
+                wait_tokens
+            )
+
+    def increment_inflight_prefix_gate_published(self, count: int) -> None:
+        if count > 0:
+            self.inflight_prefix_gate_published_total.labels(**self.labels).inc(count)
+
+    def increment_inflight_prefix_gate_promotions(self, count: int) -> None:
+        if count > 0:
+            self.inflight_prefix_gate_promotions_total.labels(**self.labels).inc(count)
+
+    def set_inflight_prefix_gate_entries(self, count: int) -> None:
+        self.inflight_prefix_gate_entries.labels(**self.labels).set(count)
 
     def increment_decode_cuda_graph_pass(self, value: bool) -> None:
         mode = "decode_cuda_graph" if value else "decode_none"
