@@ -354,20 +354,6 @@ def commit_kda_replayssm_spec_all_layers(
     )
 
 
-def kda_replayssm_verify_commits_in_place(
-    *, draft_token_num: int, speculative_algorithm
-) -> bool:
-    """Whether the verify updates `temporal` in place instead of writing the ring.
-
-    A one-token chain verify always accepts its token, so it runs as a decode
-    step and the commit skips the fold. Only EAGLE-family workers commit through
-    ``commit_mamba_states_after_verify``, which honors this; other workers commit
-    through ``update_mamba_state_after_mtp_verify``, which always folds. The KDA
-    backend and the commit must both call this.
-    """
-    return draft_token_num == 1 and speculative_algorithm.is_eagle()
-
-
 def commit_kda_replayssm_after_verify(
     *,
     spec_state,  # MambaPool.SpeculativeState (all layers)
@@ -384,8 +370,8 @@ def commit_kda_replayssm_after_verify(
     """Fold each layer's accepted window into `temporal` and roll back conv.
 
     ``ssm_committed_in_verify``: the verify already updated `temporal` in place
-    (see ``kda_replayssm_verify_commits_in_place``), so only the track snapshot
-    is still due.
+    (see the srt predicate ``kda_replayssm_verify_commits_in_place``), so only
+    the track snapshot is still due.
 
     Single commit entry point shared by the generic spec_utils commit and the
     dspark/dflash direct `update_mamba_state_after_mtp_verify` path. The SSM state

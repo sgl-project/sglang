@@ -268,9 +268,7 @@ def test_packed_decode_matches_inplace_single_step(lower_bound):
     A_log = torch.randn(HV, device=DEV)
     dt_bias = torch.randn(HV, K, device=DEV)
     kernel = TritonKDAKernel()
-    if lower_bound is not None and not getattr(
-        kernel, "supports_packed_decode_safe_gate", False
-    ):
+    if lower_bound is not None and not kernel.supports_packed_decode_safe_gate:
         pytest.skip("packed decode has no safe-gate path")
 
     ref_state = state.clone()
