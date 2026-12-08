@@ -1182,36 +1182,27 @@ class CommonKVManager(BaseKVManager):
         return False
 
     def _handle_bootstrap_abort(
-        self, abort: AbortNotification, *, wire_version: int
+        self, abort: AbortNotification, *, wire_version: WireVersion
     ) -> bool:
-        endpoint = (
-            (abort.decode_ip, abort.decode_port)
-            if abort.decode_ip is not None and abort.decode_port is not None
-            else None
-        )
-        if endpoint is not None:
-            self.note_peer_wire_version(endpoint[0], endpoint[1], wire_version)
-        action = self.deferred_bootstrap.cancel(abort.room, endpoint)
-        if action == "reject":
-            # Rejected endpoints never enter transfer_infos on this rank, so
-            # ACKing immediately lets Decode release pages without touching
-            # the room's registered receiver.
-            if endpoint is not None:
-                self._send_abort_ack(
-                    abort.room,
-                    AckTarget(
-                        ip=endpoint[0],
-                        port=endpoint[1],
-                        generation=abort.generation,
-                    ),
-                )
+        if abort.decode_ip is None or abort.decode_port is None:
+            # Without a return address we cannot identify the registered receiver.
             return True
-        if action == "cancel":
-            if (
-                abort.room in self.request_status
-                and self.request_status[abort.room] != KVPoll.Success
-            ):
-                self.update_status(abort.room, KVPoll.Failed)
+        endpoint = (abort.decode_ip, abort.decode_port)
+        self.note_peer_wire_version(abort.decode_ip, abort.decode_port, wire_version)
+        if not self.deferred_bootstrap.cancel(abort.room, endpoint):
+            # A previous transfer can still be draining after the room is reused.
+            # Do not fail the current receiver while waiting for those writes.
+            if self.enable_deferred_decode_kv_release:
+                target = abort.deferred_ack_target()
+                if target is not None:
+                    self.register_deferred_ack_target(abort.room, target)
+                    self._maybe_ack_drained_abort(abort.room)
+            return True
+        if (
+            abort.room in self.request_status
+            and self.request_status[abort.room] != KVPoll.Success
+        ):
+            self.update_status(abort.room, KVPoll.Failed)
         return False
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):

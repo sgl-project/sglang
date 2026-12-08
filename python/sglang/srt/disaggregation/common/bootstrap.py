@@ -87,13 +87,13 @@ class DeferredBootstrap:
             if state.concluded:
                 # Decode heard Success, so this registers the room's next
                 # request; it applies once this one is released.
+                if endpoint in state.next_endpoints:
+                    return None
                 if not state.next_endpoints:
                     state.next_fan_in = fan_in
-                if (
-                    endpoint not in state.next_endpoints
-                    and len(state.next_endpoints) < state.next_fan_in
-                ):
-                    state.next_endpoints = state.next_endpoints + [endpoint]
+                if fan_in != state.next_fan_in or len(state.next_endpoints) >= fan_in:
+                    return [endpoint], True
+                state.next_endpoints = state.next_endpoints + [endpoint]
                 return None
             if endpoint in state.endpoints:
                 return self._notification(state, [endpoint])
@@ -148,33 +148,16 @@ class DeferredBootstrap:
                 return False
             return endpoint in state.endpoints
 
-    def cancel(self, room: int, endpoint: Endpoint | None = None) -> str:
-        """Record decode's ABORT while isolating rejected receivers.
-
-        Returns one of:
-        - ``"cancel"``: mark the room failed and let the backend drain/ACK.
-        - ``"drain_only"``: keep ``next_endpoints`` intact, but let the backend
-          drain/ACK a late ABORT from the concluding transfer's own endpoint.
-        - ``"reject"``: ABORT came from an unregistered/rejected endpoint; do
-          not cancel the room and immediately ACK the rejected endpoint.
-        """
+    def cancel(self, room: int, endpoint: Endpoint) -> bool:
+        """Cancel if the sender of ABORT owns the current or pending request."""
         with self.lock:
             state = self._room(room)
-            if endpoint is not None:
-                if state.concluded:
-                    if state.next_endpoints:
-                        if endpoint in state.next_endpoints:
-                            state.failed = True
-                            return "cancel"
-                        if endpoint in state.endpoints:
-                            return "drain_only"
-                        return "reject"
-                    if state.endpoints and endpoint not in state.endpoints:
-                        return "reject"
-                elif state.endpoints and endpoint not in state.endpoints:
-                    return "reject"
+            endpoints = state.next_endpoints or state.endpoints
+            if endpoints and endpoint not in endpoints:
+                return False
+            # An ABORT can arrive before the first registration.
             state.failed = True
-            return "cancel"
+            return True
 
     def close(
         self, room: int, owner: object, *, success: bool = False

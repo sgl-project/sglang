@@ -104,13 +104,28 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.assertFalse(state.ready or state.failed)
         self.assertEqual(self.table.complete(1, new_owner), ([self.endpoint], False))
 
+    def test_conflicting_next_registration_is_rejected_before_release(self):
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.conclude(1)
+        peers = [("decode", port) for port in (1, 2, 3)]
+        self.assertIsNone(self.table.register(1, peers[0], fan_in=2))
+        self.assertEqual(self.table.register(1, peers[1]), ([peers[1]], True))
+        self.assertIsNone(self.table.register(1, peers[1], fan_in=2))
+        self.assertEqual(self.table.register(1, peers[2], fan_in=2), ([peers[2]], True))
+        self.assertFalse(self.table.cancel(1, peers[2]))
+        self.table.close(1, self.owner, success=True)
+        owner = object()
+        self.table.open(1, owner)
+        self.assertEqual(self.table.complete(1, owner), (peers[:2], False))
+
     def test_next_request_cancelled_before_release_stays_cancelled(self):
         self.table.open(1, self.owner)
         self.table.register(1, self.endpoint)
         self.table.complete(1, self.owner)
         self.table.conclude(1)
         self.assertIsNone(self.table.register(1, self.endpoint))
-        self.table.cancel(1)
+        self.table.cancel(1, self.endpoint)
         self.table.close(1, self.owner, success=True)
         self.assertTrue(self.table.open(1, object()).failed)
 
@@ -125,7 +140,7 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.table.open(1, self.owner)
         self.assertIsNone(self.table.register(1, self.endpoint))
         self.assertEqual(self.table.register(1, other), ([other], True))
-        self.assertEqual(self.table.cancel(1, other), "reject")
+        self.assertFalse(self.table.cancel(1, other))
         self.assertFalse(self.table.rooms[1].failed)
         self.assertEqual(self.table.complete(1, self.owner), ([self.endpoint], False))
 
@@ -158,11 +173,11 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.table.conclude(1)
         self.table.register(1, next_ep)
 
-        self.assertEqual(self.table.cancel(1, self.endpoint), "drain_only")
+        self.assertFalse(self.table.cancel(1, self.endpoint))
         self.assertFalse(self.table.rooms[1].failed)
-        self.assertEqual(self.table.cancel(1, stranger), "reject")
+        self.assertFalse(self.table.cancel(1, stranger))
         self.assertFalse(self.table.rooms[1].failed)
-        self.assertEqual(self.table.cancel(1, next_ep), "cancel")
+        self.assertTrue(self.table.cancel(1, next_ep))
         self.assertTrue(self.table.rooms[1].failed)
 
     def test_no_lock_escapes_any_operation(self):
@@ -172,7 +187,7 @@ class TestDeferredBootstrap(unittest.TestCase):
             lambda: self.table.accepts_transfer(1, self.endpoint),
             lambda: self.table.complete(1, self.owner),
             lambda: self.table.fail(1),
-            lambda: self.table.cancel(1),
+            lambda: self.table.cancel(1, self.endpoint),
             lambda: self.table.close(1, self.owner),
         ):
             operation()

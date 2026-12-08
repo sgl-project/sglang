@@ -1670,16 +1670,30 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertNotIn(1, mgr._staging_outstanding)
         self.assertNotIn(1, mgr.request_status)
 
+    def test_unidentified_and_unarmed_aborts_preserve_registered_receiver(self):
+        mgr = self.prefill
+        mgr.enable_deferred_decode_kv_release = True
+        owner = object()
+        mgr.deferred_bootstrap.open(1, owner)
+        mgr.deferred_bootstrap.register(1, DECODE)
+        mgr.update_status(1, KVPoll.Bootstrapping)
+        for frames in ([b"ABORT", b"1"], [b"ABORT", b"1", b"other", b"3"]):
+            with self.subTest(frames=frames):
+                self.assertTrue(mgr._handle_bootstrap_message(frames))
+                self.assertEqual(mgr.request_status[1], KVPoll.Bootstrapping)
+                self.assertFalse(mgr.deferred_bootstrap.rooms[1].failed)
+                self.assertFalse(mgr._deferred_ack_targets)
+                self.assertFalse(self.wire)
+
     def test_split_accept_reject_isolates_metadata_and_acks_rejected_receiver(self):
         """When rank 0 accepts B and rank 1 rejects B (already holding A):
         - rank 1 drops B's Mooncake/NIXL transfer metadata (never enters transfer_infos),
-        - rank 1's ABORT handler preserves A and immediately ACKs B with its generation,
+        - rank 1's ABORT handler preserves A and ACKs B with its generation after outstanding writes drain,
         - B collects ACKs from both ranks before timeout while A completes normally.
         """
         import numpy as np
 
         from sglang.srt.disaggregation.common import legacy
-        from sglang.srt.disaggregation.common.messages import AckTarget
         from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
         from sglang.srt.disaggregation.mooncake.peer_info import (
             TransferInfo as MooncakeTransferInfo,
@@ -1692,6 +1706,8 @@ class TestAllocationIntegration(CustomTestCase):
         rank1 = self.manager("prefill", 101)
         rank0._prefill_unique_rank = Mock(return_value=0)
         rank1._prefill_unique_rank = Mock(return_value=1)
+        rank0.enable_deferred_decode_kv_release = True
+        rank1.enable_deferred_decode_kv_release = True
         rank1.kv_shard_state_peer_only = False
         rank1._on_transfer_info_ready = Mock()
         decode_b = self.manager(*ep_b)
@@ -1763,28 +1779,32 @@ class TestAllocationIntegration(CustomTestCase):
             str(ep_b[1]).encode("ascii"),
             str(gen_b).encode("ascii"),
         ]
-        # Rank 1 consumes B's ABORT (returns True), leaves A intact, and immediately ACKs B.
+        # Even a rank that rejects B now can have a counted write from before
+        # room reuse. It must preserve A and hold B's ACK until that write drains.
+        rank1._add_staging_outstanding(room, 1)
         self.assertTrue(rank1._handle_bootstrap_message(abort_msg))
-        self.assertFalse(rank1.deferred_bootstrap.rooms[room].failed)
+        self.assertFalse(self.wire)
         self.assertEqual(rank1.request_status[room], KVPoll.Bootstrapping)
         self.assertEqual(
             rank1.deferred_bootstrap.complete(room, owner_a), ([ep_a], False)
         )
 
-        # Rank 0 accepts B's ABORT (returns False -> backend drains and ACKs B).
+        # Rank 0 accepted B; deliver its backend's ACK first.
         self.assertFalse(rank0._handle_bootstrap_message(abort_msg))
-        rank0.register_deferred_ack_target(
-            room, AckTarget(ip=ep_b[0], port=ep_b[1], generation=gen_b)
-        )
-        rank0._maybe_ack_drained_abort(room)
+        self.assertTrue(rank0._handle_abort_notification(abort_msg))
+        self.assertEqual(len(self.wire), 1)
+        _, ack_msg = self.wire.popleft()
+        decode_b.on_abort_ack(legacy.parse_abort_ack(ack_msg))
+        self.assertFalse(decode_b.is_abort_release_safe(room, required_acks=2))
 
-        # Deliver both ABORT_ACKs to Decode B; pages can be released immediately.
-        self.assertEqual(len(self.wire), 2)
-        while self.wire:
-            _, ack_msg = self.wire.popleft()
-            ack = legacy.parse_abort_ack(ack_msg)
-            self.assertIsNotNone(ack)
-            decode_b.on_abort_ack(ack)
+        rank1._add_staging_outstanding(room, -1, if_counted=True)
+        rank1._maybe_ack_drained_abort(room)
+        self.assertEqual(len(self.wire), 1)
+        endpoint, ack_msg = self.wire.popleft()
+        self.assertEqual(endpoint, "tcp://decode-b:20")
+        ack = legacy.parse_abort_ack(ack_msg)
+        self.assertEqual((ack.room, ack.prefill_rank, ack.generation), (room, 1, gen_b))
+        decode_b.on_abort_ack(ack)
         self.assertTrue(decode_b.is_abort_release_safe(room, required_acks=2))
 
 
