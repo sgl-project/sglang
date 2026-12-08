@@ -25,7 +25,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=149, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=229, stage="extra-a", runner_config="1-gpu-large")
 register_amd_ci(est_time=87, suite="extra-a-test-1-gpu-large-amd")
 
 
@@ -45,7 +45,8 @@ class TestSessionControl(CustomTestCase):
             other_args=[
                 "--attention-backend",
                 "triton",
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
                 "--cuda-graph-backend-prefill=disabled",
             ],
         )

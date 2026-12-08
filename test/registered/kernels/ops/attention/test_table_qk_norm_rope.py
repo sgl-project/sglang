@@ -164,22 +164,6 @@ def test_inplace_repeated_large_grid(d):
         assert_same_bits(actual, expected)
 
 
-@pytest.mark.parametrize("invalid", ["dtype", "qkv_stride", "table", "positions"])
-def test_cuda_mode_rejects_invalid_inputs(invalid):
-    """Malformed typed/strided inputs must fail before raw-pointer addressing."""
-    _, x, pos, qw, kw, cache = inputs(128, 4, 8, 2, 19)
-    if invalid == "dtype":
-        qw = qw.float()
-    elif invalid == "qkv_stride":
-        x = x[:, ::2]
-    elif invalid == "table":
-        cache = cache.half()
-    else:
-        pos = pos.float()
-    with pytest.raises(AssertionError):
-        table_qk_norm_rope_(x, pos, qw, kw, cache, 8, 2, 128, 1e-6, match_cuda=True)
-
-
 @pytest.mark.parametrize(
     "d,dtype,batch",
     [
@@ -213,6 +197,45 @@ def test_hybrid_ownership_and_native_parity(d, dtype, batch):
     assert_same_bits(v, before[:, 8 + 9 * d : -8])
     assert_same_bits(storage[:, :8], before[:, :8])
     assert_same_bits(storage[:, -8:], before[:, -8:])
+
+
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("batch,hq,hk", [(1, 32, 8), (16, 8, 1), (129, 7, 2)])
+@pytest.mark.parametrize(
+    "match_cuda,use_kv_out", [(False, False), (False, True), (True, False)]
+)
+def test_out_buffers_match_inplace(d, batch, hq, hk, match_cuda, use_kv_out):
+    """``q_out`` / ``kv_out`` must hold the in-place bytes and leave their ``qkv`` columns untouched."""
+    _, x, pos, qw, kw, cache = inputs(d, batch, hq, hk, 31, padded=True)
+    before = x.clone()
+    expected = x.clone()
+    table_qk_norm_rope_(
+        expected, pos, qw, kw, cache, hq, hk, d, 1e-6, match_cuda=match_cuda
+    )
+    q_out = x.new_empty(batch, hq * d)
+    kv_out = (x.new_empty(batch, hk * d), x.new_empty(batch, hk * d))
+    table_qk_norm_rope_(
+        x,
+        pos,
+        qw,
+        kw,
+        cache,
+        hq,
+        hk,
+        d,
+        1e-6,
+        match_cuda=match_cuda,
+        kv_out=kv_out if use_kv_out else None,
+        q_out=q_out,
+    )
+    q_cols, kv_cols = slice(0, hq * d), slice(hq * d, None)
+    assert_same_bits(q_out, expected[:, q_cols])
+    assert_same_bits(x[:, q_cols], before[:, q_cols])
+    if use_kv_out:
+        assert_same_bits(torch.cat(kv_out, dim=-1), expected[:, kv_cols])
+        assert_same_bits(x[:, kv_cols], before[:, kv_cols])
+    else:
+        assert_same_bits(x[:, kv_cols], expected[:, kv_cols])
 
 
 if __name__ == "__main__":

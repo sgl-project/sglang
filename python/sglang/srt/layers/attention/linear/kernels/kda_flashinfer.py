@@ -1,7 +1,7 @@
 """FlashInfer KDA decode/verify wrapper.
 
 Wraps ``flashinfer.recurrent_kda`` (SM100+). KDA prefill uses a separate
-SM100/SM103-only adapter in ``kda_flashinfer_prefill``.
+SM100/SM103/SM107 adapter in ``kda_flashinfer_prefill``.
 
 Contract with the Triton KDA reference:
   - raw per-K gate ``a`` is activated in-kernel as
@@ -280,9 +280,19 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
 
         # Packed [1, N*T, ...] inputs, cu_seqlens = query_start_loc (draft stride).
         # recurrent_kda is bf16-only (see decode), so cast every input to bf16.
-        q_fi = q.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16)
-        k_fi = k.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16)
-        v_fi = v.reshape(1, seq_len, num_v_heads, head_v_dim).to(torch.bfloat16)
+        # q/k/v are strided views of the packed qkv projection; the kernel
+        # reads them as contiguous
+        q_fi = (
+            q.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16).contiguous()
+        )
+        k_fi = (
+            k.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16).contiguous()
+        )
+        v_fi = (
+            v.reshape(1, seq_len, num_v_heads, head_v_dim)
+            .to(torch.bfloat16)
+            .contiguous()
+        )
         g_fi = a.reshape(1, seq_len, num_v_heads, head_k_dim).to(torch.bfloat16)
         beta_fi = self._beta_logit_to_prob(b).reshape(1, seq_len, num_v_heads)
 
