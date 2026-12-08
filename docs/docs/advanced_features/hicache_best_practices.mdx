@@ -88,7 +88,7 @@ Use File storage with KV cache sharding on NVIDIA CUDA PD prefill workers with a
 --enable-hierarchical-cache \
 --hicache-host-memory-mode cache \
 --hicache-storage-backend file \
---hicache-storage-key-scheme unified \
+--kv-storage-key-scheme unified \
 --hicache-storage-backend-extra-config '{"file_storage_path":"SHARED_HICACHE_PATH"}'
 ```
 
@@ -106,7 +106,7 @@ Use Mooncake with KV cache sharding on NVIDIA CUDA PD prefill workers with a sin
 --hicache-host-memory-mode cache \
 --hicache-io-backend kernel \
 --hicache-storage-backend mooncake \
---hicache-storage-key-scheme unified
+--kv-storage-key-scheme unified
 ```
 
 The unified key scheme selects the `page_unified` host layout. Each rank reads and writes only the pages it owns. Keys identify layer and head chunks by their position in the model, so a new owner can read the same objects. Sharded and unsharded Mooncake workers using unified keys can share objects when the model identity, page size, KV dtype, and layer and head chunk boundaries match.

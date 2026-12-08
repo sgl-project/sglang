@@ -190,7 +190,7 @@ class TestKVShardMooncakeStorage(PDDisaggregationServerBase):
         "wait_complete",
         "--hicache-storage-backend",
         "mooncake",
-        "--hicache-storage-key-scheme",
+        "--kv-storage-key-scheme",
         "unified",
         "--enable-metrics",
     ]
