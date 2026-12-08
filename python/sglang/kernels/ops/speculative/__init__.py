@@ -24,6 +24,8 @@ _TRITON_KERNELS = [
     ("dflash", "compute_dflash_correct_drafts_and_bonus"),
     ("dflash", "dflash_commit_block"),
     ("dflash", "dflash_chain_accept_indices"),
+    ("lafa", "lafa_grouped_conv"),
+    ("lafa", "lafa_gated_residual"),
     ("dflash_sparse_verify", "pack_shard_topk"),
     ("dflash_sparse_verify", "merge_shard_topk"),
     ("dflash_sparse_verify", "sparse_chain_speculative_sampling"),
