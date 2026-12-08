@@ -7,7 +7,7 @@ gathered into a rotating slot by copy-engine peer pulls before it runs.
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -62,6 +62,9 @@ class DwdpWeights:
         self._group, self._group_rank, self._group_size = group, group_rank, group_size
         self._device, self._dummy_load = device, dummy_load
         self._release_after_attn = release_after_attn
+        self._candidates: Dict[
+            int, Tuple[object, List[Tuple[str, str, object]], Optional[Callable]]
+        ] = {}
         self._store: Optional[ShardStore] = None
         self._prefetch: Optional[SlotPrefetcher] = None
         self._running: Optional[int] = None
@@ -70,93 +73,153 @@ class DwdpWeights:
     def is_bound(self) -> bool:
         return self._store is not None
 
-    def _check_unquantized(self, layer_idx: int, proj) -> None:
-        if isinstance(proj, LinearBase) and not isinstance(
-            proj.quant_method, UnquantizedLinearMethod
-        ):
-            raise ValueError(
-                f"--kda-dwdp-size shards unquantized weights only: layer "
-                f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
-            )
-
-    def can_bind_proj(
+    def _proj_blocks(
         self,
         proj,
-        *,
         kind: str,
+        *,
         dtype: Optional[torch.dtype] = None,
-    ) -> bool:
-        """Whether ``proj`` (``'col'``, ``'row'``, or ``'replicated'``) can be sharded."""
+    ) -> Optional[int]:
+        """Return ``row_blocks`` (``>= 1`` for 1D row-sharded, ``0`` for 2D
+        column-sharded), or ``None`` if ``proj`` cannot be DWDP-sharded."""
         if kind not in ("col", "row", "replicated"):
             raise ValueError(f"Unknown DWDP projection kind: {kind!r}")
         if proj is None:
-            return False
+            return None
         if isinstance(proj, LinearBase) and not isinstance(
             proj.quant_method, UnquantizedLinearMethod
         ):
-            return False
+            return None
         w = proj.weight
         if not isinstance(w, torch.Tensor) or w.ndim != 2:
-            return False
+            return None
         if dtype is not None and w.dtype != dtype:
-            return False
+            return None
         if kind == "col":
             if isinstance(proj, MergedColumnParallelLinear):
                 if not proj.output_sizes or len(set(proj.output_sizes)) != 1:
-                    return False
+                    return None
                 blocks = len(proj.output_sizes)
             else:
                 blocks = 1
-            return w.shape[0] % (blocks * self._group_size) == 0
+            return blocks if w.shape[0] % (blocks * self._group_size) == 0 else None
         if kind == "row":
-            return (
-                w.shape[0] % self._group_size == 0 or w.shape[1] % self._group_size == 0
-            )
-        return w.shape[0] % self._group_size == 0
+            # Row-shard out_proj when rows divide group_size so every gather op
+            # is 1D contiguous (avoids strided cuMemcpy2DAsync).
+            if w.shape[0] % self._group_size == 0:
+                return 1
+            return 0 if w.shape[1] % self._group_size == 0 else None
+        return 1 if w.shape[0] % self._group_size == 0 else None
 
-    def bind_pair(self, layer_idx: int, *, owner, in_proj, out_proj) -> None:
-        self.bind_projs(
-            layer_idx,
-            owner=owner,
-            col_projs=(in_proj,),
-            row_projs=(out_proj,),
-        )
-
-    def bind_projs(
+    def register(
         self,
         layer_idx: int,
         *,
         owner,
-        col_projs: Sequence = (),
-        row_projs: Sequence = (),
-        replicated_projs: Sequence = (),
+        projs: Sequence[Tuple[str, str, object]],
+        on_bind: Optional[Callable[[], None]] = None,
     ) -> None:
-        """Bind any mix of column-parallel, row-parallel, and replicated weights into one unit."""
-        entries: List[Tuple[str, object, int]] = []
-        for kind, projs in (
-            ("col", col_projs),
-            ("row", row_projs),
-            ("replicated", replicated_projs),
+        """Register candidate ``(label, kind, proj)`` entries for all-or-nothing commit in ``build()``."""
+        if layer_idx not in self._unit_index:
+            raise ValueError(f"DWDP {self.name}: unexpected layer {layer_idx}")
+        self._candidates[layer_idx] = (owner, list(projs), on_bind)
+
+    def commit_registered(self) -> None:
+        """Bind every registered projection slot eligible across all layers of this family."""
+        if not self._candidates:
+            return
+        if len(self._candidates) != len(self.layers):
+            missing = [l for l in self.layers if l not in self._candidates]
+            logger.info(
+                "KDA DWDP %s: skipping family (layers %s not registered)",
+                self.name,
+                missing[:4],
+            )
+            return
+        first_projs = self._candidates[self.layers[0]][1]
+        slot_schema = [(label, kind) for label, kind, _ in first_projs]
+        if any(
+            [(label, kind) for label, kind, _ in self._candidates[li][1]] != slot_schema
+            for li in self.layers[1:]
         ):
-            for proj in projs:
-                self._check_unquantized(layer_idx, proj)
-                if kind == "col":
-                    if isinstance(proj, MergedColumnParallelLinear):
-                        if not proj.output_sizes or len(set(proj.output_sizes)) != 1:
-                            raise ValueError(
-                                f"DWDP {self.name}: layer {layer_idx} merged projection "
-                                f"has unequal output_sizes {proj.output_sizes}"
-                            )
-                        blocks = len(proj.output_sizes)
-                    else:
-                        blocks = 1
-                elif kind == "row":
-                    # Row-shard out_proj when rows divide group_size so every gather op
-                    # is 1D contiguous (avoids strided cuMemcpy2DAsync).
-                    blocks = 1 if proj.weight.shape[0] % self._group_size == 0 else 0
-                else:
-                    blocks = 1
-                entries.append((kind, proj, blocks))
+            logger.info(
+                "KDA DWDP %s: skipping family (projection layout differs across layers)",
+                self.name,
+            )
+            return
+
+        family_dtype: Optional[torch.dtype] = None
+        committed_indices: List[int] = []
+        skipped: List[str] = []
+        for idx, (label, kind) in enumerate(slot_schema):
+            first_proj = first_projs[idx][2]
+            if self._proj_blocks(first_proj, kind, dtype=family_dtype) is None:
+                skipped.append(label)
+                continue
+            cand_dtype = (
+                first_proj.weight.dtype if family_dtype is None else family_dtype
+            )
+            if all(
+                self._proj_blocks(
+                    self._candidates[li][1][idx][2], kind, dtype=cand_dtype
+                )
+                is not None
+                for li in self.layers
+            ):
+                family_dtype = cand_dtype
+                committed_indices.append(idx)
+            else:
+                skipped.append(label)
+
+        if skipped:
+            logger.info(
+                "KDA DWDP %s: skipping %s (quantized, incompatible shape, or mixed dtype)",
+                self.name,
+                ", ".join(skipped),
+            )
+        if not committed_indices:
+            return
+        for li in self.layers:
+            owner, projs, on_bind = self._candidates[li]
+            entries = [
+                (
+                    projs[idx][1],
+                    projs[idx][2],
+                    self._proj_blocks(projs[idx][2], projs[idx][1], dtype=family_dtype),
+                )
+                for idx in committed_indices
+            ]
+            self._bind_entries(li, owner=owner, entries=entries)
+            if on_bind is not None:
+                on_bind()
+
+    def bind_pair(self, layer_idx: int, *, owner, in_proj, out_proj) -> None:
+        entries: List[Tuple[str, object, int]] = []
+        for kind, proj in (("col", in_proj), ("row", out_proj)):
+            if isinstance(proj, LinearBase) and not isinstance(
+                proj.quant_method, UnquantizedLinearMethod
+            ):
+                raise ValueError(
+                    f"--kda-dwdp-size shards unquantized weights only: layer "
+                    f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
+                )
+            blocks = self._proj_blocks(proj, kind)
+            if blocks is None:
+                raise ValueError(
+                    f"DWDP {self.name}: layer {layer_idx} {kind} projection "
+                    f"cannot be sharded across {self._group_size} ranks"
+                )
+            entries.append((kind, proj, blocks))
+        self._bind_entries(layer_idx, owner=owner, entries=entries)
+
+    def _bind_entries(
+        self,
+        layer_idx: int,
+        *,
+        owner,
+        entries: Sequence[Tuple[str, object, int]],
+    ) -> None:
+        """Bind validated ``(kind, proj, row_blocks)`` entries into one layer unit."""
         if not entries:
             return
 
@@ -352,6 +415,8 @@ class KdaDwdp:
         ]
 
     def build(self) -> None:
+        for w in self._families:
+            w.commit_registered()
         self._families = [w for w in self._families if w.is_bound]
         if torch.cuda.is_available() and any(
             w._device.type == "cuda" for w in self._families
