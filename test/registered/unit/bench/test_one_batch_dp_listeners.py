@@ -54,6 +54,7 @@ class _FakeListener:
         counters,
         *,
         first_chunk_delay=0.0,
+        stream_barrier=None,
         chunk_delay=0.0,
         keepalives=0,
         status=200,
@@ -109,6 +110,8 @@ class _FakeListener:
                 if not body["stream"]:
                     count(body)
                     return self._reply(200, [{"text": ""}] * len(body["input_ids"]))
+                if stream_barrier is not None:
+                    stream_barrier.wait()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -246,10 +249,16 @@ class TestDpListenerSplit(CustomTestCase):
 
     def test_batch_spreads_over_listeners(self):
         delay = 0.5
-        rank0 = self._listener(first_chunk_delay=delay, serves_metrics=True)
+        # Both streamed requests must reach a listener before either can respond.
+        both_streams = threading.Barrier(2, timeout=15)
+        rank0 = self._listener(
+            first_chunk_delay=delay, serves_metrics=True, stream_barrier=both_streams
+        )
         # Rank 1's requests reach /metrics late: its warmup during the batch,
         # its batch after the batch ends.
-        rank1 = self._listener(first_chunk_delay=delay, metrics_delay=0.3)
+        rank1 = self._listener(
+            first_chunk_delay=delay, metrics_delay=0.3, stream_barrier=both_streams
+        )
         # Per rank, 3 running requests hold a batch of 5 spread over 2 ranks.
         rank0.server_info = _server_info(
             [{"dp_rank": 1, "url": rank1.url}, {"dp_rank": 0, "url": rank0.url}],
@@ -274,6 +283,7 @@ class TestDpListenerSplit(CustomTestCase):
             ),
             patch.dict(os.environ, proxy_env),
         ):
+            recorder_start = len(self.recorders)
             (result,) = self._run(rank0, cache_hit_rate=0.5)
 
         # Prompt i goes to listener i % 2, its cache prefix warmed there first.
@@ -288,11 +298,10 @@ class TestDpListenerSplit(CustomTestCase):
 
         # Chunks land under their batch index; timings span both sub-batches,
         # which ran concurrently.
-        (recorder,) = self.recorders
+        (recorder,) = self.recorders[recorder_start:]
         self.assertEqual(recorder.tokens_by_index, [1, 2, 3, 4, 5])
         self.assertEqual(result.total_output_tokens, 15)
         self.assertGreaterEqual(result.last_ttft, delay)
-        self.assertLess(result.latency, 2 * delay)
         self.assertAlmostEqual(
             result.input_throughput, BATCH_SIZE * INPUT_LEN / result.last_ttft
         )
