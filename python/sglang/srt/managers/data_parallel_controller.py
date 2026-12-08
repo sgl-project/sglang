@@ -81,7 +81,7 @@ from sglang.srt.server_args import (
 )
 from sglang.srt.utils import numa_utils
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import maybe_reindex_device_id
+from sglang.srt.utils.device import local_worker_gpu_id, maybe_reindex_device_id
 from sglang.srt.utils.log_utils import configure_logger
 from sglang.srt.utils.network import (
     NetworkAddress,
@@ -804,11 +804,14 @@ class DataParallelController:
                     rank_port_args.nccl_port = port_args.nccl_port
                     rank_port_args.instance_id = port_args.instance_id
 
-                gpu_id = (
-                    get_device().base_gpu_id
-                    + base_gpu_id
-                    + ((pp_rank % pp_size_per_node) * tp_size_per_node)
-                    + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
+                gpu_id = local_worker_gpu_id(
+                    get_device().base_gpu_id,
+                    get_device().gpu_id_step,
+                    tp_size_per_node,
+                    tp_rank,
+                    pp_rank,
+                    pp_size_per_node,
+                    dp_gpu_offset=base_gpu_id,
                 )
                 # Derive the child's EP rank for its display label.
                 moe_ep_rank = (
@@ -1021,7 +1024,18 @@ class DataParallelController:
             logger.exception("[DPC] could not report rid=%s back to the tokenizer", rid)
 
     def event_loop(self):
+        poller = zmq.Poller()
+        poller.register(self.recv_from_tokenizer, zmq.POLLIN)
+        watchdog_timeout = get_device().soft_watchdog_timeout
+        poll_timeout_ms = 100
+        if watchdog_timeout is not None:
+            # Wake to feed the watchdog even when requests stop arriving.
+            poll_timeout_ms = max(1, min(poll_timeout_ms, int(watchdog_timeout * 500)))
+
         while True:
+            self.soft_watchdog.feed()
+            if not poller.poll(poll_timeout_ms):
+                continue
             while True:
                 self.soft_watchdog.feed()
                 try:

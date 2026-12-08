@@ -120,7 +120,7 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
                 )
             )
 
-            def set_budget(available_bytes):
+            def set_budget(available_bytes, all_rank=False):
                 budgets.append(available_bytes)
                 return available_bytes
 

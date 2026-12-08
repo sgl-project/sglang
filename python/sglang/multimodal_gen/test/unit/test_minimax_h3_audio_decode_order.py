@@ -60,6 +60,7 @@ def decoder_setup(monkeypatch):
             ),
             trim_audio_to_video=False,
             post_decoding=lambda x, _args: x,
+            default_vae_decoder="full",
         ),
     )
     batch = SimpleNamespace(

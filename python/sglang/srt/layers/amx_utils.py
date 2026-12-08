@@ -65,7 +65,7 @@ def fast_preprocess_cpu(
     )
 
 
-def amx_process_weight_after_loading(weight, is_conv=False):
+def amx_process_weight_after_loading(weight, is_conv=False, is_conv1d=False):
     if weight.device != torch.device("cpu"):
         return weight
     if not cpu_has_amx_support():
@@ -73,9 +73,13 @@ def amx_process_weight_after_loading(weight, is_conv=False):
     if is_conv:
         if weight.dim() == 5:
             return torch.ops.sgl_kernel.conv3d_embed_weight_pack(weight)
-        return torch.ops.sgl_kernel.causal_conv1d_weight_pack(
-            weight.view(-1, weight.size(-1))
-        )
+        elif is_conv1d:
+            return torch.ops.sgl_kernel.conv1d_weight_pack(weight)
+        elif weight.dim() == 3 and weight.size(1) == 1:
+            return torch.ops.sgl_kernel.causal_conv1d_weight_pack(
+                weight.view(-1, weight.size(-1))
+            )
+        return torch.ops.sgl_kernel.conv1d_weight_pack(weight)
     return torch.ops.sgl_kernel.convert_weight_packed(weight)
 
 
@@ -131,6 +135,7 @@ def _amx_process_weight_after_loading(
     qweight_packed_method=None,
     *,
     is_symmetric=False,
+    is_conv1d=False,
 ) -> None:
     # Pack weight for get better performance on CPU
     devices = {getattr(module, weight_name).device for weight_name in weight_names}
@@ -153,7 +158,18 @@ def _amx_process_weight_after_loading(
 
             if transpose_dims and transpose_dims[i]:
                 weight_tensor = weight_tensor.transpose(*transpose_dims[i])
-            is_conv_weight = is_dim_conv_weight(weight_tensor)
+            if is_conv1d and weight_tensor.dtype not in (
+                torch.float16,
+                torch.bfloat16,
+            ):
+                module.use_intel_amx_backend = False
+                return
+            is_causal_conv_weight = (
+                not is_conv1d
+                and weight_tensor.dim() == 3
+                and weight_tensor.size(1) == 1
+            )
+            is_conv_weight = is_dim_conv_weight(weight_tensor) or is_conv1d
             # We don't pack weight or use intel amx backend if any weight of this module has unsupported dim.
             if (
                 (not dim_is_supported(weight_tensor))
@@ -167,12 +183,14 @@ def _amx_process_weight_after_loading(
                 return
 
             packed_weight = torch.nn.Parameter(
-                amx_process_weight_after_loading(weight_tensor, is_conv_weight),
+                amx_process_weight_after_loading(
+                    weight_tensor, is_conv=is_conv_weight, is_conv1d=is_conv1d
+                ),
                 requires_grad=False,
             )
             packed_weight.__dict__ = weight_tensor.__dict__
             setattr(module, weight_name, packed_weight)
-            if is_conv_weight and weight_tensor.dim() != 5:
+            if is_causal_conv_weight:
                 # need to use inplace copy for conv weight amx packing,
                 # as its usage in radix_linear_attention will use the original conv weight.
                 weight_tensor = weight_tensor.view(-1, weight_tensor.size(-1))
@@ -212,7 +230,7 @@ def _amx_process_weight_after_loading(
         and hasattr(module, "bias")
         and module.bias is not None
     ):
-        if is_conv_weight and module.weight.data.dim() == 5:
+        if is_conv1d or (is_conv_weight and module.weight.data.size(1) != 1):
             module.bias = torch.nn.Parameter(module.bias.data, requires_grad=False)
         else:
             module.bias = torch.nn.Parameter(
@@ -221,11 +239,15 @@ def _amx_process_weight_after_loading(
 
 
 class PackWeightMethod:
-    def __init__(self, weight_names, transpose_dims=None):
+    def __init__(self, weight_names, transpose_dims=None, is_conv1d=False):
         self.weight_names = weight_names
         self.transpose_dims = transpose_dims
+        self.is_conv1d = is_conv1d
 
     def process_weights_after_loading(self, module) -> None:
         _amx_process_weight_after_loading(
-            module, self.weight_names, self.transpose_dims
+            module,
+            self.weight_names,
+            self.transpose_dims,
+            is_conv1d=self.is_conv1d,
         )
