@@ -255,5 +255,93 @@ def test_early_release_selects_the_kernel_instance(monkeypatch, early_release):
     module.run.assert_called_once()
 
 
+@pytest.mark.parametrize("early_release", [False, True])
+def test_early_release_reaches_the_mxfp8_attention_input_finalize(
+    provider, monkeypatch, early_release
+):
+    """With an MXFP8 attention input the same boundary runs the ``_mxfp8`` finalize; the flag follows it there."""
+    p = provider
+    quantized = torch.zeros(2, 8, dtype=torch.uint8)
+    scales = torch.zeros(128 * 8 // 32, dtype=torch.uint8)
+    residual_out = torch.full((2, 8), 3.0)
+    mxfp8 = Mock(return_value=(quantized, scales, residual_out))
+    monkeypatch.setattr(
+        custom.ar_fusion, "moe_finalize_all_reduce_residual_norm_mxfp8", mxfp8
+    )
+    fusion = custom.CustomAllReduceFusion(
+        hidden_size=8,
+        defers_finalize=True,
+        attn_input_mxfp8=True,
+        finalize_early_release=early_release,
+    )
+    residual = torch.zeros(2, 8, dtype=torch.bfloat16)
+    read, updated = fusion.attn_input_fusions(p.plan)[0](
+        _handoff(), residual, p.batch, None
+    )
+    assert isinstance(read, custom.Mxfp8SwizzledInput)
+    assert updated is residual_out
+    assert mxfp8.call_args.kwargs["early_release"] is early_release
+    p.finalize.assert_not_called()
+
+    # the final norm stays bf16 and never releases early
+    fusion.final_norm_eps = p.plan.norm.variance_epsilon
+    fusion.finalize(_handoff(), residual, p.plan.norm.gemma_weight)
+    assert p.finalize.call_args.kwargs["early_release"] is False
+    assert mxfp8.call_count == 1
+
+
+@pytest.mark.parametrize("early_release", [None, False, True])
+def test_early_release_selects_the_mxfp8_kernel_instance(monkeypatch, early_release):
+    """As ``test_early_release_selects_the_kernel_instance``, for the MXFP8 op and its host entry."""
+    import inspect
+
+    from sglang.kernels.ops.communication.fused_all_reduce import push
+    from sglang.srt.layers.communication import ar_fusion
+
+    op = ar_fusion.moe_finalize_all_reduce_residual_norm_mxfp8.__wrapped__
+    schema = str(
+        torch.ops.sglang.push_moe_finalize_all_reduce_residual_norm_mxfp8.default._schema
+    )
+    assert "bool early_release=False" in schema, schema
+    assert list(
+        inspect.signature(ar_fusion._moe_residual_norm_mxfp8_fake).parameters
+    ) == list(inspect.signature(op).parameters)
+
+    comm = SimpleNamespace(world_size=4)
+    module = Mock()
+    load = Mock(return_value=module)
+    monkeypatch.setattr(push, "_module", load)
+    monkeypatch.setattr(ar_fusion._COMMS, "get", lambda world_size: comm)
+    rows, hidden, top_k = 2, 6144, 4
+    residual = torch.zeros(rows, hidden, dtype=torch.bfloat16)
+    weights = torch.ones(rows, top_k)
+    kwargs = {} if early_release is None else {"early_release": early_release}
+    quantized, scales, residual_out = op(
+        world_size=4,
+        gemm2_out=torch.zeros(rows * top_k, hidden, dtype=torch.bfloat16),
+        expanded_idx_to_permuted_idx=torch.arange(rows * top_k, dtype=torch.int32),
+        expert_weights=weights,
+        shared_output=None,
+        residual=residual,
+        norm_weight=torch.ones(hidden, dtype=torch.bfloat16),
+        eps=1e-6,
+        **kwargs,
+    )
+    assert quantized.shape == residual_out.shape == residual.shape
+    assert scales.shape == (128 * hidden // 32,)
+    assert load.call_args.args == (
+        "residual_rms_norm",
+        "moe_finalize_all_reduce_residual_norm_mxfp8",
+        4,
+        hidden,
+        ar_fusion.get_cluster_size(hidden),
+        False,  # two_shot: 2 rows
+        bool(early_release),
+        top_k,
+        weights.dtype,
+    )
+    module.run.assert_called_once()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -215,11 +215,13 @@ def moe_finalize_all_reduce_residual_norm_mxfp8(
     *,
     cluster_size: int,
     two_shot: bool,
+    early_release: bool = False,
     residual_out: Optional[torch.Tensor] = None,
     scales: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """:func:`moe_finalize_all_reduce_residual_norm` with ``out`` written only as MXFP8 (:func:`mxfp8_empty`).
 
+    :param early_release: as there; the dependents must wait before they read ``quantized`` or ``scales`` too.
     :returns: ``(quantized, scales, residual_out)``; ``residual_out`` defaults to ``residual`` (updated in place).
     ``scales``: the buffer to write, every byte of it (padding rows zeroed); allocated if None.
     """
@@ -235,6 +237,7 @@ def moe_finalize_all_reduce_residual_norm_mxfp8(
         residual.shape[1],
         cluster_size,
         two_shot,
+        early_release,
         expert_weights.shape[1],
         expert_weights.dtype,
     ).run(

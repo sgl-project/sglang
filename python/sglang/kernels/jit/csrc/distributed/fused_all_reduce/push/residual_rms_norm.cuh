@@ -79,13 +79,14 @@ void all_reduce_residual_norm_mxfp8(
   Launcher::template launch<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
 }
 
-// moe_finalize_all_reduce_residual_norm, MXFP8 out.
+// moe_finalize_all_reduce_residual_norm, MXFP8 out. `kEarlyRelease` as there: the release also precedes the quantize.
 template <
     uint32_t kWorldSize,
     uint32_t kHiddenSize,
     uint32_t kClusterSize,
     bool kUsePDL,
     bool kTwoShot,
+    bool kEarlyRelease,
     uint32_t kTopK,
     typename WeightT>
 void moe_finalize_all_reduce_residual_norm_mxfp8(
@@ -104,7 +105,8 @@ void moe_finalize_all_reduce_residual_norm_mxfp8(
   using Epi = ResidualRMSNorm<kHiddenSize, /*kQuant=*/true>;
   CallShape shape;
   const auto epi = Epi::make_quant_params(shape, quantized, scales, residual, residual_out, norm_weight, eps);
-  launch_finalize<Launcher, ONE_WAVE, kHiddenSize, kTopK, WeightT, Epi>(
+  constexpr uint32_t kFlags = ONE_WAVE | (kEarlyRelease ? TRIGGER_AFTER_REDUCE : EMPTY_FLAG);
+  launch_finalize<Launcher, kFlags, kHiddenSize, kTopK, WeightT, Epi>(
       comm, shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, epi);
 }
 

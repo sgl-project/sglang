@@ -135,6 +135,7 @@ class CustomAllReduceFusion:
                     residual=residual,
                     norm_weight=gamma,
                     eps=plan.norm.variance_epsilon,
+                    early_release=self.finalize_early_release,
                 )
             )
         return self._run_finalize(

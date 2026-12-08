@@ -476,6 +476,76 @@ def test_moe_finalize_all_reduce_residual_norm_mxfp8(rows):
     _check_quant(normalized, quantized, scales, ref_normalized)
 
 
+# Rows on both sides of the 2-shot threshold and of a 128-row scale tile; the forced cases run the other kernel.
+@pytest.mark.parametrize(
+    "rows,two_shot",
+    [(r, r >= TWO_SHOT_MIN_ROWS) for r in (1, 8, 16, 43, 44, 128, 341)]
+    + [(8, True), (64, False)],
+)
+def test_moe_finalize_all_reduce_residual_norm_mxfp8_early_release(rows, two_shot):
+    """``early_release`` on the MXFP8 entry: the codes, every scale byte (padding included) and the residual, and the
+    outputs of a dependent that waits before it reads the residual, are the same bits as without it, on every rank."""
+    _, comm = _init()
+    top_k = 4
+    gemm2 = _rand(rows * top_k, 6144, scale=0.1)
+    idx, weights = _routing(rows, top_k, torch.float32)
+    shared = _rand(rows, 6144)
+    residual, gamma = _rand(rows, 6144, same=True), _gamma(6144)
+    kwargs = dict(cluster_size=CLUSTER[6144], two_shot=two_shot)
+
+    def chain(early_release):
+        quantized, scales, res = (
+            fused_all_reduce.push.moe_finalize_all_reduce_residual_norm_mxfp8(
+                comm.obj,
+                gemm2,
+                idx,
+                weights,
+                shared,
+                residual,
+                gamma,
+                EPS,
+                early_release=early_release,
+                residual_out=torch.empty_like(residual),
+                scales=_poisoned_scales(rows, 6144),
+                **kwargs,
+            )
+        )
+        # the dependent: launched right behind, it waits for the finalize kernel, then reads the residual
+        after = fused_all_reduce.push.all_reduce_residual_norm(
+            comm.obj,
+            res,
+            res,
+            gamma,
+            EPS,
+            residual_out=torch.empty_like(residual),
+            **kwargs,
+        )
+        return (quantized, scales, res, *after)
+
+    ref = chain(False)
+    torch.cuda.synchronize()
+    normalized, _ = fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
+        comm.obj, gemm2, idx, weights, shared, residual.clone(), gamma, EPS, **kwargs
+    )
+    partial = (
+        _finalize(gemm2, idx, weights, top_k).float() + shared.float()
+    ).bfloat16()
+    ref_normalized, _ = _residual_norm_ref(_all_reduce(partial), residual, gamma)
+    _check_quant(normalized, ref[0], ref[1], ref_normalized)
+    names = ("quantized", "scales", "residual_out", "dependent out", "dependent res")
+    for _ in range(50):
+        got = chain(True)
+        torch.cuda.synchronize()
+        for name, a, b in zip(names, got, ref):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), (
+                f"{name} changed with early_release"
+            )
+    for t in got:
+        raw = t.view(torch.uint8)
+        for i, other in enumerate(_gather(raw)):
+            assert torch.equal(other, raw), f"rank {i} differs"
+
+
 def test_empty_batch():
     """No rows: empty outputs and no launch (an idle batch skips the call on every rank)."""
     _, comm = _init()

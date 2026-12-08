@@ -176,6 +176,7 @@ def _moe_residual_norm_mxfp8_fake(
     residual,
     norm_weight,
     eps,
+    early_release=False,
 ):
     return _mxfp8_fake(residual)
 
@@ -219,8 +220,10 @@ def moe_finalize_all_reduce_residual_norm_mxfp8(
     residual: torch.Tensor,
     norm_weight: torch.Tensor,
     eps: float,
+    early_release: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """:func:`moe_finalize_all_reduce_residual_norm` with the normed rows as MXFP8."""
+    """:func:`moe_finalize_all_reduce_residual_norm` with the normed rows as MXFP8;
+    ``early_release`` as there, the MXFP8 outputs included."""
     num_tokens, hidden_size = residual.shape
     return fused_all_reduce.push.moe_finalize_all_reduce_residual_norm_mxfp8(
         _COMMS.get(world_size),
@@ -233,6 +236,7 @@ def moe_finalize_all_reduce_residual_norm_mxfp8(
         eps,
         cluster_size=get_cluster_size(hidden_size),
         two_shot=_two_shot(world_size, num_tokens),
+        early_release=early_release,
         residual_out=torch.empty_like(residual),
     )
 
