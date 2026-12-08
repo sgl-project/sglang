@@ -1,10 +1,11 @@
 import unittest
+from unittest import mock
 
 import torch
 
 from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention import trtllm_mha_backend
+from sglang.srt.layers.attention import dsa_backend, trtllm_mha_backend
 from sglang.srt.layers.attention.verify_mask import (
     VerifyMask,
     maybe_create_verify_mask,
@@ -133,6 +134,67 @@ class TestTrtllmMhaVerifyMask(CustomTestCase):
         for case in (dict(topk=2), dict(chain_tree=False), dict(draft=True)):
             with self.subTest(**case):
                 self.assertIsNone(self._mask(**case))
+
+
+class TestDeepseekSparseAttnVerifyMask(CustomTestCase):
+    def _make_backend(self, *, is_draft_runner=False, skip_prefill=False):
+        backend = dsa_backend.DeepseekSparseAttnBackend.__new__(
+            dsa_backend.DeepseekSparseAttnBackend
+        )
+        backend.__dict__.update(
+            is_draft_runner=is_draft_runner,
+            skip_prefill=skip_prefill,
+            max_kv_len=_MAX_KV_LEN,
+            device="cpu",
+        )
+        return backend
+
+    def test_target_runner_sentinel_and_static_buffer(self):
+        backend = self._make_backend()
+        with mock.patch.object(
+            dsa_backend, "max_speculative_num_draft_tokens", return_value=_DRAFT
+        ):
+            sentinel = backend._unread_verify_mask(max_bs=0)
+            static = backend._unread_verify_mask(max_bs=8)
+
+        self.assertIsNotNone(sentinel)
+        self.assertEqual(
+            (sentinel.mode, sentinel.is_read, sentinel.max_bs, sentinel.buffer.numel()),
+            (TreeMaskMode.QLEN_ONLY, False, 0, 0),
+        )
+        self.assertEqual(sentinel.buffer.dtype, torch.bool)
+        self.assertTrue(sentinel.fits(0))
+        self.assertFalse(sentinel.fits(1))
+
+        self.assertIsNotNone(static)
+        self.assertEqual(
+            (static.mode, static.is_read, static.max_bs, static.buffer.numel()),
+            (TreeMaskMode.QLEN_ONLY, False, 8, 8 * _DRAFT * _DRAFT),
+        )
+        self.assertEqual(static.buffer.dtype, torch.bool)
+        self.assertTrue(static.fits(8))
+        self.assertFalse(static.fits(9))
+
+        backend._verify_mask = static
+        self.assertIs(backend.verify_mask, static)
+
+    def test_skipped_for_draft_or_decode_only_or_no_spec(self):
+        with mock.patch.object(
+            dsa_backend, "max_speculative_num_draft_tokens", return_value=_DRAFT
+        ):
+            for label, kwargs in (
+                ("draft runner", dict(is_draft_runner=True)),
+                ("skip prefill", dict(skip_prefill=True)),
+            ):
+                with self.subTest(label):
+                    backend = self._make_backend(**kwargs)
+                    self.assertIsNone(backend._unread_verify_mask(max_bs=8))
+
+        backend = self._make_backend()
+        with mock.patch.object(
+            dsa_backend, "max_speculative_num_draft_tokens", return_value=None
+        ):
+            self.assertIsNone(backend._unread_verify_mask(max_bs=8))
 
 
 class TestTreeMaskNumel(CustomTestCase):
