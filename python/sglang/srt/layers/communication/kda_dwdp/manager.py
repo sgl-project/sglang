@@ -39,7 +39,8 @@ logger = logging.getLogger(__name__)
 # The running layer's slot and the next sharded layer's, gathered while it runs.
 NUM_SLOTS = 2
 # Pure TP: below this many rows a layer's FFN does not wait for the next layer's
-# gather. Measured choice: just above the largest prefill CUDA graph bucket (8192)
+# gather, which overlaps the MoE instead; the next layer's start still waits for it.
+# Measured choice: just above the largest prefill CUDA graph bucket (8192)
 # of the Kimi-K3.1 GB300 recipes, so a graph-captured pass gets no extra break.
 _PURE_TP_WAIT_MIN_TOKENS = 8193
 
@@ -292,8 +293,6 @@ class KdaDwdp:
                 group_size,
                 tp_group.rank_in_group,
             )
-        # Pure TP only: below this many rows a layer's FFN does not wait for the
-        # next layer's gather; that layer's own start still waits for its slot.
         self._wait_min_tokens = _PURE_TP_WAIT_MIN_TOKENS if tp_only else 0
         # Every rank creates every subgroup, in the same order (torch.distributed contract).
         groups = [dist.new_group(m, backend="gloo") for m in group_members]
@@ -331,11 +330,7 @@ class KdaDwdp:
         return any(w.needs_layer_hook(layer_idx) for w in self._families)
 
     def waits_for_issued(self, num_tokens: int) -> bool:
-        """Whether a layer of ``num_tokens`` rows holds its FFN until the gathers its
-        start issued land (``wait_issued``): always under attention DP; on pure TP
-        only from ``_PURE_TP_WAIT_MIN_TOKENS`` rows, below which the gather
-        overlaps the MoE rather than stalling a short attention. Host-side and
-        static per captured graph, so a small graph gets no extra break for it."""
+        """Whether the FFN waits for the gathers this layer's start issued."""
         return num_tokens >= self._wait_min_tokens
 
     # Eager breaks, so a gather may stay in flight across captured prefill graph segments.

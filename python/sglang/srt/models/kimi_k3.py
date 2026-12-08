@@ -3524,7 +3524,14 @@ class KimiK3DecoderLayer(nn.Module):
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
         dwdp = self._kda_dwdp
-        if dwdp is not None and dwdp.tp_split and not get_forward().sp_active:
+        # The pass's token count: positions are never sequence-sharded.
+        num_tokens = positions.shape[0]
+        # Not sp_active: the stack's first attn_boundary.prepare sets it, below.
+        if (
+            dwdp is not None
+            and dwdp.tp_split
+            and not layernorm_sp.runs_sp(forward_batch.forward_mode, num_tokens)
+        ):
             # TP-split DWDP: outside sequence parallelism the shared experts run
             # TP-sharded on this rank's shard; nothing to gather.
             dwdp = None
@@ -3548,8 +3555,7 @@ class KimiK3DecoderLayer(nn.Module):
             after_gather=after_gather,
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        # The batch's token count: positions are never sequence-sharded.
-        if dwdp is not None and dwdp.waits_for_issued(positions.shape[0]):
+        if dwdp is not None and dwdp.waits_for_issued(num_tokens):
             dwdp.wait_issued()
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
