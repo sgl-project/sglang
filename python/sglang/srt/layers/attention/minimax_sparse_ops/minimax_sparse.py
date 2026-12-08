@@ -24,9 +24,9 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.topk_sparse import (
     flash_prefill_with_gqa_share_sparse,
 )
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils.aiter import use_aiter_gfx95
 
-_use_aiter_gfx95 = envs.SGLANG_USE_AITER.get() and is_hip() and is_gfx95_supported()
+_use_aiter_gfx95 = use_aiter_gfx95()
 
 logger = logging.getLogger(__name__)
 _msa_fallback_warned = False
