@@ -416,78 +416,12 @@ def _resolve_deepseek_v41_encoder_replay(server_args: ServerArgs, cfg) -> None:
         )
 
 
-def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
-    from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
-        is_unified_kv_triton,
-    )
+def _resolve_deepseek_v41_decoder_replay(server_args: ServerArgs, cfg) -> None:
+    """Turn decoder SWA bounded replay on unless the configuration cannot run it.
 
-    cfg = resolving_view(server_args)
-    if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
-        if cfg.enable_encoder_swa_bounded_replay:
-            raise ValueError(
-                "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
-            )
-        return
-    if (
-        cfg.dsv4_attn_backend == "trtllm"
-        and cfg.cuda_graph_config.prefill.backend
-        not in (Backend.DISABLED, Backend.BREAKABLE)
-    ):
-        raise ValueError(
-            "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
-            "disabled or breakable"
-        )
-    _resolve_deepseek_v41_encoder_replay(server_args, cfg)
-
-    unsupported = (
-        (
-            "speculative decoding other than DSpark",
-            cfg.speculative_algorithm is not None
-            and str(cfg.speculative_algorithm).upper() != "DSPARK",
-        ),
-        ("HiSparse", cfg.enable_hisparse),
-        ("the unified KV layout", is_unified_kv_triton()),
-        ("two-batch overlap", cfg.enable_two_batch_overlap),
-        ("pipeline parallelism", cfg.pp_size > 1),
-    )
-    for feature, enabled in unsupported:
-        if enabled:
-            raise ValueError(
-                f"DeepSeek-V4.1 does not support {feature} yet; disable it to "
-                "serve this model."
-            )
-
-    if cfg.disaggregation_mode != "null" and cfg.speculative_algorithm is not None:
-        from sglang.srt.speculative.ragged_verify import (
-            RaggedVerifyMode,
-            read_ragged_verify_mode,
-        )
-
-        # CP size may still be implicit here; validate_deepseek_v4_cp resolves it.
-        supported_prefill_cp = (
-            cfg.disaggregation_mode == "prefill"
-            and cfg.enable_prefill_cp
-            and cfg.cp_strategy == "interleave"
-        )
-        if (
-            read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
-            or cfg.disaggregation_transfer_backend
-            not in ("mooncake", "nixl", "mori", "ascend")
-            or (
-                (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
-                and not supported_prefill_cp
-            )
-            or cfg.dcp_size != 1
-        ):
-            raise ValueError(
-                "DeepSeek-V4.1 DSpark PD requires static verify, Mooncake, NIXL, "
-                "MoRI, or Ascend, DCP=1, and CP=1 "
-                "on decode. Prefill CP requires "
-                "--enable-prefill-cp with the interleave strategy. "
-                "DP attention is supported when "
-                "both servers use the same block size and target/draft KV layout."
-            )
-
+    An explicit --enable-decoder-swa-bounded-replay fails on an incompatible
+    feature; the unset default resolves to off instead.
+    """
     incompatible = (
         (
             "prefill CP with the prefill CUDA graph",
@@ -542,3 +476,77 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         enable_decoder_swa_bounded_replay=enabled,
     )
     logger.info("DeepSeek-V4.1 decoder SWA bounded replay resolved to %s", enabled)
+
+
+def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
+    from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+        is_unified_kv_triton,
+    )
+
+    cfg = resolving_view(server_args)
+    if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
+        if cfg.enable_encoder_swa_bounded_replay:
+            raise ValueError(
+                "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
+            )
+        return
+    if (
+        cfg.dsv4_attn_backend == "trtllm"
+        and cfg.cuda_graph_config.prefill.backend
+        not in (Backend.DISABLED, Backend.BREAKABLE)
+    ):
+        raise ValueError(
+            "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
+            "disabled or breakable"
+        )
+    unsupported = (
+        (
+            "speculative decoding other than DSpark",
+            cfg.speculative_algorithm is not None
+            and str(cfg.speculative_algorithm).upper() != "DSPARK",
+        ),
+        ("HiSparse", cfg.enable_hisparse),
+        ("the unified KV layout", is_unified_kv_triton()),
+        ("two-batch overlap", cfg.enable_two_batch_overlap),
+        ("pipeline parallelism", cfg.pp_size > 1),
+    )
+    for feature, enabled in unsupported:
+        if enabled:
+            raise ValueError(
+                f"DeepSeek-V4.1 does not support {feature} yet; disable it to "
+                "serve this model."
+            )
+
+    if cfg.disaggregation_mode != "null" and cfg.speculative_algorithm is not None:
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        # CP size may still be implicit here; validate_deepseek_v4_cp resolves it.
+        supported_prefill_cp = (
+            cfg.disaggregation_mode == "prefill"
+            and cfg.enable_prefill_cp
+            and cfg.cp_strategy == "interleave"
+        )
+        if (
+            read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+            or cfg.disaggregation_transfer_backend
+            not in ("mooncake", "nixl", "mori", "ascend")
+            or (
+                (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
+                and not supported_prefill_cp
+            )
+            or cfg.dcp_size != 1
+        ):
+            raise ValueError(
+                "DeepSeek-V4.1 DSpark PD requires static verify, Mooncake, NIXL, "
+                "MoRI, or Ascend, DCP=1, and CP=1 "
+                "on decode. Prefill CP requires "
+                "--enable-prefill-cp with the interleave strategy. "
+                "DP attention is supported when "
+                "both servers use the same block size and target/draft KV layout."
+            )
+
+    _resolve_deepseek_v41_encoder_replay(server_args, cfg)
+    _resolve_deepseek_v41_decoder_replay(server_args, cfg)
