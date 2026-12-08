@@ -26,7 +26,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDevicePoolEntry(CustomTestCase):
@@ -456,6 +456,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             return [sum(item) for item in sizes]
 
         linker = object.__new__(MooncakeDirectLinker)
+        linker.staging = None
         linker.num_layers = group.num_layers
         linker.load_layer_group, linker.load_threads = 3, 1
         linker.load_io_executor = ThreadPoolExecutor(1)
