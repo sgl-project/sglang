@@ -80,6 +80,9 @@ pub enum ApiError {
     #[error("bad request: {0}")]
     BadRequest(String),
 
+    #[error("cannot lower this request to /generate: {0}")]
+    OpenAiLowering(&'static str),
+
     #[error("model not found: {0}")]
     ModelNotFound(String),
 
@@ -217,6 +220,9 @@ impl ApiError {
     fn class(&self) -> ErrorClass {
         match self {
             ApiError::BadRequest(_) => ErrorClass::BadRequest,
+            ApiError::OpenAiLowering("engine_settings_unknown") => ErrorClass::NoTarget,
+            ApiError::OpenAiLowering("generate_serialization") => ErrorClass::Internal,
+            ApiError::OpenAiLowering(_) => ErrorClass::BadRequest,
             ApiError::SamplingContract { .. } => ErrorClass::BadRequest,
             ApiError::ModelNotFound(_) => ErrorClass::NotFound,
             ApiError::WorkerControl(error) => match error {
@@ -259,6 +265,7 @@ impl ApiError {
     fn error_code(&self) -> &'static str {
         match self {
             ApiError::BadRequest(_) => "bad_request",
+            ApiError::OpenAiLowering(_) => "openai_lowering_failed",
             // Shares `ErrorClass::BadRequest` (and thus the 400) with
             // `BadRequest`, but keeps its own code: an operator rolling a
             // sampling contract across a fleet has to be able to alert on
@@ -298,6 +305,7 @@ impl ApiError {
             ApiError::PrefillFailed { status } => *status,
             ApiError::BadRequest(_)
             | ApiError::SamplingContract { .. }
+            | ApiError::OpenAiLowering(_)
             | ApiError::ModelNotFound(_)
             | ApiError::UpstreamUnreachable { .. }
             | ApiError::UpstreamTimeout { .. }
@@ -459,6 +467,7 @@ impl ApiError {
             }
             ApiError::BadRequest(_)
             | ApiError::ModelNotFound(_)
+            | ApiError::OpenAiLowering(_)
             | ApiError::SamplingContract { .. }
             | ApiError::UnsupportedEndpoint { .. }
             | ApiError::WorkerControl(_) => self.to_string(),

@@ -43,6 +43,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     largest_fitting_chunk,
     window_retirement,
 )
+from sglang.srt.mem_cache.kv.state_storage import StateStorage
 
 
 def estimate_swa_kv_tokens(
@@ -111,8 +112,19 @@ class PrefillBudget:
     prices_by_demand = False
 
     def __init__(self, allocator, tree_cache, *, num_mixed_decode_tokens: int = 0):
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
         self.allocator = allocator
         self.tree_cache = tree_cache
+        self._state = getattr(allocator, "state", None)
+        # Fixed pools only need admission-time state-slot accounting when an
+        # external linker can pin and defer releasing evicted state slots.
+        self.has_state_slots = (
+            isinstance(self._state, StateStorage)
+            and isinstance(tree_cache, UnifiedRadixCache)
+            and tree_cache.has_pinned_device_slots
+        )
+        self.pending_state_slots = 0
         # Logical token alignment width: one allocator page, or a full CP group.
         self.page_size = allocator.page_size
         if is_cp_sharded_padded():
@@ -171,7 +183,9 @@ class PrefillBudget:
         return self.remaining_total > 0 and self.remaining_current > 0
 
     def request_state_slots(self, req) -> int:
-        return 0
+        if not self.has_state_slots:
+            return 0
+        return self._state.pending_request_slots(self.tree_cache.req_to_token_pool, req)
 
     def request_held_state_slots(self, req) -> int:
         return 0
@@ -180,7 +194,7 @@ class PrefillBudget:
         return 0
 
     def state_slots_exhausted(self) -> bool:
-        return False
+        return not self.state_slots_fit(1)
 
     def admits_more(self) -> bool:
         """Whether the pass may admit another request: capacity remains
@@ -188,7 +202,24 @@ class PrefillBudget:
         return self.has_capacity() and not self.state_slots_exhausted()
 
     def state_slots_fit(self, state_slots: int) -> bool:
-        return True
+        if not self.has_state_slots:
+            return True
+        available = self._state.slots.schedulable_available_size()
+        if self.tree_cache.supports_mamba() and not self.tree_cache.request_mamba_only:
+            available += self.tree_cache.mamba_evictable_size(include_pinned=False)
+        return self.pending_state_slots + state_slots <= available
+
+    def prepare_state_slots(self, state_slots: int) -> bool:
+        """Make fixed-pool state budget available before committing admission."""
+        if not self.has_state_slots or self.prices_by_demand:
+            return True
+        needed = self.pending_state_slots + state_slots
+        slots = self._state.slots
+        if slots.slots_fit(needed):
+            return True
+        if self.tree_cache.supports_mamba() and not self.tree_cache.request_mamba_only:
+            self.tree_cache.evict_for_alloc(KVDemand(state_slots=needed))
+        return slots.slots_fit(needed)
 
     def check_prefill(
         self,
@@ -211,6 +242,7 @@ class PrefillBudget:
         return (
             (True, chunk_limit)
             if total_tokens + state_slots * self.state_slot_cost < self.remaining_total
+            and self.state_slots_fit(state_slots)
             else (False, None)
         )
 
@@ -232,7 +264,7 @@ class PrefillBudget:
         that price a request's chunking; a fixed pool charges tokens."""
         return paged_input + state_slots * self.state_slot_cost <= min(
             self.remaining_current, self.remaining_total
-        )
+        ) and self.state_slots_fit(state_slots)
 
     def ignore_eos_decode_fits(
         self,
@@ -310,11 +342,17 @@ class PrefillBudget:
         )
         self.total_offset += immediate + max_new_tokens
         self.current_offset += immediate
+        self.pending_state_slots += state_slots
         if commit_unfinished:
             # Later passes allocate the rest, so only the total carries it.
             self.total_offset += (
                 self.ceil_paged_tokens(unfinished_input_len) + deferred_max_new_tokens
             )
+
+    def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        """Commit the window rows the running requests ``reqs`` may still add
+        as they decode ``max_new_tokens`` more each; pools of their own commit
+        only their token rows, which `total_offset` charges."""
 
 
 class SWAPrefillBudget(PrefillBudget):
@@ -633,6 +671,7 @@ class ChainPrefillBudget(PrefillBudget):
         request_rows=0,
         extra_tokens=0,
         cached_tokens=0,
+        held_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> KVDemand:
         """What one request still needs over this pool's windows, built for
         ``purpose`` as every site builds it (`demand.demand_inputs`).
@@ -652,6 +691,7 @@ class ChainPrefillBudget(PrefillBudget):
             request_rows if self.has_request_rows else 0,
             extra_tokens,
             cached_tokens,
+            tuple(sorted(held_window_tokens.items())) if held_window_tokens else (),
         )
         demand = self._demands.get(key)
         if demand is None:
@@ -671,6 +711,7 @@ class ChainPrefillBudget(PrefillBudget):
                 cached_tokens=cached_tokens,
                 host_hit_lengths=host_hit_lengths,
                 extra_tokens=extra_tokens,
+                held_window_tokens=held_window_tokens,
             ).demand()
             demand = msgspec.structs.replace(
                 demand, window_tokens=MappingProxyType(demand.window_tokens)
@@ -1214,6 +1255,46 @@ class ChainPrefillBudget(PrefillBudget):
         for name, _ in self.windows:
             self.window_offsets[name] += committed.window_tokens[name]
             self.window_current_offsets[name] += now.window_tokens[name]
+
+    def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        """Commit to each window what the running requests ``reqs`` may still
+        add to it, decoding ``max_new_tokens`` more each (`DemandPurpose.RUNNING`);
+        this pass's forward rows are unchanged."""
+        if not self.windows:
+            return
+        for req, new_tokens in zip(reqs, max_new_tokens):
+            growth = self.request_demand(
+                0,
+                new_tokens,
+                purpose=DemandPurpose.RUNNING,
+                held_window_tokens=self._retiring_window_rows(req),
+            )
+            # With mixed chunked prefill, `__init__` already counts the row this
+            # request decodes in this pass (`num_mixed_decode_tokens`), and the
+            # growth counts it again: one row per mixed decode in each window.
+            # Accepted, as the token sub-pool counts it twice alike: `total_offset`
+            # takes both the mixed decode tokens and each running request's
+            # estimated decode.
+            for name, tokens in growth.window_tokens.items():
+                self.window_offsets[name] += tokens
+
+    def _retiring_window_rows(self, req) -> Dict[str, int]:
+        """The rows running request ``req`` holds in each window that its
+        decode's retirement slides over: past those it may not free
+        (`window_dead_lo`) and those the window retired (its own cursor)."""
+        # None before its first decode step, which retires nothing
+        # (`ScheduleBatch.maybe_evict_swa`); under overlap its prefill may still
+        # run, and a prefix-sharing tree takes that prompt once it is done.
+        if req.decode_batch_idx == 0:
+            return {}
+        kv = req.kv
+        dead_lo = kv.window_dead_lo(self.page_size)
+        return {
+            name: max(
+                0, kv.kv_allocated_len - max(dead_lo, kv.get_evicted_seqlen(name))
+            )
+            for name, _ in self.windows
+        }
 
     def _load_back_demand(
         self,
