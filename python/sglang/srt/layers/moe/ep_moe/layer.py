@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.dp_attention import (
+    deployment_attn_dp_size,
+    get_dp_global_num_tokens,
     get_is_extend_in_batch,
+    is_dp_attention_enabled,
     set_is_extend_in_batch,
 )
 from sglang.srt.layers.moe import (
@@ -315,13 +318,23 @@ class DeepEPMoE(FusedMoE):
     ) -> torch.Tensor:
         hidden_states, _, topk_ids, _, masked_m, _ = dispatch_output
         if self.xpu_grouped_activation_type is not None:
+            dp_attention = is_dp_attention_enabled()
+            num_step_tokens = _xpu_masked_step_tokens(
+                num_local_tokens=topk_ids.shape[0],
+                ep_size=self.moe_ep_size,
+                capacity=hidden_states.shape[1],
+                dp_global_num_tokens=(
+                    get_dp_global_num_tokens() if dp_attention else None
+                ),
+                attn_dp_size=deployment_attn_dp_size() if dp_attention else 1,
+            )
+            if num_step_tokens == 0:
+                return hidden_states
             return _xpu_masked_grouped_experts(
                 hidden_states=hidden_states,
                 masked_m=masked_m,
                 num_topk=topk_ids.shape[1],
-                # Batches are padded to the attention TP size,
-                # so every EP rank dispatches as many tokens as this one.
-                num_step_tokens=topk_ids.shape[0] * self.moe_ep_size,
+                num_step_tokens=num_step_tokens,
                 w13=self.w13_weight,
                 w2=self.w2_weight,
                 activation_type=self.xpu_grouped_activation_type,
@@ -395,6 +408,28 @@ def _check_xpu_masked_moe_layer(
         raise NotImplementedError(
             "The Intel XPU low-latency MoE path does not apply " + ", ".join(unapplied)
         )
+
+
+def _xpu_masked_step_tokens(
+    *,
+    num_local_tokens: int,
+    ep_size: int,
+    capacity: int,
+    dp_global_num_tokens: Optional[List[int]],
+    attn_dp_size: int,
+) -> int:
+    """Upper bound on the tokens all EP ranks dispatched this step.
+
+    A grouped-GEMM view shorter than the rows a rank received computes them
+    wrong, and an empty one faults, so this must never undercount."""
+    if dp_global_num_tokens is None:
+        # Batches are padded to the attention TP size,
+        # so every EP rank dispatches as many tokens as this one.
+        return num_local_tokens * ep_size
+    if len(dp_global_num_tokens) == attn_dp_size:
+        return sum(dp_global_num_tokens)
+    # Without the MLP gather only this rank's count is published.
+    return capacity
 
 
 def _xpu_grouped_activation_type(

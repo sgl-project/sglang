@@ -378,7 +378,16 @@ def _check_mooncake_xpu_scope(cfg: Any) -> None:
     if cfg.nnodes > 1:
         unsupported.append("more than one node (--nnodes)")
     if attn_dp_enabled_of(cfg):
-        unsupported.append("DP attention (--attn-dp-size)")
+        # Validated only with one attention rank per DP group, where a rank
+        # dispatches its own batch unsplit; graphs would bake the step's token
+        # count in at capture.
+        if cfg.attn_dp_size != cfg.tp_size:
+            unsupported.append("DP attention with --attn-dp-size below --tp")
+        cg_config = cfg.cuda_graph_config
+        if cg_config is not None and cg_config.decode.backend != Backend.DISABLED:
+            unsupported.append(
+                "decode graphs with DP attention (add --disable-decode-cuda-graph)"
+            )
     if cfg.enable_two_batch_overlap or cfg.enable_single_batch_overlap:
         unsupported.append("two- or single-batch overlap")
     if cfg.elastic_ep_backend is not None:
@@ -398,16 +407,22 @@ def _check_mooncake_xpu_scope(cfg: Any) -> None:
 
 
 def _fit_batches_to_mooncake_dispatch(server_args: Any, cfg: Any) -> None:
-    # A Mooncake EP dispatch takes at most this many tokens per rank, and TP
-    # attention puts 1/tp_size of each batch on every rank.
-    limit = envs.SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get() * cfg.tp_size
+    # A Mooncake EP dispatch takes at most this many tokens per rank. A DP group's
+    # batch is split over its attention TP ranks only. chunked_prefill_size is
+    # already per DP group here; max_running_requests is still the global total.
+    per_rank = envs.SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+    chunk_limit = per_rank * (cfg.tp_size // cfg.attn_dp_size)
     chunked = cfg.chunked_prefill_size
-    if chunked is None or chunked <= 0 or chunked > limit:
-        declare_resolution(server_args, "_handle_a2a_moe", chunked_prefill_size=limit)
-        logger.warning(
-            f"chunked_prefill_size set to {limit} to fit Mooncake EP's per-rank "
-            "dispatch (SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK x tp_size)"
+    if chunked is None or chunked <= 0 or chunked > chunk_limit:
+        declare_resolution(
+            server_args, "_handle_a2a_moe", chunked_prefill_size=chunk_limit
         )
+        logger.warning(
+            f"chunked_prefill_size set to {chunk_limit} to fit Mooncake EP's "
+            "per-rank dispatch (SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK"
+            " x attention TP size)"
+        )
+    limit = per_rank * cfg.tp_size
     if cfg.max_running_requests is None or cfg.max_running_requests > limit:
         declare_resolution(server_args, "_handle_a2a_moe", max_running_requests=limit)
         logger.warning(

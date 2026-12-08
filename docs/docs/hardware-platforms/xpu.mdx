@@ -280,10 +280,10 @@ sglang serve                         \
 
 | Item | Status |
 |---|---|
-| Parallelism | Expert parallelism over the TP ranks of one node (`--ep-size` equal to `--tp`). DP attention, two- and single-batch overlap, elastic EP, speculative decoding, `--disable-attn-tp-gather` and multiple nodes are rejected at startup |
+| Parallelism | Expert parallelism over the TP ranks of one node (`--ep-size` equal to `--tp`), with TP attention or with DP attention at `--attn-dp-size` equal to `--tp`. DP attention with attention TP, DP attention with XPU decode graphs, two- and single-batch overlap, elastic EP, speculative decoding, `--disable-attn-tp-gather` and multiple nodes are rejected at startup |
 | MoE weights | BF16, with gated SiLU or GELU experts. Quantized MoE, expert biases, `gemm1_alpha`/`gemm1_beta`, clamp or SwiGLU limits and router weights applied on the input are rejected when the model is built |
 | Dispatch mode | Low latency; `--deepep-mode auto` resolves to it |
-| Batch size | Prefill chunks and running requests are capped at `SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` (default 128) times `--tp`, i.e. 512 at TP4. Raise the variable (up to 1024) for larger batches, at the cost of a larger EP buffer |
+| Batch size | Running requests are capped at `SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` (default 128) times `--tp`, i.e. 512 at TP4. Prefill chunks are capped at that variable times the attention TP size: 512 at TP4, 128 per DP rank with DP attention. Raise the variable (up to 1024) for larger batches, at the cost of a larger EP buffer |
 | XPU graphs | Not validated with Mooncake EP; they are off by default on XPU |
 | Mooncake | v0.3.14 or newer, built from source with `-DUSE_XPU=ON -DWITH_EP=ON`. A CUDA-built or older Mooncake is rejected at startup |
 | GPUs | Validated on 4x Intel Arc Pro B60 (Xe2 / BMG) with Qwen/Qwen3-30B-A3B. The GPUs need peer-to-peer access, and the ranks must share a host and PID namespace |

@@ -2809,7 +2809,7 @@ class TestMooncakeA2aArgs(CustomTestCase):
         server_args = self._handle("xpu")
         self.assertEqual(resolution_result(server_args, "ep_size"), 4)
         for kwargs in (
-            {"attn_dp_size": 4},
+            {"attn_dp_size": 2},
             {"enable_two_batch_overlap": True},
             {"enable_single_batch_overlap": True},
             {"nnodes": 2},
@@ -2820,6 +2820,8 @@ class TestMooncakeA2aArgs(CustomTestCase):
             with self.subTest(**kwargs):
                 with self.assertRaisesRegex(ValueError, "on XPU supports"):
                     self._handle("xpu", **kwargs)
+        # One attention rank per DP group dispatches its own batch unsplit.
+        self._handle("xpu", attn_dp_size=4)
         # The restriction is XPU's alone.
         self._handle("cuda", attn_dp_size=4)
 
@@ -2842,6 +2844,15 @@ class TestMooncakeA2aArgs(CustomTestCase):
                 resolution_result(server_args, "chunked_prefill_size"), 256
             )
             self.assertEqual(resolution_result(server_args, "max_running_requests"), 64)
+            # Under DP attention a rank dispatches its DP group's chunk unsplit,
+            # while max_running_requests stays the total over all DP groups.
+            server_args = self._handle("xpu", attn_dp_size=4)
+            self.assertEqual(
+                resolution_result(server_args, "chunked_prefill_size"), 128
+            )
+            self.assertEqual(
+                resolution_result(server_args, "max_running_requests"), 512
+            )
             self.assertIsNone(
                 resolution_result(self._handle("cuda"), "chunked_prefill_size")
             )
