@@ -5,7 +5,7 @@ from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
 from sglang.test.mlu.test_utils import QWEN3_8B_WEIGHTS_PATH
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 
-register_mlu_ci(est_time=112, suite="nightly-test-1-mlu", nightly=True)
+register_mlu_ci(est_time=128, suite="nightly-test-1-mlu", nightly=True)
 
 
 class TestQwen38BMLU(GSM8KMixin, DefaultServerBase):
