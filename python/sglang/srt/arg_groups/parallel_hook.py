@@ -930,6 +930,11 @@ def handle_eplb_and_dispatch(server_args: Any):
                 "--eplb-async-rebalance does not support elastic EP; its "
                 "post-scale rebalance reloads experts from disk between chunks."
             )
+        if cfg.enable_memory_saver:
+            raise ValueError(
+                "--eplb-async-rebalance moves the routed expert weights out of the "
+                "memory that --enable-memory-saver releases."
+            )
         if cfg.eplb_rebalance_layers_per_chunk is not None:
             logger.warning(
                 "--eplb-rebalance-layers-per-chunk is ignored with "

@@ -136,7 +136,19 @@ class EPLBManager:
             return
 
         if self._async_migrator is not None and not is_post_scale_rebalance:
-            yield from self._rebalance_async()
+            from sglang.srt.eplb.eplb_async_migrator import AsyncRebalanceAborted
+
+            try:
+                yield from self._rebalance_async()
+            except AsyncRebalanceAborted:
+                # All ranks stop at the same layer; installed layers keep the new placement.
+                logger.error(
+                    "[EPLBManager] async rebalance aborted, rebalancing stays off",
+                    exc_info=True,
+                )
+                self._async_job = None
+                self._rebalance_disabled_reason = "async rebalance aborted"
+                self._rebalance_disabled_logged = False
             return
 
         logger.info("[EPLBManager] rebalance start")
@@ -268,12 +280,21 @@ class EPLBManager:
 
         for layer_id in job.changed_layer_ids:
             self._async_migrator.issue_layer(job, layer_id)
+            layer_passes, layer_start = 0, time.time()
             while True:
                 yield
                 passes += 1
+                layer_passes += 1
                 if self._async_migrator.layer_ready(job, layer_id):
                     break
             self._async_migrator.install_layer(job, layer_id)
+            logger.debug(
+                "[EPLBManager] layer %d installed: read %.3fs, wall %.3fs, passes %d",
+                layer_id,
+                job.read_s_of_layer.get(layer_id, float("nan")),
+                time.time() - layer_start,
+                layer_passes,
+            )
 
         self._async_job = None
 

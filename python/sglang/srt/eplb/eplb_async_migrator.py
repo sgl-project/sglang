@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import threading
 import time
@@ -125,35 +126,52 @@ class MooncakeExpertTransport(ExpertTransport):
     def __init__(self):
         from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 
+        # Per-allocation registration can exceed Mooncake's 1 MiB handshake default.
+        os.environ.setdefault("MC_HANDSHAKE_MAX_LENGTH", str(64 << 20))
         self._engine = get_mooncake_transfer_engine()
         if self._engine is None:
             raise RuntimeError(
                 "--eplb-async-rebalance moves experts through the Mooncake "
                 "transfer engine, which is not initialized in this process."
             )
-        self._remote: List[Tuple[str, Dict[int, List[Tuple[int, int]]]]] = []
+        self._remote: List[
+            Tuple[str, Dict[int, List[Tuple[int, int]]], List[Tuple[int, int]]]
+        ] = []
+        self._registered: Dict[int, int] = {}
+        self._fabric_pool: Optional[torch.cuda.MemPool] = None
 
     def _register(self, tensor: torch.Tensor) -> None:
-        if not tensor.is_contiguous():
+        if not is_expert_major_dense(tensor):
             raise ValueError(
-                "--eplb-async-rebalance reads each expert as one byte range, so expert "
-                f"weights must be contiguous; got shape {tuple(tensor.shape)} with "
-                f"strides {tensor.stride()} (SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE "
-                "stores experts strided)."
+                "--eplb-async-rebalance reads each expert as one byte range, so each "
+                "expert's slice must be dense and the slices back to back; got shape "
+                f"{tuple(tensor.shape)} with strides {tensor.stride()}."
             )
-        ret = self._engine.engine.register_memory(
+        # NVLink registers driver allocations; expandable segments split a tensor.
+        for base, size in driver_allocation_ranges(
             tensor.data_ptr(), tensor.numel() * tensor.element_size()
-        )
-        if ret != 0:
-            raise RuntimeError(f"Mooncake register_memory failed (ret={ret})")
+        ):
+            if base in self._registered:
+                continue
+            ret = self._engine.engine.register_memory(base, size)
+            if ret != 0:
+                raise RuntimeError(f"Mooncake register_memory failed (ret={ret})")
+            self._registered[base] = size
 
     def prepare(self, routed_experts_weights_of_layer, staging):
         from sglang.srt.distributed.parallel_state import get_world_group
 
+        if os.environ.get("MC_FORCE_MNNVL", "0").lower() in ("1", "true"):
+            self._move_to_fabric_memory(routed_experts_weights_of_layer, staging)
         local: Dict[int, List[Tuple[int, int]]] = {}
         for layer_id, tensors in routed_experts_weights_of_layer.items():
             descs = []
-            for tensor in tensors:
+            for tensor, buffer in zip(tensors, staging, strict=True):
+                if tensor.stride() != buffer.stride():
+                    raise ValueError(
+                        f"layer {layer_id} expert weight strides {tensor.stride()} "
+                        f"differ from the staging buffer's {buffer.stride()}."
+                    )
                 self._register(tensor)
                 descs.append(
                     (tensor.data_ptr(), tensor[0].numel() * tensor.element_size())
@@ -165,27 +183,217 @@ class MooncakeExpertTransport(ExpertTransport):
         cpu_group = get_world_group().cpu_group
         gathered = [None] * torch.distributed.get_world_size(cpu_group)
         torch.distributed.all_gather_object(
-            gathered, (self._engine.get_session_id(), local), group=cpu_group
+            gathered,
+            (self._engine.get_session_id(), local, sorted(self._registered.items())),
+            group=cpu_group,
         )
         self._remote = gathered
+        self._map_remote_allocations(torch.distributed.get_rank(cpu_group), staging[0])
+
+    def _move_to_fabric_memory(self, routed_experts_weights_of_layer, staging):
+        # NVLink reads need fabric memory and map peers per allocation: one per layer.
+        from mooncake.allocator import NVLinkAllocator
+
+        device = staging[0].device
+        time_start = time.perf_counter()
+        with torch.cuda.device(device):
+            self._fabric_pool = torch.cuda.MemPool(
+                NVLinkAllocator.get_allocator(device).allocator()
+            )
+        move_storages_to_pool(
+            [*routed_experts_weights_of_layer.values(), staging],
+            self._fabric_pool,
+            device,
+        )
+        logger.info(
+            f"[EPLBManager] moved routed expert weights to fabric memory in "
+            f"{time.perf_counter() - time_start:.1f}s"
+        )
+
+    def _map_remote_allocations(self, rank: int, scratch: torch.Tensor) -> None:
+        # A peer allocation is mapped on its first read; map all now so rebalances only copy.
+        time_start = time.perf_counter()
+        nbytes = 256
+        for src_rank, (session_id, _, ranges) in enumerate(self._remote):
+            if src_rank == rank or not ranges:
+                continue
+            ret = self._engine.engine.batch_transfer_sync_read(
+                session_id,
+                [scratch.data_ptr()] * len(ranges),
+                [base for base, _ in ranges],
+                [nbytes] * len(ranges),
+            )
+            if ret != 0:
+                raise RuntimeError(
+                    f"Mooncake read to map rank {src_rank}'s allocations failed (ret={ret})"
+                )
+        logger.info(
+            f"[EPLBManager] mapped {sum(len(r) for _, _, r in self._remote)} peer "
+            f"allocations in {time.perf_counter() - time_start:.1f}s"
+        )
 
     def read_experts(self, src_rank, layer_id, slot_pairs, staging):
-        session_id, descs_of_layer = self._remote[src_rank]
+        session_id, descs_of_layer, remote_ranges = self._remote[src_rank]
         descs = descs_of_layer[layer_id]
         local_ptrs, remote_ptrs, lengths = [], [], []
         for src_slot, dst_slot in slot_pairs:
             for tensor, (remote_base, nbytes) in zip(staging, descs, strict=True):
-                local_ptrs.append(tensor.data_ptr() + dst_slot * nbytes)
-                remote_ptrs.append(remote_base + src_slot * nbytes)
-                lengths.append(nbytes)
+                local = tensor.data_ptr() + dst_slot * nbytes
+                remote = remote_base + src_slot * nbytes
+                for offset, length in split_at_ranges(remote, nbytes, remote_ranges):
+                    local_ptrs.append(local + offset)
+                    remote_ptrs.append(remote + offset)
+                    lengths.append(length)
+        time_start = time.perf_counter()
         ret = self._engine.engine.batch_transfer_sync_read(
             session_id, local_ptrs, remote_ptrs, lengths
         )
+        elapsed = time.perf_counter() - time_start
+        if elapsed > 1.0:
+            logger.warning(
+                f"[EPLBManager] slow expert read: {sum(lengths) / 2**20:.0f} MiB in "
+                f"{len(lengths)} pieces from rank {src_rank} for layer {layer_id} took "
+                f"{elapsed:.1f}s"
+            )
         if ret != 0:
             raise RuntimeError(
                 f"Mooncake batch_transfer_sync_read from rank {src_rank} "
                 f"for layer {layer_id} failed (ret={ret})"
             )
+
+
+def move_storages_to_pool(
+    groups: List[List[torch.Tensor]], pool: torch.cuda.MemPool, device: torch.device
+) -> None:
+    """Move the storages of each group of tensors into one allocation from pool.
+
+    Every live tensor viewing a moved storage (parameters, their .data views, kernel
+    aliases such as MegaMoE's mega_l1_weights) is re-pointed with set_, so callers
+    keep their tensor objects. A storage still referenced from outside Python would
+    keep serving the old memory, so that raises instead.
+    """
+    import gc
+
+    aliases = _tensors_viewing(
+        {t.untyped_storage().data_ptr() for tensors in groups for t in tensors},
+        device,
+    )
+    for tensors in groups:
+        for t in tensors:
+            aliases[t.untyped_storage().data_ptr()][id(t)] = t
+    old_storages = []
+    for tensors in groups:
+        ptrs = sorted({t.untyped_storage().data_ptr() for t in tensors})
+        old_storages += _move_group({p: aliases[p] for p in ptrs}, pool, device)
+    del aliases
+    gc.collect()
+    torch.cuda.synchronize(device)
+    stale = sum(not ref.expired() for ref in old_storages)
+    if stale:
+        raise RuntimeError(
+            f"--eplb-async-rebalance moved the routed expert weights, but {stale} old "
+            "storages are still referenced by something other than a tensor."
+        )
+    torch.cuda.empty_cache()
+
+
+def _tensors_viewing(ptrs, device) -> Dict[int, Dict[int, torch.Tensor]]:
+    import gc
+    import warnings
+
+    aliases: Dict[int, Dict[int, torch.Tensor]] = {ptr: {} for ptr in ptrs}
+    gc.collect()
+    with warnings.catch_warnings():
+        # isinstance on deprecated module attributes warns.
+        warnings.simplefilter("ignore")
+        for obj in gc.get_objects():
+            if not isinstance(obj, torch.Tensor) or obj.device != device:
+                continue
+            try:
+                ptr = obj.untyped_storage().data_ptr()
+            except (RuntimeError, NotImplementedError):
+                continue
+            if ptr in aliases:
+                aliases[ptr][id(obj)] = obj
+    return aliases
+
+
+def _move_group(aliases_of_ptr, pool, device, align: int = 512):
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    storages = [
+        next(iter(a.values())).untyped_storage() for a in aliases_of_ptr.values()
+    ]
+    offsets, total = [], 0
+    for storage in storages:
+        offsets.append(total)
+        total += -(-storage.nbytes() // align) * align
+    with torch.cuda.use_mem_pool(pool):
+        buffer = torch.empty(total, dtype=torch.uint8, device=device)
+    with torch.no_grad():
+        for aliases, storage, offset in zip(aliases_of_ptr.values(), storages, offsets):
+            old = torch.empty(0, dtype=torch.uint8, device=device).set_(storage)
+            buffer[offset : offset + storage.nbytes()].copy_(old)
+            for t in aliases.values():
+                t.set_(
+                    buffer.untyped_storage(),
+                    offset // t.element_size() + t.storage_offset(),
+                    t.size(),
+                    t.stride(),
+                )
+    return [StorageWeakRef(storage) for storage in storages]
+
+
+def driver_allocation_ranges(ptr: int, nbytes: int) -> List[Tuple[int, int]]:
+    """The driver allocations (base, size) that cover [ptr, ptr + nbytes)."""
+    import ctypes
+
+    libcuda = ctypes.CDLL("libcuda.so.1")
+    base, size = ctypes.c_uint64(), ctypes.c_size_t()
+    ranges = []
+    end = ptr + nbytes
+    while ptr < end:
+        ret = libcuda.cuMemGetAddressRange_v2(
+            ctypes.byref(base), ctypes.byref(size), ctypes.c_uint64(ptr)
+        )
+        if ret != 0:
+            raise RuntimeError(f"cuMemGetAddressRange failed (CUresult {ret})")
+        ranges.append((base.value, size.value))
+        ptr = base.value + size.value
+    return ranges
+
+
+def split_at_ranges(
+    addr: int, nbytes: int, ranges: List[Tuple[int, int]]
+) -> List[Tuple[int, int]]:
+    """Split [addr, addr + nbytes) into (offset, length) pieces that each lie in one
+    of the sorted, disjoint (base, size) ranges."""
+    import bisect
+
+    pieces = []
+    offset = 0
+    while offset < nbytes:
+        i = bisect.bisect_right(ranges, (addr + offset, float("inf"))) - 1
+        if i < 0 or addr + offset >= ranges[i][0] + ranges[i][1]:
+            raise ValueError(f"address {addr + offset:#x} is not registered")
+        length = min(nbytes - offset, ranges[i][0] + ranges[i][1] - addr - offset)
+        pieces.append((offset, length))
+        offset += length
+    return pieces
+
+
+def is_expert_major_dense(tensor: torch.Tensor) -> bool:
+    """True when each dim-0 slice is one dense block (any inner dim order) and the
+    blocks are back to back, so expert i is bytes [i * block, (i + 1) * block)."""
+    expected = 1
+    inner = [
+        (st, sz) for sz, st in zip(tensor.shape[1:], tensor.stride()[1:]) if sz > 1
+    ]
+    for stride, size in sorted(inner):
+        if stride != expected:
+            return False
+        expected *= size
+    return tensor.shape[0] <= 1 or tensor.stride(0) == expected
 
 
 def expert_balancedness(
@@ -207,6 +415,10 @@ def expert_balancedness(
     if not bool(counted.any()):
         return float("nan")
     return float((rank_load.mean(-1)[counted] / peak[counted]).mean())
+
+
+class AsyncRebalanceAborted(RuntimeError):
+    """Raised on every rank, at the same pass, once any rank's placement or read failed."""
 
 
 class AsyncRebalanceJob(msgspec.Struct):
@@ -231,6 +443,7 @@ class AsyncRebalanceJob(msgspec.Struct):
     balancedness_new: float = float("nan")
     read_s_total: float = 0.0
     read_s_max: float = 0.0
+    read_s_of_layer: Dict[int, float] = {}
 
 
 class AsyncExpertMigrator:
@@ -259,11 +472,20 @@ class AsyncExpertMigrator:
             cpu_group = get_world_group().cpu_group
 
         layer_ids = sorted(routed_experts_weights_of_layer.keys())
-        self._staging = [
-            torch.empty_like(t) for t in routed_experts_weights_of_layer[layer_ids[0]]
-        ]
+        first = routed_experts_weights_of_layer[layer_ids[0]]
+        for layer_id in layer_ids:
+            tensors = routed_experts_weights_of_layer[layer_id]
+            if [(t.shape, t.stride(), t.dtype) for t in tensors] != [
+                (t.shape, t.stride(), t.dtype) for t in first
+            ]:
+                raise ValueError(
+                    "--eplb-async-rebalance stages one layer in buffers shaped like "
+                    f"layer {layer_ids[0]}, but layer {layer_id}'s expert weights differ."
+                )
+        self._staging = [torch.empty_like(t) for t in first]
         self._transport.prepare(routed_experts_weights_of_layer, self._staging)
         self._cpu_group = cpu_group
+        self._current_device = self._device_module.current_device()
         self._read_thread = threading.Thread(
             target=self._read_loop, name="eplb-async-reads", daemon=True
         )
@@ -302,17 +524,25 @@ class AsyncExpertMigrator:
             logical_count_device=logical_count,
         )
 
-    def agree(self, local_flag: bool) -> bool:
-        flag = torch.tensor([int(local_flag)], dtype=torch.int32)
-        torch.distributed.all_reduce(
-            flag, op=torch.distributed.ReduceOp.MIN, group=self._cpu_group
+    def agree(self, local_ready: bool, local_error: Optional[BaseException]) -> bool:
+        """All ranks ready -> True; any rank failed -> AsyncRebalanceAborted on every rank."""
+        flags = torch.tensor(
+            [int(local_error is not None), int(not local_ready)], dtype=torch.int32
         )
-        return bool(flag.item())
+        torch.distributed.all_reduce(
+            flags, op=torch.distributed.ReduceOp.MAX, group=self._cpu_group
+        )
+        if flags[0].item():
+            raise AsyncRebalanceAborted(
+                "EPLB async rebalance failed "
+                + ("on this rank" if local_error is not None else "on another rank")
+            ) from local_error
+        return not flags[1].item()
 
     def placement_ready(self, job: AsyncRebalanceJob) -> bool:
         if job.placement_thread is None:
             if not job.count_event.query():
-                return self.agree(False)
+                return self.agree(False, None)
             job.logical_count_device = None
             job.placement_thread = threading.Thread(
                 target=self._run_placement,
@@ -321,12 +551,9 @@ class AsyncExpertMigrator:
                 daemon=True,
             )
             job.placement_thread.start()
-            return self.agree(False)
+            return self.agree(False, None)
         local_ready = not job.placement_thread.is_alive()
-        ready = self.agree(local_ready)
-        if job.placement_error is not None:
-            raise RuntimeError("EPLB async placement failed") from job.placement_error
-        return ready
+        return self.agree(local_ready, job.placement_error if local_ready else None)
 
     def _run_placement(self, job: AsyncRebalanceJob):
         try:
@@ -384,12 +611,16 @@ class AsyncExpertMigrator:
         self._read_queue.put((job, layer_id))
 
     def _read_loop(self):
+        self._device_module.set_device(self._current_device)
         while True:
             item = self._read_queue.get()
             if item is None:
+                self._read_queue.task_done()
                 return
             job, layer_id = item
             try:
+                if self._read_error is not None:
+                    continue
                 self._install_event.synchronize()
                 plan = job.plans[layer_id]
                 time_start = time.perf_counter()
@@ -398,18 +629,18 @@ class AsyncExpertMigrator:
                         src_rank, layer_id, slot_pairs, self._staging
                     )
                 elapsed = time.perf_counter() - time_start
+                job.read_s_of_layer[layer_id] = elapsed
                 job.read_s_total += elapsed
                 job.read_s_max = max(job.read_s_max, elapsed)
                 job.layers_done[layer_id] = True
             except BaseException as e:
+                # A timed-out read may still write the staging buffers: no more reads.
                 self._read_error = e
-                job.layers_done[layer_id] = True
+            finally:
+                self._read_queue.task_done()
 
     def layer_ready(self, job: AsyncRebalanceJob, layer_id: int) -> bool:
-        ready = self.agree(job.layers_done.get(layer_id, False))
-        if self._read_error is not None:
-            raise RuntimeError("EPLB async expert read failed") from self._read_error
-        return ready
+        return self.agree(job.layers_done.get(layer_id, False), self._read_error)
 
     def install_layer(self, job: AsyncRebalanceJob, layer_id: int):
         plan = job.plans[layer_id]
@@ -426,9 +657,12 @@ class AsyncExpertMigrator:
     def cancel(self, job: Optional[AsyncRebalanceJob]):
         if job is not None and job.placement_thread is not None:
             job.placement_thread.join()
-        while not self._read_queue.empty():
+        while True:
             try:
                 self._read_queue.get_nowait()
             except queue.Empty:
                 break
+            self._read_queue.task_done()
+        # Wait out the read in flight: it writes the staging buffers.
+        self._read_queue.join()
         self._device_module.synchronize()
