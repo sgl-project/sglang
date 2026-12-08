@@ -353,11 +353,8 @@ fn merge_turns(
     Ok((out, lifted))
 }
 
-/// Places the text of a system turn the template cannot render after the
-/// first system message: at the end of the preceding user or tool message, or
-/// in a user message of its own after an assistant message. A request that
-/// extends a conversation then converts to the previous request's messages
-/// followed by new ones, so the prefix cache keeps matching the earlier turns.
+/// Keeps a later system turn's text at its position, not in the first system
+/// message, so earlier turns render the same and the prefix cache matches them.
 fn attach_inline_system(text: String, messages: &mut Vec<Value>) {
     let note = format!("<system>{text}</system>");
     if let Some(prev) = messages.last_mut() {
