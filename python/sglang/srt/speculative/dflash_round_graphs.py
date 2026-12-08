@@ -102,9 +102,11 @@ class _Captured:
 class DFlashRoundGraphs:
     """Per-batch-size accept and commit graphs of a stock DFLASH decode round."""
 
-    def __init__(self, worker: DFlashWorkerV2, *, max_bs: int):
+    def __init__(self, worker: DFlashWorkerV2, *, max_bs: int, strict: bool = False):
         self.worker = worker
         self.max_bs = int(max_bs)
+        # Strict (CI): a failed capture raises instead of quietly running eagerly.
+        self.strict = strict
         self.block_size = int(worker.block_size)
         self.device = torch.device(worker.device)
         self.enabled = True
@@ -139,6 +141,8 @@ class DFlashRoundGraphs:
         return buf[:rows]
 
     def disable(self, what: str, err: BaseException) -> None:
+        if self.strict:
+            raise RuntimeError(f"DFLASH round graph {what} capture failed") from err
         self.enabled = False
         logger.warning(
             "DFLASH round graphs disabled after a failed %s capture; the round "

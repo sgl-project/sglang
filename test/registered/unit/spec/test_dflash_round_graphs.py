@@ -244,6 +244,37 @@ class TestAcceptGraph(CustomTestCase):
         # One graph per accept slot.
         self.assertEqual(len(captures), 2)
 
+    def test_failed_capture_raises_only_when_strict(self):
+        """Outside CI a failed capture turns the graphs off and the round runs
+        eagerly; in CI (strict) it raises, so a broken capture cannot pass a
+        server test on the eager fallback."""
+
+        def capture(self, fn, pool, *, warmup):
+            raise RuntimeError("capture failed")
+
+        for strict in (True, False):
+            worker = _worker()
+            with (
+                _fake_cuda([]),
+                patch.object(DFlashRoundGraphs, "_capture", capture),
+            ):
+                graphs = DFlashRoundGraphs(worker, max_bs=2, strict=strict)
+                worker._ensure_accept_bonus_buffers(2)
+                run = lambda: self._round(
+                    graphs,
+                    worker,
+                    candidates=torch.zeros((2, BLOCK), dtype=torch.int64),
+                    logits=torch.zeros((2 * BLOCK, VOCAB)),
+                    temps=torch.ones((2, 1)),
+                    prefix=torch.zeros(2, dtype=torch.int64),
+                )
+                if strict:
+                    with self.assertRaisesRegex(RuntimeError, "accept capture"):
+                        run()
+                else:
+                    self.assertIsNone(run())
+                    self.assertFalse(graphs.enabled)
+
     def test_unservable_rounds_return_none(self):
         worker = _worker()
         with _fake_cuda([]):

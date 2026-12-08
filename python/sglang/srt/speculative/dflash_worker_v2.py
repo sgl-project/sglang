@@ -949,7 +949,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 draft_token_num=int(self.block_size),
                 device=torch.device(self.device),
             )
-            graphs = self._round_graphs = DFlashRoundGraphs(self, max_bs=max_bs)
+            graphs = self._round_graphs = DFlashRoundGraphs(
+                self, max_bs=max_bs, strict=envs.SGLANG_IS_IN_CI.get()
+            )
             if get_parallel().tp_rank == 0:
                 logger.info(
                     "DFLASH round graphs: the accept replays from CUDA graphs for "
