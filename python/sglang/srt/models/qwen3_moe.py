@@ -285,6 +285,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             quant_config=gate_quant_config,
             prefix=add_prefix("gate", prefix),
         )
+        self.gate.is_moe_router = True
         self.topk = self._make_topk(config, layer_id, norm_topk_prob)
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
