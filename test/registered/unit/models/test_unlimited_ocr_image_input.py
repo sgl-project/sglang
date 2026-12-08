@@ -18,6 +18,13 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+class _FakeEncoder(SimpleNamespace):
+    # The Ascend guard dispatches through self; a plain namespace has no method.
+    _process_image_input_per_page = (
+        UnlimitedOCRForCausalLM._process_image_input_per_page
+    )
+
+
 class TestUnlimitedOCRImageInput(CustomTestCase):
     def setUp(self):
         # The per-page encoder path and the crop-metadata reshape are the
@@ -58,7 +65,7 @@ class TestUnlimitedOCRImageInput(CustomTestCase):
     def test_different_crop_counts_preserve_page_order(self):
         """Stacking 2-crop and 3-crop pages raises before encoding either page."""
         items = [self._item(1.0, 2, True), self._item(2.0, 3, True)]
-        encoder = SimpleNamespace(
+        encoder = _FakeEncoder(
             config=SimpleNamespace(
                 architectures=["UnlimitedOCRForCausalLM"],
                 sparse_attention_config=None,
@@ -75,7 +82,7 @@ class TestUnlimitedOCRImageInput(CustomTestCase):
     def test_per_page_crop_flags_stay_with_their_image(self):
         """A page without local crops must not inherit another page's flag."""
         items = [self._item(1.0, 2, False), self._item(2.0, 3, True)]
-        encoder = SimpleNamespace(
+        encoder = _FakeEncoder(
             config=SimpleNamespace(
                 architectures=["UnlimitedOCRForCausalLM"],
                 sparse_attention_config=None,
@@ -101,7 +108,7 @@ class TestUnlimitedOCRImageInput(CustomTestCase):
             ),
             has_local_crops=[False, True],
         )
-        encoder = SimpleNamespace(
+        encoder = _FakeEncoder(
             config=SimpleNamespace(
                 architectures=["UnlimitedOCRForCausalLM"],
                 sparse_attention_config=None,
@@ -143,7 +150,7 @@ class TestUnlimitedOCRImageInput(CustomTestCase):
         self.assertEqual(
             [tuple(item.images_spatial_crop.shape) for item in items], [(1, 2), (1, 2)]
         )
-        encoder = SimpleNamespace(
+        encoder = _FakeEncoder(
             config=SimpleNamespace(
                 architectures=["UnlimitedOCRForCausalLM"],
                 sparse_attention_config=None,
