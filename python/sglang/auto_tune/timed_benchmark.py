@@ -1,10 +1,23 @@
+"""Time one all-reduce backend at each message size, one call (eager) or graph replay at a time, and keep
+every iteration.
+
+    torchrun --nproc_per_node=8 -m sglang.auto_tune.timed_benchmark \
+        --reduce-backend aiter.dist.device_communicators.custom_all_reduce.CustomAllreduce \
+        --mode graph --sizes 32768 1048576 --raw-results-dir raw_results
+
+``--reduce-backend`` is a full class name from the communicator scan (the launcher, ``run_allreduce``, lists them).
+``--mode eager`` times each call as it is launched from Python. ``--mode graph`` captures ``--ingraph-calls`` calls
+into a CUDA graph inside the backend's capture context and times each replay.
+
+``bench_impl`` returns the ``iterations`` frame, ``it | rank | size | t0 | t1 | calls`` (see ``raw_results``), one row
+per timed iteration and rank. Nothing is averaged here. Rank 0 gathers the frames of all ranks and writes them to
+``<raw results dir>/<backend>_<mode>/<backend>_<timestamp>.csv``; ``summarize_allreduce`` reads those files.
+
+``t0`` and ``t1`` are host ``time.perf_counter()`` seconds with the device synchronized at both points, so ``t1 - t0``
+holds the Python call, the launch, the kernel (including the wait for the slowest peer) and the synchronize.
 """
-Benchmark SGLang vs Aiter custom all-reduce across message sizes.
-Usage:
-    torchrun --nproc_per_node=2 benchmark_aiter.py
-    torchrun --nproc_per_node=4 benchmark_aiter.py
-    torchrun --nproc_per_node=8 benchmark_aiter.py
-"""
+
+from __future__ import annotations
 
 import argparse
 import os
@@ -12,44 +25,111 @@ import sys
 import time
 from typing import List, Optional, Tuple
 
+import pandas as pd
 import torch
 import torch.distributed as dist
 
+from sglang.auto_tune.allreduce_tuner import (
+    _SYNC_EVERY,
+    DEFAULT_NUM_WARMUP,
+    MODES,
+    _Backend,
+    _agree,
+    _capture_graph,
+    _check_backend,
+    _cpu_group,
+    _normalize_sizes,
+    _open_scanned_backends,
+    _reclaim_size_cache,
+    _replay,
+    add_scan_arguments,
+    scan_kwargs,
+)
+from sglang.auto_tune.raw_results import COLUMNS, RawResults
 
-def parse_args():
+_STACK_DIR = os.environ.get("ALLREDUCE_TUNE_STACK_DIR", "/tmp/ar-tune-stacks")
+_STACK_PERIOD_S = 20
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Benchmark SGLang vs Aiter custom all-reduce across message sizes."
+        description="Time one all-reduce backend per message size, per iteration, eagerly or in a CUDA graph."
     )
     parser.add_argument(
-        "--backend",
-        type=str,
-        default="gloo",
-        help="Process group backend for the custom-AR control path (must NOT be nccl).",
+        "--reduce-backend",
+        required=True,
+        help="Full class name of the communicator to time, as the scan names it.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=MODES,
+        default="eager",
+        help="eager (default): one launched call per iteration. graph: one replay of a captured graph per iteration.",
+    )
+    parser.add_argument(
+        "--sizes",
+        nargs="+",
+        type=int,
+        default=get_message_sizes(),
+        help="Message sizes in bytes, each timed as a bf16 tensor. Default 32 KB to 64 MB.",
+    )
+    parser.add_argument(
+        "--ingraph-calls",
+        type=int,
+        default=10,
+        help="Graph mode: all-reduces captured back to back in one graph, so launch and synchronize costs are shared. Default 10.",
     )
     parser.add_argument(
         "--warmup",
         type=int,
-        default=5,
-        help="Warmup iterations per size per implementation.",
+        default=DEFAULT_NUM_WARMUP,
+        help=f"Warmup calls (eager) or replays (graph) per size. Default {DEFAULT_NUM_WARMUP}.",
     )
     parser.add_argument(
         "--iters-small",
         type=int,
         default=50,
-        help="Benchmark iterations for sizes <= 1MB.",
+        help="Timed iterations for sizes <= 1MB.",
     )
     parser.add_argument(
         "--iters-large",
         type=int,
         default=20,
-        help="Benchmark iterations for sizes > 1MB.",
+        help="Timed iterations for sizes > 1MB.",
+    )
+    parser.add_argument(
+        "--raw-results-dir",
+        default="raw_results",
+        help="Rank 0 writes <dir>/<backend>_<mode>/<backend>_<timestamp>.csv here.",
+    )
+    parser.add_argument(
+        "--timeout",
+        dest="stack_period_s",
+        type=float,
+        default=_STACK_PERIOD_S,
+        help=(
+            "Seconds of no progress before every rank's stack is dumped, repeating. "
+            f"Default {_STACK_PERIOD_S}. 0 turns the dumps off."
+        ),
     )
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="Print per-iteration timings on rank 0 for debugging.",
+        help="Rank 0 prints the scan and how the backend was opened.",
     )
-    return parser.parse_args()
+    add_scan_arguments(parser)
+    args = parser.parse_args(argv)
+    if args.ingraph_calls < 1:
+        parser.error("--ingraph-calls must be at least 1")
+    if args.warmup < 0:
+        parser.error("--warmup must be 0 or more")
+    if args.iters_small < 1 or args.iters_large < 1:
+        parser.error("--iters-small and --iters-large must be at least 1")
+    try:
+        args.sizes = _normalize_sizes(args.sizes)
+    except ValueError as error:
+        parser.error(str(error))
+    return args
 
 
 def get_env_rank_world() -> Tuple[int, int, int]:
@@ -59,11 +139,62 @@ def get_env_rank_world() -> Tuple[int, int, int]:
     return rank, world_size, local_rank
 
 
-def init_dist(backend: str):
-    rank, world_size, _ = get_env_rank_world()
+def _enable_stack_dumps(rank: int, period_s: float = _STACK_PERIOD_S) -> None:
+    """Print every rank's stack into this terminal while the run is hung.
+
+    A rank inside torch.cuda.synchronize is waiting on a kernel. A rank inside
+    broadcast_object_list or barrier is waiting on a peer. ``period_s`` is how
+    long a rank may make no progress before it dumps; 0 turns the dumps off.
+    """
+    import faulthandler
+    import threading
+
+    if period_s <= 0:
+        return
+
+    os.makedirs(_STACK_DIR, exist_ok=True)
+    stream = open(os.path.join(_STACK_DIR, f"rank{rank}.txt"), "w")
+    faulthandler.enable(file=stream, all_threads=True)
+    faulthandler.dump_traceback_later(period_s, repeat=True, file=stream)
+    if rank != 0:
+        return
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+
+    def _report() -> None:
+        import time
+
+        time.sleep(period_s + 5)
+        while True:
+            parts = ["\n===== where each rank is ====="]
+            for other in range(world_size):
+                try:
+                    with open(os.path.join(_STACK_DIR, f"rank{other}.txt")) as fh:
+                        lines = fh.readlines()
+                except OSError:
+                    lines = []
+                tail = "".join(lines[-8:]).rstrip() or "(no dump yet)"
+                parts.append(f"--- rank {other} ---\n{tail}")
+            print("\n".join(parts), file=sys.stderr, flush=True)
+            time.sleep(period_s)
+
+    threading.Thread(target=_report, name="stack-report", daemon=True).start()
+
+
+def init_dist(stack_period_s: float = _STACK_PERIOD_S) -> None:
+    """One process per GPU: bind the GPU, arm the stack dumps and join the process group, as the tuner does."""
+    if "LOCAL_RANK" not in os.environ:
+        sys.exit(
+            "Needs one process per GPU:\n"
+            "torchrun --nproc_per_node=8 -m sglang.auto_tune.timed_benchmark "
+            "--reduce-backend <class name> ..."
+        )
+    rank, world_size, local_rank = get_env_rank_world()
+    torch.cuda.set_device(local_rank)
+    _enable_stack_dumps(rank, stack_period_s)
     if not dist.is_initialized():
         dist.init_process_group(
-            backend=backend,
+            backend="nccl",
             init_method="env://",
             rank=rank,
             world_size=world_size,
@@ -102,104 +233,98 @@ def get_message_sizes() -> List[int]:
 
 
 @torch.inference_mode()
-def run_once(comm, inp: torch.Tensor) -> Optional[torch.Tensor]:
-    if hasattr(comm, "all_reduce_unreg"):
-        return comm.all_reduce_unreg(inp)
-    if hasattr(comm, "custom_all_reduce"):
-        return comm.custom_all_reduce(inp)
-    raise RuntimeError("No known all-reduce method found on the communicator.")
-
-
-@torch.inference_mode()
 def bench_impl(
     name: str,
-    comm,
+    backend: _Backend,
     sizes: List[int],
     device: torch.device,
     warmup: int,
     iters_small: int,
     iters_large: int,
-    verbose: bool,
-    pg: Optional[dist.ProcessGroup] = None,
-) -> List[Tuple[int, Optional[float]]]:
+    mode: str = "eager",
+    ingraph_calls: int = 10,
+    cpu_group: Optional[dist.ProcessGroup] = None,
+) -> pd.DataFrame:
+    """Time ``backend`` at every size and return this rank's ``iterations`` frame.
+
+    One row per timed iteration: ``it``, ``rank``, ``size`` (bytes), ``t0`` and ``t1`` (``time.perf_counter()``
+    seconds before and after the call, the device synchronized at both) and ``calls`` (all-reduces between them: 1
+    eager, ``ingraph_calls`` for a graph replay). Nothing is averaged. A size the backend declines on any rank is
+    skipped on every rank and has no rows.
+    """
     rank = dist.get_rank()
-    world_size = dist.get_world_size()
-    results: List[Tuple[int, Optional[float]]] = []
+    frames = []
+
+    def barrier() -> None:
+        torch.cuda.synchronize()
+        dist.barrier(group=cpu_group)
 
     for size_bytes in sizes:
-        elems = size_bytes // 2  # float16: 2 bytes per element
-        inp = torch.empty(elems, dtype=torch.float16, device=device)
-        inp.uniform_(0, 1)
-
-        disabled = False
-        dist.barrier(group=pg)
-        for _ in range(warmup):
-            torch.cuda.synchronize()
-            out = run_once(comm, inp)
-            torch.cuda.synchronize()
-            if out is None:
-                disabled = True
-                break
-        dist.barrier(group=pg)
-
-        if disabled:
+        inp = torch.randn(size_bytes // 2, dtype=torch.bfloat16, device=device)
+        barrier()
+        reason = _check_backend(backend, inp)
+        # Every rank must take the same branch, or the ones that go on wait for the one that skipped.
+        if not _agree(reason is None, cpu_group):
             if rank == 0:
                 print(
-                    f"[{name}] {human_size(size_bytes)}: custom AR disabled (skipped)"
+                    f"[{name}] {human_size(size_bytes)}: skipped, {reason or 'another rank declined the tensor'}",
+                    flush=True,
                 )
-            results.append((size_bytes, None))
             continue
+
+        def step() -> torch.Tensor:
+            out = backend.call(inp)
+            if out is None:
+                raise RuntimeError(f"[{name}] {human_size(size_bytes)}: the call returned None after its check passed")
+            return out
 
         num_iters = iters_small if size_bytes <= (1 * 1024 * 1024) else iters_large
+        calls = ingraph_calls if mode == "graph" else 1
+        iterations = pd.DataFrame(
+            {"it": range(num_iters), "rank": rank, "size": size_bytes, "t0": 0.0, "t1": 0.0, "calls": calls}
+        )
+        if mode == "graph":
+            graph = _capture_graph(step, backend.capture, ingraph_calls, barrier, warmup)
+            _replay(graph, warmup, barrier, _SYNC_EVERY)
+            run = graph.replay
+        else:
+            for _ in range(warmup):
+                torch.cuda.synchronize()
+                step()
+                torch.cuda.synchronize()
+            barrier()
+            run = step
 
-        times_ms: List[float] = []
         for it in range(num_iters):
-            dist.barrier(group=pg)
+            dist.barrier(group=cpu_group)
             torch.cuda.synchronize()
             t0 = time.perf_counter()
-            out = run_once(comm, inp)
+            run()
             torch.cuda.synchronize()
             t1 = time.perf_counter()
-            dist.barrier(group=pg)
+            dist.barrier(group=cpu_group)
+            iterations.at[it, "t0"] = t0
+            iterations.at[it, "t1"] = t1
 
-            if out is None:
-                disabled = True
-                break
+        frames.append(iterations)
+        if mode == "graph":
+            del graph
+        del inp
+        _reclaim_size_cache()
+        barrier()
 
-            dt_ms = (t1 - t0) * 1000.0
-            times_ms.append(dt_ms)
-
-            if verbose and rank == 0:
-                print(
-                    f"[{name}] size={human_size(size_bytes)} iter={it} time={dt_ms:.3f} ms"
-                )
-
-        if disabled or not times_ms:
-            if rank == 0:
-                print(
-                    f"[{name}] {human_size(size_bytes)}: custom AR disabled (no timings)"
-                )
-            results.append((size_bytes, None))
-            continue
-
-        avg_ms_local = sum(times_ms) / len(times_ms)
-        avg_tensor = torch.tensor([avg_ms_local], dtype=torch.float64, device=device)
-        gather_list = [torch.zeros_like(avg_tensor) for _ in range(world_size)]
-        dist.all_gather(gather_list, avg_tensor, group=pg)
-        if rank == 0:
-            avg_ms = float(torch.stack(gather_list).mean().item())
-            print(
-                f"[{name}] {human_size(size_bytes)}: {avg_ms:.3f} ms (avg across ranks)"
-            )
-            results.append((size_bytes, avg_ms))
-        else:
-            results.append((size_bytes, None))
-
-    return results
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=list(COLUMNS))
 
 
-def main():
-    args = parse_args()
+def gather_iterations(local: pd.DataFrame, cpu_group: Optional[dist.ProcessGroup]) -> Optional[pd.DataFrame]:
+    """Every rank's frame as one frame on rank 0, None on the other ranks."""
+    frames = [None] * dist.get_world_size(group=cpu_group)
+    dist.all_gather_object(frames, local, group=cpu_group)
+    return pd.concat(frames, ignore_index=True) if dist.get_rank() == 0 else None
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    args = parse_args(argv)
     rank, world_size, local_rank = get_env_rank_world()
 
     if world_size not in (2, 4, 6, 8):
@@ -209,121 +334,58 @@ def main():
             file=sys.stderr,
         )
 
-    init_dist(args.backend)
+    init_dist(args.stack_period_s)
     device = get_device(local_rank)
+    cpu_group = _cpu_group(dist.group.WORLD)
 
-    # Import after dist init; some libs query torch dist state on import
-    sgl_comm = None
-    aiter_comm = None
-    HAVE_SGLANG = False
-    HAVE_AITER = False
-
+    backends = _open_scanned_backends(
+        **scan_kwargs(args),
+        cpu_group=cpu_group,
+        device=device,
+        verbose=args.verbose and rank == 0,
+        only=args.reduce_backend,
+    )
+    backend = backends.get(args.reduce_backend)
+    failed = backend is None
     try:
-        from sglang.srt.distributed.device_communicators.custom_all_reduce import (
-            CustomAllreduce as SGLCustomAllreduce,
-        )
-
-        HAVE_SGLANG = True
-    except Exception as e:
-        if rank == 0:
-            print(f"SGLang CustomAllreduce import failed: {e}", file=sys.stderr)
-
-    try:
-        from aiter.dist.device_communicators.custom_all_reduce import (
-            CustomAllreduce as AiterCustomAllreduce,
-        )
-
-        HAVE_AITER = True
-    except Exception as e:
-        if rank == 0:
-            print(f"Aiter CustomAllreduce import failed: {e}", file=sys.stderr)
-
-    if rank == 0:
-        print(f"Initialized PG backend={args.backend} world_size={world_size}")
-        print(f"Device: {device.type}:{device.index}")
-        print(f"SGLang available: {HAVE_SGLANG}, Aiter available: {HAVE_AITER}")
-
-    pg = dist.group.WORLD
-    sizes = get_message_sizes()
-    max_size = max(sizes) if sizes else (64 * 1024 * 1024)
-
-    if HAVE_SGLANG:
-        try:
-            sgl_comm = SGLCustomAllreduce(group=pg, device=device, max_size=max_size)
-        except Exception as e:
+        if failed:
             if rank == 0:
-                print(
-                    f"Failed to construct SGLang CustomAllreduce: {e}", file=sys.stderr
-                )
-            sgl_comm = None
-
-    if HAVE_AITER:
-        try:
-            aiter_comm = AiterCustomAllreduce(
-                group=pg, device=device, max_size=max_size
+                print(f"[{args.reduce_backend}] could not be opened here (--verbose says why)", file=sys.stderr)
+        else:
+            if backend.prepare is not None:
+                backend.prepare(args.sizes)
+            iterations = bench_impl(
+                name=args.reduce_backend,
+                backend=backend,
+                sizes=args.sizes,
+                device=device,
+                warmup=args.warmup,
+                iters_small=args.iters_small,
+                iters_large=args.iters_large,
+                mode=args.mode,
+                ingraph_calls=args.ingraph_calls,
+                cpu_group=cpu_group,
             )
-        except Exception as e:
+            merged = gather_iterations(iterations, cpu_group)
             if rank == 0:
-                print(
-                    f"Failed to construct Aiter CustomAllreduce: {e}", file=sys.stderr
-                )
-            aiter_comm = None
-
-    sgl_results: List[Tuple[int, Optional[float]]] = []
-    aiter_results: List[Tuple[int, Optional[float]]] = []
-
-    if sgl_comm is not None:
-        sgl_results = bench_impl(
-            name="SGLang",
-            comm=sgl_comm,
-            sizes=sizes,
-            device=device,
-            warmup=args.warmup,
-            iters_small=args.iters_small,
-            iters_large=args.iters_large,
-            verbose=args.verbose,
-            pg=pg,
-        )
-
-    if aiter_comm is not None:
-        aiter_results = bench_impl(
-            name="Aiter",
-            comm=aiter_comm,
-            sizes=sizes,
-            device=device,
-            warmup=args.warmup,
-            iters_small=args.iters_small,
-            iters_large=args.iters_large,
-            verbose=args.verbose,
-            pg=pg,
-        )
-
-    for comm in (sgl_comm, aiter_comm):
-        if comm is not None and hasattr(comm, "close"):
+                if merged is None or merged.empty:
+                    print(f"[{args.reduce_backend}] {args.mode}: no size ran, nothing written", file=sys.stderr)
+                    failed = True
+                else:
+                    path = RawResults.write(merged, args.raw_results_dir, args.reduce_backend, args.mode)
+                    print(f"[{args.reduce_backend}] {args.mode}: wrote {path}", flush=True)
+    finally:
+        # Close together: a rank that frees its IPC buffers early can leave a peer still using them.
+        torch.cuda.synchronize()
+        dist.barrier(group=cpu_group)
+        if backend is not None:
             try:
-                comm.close()
-            except Exception:
-                pass
-
-    if dist.get_rank() == 0:
-        print("\nResults (avg ms across ranks; None = disabled/unavailable):")
-        header = f"{'Size':>8}  {'SGLang(ms)':>12}  {'Aiter(ms)':>11}"
-        print(header)
-        print("-" * len(header))
-
-        sgl_map = {s: v for s, v in sgl_results if v is not None}
-        aiter_map = {s: v for s, v in aiter_results if v is not None}
-
-        for s in sizes:
-            sgl_ms = sgl_map.get(s, None)
-            aiter_ms = aiter_map.get(s, None)
-            print(
-                f"{human_size(s):>8}  {('%.3f' % sgl_ms) if sgl_ms is not None else 'None':>12}  "
-                f"{('%.3f' % aiter_ms) if aiter_ms is not None else 'None':>11}"
-            )
-
-    dist.barrier()
-    dist.destroy_process_group()
+                backend.close()
+            except Exception as error:
+                print(f"[rank {rank}] closing {args.reduce_backend} raised {type(error).__name__}: {error}", file=sys.stderr)
+        dist.destroy_process_group()
+    if failed:
+        sys.exit(2)
 
 
 if __name__ == "__main__":

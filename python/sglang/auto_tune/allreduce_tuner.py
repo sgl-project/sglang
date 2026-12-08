@@ -1,34 +1,31 @@
-"""All-reduce tuner: time every all-reduce kernel at each message size, keep the fastest.
+"""All-reduce backend plumbing for the timed benchmark: the scan, the openers and the timing helpers.
 
-The server dispatches all-reduces in two stages, and so does the tuner:
+The server dispatches all-reduces in two stages, and so does the benchmark:
 
-- eager (default): each call is launched from Python, as prefill and other
-  calls outside a CUDA graph are. A custom all-reduce copies its input into
-  the registered staging buffer first, and that copy is part of the time.
-- graph (``--graph 1``): the calls are captured into a CUDA graph inside each
-  communicator's capture context, and the graph is replayed. A captured
-  custom all-reduce reads its input in place, with no copy, which is what a
-  decode replay runs.
-
-The eager table goes in ``SGLANG_TUNED_EAGER_CONFIG`` and the graph table in
-``SGLANG_TUNED_GRAPH_CONFIG``.
+- eager: each call is launched from Python, as prefill and other calls
+  outside a CUDA graph are. A custom all-reduce copies its input into the
+  registered staging buffer first, and that copy is part of the time.
+- graph: the calls are captured into a CUDA graph inside each communicator's
+  capture context, and the graph is replayed. A captured custom all-reduce
+  reads its input in place, with no copy, which is what a decode replay runs.
 
 Which backends compete is whatever the SGLang and AITER source scans find
-that this tuner can construct. HIP QuickReduce and FlyDSL are included only
-when the requested quant is declared in AITER. The result table names each
-winner by its full class name.
+that this module can construct. HIP QuickReduce and FlyDSL are included only
+when the requested quant is declared in AITER. Backends are named by their
+full class name.
+
+``timed_benchmark`` times one backend with these helpers and ``run_allreduce``
+launches it for every backend.
 """
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import dataclasses
 import inspect
-import json
 import logging
-import math
 import os
-import statistics
 import time
 from typing import (
     TYPE_CHECKING,
@@ -47,6 +44,7 @@ from typing import (
 
 from sglang.auto_tune.aiter_comms import (
     DEFAULT_AITER_DIR,
+    DEFAULT_SCAN_DIRS,
     DEFAULT_SGLANG_DIR,
     OpenerSpec,
     ScannedParams,
@@ -55,8 +53,6 @@ from sglang.auto_tune.aiter_comms import (
     scan_aiter,
     scan_dirs,
     scan_sglang,
-    short_name,
-    source_name,
     unmatched_skips,
 )
 
@@ -78,11 +74,6 @@ _QR_QUANT_ENVS = (
 
 MODES = ("eager", "graph")
 
-# Where the timed all-reduces come from. "tuner" opens every communicator the
-# scan finds. "server" times the server's own ``GroupCoordinator.all_reduce``
-# as a reference. A run uses one of them: they are separate torchrun sessions.
-SOURCES = ("tuner", "server")
-SERVER_BACKEND = "sglang.GroupCoordinator"
 
 DEFAULT_NUM_WARMUP = 20
 
@@ -91,15 +82,6 @@ DEFAULT_NUM_WARMUP = 20
 # are brought back in step every this many calls or replays.
 _SYNC_EVERY = 10
 
-# Queue-filled pass (device time). Before each subiteration of calls a spin kernel
-# keeps the GPU busy, so the host queues the whole subiteration ahead of the GPU and
-# the event spans hold kernel time without launch gaps. The spin lasts
-# ``_SPIN_SAFETY`` times the host time to queue a subiteration, and at least
-# ``_SPIN_MIN_US``. A subiteration counts as late when queueing it took more than
-# ``_SPIN_LATE_FRACTION`` of the spin.
-_SPIN_SAFETY = 4
-_SPIN_MIN_US = 500.0
-_SPIN_LATE_FRACTION = 0.8
 
 # One timed call. The return is the reduced tensor.
 StepFn = Callable[[], "torch.Tensor"]
@@ -107,54 +89,6 @@ BarrierFn = Callable[[], None]
 CaptureFn = Callable[[], ContextManager[None]]
 CheckFn = Callable[["torch.Tensor"], Optional[str]]
 CallFn = Callable[["torch.Tensor"], Optional["torch.Tensor"]]
-
-
-class _ConfigDict(TypedDict):
-    """One winning row, as written into the JSON."""
-
-    size_bytes: int
-    backend: str
-    time_us: float
-    tp_size: int
-    dtype: str
-    method: str
-
-
-class _Measurement(TypedDict):
-    """Every backend's time at one message size. None means it was skipped.
-
-    ``dispatch_us`` is the host dispatch time per backend and ``device_us``
-    the queue-filled device time, both in eager mode only. They are empty in
-    graph mode, and ``device_us`` is also empty without ``device_time``.
-    """
-
-    size_bytes: int
-    times_us: Dict[str, Optional[float]]
-    dispatch_us: Dict[str, Optional[float]]
-    device_us: Dict[str, Optional[float]]
-
-
-class AllreduceTuneResult(TypedDict, total=False):
-    """The document ``run_allreduce_tuning`` writes. Empty when nothing won."""
-
-    mode: str
-    source: str
-    env: str
-    tp_size: int
-    qr_quant: str
-    qr_cast_bf16_to_fp16: int
-    fly_algorithm: str
-    num_warmups: int
-    ignore_acr_max_size: bool
-    ignore_scr_max_size: bool
-    num_iters: int
-    ingraph_calls: Optional[int]
-    skip: List[str]
-    scandirs: List[str]
-    timing: str
-    configs: List[_ConfigDict]
-    measurements: List[_Measurement]
-    path: str
 
 
 class ReadyParams(ScannedParams):
@@ -242,34 +176,6 @@ def _no_capture() -> ContextManager[None]:
 
 
 @dataclasses.dataclass
-class AllreduceConfig:
-    """Fastest backend at one message size."""
-
-    size_bytes: int
-    backend: str
-    time_us: float
-    tp_size: int
-    dtype: str = ""
-    # The collective this row timed. The server calls this name instead of
-    # guessing from the methods the class defines.
-    method: str = ""
-
-    def to_dict(self) -> "_ConfigDict":
-        return {
-            "size_bytes": self.size_bytes,
-            "backend": self.backend,
-            "time_us": self.time_us,
-            "tp_size": self.tp_size,
-            "dtype": self.dtype,
-            "method": self.method,
-        }
-
-
-class _Rejected(Exception):
-    """The kernel will not run this tensor. The message is the log line."""
-
-
-@dataclasses.dataclass
 class _Backend:
     """One opened all-reduce.
 
@@ -329,151 +235,6 @@ def _reclaim_size_cache(tries: int = 8) -> None:
         torch.cuda.synchronize()
 
 
-def _time_eager(
-    step: StepFn,
-    num_iters: int,
-    barrier: BarrierFn,
-    sync_every: int,
-    num_warmups: int = DEFAULT_NUM_WARMUP,
-) -> Tuple[List[float], List[float]]:
-    """Microseconds of each call, launched from Python one call at a time.
-
-    Returns this rank's own ``(event_us, dispatch_us)``, one entry per call.
-    ``event_us`` is the CUDA-event span of the call, which is the benchmark
-    time. ``dispatch_us`` is the host time ``step()`` took to return, measured
-    with no sync, so it is the Python and launch cost. ``_combine_ranks``
-    turns the samples of all ranks into one number.
-    """
-    import torch
-
-    for _ in range(num_warmups):
-        step()
-    barrier()
-    starts = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
-    ends = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
-    dispatch: List[float] = []
-    for i in range(num_iters):
-        starts[i].record()
-        t0 = time.perf_counter()
-        step()
-        dispatch.append((time.perf_counter() - t0) * 1e6)
-        ends[i].record()
-        # Each event pair spans one call, so re-syncing between calls stays
-        # out of the measurement.
-        if sync_every and (i + 1) % sync_every == 0:
-            barrier()
-    torch.cuda.synchronize()
-    event_us = [starts[i].elapsed_time(ends[i]) * 1000 for i in range(num_iters)]
-    # GPU time is NOT ``event_us - dispatch``. The two numbers measure
-    # different things and the subtraction is unreliable:
-    #   - The event span starts when the GPU reaches ``starts[i]``, which is
-    #     not when the host finished ``step()``. Only the part of ``step()``
-    #     before the kernel launch falls inside the span, and the part after
-    #     it does not. Dispatch covers all of ``step()``.
-    #   - If the GPU is busy, the launch queue is full and the host waits
-    #     inside ``step()``. That wait is in ``dispatch`` but not in the
-    #     device work, so subtracting it undercounts.
-    #   - If the GPU is idle, the span also includes the end-event latency,
-    #     which dispatch does not.
-    # Device time comes from a queue-filled spin kernel instead: a spin
-    # kernel is launched before each subiteration of calls, so the calls queue
-    # behind it and the event spans show kernel time without launch gaps.
-    # See ``_time_eager_queued``. The spin has the same length on every rank,
-    # and a subiteration is small enough to fit in the launch queue.
-    return event_us, dispatch
-
-
-def _spin_cycles_per_us() -> float:
-    """Cycles ``torch.cuda._sleep`` spins per microsecond on this GPU.
-
-    Measured, because the cycle length differs between GPUs and builds.
-    """
-    import torch
-
-    torch.cuda._sleep(1_000_000)  # the first call loads the kernel
-    torch.cuda.synchronize()
-    cycles = 50_000_000
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    torch.cuda._sleep(cycles)
-    end.record()
-    end.synchronize()
-    return cycles / (start.elapsed_time(end) * 1000)
-
-
-def _queued_subiteration(sync_every: int) -> int:
-    """Calls per spin kernel in the queue-filled pass.
-
-    It is the barrier interval, so that every subiteration starts together on every
-    rank. At least 2, because the first call of each subiteration is dropped.
-    """
-    return max(2, sync_every or _SYNC_EVERY)
-
-
-def _queued_sample_count(num_iters: int, sync_every: int) -> int:
-    """How many samples the queue-filled pass keeps: every call but the first of a subiteration."""
-    subiteration = _queued_subiteration(sync_every)
-    return num_iters - (num_iters + subiteration - 1) // subiteration
-
-
-def _time_eager_queued(
-    step: StepFn,
-    num_iters: int,
-    barrier: BarrierFn,
-    sync_every: int,
-    spin_us: float,
-    cycles_per_us: float,
-) -> List[float]:
-    """Device microseconds of each call, with the launch queue kept ahead of the GPU.
-
-    The calls run in subiterations. Each subiteration starts with a spin kernel of
-    ``spin_us``, so the GPU is busy while the host launches the whole subiteration.
-    The calls then run one after the other on the GPU, and each event pair
-    spans only that call's kernels, with no launch gap before it.
-
-    The first call of every subiteration is dropped. The ranks leave the barrier
-    some microseconds apart, so the spins end apart, and the first all-reduce
-    of the subiteration waits for the last rank. ``_queued_sample_count`` is the
-    number of samples returned.
-    """
-    import torch
-
-    subiteration = _queued_subiteration(sync_every)
-    spin_cycles = int(spin_us * cycles_per_us)
-    starts = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
-    ends = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
-    late = 0
-    subiterations = 0
-    barrier()
-    for begin in range(0, num_iters, subiteration):
-        subiterations += 1
-        t0 = time.perf_counter()
-        torch.cuda._sleep(spin_cycles)
-        for i in range(begin, min(begin + subiteration, num_iters)):
-            starts[i].record()
-            step()
-            ends[i].record()
-        if (time.perf_counter() - t0) * 1e6 > _SPIN_LATE_FRACTION * spin_us:
-            late += 1
-        # ``barrier`` also synchronizes this rank's GPU, so every event of the
-        # subiteration has completed when it returns.
-        barrier()
-    if late:
-        logger.warning(
-            "The %.0f us spin was too short to hide the launches in %d of %d "
-            "subiterations, so the device time may include launch gaps.",
-            spin_us,
-            late,
-            subiterations,
-        )
-    return [
-        starts[i].elapsed_time(ends[i]) * 1000
-        for i in range(num_iters)
-        if i % subiteration != 0
-    ]
-
-
 def _replay(
     graph: "CUDAGraph", count: int, barrier: BarrierFn, sync_every: int
 ) -> None:
@@ -484,25 +245,14 @@ def _replay(
             barrier()
 
 
-def _time_graph(
+def _capture_graph(
     step: StepFn,
     capture: CaptureFn,
-    num_iters: int,
     ingraph_calls: int,
     barrier: BarrierFn,
-    sync_every: int,
     num_warmups: int = DEFAULT_NUM_WARMUP,
-) -> List[float]:
-    """Microseconds per call of each replay of a graph that holds ``ingraph_calls`` calls.
-
-    The calls are recorded back to back, as consecutive layers' all-reduces
-    are in a decode graph. ``num_iters`` is the number of timed replays, and
-    the result has one time per replay, this rank's own. ``_combine_ranks``
-    turns the samples of all ranks into one number.
-
-    ``barrier`` brings every rank to the same point. It is called the same
-    number of times on every rank, so it cannot itself hang.
-    """
+) -> "CUDAGraph":
+    """Warm ``step`` up eagerly, then capture ``ingraph_calls`` back-to-back calls of it into a graph."""
     import torch
 
     # Eager warm-up first: it builds kernels and workspaces outside the graph.
@@ -525,118 +275,7 @@ def _time_graph(
     # them. A rank that replays now hands its kernel an address a peer has yet
     # to publish.
     barrier()
-
-    _replay(graph, num_warmups, barrier, sync_every)
-    starts = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
-    ends = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
-    for i in range(num_iters):
-        starts[i].record()
-        graph.replay()
-        ends[i].record()
-        # Each event pair spans one replay, so re-syncing between replays
-        # stays out of the measurement.
-        if sync_every and (i + 1) % sync_every == 0:
-            barrier()
-    torch.cuda.synchronize()
-    samples = [
-        starts[i].elapsed_time(ends[i]) * 1000 / ingraph_calls for i in range(num_iters)
-    ]
-    del graph
-    return samples
-
-
-def _backend_step(backend: _Backend, tensor: "torch.Tensor") -> StepFn:
-    """One timed call of ``backend`` on ``tensor``."""
-
-    def step() -> "torch.Tensor":
-        out = backend.call(tensor)
-        if out is None:
-            raise _Rejected("the kernel declined the tensor")
-        return out
-
-    return step
-
-
-def _time_backend(
-    backend: _Backend,
-    tensor: "torch.Tensor",
-    mode: str,
-    num_iters: int,
-    ingraph_calls: int,
-    barrier: BarrierFn,
-    sync_every: int,
-    num_warmups: int = DEFAULT_NUM_WARMUP,
-) -> Tuple[List[float], Optional[List[float]]]:
-    """This rank's times in microseconds, one per timed call (eager) or replay (graph).
-
-    Returns ``(event_us, dispatch_us)``. Graph mode has no per-call host
-    dispatch to measure, so ``dispatch_us`` is None there.
-    """
-    step = _backend_step(backend, tensor)
-    if mode == "graph":
-        graph_us = _time_graph(
-            step,
-            backend.capture,
-            num_iters,
-            ingraph_calls,
-            barrier,
-            sync_every,
-            num_warmups,
-        )
-        return graph_us, None
-    return _time_eager(step, num_iters, barrier, sync_every, num_warmups)
-
-
-def _time_backend_queued(
-    backend: _Backend,
-    tensor: "torch.Tensor",
-    num_iters: int,
-    barrier: BarrierFn,
-    sync_every: int,
-    spin_us: float,
-    cycles_per_us: float,
-) -> List[float]:
-    """This rank's device time of each kept call, see ``_time_eager_queued``."""
-    return _time_eager_queued(
-        _backend_step(backend, tensor),
-        num_iters,
-        barrier,
-        sync_every,
-        spin_us,
-        cycles_per_us,
-    )
-
-
-def _combine_ranks(
-    samples: Optional[List[float]],
-    num_iters: int,
-    use_median: bool,
-    cpu_group: "ProcessGroup",
-) -> Optional[float]:
-    """One time for all ranks, the same on every rank.
-
-    A collective ends when the slowest rank ends, so on each iteration the
-    time is the largest over the ranks. The result is the median (or the mean)
-    of those ``num_iters`` values. Only rank 0 writes the table, so without
-    this its winner would rest on rank 0's own times.
-
-    A rank that has no samples (``None``) sends ``inf``, which makes the
-    result ``None`` on every rank, so the backend is dropped everywhere. Every
-    rank must call this, in the same order, whether or not its timing worked,
-    or the others would wait here.
-    """
-    import torch
-    import torch.distributed as dist
-
-    own = samples if samples is not None else [float("inf")] * num_iters
-    slowest = torch.tensor(own, dtype=torch.float64)
-    dist.all_reduce(slowest, op=dist.ReduceOp.MAX, group=cpu_group)
-    per_iteration = slowest.tolist()
-    if any(math.isinf(v) for v in per_iteration):
-        return None
-    if use_median:
-        return statistics.median(per_iteration)
-    return statistics.mean(per_iteration)
+    return graph
 
 
 # ---------------------------------------------------------------------------
@@ -1108,65 +747,6 @@ def _cpu_group(process_group: "ProcessGroup") -> "ProcessGroup":
 _OPENERS = {"scanned": _open_scanned}
 
 
-def _open_server_backend(tp_size: int) -> Dict[str, _Backend]:
-    """The all-reduce the server runs: ``GroupCoordinator.all_reduce``.
-
-    Dormant reference, reached only with ``source="server"``. It builds the
-    server's own tensor-parallel ``GroupCoordinator`` and times the call every
-    model layer makes, ``tensor_model_parallel_all_reduce``. The coordinator
-    picks the kernel itself (mscclpp, custom all-reduce, FlashInfer, NCCL) from
-    the size, so this row is what the server does today, not one forced kernel.
-
-    It is a separate run from the tuner's: the coordinator builds its own
-    communicators and IPC buffers, and two sets in one process are not needed.
-    The imports are lazy so the tuner does not depend on the server's
-    distributed setup. Every rank calls this once, with the same ``tp_size``.
-    """
-    import torch.distributed as dist
-
-    from sglang.srt.distributed.parallel_state import (
-        destroy_distributed_environment,
-        destroy_model_parallel,
-        get_tp_group,
-        init_distributed_environment,
-        initialize_model_parallel,
-    )
-    from sglang.test.test_utils import publish_build_topology
-
-    rank = dist.get_rank()
-    # The process group already exists, so this only builds the WORLD
-    # coordinator. The order is the one benchmark/kernels/all_reduce uses.
-    init_distributed_environment(world_size=tp_size, rank=rank)
-    publish_build_topology(world_rank=rank, tp_size=tp_size)
-    initialize_model_parallel()
-    group = get_tp_group()
-
-    def check(tensor: "torch.Tensor") -> Optional[str]:
-        # The coordinator falls back to NCCL, so it takes every tensor.
-        return None
-
-    def call(tensor: "torch.Tensor") -> Optional["torch.Tensor"]:
-        # Some paths reduce in place, so the input grows by the world size per
-        # call. The kernels that do this (NCCL) do not depend on the values.
-        return group.all_reduce(tensor)
-
-    def close() -> None:
-        destroy_model_parallel()
-        destroy_distributed_environment()
-
-    return {
-        SERVER_BACKEND: _Backend(
-            check=check,
-            call=call,
-            close=close,
-            capture=group.graph_capture,
-            impl=SERVER_BACKEND,
-            note="the kernel is the one GroupCoordinator picks for each size",
-            method="server",
-        )
-    }
-
-
 def _open_backends(
     bound: Dict[str, ReadySpec],
     verbose: bool,
@@ -1213,11 +793,11 @@ def _open_backends(
 
 
 # ---------------------------------------------------------------------------
-# Tuning loop
+# Scan and command-line options
 # ---------------------------------------------------------------------------
 
 
-def _open_scanned_backends(
+def plan_scanned_backends(
     *,
     aiter_dir: str,
     sglang_dir: str,
@@ -1226,13 +806,15 @@ def _open_scanned_backends(
     ignore_acr_max_size: bool,
     ignore_scr_max_size: bool,
     qr_cast_bf16_to_fp16: bool,
-    fly_algorithm: str,
     skip: Sequence[str],
-    cpu_group: "ProcessGroup",
-    device: "torch.device",
-    verbose: bool,
-) -> Dict[str, _Backend]:
-    """Scan the AITER and SGLang trees and open every communicator the tuner can build."""
+    fly_algorithm: str = "mesh",
+    verbose: bool = False,
+) -> Dict[str, OpenerSpec]:
+    """Scan the AITER and SGLang trees: the communicators the tuner can build, by full class name.
+
+    It reads source files only. No GPU, no process group and no import of the
+    scanned classes, so a launcher can call it before any torchrun starts.
+    """
     scan = scan_aiter(aiter_dir, scandirs)
     sglang_scan = scan_sglang(sglang_dir, scandirs)
     plan, skipped, quant_left_out = backend_plan(
@@ -1272,6 +854,196 @@ def _open_scanned_backends(
             print("Skip names matched no scanned class:", flush=True)
             for name in unknown:
                 print(f"  {name}", flush=True)
+    return plan
+
+
+def bool01(value: str) -> bool:
+    """An argparse type for a 0/1 flag."""
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "y"}:
+        return True
+    if text in {"0", "false", "no", "n"}:
+        return False
+    raise argparse.ArgumentTypeError("expected 0 or 1")
+
+
+def add_scan_arguments(parser: argparse.ArgumentParser) -> None:
+    """The options that decide which communicators the scan finds and how they are built.
+
+    Every command that scans or opens backends takes the same ones.
+    """
+    parser.add_argument(
+        "--aiter-dir",
+        default=DEFAULT_AITER_DIR,
+        help=(
+            "AITER source tree to parse for communicator classes and "
+            f"quantizations. Default {DEFAULT_AITER_DIR}."
+        ),
+    )
+    parser.add_argument(
+        "--sglang-dir",
+        default=DEFAULT_SGLANG_DIR,
+        help=(
+            "Directory that contains the sglang package. Its device "
+            f"communicators are parsed and logged. Default {DEFAULT_SGLANG_DIR}."
+        ),
+    )
+    parser.add_argument(
+        "--qr-quant",
+        default="INT4",
+        choices=list(QR_QUANT_REGIMES),
+        help=(
+            "HIP QuickReduce and FlyDSL codec. Default INT4. A row is "
+            "opened only when the scan declares this quant."
+        ),
+    )
+    parser.add_argument(
+        "--qr-cast-bf16-to-fp16",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help=(
+            "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16 for HIP QuickReduce. 1 (the "
+            "server default) casts inside the timed kernel."
+        ),
+    )
+    parser.add_argument(
+        "--scandir",
+        nargs="+",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help=(
+            "Directories or files to parse for communicator classes. A "
+            "relative path is taken under --aiter-dir or --sglang-dir, "
+            "whichever has it; an absolute path must be inside one of them. "
+            "'*' is allowed. Give it to replace the defaults, so list the "
+            "SGLang directory too if it should still be scanned. Repeat the "
+            "flag, or pass several paths after one --scandir. Default: "
+            + ", ".join(DEFAULT_SCAN_DIRS)
+            + "."
+        ),
+    )
+    parser.add_argument(
+        "--fly-algorithm",
+        default="mesh",
+        choices=("mesh", "ring"),
+        help=(
+            "FlyQuickAllReduce schedule, also applied to QuickAllReduceInt4. "
+            "AITER registers two. mesh (default): each rank pushes to all "
+            "N-1 peers on both the reduce-scatter and the all-gather, two "
+            "hops, the xGMI schedule, and QuickAllReduceInt4's own default. "
+            "ring: 2(N-1) hops, each a single write to one neighbor, the "
+            "PCIe schedule."
+        ),
+    )
+    parser.add_argument(
+        "--skip",
+        nargs="+",
+        action="append",
+        default=[],
+        metavar="CLASS",
+        help=(
+            "Communicators to leave out of the timing. Each value is a full "
+            "class name, for example "
+            "aiter.ops.flydsl.quick_allreduce_int4.QuickAllReduceInt4, or "
+            "the class name alone. Use it when a class is obsolete on this "
+            "AITER pin, or when its accuracy is not acceptable. Repeat the "
+            "flag, or pass several names after one --skip."
+        ),
+    )
+    parser.add_argument(
+        "--ignore-acr-max-size",
+        type=bool01,
+        default=False,
+        help=(
+            "1: time AITER past AITER_CUSTOM_AR_MAX_SIZE, up to half its "
+            "registered pool. The server runs such a row the same way."
+        ),
+    )
+    parser.add_argument(
+        "--ignore-scr-max-size",
+        type=bool01,
+        default=False,
+        help=(
+            "1: time SGLang's custom all-reduce past its max size, up to "
+            "its buffer. The server runs such a row the same way."
+        ),
+    )
+
+
+def scan_kwargs(args: argparse.Namespace) -> Dict[str, object]:
+    """The keywords of ``plan_scanned_backends`` and ``_open_scanned_backends``, from parsed scan arguments."""
+    return {
+        "aiter_dir": args.aiter_dir,
+        "sglang_dir": args.sglang_dir,
+        "scandirs": tuple(path for paths in args.scandir for path in paths),
+        "qr_quant": args.qr_quant,
+        "ignore_acr_max_size": args.ignore_acr_max_size,
+        "ignore_scr_max_size": args.ignore_scr_max_size,
+        "qr_cast_bf16_to_fp16": bool(args.qr_cast_bf16_to_fp16),
+        "fly_algorithm": args.fly_algorithm,
+        "skip": tuple(name for names in args.skip for name in names),
+    }
+
+
+def scan_cli_args(args: argparse.Namespace) -> List[str]:
+    """The command-line words that give another process the same scan arguments."""
+    words = [
+        "--aiter-dir", args.aiter_dir,
+        "--sglang-dir", args.sglang_dir,
+        "--qr-quant", args.qr_quant,
+        "--qr-cast-bf16-to-fp16", str(int(args.qr_cast_bf16_to_fp16)),
+        "--fly-algorithm", args.fly_algorithm,
+        "--ignore-acr-max-size", str(int(args.ignore_acr_max_size)),
+        "--ignore-scr-max-size", str(int(args.ignore_scr_max_size)),
+    ]  # fmt: skip
+    for paths in args.scandir:
+        words += ["--scandir", *paths]
+    for names in args.skip:
+        words += ["--skip", *names]
+    return words
+
+
+def _open_scanned_backends(
+    *,
+    aiter_dir: str,
+    sglang_dir: str,
+    scandirs: Sequence[str],
+    qr_quant: str,
+    ignore_acr_max_size: bool,
+    ignore_scr_max_size: bool,
+    qr_cast_bf16_to_fp16: bool,
+    fly_algorithm: str,
+    skip: Sequence[str],
+    cpu_group: "ProcessGroup",
+    device: "torch.device",
+    verbose: bool,
+    only: Optional[str] = None,
+) -> Dict[str, _Backend]:
+    """Scan the AITER and SGLang trees and open every communicator the tuner can build.
+
+    ``only`` is a full class name from the scan: open that one communicator
+    and no other.
+    """
+    plan = plan_scanned_backends(
+        aiter_dir=aiter_dir,
+        sglang_dir=sglang_dir,
+        scandirs=scandirs,
+        qr_quant=qr_quant,
+        ignore_acr_max_size=ignore_acr_max_size,
+        ignore_scr_max_size=ignore_scr_max_size,
+        qr_cast_bf16_to_fp16=qr_cast_bf16_to_fp16,
+        skip=skip,
+        fly_algorithm=fly_algorithm,
+        verbose=verbose,
+    )
+    if only is not None:
+        if only not in plan:
+            raise ValueError(
+                f"{only!r} is not a backend of the scan. The scan has: {', '.join(plan) or 'none'}"
+            )
+        plan = {only: plan[only]}
     ready: Dict[str, ReadySpec] = {}
     for name, spec in plan.items():
         params = spec["params"]
@@ -1291,429 +1063,3 @@ def _open_scanned_backends(
         }
     backends = _open_backends(ready, verbose)
     return backends
-
-
-def tune_allreduce(
-    sizes: List[int],
-    tp_size: int,
-    mode: str = "eager",
-    process_group: Optional["ProcessGroup"] = None,
-    num_iters: int = 100,
-    ingraph_calls: int = 10,
-    verbose: bool = True,
-    qr_quant: str = "INT4",
-    ignore_acr_max_size: bool = False,
-    ignore_scr_max_size: bool = False,
-    qr_cast_bf16_to_fp16: bool = True,
-    fly_algorithm: str = "mesh",
-    use_median: bool = True,
-    sync_every: int = _SYNC_EVERY,
-    device_time: bool = True,
-    aiter_dir: str = DEFAULT_AITER_DIR,
-    sglang_dir: str = DEFAULT_SGLANG_DIR,
-    num_warmups: int = DEFAULT_NUM_WARMUP,
-    skip: Sequence[str] = (),
-    scandirs: Sequence[str] = (),
-    source: str = "tuner",
-) -> Tuple[List[AllreduceConfig], List[_Measurement]]:
-    """Time each backend at each size in ``mode`` and return the fastest per size.
-
-    The AITER tree at ``aiter_dir`` and the SGLang tree at ``sglang_dir`` are
-    parsed for their communicator classes, in ``scandirs`` or, when that is
-    empty, in ``DEFAULT_SCAN_DIRS``. A class is timed when this tuner
-    can construct it. HIP QuickReduce and FlyDSL are timed only when
-    ``qr_quant`` is declared in AITER.
-
-    ``source="server"`` times only the server's ``GroupCoordinator.all_reduce``
-    instead, as a reference. It needs its own torchrun session, not one that
-    also timed the tuner's communicators.
-    """
-    import torch
-    import torch.distributed as dist
-
-    if mode not in MODES:
-        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    if source not in SOURCES:
-        raise ValueError(f"source must be one of {SOURCES}, got {source!r}")
-    if fly_algorithm not in ("mesh", "ring"):
-        raise ValueError(
-            f"fly_algorithm must be 'mesh' or 'ring', got {fly_algorithm!r}"
-        )
-    if num_warmups < 0:
-        raise ValueError(f"num_warmups must be 0 or more, got {num_warmups}")
-    if not dist.is_initialized():
-        logger.warning(
-            "torch.distributed is not initialized, so all-reduce tuning was "
-            "skipped. Launch one process per GPU with torchrun."
-        )
-        return [], []
-
-    if process_group is None:
-        process_group = dist.group.WORLD
-    assert process_group is not None
-    world_size = dist.get_world_size(process_group)
-    if world_size != tp_size:
-        logger.warning("World size %d != TP size %d; using %d", world_size, tp_size, world_size)
-        tp_size = world_size
-
-    cpu_group = _cpu_group(process_group)
-    device = torch.device("cuda", torch.cuda.current_device())
-    sizes = _normalize_sizes(sizes)
-    if source == "server":
-        backends = _open_server_backend(tp_size)
-        if verbose:
-            print(
-                "Source: server. Timing GroupCoordinator.all_reduce, which "
-                "picks its own kernel. The scan and the tuner's communicators "
-                "are not used.",
-                flush=True,
-            )
-    else:
-        backends = _open_scanned_backends(
-            aiter_dir=aiter_dir,
-            sglang_dir=sglang_dir,
-            scandirs=scandirs,
-            qr_quant=qr_quant,
-            ignore_acr_max_size=ignore_acr_max_size,
-            ignore_scr_max_size=ignore_scr_max_size,
-            qr_cast_bf16_to_fp16=qr_cast_bf16_to_fp16,
-            fly_algorithm=fly_algorithm,
-            skip=skip,
-            cpu_group=cpu_group,
-            device=device,
-            verbose=verbose,
-        )
-    for backend in backends.values():
-        if backend.prepare is not None:
-            backend.prepare(sizes)
-    dtype = torch.bfloat16
-    if verbose:
-        print(
-            "  Backends: "
-            + ", ".join(backend.impl or name for name, backend in backends.items()),
-            flush=True,
-        )
-        print(f"  Mode: {mode}", flush=True)
-        stat = "median" if use_median else "mean"
-        if mode == "graph":
-            print(
-                f"  Timing: {stat} of {num_iters} replays of a graph with "
-                f"{ingraph_calls} captured calls, per call. Each replay counts "
-                f"as its slowest rank's time.",
-                flush=True,
-            )
-        else:
-            print(
-                f"  Timing: {stat} of {num_iters} eager calls after "
-                f"{num_warmups} warm-up calls. Each call counts as its "
-                f"slowest rank's time.",
-                flush=True,
-            )
-        print(
-            f"  ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16={int(qr_cast_bf16_to_fp16)}",
-            flush=True,
-        )
-        print(f"  Sizes: {sizes}", flush=True)
-
-    results: List[AllreduceConfig] = []
-    measurements: List[_Measurement] = []
-    total_start = time.perf_counter()
-    # Eager mode also times the calls with the launch queue kept ahead of the
-    # GPU, which is the device time. The decision is the same on every rank.
-    queued_pass = mode == "eager" and device_time
-    n_device = _queued_sample_count(num_iters, sync_every)
-    cycles_per_us = _spin_cycles_per_us() if queued_pass and n_device > 0 else 0.0
-
-    def barrier() -> None:
-        torch.cuda.synchronize()
-        dist.barrier(group=cpu_group)
-
-    try:
-        for idx, size_bytes in enumerate(sizes):
-            tag = f"  [{idx + 1}/{len(sizes)}] {size_bytes}B"
-            tensor = torch.randn(size_bytes // 2, dtype=dtype, device="cuda")
-
-            best_backend: Optional[str] = None
-            best_method = ""
-            best_time = float("inf")
-            row_times: Dict[str, Optional[float]] = {}
-            row_dispatch: Dict[str, Optional[float]] = {}
-            row_device: Dict[str, Optional[float]] = {}
-            for name, backend in backends.items():
-                class_name = backend.impl or name
-                barrier()
-                reason = _check_backend(backend, tensor)
-                # Every rank must agree before any rank enters the collectives.
-                samples: Optional[List[float]]
-                dispatch: Optional[List[float]] = None
-                if not _agree(reason is None, cpu_group):
-                    reason = reason or "another rank declined the tensor"
-                    samples = None
-                else:
-                    try:
-                        samples, dispatch = _time_backend(
-                            backend,
-                            tensor,
-                            mode,
-                            num_iters,
-                            ingraph_calls,
-                            barrier,
-                            sync_every,
-                            num_warmups,
-                        )
-                    except _Rejected as e:
-                        samples = dispatch = None
-                        reason = str(e)
-                    except Exception as e:
-                        samples = dispatch = None
-                        reason = _reason_from(e, "timing")
-                barrier()
-                # One time for all ranks, so the winner, ``time_us`` and
-                # the measurements are the same on every rank.
-                t = _combine_ranks(samples, num_iters, use_median, cpu_group)
-                if t is None and reason is None:
-                    reason = "another rank failed while timing"
-                # Every rank makes this call in eager mode, even one that
-                # skipped the backend, or the collective would not match.
-                dispatch_t: Optional[float] = None
-                if mode == "eager":
-                    dispatch_t = _combine_ranks(dispatch, num_iters, use_median, cpu_group)
-                    row_dispatch[class_name] = dispatch_t
-                # The queue-filled pass runs only for a backend that timed
-                # fine on every rank. ``t`` and ``dispatch_t`` are the same on
-                # every rank, so every rank takes this branch or none does.
-                device_t: Optional[float] = None
-                if queued_pass and n_device > 0 and t is not None and dispatch_t is not None:
-                    spin_us = max(
-                        _SPIN_MIN_US,
-                        _SPIN_SAFETY * _queued_subiteration(sync_every) * dispatch_t,
-                    )
-                    device: Optional[List[float]]
-                    try:
-                        device = _time_backend_queued(
-                            backend,
-                            tensor,
-                            num_iters,
-                            barrier,
-                            sync_every,
-                            spin_us,
-                            cycles_per_us,
-                        )
-                    except Exception as e:
-                        device = None
-                        logger.warning(
-                            "queue-filled timing of %s raised %s", class_name, e
-                        )
-                    barrier()
-                    device_t = _combine_ranks(device, n_device, use_median, cpu_group)
-                    row_device[class_name] = device_t
-                if verbose:
-                    shown = f"{t:.2f} us" if t is not None else f"skipped: {reason}"
-                    if dispatch_t is not None:
-                        shown += f" (dispatch {dispatch_t:.2f} us"
-                        if device_t is not None:
-                            shown += f", device {device_t:.2f} us"
-                        shown += ")"
-                    print(f"{tag}: {class_name} -> {shown}", flush=True)
-                row_times[class_name] = t
-                if t is not None and t < best_time:
-                    best_time, best_backend, best_method = t, class_name, backend.method
-
-            measurements.append(
-                {
-                    "size_bytes": size_bytes,
-                    "times_us": row_times,
-                    "dispatch_us": row_dispatch,
-                    "device_us": row_device,
-                }
-            )
-            if best_backend is not None:
-                results.append(
-                    AllreduceConfig(
-                        size_bytes=size_bytes,
-                        backend=best_backend,
-                        time_us=best_time,
-                        tp_size=tp_size,
-                        dtype=str(dtype),
-                        method=best_method,
-                    )
-                )
-                if verbose:
-                    print(
-                        f"{tag}: best {best_backend} {best_time:8.2f} us",
-                        flush=True,
-                    )
-            del tensor
-            _reclaim_size_cache()
-            barrier()
-    finally:
-        # Close together: a rank that frees its IPC buffers early can leave a
-        # peer still using them.
-        barrier()
-        for name, backend in backends.items():
-            try:
-                backend.close()
-            except Exception as e:
-                logger.warning(
-                    "closing %s raised %s: %s",
-                    name,
-                    type(e).__name__,
-                    e,
-                )
-
-    if verbose:
-        print(
-            f"\n  All-reduce tuning ({mode}) finished in "
-            f"{time.perf_counter() - total_start:.2f}s, "
-            f"{len(results)}/{len(sizes)} sizes",
-            flush=True,
-        )
-    return results, measurements
-
-
-def run_allreduce_tuning(
-    sizes: List[int],
-    tp_size: int,
-    mode: str = "eager",
-    process_group: Optional["ProcessGroup"] = None,
-    output_dir: Optional[str] = None,
-    verbose: bool = True,
-    qr_quant: str = "INT4",
-    num_iters: int = 100,
-    ingraph_calls: int = 10,
-    ignore_acr_max_size: bool = False,
-    ignore_scr_max_size: bool = False,
-    qr_cast_bf16_to_fp16: bool = True,
-    fly_algorithm: str = "mesh",
-    use_median: bool = True,
-    sync_every: int = _SYNC_EVERY,
-    device_time: bool = True,
-    aiter_dir: str = DEFAULT_AITER_DIR,
-    sglang_dir: str = DEFAULT_SGLANG_DIR,
-    num_warmups: int = DEFAULT_NUM_WARMUP,
-    skip: Sequence[str] = (),
-    scandirs: Sequence[str] = (),
-    source: str = "tuner",
-) -> AllreduceTuneResult:
-    """Tune, then write ``allreduce_configs_<mode>.json`` into ``output_dir``."""
-    if verbose:
-        print(f"\n{'=' * 60}\nAll-reduce tuning, {mode} mode\n{'=' * 60}")
-        print(f"  TP: {tp_size}")
-
-    results, measurements = tune_allreduce(
-        sizes,
-        tp_size,
-        mode=mode,
-        process_group=process_group,
-        num_iters=num_iters,
-        ingraph_calls=ingraph_calls,
-        verbose=verbose,
-        qr_quant=qr_quant,
-        ignore_acr_max_size=ignore_acr_max_size,
-        ignore_scr_max_size=ignore_scr_max_size,
-        qr_cast_bf16_to_fp16=qr_cast_bf16_to_fp16,
-        fly_algorithm=fly_algorithm,
-        use_median=use_median,
-        sync_every=sync_every,
-        device_time=device_time,
-        aiter_dir=aiter_dir,
-        sglang_dir=sglang_dir,
-        num_warmups=num_warmups,
-        skip=skip,
-        scandirs=scandirs,
-        source=source,
-    )
-    if not results:
-        if verbose:
-            print("  No results.")
-        return {}
-
-    # A server run is a reference, not a table the server can load, so it names
-    # no environment variable and writes to a different file.
-    output: AllreduceTuneResult = {
-        "mode": mode,
-        "source": source,
-        "env": (
-            ""
-            if source == "server"
-            else "SGLANG_TUNED_GRAPH_CONFIG" if mode == "graph" else "SGLANG_TUNED_EAGER_CONFIG"
-        ),
-        "tp_size": tp_size,
-        "qr_quant": qr_quant,
-        "qr_cast_bf16_to_fp16": int(qr_cast_bf16_to_fp16),
-        "fly_algorithm": fly_algorithm,
-        "num_warmups": int(num_warmups),
-        "ignore_acr_max_size": bool(ignore_acr_max_size),
-        "ignore_scr_max_size": bool(ignore_scr_max_size),
-        "num_iters": int(num_iters),
-        "ingraph_calls": int(ingraph_calls) if mode == "graph" else None,
-        "skip": list(skip),
-        "scandirs": list(scan_dirs(scandirs)),
-        "timing": "median" if use_median else "mean",
-        "configs": [r.to_dict() for r in results],
-        "measurements": measurements,
-    }
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-        stem = "allreduce_server" if source == "server" else "allreduce_configs"
-        path = os.path.join(output_dir, f"{stem}_{mode}.json")
-        with open(path, "w") as f:
-            json.dump(output, f, indent=2)
-        output["path"] = path
-        if verbose:
-            print(f"  Saved to: {path}")
-    return output
-
-
-def _print_comparison(measurements: List[_Measurement], timing: str) -> None:
-    """One row per size, one column per backend. A star marks the fastest."""
-    names: List[str] = []
-    for row in measurements:
-        for name in row["times_us"]:
-            if name not in names:
-                names.append(name)
-    if not names:
-        return
-    shown = [f"{source_name(name)} {short_name(name)}" for name in names]
-    width = max(12, *(len(name) for name in shown))
-    print(
-        f"\nAll-reduce comparison, microseconds per call ({timing}). "
-        "skip means the kernel declined the tensor."
-    )
-    header = f"{'size':>10}  " + "  ".join(f"{name:<{width}}" for name in shown)
-    print(header)
-    print("-" * len(header))
-    for row in measurements:
-        times = row["times_us"]
-        ranked = [value for value in times.values() if value is not None]
-        best = min(ranked) if ranked else None
-        cells = []
-        for name in names:
-            value = times.get(name)
-            if value is None:
-                cells.append(f"{'skip':<{width}}")
-                continue
-            text = f"{value:.2f}" + ("*" if value == best else "")
-            cells.append(f"{text:<{width}}")
-        print(f"{row['size_bytes']:>10}  " + "  ".join(cells))
-
-
-def print_allreduce_summary(results: AllreduceTuneResult) -> None:
-    configs = results.get("configs") or []
-    if not configs:
-        print("  No all-reduce configs to summarize.")
-        return
-    mode = results.get("mode", "eager")
-    timing = results.get("timing", "mean")
-    _print_comparison(results.get("measurements") or [], f"{mode}, {timing}")
-    print(f"\n{'=' * 60}\nAll-reduce tuning summary ({mode}, {timing})\n{'=' * 60}")
-    for c in configs:
-        print(
-            f"  {c['size_bytes']:>10}B  {c['backend']}  {c['time_us']:8.2f} us"
-        )
-    print("=" * 60)
-    if results.get("path"):
-        if results.get("env"):
-            print(f"  Use it with {results['env']}={results['path']}")
-        else:
-            print(f"  Saved to {results['path']}")
