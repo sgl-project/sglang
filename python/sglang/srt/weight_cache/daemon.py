@@ -258,6 +258,7 @@ class WeightCacheDaemon:
         self.server_args = server_args
         cfg = resolving_view(server_args)
         self.model_path = cfg.model_path
+        self._initial_model_realpath = os.path.realpath(cfg.model_path)
         self.gpu_id = gpu_id
         self.tp_size = cfg.tp_size
         self.tp_rank = tp_rank
@@ -1386,11 +1387,15 @@ class WeightCacheDaemon:
             op_id=op_id,
         )
         same_ckpt_files = False
-        if (
-            not model_path
-            or os.path.realpath(model_path)
-            == os.path.realpath(getattr(base_model_config, "model_path", ""))
-        ):
+        cur_realpath = os.path.realpath(
+            getattr(reload_model_config, "model_path", "")
+        )
+        init_realpath = getattr(
+            self,
+            "_initial_model_realpath",
+            os.path.realpath(getattr(base_model_config, "model_path", "")),
+        )
+        if cur_realpath == init_realpath:
             try:
                 from .config import build_load_spec
 

@@ -351,6 +351,7 @@ class CompositeManifest(msgspec.Struct, frozen=True, kw_only=True):
 def _spec_packing_sig(spec: LoadSpec, packing_digest: str = "") -> str:
     return json.dumps(
         {
+            "dtype": spec.dtype,
             "moe_a2a": spec.moe_a2a_backend,
             "moe_runner": spec.moe_runner_backend,
             "fp4": spec.fp4_gemm_runner_backend,
@@ -1125,21 +1126,36 @@ def assemble_composite_model(
                 break
 
     copied_hits = 0
+    written_embed_ptrs: set[int] = set()
     with torch.no_grad():
         for hit in plan.hits:
             for tdesc in hit.record.tensors:
                 if tdesc.global_path not in params_by_global:
                     # Source record may hold extra tensors (e.g. PP=1 lm_head+norm when target only has lm_head)
                     continue
-                st_u8 = read_storage_fn(hit.source_id, tdesc.storage_name)
-                src_view = _tensor_view_from_u8(st_u8, tdesc)
                 if hit.target_kind == "moe_expert":
                     assert hit.target_local_slot is not None
+                    st_u8 = read_storage_fn(hit.source_id, tdesc.storage_name)
+                    src_view = _tensor_view_from_u8(st_u8, tdesc)
                     dst_routed = routed_views_by_global[tdesc.global_path]
                     dst_routed[hit.target_local_slot].copy_(src_view.to(dst_routed.device))
                 else:
                     dst_t = params_by_global[tdesc.global_path]
+                    dst_ptr = dst_t.untyped_storage().data_ptr()
+                    # When embed_tokens and lm_head share storage on a tied
+                    # target (e.g. PP2->PP1), never overwrite the embedding
+                    # already written by the 'embed' hit with PP last stage's head!
+                    if (
+                        hit.target_kind == "lm_head"
+                        and "lm_head" in tdesc.global_path
+                        and dst_ptr in written_embed_ptrs
+                    ):
+                        continue
+                    st_u8 = read_storage_fn(hit.source_id, tdesc.storage_name)
+                    src_view = _tensor_view_from_u8(st_u8, tdesc)
                     dst_t.copy_(src_view.to(dst_t.device))
+                    if hit.target_kind == "embed":
+                        written_embed_ptrs.add(dst_ptr)
             copied_hits += 1
 
     if plan.misses:
