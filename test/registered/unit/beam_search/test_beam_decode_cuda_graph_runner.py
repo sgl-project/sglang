@@ -30,6 +30,7 @@ from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k im
 )
 from sglang.srt.beam_search import (
     beam_decode_cuda_graph_runner,
+    forward_inputs,
     shared_context_attention,
     trie_output_head,
 )
@@ -247,11 +248,10 @@ def _shared_context_server(
                 shared_context_attention, "supports_shared_context", return_value=True
             )
         )
-        stack.enter_context(
-            patch.object(
-                trie_output_head, "get_beam_trie_config", return_value=_TRIE_CONFIG
+        for module in (trie_output_head, forward_inputs):
+            stack.enter_context(
+                patch.object(module, "get_beam_trie_config", return_value=_TRIE_CONFIG)
             )
-        )
         yield
 
 
