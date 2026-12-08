@@ -375,12 +375,18 @@ def _fused_qk_rope_reshape_and_cache_kernel(
         # This prevents duplicated KV cache writes.
         # ========================================================
 
-        if pid_hq % QH_PER_KH == 0:
+        # slot_mapping may hold fewer rows than q (the wrapper allows
+        # t_slot <= t). Tokens without a row have no slot to write: reading
+        # slot_mapping past its end would turn unrelated memory into a cache
+        # index, so skip them instead.
+        if pid_hq % QH_PER_KH == 0 and pid_t < T_slot:
             # ----------------------------------------------------
             # Stage 3.1: Resolve cache slot
             # ----------------------------------------------------
             pid_slot = tl.load(slot_mapping_ptr + pid_t).to(tl.int64)
-            if HAS_SWA:
+            # A padding row marks the token as unwritten; resolve the SWA slot
+            # only for real slots so the indirection cannot read before the map.
+            if HAS_SWA and pid_slot >= 0:
                 pid_slot = tl.load(swa_slot_mapping_ptr + pid_slot)
 
             # ------------------------------------------------
