@@ -1385,14 +1385,28 @@ class WeightCacheDaemon:
             target_tag=target_tag,
             op_id=op_id,
         )
-        same_ckpt_path = (
+        same_ckpt_files = False
+        if (
             not model_path
             or os.path.realpath(model_path)
             == os.path.realpath(getattr(base_model_config, "model_path", ""))
-        )
-        if not same_ckpt_path:
-            # Reloading an alternate checkpoint path must NOT expose checkpoint B
-            # under checkpoint A's original checkpoint_id for partial Tier 1 reuse!
+        ):
+            try:
+                from .config import build_load_spec
+
+                fresh_spec = build_load_spec(
+                    reload_model_config,
+                    checkpoint_id=target_spec.checkpoint_id,
+                    device=device_config.device,
+                    draft_model_idx=load_config.draft_model_idx,
+                )
+                same_ckpt_files = fresh_spec.weight_files == target_spec.weight_files
+            except Exception:
+                same_ckpt_files = False
+        if not same_ckpt_files:
+            # Reloading an alternate checkpoint path (or a moved symlink with
+            # different weight_files!) must NOT expose new weights under the
+            # original checkpoint_id for partial Tier 1 reuse.
             self._composite_by_tag.pop(target_tag, None)
         elif (
             reloaded_composite is not None

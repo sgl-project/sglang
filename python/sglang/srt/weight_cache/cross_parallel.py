@@ -610,6 +610,11 @@ def export_composite_manifest(
         )
 
     if lm_head_tensors:
+        model_cfg_src = getattr(model, "config", None)
+        if lm_head_tied_to is None and (
+            getattr(model_cfg_src, "tie_word_embeddings", False) is True
+        ):
+            lm_head_tied_to = "embed"
         components.append(
             ComponentRecord(
                 kind="lm_head",
@@ -912,7 +917,9 @@ def plan_composite_assembly(
     ) -> Optional[Tuple[str, ComponentRecord]]:
         want_map = {gp: (sh, dt) for gp, sh, dt, _ in required}
         for src_id, rec in source_candidates.get(key, ()):
-            if require_tied_to is not _UNSET_TIED and rec.tied_to != require_tied_to:
+            if require_tied_to is not _UNSET_TIED and bool(rec.tied_to) != bool(
+                require_tied_to
+            ):
                 continue
             have = rec.tensor_signature_map()
             if all(have.get(gp) == sig for gp, sig in want_map.items()):

@@ -550,10 +550,11 @@ class CacheDaemonLoader(SnapshotLoader):
             or spec.role != "target"
         ):
             return []
-        from .cross_parallel import CompositeManifest
+        from .cross_parallel import CompositeManifest, _spec_packing_sig
         from .protocol import discover_daemon_socket_paths
         from .snapshot_loader import SNAPSHOT_POLICY_DIGEST
 
+        want_packing_sig = _spec_packing_sig(spec)
         candidate_socks: List[str] = list(discover_daemon_socket_paths())
         try:
             local_sock = self._socket_path(device_config)
@@ -598,6 +599,14 @@ class CacheDaemonLoader(SnapshotLoader):
                 if snap_m.policy_digest != SNAPSHOT_POLICY_DIGEST:
                     continue
                 comp_m = msgspec.msgpack.decode(comp_raw, type=CompositeManifest)
+                # Filter out incompatible dtype/packing or stale checkpoint files
+                # BEFORE pre_load_check voting so extra incompatible daemons on
+                # one node never skew PP ballots or bypass daemon-mode mismatch!
+                if (
+                    comp_m.packing_sig != want_packing_sig
+                    or comp_m.weight_files != spec.weight_files
+                ):
+                    continue
                 comp_m = msgspec.structs.replace(comp_m, source_id=sock_path)
             except Exception:
                 continue

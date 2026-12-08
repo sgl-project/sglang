@@ -1351,19 +1351,40 @@ class SnapshotLoader(BaseModelLoader):
             for tdesc in hit.record.tensors:
                 hit_param_paths.add(tdesc.global_path)
         full_disk_fallback_used = False
+        unwinding = False
         try:
-            for sid in needed_ids:
-                src = sources_by_id[sid]
-                tr = self.open_tier1_transport(src)
-                opened_transports.append(tr)
-                source_storages[sid] = tr.fetch_raw_ro(manifest=src.snapshot_manifest)
+            try:
+                for sid in needed_ids:
+                    src = sources_by_id[sid]
+                    tr = self.open_tier1_transport(src)
+                    opened_transports.append(tr)
+                    source_storages[sid] = tr.fetch_raw_ro(
+                        manifest=src.snapshot_manifest
+                    )
+            except Exception as exc:
+                if self.load_config.weight_cache_mode == "client":
+                    logger.warning(
+                        "[weight_cache] Tier 1 peer fetch failed (%s); "
+                        "falling back to raw disk load",
+                        exc,
+                    )
+                    with set_default_torch_dtype(model_config.dtype):
+                        DefaultModelLoader.load_weights_and_postprocess(
+                            target_model,
+                            raw_loader._get_all_weights(model_config, target_model),
+                            target_device,
+                        )
+                    if target_device.type == "cuda":
+                        torch.cuda.synchronize(target_device)
+                    return target_model.eval(), WeightsOrigin.SNAPSHOT
+                raise
 
             def _read_storage(source_id: str, storage_name: str) -> torch.Tensor:
                 return source_storages[source_id][storage_name]
 
             def _fill_tier3_misses(misses) -> None:
                 nonlocal full_disk_fallback_used
-                req_keys = expand_component_misses_to_ckpt_keys(
+                req_keys, _ = expand_component_misses_to_ckpt_keys(
                     misses,
                     packed_modules_mapping=getattr(
                         target_model, "packed_modules_mapping", None
@@ -1403,37 +1424,37 @@ class SnapshotLoader(BaseModelLoader):
                 tier3_misses_fn=_fill_tier3_misses,
                 run_post_load=False,
             )
-            # Only post-process modules that received fresh disk weights (Tier 3
-            # misses or full fallback); Tier 1 hits were ALREADY post-processed
-            # by the source daemon, avoiding double-permutation on AITER / C4!
-            if full_disk_fallback_used:
-                with set_default_torch_dtype(model_config.dtype):
-                    DefaultModelLoader.postprocess_weights(target_model, target_device)
-            elif plan.misses:
-                from sglang.srt.model_loader.loader import device_loading_context
-
+            # Mark already-postprocessed Tier 1 hit modules so idempotent
+            # postprocessing initializes non-mutating runtime metadata (e.g.
+            # FlashInfer CUTLASS _cutlass_swiglu_params) WITHOUT double-permuting
+            # weights already shuffled by the daemon (AITER MoE / DeepSeek-V4 C4 APE).
+            if not full_disk_fallback_used:
                 missed_paths = set(plan.missed_param_paths)
-                with set_default_torch_dtype(model_config.dtype):
-                    for mod_name, mod in target_model.named_modules():
-                        qmethod = getattr(mod, "quant_method", None)
-                        if qmethod is None or not hasattr(
-                            qmethod, "process_weights_after_loading"
-                        ):
-                            continue
-                        prefix = f"{mod_name}." if mod_name else ""
-                        mod_params = [
-                            f"{prefix}{pn}" for pn, _ in mod.named_parameters(recurse=False)
-                        ]
-                        if any(
-                            p in missed_paths or p not in hit_param_paths
-                            for p in mod_params
-                        ):
-                            with device_loading_context(mod, target_device):
-                                qmethod.process_weights_after_loading(mod)
+                for mod_name, mod in target_model.named_modules():
+                    prefix = f"{mod_name}." if mod_name else ""
+                    mod_params = [
+                        f"{prefix}{pn}"
+                        for pn, _ in mod.named_parameters(recurse=False)
+                    ]
+                    if mod_params and all(
+                        p in hit_param_paths and p not in missed_paths
+                        for p in mod_params
+                    ):
+                        if hasattr(mod, "_skip_aiter_moe_shuffle"):
+                            mod._skip_aiter_moe_shuffle = True
+                        if hasattr(mod, "ape_converted"):
+                            mod.ape_converted = True
+            with set_default_torch_dtype(model_config.dtype):
+                DefaultModelLoader.postprocess_weights(target_model, target_device)
             if callable(getattr(target_model, "post_load_weights", None)):
                 target_model.post_load_weights()
-        finally:
             if target_device.type == "cuda":
+                torch.cuda.synchronize(target_device)
+        except BaseException:
+            unwinding = True
+            raise
+        finally:
+            if unwinding and target_device.type == "cuda":
                 try:
                     torch.cuda.synchronize(target_device)
                 except Exception:

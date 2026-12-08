@@ -1485,6 +1485,7 @@ def _verify_raw_ro_storages(
         if (
             tensor.dtype != torch.uint8
             or tensor.dim() != 1
+            or tensor.storage_offset() != 0
             or tensor.numel() != meta.nbytes
             or (meta.nbytes > 1 and tensor.stride() != (1,))
         ):
