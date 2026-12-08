@@ -150,6 +150,16 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                     if logprob_logits is not None
                     else {}
                 ),
+                **(
+                    {"teacher_force_token_ids": tf_ids}
+                    if (
+                        tf_ids := getattr(
+                            forward_batch, "teacher_force_token_ids", None
+                        )
+                    )
+                    is not None
+                    else {}
+                ),
             )
         if observer_state is not None:
             logits_output.auxiliary_device_output = observer.after_sample(

@@ -164,6 +164,7 @@ class TestSamplingParamsVerify(CustomTestCase):
             {},
             {"thinking_budget": 512},
             {"token_ids": [1, 2]},
+            {"per_step_token_ids_logprob": [[1, 2], [3, 4]]},
             {REQUEST_REASONING_END_TOKEN_IDS_KEY: [17, 18]},
             {"simulation": {"created_time_ms": 1.0, "total_request": 3}},
             {"uocr_doc_after": "rid", "uocr_doc_budget": None, "page_stop_only": True},
@@ -183,7 +184,7 @@ class TestSamplingParamsVerify(CustomTestCase):
             7,
             True,
             {"a": {"b": {"c": 1}}},
-            {"a": [[1]]},
+            {"a": [[[1]]]},
             {"a": [{"b": 1}]},
         ]
         for value in invalid_values:

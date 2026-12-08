@@ -88,6 +88,10 @@ class ExecFeatures(msgspec.Struct):
         bool,
         "Enable users to pass custom logit processors to the server (disabled by default for security)",
     ] = False
+    enable_teacher_forced_decode: A[
+        bool,
+        "Enable decode-time teacher forcing and per-step token_ids_logprob via sampling_params.custom_params (disabled by default for security)",
+    ] = False
     enable_watermark: A[
         bool,
         "Enable text watermarking with the algorithm --watermark-algorithm selects.",
