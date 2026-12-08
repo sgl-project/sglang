@@ -370,6 +370,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -543,6 +544,7 @@ class Scheduler(
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+    token_to_kv_pool_allocator = None
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
@@ -3321,8 +3323,12 @@ class Scheduler(
         )
 
     def init_request_retirer(self) -> None:
+        allocator = self.token_to_kv_pool_allocator
         self.request_retirer = RequestRetirer(
             tree_cache=self.tree_cache,
+            prefill_capacity=allocator
+            if isinstance(allocator, NoKVPrefillCapacity)
+            else None,
             beam_coordinator=self.beam_coordinator,
             hisparse_coordinator=self.hisparse_coordinator,
             uocr_runtime=self.uocr_runtime,
@@ -5156,6 +5162,14 @@ class Scheduler(
             pending += SchedulePolicy._shortest_prefill_work(req)
         return min(pending, budget)
 
+    def _prepare_admitted_prefill(self, batch: ScheduleBatch) -> None:
+        try:
+            batch.prepare_for_extend()
+            self.sampling_params_pool.admit(batch.reqs)
+        except Exception:
+            self.request_retirer.rollback_prefill_capacity(batch.reqs)
+            raise
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -5592,8 +5606,7 @@ class Scheduler(
                 self.tree_cache.ready_to_load_host_cache()
             )
 
-        new_batch.prepare_for_extend()
-        self.sampling_params_pool.admit(new_batch.reqs)
+        self._prepare_admitted_prefill(new_batch)
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
@@ -5793,13 +5806,14 @@ class Scheduler(
         """The bookkeeping of every step once its result is processed."""
         self.invariant_checker.run(CheckPhase.RESULT, batch)
         batch.drop_inflight_step()
+        allocator = getattr(self, "token_to_kv_pool_allocator", None)
+        if isinstance(allocator, NoKVPrefillCapacity):
+            self.request_retirer.release_completed_prefill_capacity(batch.launched_reqs)
         # The pages freed while the forward ran join the free lists. Every
         # result processor has already synchronized an event recorded behind
         # the step's `forward_done`: its `copy_done`, or on a pipeline stage its
         # `d2h_event` (see `_pp_result_done_event`).
-        forward_steps = forward_steps_of(
-            getattr(self, "token_to_kv_pool_allocator", None)
-        )
+        forward_steps = forward_steps_of(allocator)
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
 

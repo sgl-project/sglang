@@ -155,7 +155,7 @@ class IterationIds:
         )
         batch.out_cache_loc_is_physical = batch.out_cache_loc is not None
 
-    def bind_replay(self, batch, reader: RunnerIds, *, slots: torch.Tensor):
+    def bind_replay(self, batch, reader: RunnerIds, *, slots: Optional[torch.Tensor]):
         """`bind`, for the batch a captured graph replays this iteration's
         forward with. Its write ids are ``slots``, the runner's capture-stable
         buffer that already holds this plan's write ids and names the sink past

@@ -485,7 +485,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # The sequence length
     seq_lens: torch.Tensor
     # The indices of output tokens in the token_to_kv_pool
-    out_cache_loc: torch.Tensor
+    out_cache_loc: Optional[torch.Tensor]
     # The sum of all sequence lengths
     seq_lens_sum: int
 
@@ -2154,7 +2154,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 self.seq_lens_cpu, bs, value=seq_len_fill_value
             )
 
-        self.out_cache_loc = self._pad_tensor_to_size(self.out_cache_loc, num_tokens)
+        if self.out_cache_loc is not None:
+            self.out_cache_loc = self._pad_tensor_to_size(
+                self.out_cache_loc, num_tokens
+            )
         if self.origin_out_cache_loc is not None:
             self.origin_out_cache_loc = self._pad_tensor_to_size(
                 self.origin_out_cache_loc, num_tokens
