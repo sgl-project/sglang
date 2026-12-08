@@ -1,6 +1,9 @@
 """Fused HC low-rank mix for decode-size batches.
 
 One persistent kernel replaces the five-kernel `GatedResidual._mix_compute` chain.
+The down projection is split over K across CTAs: each CTA stores its partial
+products in a per-K-chunk slot, and the slots are then summed in a fixed order,
+so the result does not depend on which CTA finishes first.
 One CTA per SM keeps every CTA resident, so the software grid barrier cannot deadlock;
 the last CTA to finish resets the barrier counters,
 so a captured CUDA graph replays with them in their initial state.
@@ -19,10 +22,13 @@ from sglang.srt.utils import is_npu
 _is_npu = is_npu()
 
 _FUSED_MIX_MAX_ROWS = 16
+_BLOCK_K = 256
 
 
 @triton.jit
 def _grid_barrier(counter_ptr, num_ctas):
+    # Every warp's plain stores must precede the gpu-scope release below.
+    tl.debug_barrier()
     tl.atomic_add(counter_ptr, 1, sem="acq_rel", scope="gpu")
     while tl.atomic_add(counter_ptr, 0, sem="acq_rel", scope="gpu") < num_ctas:
         pass
@@ -33,6 +39,7 @@ def _hc_mix_persistent_kernel(
     x_ptr,
     w_down_ptr,
     w_up_ptr,
+    t_part_ptr,
     t_raw_ptr,
     out_ptr,
     counters_ptr,
@@ -48,17 +55,12 @@ def _hc_mix_persistent_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_J: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_C: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs_m = tl.arange(0, ROWS)
     mask_m = offs_m < num_rows
-
-    zero_span = ROWS * LOWRANK
-    offs_z = tl.arange(0, 256)
-    for z0 in range(pid * 256, zero_span, num_ctas * 256):
-        idx = z0 + offs_z
-        tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
-    _grid_barrier(counters_ptr + 0, num_ctas)
 
     offs_k = tl.arange(0, BLOCK_K)
     offs_n = tl.arange(0, BLOCK_N)
@@ -81,13 +83,28 @@ def _hc_mix_persistent_kernel(
             other=0.0,
         )
         acc = tl.dot(xt, tl.trans(w))
-        tl.atomic_add(
-            t_raw_ptr + offs_m[:, None] * LOWRANK + n[None, :],
+        tl.store(
+            t_part_ptr + kc * (ROWS * LOWRANK) + offs_m[:, None] * LOWRANK + n[None, :],
             acc,
             mask=mask_n[None, :],
-            sem="relaxed",
-            scope="gpu",
         )
+    _grid_barrier(counters_ptr + 0, num_ctas)
+
+    offs_s = tl.arange(0, BLOCK_S)
+    offs_c = tl.arange(0, BLOCK_C)
+    for sb in range(pid, tl.cdiv(ROWS * LOWRANK, BLOCK_S), num_ctas):
+        s = sb * BLOCK_S + offs_s
+        mask_s = s < ROWS * LOWRANK
+        total = tl.zeros((BLOCK_S,), dtype=tl.float32)
+        for c0 in range(0, k_chunks, BLOCK_C):
+            c = c0 + offs_c
+            part = tl.load(
+                t_part_ptr + c[None, :] * (ROWS * LOWRANK) + s[:, None],
+                mask=mask_s[:, None] & (c[None, :] < k_chunks),
+                other=0.0,
+            )
+            total += tl.sum(part, axis=1)
+        tl.store(t_raw_ptr + s, total, mask=mask_s)
     _grid_barrier(counters_ptr + 1, num_ctas)
 
     offs_j = tl.arange(0, BLOCK_J)
@@ -166,8 +183,9 @@ def _deterministic_inference() -> bool:
 def fused_hc_mix_supported(
     hyper_input_normed: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor
 ) -> bool:
-    # The persistent kernel accumulates the down projection with
-    # device-scope atomics, so summation order varies across replays.
+    # The persistent kernel is repeatable, but it only serves batches of up to
+    # _FUSED_MIX_MAX_ROWS rows and rounds differently from the fallback chain,
+    # so a row's bits would depend on the batch size it was scheduled in.
     if _deterministic_inference():
         return False
     return (
@@ -201,10 +219,15 @@ def fused_hc_mix(
     out = torch.empty((rows, hs), dtype=hyper_input_normed.dtype, device=device)
     if rows == 0:
         return out
+    k_chunks = triton.cdiv(k, _BLOCK_K)
+    t_part = torch.empty(
+        (k_chunks, rows_pad, lowrank), dtype=torch.float32, device=device
+    )
     _hc_mix_persistent_kernel[(num_ctas,)](
         hyper_input_normed,
         w_down,
         w_up,
+        t_part,
         t_raw,
         out,
         _get_counters(device),
@@ -217,9 +240,11 @@ def fused_hc_mix(
         ROWS=rows_pad,
         HC=hc,
         BLOCK_N=32,
-        BLOCK_K=256,
+        BLOCK_K=_BLOCK_K,
         BLOCK_J=32,
         BLOCK_R=64,
+        BLOCK_S=128,
+        BLOCK_C=64,
         num_warps=8,
     )
     return out
