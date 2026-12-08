@@ -70,6 +70,12 @@ class MemoryStore:
             )
         return [0] * len(keys)
 
+    def batch_put_from(self, keys, ptrs, sizes, config=None):
+        # An object that is a single buffer.
+        return self.batch_put_from_multi_buffers(
+            keys, [[ptr] for ptr in ptrs], [[size] for size in sizes], config
+        )
+
     def batch_get_into_multi_buffers(self, keys, ptrs, sizes):
         results = []
         for key, key_ptrs, key_sizes in zip(keys, ptrs, sizes):
