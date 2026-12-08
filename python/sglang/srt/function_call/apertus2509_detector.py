@@ -199,6 +199,16 @@ class Apertus2509Detector(BaseFormatDetector):
 
             continue
 
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Release text held back for a tools block that can no longer complete.
+
+        A partial ``<|tools_prefix|>[`` or a block cut off before
+        ``<|tools_suffix|>`` is returned as text, as detect_and_parse does.
+        """
+        leftover, self._buffer = self._buffer, ""
+        self._in_tools_block = False
+        return StreamingParseResult(normal_text=leftover)
+
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(
             begin='<|tools_prefix|>[{"' + name + '": ',
