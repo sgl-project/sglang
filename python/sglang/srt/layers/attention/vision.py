@@ -1386,16 +1386,17 @@ class VisionAttention(nn.Module):
 
         # Layers with nothing between the QKV-parallel projection and the backend
         # but per-head qk-norm and rotary take `_forward_fast`: the same kernels,
-        # without `forward`'s per-call layout handling.
+        # without `forward`'s per-call layout handling. Calls whose backend reads
+        # back to the host keep main's code (sdpa measured slower inline):
+        # FlashInfer cuDNN on every call, sdpa unless the caller passes host bounds.
         self._fast_qkv_parallel = (
             use_qkv_parallel
             and not qk_normalization
             and customized_position_embedding_applier is None
             and self.sinks is None
             and not self._rl_on_policy_target
+            and not isinstance(self.qkv_backend, VisionFlashInferAttention)
         )
-        # sdpa reads cu_seqlens back to the host unless the caller passes host
-        # bounds; such calls measured slower inline, so they keep main's code.
         self._fast_needs_host_bounds = self._fast_qkv_parallel and isinstance(
             self.qkv_backend, VisionSdpaAttention
         )
@@ -1405,7 +1406,7 @@ class VisionAttention(nn.Module):
         ), (
             "packed_input, eager_rotary and a caller-owned backend need a QKV-parallel "
             "layer without qk_normalization, a position embedding applier, sinks or "
-            "an RL on-policy target, and a backend other than sdpa"
+            "an RL on-policy target, and a backend other than sdpa or FlashInfer cuDNN"
         )
 
     @staticmethod
