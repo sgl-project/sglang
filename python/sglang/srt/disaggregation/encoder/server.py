@@ -960,12 +960,11 @@ class MMEncoder:
         audio_cfg = getattr(thinker_cfg, "audio_config", None) or getattr(
             hf_cfg, "audio_config", None
         )
-        if audio_cfg is not None:
-            for attr in ("output_dim", "d_model"):
-                val = getattr(audio_cfg, attr, None)
-                if val and int(val) > 0:
-                    dims[Modality.AUDIO] = int(val)
-                    break
+        # The default is the language hidden size after projection.
+        # audio_config.d_model describes the tower's internal width.
+        audio_output_dim = getattr(audio_cfg, "output_dim", None)
+        if audio_output_dim and int(audio_output_dim) > 0:
+            dims[Modality.AUDIO] = int(audio_output_dim)
 
         logger.info(f"Global cache embedding dims: {dims}")
         return dims

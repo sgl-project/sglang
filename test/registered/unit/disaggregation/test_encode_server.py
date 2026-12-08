@@ -420,6 +420,30 @@ class TestEncoderMetaRegistry(CustomTestCase):
         asyncio.run(run())
 
 
+class TestEncoderEmbeddingDimensions(CustomTestCase):
+    def test_audio_defaults_to_projected_language_width(self):
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.model_config = SimpleNamespace(
+            hidden_size=4096,
+            hf_config=SimpleNamespace(audio_config=SimpleNamespace(d_model=1280)),
+        )
+
+        self.assertEqual(encoder._infer_embedding_dims()[Modality.AUDIO], 4096)
+
+    def test_audio_preserves_an_explicit_output_dimension(self):
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.model_config = SimpleNamespace(
+            hidden_size=4096,
+            hf_config=SimpleNamespace(
+                thinker_config=SimpleNamespace(
+                    audio_config=SimpleNamespace(d_model=1280, output_dim=3072)
+                )
+            ),
+        )
+
+        self.assertEqual(encoder._infer_embedding_dims()[Modality.AUDIO], 3072)
+
+
 class TestEncoderPreprocessorKimiGrid(CustomTestCase):
     @staticmethod
     def _make_preprocessor(model_type="kimi_vl"):
