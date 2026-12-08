@@ -35,6 +35,14 @@ def _bounded_file_suffix(suffix: str) -> str:
     return f"_{hashlib.sha256(encoded).hexdigest()[:32]}"
 
 
+def _bounded_suffixed_key(key: str, suffix: str) -> str:
+    candidate = key + suffix
+    if len(candidate.encode("utf-8")) <= 255 - len(".bin"):
+        return candidate
+    # Keep the suffix for restart scans and eviction; sidecar names are hashed too.
+    return f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}{suffix}"
+
+
 @dataclass
 class HiCacheStorageConfig:
     tp_rank: int
@@ -1150,9 +1158,12 @@ class HiCacheFile(HiCacheStorage):
 
     def _get_suffixed_key(self, key: str) -> str:
         # Mamba state is TP-sharded even when the model's MLA KV is replicated.
-        if key.endswith(f".{PoolName.MAMBA.value}"):
-            return key + self.tp_config_suffix
-        return key + self.config_suffix
+        suffix = (
+            self.tp_config_suffix
+            if key.endswith(f".{PoolName.MAMBA.value}")
+            else self.config_suffix
+        )
+        return _bounded_suffixed_key(key, suffix)
 
     def _get_component_key(self, key: str, component_name: Optional[str] = None) -> str:
         if component_name is None or component_name in ("__default__", PoolName.KV):

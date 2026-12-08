@@ -14,6 +14,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
+import hashlib
+import os
 import shutil
 import tempfile
 import unittest
@@ -34,18 +36,20 @@ from sglang.srt.mem_cache.pool_host.mla import (
     _mla_record_format_tag,
 )
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
+from sglang.srt.mem_cache.storage.fast_file.fast_file_store import HiCacheFastFile
+from sglang.srt.mem_cache.storage.fast_file.lru_file_evictor import temp_suffix_alias
 from sglang.test.test_utils import CustomTestCase
 
 
-def _config(model_name):
+def _config(model_name, *, is_mla_model=False, tp_size=1):
     return HiCacheStorageConfig(
         tp_rank=0,
-        tp_size=1,
+        tp_size=tp_size,
         pp_rank=0,
         pp_size=1,
         attn_cp_rank=0,
         attn_cp_size=1,
-        is_mla_model=False,
+        is_mla_model=is_mla_model,
         enable_storage_metrics=False,
         is_page_first_layout=True,
         model_name=model_name,
@@ -295,6 +299,77 @@ class TestStorageModelName(CustomTestCase):
             self.assertTrue(reader.exists(key))
             result = reader.get(key, torch.empty_like(payload))
             torch.testing.assert_close(result, payload)
+
+    def test_sidecar_and_fast_temp_names_stay_within_component_limit(self):
+        raw = _dummy_mla_host(576, packed_fp8=False)
+        self.addCleanup(raw.destroy)
+        model_name = storage_model_name("org/" + "x" * 108, raw, torch.float8_e4m3fn)
+        key = "a" * 64
+        sidecar_key = key + ".indexer"
+        payload = torch.arange(64, dtype=torch.uint8)
+        with tempfile.TemporaryDirectory() as root:
+            store = HiCacheFile(_config(model_name), file_path=root)
+            self.assertLessEqual(
+                len((key + store.config_suffix + ".bin").encode()), 255
+            )
+            self.assertGreater(
+                len((sidecar_key + store.config_suffix + ".bin").encode()), 255
+            )
+            suffixed = store._get_suffixed_key(sidecar_key)
+            self.assertLessEqual(len((suffixed + ".bin").encode()), 255)
+            self.assertTrue(store.set(sidecar_key, payload))
+            result = store.get(sidecar_key, torch.empty_like(payload))
+            torch.testing.assert_close(result, payload)
+
+            fast = HiCacheFastFile(_config(model_name), file_path=root)
+            fast_suffixed = fast._get_suffixed_key(sidecar_key)
+            self.assertLessEqual(
+                len(os.path.basename(fast._page_path(fast_suffixed)).encode()), 255
+            )
+            self.assertTrue(fast.set(sidecar_key, payload))
+            fast_result = fast.get(sidecar_key, torch.empty_like(payload))
+            torch.testing.assert_close(fast_result, payload)
+            alias = temp_suffix_alias(fast.config_suffix)
+            self.assertTrue(
+                fast._evictor._is_matching_temp(f"{'a' * 64}{alias}.bin.tmp.1.2.abcdef")
+            )
+
+    def test_mamba_temp_aliases_are_cleaned_on_startup_and_clear(self):
+        raw = _dummy_mla_host(576, packed_fp8=False)
+        self.addCleanup(raw.destroy)
+        model_name = storage_model_name("org/" + "x" * 108, raw, torch.float8_e4m3fn)
+        config = _config(model_name, is_mla_model=True)
+        with tempfile.TemporaryDirectory() as root:
+            fast = HiCacheFastFile(config, file_path=root)
+            self.addCleanup(fast.close)
+            self.assertNotEqual(fast.config_suffix, fast.tp_config_suffix)
+            stem = hashlib.sha256(b"mamba").hexdigest() + temp_suffix_alias(
+                fast.tp_config_suffix
+            )
+            stale = os.path.join(fast.file_path, f"{stem}.bin.tmp.1.2.abcdef")
+            with open(stale, "wb") as file:
+                file.write(b"stale")
+            os.utime(stale, (1, 1))
+
+            restarted = HiCacheFastFile(config, file_path=root)
+            self.addCleanup(restarted.close)
+            self.assertFalse(os.path.exists(stale))
+
+            mamba_key = "b" * 64 + ".mamba"
+            page = os.path.join(
+                restarted.file_path, restarted._get_suffixed_key(mamba_key) + ".bin"
+            )
+            with open(page, "wb") as file:
+                file.write(b"page")
+            with open(stale, "wb") as file:
+                file.write(b"temp")
+            unrelated = os.path.join(restarted.file_path, "unrelated.bin")
+            with open(unrelated, "wb") as file:
+                file.write(b"keep")
+            self.assertTrue(restarted.clear())
+            self.assertFalse(os.path.exists(page))
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.exists(unrelated))
 
     def test_controller_uses_resolved_device_dtype(self):
         """Host/FP8 backing bytes must not replace the logical dtype in keys."""
