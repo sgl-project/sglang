@@ -116,22 +116,6 @@ class TestModelSlimMapping(CustomTestCase):
                     inner = ascend.AscendRunnerCore(config).activation
                     self.assertIsInstance(inner, ascend.NPUSwigluQuant)
                     self.assertEqual(inner.swiglu_limit, effective_limit)
-                    if effective_limit is not None:
-                        # With L=1 both gates clip to 1, the two up values to 1
-                        # and 0.5. Check the actual W2 inputs, not just dispatch.
-                        x = torch.tensor([[4.0, 1.0, 2.0, 0.5], [0.0, 0.0, 0.0, 0.0]])
-                        codes, scales = inner._apply_activation(x)
-                        torch.testing.assert_close(
-                            codes, torch.tensor([[127, 64], [0, 0]], dtype=torch.int8)
-                        )
-                        torch.testing.assert_close(
-                            scales,
-                            torch.tensor(
-                                [torch.sigmoid(torch.tensor(1.0)) / 127, 1e-30]
-                            ),
-                            atol=0,
-                            rtol=1e-6,
-                        )
 
                     for grouped in (MoeA2ABackend.DEEPEP, MoeA2ABackend.ASCEND_OPS):
                         backend.return_value = grouped
@@ -144,22 +128,26 @@ class TestModelSlimMapping(CustomTestCase):
                             self.assertEqual(kwargs["fused_limit"], grouped_fused)
 
     def test_clipped_swiglu_quant_preserves_pre_silu_limit(self):
-        from sglang.srt.hardware_backend.npu.moe.activation import _clipped_swiglu_quant
+        from sglang.srt.hardware_backend.npu.moe.activation import (
+            NPUSwigluQuant,
+            _clipped_swiglu_quant,
+        )
 
         # A post-SiLU clamp would produce 1.0, not SiLU(1), for the first gate.
-        # The second row is padding with uninitialized expert output.
-        x = torch.tensor([[4.0, 0.0, 2.0, 1.0], [float("nan")] * 4])
-        quant, scales = _clipped_swiglu_quant(x, 1.0, group_list=torch.tensor([1]))
-        torch.testing.assert_close(
-            quant, torch.tensor([[127, 0], [0, 0]], dtype=torch.int8)
-        )
-        expected_scale = torch.sigmoid(torch.tensor(1.0)) / 127
-        torch.testing.assert_close(
-            scales,
-            torch.stack([expected_scale, torch.tensor(1e-30)]),
-            atol=0,
-            rtol=1e-6,
-        )
+        # The second row is zero for ungrouped input and uninitialized for grouped.
+        x = torch.tensor([[4.0, 1.0, 2.0, 0.5], [float("nan")] * 4])
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped):
+                quant, scales = (
+                    _clipped_swiglu_quant(x, 1.0, group_list=torch.tensor([1]))
+                    if grouped
+                    else NPUSwigluQuant(1.0)._apply_activation(x.nan_to_num())
+                )
+                torch.testing.assert_close(
+                    quant, torch.tensor([[127, 64], [0, 0]], dtype=torch.int8)
+                )
+                expected = torch.tensor([torch.sigmoid(torch.tensor(1.0)) / 127, 1e-30])
+                torch.testing.assert_close(scales, expected, atol=0, rtol=1e-6)
 
     def make_linear(self, config, prefix, output_size=6):
         """Build a small CPU layer with input width 4."""
