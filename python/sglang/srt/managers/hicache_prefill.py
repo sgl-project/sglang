@@ -4,7 +4,13 @@ from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_lora,
+    get_memory,
+    get_parallel,
+    get_schedule,
+)
 
 
 class DetachedHiCachePrefill:
@@ -25,26 +31,26 @@ class DetachedHiCachePrefill:
         self.pending_handle = None
 
     @classmethod
-    def for_scheduler(cls, scheduler):
-        cache = scheduler.tree_cache
+    def for_cache(cls, cache, *, uses_speculation, uses_diffusion, is_multimodal):
+        schedule = get_schedule()
         parallel = get_parallel()
         memory = get_memory()
         if not (
             parallel.tp_size == parallel.pp_size == parallel.dp_size == 1
-            and scheduler.enable_hierarchical_cache
+            and memory.enable_hierarchical_cache
             and type(cache) is UnifiedRadixCache
             and set(cache.tree_components) == {ComponentType.FULL}
             and cache.buffer_pipeline is None
             and cache.linker is None
-            and not scheduler.enable_hicache_storage
-            and not scheduler.enable_unified_memory
-            and scheduler.dllm_config is None
-            and not scheduler.enable_hisparse
-            and scheduler.spec_algorithm.is_none()
-            and scheduler.schedule_policy == "fcfs"
-            and not scheduler.enable_priority_scheduling
-            and not scheduler.enable_lora
-            and not scheduler.model_config.is_multimodal
+            and memory.hicache_storage_backend is None
+            and not memory.enable_unified_memory
+            and not uses_diffusion
+            and not memory.enable_hisparse
+            and not uses_speculation
+            and schedule.schedule_policy == "fcfs"
+            and not schedule.enable_priority_scheduling
+            and not get_lora().enable_lora
+            and not is_multimodal
             and get_disagg().disaggregation_mode == "null"
         ):
             raise ValueError(

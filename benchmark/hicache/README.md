@@ -22,6 +22,26 @@ python bench_multiturn.py --model-path Qwen/Qwen2.5-14B-Instruct
 Note: The performance gain of hierarchical caching depends on the ratio of reusable tokens to GPU memory capacity. The more tokens to be reused, the larger the model, and the more constrained the GPU memory size, the greater the benefit one can expect from hierarchical caching.
 
 
+## Compare GPU and host prefix hits during prefill
+
+On a dedicated local Linux server with HiCache and `--enable-cache-report`,
+run the following command once per admission mode. Use the PID of that
+server's scheduler process. The driver briefly pauses it before each pair
+so both inputs can arrive at the same scheduling decision.
+
+```bash
+python benchmark/hicache/bench_detached_prefill.py --port "$PORT" --scheduler-pid "$PID" \
+  --prefix-len 8192 --shape 128 128 --shape 512 128 --rounds 8 --out pairs.jsonl
+```
+
+A hits the GPU and B hits the host. Use `--b-tier device` to prime both
+prefixes on the GPU, or add `--a-only` to send A alone. Size the server's
+device and host pools for the prefix length. For the host condition, adjust
+`--filler-len` and `--filler-count` until the reported tier hits match the
+requested placement. The driver checks each response. Compare
+`release_to_token_ms` and `makespan_ms` across modes with the same seeds,
+excluding warm-up rows (`step < 0`).
+
 # Benchmark with more datasets
 ## Download Dataset
 ```bash

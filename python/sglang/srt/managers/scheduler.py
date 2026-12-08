@@ -157,6 +157,7 @@ from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
+from sglang.srt.managers.hicache_prefill import DetachedHiCachePrefill
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -771,6 +772,7 @@ class Scheduler(
         self.init_kv_events_publisher()
 
         # Init schedule policy and new token estimation
+        self.maybe_init_detached_hicache()
         self.init_schedule_policy()
         self.metrics_reporter.shortest_prefill_load_scaling = (
             self.policy.shortest_prefill_load_scaling
@@ -1680,12 +1682,17 @@ class Scheduler(
             metrics_collector=self.metrics_collector,
         )
 
-    def init_schedule_policy(self):
+    def maybe_init_detached_hicache(self):
         self.detached_hicache = None
         if get_memory().hicache_prefill_admission != "normal":
-            from sglang.srt.managers.hicache_prefill import DetachedHiCachePrefill
+            self.detached_hicache = DetachedHiCachePrefill.for_cache(
+                self.tree_cache,
+                uses_speculation=not self.spec_algorithm.is_none(),
+                uses_diffusion=self.dllm_config is not None,
+                is_multimodal=self.model_config.is_multimodal,
+            )
 
-            self.detached_hicache = DetachedHiCachePrefill.for_scheduler(self)
+    def init_schedule_policy(self):
         # Init schedule policy and new token estimation
         self.policy = SchedulePolicy(
             self.schedule_policy,
@@ -5307,6 +5314,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            detached_hicache=self.detached_hicache,
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
@@ -5384,12 +5392,10 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
-        if self.detached_hicache is not None:
-            adder.detached_hicache = self.detached_hicache
-            if self.chunked_req is None:
-                candidates = self.detached_hicache.order(
-                    candidates, available_rows=num_allocatable_reqs
-                )
+        if self.detached_hicache is not None and self.chunked_req is None:
+            candidates = self.detached_hicache.order(
+                candidates, available_rows=num_allocatable_reqs
+            )
         # Rebuild the reservation from this pass. Removing a queued owner (e.g.
         # on abort) releases its row even when the physical copy is still pending.
         reserve_hicache_row = False

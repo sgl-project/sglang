@@ -24,14 +24,27 @@ def post(session, url, **kwargs):
     return response
 
 
-def prompt_pair(seed, tail):
-    rng = random.Random(seed)
+def prompt_pair(
+    seed,
+    a_tail,
+    b_tail=None,
+    *,
+    prefix_len=8192,
+    filler_len=6656,
+    filler_count=3,
+    prefix_seed=None,
+):
+    stable = random.Random(seed if prefix_seed is None else prefix_seed)
+    fresh = stable if prefix_seed is None else random.Random(seed)
 
-    def tokens(n):
+    def tokens(rng, n):
         return [rng.randrange(300, 30000) for _ in range(n)]
 
-    a, b = tokens(8192), tokens(8192)
-    return a, b, tokens(tail), tokens(tail), [tokens(6656) for _ in range(3)]
+    a, b = tokens(stable, prefix_len), tokens(stable, prefix_len)
+    ta = tokens(fresh, a_tail)
+    tb = tokens(fresh, a_tail if b_tail is None else b_tail)
+    fillers = [tokens(stable, filler_len) for _ in range(filler_count)]
+    return a, b, ta, tb, fillers
 
 
 def prime(api, session, a, b, fillers):
@@ -70,7 +83,7 @@ def generate(api, session, ids, rid):
     )
 
 
-def paired(pool, clients, api, scheduler_pid, items):
+def paired(pool, clients, api, scheduler_pid, items, hold_ms=25):
     jobs = {}
     os.kill(scheduler_pid, signal.SIGSTOP)
     try:
@@ -78,7 +91,7 @@ def paired(pool, clients, api, scheduler_pid, items):
             jobs[name] = pool.submit(generate, api, clients[name], ids, rid)
             # Fix both arrival order and spacing before releasing the scheduler.
             time.sleep(0.005)
-        time.sleep(0.025)
+        time.sleep(hold_ms / 1000)
     finally:
         release = time.perf_counter()
         os.kill(scheduler_pid, signal.SIGCONT)
@@ -91,7 +104,56 @@ def main():
     parser.add_argument("--scheduler-pid", type=int, required=True)
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--prefix-len", type=int, default=8192)
+    parser.add_argument(
+        "--shape",
+        nargs=2,
+        type=int,
+        action="append",
+        metavar=("A_NEW", "B_NEW"),
+        help="Repeat for multiple fresh-token pairs. Defaults to 128/128 and 512/512.",
+    )
+    parser.add_argument(
+        "--b-tier",
+        choices=("host", "device"),
+        default="host",
+        help="Prime both prefixes without eviction pressure for the device control.",
+    )
+    parser.add_argument(
+        "--a-only",
+        action="store_true",
+        help="Prime the same cache state and send only A.",
+    )
+    parser.add_argument("--filler-len", type=int, default=6656)
+    parser.add_argument("--filler-count", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=79031)
+    parser.add_argument(
+        "--prefix-seed",
+        type=int,
+        help="Reuse the same base prefixes and fillers across pairs, with fresh suffixes per trial.",
+    )
+    parser.add_argument(
+        "--hold-ms",
+        type=int,
+        default=25,
+        help="Additional time for both inputs to reach the scheduler before release.",
+    )
     args = parser.parse_args()
+    shapes = args.shape or [(128, 128), (512, 512)]
+    if (
+        min(
+            args.rounds,
+            args.prefix_len,
+            args.filler_len,
+            args.filler_count,
+            *(n for pair in shapes for n in pair),
+        )
+        < 1
+        or args.hold_ms < 0
+    ):
+        parser.error(
+            "Token lengths, filler count and rounds must be positive, and hold time nonnegative."
+        )
     scheduler = psutil.Process(args.scheduler_pid)
     parent = scheduler.parent()
     if (
@@ -112,22 +174,44 @@ def main():
         concurrent.futures.ThreadPoolExecutor(2) as pool,
         args.out.open("x") as out,
     ):
-        for step in range(-2, args.rounds * 2):
-            tail = (128, 512)[step % 2]
-            seed = 79031 + step
-            a, b, a_tail, b_tail, fillers = prompt_pair(seed, tail)
+        for step in range(-len(shapes), args.rounds * len(shapes)):
+            a_new, b_new = shapes[step % len(shapes)]
+            seed = args.seed + step
+            a, b, a_tail, b_tail, fillers = prompt_pair(
+                seed,
+                a_new,
+                b_new,
+                prefix_len=args.prefix_len,
+                filler_len=args.filler_len,
+                filler_count=args.filler_count if args.b_tier == "host" else 0,
+                prefix_seed=args.prefix_seed,
+            )
             prime(api, session, a, b, fillers)
             items = [("A", a + a_tail, f"A-{seed}"), ("B", b + b_tail, f"B-{seed}")]
-            if step % 4 >= 2:
+            if args.a_only:
+                items = items[:1]
+            if (step // len(shapes)) % 2:
                 items.reverse()
-            release, rows = paired(pool, clients, api, args.scheduler_pid, items)
-            assert rows["A"]["hits"] == {"device": 8192, "host": 0}, rows
-            assert rows["B"]["hits"] == {"device": 0, "host": 8192}, rows
+            release, rows = paired(
+                pool, clients, api, args.scheduler_pid, items, args.hold_ms
+            )
+            device_hit = {"device": args.prefix_len, "host": 0}
+            host_hit = {"device": 0, "host": args.prefix_len}
+            assert rows["A"]["hits"] == device_hit, rows
+            if not args.a_only:
+                assert rows["B"]["hits"] == (
+                    host_hit if args.b_tier == "host" else device_hit
+                ), rows
             assert all(r["ids"] and len(r["ids"]) == 1 for r in rows.values()), rows
             result = {
                 "step": step,
                 "seed": seed,
-                "tail": tail,
+                "tail": a_new if a_new == b_new else None,
+                "a_new": a_new,
+                "b_new": b_new,
+                "prefix_len": args.prefix_len,
+                "b_tier": args.b_tier,
+                "a_only": args.a_only,
                 "first_arrival": items[0][0],
                 "makespan_ms": (max(r["end"] for r in rows.values()) - release) * 1000,
             }

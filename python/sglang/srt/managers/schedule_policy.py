@@ -91,6 +91,7 @@ from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.hicache_prefill import DetachedHiCachePrefill
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
@@ -1158,8 +1159,6 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
 
 
 class PrefillAdder:
-    detached_hicache = None
-
     def __init__(
         self,
         page_size: int,
@@ -1179,7 +1178,9 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        detached_hicache: Optional[DetachedHiCachePrefill] = None,
     ):
+        self.detached_hicache = detached_hicache
         self.page_size = page_size
         self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
         self.windows_retire_behind_checkpoints = windows_retire_behind_checkpoints(
