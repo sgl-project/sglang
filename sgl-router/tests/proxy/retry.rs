@@ -341,8 +341,118 @@ async fn pd_retry_repairs_around_the_failed_side() {
     }
 }
 
+/// A raw HTTP/1.1 worker that reads each request and closes the connection
+/// without answering, as an engine whose HTTP worker died after taking the
+/// request in; returns the JSON bodies it read.
+async fn start_closing_after_read() -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let read = Arc::clone(&bodies);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut buf = [0; 4096];
+            let body = loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+                let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |value| value.trim().parse().unwrap());
+                if raw.len() >= end + 4 + length {
+                    break Some(raw[end + 4..end + 4 + length].to_vec());
+                }
+            };
+            if let Some(body) = body.and_then(|body| serde_json::from_slice(&body).ok()) {
+                read.lock().unwrap().push(body);
+            }
+        }
+    });
+    (url, bodies)
+}
+
+/// A PD leg whose connection the engine closes after reading it is not sent
+/// again as is: a second copy with the same bootstrap room would register a
+/// second receiver on the decode, which crashes its scheduler once the KV
+/// arrives. The retry sends a new pair with a new room instead.
+#[tokio::test]
+async fn pd_leg_closed_after_read_is_retried_with_a_new_room() {
+    for reorg in [false, true] {
+        let prefill = MockWorker::start(vec![]).await;
+        let (closing_url, closed_bodies) = start_closing_after_read().await;
+        let decode = MockWorker::start(vec![]).await;
+        let ctx = router_ctx(
+            &[
+                ("p", &prefill.url, WorkerMode::Prefill),
+                ("d-closing", &closing_url, WorkerMode::Decode),
+                ("d", &decode.url, WorkerMode::Decode),
+            ],
+            3,
+            reorg,
+        );
+        let app = build_router(ctx.clone());
+        for _ in 0..50 {
+            let response = app.clone().oneshot(chat(false)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "reorg={reorg}");
+            if !closed_bodies.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        // The failed leg is aborted on its engine, in case it was taken in.
+        let start = std::time::Instant::now();
+        let aborted = loop {
+            let read = closed_bodies.lock().unwrap().clone();
+            if let Some(abort) = read.iter().find(|body| !body["abort_all"].is_null()) {
+                break abort.clone();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "reorg={reorg}: no abort"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let closed: Vec<Value> = closed_bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|body| !body["bootstrap_room"].is_null())
+            .cloned()
+            .collect();
+        assert_eq!(
+            closed.len(),
+            1,
+            "reorg={reorg}: closing decode got {closed:?}"
+        );
+        assert_eq!(aborted["rid"], closed[0]["rid"], "reorg={reorg}");
+        assert!(retries(&ctx) >= 1, "reorg={reorg}");
+        let room = |body: &Value| body["bootstrap_room"].clone();
+        let retried = decode.captured_json().await;
+        assert_ne!(
+            room(&closed[0]),
+            room(&retried),
+            "reorg={reorg}: room reused"
+        );
+        assert_eq!(room(&prefill.captured_json().await), room(&retried));
+
+        let counted = format!(
+            r#"sgl_router_worker_closed_connections_total{{worker_url="{closing_url}",action="failed"}} 1"#
+        );
+        assert!(ctx.metrics.render().contains(&counted), "reorg={reorg}");
+    }
+}
+
 /// A caller's rid may still be live on the failed pair's prefill, so the retry
 /// avoids both sides; with a single prefill there is nothing left to retry on.
+
 #[tokio::test]
 async fn pd_retry_with_a_caller_rid_avoids_the_whole_pair() {
     for reorg in [false, true] {

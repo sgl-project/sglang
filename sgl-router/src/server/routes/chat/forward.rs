@@ -13,7 +13,7 @@ use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::policies::dp_rank::{expected_rank_tokens, select_dp_rank};
 use crate::proxy::grpc::{Additions, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
-use crate::proxy::Proxy;
+use crate::proxy::{ClosedConnection, Proxy};
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
 use crate::server::metrics::{
@@ -577,6 +577,7 @@ impl Transport for Http {
             ctx,
             worker,
             path,
+            on_closed_connection(&leg),
             &leg.headers,
             leg.body,
             engine_rid,
@@ -620,6 +621,7 @@ impl Transport for Http {
             .forward_json_to(
                 &worker.url,
                 worker.protocol(),
+                on_closed_connection(&leg),
                 &worker.breaker,
                 path,
                 &leg.headers,
@@ -628,6 +630,16 @@ impl Transport for Http {
             )
             .await;
         prefill_outcome(result).await
+    }
+}
+
+/// A PD leg is never sent twice as is: the engine may have taken the first copy
+/// in before closing, and a second receiver for the same bootstrap room crashes
+/// the decode scheduler. The retry loop sends a new pair with a new room instead.
+fn on_closed_connection(leg: &Leg) -> ClosedConnection {
+    match leg.additions.bootstrap {
+        Some(_) => ClosedConnection::Fail,
+        None => ClosedConnection::Resend,
     }
 }
 
@@ -1135,6 +1147,7 @@ async fn forward_to_response_worker(
     ctx: &AppContext,
     worker: &Worker,
     path: &str,
+    on_closed: ClosedConnection,
     headers: &HeaderMap,
     body: Bytes,
     engine_rid: Option<&str>,
@@ -1153,6 +1166,7 @@ async fn forward_to_response_worker(
             .forward_streaming_to(
                 &worker.url,
                 worker.protocol(),
+                on_closed,
                 &worker.breaker,
                 path,
                 headers,
@@ -1172,6 +1186,7 @@ async fn forward_to_response_worker(
             .forward_json_to(
                 &worker.url,
                 worker.protocol(),
+                on_closed,
                 &worker.breaker,
                 path,
                 headers,

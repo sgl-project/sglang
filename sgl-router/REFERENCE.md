@@ -288,10 +288,17 @@ Set the initial backoff to 0 to retry immediately. A backoff never waits past
 the request's stale deadline, and none is taken when no untried worker is
 registered: the last failure returns at once.
 
-Separately, a send whose pooled HTTP/1.1 connection the worker closed before
-answering (reset, broken pipe or EOF) is repeated once, immediately, on the same
-worker: an engine closing an idle connection never read the request. Idle
-connections leave the pool after 3 s, under SGLang's default 5 s keep-alive.
+Separately, a plain send whose pooled HTTP/1.1 connection the worker closed
+before answering (reset, broken pipe or EOF) is repeated once, immediately, on
+the same worker: an engine closing an idle connection never read the request. A
+PD leg is not: the engine may have taken the request in before its HTTP worker
+died, and a second copy with the same bootstrap room would register a second
+receiver on the decode, which crashes its scheduler once the KV arrives. Such a
+leg fails instead, and the retry above sends a new pair with a new room. Both
+cases log a warning and count in
+`sgl_router_worker_closed_connections_total{worker_url,action}` with `action`
+`resent` or `failed`. Idle connections leave the pool after 3 s, under SGLang's
+default 5 s keep-alive.
 
 ### Circuit breaker
 
