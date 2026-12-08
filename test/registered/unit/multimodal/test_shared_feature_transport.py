@@ -93,7 +93,7 @@ def _shm_room() -> int:
     """Bytes this process may still share: its own limit and what the mount has free."""
     shm = os.statvfs("/dev/shm")
     return min(
-        shared_feature._share_limit(1) - shared_feature._shared_bytes,
+        shared_feature._share_limit() - shared_feature._shared_bytes,
         shm.f_bavail * shm.f_frsize,
     )
 
@@ -164,11 +164,12 @@ def _unlinks_off_this_thread_wait_for(released: threading.Event):
     return patch.object(shared_feature.os, "unlink", side_effect=unlink_once_released)
 
 
-def _wait_until_removed(path: str) -> bool:
+def _wait_until_released(shared_bytes: int) -> bool:
+    """Wait for the remover to give back the room of the files it removed."""
     deadline = time.monotonic() + 10
-    while os.path.exists(path) and time.monotonic() < deadline:
+    while shared_feature._shared_bytes != shared_bytes and time.monotonic() < deadline:
         time.sleep(0.01)
-    return not os.path.exists(path)
+    return shared_feature._shared_bytes == shared_bytes
 
 
 def _after_the_cool_down():
@@ -689,7 +690,7 @@ class TestSharedFeatureTransport(CustomTestCase):
         cases = {
             "larger than the share": (
                 "_share_limit",
-                lambda _processes: mmap.PAGESIZE,
+                lambda: mmap.PAGESIZE,
             ),
             "linking failed for good": ("_linking", False),
         }
@@ -726,13 +727,10 @@ class TestSharedFeatureTransport(CustomTestCase):
             shared_feature.os, "unlink", side_effect=unlink_after_the_loop_checks
         ):
             self.assertEqual(asyncio.run(drop()), (True, True))
-            deadline = time.monotonic() + 10
-            while _mapped(inode) and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(_wait_until_released(before))
         self.assertFalse(_mapped(inode))
         self.assertFalse(os.path.exists(path))
         self.assertIsNot(threads[0], threading.main_thread())
-        self.assertEqual(shared_feature._shared_bytes, before)
 
     def test_a_view_outliving_a_dropped_feature_keeps_its_pages(self):
         """The cache can drop a kept feature on the event loop while a view of it is
@@ -761,40 +759,33 @@ class TestSharedFeatureTransport(CustomTestCase):
         del view
         self.assertFalse(_mapped(inode))
 
-    def test_a_first_hit_right_after_an_eviction_gets_its_room(self):
-        """A miss can evict kept features when the limit is full. The next first hit
-        must be kept while the evicted files are still being removed, or it pays
-        for its copy and the next hit copies again."""
+    def test_files_waiting_for_removal_count_against_the_limits(self):
+        """An evicted file fills /dev/shm until the remover unlinks and unmaps it.
+        Until then its room must stay taken, or a backlog of removals lets kept
+        files exceed this process's share; a hit meanwhile copies as on main."""
         gc.collect()
+        before = shared_feature._shared_bytes
         page = mmap.PAGESIZE // 4
-        limit = shared_feature._shared_bytes + mmap.PAGESIZE
-        loop_checked = threading.Event()
+        removed = threading.Event()
 
-        async def evict_then_hit():
+        async def evict(held: list):
             held.clear()
-            kept = []
-            feature = torch.ones(page)
-            shared_feature.share_on_dispatch(
-                feature, key=None, on_shared=lambda _k, _f, shared: kept.append(shared)
-            )
-            pointer = ShmPointerMMData(feature)
-            await asyncio.sleep(0)
-            _receive(pointer)
-            evicted_named = os.path.exists(evicted)
-            loop_checked.set()
-            return kept, evicted_named
 
         with (
-            patch.object(shared_feature, "_share_limit", return_value=limit),
-            _unlinks_off_this_thread_wait_for(loop_checked),
+            patch.object(
+                shared_feature, "_share_limit", return_value=before + mmap.PAGESIZE
+            ),
+            _unlinks_off_this_thread_wait_for(removed),
         ):
             held = [share_feature(torch.zeros(page))]
             evicted = _kept_path(held[0])
+            asyncio.run(evict(held))
+            self.assertTrue(os.path.exists(evicted))
             self.assertIsNone(share_feature(torch.ones(page)))
-            kept, evicted_named = asyncio.run(evict_then_hit())
-        self.assertTrue(evicted_named)
-        self.assertEqual(len(kept), 1)
-        self.assertTrue(_wait_until_removed(evicted))
+            removed.set()
+            self.assertTrue(_wait_until_released(before))
+            self.assertFalse(os.path.exists(evicted))
+            self.assertIsNotNone(share_feature(torch.ones(page)))
 
     def test_share_limit_counts_only_live_shared_features(self):
         """Sharing stops at the limit and resumes once a shared feature is freed.
@@ -853,6 +844,7 @@ class TestSharedFeatureTransport(CustomTestCase):
                 self.assertEqual(prepare.called, expected)
 
 
+@unittest.skipUnless(shared_feature._linking_works(), "needs linkable /dev/shm files")
 class TestRemoverThread(CustomTestCase):
     def setUp(self):
         state = (shared_feature._removals, shared_feature._remover_again_at)
@@ -909,40 +901,45 @@ class TestRemoverThread(CustomTestCase):
         with _after_the_cool_down(), _unlinks_off_this_thread_wait_for(released):
             self.assertTrue(self._drop_on_the_event_loop(held, path))
             released.set()
-        self.assertTrue(_wait_until_removed(path))
+            self.assertTrue(_wait_until_released(before))
+        self.assertFalse(os.path.exists(path))
 
 
 class TestShmSize(CustomTestCase):
     def setUp(self):
-        share_feature(torch.zeros(16))
-        state = (shared_feature._shm_size, shared_feature._statfs_again_at)
+        state = (shared_feature._limit, shared_feature._statfs_again_at)
         self.addCleanup(self._restore, state)
-        shared_feature._shm_size = None
+        shared_feature._limit = None
         shared_feature._statfs_again_at = 0.0
 
     @staticmethod
     def _restore(state):
-        shared_feature._shm_size, shared_feature._statfs_again_at = state
+        shared_feature._limit, shared_feature._statfs_again_at = state
 
-    def test_a_hit_is_sent_as_a_miss_when_statfs_is_denied(self):
+    def test_nothing_is_shared_when_statfs_is_denied(self):
         """A sandbox may allow linking but deny statfs. Cache hits must then be
-        sent as misses are, without failing or retrying the lookup per hit."""
+        sent as misses are, without retrying statfs per hit."""
         denied = OSError(errno.EPERM, "Operation not permitted")
         with patch.object(shared_feature.os, "statvfs", side_effect=denied) as statvfs:
-            self.assertEqual(_hit_burst([torch.zeros(16), torch.ones(16)]), 0)
+            self.assertEqual(shared_feature._share_limit(), 0)
             with _after_the_cool_down():
-                self.assertEqual(_hit_burst([torch.zeros(16)]), 0)
+                self.assertEqual(shared_feature._share_limit(), 0)
         statvfs.assert_called_once()
 
     def test_sharing_resumes_after_a_transient_statfs_failure(self):
         """statfs can fail just once, for instance with ENOMEM under memory pressure.
-        Hits are then sent as misses only until the cool-down ends."""
+        Hits are then sent as misses only until the cool-down ends. Each process
+        gets whole pages of its part of half of /dev/shm."""
         failure = OSError(errno.ENOMEM, "Cannot allocate memory")
-        with patch.object(shared_feature.os, "statvfs", side_effect=failure):
-            self.assertIsNone(share_feature(torch.zeros(16)))
-        self.assertIsNone(share_feature(torch.zeros(16)))
-        with _after_the_cool_down():
-            self.assertIsNotNone(share_feature(torch.zeros(16)))
+        page = mmap.PAGESIZE
+        stats = SimpleNamespace(f_blocks=9 * page, f_frsize=1)
+        with patch.object(shared_feature, "_processes", 2):
+            with patch.object(shared_feature.os, "statvfs", side_effect=failure):
+                self.assertEqual(shared_feature._share_limit(), 0)
+            with patch.object(shared_feature.os, "statvfs", return_value=stats):
+                self.assertEqual(shared_feature._share_limit(), 0)
+                with _after_the_cool_down():
+                    self.assertEqual(shared_feature._share_limit(), 2 * page)
 
 
 class TestLinkingProbe(CustomTestCase):

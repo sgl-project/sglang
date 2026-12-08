@@ -104,7 +104,7 @@ def share_on_dispatch(
 
 def _could_share(nbytes: int) -> bool:
     # Checks that a later hit cannot change, apart from a transient probe or statfs failure.
-    return _linking_works() and nbytes <= _share_limit(_processes)
+    return _linking_works() and nbytes <= _share_limit()
 
 
 def prepare_feature_sharing(*, processes: int) -> None:
@@ -112,8 +112,10 @@ def prepare_feature_sharing(*, processes: int) -> None:
 
     ``processes`` processes share into /dev/shm, and each takes its part of the limit.
     """
-    global _processes
-    _processes = processes
+    global _processes, _limit
+    if processes != _processes:
+        # The limit is this process's part of the share.
+        _processes, _limit = processes, None
     if _linking_works():
         _remove_files_of_dead_processes()
         _file_remover()
@@ -314,21 +316,21 @@ def _reserve(nbytes: int) -> bool:
     # filling /dev/shm, keep every later feature from being shared.
     global _shared_bytes, _shared_count
     with _shared_lock:
-        if (
-            _shared_bytes + nbytes > _share_limit(_processes)
-            or _shared_count >= _file_limit()
-        ):
+        if _shared_bytes + nbytes > _share_limit() or _shared_count >= _file_limit():
             return False
         _shared_bytes += nbytes
         _shared_count += 1
         return True
 
 
-def _release(nbytes: int) -> None:
+def _release(nbytes: int, *, name: Optional[str] = None) -> None:
     global _shared_bytes, _shared_count
     with _shared_lock:
         _shared_bytes -= nbytes
         _shared_count -= 1
+        if name is not None:
+            # Untracked by now: a name drawn again earlier would share the tracker entry.
+            _cache_names.discard(name)
 
 
 def _whole_pages(nbytes: int) -> int:
@@ -336,17 +338,11 @@ def _whole_pages(nbytes: int) -> int:
     return -(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE
 
 
-def _share_limit(processes: int) -> int:
+def _share_limit() -> int:
     """This process's share of /dev/shm in bytes; 0 while its size is unknown."""
-    size = _shm_size if _shm_size is not None else _read_shm_size()
-    # Arbitrary: leave half of /dev/shm for per-request segments and other users such as NCCL.
-    allowance = size // 2 // processes
-    # tmpfs charges whole pages; a partial page cannot fund another feature
-    return allowance - allowance % mmap.PAGESIZE
-
-
-def _read_shm_size() -> int:
-    global _shm_size, _statfs_again_at
+    global _limit, _statfs_again_at
+    if _limit is not None:
+        return _limit
     now = time.monotonic()
     if now < _statfs_again_at:
         return 0
@@ -357,15 +353,18 @@ def _read_shm_size() -> int:
         if error.errno in _TRANSIENT_ERRNOS:
             _statfs_again_at = now + _PROBE_RETRY_S
         else:
-            _shm_size = 0
+            _limit = 0
         print_warning_once(
             f"Cannot read the size of /dev/shm ({error.strerror}); cached multimodal "
             "features stay in process memory meanwhile, and their hits copy them "
             "per request."
         )
         return 0
-    _shm_size = stats.f_blocks * stats.f_frsize
-    return _shm_size
+    # Arbitrary: leave half of /dev/shm for per-request segments and other users such as NCCL.
+    allowance = stats.f_blocks * stats.f_frsize // 2 // _processes
+    # tmpfs charges whole pages; a partial page cannot fund another feature
+    _limit = allowance - allowance % mmap.PAGESIZE
+    return _limit
 
 
 @functools.cache
@@ -392,9 +391,6 @@ def _shm_dir_fd() -> int:
 def _close_file(key: int, name: str, nbytes: int, mapping: mmap.mmap) -> None:
     # Runs while the tensor is being freed, before its id can be reused.
     _shared_files.pop(key, None)
-    # Its room goes to the next keep now, a moment before the pages are freed;
-    # the limit leaves half of /dev/shm free for that.
-    _release(nbytes)
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -403,12 +399,15 @@ def _close_file(key: int, name: str, nbytes: int, mapping: mmap.mmap) -> None:
         files = _file_remover()
     if files is None:
         # The tensor's storage unmaps the file once this returns.
-        _remove_file(name)
+        try:
+            _remove_file(name)
+        finally:
+            _release(nbytes, name=name)
         return
     # The last unmap frees the file's pages, which takes up to milliseconds, and the
     # cache drops features on the event loop when a miss evicts them. Holding the
     # mapping leaves that unmap to the remover, unless a view of the tensor is alive.
-    files.put((name, mapping))
+    files.put((name, nbytes, mapping))
 
 
 def _file_remover() -> Optional[queue.SimpleQueue]:
@@ -443,7 +442,7 @@ def _file_remover() -> Optional[queue.SimpleQueue]:
 
 def _remove_files(files: queue.SimpleQueue) -> None:
     while (item := files.get()) is not None:
-        name, mapping = item
+        name, nbytes, mapping = item
         del item
         try:
             _remove_file(name)
@@ -451,6 +450,8 @@ def _remove_files(files: queue.SimpleQueue) -> None:
             print_warning_once(f"Removing a cached feature file failed: {error}")
         # Not close(): torch holds no buffer export, so a live view would lose its pages.
         del mapping
+        # Only now, so files waiting here still count against the limits.
+        _release(nbytes, name=name)
 
 
 def _drain(files: queue.SimpleQueue, thread: threading.Thread) -> None:
@@ -467,15 +468,13 @@ def _remove_file(name: str) -> None:
     # frees its features; unregistering would start a tracker that never saw them.
     if resource_tracker._resource_tracker._check_alive():
         resource_tracker.unregister(f"/{name}", "shared_memory")
-    # Released only now: a name drawn again earlier would share the tracker entry.
-    _release_cache_name(name)
 
 
 # The probe's answer once it succeeds or fails for good.
 _linking: Optional[bool] = None
 _probe_again_at = 0.0
-# The size of /dev/shm once statfs answers; 0 once it fails for good.
-_shm_size: Optional[int] = None
+# This process's share of /dev/shm once statfs answers; 0 once it fails for good.
+_limit: Optional[int] = None
 _statfs_again_at = 0.0
 # The remover thread's queue once the thread runs.
 _removals: Optional[queue.SimpleQueue] = None
