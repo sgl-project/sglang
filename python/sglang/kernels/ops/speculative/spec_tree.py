@@ -18,7 +18,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.platforms import current_platform
-from sglang.srt.platforms.interface import reject_out_of_tree_path
+from sglang.srt.platforms.interface import require_out_of_tree_impl
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_musa, is_npu, is_xpu
 
 _is_cuda = is_cuda()
@@ -427,8 +427,27 @@ def build_tree_kernel_efficient_func(
         )
     else:
         if not (_is_cuda or _is_hip or _is_musa):
-            reject_out_of_tree_path(
-                current_platform, subsystem="EAGLE tree construction"
+            platform_fn = current_platform.get_eagle_tree_build_fn()
+            if platform_fn is not None:
+                platform_fn(
+                    parent_list,
+                    top_scores_index,
+                    seq_lens,
+                    tree_mask,
+                    positions,
+                    retrieve_index,
+                    retrieve_next_token,
+                    retrieve_next_sibling,
+                    topk,
+                    spec_steps,
+                    num_verify_tokens,
+                    tree_mask_mode,
+                )
+                return
+            require_out_of_tree_impl(
+                current_platform,
+                hook="get_eagle_tree_build_fn",
+                subsystem="EAGLE tree construction",
             )
         sgl_build_tree_kernel_efficient(
             parent_list,
@@ -547,7 +566,21 @@ def verify_tree_greedy_func(
             target_predict=target_predict,
         )
     else:
-        reject_out_of_tree_path(
-            current_platform, subsystem="EAGLE greedy tree verification"
+        platform_fn = current_platform.get_eagle_tree_verify_greedy_fn()
+        if platform_fn is not None:
+            return platform_fn(
+                predicts=predicts,
+                accept_index=accept_index,
+                accept_token_num=accept_token_num,
+                candidates=candidates,
+                retrieve_index=retrieve_index,
+                retrieve_next_token=retrieve_next_token,
+                retrieve_next_sibling=retrieve_next_sibling,
+                target_predict=target_predict,
+            )
+        require_out_of_tree_impl(
+            current_platform,
+            hook="get_eagle_tree_verify_greedy_fn",
+            subsystem="EAGLE greedy tree verification",
         )
     return predicts, accept_index, accept_token_num

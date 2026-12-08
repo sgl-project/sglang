@@ -292,6 +292,14 @@ class TestCpuDeviceMixin(CustomTestCase):
         self.assertEqual(mock_machine.call_count, call_count)
 
 
+class TestTreeKernelDefaults(CustomTestCase):
+    def test_tree_build_default(self):
+        self.assertIsNone(SRTPlatform().get_eagle_tree_build_fn())
+
+    def test_tree_verify_default(self):
+        self.assertIsNone(SRTPlatform().get_eagle_tree_verify_greedy_fn())
+
+
 class TestLegacyKvPoolHookDeprecation(CustomTestCase):
     """get_kv_pool_cls() still serves platforms on the removed class hooks.
 
