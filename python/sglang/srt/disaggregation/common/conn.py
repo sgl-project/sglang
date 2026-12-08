@@ -537,6 +537,11 @@ class CommonKVManager(BaseKVManager):
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
 
+    @property
+    def prefill_dp_rank(self) -> int:
+        # Match the rank topology stored by the bootstrap server.
+        return self.attn_dp_rank if self.system_dp_size == 1 else self.system_dp_rank
+
     def prepare_send_state_indices(
         self, state_indices: Optional[List]
     ) -> Optional[List]:
@@ -2751,20 +2756,18 @@ class CommonKVSender(BaseKVSender):
 
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
         if get_parallel().num_dp_ranks > 1 and not req_has_disagg_prefill_dp_rank:
+            dp_rank = self.kv_mgr.prefill_dp_rank
             if (
                 get_parallel().load_balance_method != "follow_bootstrap_room"
                 or envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
             ):
                 self._register_prefill_dp_rank()
-            elif (
-                self.kv_mgr.attn_dp_rank
-                != self.bootstrap_room % get_parallel().num_dp_ranks
-            ):
+            elif dp_rank != self.bootstrap_room % get_parallel().num_dp_ranks:
                 # follow_bootstrap_room was overridden by external routed_dp_rank
                 self.kv_mgr.record_failure(
                     self.bootstrap_room,
                     f"follow_bootstrap_room conflict: dispatched to dp_rank "
-                    f"{self.kv_mgr.attn_dp_rank} but bootstrap_room "
+                    f"{dp_rank} but bootstrap_room "
                     f"{self.bootstrap_room} implies dp_rank "
                     f"{self.bootstrap_room % get_parallel().num_dp_ranks}. "
                     f"Set SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1 "
@@ -2780,7 +2783,7 @@ class CommonKVSender(BaseKVSender):
         url = f"http://{self.bootstrap_server_url}/register_dp_rank"
         payload = {
             "bootstrap_room": self.bootstrap_room,
-            "dp_rank": self.kv_mgr.attn_dp_rank,
+            "dp_rank": self.kv_mgr.prefill_dp_rank,
         }
         try:
             response = requests.post(url, json=payload, timeout=5)
@@ -2909,6 +2912,7 @@ class CommonKVSender(BaseKVSender):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
+        send_aux: bool = True,
     ):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
@@ -2935,7 +2939,10 @@ class CommonKVSender(BaseKVSender):
             kv_indices,
             index_slice,
             is_last_chunk,
-            aux_index=self.aux_index if is_last_chunk else None,
+            # send_aux=False: another PP stage writes this room's aux. Only the
+            # Mooncake manager accepts a last chunk without one; the early-send
+            # gate requires that backend.
+            aux_index=self.aux_index if is_last_chunk and send_aux else None,
             state_indices=state_indices if is_last_chunk else None,
             num_kv_tokens=num_kv_tokens,
             wait_event=wait_event,

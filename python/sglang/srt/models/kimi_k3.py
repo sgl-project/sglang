@@ -101,6 +101,9 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.batch_invariant_quant import (
+    use_flashinfer_bi_quantizers,
+)
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -1674,12 +1677,20 @@ class KimiK3MoE(nn.Module):
             and self.experts.moe_runner_config.activation == "situ"
         )
 
+    def _stages_route_quant(self, routed_input: torch.Tensor) -> bool:
+        """Whether this forward stages routed_input for the fused launch: the
+        runner consumes it, and the deterministic mode, which quantizes in the
+        MoE layer with FlashInfer's batch-invariant kernel, is off."""
+        return self._route_quant_fuse_eligible and not use_flashinfer_bi_quantizers(
+            routed_input.device
+        )
+
     def _forward_routed(self, hidden_states, router_logits, routed_input, latent):
         if _is_gfx95 and self._hip.forward_routed_a8w4(
             hidden_states, router_logits, routed_input, latent
         ):
             return
-        if self._route_quant_fuse_eligible:
+        if self._stages_route_quant(routed_input):
             route_quant_handoff.stage(routed_input, layer=self.experts)
         try:
             topk_output = self.topk(hidden_states, router_logits)
@@ -1695,7 +1706,7 @@ class KimiK3MoE(nn.Module):
         FlashInferTrtllmDeferredFinalizeOutput triple (permuted gemm2 output,
         expanded_idx_to_permuted_idx, expert_weights) for the finalize-fused
         all-reduce."""
-        if self._route_quant_fuse_eligible:
+        if self._stages_route_quant(routed_input):
             route_quant_handoff.stage(routed_input, layer=self.experts)
         try:
             topk_output = self.topk(hidden_states, router_logits)
