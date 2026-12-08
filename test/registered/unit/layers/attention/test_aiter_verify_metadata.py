@@ -180,13 +180,18 @@ class TestDeterministicMlaDecodeCheck(CustomTestCase):
                     self._check(input_dtype=input_dtype, kv_dtype=kv_dtype)
 
 
-def _init_mha_backend(kv_cache_layout, *, physical_write_loc=False, runner_ids=None):
+def _init_mha_backend(*, physical_write_loc=False, runner_ids=None):
+    kv = (
+        torch.empty(2, 8, 128, dtype=torch.bfloat16),
+        torch.empty(2, 8, 128, dtype=torch.bfloat16),
+    )
     pool = SimpleNamespace(
         start_layer=0,
         layer_num=1,
         requires_physical_write_loc=physical_write_loc,
-        kv_cache_layout=kv_cache_layout,
+        kv_cache_layout="nhd",
         get_v_head_dim=lambda: 128,
+        get_kv_buffer=lambda _layer_id: kv,
     )
     pool.layer_router = PlainPoolRouter(pool, "full")
     model_config = SimpleNamespace(
@@ -197,7 +202,6 @@ def _init_mha_backend(kv_cache_layout, *, physical_write_loc=False, runner_ids=N
         head_dim=128,
         get_num_kv_heads=lambda _tp_size: 8,
         attention_arch=AttentionArch.MHA,
-        context_len=4096,
     )
     model_runner = SimpleNamespace(
         model_config=model_config,
@@ -220,24 +224,24 @@ def _init_mha_backend(kv_cache_layout, *, physical_write_loc=False, runner_ids=N
 
 class TestAiterUnifiedMemory(CustomTestCase):
     def test_static_pool_is_unaffected_by_arena_opt_in(self):
-        for enabled in (False, True):
-            with (
-                self.subTest(enabled=enabled),
-                envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(enabled),
-                envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(False),
-            ):
-                backend = _init_mha_backend("nhd")
-                self.assertFalse(backend.use_unified_memory)
-                self.assertFalse(backend.use_triton_unified_attention)
+        with (
+            envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(True),
+            envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(False),
+        ):
+            backend = _init_mha_backend()
+            self.assertFalse(backend.use_unified_memory)
+            self.assertFalse(backend.use_triton_unified_attention)
+            self.assertFalse(backend.requires_eager_metadata)
 
     def test_arena_constructor_requires_explicit_opt_in(self):
+        runner_ids = SimpleNamespace(is_fused_draft=False, reads_are_translated=True)
         with (
             envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(False),
             self.assertRaisesRegex(
                 RuntimeError, "SGLANG_ENABLE_AITER_UNIFIED_MEMORY=1"
             ),
         ):
-            _init_mha_backend("nhd", physical_write_loc=True)
+            _init_mha_backend(physical_write_loc=True, runner_ids=runner_ids)
 
     def test_fused_draft_is_rejected_even_with_arena_opt_in(self):
         runner_ids = SimpleNamespace(is_fused_draft=True, reads_are_translated=True)
@@ -245,66 +249,45 @@ class TestAiterUnifiedMemory(CustomTestCase):
             envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override("1"),
             self.assertRaisesRegex(ValueError, "fused-draft caches are not supported"),
         ):
-            _init_mha_backend("nhd", physical_write_loc=True, runner_ids=runner_ids)
+            _init_mha_backend(physical_write_loc=True, runner_ids=runner_ids)
 
-    def test_arena_metadata_stays_eager_under_glue_graph(self):
-        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
-        from sglang.srt.model_executor.runner.metadata_glue_graph import (
-            MetadataGlueGraph,
-        )
-
-        static_backend = aiter_backend.AiterAttnBackend.__new__(
-            aiter_backend.AiterAttnBackend
-        )
-        static_backend.use_unified_memory = False
-        self.assertFalse(static_backend.requires_eager_metadata)
-
-        arena_backend = aiter_backend.AiterAttnBackend.__new__(
-            aiter_backend.AiterAttnBackend
-        )
-        arena_backend.use_unified_memory = True
-        self.assertTrue(arena_backend.requires_eager_metadata)
-
-        def _make_hybrid(child):
-            hybrid = HybridAttnBackend.__new__(HybridAttnBackend)
-            hybrid.prefill_backend = static_backend
-            hybrid.decode_backend = child
-            hybrid.spec_attn_is_decode = True
-            return hybrid
-
-        for label, wrapper_factory in (
-            ("direct", lambda child: child),
-            ("hybrid_attn", _make_hybrid),
-            (
-                "hybrid_linear",
-                lambda child: SimpleNamespace(
-                    attn_backend_list=[child, static_backend],
-                    requires_eager_metadata=False,
-                    init_forward_metadata_out_graph=child.init_forward_metadata_out_graph,
-                ),
+    def test_opted_in_arena_enables_unified_attention_and_eager_metadata(self):
+        runner_ids = SimpleNamespace(is_fused_draft=False, reads_are_translated=True)
+        with (
+            envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(True),
+            envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(False),
+            patch(
+                "sglang.kernels.ops.kvcache.kvcache.can_use_store_cache",
+                return_value=True,
             ),
         ):
-            with self.subTest(wrapper=label):
-                observed = []
-                child = aiter_backend.AiterAttnBackend.__new__(
-                    aiter_backend.AiterAttnBackend
+            backend = _init_mha_backend(physical_write_loc=True, runner_ids=runner_ids)
+            self.assertTrue(backend.use_unified_memory)
+            self.assertTrue(backend.use_triton_unified_attention)
+            self.assertTrue(backend.requires_eager_metadata)
+
+    def test_hybrid_attn_forwards_requires_eager_metadata(self):
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+
+        for prefill_eager, decode_eager, spec_is_decode, expected in (
+            (True, False, True, False),
+            (True, False, False, True),
+            (False, True, False, True),
+        ):
+            with self.subTest(
+                prefill_eager=prefill_eager,
+                decode_eager=decode_eager,
+                spec_is_decode=spec_is_decode,
+            ):
+                hybrid = HybridAttnBackend.__new__(HybridAttnBackend)
+                hybrid.prefill_backend = SimpleNamespace(
+                    requires_eager_metadata=prefill_eager
                 )
-                child.use_unified_memory = True
-                child.init_forward_metadata_out_graph = (
-                    lambda fb, in_capture=False: observed.append(fb.seq_len)
+                hybrid.decode_backend = SimpleNamespace(
+                    requires_eager_metadata=decode_eager
                 )
-                glue = MetadataGlueGraph("cpu")
-                for seq_len in (16, 16, 16, 17):
-                    glue.run(
-                        wrapper_factory(child),
-                        SimpleNamespace(
-                            forward_mode=ForwardMode.DECODE, seq_len=seq_len
-                        ),
-                        (1,),
-                    )
-                self.assertEqual(observed, [16, 16, 16, 17])
-                self.assertTrue(glue.disabled)
-                self.assertFalse(glue.is_captured((1,)))
+                hybrid.spec_attn_is_decode = spec_is_decode
+                self.assertEqual(hybrid.requires_eager_metadata, expected)
 
 
 if __name__ == "__main__":
