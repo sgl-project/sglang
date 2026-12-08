@@ -5,12 +5,85 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+import asyncio
+import json
 import unittest
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from sglang.srt.disaggregation.common.conn import CommonKVBootstrapServer
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import CustomTestCase
+
+
+class TestRegistrationReport(CustomTestCase):
+    """The /route report is the decode's only view of each prefill rank's
+    effective host-destination and drain capability."""
+
+    def _server(self):
+        with patch.object(CommonKVBootstrapServer, "run"):
+            return CommonKVBootstrapServer("127.0.0.1", 0)
+
+    def _register(self, server, tp_rank, tp_size=2, **capabilities):
+        payload = {
+            "attn_tp_size": tp_size,
+            "attn_tp_rank": tp_rank,
+            "attn_cp_size": 1,
+            "attn_cp_rank": 0,
+            "attn_dp_size": 1,
+            "attn_dp_rank": 0,
+            "pp_size": 1,
+            "pp_rank": 0,
+            "system_dp_size": 1,
+            "system_dp_rank": 0,
+            "rank_ip": "127.0.0.1",
+            "rank_port": 6000 + tp_rank,
+            "page_size": 16,
+            "kv_cache_dtype": "auto",
+            **capabilities,
+        }
+        response = asyncio.run(
+            server._handle_route_put(
+                SimpleNamespace(json=AsyncMock(return_value=payload))
+            )
+        )
+        self.assertEqual(response.status, 200)
+
+    def _route(self, server, tp_rank):
+        query = {
+            "prefill_dp_rank": "0",
+            "prefill_cp_rank": "0",
+            "target_tp_rank": str(tp_rank),
+            "target_pp_rank": "0",
+        }
+        response = asyncio.run(server._handle_route_get(SimpleNamespace(query=query)))
+        self.assertEqual(response.status, 200)
+        return json.loads(response.text)
+
+    def test_all_decode_ranks_get_the_same_host_capability(self):
+        server = self._server()
+        self._register(server, 0, decode_host_destination=True, num_draft_entries=2)
+        self._register(server, 1)  # Legacy prefill without the capability.
+        for unsupported in (
+            {},
+            {"decode_host_destination": False},
+            {"decode_host_destination": "true"},
+        ):
+            self._register(server, 1, **unsupported)
+            for tp_rank in (0, 1):
+                with self.subTest(unsupported=unsupported, tp_rank=tp_rank):
+                    self.assertEqual(
+                        self._route(server, tp_rank),
+                        {"rank_ip": "127.0.0.1", "rank_port": 6000 + tp_rank},
+                    )
+
+        # A restarted rank now supports HOST, but transfers fewer draft entries.
+        self._register(server, 1, decode_host_destination=True, num_draft_entries=1)
+        for tp_rank in (0, 1):
+            report = self._route(server, tp_rank)
+            self.assertIs(report["decode_host_destination"], True)
+            self.assertEqual(report["num_draft_entries"], 1)
 
 
 class TestRegisterToBootstrap(CustomTestCase):
@@ -109,6 +182,39 @@ class TestRegisterToBootstrap(CustomTestCase):
             [(dp, tp) for dp, tp, _, _, _ in schedulers],
         )
 
+    @patch("sglang.srt.disaggregation.common.conn.requests.put")
+    def test_prefill_reports_its_effective_host_destination_capability(self, mock_put):
+        """The decode negotiates host destinations from this report, so each
+        rank must publish the effective backend/env result, not the CLI flag."""
+        success_resp = MagicMock()
+        success_resp.status_code = 200
+        mock_put.return_value = success_resp
+
+        mgr = self._make_manager()
+        mgr.host_destination_capability = MagicMock(return_value=True)
+        mgr.kv_args.num_draft_entries = 2
+        mgr.register_to_bootstrap()
+
+        payload = mock_put.call_args.kwargs["json"]
+        self.assertIs(payload["decode_host_destination"], True)
+        self.assertEqual(payload["num_draft_entries"], 2)
+
+    @patch("sglang.srt.disaggregation.common.conn.requests.put")
+    def test_a_backend_without_host_support_omits_the_field(self, mock_put):
+        """Only NIXL states the capability; a backend that never writes a host
+        pool must leave the field out so no consumer reads a stale yes."""
+        success_resp = MagicMock()
+        success_resp.status_code = 200
+        mock_put.return_value = success_resp
+
+        mgr = self._make_manager()
+        mgr.host_destination_capability = MagicMock(return_value=None)
+        mgr.register_to_bootstrap()
+
+        payload = mock_put.call_args.kwargs["json"]
+        self.assertNotIn("decode_host_destination", payload)
+        self.assertNotIn("num_draft_entries", payload)
+
     @patch("sglang.srt.disaggregation.common.conn.time")
     @patch("sglang.srt.disaggregation.common.conn.requests.put")
     def test_wildcard_host_0000_uses_ipv4_loopback(self, mock_put, mock_time):
@@ -182,8 +288,12 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.kv_args = MagicMock()
         mgr.kv_args.page_size = 16
         mgr.kv_args.rust_http_port = None
+        mgr.kv_args.num_draft_entries = 0
         # Resolved per-runner value threaded through KVArgs (the payload field).
         mgr.kv_cache_dtype_str = "auto"
+        # Host-destination negotiation is reported per rank at registration.
+        mgr.host_destination_capability = MagicMock(return_value=False)
+        mgr.enable_deferred_decode_kv_release = False
 
         return mgr
 

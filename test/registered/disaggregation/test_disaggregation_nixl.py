@@ -5,6 +5,7 @@ import uuid
 from types import SimpleNamespace
 
 import requests
+from prometheus_client.parser import text_string_to_metric_families
 
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -345,6 +346,8 @@ class TestDisaggregationNixlDecodeHostReceive(NixlPDDisaggregationServerBase):
     extra_decode_args = [
         "--disaggregation-decode-host-receive-threshold",
         "0",
+        # Observe that the host path ran, not just that the answer is right.
+        "--enable-metrics",
     ]
 
     @classmethod
@@ -356,6 +359,17 @@ class TestDisaggregationNixlDecodeHostReceive(NixlPDDisaggregationServerBase):
         configure_nixl_pd_backend(cls)
         cls.launch_all()
 
+    def _host_receive_total(self) -> float:
+        """The decode's production counter of receives admitted to host memory."""
+        response = requests.get(f"{self.decode_url}/metrics", timeout=30)
+        response.raise_for_status()
+        total = 0.0
+        for family in text_string_to_metric_families(response.text):
+            for sample in family.samples:
+                if sample.name == "sglang:num_decode_host_receive_reqs_total":
+                    total += sample.value
+        return total
+
     def test_gsm8k_accuracy_through_the_decode_host_pool(self):
         args = SimpleNamespace(
             base_url=f"http://{self.base_host}:{self.lb_port}",
@@ -366,8 +380,19 @@ class TestDisaggregationNixlDecodeHostReceive(NixlPDDisaggregationServerBase):
             temperature=0.0,
         )
 
+        before = self._host_receive_total()
         metrics = run_sgl_eval(args)
+        after = self._host_receive_total()
+        delta = int(after - before)
         print(f"Evaluation metrics: {metrics}")
+        print(f"HOST_COUNTER_DELTA={delta}")
+        self.assertGreaterEqual(
+            delta,
+            1,
+            "Expected every request under threshold 0 to be admitted to the "
+            f"decode host pool, but the host-receive counter did not move "
+            f"({before} -> {after})",
+        )
         self.assertGreater(
             metrics["score"],
             NIXL_GSM8K_SCORE_THRESHOLD,

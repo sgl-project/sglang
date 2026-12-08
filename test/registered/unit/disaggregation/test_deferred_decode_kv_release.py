@@ -1125,11 +1125,28 @@ class TestHostDestinationDrain(CustomTestCase):
         receiver.init_time = 1.0
         receiver.abort_notified = False
         receiver._abort_generation = None
-        receiver._host_destination_acks = acks
-        receiver._connect_to_bootstrap_server = lambda info: (
-            SimpleNamespace(send_multipart=lambda frames: None),
-            threading.Lock(),
+        receiver._host_destination_targets = (
+            None
+            if acks is None
+            else {
+                (info["rank_ip"], info["rank_port"])
+                for info in receiver.bootstrap_infos[:acks]
+            }
         )
+        receiver._abort_frames = []
+
+        def connect(info):
+            return (
+                SimpleNamespace(
+                    send_multipart=lambda frames, info=info: (
+                        receiver._abort_frames.append((info, frames))
+                    )
+                ),
+                threading.Lock(),
+            )
+
+        receiver._connect_to_bootstrap_server = connect
+        receiver.encode_to_prefill = lambda body: [body]
         return receiver, mgr
 
     def test_unpublished_host_rows_need_no_proof(self):
@@ -1243,6 +1260,8 @@ class TestHostDestinationDrain(CustomTestCase):
         receiver._connection_pool_entries = {}
         mgr.enable_staging = False
         mgr.build_receiver_metadata_message = MagicMock(return_value=[b"frame"])
+        # A fresh receiver: the publish below fails before init_time is set.
+        receiver.init_time = None
         receiver.send_metadata(
             np.array([1, 2], dtype=np.int32),
             aux_index=0,
@@ -1250,30 +1269,42 @@ class TestHostDestinationDrain(CustomTestCase):
         )
         return receiver, mgr
 
-    def test_a_rank_behind_a_failed_send_never_gates_release(self):
-        """The send loop returns on the first failure, so the ranks behind it
-        never receive the host addresses. Holding their ack would pin the rows
-        for the whole release timeout, though they cannot be writing."""
+    def test_a_partial_host_publish_arms_once_on_only_attempted_ranks(self):
+        """The real scheduler aborts a failed host transfer before it asks
+        whether it drained. The publish failed on its second of three sends, so
+        init_time was never set: the first abort must still arm, only the two
+        attempted ranks may ack (a failed send may have arrived), and the rank
+        behind the failure gets an untagged cleanup with no vote."""
         receiver, mgr = self._publish_with_failure([True, False, True])
+        attempted = {("10.0.0.2", 6000), ("10.0.0.2", 6001)}
+        self.assertEqual(receiver._host_destination_targets, attempted)
+        self.assertIsNone(receiver.init_time)
 
-        self.assertEqual(receiver._host_destination_acks, 2)
+        receiver.conclude_state = KVPoll.Failed
+        receiver.abort()
+        generation = receiver._abort_generation
+        self.assertIsNotNone(generation)
+        self.assertEqual(
+            {
+                info["rank_port"]: frames[0].generation
+                for info, frames in receiver._abort_frames
+            },
+            {6000: generation, 6001: generation, 6002: None},
+        )
+
+        # No release until both attempted ranks ack; a query is idempotent.
         self.assertFalse(receiver.is_abort_release_safe())
-        generation = mgr._deferred_abort_ack_tracker[self.room].generation
-        # The rank whose send failed stays counted: it may hold the addresses.
+        receiver.ensure_abort_notified(force_arm=True)
+        self.assertEqual(receiver._abort_generation, generation)
+        self.assertEqual(len(receiver._abort_frames), 3)
         mgr.note_abort_ack(self.room, 0, generation)
         self.assertFalse(receiver.is_abort_release_safe())
         mgr.note_abort_ack(self.room, 1, generation)
         self.assertTrue(receiver.is_abort_release_safe())
 
-    def test_a_failure_on_the_first_send_still_waits_for_it(self):
-        """A first send that failed may still have reached the peer, so a single
-        failed attempt must still gate release on that rank's ack."""
-        receiver, mgr = self._publish_with_failure([False, True, True])
-
-        self.assertEqual(receiver._host_destination_acks, 1)
-        self.assertFalse(receiver.is_abort_release_safe())
-        generation = mgr._deferred_abort_ack_tracker[self.room].generation
-        mgr.note_abort_ack(self.room, 0, generation)
+        # Drained: no tracker, no targets, and repeated queries stay True.
+        self.assertNotIn(self.room, mgr._deferred_abort_ack_tracker)
+        self.assertIsNone(receiver._host_destination_targets)
         self.assertTrue(receiver.is_abort_release_safe())
 
     def test_publishing_a_host_destination_to_an_incapable_receiver_is_refused(self):
@@ -1290,7 +1321,7 @@ class TestHostDestinationDrain(CustomTestCase):
             )
 
         mgr.build_receiver_metadata_message.assert_not_called()
-        self.assertIsNone(receiver._host_destination_acks)
+        self.assertIsNone(receiver._host_destination_targets)
 
 
 if __name__ == "__main__":

@@ -122,29 +122,35 @@ receive as capacity headroom for long prompts, not as a throughput win, keep the
 threshold high enough that only the overflow takes the host path, and measure
 your own model and transport before lowering it.
 
-A transfer backend has to write the host pool directly, which NIXL does on peers
-whose attention TP size matches the decode's. Other geometries keep device
-destinations for that connection rather than failing: a heterogeneous-TP slice,
-TP-heterogeneous KV packing, a DCP relayout and a staging buffer all rebuild the
-destination without a host counterpart. Mooncake and Mori do not support host
-destinations yet, and the decode worker rejects the flag on a backend that
-reports no support at all.
+NIXL supports host receive when prefill and decode use equal attention TP and
+every prefill rank supports writing to the host pool and acknowledging drained
+writes. Decode also needs drain acknowledgements enabled locally. The bootstrap
+registry negotiates one capability for all ranks. If a prefill rank predates
+negotiation, disables acknowledgements, or uses an incompatible layout, all
+decode ranks use device destinations. A Rust bootstrap registry that omits the
+capability also keeps requests on device.
 
-Both sides need a build that supports host destinations. A prefill worker
-without it ignores the destination field and writes the decode's device pool at
-host-pool row numbers, so upgrade prefill workers before you lower the threshold
-on a decode worker.
+Pipeline-parallel prefill maps each stage's target layers into the decode pool.
+Heterogeneous attention TP, CP and DCP transfers use device destinations.
+Decode also uses device destinations when its host pool covers only the target
+KV and omits the draft KV, or a prefill rank provides fewer draft entries than
+decode needs. A decode that predates host receive registers its device pool as
+usual. Mooncake and Mori reject a host-receive threshold below `1` at startup.
 
 The option covers full KV pools without extra state components. A pool carrying
-window, Mamba or DSA state keeps device receive, because a state component has
-no host counterpart yet. HiSparse, unified memory and runtime PD role switching
-are rejected, and the `cpu_tensor` retraction backup is rejected because host KV
-buffering needs `host_pool` retraction.
+window, Mamba or DSA state is rejected at startup when the threshold is below
+`1`, because a state component has no host counterpart yet. HiSparse, unified
+memory and runtime PD role switching are rejected, and the `cpu_tensor`
+retraction backup is rejected because host KV buffering needs `host_pool`
+retraction.
 
-Host rows are released only once every prefill rank holding their addresses
-acknowledges that its writes drained; an elapsed timeout does not prove a remote
-write stopped. An unreachable peer therefore holds its host rows until the pool
-is torn down. Restoring to HBM costs one host-to-device copy of the prefix, so
+Host rows are released only once every prefill rank the addresses were actually
+sent to acknowledges that its writes drained, including a rank whose send
+failed (it may still have arrived); an elapsed timeout does not prove a remote
+write stopped. A rank behind a failed send never received the addresses, so it
+gets the ordinary untagged abort and cannot release them early by acknowledging.
+An unreachable peer therefore holds its host rows until the pool is torn down.
+Restoring to HBM costs one host-to-device copy of the prefix, so
 measure both the added concurrency and that cost for your workload before
 lowering the threshold; long-context traffic benefits most.
 

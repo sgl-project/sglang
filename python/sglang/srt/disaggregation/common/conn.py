@@ -232,10 +232,20 @@ class PrefillServerInfo:
 class PrefillRankInfo:
     rank_ip: str
     rank_port: int
+    # This rank's effective ability to write a decode host pool and ack that
+    # the writes drained. Absent on a rank that predates it (or a Rust
+    # registry, which does not forward it), and that absence reads as False.
+    decode_host_destination: bool = False
+    # Draft KV entries this rank transfers; only stated by a capable rank. A
+    # decode with more draft entries is decode-only speculative decoding here,
+    # which host receive refuses.
+    num_draft_entries: int = 0
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
         self.rank_port = int(self.rank_port)
+        self.decode_host_destination = bool(self.decode_host_destination)
+        self.num_draft_entries = int(self.num_draft_entries)
 
 
 class DeferredAbortAckState(msgspec.Struct):
@@ -2132,6 +2142,15 @@ class CommonKVManager(BaseKVManager):
             )
         return synced_port
 
+    def host_destination_capability(self) -> Optional[bool]:
+        """Whether this rank can write a decode host pool and ack its drain.
+
+        None means the backend never advertises host writing, so the field is
+        omitted. A backend that supports it returns the effective result; the
+        decode still checks every rank it will send to.
+        """
+        return None
+
     def register_to_bootstrap(self):
         """Register prefill server info to bootstrap server via HTTP PUT."""
         if self.dist_init_addr:
@@ -2185,6 +2204,14 @@ class CommonKVManager(BaseKVManager):
         payload["decode_allocation_policy"] = (
             get_disagg().disaggregation_decode_allocation_policy
         )
+        # Per-rank host-destination negotiation: only a backend that can write
+        # and drain a host pool states the flag, and only a capable rank states
+        # its draft count. An absent flag means the decode keeps device.
+        capability = self.host_destination_capability()
+        if capability is not None:
+            payload["decode_host_destination"] = bool(capability)
+            if capability:
+                payload["num_draft_entries"] = self.kv_args.num_draft_entries
         # Only a peer with state entries states them, so a payload without any
         # is the one a peer that predates them sends.
         wire = state_wire(self.kv_args)
@@ -3146,14 +3173,19 @@ class CommonKVSender(BaseKVSender):
 
 
 class CommonKVReceiver(BaseKVReceiver):
-    # Set by init() from the /route answer.
+    # Resolved by init(); None until this receiver has read its peer's parallel
+    # info, so capability checks before then must treat it as unknown.
     prefill_info: Optional[PrefillServerInfo] = None
+    # Set by _setup_bootstrap_infos(); one dict per prefill rank this receiver
+    # publishes to, each with that rank's /route report.
+    bootstrap_infos: Optional[List[dict]] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
     _lifecycle_lock = nullcontext()
-    # Resolved by init(); None until this receiver has read its peer's
-    # parallel info, so capability checks before then must treat it as unknown.
-    prefill_info: Optional[PrefillServerInfo] = None
+    # The prefill endpoints a host destination was actually sent to; the only
+    # source of both the tagged-abort set and the required ACK count. None
+    # (the default for __new__ fixtures too) means no host address was tried.
+    _host_destination_targets: Optional[Set[Tuple[str, int]]] = None
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3180,10 +3212,10 @@ class CommonKVReceiver(BaseKVReceiver):
         self._prefill_wait_start: Optional[float] = None
         self.abort_notified: bool = False
         self._abort_generation: Optional[int] = None
-        # Prefill ranks holding this room's host addresses; None until published
-        # and again once all acked. Not reset by clear(): decode asks whether
-        # writes drained after clearing.
-        self._host_destination_acks: Optional[int] = None
+        # Prefill endpoints holding this room's host addresses; None until a
+        # host publish is attempted and again once all acked. Not reset by
+        # clear(): decode asks whether writes drained after clearing.
+        self._host_destination_targets: Optional[Set[Tuple[str, int]]] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
         self._owns_bootstrap_room = not (
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
@@ -3506,13 +3538,16 @@ class CommonKVReceiver(BaseKVReceiver):
         sock, lock = cls._connect(na.to_tcp(), is_ipv6=na.is_ipv6)
         return sock, lock
 
+    def _registration_frames(self) -> List[bytes]:
+        return self.kv_mgr.build_registration_frames(version=self.wire_version)
+
     def _register_kv_args(self) -> bool:
         if self.bootstrap_infos is None:
             return False
         if not self.bootstrap_infos:
             return True
 
-        message = self.kv_mgr.build_registration_frames(version=self.wire_version)
+        message = self._registration_frames()
         for bootstrap_info in self.bootstrap_infos:
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
@@ -3565,11 +3600,11 @@ class CommonKVReceiver(BaseKVReceiver):
                     f"{type(self).__name__} does not support "
                     f"{destination.value} KV destinations for this peer"
                 )
-            # Counted per attempted send, not per known prefill rank: the loop
+            # Recorded per attempted send, not per known prefill rank: the loop
             # returns on the first failure, so the ranks behind it never receive
             # these addresses and must not keep the room pinned for their ack.
-            # A rank whose send fails stays counted -- it may hold the addresses.
-            self._host_destination_acks = 0
+            # A rank whose send fails stays recorded -- it may hold the addresses.
+            self._host_destination_targets = set()
 
         self.chunk_staging_infos = []
         if (
@@ -3581,7 +3616,7 @@ class CommonKVReceiver(BaseKVReceiver):
             )
 
         for bootstrap_info in self.bootstrap_infos:
-            message = self.kv_mgr.build_transfer_frames(
+            fields = dict(
                 version=self.wire_version,
                 bootstrap_room=self.bootstrap_room,
                 required_dst_info_num=self.required_dst_info_num,
@@ -3591,10 +3626,17 @@ class CommonKVReceiver(BaseKVReceiver):
                 decode_prefix_len=decode_prefix_len,
                 is_dummy=bootstrap_info["is_dummy"],
                 device_kv_indices=device_kv_indices,
-                destination=destination,
             )
-            if self._host_destination_acks is not None:
-                self._host_destination_acks += 1
+            if destination != KVTransferDestination.DEVICE:
+                # Legacy backends' encoders keep their original signature; a
+                # host destination is only ever sent by a backend that accepts
+                # it, and the unsent default must not reach them.
+                fields["destination"] = destination
+            message = self.kv_mgr.build_transfer_frames(**fields)
+            if self._host_destination_targets is not None:
+                self._host_destination_targets.add(
+                    (bootstrap_info["rank_ip"], bootstrap_info["rank_port"])
+                )
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
                 message=message,
@@ -3684,19 +3726,18 @@ class CommonKVReceiver(BaseKVReceiver):
         self.ensure_abort_notified()
 
     def is_abort_release_safe(self) -> bool:
-        if self._host_destination_acks is None:
+        targets = self._host_destination_targets
+        if not targets:
             return True
         # No deadline: a timeout cannot prove a remote write stopped. Arms the
         # ack path here, since decode asks before it aborts the room.
         self.ensure_abort_notified(force_arm=True)
-        if not self.kv_mgr.is_abort_release_safe(
-            self.bootstrap_room, self._host_destination_acks
-        ):
+        if not self.kv_mgr.is_abort_release_safe(self.bootstrap_room, len(targets)):
             return False
         # Decode clears the ack record only for device rooms, and asks again
         # until every rank agrees, so drop it here and stay drained.
         self.kv_mgr.clear_deferred_abort_state(self.bootstrap_room)
-        self._host_destination_acks = None
+        self._host_destination_targets = None
         return True
 
     def ensure_abort_notified(self, *, force_arm: bool = False) -> None:
@@ -3715,18 +3756,34 @@ class CommonKVReceiver(BaseKVReceiver):
         # Both abort() and the waiting timeout reach here. Once metadata is
         # published (init_time set) prefill may be writing, so arm the ACK
         # tracker before the ABORT goes out and an immediate ACK can land.
-        # Prealloc-queue receivers (init_time None) never enter the
-        # deferred-release flow that would clean the tracker up, so they stay
-        # unarmed -- except on a partial publish, where init_time is still None
-        # but earlier ranks already hold destinations; those callers defer and
-        # pass force_arm.
+        # A host publish arms on its attempted endpoint set: a partial publish
+        # leaves init_time None but already sent addresses, while a host
+        # receiver that attempted none arms nothing. A device publish keeps the
+        # init_time/force_arm rule.
+        attempted = self._host_destination_targets
+        host_publish = attempted is not None
         if self.kv_mgr.enable_deferred_decode_kv_release and (
-            force_arm or self.init_time is not None
+            bool(attempted)
+            or (not host_publish and (force_arm or self.init_time is not None))
         ):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
                 self.bootstrap_room
             )
+        # Only a rank the destination was actually sent to may ack the
+        # generation: an untried rank acks at once, and its vote must not stand
+        # in for a writer that has not drained. Untried ranks still get the
+        # ordinary, untagged abort so they clean the room up.
         for bootstrap_info in self.bootstrap_infos:
+            generation = self._abort_generation
+            if (
+                attempted
+                and (
+                    bootstrap_info["rank_ip"],
+                    bootstrap_info["rank_port"],
+                )
+                not in attempted
+            ):
+                generation = None
             # Best-effort notification to prefill side that this request was aborted.
             try:
                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
@@ -3737,7 +3794,7 @@ class CommonKVReceiver(BaseKVReceiver):
                                 room=self.bootstrap_room,
                                 decode_ip=self.kv_mgr.local_ip,
                                 decode_port=self.kv_mgr.rank_port,
-                                generation=self._abort_generation,
+                                generation=generation,
                             )
                         )
                     )
@@ -3873,6 +3930,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         transfer_backend = data.get("transfer_backend")
         header_vers = data.get("header_vers")
         transport_vers = data.get("transport_vers")
+        # Strict JSON bool: anything but a literal true is an unknown/no rank.
+        decode_host_destination = data.get("decode_host_destination") is True
+        num_draft_entries = int(data.get("num_draft_entries", 0) or 0)
 
         if self._registered_count and (
             self.transfer_backend,
@@ -3978,6 +4038,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
+                decode_host_destination=decode_host_destination,
+                num_draft_entries=num_draft_entries,
             )
 
         expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
@@ -4083,7 +4145,26 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 status=404,
             )
 
-        return web.json_response(dataclasses.asdict(bootstrap_info), status=200)
+        payload = {
+            "rank_ip": bootstrap_info.rank_ip,
+            "rank_port": bootstrap_info.rank_port,
+        }
+        # Each decode TP rank may query a different subset, so every rank's
+        # report states the same folded answer, including after a prefill rank
+        # re-registers: capable only if all ranks are, and with the smallest
+        # draft coverage any of them offers.
+        draft_coverage = min(
+            rank.num_draft_entries if rank.decode_host_destination else -1
+            for cp_table in self.prefill_port_table.values()
+            for tp_table in cp_table.values()
+            for pp_table in tp_table.values()
+            for rank in pp_table.values()
+        )
+        if draft_coverage >= 0:
+            payload.update(
+                decode_host_destination=True, num_draft_entries=draft_coverage
+            )
+        return web.json_response(payload, status=200)
 
     async def _handle_register_dp_rank(self, request: web.Request):
         data = await request.json()

@@ -534,6 +534,11 @@ class KVArgsRegisterInfo:
     dst_host_kv_ptrs: Optional[List[int]] = None
     dst_host_kv_item_lens: Optional[List[int]] = None
     dst_host_num_slots: int = 0
+    # Draft KV entries appended after the target's. A decode with more of them
+    # than this prefill rank sends is decode-only speculative decoding. None on
+    # a message that predates the field, which keeps the older conservative
+    # region-count check.
+    dst_num_draft_entries: Optional[int] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -588,6 +593,10 @@ class KVArgsRegisterInfo:
         )
         dst_host_num_slots = (
             int(msg[29].decode("ascii")) if len(msg) > 29 and msg[29] != b"" else 0
+        )
+        # Frame 30 follows the host frames; None on a message that predates it.
+        dst_num_draft_entries = (
+            int(msg[30].decode("ascii")) if len(msg) > 30 and msg[30] != b"" else None
         )
         if dst_host_kv_ptrs is not None and not (
             len(dst_host_kv_ptrs) == len(dst_kv_ptrs)
@@ -653,6 +662,7 @@ class KVArgsRegisterInfo:
             dst_host_kv_ptrs=dst_host_kv_ptrs,
             dst_host_kv_item_lens=dst_host_kv_item_lens,
             dst_host_num_slots=dst_host_num_slots,
+            dst_num_draft_entries=dst_num_draft_entries,
         )
 
 
@@ -733,7 +743,8 @@ def host_kv_geometry(kv_args: KVArgs) -> Optional[_HostKVGeometry]:
 
 def host_receive_supported(kv_args: KVArgs) -> bool:
     # A state component (window, Mamba, DSA) has no host twin in the prepared
-    # state plan yet, so a pool carrying one keeps device receive.
+    # state plan yet, so a pool carrying one cannot take host receive; the
+    # decode rejects the threshold at startup instead of silently using device.
     return bool(kv_args.host_kv_data_ptrs) and not (
         kv_args.state_data_ptrs or kv_args.host_state_data_ptrs
     )
@@ -841,6 +852,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self._num_slots_src: int = 0
         self._peer_reload_lock = threading.Lock()
         self._peer_reload_times: Dict[str, float] = {}
+        # Prefill only: peers whose host twin could not be prepared. Recorded
+        # instead of raised so the peer keeps working for device destinations.
+        self._host_layout_rejections: Dict[str, str] = {}
 
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             if self.kv_args.kv_item_lens:
@@ -931,6 +945,30 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             raise ValueError(
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
+
+    def host_destination_capability(self) -> Optional[bool]:
+        """Whether this prefill rank can write a decode host pool and ack its drain.
+
+        Called while registering to the bootstrap server, so it reads the
+        effective backend/env rather than a peer's geometry. Staging, KV packing
+        and the CP head-slice pack are alternate paths only for a peer whose
+        attention TP differs from ours; the receiver keeps host for equal TP, and
+        the send worker refuses HOST on those paths anyway. DCP relayouts the
+        destination itself, and prefills with CP or a state/unified layout have
+        no host twin.
+        """
+        if self.disaggregation_mode != DisaggregationMode.PREFILL:
+            return None
+        if not self.enable_deferred_decode_kv_release:
+            # Without the drain ack the decode cannot prove a write stopped.
+            return False
+        if self.attn_cp_size != 1 or self.dcp_size != 1:
+            return False
+        if get_memory().enable_unified_memory or get_memory().enable_hisparse:
+            return False
+        if getattr(self.kv_args, "mla_compression_ratios", None):
+            return False
+        return bool(self.kv_args.kv_data_ptrs)
 
     def _prepared_state_component_indices(self, backend: str) -> frozenset[int]:
         if get_device().device != "cuda" or backend != "UCX":
@@ -1447,28 +1485,46 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         The decode picks a pool per request, so the prefill holds a dlist for
         each and selects on TransferInfo.destination. The host pool has its own
         slot stride and slot count, while the transfer length stays the
-        prefill's: decode restores a whole entry from either pool.
+        prefill's: decode restores a whole entry from either pool. ``dst_indices``
+        already maps PP-local source entries to decode regions, so the host twin
+        is indexed exactly like the device one.
         """
         if peer_info.dst_host_kv_ptrs is None:
             return
-        if decode_only_spec_dec:
-            raise NotImplementedError(
-                "NIXL PD transfer does not support decode host destinations "
-                "combined with decode-only speculative decoding. Turn off host "
-                "receive: --disaggregation-decode-host-receive-threshold 1."
+        try:
+            if decode_only_spec_dec:
+                raise NotImplementedError(
+                    "NIXL PD transfer does not support decode host destinations "
+                    "combined with decode-only speculative decoding. Turn off host "
+                    "receive: --disaggregation-decode-host-receive-threshold 1."
+                )
+            host_keys = self._peers[peer_info.agent_name].keys.host_kv
+            host_kv_item_lens = [
+                peer_info.dst_host_kv_item_lens[j] for j in dst_indices
+            ]
+            num_slots = peer_info.dst_host_num_slots
+            self._init_equal_tp_prep_handle(
+                peer_info.agent_name,
+                [host_keys[j] for j in dst_indices],
+                num_slots=num_slots,
+                kv_item_lens=host_kv_item_lens,
+                kv_data_lens=[item_len * num_slots for item_len in host_kv_item_lens],
+                kv_xfer_lens=self.kv_args.kv_item_lens,
+                layout=_KV_HOST_LAYOUT,
             )
-        host_keys = self._peers[peer_info.agent_name].keys.host_kv
-        host_kv_item_lens = [peer_info.dst_host_kv_item_lens[j] for j in dst_indices]
-        num_slots = peer_info.dst_host_num_slots
-        self._init_equal_tp_prep_handle(
-            peer_info.agent_name,
-            [host_keys[j] for j in dst_indices],
-            num_slots=num_slots,
-            kv_item_lens=host_kv_item_lens,
-            kv_data_lens=[item_len * num_slots for item_len in host_kv_item_lens],
-            kv_xfer_lens=self.kv_args.kv_item_lens,
-            layout=_KV_HOST_LAYOUT,
-        )
+        except Exception as exc:
+            # A peer whose host twin cannot be prepared must not take down the
+            # bootstrap thread: that would break device destinations for every
+            # request to this rank, not just the host ones.
+            self._host_layout_rejections[peer_info.agent_name] = (
+                f"Prepared no NIXL host KV destination for peer "
+                f"{peer_info.agent_name}: {exc}"
+            )
+            logger.warning(
+                "Rejected NIXL host destination for peer %s: %s",
+                peer_info.agent_name,
+                exc,
+            )
 
     def _init_hetero_tp_prep_handle(
         self,
@@ -1649,13 +1705,44 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     ) -> List[int]:
         """Map source entries to destination entries for this transfer.
 
-        PP or DSA cache layer split over a plain MLA pool uses its layer span.
-        All other layouts use explicit layer IDs, or positional pairing for non-PP.
+        Plain PP pools can map their local layer span across a full decode pool.
+        Other layouts use explicit layer IDs, or positional pairing for non-PP.
         """
-        use_mla_offsets = (
+        unlabeled_span = (
             n_src != n_dst
             and not self.kv_args.kv_layer_ids
             and not peer_info.dst_kv_layer_ids
+        )
+        if (
+            unlabeled_span
+            and self.pp_size > 1
+            and not self.is_mla_backend
+            and not self.is_hybrid_mla_backend
+            and not self.kv_args.num_draft_entries
+            and peer_info.dst_num_draft_entries == 0
+            and not self.kv_args.state_data_ptrs
+            and not peer_info.dst_state_data_ptrs
+        ):
+            start = self.kv_args.prefill_start_layer
+            end = self.kv_args.prefill_end_layer
+            layers = n_dst // 2
+            if (
+                end is not None
+                and 0 <= start < end <= layers
+                and n_src == 2 * (end - start)
+                and n_dst == 2 * layers
+            ):
+                # Plain MHA registers all K layers followed by all V layers.
+                # The V offset is the full decode depth, also for uneven PP.
+                indices = [*range(start, end), *range(layers + start, layers + end)]
+                if self.kv_args.kv_item_lens != [
+                    peer_info.dst_kv_item_lens[j] for j in indices
+                ]:
+                    raise ValueError("NIXL PP MHA KV entry sizes differ across peers")
+                return indices
+
+        use_mla_offsets = (
+            unlabeled_span
             and self.is_mla_backend
             and not self.is_hybrid_mla_backend
             and not self.kv_args.mla_compression_ratios
@@ -1761,7 +1848,18 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
         if n_src == 0:
             return
-        decode_only_spec_dec = n_dst > n_src
+        # More destination regions is not the same as decode-only speculative
+        # decoding: a prefill PP stage covers fewer layers than the decode's
+        # pool, and its layer-id/MLA-span mapping already accounts for that.
+        # A peer that states its draft count says exactly how many entries are
+        # draft; one that predates the count keeps the conservative region test.
+        more_dst_regions = n_dst > n_src
+        if peer_info.dst_num_draft_entries is None:
+            decode_only_spec_dec = more_dst_regions
+        else:
+            decode_only_spec_dec = (
+                peer_info.dst_num_draft_entries > self.kv_args.num_draft_entries
+            )
 
         if peer_info.requires_dcp_relayout:
             dst_indices = resolve_dcp_dst_entry_indices(
@@ -1796,7 +1894,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     peer_info.dst_kv_mem_kinds, "destination"
                 )
             except NotImplementedError:
-                if decode_only_spec_dec:
+                if more_dst_regions:
                     raise NotImplementedError(
                         "NIXL PD transfer does not support HiSparse combined with "
                         "decode-only speculative decoding."
@@ -1809,7 +1907,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 self._init_mixed_equal_tp_prep_handles(peer_info, mem_segments)
                 return
 
-            if decode_only_spec_dec and dst_mem_kind != "VRAM":
+            if more_dst_regions and dst_mem_kind != "VRAM":
                 raise NotImplementedError(
                     "NIXL PD transfer does not support HiSparse combined with "
                     "decode-only speculative decoding."
@@ -2119,6 +2217,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                     False,
                                 )
                             ):
+                                if host_destination:
+                                    raise RuntimeError(
+                                        "NIXL host KV destinations do not support "
+                                        "CP head-slice packing"
+                                    )
                                 self.send_kvcache_slice_packed(
                                     req.agent_name,
                                     src_prefill_kv_indices,
@@ -2627,11 +2730,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     else self._num_slots_src
                 ),
             )
+        rejection = self._host_layout_rejections.get(peer_name)
+        if rejection is not None:
+            # The receiver gates on its own capability, so this means the two
+            # sides disagree: a peer asked for a pool this rank refused.
+            raise RuntimeError(rejection)
         if info.dst_host_kv_ptrs is None or not self.transport.is_prepared(
             remote=peer.remote, layout=_KV_HOST_LAYOUT
         ):
-            # The receiver gates on its own capability, so this means the two
-            # sides disagree: a peer asked for a pool this rank never prepared.
             raise RuntimeError(
                 f"Peer {peer_name} requested a host KV destination "
                 "but this rank prepared no host dlist for it"
@@ -2672,6 +2778,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 ),
                 create_msg="KVSender failed to create prepped transfer",
                 post_msg="KVSender failed to post prepped transfer",
+            )
+        if destination != KVTransferDestination.DEVICE:
+            # The generic path strides by the source item length; a host pool's
+            # stride differs, so it would write the wrong host rows.
+            raise RuntimeError(
+                "NIXL host KV destination requires the prepared source and host "
+                "dlists; falling back would write at device geometry"
             )
         return self._send_kvcache_generic(
             peer_name=peer_name,
@@ -4051,14 +4164,26 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 waiting_req_bytes = waiting_req_bytes[1:]
                 room = waiting_req_bytes[0].decode("ascii")
-                agent_name = waiting_req_bytes[3].decode("ascii")
                 if room == "None":
-                    # Register new peer and save KV base pointers.
-                    self._add_remote_peer(
-                        KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
-                    )
-                    logger.debug(f"Register KVArgs from {agent_name} successfully")
+                    try:
+                        peer_info = KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
+                    except (IndexError, ValueError, struct.error) as exc:
+                        logger.warning("Invalid NIXL registration: %s", exc)
+                        continue
+                    try:
+                        self._add_remote_peer(peer_info)
+                    except Exception as exc:
+                        # Keep the rejection for this session. A partially
+                        # prepared dlist must never be reused by a later send.
+                        agent_name = peer_info.agent_name
+                        peer_info.unified_layout_error = str(exc) or type(exc).__name__
+                        self.decode_kv_args_table[agent_name] = peer_info
+                        self._peers.pop(agent_name, None)
+                        logger.exception(
+                            "Rejected NIXL registration from %s", agent_name
+                        )
                     continue
+                agent_name = waiting_req_bytes[3].decode("ascii")
                 room = int(room)
                 if room not in self.transfer_infos:
                     self.transfer_infos[room] = {}
@@ -4086,7 +4211,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         threading.Thread(target=bootstrap_thread_guarded).start()
 
-    def build_receiver_registration_message(self) -> List[bytes]:
+    def build_receiver_registration_message(
+        self, *, include_host: bool = True
+    ) -> List[bytes]:
         packed_kv_data_ptrs = b"".join(
             struct.pack("Q", ptr) for ptr in self.kv_args.kv_data_ptrs
         )
@@ -4126,7 +4253,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst_num_slots = 0
         # Advertised only while this decode can actually take host destinations,
         # so a peer never prepares a host dlist the receiver will not ask for.
-        host = self.host_kv_geometry if self.supports_host_destination else None
+        host = (
+            self.host_kv_geometry
+            if include_host and self.supports_host_destination
+            else None
+        )
 
         message = [
             GUARD,
@@ -4167,7 +4298,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         unified_layout = self._unified_wire_layout()
         if unified_layout is not None or host is not None:
             # Frame 26 is the unified-memory layout, empty when only a host pool
-            # is advertised, so the host frames behind it never move it.
+            # is advertised, so the host frames behind it never move it. A
+            # device-only decode keeps the pre-host registration bytes exactly.
             message.append(
                 b""
                 if unified_layout is None
@@ -4178,6 +4310,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 b"".join(struct.pack("Q", ptr) for ptr in host.data_ptrs),
                 b"".join(struct.pack("Q", item_len) for item_len in host.item_lens),
                 str(host.num_slots).encode("ascii"),
+                # Frame 30: only a host peer states its draft count, so an
+                # older decode's message keeps its original length.
+                str(self.kv_args.num_draft_entries).encode("ascii"),
             ]
         return message
 
@@ -4228,19 +4363,40 @@ class NixlKVSender(CommonKVSender):
 class NixlKVReceiver(CommonKVReceiver):
     kv_mgr: NixlKVManager
 
+    def _registration_frames(self) -> List[bytes]:
+        # Older or incompatible prefills must be able to register the device
+        # pool without trying to prepare a host layout that they cannot use.
+        return self.kv_mgr.build_receiver_registration_message(
+            include_host=self.supports_host_destination
+        )
+
     @property
     def supports_host_destination(self) -> bool:
-        # The prefill prepares a host dlist only on the equal-TP path. MLA with an
-        # unequal TP reaches that path too, but host receive is not validated there.
+        """True only if this decode and every prefill rank it will publish to
+        can safely receive into host memory and prove the write drained."""
         mgr = self.kv_mgr
         info = self.prefill_info
         if not mgr.supports_host_destination or info is None:
             return False
-        # A decode running DCP can make the peer relayout the destination,
-        # which rebuilds its geometry without a host twin.
-        if mgr.dcp_size != 1:
+        # Local drain: without it a release does not wait for remote acks.
+        if not mgr.enable_deferred_decode_kv_release:
             return False
-        return info.attn_tp_size == mgr.attn_tp_size
+        # The prefill prepares a host dlist only on the equal-TP prepared path.
+        if mgr.dcp_size != 1 or info.attn_tp_size != mgr.attn_tp_size:
+            return False
+        # Every rank the destination is published to must report the effective
+        # write+drain ability; an older/unknown rank omits it and stays device.
+        ranks = self.bootstrap_infos
+        if not ranks:
+            return False
+        for rank in ranks:
+            if rank.get("decode_host_destination") is not True:
+                return False
+            # A rank that sends fewer draft entries than this decode has is
+            # decode-only speculative decoding; keep it on device.
+            if mgr.kv_args.num_draft_entries > rank.get("num_draft_entries", 0):
+                return False
+        return True
 
 
 class NixlKVBootstrapServer(CommonKVBootstrapServer):
