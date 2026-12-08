@@ -53,6 +53,7 @@ class MoeA2ABackend(Enum):
     MORI = "mori"
     ASCEND_FUSEEP = "ascend_fuseep"
     ASCEND_OPS = "ascend_ops"
+    MLU = "mlu"
     FLASHINFER = "flashinfer_nvlink_one_sided"
     MEGAMOE = "megamoe"
     DEEPEP_V2 = "deepep_v2"
@@ -90,6 +91,9 @@ class MoeA2ABackend(Enum):
 
     def is_ascend_ops(self):
         return self == MoeA2ABackend.ASCEND_OPS
+
+    def is_mlu(self):
+        return self == MoeA2ABackend.MLU
 
     def is_mori(self):
         return self == MoeA2ABackend.MORI
@@ -246,6 +250,9 @@ class _MoeRunnerBackendPredicates:
     def is_ascend(self):
         return self.value == MoeRunnerBackend.ASCEND.value
 
+    def is_mlu(self):
+        return self.value == MoeRunnerBackend.MLU.value
+
     def is_flashinfer_trtllm(self):
         # experimental_sgl_trtllm shares the TRT-LLM FP8 kernels + layout, so it inherits
         # trtllm weight-prep here; divergent sites check is_experimental_sgl_trtllm() first.
@@ -321,6 +328,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     DEEP_GEMM = "deep_gemm"
     TRITON = "triton"
     ASCEND = "ascend"
+    MLU = "mlu"
     FLASHINFER_TRTLLM = "flashinfer_trtllm"
     EXPERIMENTAL_SGL_TRTLLM = "experimental_sgl_trtllm"
     FLASHINFER_TRTLLM_ROUTED = "flashinfer_trtllm_routed"
@@ -1152,11 +1160,13 @@ def post_experts_output_is_complete(*, is_tp_path: bool) -> bool:
     a2a = get_moe_a2a_backend()
     # The flashinfer, pplx and MSCCL++ combines, and the megamoe kernel's
     # internal combine, sum each token's expert outputs back to its source rank.
+    # MLU All-to-All also completes the weighted sum on the source rank.
     return (
         a2a.is_flashinfer()
         or a2a.is_pplx()
         or a2a.is_flashinfer_megamoe()
         or a2a.is_mscclpp()
+        or a2a is MoeA2ABackend.MLU
     )
 
 

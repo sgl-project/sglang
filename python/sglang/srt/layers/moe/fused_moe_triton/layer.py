@@ -93,6 +93,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cpu,
     is_hip,
+    is_mlu,
     is_npu,
     is_sail,
     round_up,
@@ -104,7 +105,11 @@ _is_hip = is_hip()
 _is_sail = is_sail()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_is_mlu = is_mlu()
 _use_aiter = use_aiter()
+
+if _is_mlu:
+    from sglang.srt.layers.moe.token_dispatcher.mlu import MLUEPDispatcher
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
@@ -330,6 +335,8 @@ def create_moe_dispatcher(
             mode=get_mscclpp_mode(),
             output_layout=get_mscclpp_ep_layout(),
         )
+    elif a2a_backend.is_mlu():
+        return MLUEPDispatcher(moe_runner_config)
     else:
         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")
 

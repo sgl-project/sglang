@@ -67,6 +67,11 @@ SGLang's EP integrates diverse, highly efficient backends for different use case
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><a href="https://github.com/perplexityai/pplx-kernels">pplx-kernels</a>, Perplexity's NVSHMEM-based all-to-all dispatch/combine kernels. Low-latency (masked) only; targets FP8 (DeepGEMM) MoE models on Hopper. Requires NVSHMEM 3.2.5, <code>nvshmem4py</code>, <code>cuda-python</code>, and a prebuilt <code>libpplx_kernels.so</code> (<code>sm_90a</code>).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Low-latency decode EP on Hopper.</td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>mlu</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MLU All2AllV and CNCLEP dispatch/combine.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>BF16 expert parallelism on MLU; see <a href="/docs/advanced_features/expert_parallelism#mlu-usage">MLU usage</a>.</td>
+    </tr>
   </tbody>
 </table>
 
@@ -134,6 +139,11 @@ Currently, DeepEP, Mooncake, NIXL-EP, `ascend_fuseep`, `pplx` and MORI only supp
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`flashinfer_cutedsl`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>FlashInfer with a custom DSL for flexible and efficient MoE kernel generation, integrated with ModelOpt FP4 quantization. Compatible with flashinfer all-to-all.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Low-precision models with NVFP4.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>mlu</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Grouped expert GEMMs and gated SiLU through <code>torch_mlu_ops</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Unquantized BF16 MoE on MLU.</td>
     </tr>
   </tbody>
 </table>
@@ -299,3 +309,50 @@ Wherein the parameters are described as follows:
 - `TOTAL_SEQ_LEN`: input sequence length.
 
 - `PADDING_BUFFSIZE`: A value of 20 or greater is recommended.
+
+## MLU usage
+
+After [setting up MLU](/docs/hardware-platforms/cambricon_mlu), choose an
+unquantized BF16 checkpoint that uses the `DeepseekV2MoE` block with gated
+SiLU experts. The two MoE flags control different parts of execution:
+
+- `--moe-runner-backend mlu` selects expert computation through `torch_mlu_ops`
+  (TMO). This is also the default for unquantized MoE on MLU when the runner is `auto`.
+- `--moe-a2a-backend mlu` routes tokens between expert ranks through All2AllV or
+  CNCLEP. Pair it with the `mlu` runner and use `--deepep-mode auto` to select
+  All2AllV for prefill and CNCLEP for decode.
+
+HunYuan V1 MoE is not supported with `--moe-a2a-backend mlu`.
+
+For example, serve a checkpoint that fits in two devices, including KV cache:
+
+```bash
+MODEL_PATH=/path/to/unquantized-bf16-moe-model
+sglang serve "$MODEL_PATH" \
+  --device mlu --dtype bfloat16 \
+  --tp-size 2 --ep-size 2 \
+  --moe-a2a-backend mlu --moe-runner-backend mlu \
+  --deepep-mode auto --chunked-prefill-size 4096
+```
+
+The default `--moe-a2a-backend none` keeps Standard dispatch. You can pair it with the
+`mlu` runner or explicitly select `--moe-runner-backend triton`. Triton cannot
+be paired with MLU All-to-All. Standard dispatch also supports combined MoE
+TP and EP; MLU All-to-All requires EP equal to global TP (MoE TP1), MoE DP1,
+and evenly partitioned experts. Shared experts remain separate with MLU All-to-All.
+
+| `--deepep-mode` | Prefill / mixed batches | Decode |
+| --- | --- | --- |
+| `auto` (recommended) | All2AllV | CNCLEP |
+| `normal` | All2AllV | All2AllV |
+| `low_latency` | CNCLEP | CNCLEP |
+
+CNCLEP requires at least two EP ranks and supports full decode graph capture.
+With prefill BCG, All2AllV dispatch, expert compute and combine run as eager
+segments. `normal` mode requires
+`--cuda-graph-backend-decode disabled`; `low_latency` prefill requires a positive
+`--chunked-prefill-size` to size its fixed buffers.
+
+MLU All-to-All does not support `--enable-torch-compile`, speculative decoding,
+single- or two-batch overlap, or Waterfill. Quantized experts and LoRA
+are outside the MLU TMO runner's current support.

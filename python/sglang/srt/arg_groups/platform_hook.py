@@ -60,9 +60,10 @@ def handle_mlu_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
+    if cfg.elastic_ep_backend is not None:
+        raise NotImplementedError("MLU elastic EP is not supported yet.")
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
-    dsa_config = None
     if is_deepseek_dsa(model_config_of(server_args).hf_config):
         import torch
 
@@ -111,7 +112,7 @@ def handle_mlu_backends(server_args: Any):
         if isinstance(dsa_config, Dots3Config):
             raise NotImplementedError("MLU does not support Dots3 with DSA and SWA.")
     handle_mlu_speculative_defaults(server_args)
-    handle_mlu_graph_defaults(server_args, dsa_config=dsa_config)
+    handle_mlu_graph_defaults(server_args)
     if cfg.quantization is not None:
         raise NotImplementedError(
             "MLU inference currently requires unquantized weights."
@@ -130,10 +131,10 @@ def handle_mlu_backends(server_args: Any):
     )
 
 
-def handle_mlu_graph_defaults(server_args: Any, *, dsa_config=None) -> None:
+def handle_mlu_graph_defaults(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if cfg.speculative_algorithm is None:
-        _apply_mlu_graph_compatibility(server_args, dsa_config=dsa_config)
+        _apply_mlu_graph_compatibility(server_args)
         return
 
     # Speculative prefill stays eager. Triton also requires eager decode.
@@ -162,7 +163,7 @@ def handle_mlu_graph_backend_compatibility(server_args: Any) -> None:
     _apply_mlu_graph_compatibility(server_args)
 
 
-def _apply_mlu_graph_compatibility(server_args: Any, *, dsa_config=None) -> None:
+def _apply_mlu_graph_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     graph_config = cfg.cuda_graph_config
     if (
@@ -201,28 +202,12 @@ def _apply_mlu_graph_compatibility(server_args: Any, *, dsa_config=None) -> None
     if graph_enabled and envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
         raise ValueError("MLU graph deduplication is not supported.")
     # Embedding probes also run inside breakable prefill graph segments.
-    disable_graphs = graph_enabled and envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
-    if disable_graphs:
+    if graph_enabled and envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
         logger.warning(
             "SGLANG_ENABLE_ASYNC_ASSERT=1 uses torch._assert_async, which falls "
             "back to CPU on MLU. Disabling decode and prefill graphs and "
             "running eagerly."
         )
-    elif (
-        graph_enabled
-        and getattr(dsa_config, "n_routed_experts", None)
-        and cfg.ep_size == 1
-        and cfg.moe_a2a_backend in (None, "none")
-    ):
-        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-
-        if not hasattr(UnquantizedFusedMoEMethod, "forward_mlu"):
-            logger.warning(
-                "Native MoE routing reads expert counts on the CPU. "
-                "Disabling MLU decode and prefill graphs."
-            )
-            disable_graphs = True
-    if disable_graphs:
         for phase in Phase.ALL:
             graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
         declare_resolution(

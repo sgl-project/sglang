@@ -366,6 +366,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         validate_deepep_v2_dispatch_token_budget,
         validate_deepep_v2_speculative_draft,
         validate_flashinfer_a2a_token_budget,
+        validate_mlu_cnclep_prefill,
     )
 
     run_hook(handle_moe_kernel_config, server_args)
@@ -457,6 +458,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
     run_hook(validate_oot_megakernel, server_args)
+    run_hook(validate_mlu_cnclep_prefill, server_args)
 
     # Reads the final speculative, overlap, offload and parallel settings.
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop

@@ -6,7 +6,7 @@ import torch
 import triton
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_mlu, is_musa, is_xpu
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -14,6 +14,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
+_is_mlu = is_mlu()
 
 if _is_cuda or _is_hip or _is_xpu or _is_musa:
     from sglang.kernels.ops.moe import moe_align_block_size as sgl_moe_align_block_size
@@ -27,6 +28,9 @@ if _is_cuda:
         SMALL_NUMEL_LIMIT,
         moe_align_small_numel,
     )
+
+if _is_mlu:
+    from sglang.kernels.ops.moe.moe_align_mlu import moe_align_block_size_mlu
 
 # The default CUDA kernel scans its buckets with one block of 1024 threads; the JIT
 # kernel handles up to 8192 buckets.
@@ -116,6 +120,14 @@ def moe_align_block_size(
                 map_invalid_experts_to_sentinel=False,
             )
     # ===== END TO BE REFACTORED ====
+
+    if _is_mlu:
+        return moe_align_block_size_mlu(
+            topk_ids=topk_ids,
+            block_size=block_size,
+            num_experts=num_experts,
+            ignore_invalid_expert=ignore_invalid_expert,
+        )
 
     if topk_ids.numel() < num_experts + 1:
         max_num_tokens_padded = topk_ids.numel() * block_size

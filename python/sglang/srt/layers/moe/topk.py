@@ -89,6 +89,7 @@ from sglang.srt.utils import (
     is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
+    is_mlu,
     is_musa,
     is_npu,
     is_sail,
@@ -112,9 +113,15 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 _is_npu = is_npu()
+_is_mlu = is_mlu()
 _use_aiter = use_aiter()
 _is_musa = is_musa()
 _is_sail = is_sail()
+
+if _is_mlu:
+    import torch_mlu_ops
+
+    from sglang.kernels.ops.moe import round_robin_mlu
 
 
 def _compile_unless_batch_invariant(**compile_kwargs):
@@ -589,6 +596,7 @@ def _simulate_balanced_routing(
     to_physical_map: Optional[torch.Tensor] = None,
     logical_count: Optional[torch.Tensor] = None,
     ep_rank: int = 0,
+    round_robin_kernel: Optional[Callable] = None,
 ) -> None:
     """Benchmark-only fused override (in place): replace ``topk_ids`` with a
     balanced expert assignment and ``topk_weights`` with ``1/k`` using a single
@@ -649,6 +657,15 @@ def _simulate_balanced_routing(
     deal_offset = (
         (0 if layer_id is None else layer_id) + rank_rotation + expert_rotation
     )
+    if round_robin_kernel is not None:
+        return round_robin_kernel(
+            topk_ids,
+            topk_weights,
+            num_ranks=num_ranks,
+            experts_per_rank=experts_per_rank,
+            deal_offset=deal_offset,
+            weight=weight_scale / k,
+        )
     if random and seed is None:
         seed = _simulate_uniform_seed
         _simulate_uniform_seed += 1
@@ -2437,6 +2454,21 @@ def biased_grouped_topk_gpu(
             apply_routed_scaling_factor_on_output,
         )
         return topk_weights, topk_ids
+    elif _is_mlu and not dynamic_bias:
+        return torch_mlu_ops.moe_sigmoid_topk(
+            input=gating_output,
+            topk=topk,
+            normalize=renormalize,
+            num_expert_group=num_expert_group,
+            topk_group=topk_group,
+            route_scale=(
+                routed_scaling_factor
+                if apply_routed_scaling_factor_on_output
+                and routed_scaling_factor is not None
+                else 1.0
+            ),
+            score_bias=correction_bias,
+        )
     else:
         num_experts = gating_output.shape[1]
         # The JIT triton router (single fused kernel: scoring + bias + topk +
@@ -2711,10 +2743,25 @@ def apply_routing_simulation(
         # column keeps the id and weight the router gave it.
         override_topk_ids = topk_ids[:, :num_routed_topk]
         override_topk_weights = topk_weights[:, :num_routed_topk]
+
+    round_robin_kernel = None
+    if (
+        _is_mlu
+        and not simulate_uniform_experts
+        and round_robin_mlu.is_supported(
+            override_topk_ids,
+            override_topk_weights,
+            num_token_non_padded=num_token_non_padded,
+            to_physical_map=to_physical_map,
+        )
+    ):
+        round_robin_kernel = round_robin_mlu.simulate_round_robin_routing
+
     _simulate_balanced_routing(
         override_topk_ids,
         override_topk_weights,
         num_experts,
+        round_robin_kernel=round_robin_kernel,
         random=simulate_uniform_experts,
         num_ranks=parallel.moe_ep_size,
         layer_id=layer_id,
