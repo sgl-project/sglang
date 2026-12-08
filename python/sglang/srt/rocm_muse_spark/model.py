@@ -20,7 +20,7 @@ import functools
 import logging
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import torch
 import torch.nn.functional as F
@@ -67,6 +67,7 @@ from sglang.srt.configs.muse_spark import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -1862,6 +1863,10 @@ class MuseSpark1xModel(nn.Module):
         # Layer indices whose output residual stream feeds the DFLASH draft
         # context (set through MuseSparkTextForCausalLM.set_dflash_layers_to_capture).
         self.layers_to_capture: list[int] = []
+        # The DFlash draft's context projection of this rank's packed SP captures (set_dflash_context_projector).
+        self.dflash_context_projector: (
+            Callable[[torch.Tensor], torch.Tensor | None] | None
+        ) = None
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -1955,6 +1960,21 @@ class MuseSpark1xModel(nn.Module):
                 and not sp.verify
                 else contextlib.nullcontext()
             )
+            # Sequence-parallel prefill: the captures go into one packed [shard rows, captures x hidden]
+            # BF16 block (AuxHiddenStatePacker), each cast straight into its slot, gathered once after the
+            # last layer. Sequence-parallel verify keeps the per-capture push-plane gathers.
+            sp_pack = (
+                AuxHiddenStatePacker(
+                    len(self.layers_to_capture),
+                    out=stream.new_empty(
+                        stream.shape[0],
+                        len(self.layers_to_capture) * stream.shape[1],
+                        dtype=torch.bfloat16,
+                    ),
+                )
+                if sp is not None and not sp.verify and self.layers_to_capture
+                else None
+            )
             with tuned:
                 for i, layer in enumerate(self.layers):
                     stream, attn_input, attn_input_fp8 = layer(
@@ -1968,15 +1988,33 @@ class MuseSpark1xModel(nn.Module):
                         attn_input_fp8=attn_input_fp8,
                     )
                     if i in self.layers_to_capture:
-                        aux_hidden_states.append(stream.to(torch.bfloat16))
+                        if sp_pack is not None:
+                            # the FP32 -> BF16 cast writes the packer's next slot in place
+                            sp_pack.slot_of(stream.shape, torch.bfloat16).copy_(stream)
+                        else:
+                            aux_hidden_states.append(stream.to(torch.bfloat16))
             # == self.norm(norm_input).to(bf16) from the last boundary
             hidden_states = attn_input
             if sp is not None:
                 hidden_states = sp_gather(hidden_states, sp.num_tokens, push=sp.verify)
-                aux_hidden_states = [
-                    sp_gather(a, sp.num_tokens, push=sp.verify)
-                    for a in aux_hidden_states
-                ]
+                if sp_pack is not None:
+                    packed_captures = sp_pack.finalize()
+                    # The draft's context projection on this rank's token rows: one [N, hidden] gather
+                    # instead of [N, captures x hidden].
+                    projected = (
+                        self.dflash_context_projector(packed_captures)
+                        if self.dflash_context_projector is not None
+                        else None
+                    )
+                    aux_hidden_states = sp_gather(
+                        packed_captures if projected is None else projected,
+                        sp.num_tokens,
+                    )
+                else:
+                    aux_hidden_states = [
+                        sp_gather(a, sp.num_tokens, push=sp.verify)
+                        for a in aux_hidden_states
+                    ]
         else:
             for i, layer in enumerate(self.layers):
                 stream = layer(positions, stream, forward_batch)
@@ -2191,6 +2229,13 @@ class MuseSparkTextForCausalLM(nn.Module):
         # MuseSparkModel.__getattr__ only reads through to the decoder; write the
         # list on the decoder itself.
         self.model.language_model.layers_to_capture = list(layer_ids)
+
+    def set_dflash_context_projector(
+        self, projector: Callable[[torch.Tensor], torch.Tensor | None]
+    ) -> None:
+        """Let sequence-parallel prefills hand the DFlash draft its projected context instead of the captures:
+        ``projector`` maps this rank's packed captures to their projected rows, or None to gather the captures."""
+        self.model.language_model.dflash_context_projector = projector
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
