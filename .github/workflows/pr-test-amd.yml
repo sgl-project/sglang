@@ -208,24 +208,43 @@ jobs:
           else
             base=$(api "repos/${GITHUB_REPOSITORY}/compare/main...${REF}" --jq .merge_base_commit.sha)
           fi
-          pr_blob=$(blob docker/rocm.Dockerfile "$REF")
-          base_blob=$(blob docker/rocm.Dockerfile "$base")
-          if [[ "$pr_blob" == "$base_blob" || -n "$CUSTOM_IMAGE" ]]; then
-            echo "Testing on the nightly image (Dockerfile unchanged or custom image)."
+          if [[ -n "$CUSTOM_IMAGE" ]]; then
+            echo "Testing on the custom image."
             exit 0
           fi
-          if [[ "$FORK_PR" == "true" ]]; then
-            echo "::error::This fork PR changes docker/rocm.Dockerfile, and a fork PR cannot push the test image. A maintainer can run PR Test (AMD) by workflow_dispatch with pr_head_sha=${{ github.event.pull_request.head.sha }}."
+          pr_blob=$(blob docker/rocm.Dockerfile "$REF")
+          base_blob=$(blob docker/rocm.Dockerfile "$base")
+          if [[ "$pr_blob" == "$base_blob" ]]; then
+            echo "Testing on the nightly image (Dockerfile unchanged)."
+            exit 0
+          fi
+          # A PR head from before this workflow change has launchers that ignore
+          # AMD_CI_PR_IMAGE and would silently test the nightly image.
+          if ! api "repos/${GITHUB_REPOSITORY}/contents/scripts/ci/amd/amd_ci_start_container.sh?ref=${REF}" \
+               -H "Accept: application/vnd.github.raw" | grep -q AMD_CI_PR_IMAGE; then
+            echo "::error::${REF} predates building PR images in PR Test (AMD); merge or rebase onto main first."
             exit 1
           fi
-          key=$(echo "${pr_blob} $(blob "$CO_FILE" "$REF")" | sha256sum | cut -c1-12)
+          co_blob=$(blob "$CO_FILE" "$REF")
+          key=$(echo "${pr_blob} ${co_blob}" | sha256sum | cut -c1-12)
           image="bingxche/sgl-test:rocm-dockerfile-${key}"
           echo "image=${image}" >> "$GITHUB_OUTPUT"
+          # Docker Hub's tag API, not a manifest pull: anonymous pulls are rate limited.
+          tag_exists() {
+            local code
+            for i in 1 2 3; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/${image%%:*}/tags/${image#*:}-$1/")
+              [[ "$code" == 200 ]] && return 0
+              [[ "$code" == 404 ]] && return 1
+              sleep 10
+            done
+            echo "::error::Docker Hub tag lookup failed (HTTP ${code})"; exit 1
+          }
           [[ "$ROCM_VERSION" == "all" ]] && versions="rocm10 rocm724 rocm720" || versions="$ROCM_VERSION"
           builds=()
           for rocm in $versions; do
             for arch in mi30x mi35x; do
-              if docker manifest inspect "${image}-${rocm}-${arch}" >/dev/null 2>&1; then
+              if tag_exists "${rocm}-${arch}"; then
                 echo "Reusing ${image}-${rocm}-${arch}"
                 continue
               fi
@@ -236,6 +255,11 @@ jobs:
               builds+=("{\"gpu_arch\":\"${gfx}-${suffix}\",\"tag\":\"${rocm}-${arch}\",\"build_utlx\":${utlx}}")
             done
           done
+          # A fork PR cannot push, but can use images a maintainer's dispatch built.
+          if [[ "$FORK_PR" == "true" && ${#builds[@]} -gt 0 ]]; then
+            echo "::error::This fork PR changes docker/rocm.Dockerfile, and a fork PR cannot push the test images. A maintainer can build them by running PR Test (AMD) via workflow_dispatch with pr_head_sha=${{ github.event.pull_request.head.sha }}, then rerun this job."
+            exit 1
+          fi
           echo "builds=[$(IFS=,; echo "${builds[*]}")]" >> "$GITHUB_OUTPUT"
 
   build-pr-image:
@@ -255,6 +279,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+          # The checkout is the build context and ends up in a public image.
+          persist-credentials: false
 
       # Same build args as the nightly images, but from the checkout
       # (BRANCH_TYPE=local). Logging in only after the build keeps the
