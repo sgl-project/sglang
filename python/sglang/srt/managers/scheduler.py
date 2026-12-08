@@ -3969,9 +3969,7 @@ class Scheduler(
                 and self.draft_worker.has_bound_runtime,
             )
             if error_msg is not None:
-                req.set_finish_with_abort(error_msg)
-                self.init_req_max_new_tokens(req)
-                self._add_request_to_queue(req)
+                self._reject_bad_request(req, error_msg)
                 return
 
         if self.spec_algorithm.is_uno():

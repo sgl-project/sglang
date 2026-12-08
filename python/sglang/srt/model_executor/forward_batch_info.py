@@ -556,6 +556,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     dimensions: Optional[list[int]] = None
     # Whether to return pooled hidden states (pre-head transformer output)
     return_pooled_hidden_states: bool = False
+    mtp_prefix_scheduler_ready: bool = False
+    mtp_prefix_preconditioned: bool = False
+    mtp_t1_hidden: Optional[torch.Tensor] = None
+    mtp_t1_ids: Optional[torch.Tensor] = None
 
     # For DP attention
     is_extend_in_batch: bool = False

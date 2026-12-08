@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral
@@ -1327,6 +1328,35 @@ def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
     """bound_runtime is the same on every rank, so every rank rejects alike."""
     if get_schedule().launches_before_result and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
+    if os.getenv("SGLANG_DMTP_T1_RESIDUAL", "0") == "1":
+        unsupported = []
+        if req.return_logprob:
+            unsupported.append("logprobs")
+        if req.grammar is not None or any(
+            getattr(req.sampling_params, name, None) is not None
+            for name in ("json_schema", "regex", "ebnf", "structural_tag")
+        ):
+            unsupported.append("grammar")
+        if req.sampling_params.logit_bias is not None:
+            unsupported.append("logit_bias")
+        if req.sampling_params.min_p > 0:
+            unsupported.append("min_p")
+        backend = get_spec().speculative_draft_attention_backend
+        if backend == "ascend":
+            if getattr(req, "custom_logit_processor", None):
+                unsupported.append("custom_logit_processor")
+            for name, default in (
+                ("min_new_tokens", 0),
+                ("frequency_penalty", 0.0),
+                ("presence_penalty", 0.0),
+                ("repetition_penalty", 1.0),
+            ):
+                if getattr(req.sampling_params, name, default) != default:
+                    unsupported.append(name)
+        if unsupported:
+            return f"DMTP does not support {', '.join(unsupported)}."
+        if backend == "ascend" and req.sampling_params.top_k != 1:
+            return "Ascend DMTP requires greedy sampling (top_k=1 or temperature=0)."
 
     if bound_runtime and uses_penalty(req.sampling_params):
         return (

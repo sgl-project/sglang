@@ -21,6 +21,7 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
+    SelectMixedAccept,
     accept_sampling,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -131,6 +132,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
     resolve_greedy_rows_by_slot,
 )
+from sglang.srt.speculative.dmtp_runtime import resolve_greedy_mask
 from sglang.srt.speculative.dspark_components.dspark_observability import (
     DecodeStepObservation,
     DsparkInfoDumper,
@@ -159,9 +161,7 @@ from sglang.srt.speculative.ragged_verify import (
     read_ragged_verify_mode,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_sampling_mask import (
-    SpeculativeSamplingMaskCapture,
-)
+from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_LEN,
@@ -591,9 +591,15 @@ class DFlashWorkerV2(BaseSpecWorker):
     ):
         super().__init__()
 
+        if os.getenv("SGLANG_DMTP_LEGACY_FA3_COMPAT", "0") == "1":
+            from sglang.srt.speculative.dmtp_runtime import install_legacy_fa3_compat
+
+            install_legacy_fa3_compat()
+
         self.server_args = server_args
         self.gpu_id = gpu_id
         self._target_worker = target_worker
+        self._dmtp_controller = None
         self.model_runner = target_worker.model_runner
         self._need_mamba_verify_commit = False
         self.page_size = get_schedule().page_size
@@ -673,8 +679,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
         self.selector = self.draft_model.candidate_selector
-        # Ascend keeps selector proposal aligned with its greedy-only verify path.
-        self._selector_sampling_enabled = not _is_npu
+        # Ascend defaults to greedy-only verify; sampled selector verify is opt-in.
+        self._selector_sampling_enabled = not _is_npu or os.getenv(
+            "SGLANG_DFLASH_NPU_SELECTOR_SAMPLING", "0"
+        ) == "1"
         self.lilicorr = self.draft_model.lilicorr
         # The sampled commit rides the selector's accept path.
         self._lilicorr_sampling_enabled = self.lilicorr is not None and (
@@ -1169,6 +1177,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tp_context(self.draft_parallel_layout),
         ):
             self._draft_worker.init_attention_backends()
+            from sglang.srt.speculative.dflash2_anchor_window import (
+                install_anchor_window,
+            )
+
+            install_anchor_window(self)
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         self._need_mamba_verify_commit = mambaish_config(
@@ -1212,6 +1225,21 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "device graph capture.",
                     type(current_platform).__name__,
                 )
+            if (
+                os.getenv("SGLANG_DMTP_ASCEND_TARGET_GRAPH", "0") == "1"
+                and os.getenv("SGLANG_DMTP_ASCEND_DRAFT_GRAPH", "0") != "1"
+            ):
+                capture_decode_cuda_graph = False
+                logger.info("DMTP graph prototype: target verify graph, DFlash draft eager")
+            if target_dp_enabled and capture_decode_cuda_graph:
+                # Keep the eager-draft policy for idle/unequal DP batches.
+                # The narrowed draft scope hides the target's DP flag.
+                capture_decode_cuda_graph = False
+                if self._target_tp_rank == 0:
+                    logger.warning(
+                        "Disable DFLASH draft cuda graph because dp attention "
+                        "is enabled (draft runs eager)."
+                    )
             if (is_cuda() or is_gfx95_supported()) and capture_decode_cuda_graph:
                 available_mem = self._tp_sync.available_memory_gb(
                     SpecTpSyncSite.DFLASH_MEM,
@@ -1240,6 +1268,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+            from sglang.srt.speculative.dflash2_anchor_window import (
+                validate_anchor_capture,
+            )
+
+            validate_anchor_capture(self)
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
 
@@ -1909,9 +1942,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         None. Its compact rows must name those ids, like its writes do."""
         if not self.draft_model_runner.token_to_kv_pool.follows_target_swa_ids:
             return None
-        assert self.use_compact_draft_cache, (
-            "a draft pool on the target's SWA ids needs the compact window"
-        )
+        assert (
+            self.use_compact_draft_cache
+        ), "a draft pool on the target's SWA ids needs the compact window"
         return self.model_runner.token_to_kv_pool_allocator.full_to_swa_index_mapping
 
     def _maybe_merge_trained_mask_embedding(self) -> None:
@@ -2172,6 +2205,29 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cutoff_verify_lens=cutoff_verify_lens,
                 block_verification=self._block_verification,
             )
+            if sampling_info is not None and sampling_info.is_any_greedy:
+                greedy_mask = resolve_greedy_mask(
+                    bs=bs, sampling_info=sampling_info, device=candidates.device
+                )
+                greedy_len, greedy_bonus, greedy_trim = AcceptGreedy.execute(
+                    candidates=candidates,
+                    target_logits=next_token_logits,
+                    verify_num_draft_tokens=block,
+                    cutoff_verify_lens=None,
+                    fused_argmax=False,
+                )
+                selected = SelectMixedAccept.execute(
+                    greedy_mask=greedy_mask,
+                    greedy_len=greedy_len,
+                    greedy_bonus=greedy_bonus,
+                    greedy_trim=greedy_trim,
+                    sampling_len=num_correct_drafts,
+                    sampling_bonus=bonus_tokens,
+                    sampling_trim=cap_trim_lens,
+                )
+                num_correct_drafts = selected.correct_len
+                bonus_tokens = selected.bonus
+                cap_trim_lens = selected.cap_trim_lens
         finally:
             # Here, not before the next write: candidate_ids may be a view of a
             # buffer the next draft step overwrites. In finally because the next
@@ -2654,9 +2710,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                             window_locs=layer_window_locs(
                                 self.draft_model_runner.token_to_kv_pool,
                                 attn.attn.layer_id,
-                                swa_cache_loc.view_as(cache_loc_2d)
-                                if swa_cache_loc is not None
-                                else None,
+                                (
+                                    swa_cache_loc.view_as(cache_loc_2d)
+                                    if swa_cache_loc is not None
+                                    else None
+                                ),
                             ),
                             physical=True,
                         ),
@@ -2871,9 +2929,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                         window_locs=layer_window_locs(
                             token_to_kv_pool,
                             attn.layer_id,
-                            ctx_swa_cache_loc.view_as(ctx_cache_loc_2d)
-                            if ctx_swa_cache_loc is not None
-                            else None,
+                            (
+                                ctx_swa_cache_loc.view_as(ctx_cache_loc_2d)
+                                if ctx_swa_cache_loc is not None
+                                else None
+                            ),
                         ),
                         physical=True,
                     ),
@@ -3012,9 +3072,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         ]
         self._accept_bonus_buffer_cap = new_cap
 
-    def _next_accept_bonus_buffers(
-        self, bs: int
-    ) -> tuple[
+    def _next_accept_bonus_buffers(self, bs: int) -> tuple[
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -3032,6 +3090,99 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._accept_tokens_bufs[slot][:bs],
             self._new_seq_lens_bufs[slot][:bs],
         )
+
+    def _forward_sequential_verify(self, verify_forward_batch, batch):
+        from copy import copy
+
+        bs = verify_forward_batch.req_pool_indices.shape[0]
+        block_size = int(self.block_size)
+        attn_backend = self.target_worker.model_runner.attn_backend
+        attn_backend.init_forward_metadata(verify_forward_batch)
+        state_slots = attn_backend.forward_state_slots(bs, batch.mamba_track_indices)
+        working = state_slots.working[:bs]
+        mamba_caches = (
+            attn_backend.linear_attn_backend.state_pool.get_speculative_mamba2_params_all_layers()
+        )
+        initial_ssm = mamba_caches.temporal[:, working].clone()
+        initial_conv = mamba_caches.conv[0][:, working].clone()
+        mamba_caches.conv[0][:, working, :3, :] = initial_conv[..., -3:, :]
+        logits = []
+        hidden = []
+        token_ids = []
+        conv_steps = []
+        target_out = None
+        dmtp = getattr(self, "_dmtp_controller", None)
+        normalized_hidden = (
+            torch.empty(
+                (bs, block_size, dmtp.final_buffer.shape[1]),
+                dtype=dmtp.final_buffer.dtype,
+                device=dmtp.final_buffer.device,
+            )
+            if dmtp is not None
+            else None
+        )
+        for slot in range(block_size):
+            forward_batch = copy(verify_forward_batch)
+            forward_batch.forward_mode = ForwardMode.DECODE
+            forward_batch.batch_size = bs
+            forward_batch.input_ids = (
+                verify_forward_batch.input_ids.reshape(bs, block_size)[:, slot]
+                .contiguous()
+            )
+            forward_batch.req_pool_indices = verify_forward_batch.req_pool_indices[:bs]
+            forward_batch.seq_lens = verify_forward_batch.seq_lens[:bs] + slot + 1
+            forward_batch.seq_lens_sum = int(forward_batch.seq_lens.sum().item())
+            forward_batch.out_cache_loc = (
+                verify_forward_batch.out_cache_loc.reshape(bs, block_size)[:, slot]
+                .contiguous()
+            )
+            forward_batch.positions = (
+                verify_forward_batch.positions.reshape(bs, block_size)[:, slot]
+                .contiguous()
+            )
+            if forward_batch.mrope_positions is not None:
+                forward_batch.mrope_positions = verify_forward_batch.mrope_positions[
+                    :, slot::block_size
+                ].contiguous()
+            forward_batch.seq_lens_cpu = verify_forward_batch.seq_lens_cpu[:bs] + (
+                slot + 1 - block_size
+            )
+            forward_batch.spec_info = None
+            forward_batch.global_num_token_non_padded_cpu = bs
+            forward_batch.original_global_num_tokens_cpu = None
+            target_out = self.target_worker.forward_batch_generation(
+                batch=None,
+                forward_batch=forward_batch,
+                is_verify=False,
+            )
+            if dmtp is not None:
+                normalized_hidden[:, slot].copy_(dmtp.target_hidden(bs))
+            logits.append(target_out.logits_output.next_token_logits[:bs])
+            hidden.append(target_out.logits_output.hidden_states[:bs])
+            token_ids.append(target_out.next_token_ids[:bs])
+            mamba_caches.intermediate_ssm[:, :bs, slot].copy_(
+                mamba_caches.temporal[:, working]
+            )
+            conv_steps.append(mamba_caches.conv[0][:, working, :3, :].clone())
+        if dmtp is not None:
+            dmtp.final_buffer[: bs * block_size].view(bs, block_size, -1).copy_(
+                normalized_hidden
+            )
+        current_conv = initial_conv.clone()
+        current_conv[:, :, :2] = initial_conv[:, :, -2:]
+        for layer in range(current_conv.shape[0]):
+            for slot, conv_step in enumerate(conv_steps):
+                current_conv[layer, :, 2 + slot] = conv_step[layer, :, 2]
+        mamba_caches.conv[0][:, working] = current_conv
+        target_out.logits_output.next_token_logits = torch.stack(logits).transpose(
+            0, 1
+        ).reshape(bs * block_size, -1)
+        target_out.logits_output.hidden_states = torch.stack(hidden).transpose(
+            0, 1
+        ).reshape(bs * block_size, -1)
+        target_out.next_token_ids = torch.stack(token_ids).transpose(0, 1).reshape(-1)
+        target_out.can_run_cuda_graph = False
+        return target_out, (mamba_caches, working, initial_ssm)
 
     def _accept_block(
         self,
@@ -3277,6 +3428,32 @@ class DFlashWorkerV2(BaseSpecWorker):
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
             return batch_output
+        if getattr(self, "_dmtp_controller", None) is None:
+            return self._forward_batch_generation_impl(batch, on_publish, pp_proxy_tensors)
+        self._install_graph_experiment()
+        mode = self._graph_experiment_mode()
+        if self.__dict__.get("_graph_experiment_installed", False):
+            batch.can_run_decode_cuda_graph = bool(self._graph_enabled_parts)
+        directory = os.getenv("DMTP_PHASE_EVENTS_DIR")
+        if not directory:
+            return self._forward_batch_generation_impl(batch, on_publish, pp_proxy_tensors)
+        from sglang.srt.speculative.dmtp_worker import GraphPhaseProfiler
+
+        profiler = getattr(self, "_graph_phase_profiler", None)
+        if profiler is None:
+            profiler = self._graph_phase_profiler = GraphPhaseProfiler(self, directory)
+        profiler.start_round(mode, batch.forward_mode.name, len(batch.seq_lens))
+        try:
+            return self._forward_batch_generation_impl(batch, on_publish, pp_proxy_tensors)
+        finally:
+            profiler.finish_round()
+
+    def _forward_batch_generation_impl(
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        pp_proxy_tensors=None,
+    ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
         if (
             batch.forward_mode.is_extend()
@@ -3388,6 +3565,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     else None
                 ),
             )
+
+            if self._dmtp_controller is not None:
+                self._dmtp_controller.prefill(
+                    batch, next_token_ids, logits_output.hidden_states
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -3558,17 +3740,30 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
 
-        if self._full_embed_gpu is not None:
-            # A borrowed embedding may use target-wide collectives, while
-            # other DP replicas are idle or looking up different token IDs.
-            noise_embedding = torch.nn.functional.embedding(
-                block_ids, self._full_embed_gpu
-            )
+        dmtp = self._dmtp_controller
+        draft_slots = block_size if dmtp is None else dmtp.draft_slots
+        if dmtp is not None:
+            dmtp.t1(batch, block_ids)
+        draft_ids = block_ids
+        prepared = dmtp.prepared_embeds if dmtp is not None else None
+        if prepared is not None:
+            input_embeds = prepared.reshape(bs * draft_slots, -1)
         else:
-            noise_embedding = embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+            if self._full_embed_gpu is not None:
+                # Borrowed embeddings can use target-wide collectives.
+                noise_embedding = torch.nn.functional.embedding(
+                    draft_ids, self._full_embed_gpu
+                )
+            else:
+                noise_embedding = embed_module(draft_ids)
+            if self._noise_embed_scale != 1.0:
+                noise_embedding = noise_embedding * self._noise_embed_scale
+            input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+            if dmtp is not None:
+                input_embeds = self.draft_model.mtp_prefix_conditioner(
+                    input_embeds.view(bs, draft_slots, -1), dmtp.hidden
+                )
+                input_embeds = input_embeds.reshape(bs * draft_slots, -1)
 
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
@@ -3625,10 +3820,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                     seq_lens_cpu[i] = req.kv.kv_allocated_len
                 draft_seq_lens_sum = int(seq_lens_cpu.sum())
 
+        if dmtp is not None:
+            self._draft_block_spec_info.custom_mask = dmtp.mask(draft_seq_lens)
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
-            input_ids=block_ids.flatten(),
+            input_ids=draft_ids.flatten(),
             req_pool_indices=batch.req_pool_indices,
             seq_lens=draft_seq_lens,
             out_cache_loc=verify_out_cache_loc,
@@ -3640,13 +3837,22 @@ class DFlashWorkerV2(BaseSpecWorker):
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
+                torch.full((), bs * draft_slots, dtype=torch.int32, device=device)
                 if enable_num_token_non_padded()
                 else None
             ),
-            global_num_token_non_padded_cpu=bs * block_size,
+            global_num_token_non_padded_cpu=bs * draft_slots,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )
+        if getattr(
+            getattr(self.draft_model.layers[0].self_attn, "rotary_emb", None),
+            "mrope_section",
+            None,
+        ):
+            # Stage current positions for graph replay instead of stale zeros.
+            forward_batch.mrope_positions = forward_batch.positions.unsqueeze(0).expand(
+                3, -1
+            )
         # The draft block writes the whole window. A compact draft reads its
         # own `req_to_token` rows over its own lengths.
         draft_translator = self.draft_model_runner.runner_ids
@@ -3668,6 +3874,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             forward_batch.out_cache_loc = ring_block_locs
             forward_batch.out_cache_loc_virtual = None
+        if dmtp is not None:
+            forward_batch.mtp_prefix_scheduler_ready = True
+            forward_batch.mtp_prefix_preconditioned = True
 
         if (
             self.selector is not None
@@ -3688,7 +3897,36 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
 
-        if (
+        if dmtp is not None:
+            draft_hidden = draft_logits_output.hidden_states
+            if draft_hidden is None:
+                raise RuntimeError("DMTP draft returned no hidden states")
+            dmtp.graph_used["draft"] = bool(draft_out.can_run_graph)
+            checked = getattr(dmtp, "_df_graph_checked_batches", None)
+            if checked is None:
+                checked = dmtp._df_graph_checked_batches = set()
+            if bs not in checked:
+                graph = self.draft_model_runner.decode_cuda_graph_runner
+                logger.info(
+                    "DMTP_DF_GRAPH_FIRST_PASS B=%d width=%d captured=%s replay=%s",
+                    bs,
+                    forward_batch.spec_info.num_tokens_per_req,
+                    getattr(graph, "captured_req_width", None),
+                    bool(draft_out.can_run_graph),
+                )
+                if (
+                    self.graph_part_enabled("draft")
+                    and batch.can_run_decode_cuda_graph
+                    and not draft_out.can_run_graph
+                ):
+                    raise RuntimeError(
+                        "DMTP DF unexpectedly fell back from its captured graph"
+                    )
+                checked.add(bs)
+            draft_next = dmtp.proposal(
+                draft_hidden.view(bs, draft_slots, -1), block_ids, positions_2d
+            )
+        elif (
             self.corrector is not None
             and self._draft_sampler is not None
             and draft_out.can_run_graph
@@ -3896,6 +4134,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         run_compact = self._verify_planner is not None and (
             self._verify_planner.should_run_compact(layout=layout)
         )
+        if dmtp is not None and run_compact:
+            raise ValueError("DMTP does not support compact verify")
+
+        routed_experts_output = indexer_topk_output = None
+        kv_weight_version_record = None
+        sequential_state = None
+        target_graph_eligible = False
         if run_compact:
             target_out = self._run_compact_verify(
                 batch=batch,
@@ -3908,8 +4153,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                     iteration_ids=iteration_ids,
                 ),
             )
-            routed_experts_output = indexer_topk_output = None
-            kv_weight_version_record = None
         else:
             seq_lens_cpu_backup = batch.seq_lens_cpu
             seq_lens_sum_backup = batch.seq_lens_sum
@@ -3922,7 +4165,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
                 batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
-            verify_forward_batch, _ = verify_input.prepare_for_verify(
+            verify_forward_batch, target_graph_eligible = verify_input.prepare_for_verify(
                 batch,
                 self.target_worker,
                 defer_metadata_init=get_parallel().attn_dp_enabled,
@@ -3930,24 +4173,48 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu = seq_lens_cpu_backup
             batch.seq_lens_sum = seq_lens_sum_backup
 
-            # Mixed-round guard: an extend rank's raw counts disagree with the
-            # verify batch's spec-scaled counts on the DP-gather layout; run
-            # eager (idle ranks are rejected by the same bucket check).
             if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
                 verify_forward_batch.can_run_decode_cuda_graph = False
-
             if not (_is_npu or get_parallel().attn_dp_enabled):
                 verify_forward_batch.mark_forward_metadata_ready()
-            target_out = self.target_worker.forward_batch_generation(
-                batch=None,
-                forward_batch=verify_forward_batch,
-                is_verify=True,
-            )
-            routed_experts_output = target_out.routed_experts_output
-            indexer_topk_output = target_out.indexer_topk_output
-            kv_weight_version_record = target_out.kv_weight_version_record
+
+            if os.getenv("SGLANG_DFLASH_SEQUENTIAL_VERIFY", "0") == "1":
+                if bs not in (1, 2) or not _is_all_greedy(sampling_info):
+                    raise ValueError("Sequential verify requires a greedy B1/B2 batch")
+                target_out, sequential_state = self._forward_sequential_verify(
+                    verify_forward_batch, batch
+                )
+            else:
+                target_out = self.target_worker.forward_batch_generation(
+                    batch=None,
+                    forward_batch=verify_forward_batch,
+                    is_verify=True,
+                )
+            routed_experts_output = getattr(target_out, "routed_experts_output", None)
+            indexer_topk_output = getattr(target_out, "indexer_topk_output", None)
+            kv_weight_version_record = getattr(target_out, "kv_weight_version_record", None)
+
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        if dmtp is not None and os.getenv("SGLANG_DMTP_ASCEND_TARGET_GRAPH", "0") == "1":
+            checked = getattr(dmtp, "_target_graph_checked_batches", None)
+            if checked is None:
+                checked = dmtp._target_graph_checked_batches = set()
+            outcome = (bs, bool(target_graph_eligible), bool(can_run_cuda_graph))
+            if outcome not in checked:
+                runner = self.target_worker.model_runner.decode_cuda_graph_runner
+                requested = bool(target_graph_eligible)
+                logger.info(
+                    "DMTP_TARGET_GRAPH_FIRST_PASS B=%d captured=%s requested=%s replay=%s",
+                    bs,
+                    getattr(runner, "capture_bs", None),
+                    requested,
+                    bool(can_run_cuda_graph),
+                )
+                if requested and not can_run_cuda_graph:
+                    raise RuntimeError("DMTP target verify unexpectedly fell back to eager")
+                checked.add(outcome)
+        target_predict = None
         target_lp = self._target_logits_processor
         # Deferred vocab shard: the accept reads its argmax only, or its top-k
         # support (sparse verify), or the gather finishes.
@@ -4035,6 +4302,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_lens=accept.accept_lens,
             )
 
+        if sequential_state is not None:
+            mamba_caches, working, initial_ssm = sequential_state
+            mamba_caches.temporal[:, working] = initial_ssm
+
         if self._need_mamba_verify_commit:
             assert seq_lens_pre_verify is not None
             self._update_target_mamba_state_after_verify(
@@ -4070,6 +4341,17 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "DFLASH verify requires target hidden states, but got None."
             )
         hidden = hidden.view(bs, int(self.block_size), -1)
+
+        if dmtp is not None:
+            dmtp.graph_used["target"] = bool(can_run_cuda_graph)
+            dmtp.commit(
+                candidates,
+                accept_len,
+                bonus,
+                hidden,
+                new_seq_lens,
+                verify_out_cache_loc_2d,
+            )
 
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).

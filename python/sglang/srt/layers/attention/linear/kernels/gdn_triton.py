@@ -19,6 +19,9 @@ if not is_cpu():
     from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
         fused_sigmoid_gating_delta_rule_update,
     )
+    from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+        fused_sigmoid_gating_delta_rule_update as fused_sigmoid_gating_delta_rule_update_generic,
+    )
 
 if is_npu():
     from sgl_kernel_npu.operators.attention.gdn import (
@@ -333,7 +336,12 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 "k_states_buffer": k_states_buffer,
                 "g_states_buffer": g_states_buffer,
             }
-        return fused_sigmoid_gating_delta_rule_update(
+        kernel = (
+            fused_sigmoid_gating_delta_rule_update_generic
+            if is_npu()
+            else fused_sigmoid_gating_delta_rule_update
+        )
+        return kernel(
             A_log=A_log,
             dt_bias=dt_bias,
             q=q,
