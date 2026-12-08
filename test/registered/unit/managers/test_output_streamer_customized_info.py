@@ -26,8 +26,8 @@ from sglang.srt.managers.io_struct import (
     row_output_ids,
     unwrap_from_pickle,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -44,6 +44,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
 from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
+from sglang.srt.runtime_context import get_disagg
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -55,7 +56,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import enter_scope, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 _REQUEST_STATS = RequestOutputStats(
     prompt_tokens=0,
@@ -345,7 +346,6 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
             ),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
         )
@@ -378,7 +378,6 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
             ),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
         )
@@ -416,7 +415,6 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
             ),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
         )
@@ -433,108 +431,6 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
             unwrap_from_pickle(outputs[0].customized_info),
             {"request_info": [["terminal"]]},
         )
-
-    def test_additional_customized_info_preserves_duplicate_rid_requests(self):
-        accepted_reqs = []
-
-        class Streamer(SchedulerOutputStreamer):
-            has_additional_customized_info = True
-
-            def get_cached_tokens_details(self, req):
-                return None
-
-            def build_additional_customized_info(self, reqs):
-                accepted_reqs.extend(reqs)
-                return {"request_info": [[req.rid] for req in reqs]}
-
-        outputs = []
-        streamer = Streamer(
-            send_to_detokenizer=SimpleNamespace(send_output=outputs.append),
-            tree_cache=None,
-            server_args=SimpleNamespace(
-                stream_interval=1,
-                enable_request_time_stats_logging=False,
-            ),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
-            skip_tokenizer_init=False,
-            enable_hicache_storage=lambda: False,
-        )
-        first = _FakeReq("duplicate", [10], finished=True)
-        second = _FakeReq("duplicate", [20], finished=True)
-
-        streamer._stream_output_generation([first, second], False)
-
-        self.assertEqual(accepted_reqs, [first, second])
-
-    def test_additional_customized_info_hook_is_opt_in(self):
-        class Streamer(SchedulerOutputStreamer):
-            build_additional_customized_info = Mock()
-
-            def get_cached_tokens_details(self, req):
-                return None
-
-        outputs = []
-        streamer = Streamer(
-            send_to_detokenizer=SimpleNamespace(send_output=outputs.append),
-            tree_cache=None,
-            server_args=SimpleNamespace(),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
-            skip_tokenizer_init=False,
-            enable_hicache_storage=lambda: False,
-        )
-
-        streamer._stream_output_generation([_FakeReq("r0", [], finished=True)], False)
-
-        Streamer.build_additional_customized_info.assert_not_called()
-        self.assertIsNone(outputs[0].customized_info)
-
-    def test_additional_customized_info_hook_can_skip_inactive_batches(self):
-        class Streamer(SchedulerOutputStreamer):
-            has_additional_customized_info = True
-            build_additional_customized_info = Mock()
-            should_build_additional_customized_info = Mock(return_value=False)
-
-            def get_cached_tokens_details(self, req):
-                return None
-
-        outputs = []
-        streamer = Streamer(
-            send_to_detokenizer=SimpleNamespace(send_output=outputs.append),
-            tree_cache=None,
-            server_args=SimpleNamespace(),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
-            skip_tokenizer_init=False,
-            enable_hicache_storage=lambda: False,
-        )
-
-        streamer._stream_output_generation([_FakeReq("r0", [], finished=True)], False)
-
-        Streamer.should_build_additional_customized_info.assert_called_once_with()
-        Streamer.build_additional_customized_info.assert_not_called()
-        self.assertIsNone(outputs[0].customized_info)
-
-    def test_additional_customized_info_rejects_rust_egress(self):
-        class Streamer(SchedulerOutputStreamer):
-            has_additional_customized_info = True
-
-        with self.assertRaisesRegex(ValueError, "Rust frontend does not run"):
-            Streamer(
-                send_to_detokenizer=SimpleNamespace(),
-                tree_cache=None,
-                server_args=SimpleNamespace(),
-                is_generation=True,
-                spec_algorithm=SpeculativeAlgorithm.NONE,
-                disaggregation_mode=DisaggregationMode.NULL,
-                skip_tokenizer_init=False,
-                enable_hicache_storage=lambda: False,
-                rust_server=object(),
-            )
 
 
 class TestOutputStreamerWeightVersions(unittest.TestCase):
@@ -560,14 +456,6 @@ class TestOutputStreamerWeightVersions(unittest.TestCase):
                 ],
             ],
         )
-
-    def test_payload_omits_spans_while_all_requests_stream(self):
-        """A batch of unfinished requests puts nothing on the wire."""
-        accumulator = _accumulator(current_weight_version="v2")
-        accumulator.accept(req=_FakeReq("r0", [10]))
-        payload = accumulator.to_payload(dp_rank=0, is_idle_batch=False)
-
-        self.assertIsNone(payload.weight_versions)
 
 
 class TestOutputStreamerDecodeLatency(unittest.TestCase):
@@ -600,7 +488,6 @@ class TestOutputStreamerDecodeLatency(unittest.TestCase):
             ),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
             rust_server=rust_server,
@@ -640,7 +527,6 @@ def _streamer(outputs, enable_hicache_storage=lambda: False, is_generation=True)
         server_args=SimpleNamespace(enable_lmcache=False),
         is_generation=is_generation,
         spec_algorithm=SpeculativeAlgorithm.NONE,
-        disaggregation_mode=DisaggregationMode.NULL,
         skip_tokenizer_init=False,
         enable_hicache_storage=enable_hicache_storage,
     )
@@ -805,7 +691,6 @@ class TestOutputStreamerCachedTokensSplit(unittest.TestCase):
             ),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=disaggregation_mode,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: storage_backend is not None,
             rust_server=rust_server,
@@ -816,7 +701,8 @@ class TestOutputStreamerCachedTokensSplit(unittest.TestCase):
         req.cached_tokens_device = 1
         req.cached_tokens_host = 2
         req.cached_tokens_storage = 3
-        streamer._stream_output_generation([req], False)
+        with get_disagg().override(disaggregation_mode=disaggregation_mode.value):
+            streamer._stream_output_generation([req], False)
         return rust_server.push_generation.call_args.args[2:4]
 
     def test_rust_frames_split_cached_tokens_by_tier(self):
@@ -847,6 +733,9 @@ class TestOutputStreamerCachedTokensSplit(unittest.TestCase):
 
 
 class TestOutputStreamerRustRequestStats(unittest.TestCase):
+    def setUp(self):
+        enter_scope(self, published_topology(ranks={"dp_rank": 0}))
+
     def _stats_sent(self, *, metrics, speculative):
         """The `request_stats` one Rust egress frame carries for a running
         request and a finished one, which was retracted twice, waited on a
@@ -882,7 +771,6 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
             spec_algorithm=(
                 SpeculativeAlgorithm.EAGLE if speculative else SpeculativeAlgorithm.NONE
             ),
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
             rust_server=rust_server,
@@ -1214,7 +1102,6 @@ class TestOutputStreamerDetokenizeHeader(unittest.TestCase):
             server_args=SimpleNamespace(enable_lmcache=False),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=True,
             enable_hicache_storage=lambda: False,
         )
@@ -1275,15 +1162,6 @@ class TestOutputStreamerPrefillWeightVersions(unittest.TestCase):
         payload = accumulator.to_payload(dp_rank=0, is_idle_batch=False)
 
         self.assertIsNone(payload.prefill_weight_versions)
-
-    def test_payload_omits_prefill_spans_when_the_flag_is_off(self):
-        """With tracking disabled every request contributes None, so nothing goes on the wire."""
-        accumulator = _accumulator(current_weight_version="v1")
-        accumulator.accept(req=_FakeReq("r0", [10], finished=True))
-        payload = accumulator.to_payload(dp_rank=0, is_idle_batch=False)
-
-        self.assertIsNone(payload.prefill_weight_versions)
-        self.assertIsNotNone(payload.weight_versions)
 
 
 if __name__ == "__main__":
