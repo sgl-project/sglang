@@ -1917,10 +1917,7 @@ class DeepseekV4AttnBackend(
         logprob_start_lens = (
             list(batch.extend_logprob_start_lens) if batch.return_logprob else None
         )
-        # The worker folds each hit's replay rows into its extend after this vote
-        # (fold_encoder_swa_replay), and can_run_prefill_cuda_graph judges the
-        # folded batch: judge the same rows here, or a rank whose folded tail
-        # outgrows the block runs eagerly while its peers replay.
+        # Vote on the lengths fold_encoder_swa_replay hands can_run_prefill_cuda_graph.
         if self.folds_encoder_swa_replay and batch.encoder_swa_reset is not None:
             replay = folded_replay_lens(batch)
             extend_lens = [n + r for n, r in zip(extend_lens, replay)]
