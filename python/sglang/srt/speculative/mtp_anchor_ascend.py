@@ -30,11 +30,12 @@ def _attention(query, keys, values, *, scale, causal):
 
 
 class AscendDMTPAttention:
-    def __init__(self, backend, *, draft_block):
+    def __init__(self, backend, *, draft_block, window=4096):
         if getattr(backend, "use_mla", False):
             raise ValueError("Ascend DMTP requires dense, unquantized attention")
         self.backend = backend
         self.draft_block = draft_block
+        self.window = window
         self.slots = getattr(backend, "speculative_num_draft_tokens", 8)
 
     def _visible_slots(self, batch):
@@ -60,7 +61,7 @@ class AscendDMTPAttention:
             )
         ):
             if self.draft_block:
-                cached = mapping[req, max(0, prefix - 4096) : prefix]
+                cached = mapping[req, max(0, prefix - self.window) : prefix]
                 slots = torch.cat((cached, blocks[index]))
             else:
                 slots = mapping[req, : prefix + width]
@@ -149,19 +150,23 @@ class AscendDMTPAttention:
 
 
 class AnchorAscendForward:
-    def __init__(self, backend):
+    def __init__(self, backend, *, window=4096):
+        if window != 4096:
+            raise ValueError("Non-4096 anchor windows are not supported on Ascend")
         assert backend.page_size in (1, 16)
         self.backend = backend
         self.original = backend.forward_mtp
         self.page_size = backend.page_size
         self.slots = backend.speculative_num_draft_tokens
         assert self.slots == 8
-        self.attention = AscendDMTPAttention(backend, draft_block=True)
+        self.attention = AscendDMTPAttention(
+            backend, draft_block=True, window=window
+        )
         self.capture_calls = self.eager_calls = self.fixed_preparations = 0
         self.fixed_mode = False
         self.fixed_eager = os.getenv("SGLANG_DMTP_ASCEND_FIXED_SDPA_EAGER", "0") == "1"
         device = backend.req_to_token_pool.req_to_token.device
-        self.window = 4096
+        self.window = window
         self.offsets = torch.arange(self.window, dtype=torch.long, device=device)
         self.visible_slots = torch.empty(
             (32, self.window + self.slots), dtype=torch.long, device=device
@@ -183,11 +188,30 @@ class AnchorAscendForward:
         )
 
         def init_forward_metadata_out_graph(batch, in_capture=False):
+            verify_prefix = (
+                batch.seq_lens[: batch.batch_size].clone()
+                if batch.forward_mode.is_target_verify()
+                else None
+            )
             original_init_out_graph(batch, in_capture=in_capture)
             self.fixed_mode = (
                 getattr(backend, "graph_mode", False)
                 and batch.forward_mode.is_target_verify()
             )
+            if self.fixed_mode:
+                expected = verify_prefix + self.slots
+                metadata_lens = getattr(
+                    getattr(backend, "forward_metadata", None), "seq_lens", None
+                )
+                if (
+                    metadata_lens is None
+                    or not torch.equal(batch.seq_lens[: batch.batch_size], expected)
+                    or not torch.equal(metadata_lens[: batch.batch_size], expected)
+                ):
+                    raise RuntimeError(
+                        "Ascend DMTP fixed graphs require dense target-verify metadata: "
+                        f"out-graph batch and metadata seq_lens must equal prefix + {self.slots}"
+                    )
 
         original_init_in_graph = getattr(backend, "init_forward_metadata_in_graph", None)
 

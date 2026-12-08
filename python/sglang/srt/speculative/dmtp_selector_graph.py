@@ -92,9 +92,6 @@ class DMTPSelectorGraphs:
         if not enable_graph:
             return
         self.initial_signature = self.signature()
-        if not enable_graph:
-            self.done = None
-            return
         self.done = torch.cuda.Event()
         self.done.record()
         stream = torch.cuda.Stream(device=device)

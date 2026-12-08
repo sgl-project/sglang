@@ -253,7 +253,9 @@ class PrefixReuseTests(unittest.TestCase):
         controller.request = 0
         controller.trace_dir = None
         controller.two_graphs = False
-        request = SimpleNamespace(get_fill_ids=lambda: [*range(8), 100, 101])
+        request = SimpleNamespace(
+            extend_is_final=True, get_fill_ids=lambda: [*range(8), 100, 101]
+        )
         batch = SimpleNamespace(
             extend_lens=[2],
             prefix_lens=[8],

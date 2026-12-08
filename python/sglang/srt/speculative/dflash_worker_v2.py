@@ -3897,18 +3897,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
 
-        if (
-            dmtp is not None
-            and draft_out.can_run_graph
-            and os.getenv("SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK", "0") == "1"
-        ):
-            checked = getattr(self, "_draft_forward_parity_checked", None)
-            if checked is None:
-                checked = self._draft_forward_parity_checked = set()
-            if bs not in checked:
-                checked.add(bs)
-                self._check_draft_forward_parity(forward_batch, bs, draft_logits_output)
-
         if dmtp is not None:
             draft_hidden = draft_logits_output.hidden_states
             if draft_hidden is None:

@@ -16,7 +16,16 @@ from sglang.srt.speculative.mtp_anchor_ascend import AnchorAscendForward
 
 
 class FixedAnchorMetadataTests(unittest.TestCase):
-    def make_adapter(self, native_offset=False):
+    def test_ascend_rejects_non_4096_window_before_adapter_install(self):
+        from sglang.srt.speculative.mtp_first_controller import MTPFirstController
+
+        class AscendAttnBackend(SimpleNamespace):
+            pass
+
+        with self.assertRaisesRegex(ValueError, "Non-4096.*Ascend"):
+            MTPFirstController.configure_attention(AscendAttnBackend(), window=2048)
+
+    def make_adapter(self, native_offset=True):
         backend = SimpleNamespace(
             page_size=16,
             speculative_num_draft_tokens=8,
@@ -32,8 +41,11 @@ class FixedAnchorMetadataTests(unittest.TestCase):
 
         def init_out_graph(batch, in_capture=False):
             backend.graph_mode = True
+            backend.forward_metadata = SimpleNamespace(seq_lens=batch.seq_lens)
             if native_offset:
                 batch.seq_lens.add_(8)
+            else:
+                backend.forward_metadata.seq_lens = batch.seq_lens + 8
 
         backend.init_forward_metadata_out_graph = init_out_graph
         return backend, AnchorAscendForward(backend)
@@ -114,6 +126,19 @@ class FixedAnchorMetadataTests(unittest.TestCase):
             torch.equal(adapter.visible_slots[0, 4096 - 37 : 4096], expected)
         )
         self.assertEqual(adapter.visible_mask[0].sum().item(), 45)
+
+    def test_out_graph_rejects_missing_native_verify_length_offset(self):
+        backend, adapter = self.make_adapter(native_offset=False)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=1,
+            seq_lens=torch.tensor([37]),
+            req_pool_indices=torch.tensor([0]),
+            out_cache_loc=torch.arange(8),
+        )
+        with self.assertRaisesRegex(RuntimeError, r"dense.*prefix \+ 8"):
+            backend.init_forward_metadata_out_graph(batch)
+        self.assertEqual(adapter.fixed_preparations, 0)
 
     def test_capture_dispatches_fixed_attention_without_host_lengths(self):
         _, adapter = self.make_adapter()
@@ -237,53 +262,6 @@ class GraphPhaseControlTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "eager target prefill"):
             self.install(worker)
 
-    def test_parity_forces_fixed_eager_and_restores_graph_state(self):
-        anchor = SimpleNamespace(fixed_eager=False, fixed_mode=True)
-        original_can_run = Mock(return_value=True)
-
-        def init_metadata(batch):
-            anchor.fixed_mode = anchor.fixed_eager
-
-        hidden = torch.arange(16, dtype=torch.float32).reshape(8, 2)
-        anchor.visible_slots = torch.arange(16).reshape(1, 16)
-        anchor.visible_mask = torch.ones(1, 16, dtype=torch.bool)
-
-        def forward(batch):
-            self.assertTrue(anchor.fixed_mode)
-            self.assertFalse(runner.can_run_graph(batch))
-            return SimpleNamespace(
-                logits_output=SimpleNamespace(hidden_states=hidden)
-            )
-
-        runner = SimpleNamespace(
-            can_run_graph=original_can_run,
-            buffers=SimpleNamespace(
-                seq_lens=torch.tensor([37]),
-                req_pool_indices=torch.tensor([0]),
-                out_cache_loc=torch.arange(8),
-            ),
-        )
-        worker = DMTPWorkerV2.__new__(DMTPWorkerV2)
-        worker.draft_model_runner = SimpleNamespace(
-            decode_cuda_graph_runner=runner,
-            attn_backend=SimpleNamespace(
-                mtp_anchor_ascend=anchor, init_forward_metadata=init_metadata
-            ),
-            forward=forward,
-        )
-        batch = SimpleNamespace(
-            seq_lens=torch.tensor([37]),
-            req_pool_indices=torch.tensor([0]),
-            out_cache_loc=torch.arange(8),
-        )
-        worker._check_draft_forward_parity(
-            batch, 1, SimpleNamespace(hidden_states=hidden)
-        )
-        self.assertIs(runner.can_run_graph, original_can_run)
-        self.assertFalse(anchor.fixed_eager)
-        self.assertTrue(anchor.fixed_mode)
-
-
 class GraphPhaseProfilerTests(unittest.TestCase):
     def test_finish_round_writes_tail_without_another_round(self):
         import json
@@ -371,7 +349,9 @@ class AscendPrefixReplayTests(unittest.TestCase):
         controller.request = 0
         controller.trace_dir = None
         controller.two_graphs = False
-        request = SimpleNamespace(get_fill_ids=lambda: [*range(8), 100, 101])
+        request = SimpleNamespace(
+            extend_is_final=True, get_fill_ids=lambda: [*range(8), 100, 101]
+        )
         batch = SimpleNamespace(
             extend_lens=[2],
             prefix_lens=[8],
@@ -417,7 +397,7 @@ class AscendPrefixReplayTests(unittest.TestCase):
             input_ids=torch.arange(100, 110),
             out_cache_loc=torch.arange(10),
             req_pool_indices=torch.tensor([0]),
-            reqs=[SimpleNamespace()],
+            reqs=[SimpleNamespace(extend_is_final=True)],
         )
         controller.prefill(batch, torch.tensor([999]), torch.zeros(10, 1))
         self.assertEqual(
@@ -428,6 +408,25 @@ class AscendPrefixReplayTests(unittest.TestCase):
             [token for tokens, _, _, _ in calls for token in tokens],
             [*range(101, 110), 999],
         )
+
+    def test_prefill_without_final_chunk_metadata_fails_closed(self):
+        from sglang.srt.speculative.mtp_first_controller import MTPFirstController
+
+        native = SimpleNamespace(bridge=None, append=Mock())
+        controller = self.make_controller(
+            native, None, torch.arange(100, 104).reshape(-1, 1)
+        )
+        batch = SimpleNamespace(
+            extend_lens=[4],
+            prefix_lens=[0],
+            input_ids=torch.arange(100, 104),
+            out_cache_loc=torch.arange(4),
+            req_pool_indices=torch.tensor([0]),
+            reqs=[SimpleNamespace(get_fill_ids=lambda: list(range(4)))],
+        )
+        with self.assertRaisesRegex(ValueError, "final-chunk metadata"):
+            controller.prefill(batch, torch.tensor([999]), torch.zeros(4, 1))
+        native.append.assert_not_called()
 
     def test_cold_32k_prefill_replays_once_after_the_final_target_chunk(self):
         total = 32768
@@ -462,11 +461,14 @@ class AscendPrefixReplayTests(unittest.TestCase):
         controller = self.make_controller(
             Native(), cache, torch.empty(width, 1, dtype=torch.int64)
         )
-        request = SimpleNamespace(full_untruncated_fill_ids=list(range(total)))
+        request = SimpleNamespace(
+            full_untruncated_fill_ids=list(range(total)), extend_end=0
+        )
         request.get_fill_ids = lambda: request.full_untruncated_fill_ids[
-            : prefix + width
+            : request.extend_end
         ]
         for prefix in range(0, total, width):
+            request.extend_end = prefix + width
             controller.final_buffer = (
                 1000 + torch.arange(prefix, prefix + width)
             ).reshape(-1, 1)
@@ -529,14 +531,18 @@ class AscendPrefixReplayTests(unittest.TestCase):
         def request(ids):
             result = SimpleNamespace(
                 full_untruncated_fill_ids=ids,
-                end=len(ids),
+                extend_end=len(ids),
+                extend_is_final=True,
             )
-            result.get_fill_ids = lambda: result.full_untruncated_fill_ids[: result.end]
+            result.get_fill_ids = lambda: result.full_untruncated_fill_ids[
+                : result.extend_end
+            ]
             return result
 
         first = request(list(range(4)))
         second = request(list(range(100, 112)))
-        second.end = 4
+        second.extend_end = 4
+        second.extend_is_final = False
         controller = self.make_controller(
             Native(),
             torch.empty(64, 1, dtype=torch.int64),
@@ -555,7 +561,8 @@ class AscendPrefixReplayTests(unittest.TestCase):
         self.assertEqual(list(controller.states), [0])
         self.assertEqual([call["reqs"] for call in calls], [[0]])
 
-        second.end = 12
+        second.extend_end = 12
+        second.extend_is_final = True
         controller.final_buffer = torch.arange(1008, 1016).reshape(-1, 1)
         batch = SimpleNamespace(
             extend_lens=[8],
@@ -618,7 +625,7 @@ class GraphRecipeValidationTests(unittest.TestCase):
             "max_running_requests": 2,
         }
 
-    def test_parity_switch_requires_draft_graph(self):
+    def test_online_parity_switch_is_rejected(self):
         from sglang.srt.runtime_context import get_context
         from sglang.srt.speculative.dmtp_runtime import validate_recipe
 
@@ -628,13 +635,42 @@ class GraphRecipeValidationTests(unittest.TestCase):
                 os.environ,
                 {
                     "SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK": "1",
-                    "SGLANG_DMTP_ASCEND_DRAFT_GRAPH": "0",
-                    "SGLANG_DMTP_ASCEND_TARGET_GRAPH": "0",
+                    "SGLANG_DMTP_ASCEND_DRAFT_GRAPH": "1",
+                    "SGLANG_DMTP_ASCEND_TARGET_GRAPH": "1",
                 },
             ),
-            self.assertRaisesRegex(ValueError, "parity requires"),
+            self.assertRaisesRegex(ValueError, "separate processes"),
         ):
             validate_recipe()
+
+    def test_graph_recipe_errors_name_the_actual_constraint(self):
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.dmtp_runtime import validate_recipe
+
+        cases = (
+            ("0", False, True, "eager mode requires decode and prefill graphs"),
+            ("1", False, False, "overlap scheduling.*disabled"),
+            ("1", True, True, "graph prototype requires decode graphs"),
+        )
+        for target_graph, graphs_disabled, overlap_disabled, message in cases:
+            fields = self.fields()
+            fields["disable_overlap_schedule"] = overlap_disabled
+            env = {
+                "SGLANG_DMTP_ASCEND_TARGET_GRAPH": target_graph,
+                "SGLANG_DMTP_ASCEND_DRAFT_GRAPH": "0",
+                "SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK": "0",
+            }
+            with (
+                self.subTest(message=message),
+                get_context().override_server_args(**fields),
+                patch(
+                    "sglang.srt.speculative.dmtp_runtime.cuda_graph_fully_disabled",
+                    return_value=graphs_disabled,
+                ),
+                patch.dict(os.environ, env),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                validate_recipe()
 
     def test_recipe_rejects_legacy_control_file(self):
         from sglang.srt.runtime_context import get_context

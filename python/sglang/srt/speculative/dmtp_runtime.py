@@ -87,11 +87,11 @@ def validate_recipe():
                 raise ValueError(f"{name} must be 0 or 1")
         if os.getenv("DMTP_GRAPH_MODE", "on") not in ("on", "off", "target", "draft"):
             raise ValueError("Unknown DMTP graph experiment mode")
-        if (
-            os.getenv("SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK", "0") == "1"
-            and os.getenv("SGLANG_DMTP_ASCEND_DRAFT_GRAPH", "0") != "1"
-        ):
-            raise ValueError("Ascend draft parity requires the draft graph switch")
+        if os.getenv("SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK", "0") != "0":
+            raise ValueError(
+                "Ascend online draft parity was removed because it repeats live "
+                "KV/state writes; compare fixed-eager and graph in separate processes"
+            )
         graph_prototype = any(
             os.getenv(name, "0") == "1"
             for name in (
@@ -99,14 +99,14 @@ def validate_recipe():
                 "SGLANG_DMTP_ASCEND_TARGET_GRAPH",
             )
         )
-        if (
-            not graph_prototype and not cuda_graph_fully_disabled()
-        ) or not cfg("disable_overlap_schedule"):
+        graphs_disabled = cuda_graph_fully_disabled()
+        if not graph_prototype and not graphs_disabled:
             raise ValueError(
-                "Ascend DMTP requires decode/prefill graphs and overlap scheduling "
-                "to be disabled"
+                "Ascend DMTP eager mode requires decode and prefill graphs to be disabled"
             )
-        if graph_prototype and cuda_graph_fully_disabled():
+        if not cfg("disable_overlap_schedule"):
+            raise ValueError("Ascend DMTP requires overlap scheduling to be disabled")
+        if graph_prototype and graphs_disabled:
             raise ValueError("Ascend DMTP graph prototype requires decode graphs")
         if graph_prototype and os.getenv("SGLANG_DFLASH_SEQUENTIAL_VERIFY", "0") == "1":
             raise ValueError("Ascend DMTP graph prototype requires default verify")
