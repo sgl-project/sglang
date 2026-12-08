@@ -44,7 +44,6 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_COMMON_ENVS = {
     "SGLANG_ENABLE_SPEC_V2": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     # dspark
-    "SGLANG_DSPARK_FAST_SAMPLING": "0",
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1800",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1800",
     "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
@@ -85,9 +84,8 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ARGS = [
     16,
     "--pp-size",
     2,
-    "--dp-size",
+    "--attn-dp-size",
     8,
-    "--enable-dp-attention",
     "--enable-dp-lm-head",
     "--load-balance-method",
     "total_tokens",
@@ -105,18 +103,24 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ARGS = [
     "--max-running-requests",
     64,
     "--mem-fraction-static",
-    0.82,
+    # 0.82 collapses the profiled KV pool to ~29k tokens (context 27.6k), so
+    # the 125k-token accuracy requests are rejected; keep the 0.84 pool.
+    0.84,
     "--quantization",
     "modelslim",
     "--max-prefill-tokens",
     70000,
+    # attn-dp divides this by 8 -> 4096 tokens per DP rank. The 8192-token
+    # chunk's MoE fp32 upcast needs ~1.9 GiB and OOMs PP1 (only ~1.7 GiB free
+    # at 0.84); 4096 halves that buffer while keeping the KV pool unchanged.
     "--chunked-prefill-size",
-    65536,
+    32768,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
     "auto",
-    "--disable-cuda-graph",
+    "--disable-decode-cuda-graph",
+    "--disable-prefill-cuda-graph",
     "--enable-prefill-cp",
     "--cp-strategy",
     "interleave",
@@ -140,9 +144,8 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_DECODE_ARGS = [
     2,
     "--tp-size",
     32,
-    "--dp-size",
+    "--attn-dp-size",
     4,
-    "--enable-dp-attention",
     "--enable-dp-lm-head",
     "--load-balance-method",
     "round_robin",
@@ -220,19 +223,25 @@ class TestNPUDeepSeekV4ProW4A8PDSEPGPQAHigh(TestNpuAccuracyMultiNodePdSepTestCas
         self.run_accuracy()
 
     def test_npu_deepseek_v4_pro_0813_w4a8_1p1d_32p_l2_host_hit_rate(self):
-        """Run the 32k GSP bench; assert_metrics checks the host hit rate"""
-        # 3 groups x 32 prompts share a 28800-token system prompt (32k * 0.9)
-        # plus a 3200-token question, which exceeds L1 so evictions land in L2.
+        """Run the 18k GSP bench; assert_metrics checks the host hit rate"""
+        # 16 groups share a 16200-token system prompt (18k * 0.9) each, plus a
+        # 1800-token question. Every DP rank keeps its own radix cache, so the
+        # resident prefix set is ~16 * 16200 = 259k tokens, which exceeds the
+        # ~140k-token prefill L1 KV pool (max_total_num_tokens per rank) and
+        # makes LRU evict into L2; the evicted prefixes are read back from host.
+        # Keep input_len at 18k: 3 groups (48.6k tokens) all stay resident in
+        # L1, so the host hit rate stays at 0; longer prompts only add prefill
+        # pressure (21k/24k previously OOMed prefill PP1).
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),
             dataset_name="generated-shared-prefix",
-            input_len=32000,
+            input_len=18000,
             output_len=1024,
             max_concurrency=32,
-            gsp_num_groups=3,
-            gsp_prompts_per_group=32,
+            gsp_num_groups=16,
+            gsp_prompts_per_group=16,
             seed=100,
             warmup_requests=16,
             cache_report=True,

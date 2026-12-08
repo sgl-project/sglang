@@ -4,12 +4,14 @@
 //! Plain and PD forwarding, including load tracking and streaming metrics.
 
 use super::nonempty_header;
+use super::pd_metadata::PrefillMetadata;
 use super::preparation::{
     append_fields, generate_room_id, generate_room_id_for_rank, BootstrapFields, PreparedRequest,
 };
+use crate::config::DpRankPolicy;
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
-use crate::policies::dp_rank::select_dp_rank;
-use crate::proxy::grpc::{Additions, EngineRpc, GrpcResponse};
+use crate::policies::dp_rank::{expected_rank_tokens, select_dp_rank};
+use crate::proxy::grpc::{Additions, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
 use crate::proxy::Proxy;
 use crate::server::app_context::AppContext;
@@ -18,6 +20,7 @@ use crate::server::metrics::{
     classify_stream_end, outcome_from_status, MediaCounts, MetricsRegistry, RequestLogContext,
     RequestOutcome, StaleRequestOutcome, WorkerModeLabel,
 };
+use crate::state::kv_events::prefix_provider::RankDepths;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadGuard;
 use crate::workers::{DecodeSlot, DpRankGuard, LoadGuard, Worker};
 use axum::body::Body;
@@ -25,11 +28,13 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use axum::response::IntoResponse;
 use bytes::Bytes;
-use futures::StreamExt;
-use sglang_runtime_v1_types::DisaggregatedParams;
+use futures::{Stream, StreamExt};
+use sglang_api_types::api::v1::GenerateRequest;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -91,23 +96,23 @@ pub(super) async fn forward_request(
 
 /// [`forward_request`] for a gRPC client: the engines are called with `rpc`.
 /// The log context is `None` when the request failed before dispatch.
-pub(super) async fn forward_request_grpc<R: EngineRpc>(
-    rpc: R,
+pub(super) async fn forward_request_grpc(
+    rpc: GenerateRequest,
     ctx: &AppContext,
     request: &mut PreparedRequest,
     routing: &super::ModelRouting<'_>,
     headers: HeaderMap,
     request_started_at: Instant,
-) -> (
-    Result<GrpcResponse<R::Reply>, ApiError>,
-    Option<RequestLogContext>,
-) {
+) -> (Result<GrpcResponse, ApiError>, Option<RequestLogContext>) {
     let transport = Grpc(Arc::new(rpc));
     let mut excluded = Vec::new();
     let mut failed = None;
     let mut duration = None;
     for attempt in 0..ctx.config.proxy.max_attempts.get() {
         if attempt > 0 {
+            if !super::has_untried_worker(ctx, &request.model, &excluded) {
+                break;
+            }
             let deadline = ctx.router_inflight_load.stale_request_timeout();
             let Some(remaining) = deadline.checked_sub(request_started_at.elapsed()) else {
                 break;
@@ -175,6 +180,7 @@ async fn dispatch<T: Transport>(
         decode,
         track_dispatch_timestamps,
     } = workers;
+    let decode = decode.filter(|_| !prefill_answers_alone(ctx, request, &prefill));
     let decode_url_header = decode
         .as_ref()
         .and_then(|worker| parse_decode_url_header(&worker.url));
@@ -229,16 +235,13 @@ async fn dispatch<T: Transport>(
     let engine_rid = request.engine_rid();
     let additions = Additions {
         rid: engine_rid.clone(),
-        bootstrap: pd.as_ref().map(|(_, bootstrap)| DisaggregatedParams {
-            bootstrap_host: bootstrap.host.clone(),
-            bootstrap_port: bootstrap.port.map_or(0, i32::from),
-            bootstrap_room: bootstrap.room as i64,
-        }),
+        bootstrap: pd.as_ref().map(|(_, bootstrap)| bootstrap.clone()),
         sampling_defaults: request.sampling_defaults(),
         routed_dp_rank: None,
+        disagg_prefill_dp_rank: None,
     };
     let body = request.outgoing_body(
-        ctx,
+        &ctx.metrics,
         pd.as_ref().map(|(_, bootstrap)| bootstrap),
         engine_rid.as_deref(),
     )?;
@@ -253,7 +256,7 @@ async fn dispatch<T: Transport>(
     let prefill_load_guards = (
         worker_load_guard,
         active_request_guard,
-        prefill_rank.map(|rank| prefill.dp_rank_guard(rank)),
+        prefill_rank.map(|rank| rank_guard(&prefill, rank, ctx.config.model.dp_rank_policy)),
     );
 
     // In PD mode, prefill runs independently and decode supplies the client response.
@@ -263,27 +266,22 @@ async fn dispatch<T: Transport>(
     let mut unanswered = ReleaseOnDrop(decode_slot.clone());
     let (response_worker, response_leg, response_load_guards, prefill_task) =
         if let Some((decode, bootstrap)) = pd {
-            let task = spawn_prefill_request(
+            let task = PrefillTask(Some(spawn_prefill_request(
                 transport.clone(),
                 ctx,
                 &metrics,
                 Arc::clone(&prefill),
                 path,
                 prefill_leg,
+                engine_rid.clone(),
                 prefill_load_guards,
                 bootstrap.room,
                 stream_abort.clone(),
                 decode_slot.clone(),
-            );
+            )));
             // Counted from arrival, so decode selection sees requests waiting here.
             let decode_load = decode.load_guard();
             if let Some(slot) = &decode_slot {
-                let mut abort = ctx.proxy.abort_on_drop(
-                    &prefill.url,
-                    prefill.protocol(),
-                    &headers,
-                    engine_rid.as_deref(),
-                );
                 admit_decode(
                     ctx,
                     request,
@@ -294,10 +292,13 @@ async fn dispatch<T: Transport>(
                     &stream_abort,
                 )
                 .await?;
-                abort.disarm();
             }
+            let decode_policy = ctx.config.model.decode_dp_rank_policy();
             let decode_rank = dp_aware
-                .then(|| select_dp_rank(&decode, None, &[], ctx.config.model.dp_rank_policy))
+                .then(|| {
+                    let rank_tokens = rank_tokens(ctx, &decode, decode_policy);
+                    select_dp_rank(&decode, None, &[], None, &rank_tokens, decode_policy)
+                })
                 .flatten();
             let decode_load_guards = (
                 decode_load,
@@ -308,7 +309,7 @@ async fn dispatch<T: Transport>(
                     1,
                     request_started_at.elapsed(),
                 ),
-                decode_rank.map(|rank| decode.dp_rank_guard(rank)),
+                decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy)),
             );
             let decode_leg = Leg::new(
                 dp_aware,
@@ -343,11 +344,14 @@ async fn dispatch<T: Transport>(
         stream_abort,
         decode_slot,
     );
-    // A logprob merge needs prefill's body, so it waits for prefill too.
-    let wait_for_prefill = ctx.config.proxy.stream_after_prefill || request.merges_input_logprobs;
+    // Native metadata computed by prefill must arrive before returning decode's response.
+    let wait_for_prefill =
+        ctx.config.proxy.stream_after_prefill || request.prefill_metadata.requested();
     let dispatch = async {
         match prefill_task {
-            Some((task, prefill)) => forward_pd(task, prefill, response, wait_for_prefill).await,
+            Some((task, prefill)) => {
+                forward_pd::<T>(task, prefill, response, wait_for_prefill, metrics.streaming).await
+            }
             None => (response.await, None, None),
         }
     };
@@ -387,6 +391,17 @@ async fn dispatch<T: Transport>(
         decode_url_header,
         retry_excluding,
     })
+}
+
+/// Whether `prefill` answers this request with no decode: the operator opted
+/// in, the engine reports it can, and the request wants at most one token. A
+/// request with no bootstrap fields is then plain to prefill, which samples
+/// its one token, finishes it and caches the prompt.
+fn prefill_answers_alone(ctx: &AppContext, request: &PreparedRequest, prefill: &Worker) -> bool {
+    ctx.config.proxy.one_token_on_prefill_only
+        && prefill.mode() == WorkerMode::Prefill
+        && prefill.prefill_answers_alone()
+        && request.wants_at_most_one_token()
 }
 
 async fn admit_decode(
@@ -467,6 +482,15 @@ trait Transport: Clone + Send + Sync + 'static {
         decode_slot: Option<DecodeSlot>,
     ) -> impl Future<Output = Result<Self::Response, ApiError>> + Send;
 
+    /// Attach prefill's task to decode's 2xx `response`: detached once the
+    /// response proves decode consumed the KV transfer, dropped (aborting
+    /// prefill) if the response ends before that.
+    fn hold_prefill(
+        response: Self::Response,
+        task: PrefillTask<Self::Response>,
+        streaming: bool,
+    ) -> Self::Response;
+
     /// Run a PD prefill to completion and judge it.
     fn prefill(
         self,
@@ -474,6 +498,7 @@ trait Transport: Clone + Send + Sync + 'static {
         worker: Arc<Worker>,
         path: &'static str,
         leg: Leg,
+        engine_rid: Option<&str>,
     ) -> impl Future<Output = PrefillOutcome<Self::Response>> + Send;
 }
 
@@ -497,6 +522,7 @@ impl Leg {
         let routed_dp_rank = dp_aware.then_some(rank);
         let additions = Additions {
             routed_dp_rank,
+            disagg_prefill_dp_rank: prefill_rank,
             ..additions.clone()
         };
         Self {
@@ -520,8 +546,10 @@ impl Transport for Http {
     ) -> Self::Response {
         if request.responder.is_some() {
             super::openai::respond(&mut request.responder, response, streaming).await
-        } else if let Some(prefill_body) = prefill_body.filter(|_| request.merges_input_logprobs) {
-            merge_input_logprobs(&prefill_body, response).await
+        } else if let Some(prefill_body) =
+            prefill_body.filter(|_| request.prefill_metadata.requested())
+        {
+            merge_prefill_metadata(request.prefill_metadata, &prefill_body, response).await
         } else {
             response
         }
@@ -561,12 +589,32 @@ impl Transport for Http {
         .await
     }
 
+    fn hold_prefill(
+        response: Response<Body>,
+        mut task: PrefillTask<Self::Response>,
+        streaming: bool,
+    ) -> Response<Body> {
+        // A buffered body is decode's whole answer, which needed the KV transfer.
+        if !streaming {
+            task.detach();
+            return response;
+        }
+        response.map(|body| {
+            Body::from_stream(HoldPrefill {
+                body: body.into_data_stream(),
+                task: Some(task),
+                scanner: ErrorEventScanner::default(),
+            })
+        })
+    }
+
     async fn prefill(
         self,
         proxy: Arc<Proxy>,
         worker: Arc<Worker>,
         path: &'static str,
         leg: Leg,
+        engine_rid: Option<&str>,
     ) -> PrefillOutcome {
         let result = proxy
             .forward_json_to(
@@ -576,52 +624,43 @@ impl Transport for Http {
                 path,
                 &leg.headers,
                 leg.body,
-                None,
+                engine_rid,
             )
             .await;
         prefill_outcome(result).await
     }
 }
 
-/// Decode's response with prefill's `meta_info.input_token_logprobs` before
-/// its own. A failure status, or a body without both lists, passes through;
-/// an unreadable decode body is a 502.
-async fn merge_input_logprobs(prefill_body: &[u8], response: Response<Body>) -> Response<Body> {
+/// Buffer the decode body once when the caller requested prefill metadata.
+async fn merge_prefill_metadata(
+    metadata: PrefillMetadata,
+    prefill_body: &[u8],
+    response: Response<Body>,
+) -> Response<Body> {
     if !response.status().is_success() {
         return response;
     }
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
     let Ok(decode_body) = axum::body::to_bytes(body, usize::MAX).await else {
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::BAD_GATEWAY;
         return response;
     };
-    let body =
-        prepend_prefill_logprobs(prefill_body, &decode_body).map_or(decode_body, Bytes::from);
+    let body = if let Some(merged) = metadata.merge(prefill_body, &decode_body) {
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        Bytes::from(merged)
+    } else {
+        decode_body
+    };
     Response::from_parts(parts, Body::from(body))
 }
 
-fn prepend_prefill_logprobs(prefill_body: &[u8], decode_body: &[u8]) -> Option<Vec<u8>> {
-    const LOGPROBS: &str = "/meta_info/input_token_logprobs";
-    let prefill: serde_json::Value = serde_json::from_slice(prefill_body).ok()?;
-    let mut decode: serde_json::Value = serde_json::from_slice(decode_body).ok()?;
-    let prefill_logprobs = prefill.pointer(LOGPROBS)?.as_array()?;
-    let decode_logprobs = decode.pointer_mut(LOGPROBS)?.as_array_mut()?;
-    decode_logprobs.splice(0..0, prefill_logprobs.iter().cloned());
-    serde_json::to_vec(&decode).ok()
-}
+/// Forwards the shared Generate request to the selected engines.
+#[derive(Clone)]
+struct Grpc(Arc<GenerateRequest>);
 
-/// Reaches engines through the native RPC the client called.
-struct Grpc<R>(Arc<R>);
-
-impl<R> Clone for Grpc<R> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-impl<R: EngineRpc> Transport for Grpc<R> {
-    type Response = GrpcResponse<R::Reply>;
+impl Transport for Grpc {
+    type Response = GrpcResponse;
     async fn respond(
         _request: &mut PreparedRequest,
         response: Self::Response,
@@ -664,9 +703,8 @@ impl<R: EngineRpc> Transport for Grpc<R> {
         ctx.proxy
             .forward_grpc(
                 worker,
-                &*self.0,
+                &self.0,
                 &leg.headers,
-                leg.body,
                 &leg.additions,
                 engine_rid,
                 metrics.streaming,
@@ -679,17 +717,28 @@ impl<R: EngineRpc> Transport for Grpc<R> {
             .await
     }
 
+    fn hold_prefill(
+        response: Self::Response,
+        mut task: PrefillTask<Self::Response>,
+        _streaming: bool,
+    ) -> Self::Response {
+        // `forward_grpc` returns on decode's first reply, which needed the KV transfer.
+        task.detach();
+        response
+    }
+
     async fn prefill(
         self,
         proxy: Arc<Proxy>,
         worker: Arc<Worker>,
         _path: &'static str,
         leg: Leg,
+        engine_rid: Option<&str>,
     ) -> PrefillOutcome<Self::Response> {
-        let (headers, body, additions) = (&leg.headers, leg.body, &leg.additions);
+        let (headers, additions) = (&leg.headers, &leg.additions);
         let result = proxy
             .forward_grpc(
-                &worker, &*self.0, headers, body, additions, None, false, None, None, None, None,
+                &worker, &self.0, headers, additions, engine_rid, false, None, None, None, None,
                 None,
             )
             .await;
@@ -744,13 +793,51 @@ fn prompt_dp_rank(
         .into_iter()
         .flatten()
         .find_map(|name| nonempty_header(headers, name));
-    let prefix_depths = match (key, &ctx.dp_rank_prefix_provider, &request.tokens) {
+    let placement = match (key, &ctx.dp_rank_prefix_provider, &request.tokens) {
         (None, Some(provider), Some(tokens)) => {
             provider.rank_depths(&tokens.ids, &request.cache_namespace, &worker.url)
         }
-        _ => Vec::new(),
+        _ => RankDepths::default(),
     };
-    select_dp_rank(worker, key, &prefix_depths, model.dp_rank_policy)
+    let rank_tokens = rank_tokens(ctx, worker, model.dp_rank_policy);
+    let rank = select_dp_rank(
+        worker,
+        key,
+        &placement.depths,
+        placement.preferred,
+        &rank_tokens,
+        model.dp_rank_policy,
+    );
+    if let (Some(rank), Some(provider), Some(tokens)) =
+        (rank, &ctx.dp_rank_prefix_provider, &request.tokens)
+    {
+        provider.record_rank(&tokens.ids, &request.cache_namespace, &worker.url, rank);
+    }
+    rank
+}
+
+/// KV tokens per rank of `worker` when `policy` is `least_tokens`: what each
+/// rank is expected to hold, from the engine's fresh readings and this
+/// router's dispatches since them.
+/// Empty under any other policy, and while any rank lacks a fresh reading,
+/// which makes the selector fall back to its in-flight count.
+fn rank_tokens(ctx: &AppContext, worker: &Worker, policy: DpRankPolicy) -> Vec<(u32, u64)> {
+    if policy != DpRankPolicy::LeastTokens || worker.dp_ranks() <= 1 {
+        return Vec::new();
+    }
+    ctx.engine_reported_load
+        .fresh_rank_loads(&worker.url, Instant::now())
+        .map_or_else(Vec::new, |loads| expected_rank_tokens(worker, &loads))
+}
+
+/// Holds the rank slot; stamped under `least_tokens` so later selections can
+/// count it against the engine's last reading.
+fn rank_guard(worker: &Worker, rank: u32, policy: DpRankPolicy) -> DpRankGuard {
+    if policy == DpRankPolicy::LeastTokens {
+        worker.dp_rank_timestamped_guard(rank)
+    } else {
+        worker.dp_rank_guard(rank)
+    }
 }
 
 /// Under `--dp-aware` the router owns the rank: the header pins it for chat, and
@@ -798,8 +885,84 @@ enum PrefillOutcome<R = Response<Body>> {
     Failed(Result<R, ApiError>),
 }
 
-/// Runs prefill to completion even if the client disconnects. A failure also
-/// aborts decode's stream until its first token, which proves KV transfer completed.
+/// Aborts the prefill task on drop unless detached once decode's response
+/// proves it consumed the KV transfer.
+struct PrefillTask<R>(Option<tokio::task::JoinHandle<PrefillOutcome<R>>>);
+
+impl<R> PrefillTask<R> {
+    fn handle_mut(&mut self) -> &mut tokio::task::JoinHandle<PrefillOutcome<R>> {
+        self.0.as_mut().expect("prefill task already detached")
+    }
+
+    fn detach(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl<R> Drop for PrefillTask<R> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Decode's streamed 2xx body holding prefill's task. A stream may carry only an
+/// error event, and native `/generate` sends its headers before bootstrap,
+/// so only a first non-error line proves the KV transfer was consumed;
+/// ending or dropping before one aborts prefill.
+struct HoldPrefill<S> {
+    body: S,
+    task: Option<PrefillTask<Response<Body>>>,
+    scanner: ErrorEventScanner,
+}
+
+impl<S: Stream<Item = Result<Bytes, axum::Error>> + Unpin> Stream for HoldPrefill<S> {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = std::task::ready!(self.body.poll_next_unpin(cx));
+        let this = &mut *self;
+        if let (Some(Ok(chunk)), true) = (&item, this.task.is_some()) {
+            if chunk.is_error_event(&mut this.scanner) {
+                // Decode gave up; its trailing `[DONE]` must not count as proof.
+                this.task = None;
+            } else if chunk.contains(&b'\n') {
+                // Only a complete line is judged; a partial one may still be an error.
+                if let Some(mut task) = this.task.take() {
+                    task.detach();
+                }
+            }
+        }
+        Poll::Ready(item)
+    }
+}
+
+/// Records `Cancelled` if a started prefill task is aborted before finishing.
+struct CancelMetricOnDrop(Option<(Arc<MetricsRegistry>, String, String)>);
+
+impl CancelMetricOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelMetricOnDrop {
+    fn drop(&mut self) {
+        if let Some((registry, worker_url, model)) = self.0.take() {
+            registry.record_worker_request(
+                &worker_url,
+                &model,
+                WorkerModeLabel::Prefill,
+                RequestOutcome::Cancelled,
+            );
+        }
+    }
+}
+
+/// Runs prefill alongside decode. Detached once decode returns 2xx so KV
+/// transfer drains; aborted on decode failure or expiry. A prefill failure
+/// also aborts decode's stream until its first token.
 #[allow(clippy::too_many_arguments)]
 fn spawn_prefill_request<T: Transport>(
     transport: T,
@@ -808,6 +971,7 @@ fn spawn_prefill_request<T: Transport>(
     prefill_worker: Arc<Worker>,
     path: &'static str,
     leg: Leg,
+    engine_rid: Option<String>,
     load_guards: LoadGuards,
     bootstrap_room: u64,
     stream_abort: CancellationToken,
@@ -817,8 +981,19 @@ fn spawn_prefill_request<T: Transport>(
     let (registry, model) = (Arc::clone(&metrics.registry), metrics.model.clone());
     tokio::spawn(async move {
         let _load_guards = load_guards;
+        let mut cancel_metric = CancelMetricOnDrop(Some((
+            Arc::clone(&registry),
+            prefill_worker.url.clone(),
+            model.clone(),
+        )));
         let prefill = transport
-            .prefill(proxy, Arc::clone(&prefill_worker), path, leg)
+            .prefill(
+                proxy,
+                Arc::clone(&prefill_worker),
+                path,
+                leg,
+                engine_rid.as_deref(),
+            )
             .await;
         if let Some(slot) = &slot {
             slot.release();
@@ -829,6 +1004,7 @@ fn spawn_prefill_request<T: Transport>(
         };
         let prefill_url = &prefill_worker.url;
         let outcome = failure.map_or(RequestOutcome::Success, dispatch_outcome::<T>);
+        cancel_metric.disarm();
         registry.record_worker_request(prefill_url, &model, WorkerModeLabel::Prefill, outcome);
         match failure {
             None => tracing::debug!(%prefill_url, bootstrap_room, "prefill side completed"),
@@ -897,16 +1073,17 @@ struct Blame {
     decode_dispatched: bool,
 }
 
-/// Returns decode's response as soon as decode answers, or with
-/// `wait_for_prefill` once prefill also completes, unless prefill fails
-/// first; then prefill's failure is returned along with the blamed prefill.
-/// Prefill's body comes along when prefill completed before the return.
-async fn forward_pd<R>(
-    mut task: tokio::task::JoinHandle<PrefillOutcome<R>>,
+/// Returns decode's response as soon as decode answers (or with
+/// `wait_for_prefill` once prefill also finishes on 2xx), unless prefill fails
+/// first. Non-2xx or transport failures from decode abort prefill immediately;
+/// a 2xx hands prefill's task to the response, see `Transport::hold_prefill`.
+async fn forward_pd<T: Transport>(
+    mut task: PrefillTask<T::Response>,
     prefill: Arc<Worker>,
-    decode: impl Future<Output = Result<R, ApiError>>,
+    decode: impl Future<Output = Result<T::Response, ApiError>>,
     wait_for_prefill: bool,
-) -> (Result<R, ApiError>, Option<Blame>, Option<Bytes>) {
+    streaming: bool,
+) -> (Result<T::Response, ApiError>, Option<Blame>, Option<Bytes>) {
     // Set on decode's first poll, which is where `forward_to_response_worker`
     // begins and the request reaches the worker. Read from the same task, so
     // `Relaxed` needs no ordering beyond what the select already gives.
@@ -926,17 +1103,25 @@ async fn forward_pd<R>(
     loop {
         tokio::select! {
             biased;
-            outcome = &mut task => return match outcome {
-                Ok(PrefillOutcome::Completed(body)) => match held {
-                    Some(response) => (response, None, body),
-                    None => (decode.await, None, body),
-                },
-                Ok(PrefillOutcome::Failed(failure)) => (failure, blame(prefill), None),
-                Err(_) => (Err(ApiError::PrefillFailed { status: None }), blame(prefill), None),
-            },
-            // Dropping the handle leaves prefill running.
+            outcome = task.handle_mut() => {
+                task.detach();
+                return match outcome {
+                    Ok(PrefillOutcome::Completed(body)) => match held {
+                        Some(response) => (response, None, body),
+                        None => (decode.await, None, body),
+                    },
+                    Ok(PrefillOutcome::Failed(failure)) => (failure, blame(prefill), None),
+                    Err(_) => (Err(ApiError::PrefillFailed { status: None }), blame(prefill), None),
+                };
+            }
             response = &mut decode, if held.is_none() => {
+                if !matches!(dispatch_outcome::<T>(&response), RequestOutcome::Success) {
+                    // Dropping `task` without detaching aborts prefill.
+                    return (response, None, None);
+                }
                 if !wait_for_prefill {
+                    let response =
+                        response.map(|response| T::hold_prefill(response, task, streaming));
                     return (response, None, None);
                 }
                 held = Some(response);
@@ -1152,11 +1337,54 @@ impl Drop for RequestDurationGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::WorkerSpec;
+    use crate::workers::worker::EngineProfile;
     use axum::http::StatusCode;
+
+    fn worker(mode: WorkerMode, prefill_answers_alone: bool) -> Worker {
+        let spec = WorkerSpec {
+            id: WorkerId("p".into()),
+            url: "http://p:30000".into(),
+            mode,
+            model_ids: vec![ModelId("m".into())],
+            ..Default::default()
+        };
+        let profile = EngineProfile {
+            prefill_answers_alone,
+            ..EngineProfile::from(crate::workers::WireProtocol::default())
+        };
+        Worker::with_cb_config(spec, None, profile)
+    }
+
+    /// Skipping decode needs the operator's flag and a prefill engine that
+    /// reports it can answer alone; an older engine keeps prefill and decode.
+    #[test]
+    fn prefill_answers_alone_needs_the_flag_and_the_engine() {
+        let mut ctx = AppContext::stub();
+        let mut request = PreparedRequest::test_generate(Some(1));
+        let capable = worker(WorkerMode::Prefill, true);
+        assert!(!prefill_answers_alone(&ctx, &request, &capable));
+
+        ctx.config.proxy.one_token_on_prefill_only = true;
+        assert!(prefill_answers_alone(&ctx, &request, &capable));
+        assert!(!prefill_answers_alone(
+            &ctx,
+            &request,
+            &worker(WorkerMode::Prefill, false)
+        ));
+        assert!(!prefill_answers_alone(
+            &ctx,
+            &request,
+            &worker(WorkerMode::Plain, true)
+        ));
+
+        request.output_tokens = Some(2);
+        assert!(!prefill_answers_alone(&ctx, &request, &capable));
+    }
 
     #[tokio::test]
     async fn stream_after_prefill_waits_for_prefill() {
-        let prefill = Arc::new(Worker::new(crate::discovery::WorkerSpec {
+        let prefill = Arc::new(Worker::new(WorkerSpec {
             mode: WorkerMode::Prefill,
             ..Default::default()
         }));
@@ -1169,8 +1397,14 @@ mod tests {
                 PrefillOutcome::Completed(Some(Bytes::from_static(b"p")))
             });
             let decode = async { Ok(Response::new(Body::empty())) };
-            let (response, blame, body) =
-                forward_pd(task, Arc::clone(&prefill), decode, wait).await;
+            let (response, blame, body) = forward_pd::<Http>(
+                PrefillTask(Some(task)),
+                Arc::clone(&prefill),
+                decode,
+                wait,
+                false,
+            )
+            .await;
             assert!(response.is_ok() && blame.is_none());
             assert_eq!(done.load(Ordering::SeqCst), wait);
             assert_eq!(body, wait.then(|| Bytes::from_static(b"p")));
