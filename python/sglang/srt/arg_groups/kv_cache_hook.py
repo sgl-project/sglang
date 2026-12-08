@@ -839,13 +839,18 @@ def handle_unified_memory_pool(server_args: Any) -> None:
     #
     # The FULL backend is the one exception, and not for a unified reason: its
     # metadata path (`_init_full_cg_prefill_metadata`) exists only on the
-    # fa3/fa4 family. Any other backend lands in the decode-shaped
+    # fa3/fa4 family and backends registered with `full_prefill_cuda_graph=True`.
+    # Any other backend lands in the decode-shaped
     # `_apply_cuda_graph_metadata`, which has no EXTEND branch at all. Inkling
     # declares FULL as a MODEL default, indistinguishable here from a flag the
     # user typed, so warn and fall back rather than refuse to boot.
     _cg_cfg = cfg.cuda_graph_config
     if _cg_cfg is not None and _cg_cfg.prefill.backend == Backend.FULL:
-        full_cg_backends = {"fa3", "fa4"}
+        from sglang.srt.layers.attention.attention_registry import (
+            FULL_PREFILL_CUDA_GRAPH_BACKENDS,
+        )
+
+        full_cg_backends = {"fa3", "fa4"} | FULL_PREFILL_CUDA_GRAPH_BACKENDS
         backends = set(attention_backends_of(resolved_view(server_args)))
         backends.discard(None)
         if not backends <= full_cg_backends:

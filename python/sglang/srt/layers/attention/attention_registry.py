@@ -44,22 +44,33 @@ ATTENTION_BACKENDS = {}
 # Registered backends that read the page-major KV layout's per-layer views by
 # their strides; `handle_page_major_kv_layout` admits them with its allow-list.
 PAGE_MAJOR_KV_LAYOUT_BACKENDS = set()
+# Registered backends that build full prefill CUDA graph metadata;
+# `handle_unified_memory_pool` keeps FULL prefill graphs for them.
+FULL_PREFILL_CUDA_GRAPH_BACKENDS = set()
 OOT_LINEAR_ATTENTION_BACKENDS = {}
 HYBRID_GDN_SM100_BACKENDS = {"triton", "trtllm_mha", "fa4", "flashinfer"}
 
 
-def register_attention_backend(name, *, page_major_kv_layout: bool = False):
+def register_attention_backend(
+    name, *, page_major_kv_layout: bool = False, full_prefill_cuda_graph: bool = False
+):
     """Register an attention backend factory under ``name``.
 
     ``page_major_kv_layout``: the backend's kernels read the per-layer K/V views
     of ``--enable-page-major-kv-layout`` (which ``--enable-unified-memory``
     implies) by their strides, so it may run on that layout.
+
+    ``full_prefill_cuda_graph``: the backend builds full prefill CUDA graph
+    metadata (``_init_full_cg_prefill_metadata``, as ``FlashAttentionBackend``
+    does), so ``--enable-unified-memory`` keeps FULL prefill graphs for it.
     """
 
     def decorator(fn):
         ATTENTION_BACKENDS[name] = fn
         if page_major_kv_layout:
             PAGE_MAJOR_KV_LAYOUT_BACKENDS.add(name)
+        if full_prefill_cuda_graph:
+            FULL_PREFILL_CUDA_GRAPH_BACKENDS.add(name)
         return fn
 
     return decorator
