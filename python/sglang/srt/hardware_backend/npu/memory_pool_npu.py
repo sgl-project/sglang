@@ -10,7 +10,10 @@ from sglang.srt.hardware_backend.npu.kv_capability import (
     PackedQuantKvCapability,
     resolve_npu_kv_capability,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import (
+    is_npu_arch35,
+    resolve_fake_quant_kv,
+)
 from sglang.srt.layers.dcp.layout import localize_dcp_indices
 from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_MXFP4,
@@ -47,6 +50,11 @@ if is_npu():
         scatter_pa_kv_cache,
     )
     from sgl_kernel_npu.operators.quant import dynamic_quant
+
+# Custom-dtype KV fake-quant experiment: also fake-quantize the 64-dim rope
+# component (False isolates the latent-only cost / mirrors the 950 FP8 design
+# where the rope stays bf16).
+FAKE_QUANT_ROPE = True
 
 
 def _mla_fia_nz_scatter_indices(
@@ -781,6 +789,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         use_fp4_indexer: bool = False,
         modelslim_cache_layout=None,
         kv_capability: Optional[PackedQuantKvCapability] = None,
+        fake_quant_kv_dtype: Optional[str] = None,
     ):
         if use_fp4_indexer:
             raise ValueError("FP4 indexer KV cache is not supported on NPU.")
@@ -945,6 +954,10 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         # 5 = block-32 MXFP4 + E8M0); None = quantized indexer disabled.
         self.indexer_quant_mode = None
         self.index_k_view_dtype = None
+        # --fake-quant-kv-dtype: QDQ function applied to the BF16 KV written
+        # below (None = fake quantization disabled).
+        self.fake_quant_kv_dtype = fake_quant_kv_dtype
+        self.fake_quant_fn = resolve_fake_quant_kv(fake_quant_kv_dtype)
 
         self.index_kpool = index_kpool
         self.index_kpool_compress = index_kpool_compress
@@ -1057,10 +1070,18 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 )
             self.index_k_buffer = None
             if self.index_head_dim is not None:
-                # The quantized-indexer cache only exists on top of the FP8
-                # DSA packed store; without it the DSA indexer runs the
-                # legacy bf16 npu_lightning_indexer path.
-                if self.dsa_kv_cache_store_fp8 and self.num_indexer_layers > 0:
+                # The quantized-indexer cache exists on top of the INT8 DSA
+                # packed store (mode 0) or of the FP8 DSA packed store (v2
+                # recipes); without either, the DSA indexer runs the legacy
+                # bf16 lightning-indexer path. The INT8 recipe is set first:
+                # the A2 INT8 record is also a c8 packed store, so the
+                # dsa_kv_cache_store_fp8 flag alone cannot distinguish it.
+                if self.indexer_kv_store_int8:
+                    # Per-token INT8 keys + FP16 scales, read by the v1
+                    # npu_quant_lightning_indexer.
+                    mode = QUANT_MODE_TOKEN_INT8
+                    self.indexer_quant_mode = mode
+                elif self.dsa_kv_cache_store_fp8 and self.num_indexer_layers > 0:
                     mode = (
                         indexer_quant_mode
                         if indexer_quant_mode is not None
@@ -1118,12 +1139,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                         create_npu_hadamard_128,
                     )
 
-                    if mode == QUANT_MODE_TOKEN_FP8:
-                        # Token-wise FP32 scale: k_descale
-                        # (block_num, block_size, k_n) for quant_mode 1.
+                    if mode in (QUANT_MODE_TOKEN_INT8, QUANT_MODE_TOKEN_FP8):
+                        # Token-wise scale, one per token-head: k_descale
+                        # (block_num, block_size, k_n, 1); FP16 for the INT8
+                        # recipe (mode 0), FP32 for quant_mode 1.
                         self.index_k_scale_buffer = torch.zeros(
                             (*self.index_k_buffer.shape[:-2], 1),
-                            dtype=self.index_k_store_dtype,
+                            dtype=self.index_k_scale_dtype,
                             device=self.device,
                         )
                     else:
@@ -1396,9 +1418,12 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
         buf = self.index_k_scale_buffer[self._get_indexer_slot(layer_id)]
-        if self.indexer_quant_mode == QUANT_MODE_TOKEN_FP8:
-            # Token-wise FP32 scale: k_descale (block_num, block_size, k_n)
-            # for quant_lightning_indexer (v2) quant_mode 1, PA_BBND.
+        if self.indexer_quant_mode in (
+            QUANT_MODE_TOKEN_INT8,
+            QUANT_MODE_TOKEN_FP8,
+        ):
+            # Token-wise scale, one per token-head: FP16 (mode 0) or FP32
+            # (quant_mode 1, v2), k_descale (block_num, block_size, k_n, 1).
             return buf
         # E8M0 view of the raw byte storage: (block_num, block_size, k_n, d/64, 2),
         # the k_descale layout quant_lightning_indexer (v2) expects with
@@ -1414,13 +1439,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             f"input scale has to be {scale.dtype=} but it is {self.index_k_scale_dtype=}"
         )
         # Scatter whole per-token scale rows so the scales keep the layout
-        # quant_lightning_indexer (v2) reads back: one FP32 per token-head
-        # (quant_mode 1) or (k_n, d/64, 2) E8M0 bytes (quant_mode 3/5).
+        # the reader expects: one FP16/FP32 per token-head (mode 0 /
+        # quant_mode 1) or (k_n, d/64, 2) E8M0 bytes (quant_mode 3/5).
         buf = self.index_k_scale_buffer[self._get_indexer_slot(layer_id)]
         tail = buf.shape[2:]
-        if self.indexer_quant_mode == QUANT_MODE_TOKEN_FP8:
-            assert scale.dtype == torch.float32, (
-                "index_k token-wise scale must be FP32, "
+        if self.indexer_quant_mode in (
+            QUANT_MODE_TOKEN_INT8,
+            QUANT_MODE_TOKEN_FP8,
+        ):
+            assert scale.dtype == self.index_k_scale_dtype, (
+                f"index_k token-wise scale must be {self.index_k_scale_dtype}, "
                 f"got dtype {scale.dtype}"
             )
             row = scale.reshape(-1, *tail)
@@ -1585,6 +1613,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if self.store_dtype != self.dtype:
             cache_k = cache_k.view(self.store_dtype)
             cache_v = cache_v.view(self.store_dtype)
+
+        if self.index_head_dim is not None and self.fake_quant_fn is not None:
+            cache_k = self.fake_quant_fn(cache_k)
+            if FAKE_QUANT_ROPE:
+                cache_v = self.fake_quant_fn(cache_v)
 
         if self.use_combined_kv_buffer:
             self._scatter_cache(

@@ -1,16 +1,20 @@
 """
-Unit tests for the quantized lightning-indexer path (quant_lightning_indexer
-v2, quant_modes 1/3/5):
-- dsa_npu_indexer activation quantization: token-wise FP8 + FP32 scales
-  (mode 1, npu_dynamic_quant), block-32 MXFP8 / MXFP4 (modes 3/5,
-  npu_dynamic_mx_quant + E8M0 (d/64, 2) descale layout normalization);
+Unit tests for the quantized lightning-indexer path (quant modes
+0/1/3/5):
+- dsa_npu_indexer activation quantization: per-token INT8 + FP16 scales
+  (mode 0, dynamic_quant; v1 npu_quant_lightning_indexer), token-wise FP8
+  + FP32 scales (mode 1, npu_dynamic_quant), block-32 MXFP8 / MXFP4
+  (modes 3/5, npu_dynamic_mx_quant + E8M0 (d/64, 2) descale layout
+  normalization);
 - the torch.ops.cann_ops_transformer.quant_lightning_indexer /
-  quant_lightning_indexer_metadata kernel contract per mode (TND query,
+  quant_lightning_indexer_metadata kernel contract per v2 mode (TND query,
   PA_BBND paged key, mode-specific descales, int32 seqlen tensors).
 
 All tests require an Ascend NPU and the CANN ops-transformer kernels; the
 MXFP4 (mode 5) tests additionally need torch.float4_e2m1fn_x2.
 """
+
+from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
@@ -21,6 +25,7 @@ from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_MXFP4,
     QUANT_MODE_MXFP8,
     QUANT_MODE_TOKEN_FP8,
+    QUANT_MODE_TOKEN_INT8,
 )
 from sglang.srt.utils import is_npu
 from sglang.test.ci.ci_register import register_npu_ci
@@ -113,7 +118,7 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
     def test_2d_shapes_and_dtypes(self):
         x = torch.randn(7, HEAD_DIM, dtype=torch.bfloat16, device="npu")
         quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn
+            x, self.hadamard, torch.float8_e4m3fn, torch.float32
         )
         self.assertEqual(quantized.shape, (7, HEAD_DIM))
         self.assertEqual(quantized.dtype, torch.float8_e4m3fn)
@@ -123,7 +128,7 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
     def test_3d_shapes(self):
         x = torch.randn(3, 4, HEAD_DIM, dtype=torch.bfloat16, device="npu")
         quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn
+            x, self.hadamard, torch.float8_e4m3fn, torch.float32
         )
         self.assertEqual(quantized.shape, (3, 4, HEAD_DIM))
         self.assertEqual(scale.shape, (3, 4, 2, 2))
@@ -132,7 +137,7 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
     def test_empty_input(self):
         x = torch.empty(0, HEAD_DIM, dtype=torch.bfloat16, device="npu")
         quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn
+            x, self.hadamard, torch.float8_e4m3fn, torch.float32
         )
         self.assertEqual(quantized.shape, (0, HEAD_DIM))
         self.assertEqual(quantized.dtype, torch.float8_e4m3fn)
@@ -150,7 +155,7 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
         torch.manual_seed(0)
         x = torch.randn(64, HEAD_DIM, dtype=torch.bfloat16, device="npu")
         quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn
+            x, self.hadamard, torch.float8_e4m3fn, torch.float32
         )
         rotated = x.cpu().float() @ self.hadamard.cpu().float()
         scales = scale.cpu().to(torch.float32)  # (64, 2, 2)
@@ -168,7 +173,11 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
         # shaped x.shape[:-1] + (1,).
         x = torch.randn(7, HEAD_DIM, dtype=torch.bfloat16, device="npu")
         quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn, QUANT_MODE_TOKEN_FP8
+            x,
+            self.hadamard,
+            torch.float8_e4m3fn,
+            torch.float32,
+            quant_mode=QUANT_MODE_TOKEN_FP8,
         )
         self.assertEqual(quantized.shape, (7, HEAD_DIM))
         self.assertEqual(quantized.dtype, torch.float8_e4m3fn)
@@ -178,7 +187,11 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
     def test_mode1_empty_input(self):
         x = torch.empty(0, HEAD_DIM, dtype=torch.bfloat16, device="npu")
         quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn, QUANT_MODE_TOKEN_FP8
+            x,
+            self.hadamard,
+            torch.float8_e4m3fn,
+            torch.float32,
+            quant_mode=QUANT_MODE_TOKEN_FP8,
         )
         self.assertEqual(quantized.shape, (0, HEAD_DIM))
         self.assertEqual(quantized.dtype, torch.float8_e4m3fn)
@@ -192,7 +205,11 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
         # cast is unsupported on the NPU, so the dequant math runs on CPU.
         x = torch.randn(64, HEAD_DIM, dtype=torch.bfloat16, device="npu")
         quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn, QUANT_MODE_TOKEN_FP8
+            x,
+            self.hadamard,
+            torch.float8_e4m3fn,
+            torch.float32,
+            quant_mode=QUANT_MODE_TOKEN_FP8,
         )
         rotated = x.cpu().float() @ self.hadamard.cpu().float()
         dequantized = (
@@ -200,13 +217,66 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
         )
         torch.testing.assert_close(dequantized, rotated, rtol=0.10, atol=0.05)
 
+    def test_mode0_shapes_and_dtypes(self):
+        # quant_mode 0: INT8 recipe (v1 npu_quant_lightning_indexer);
+        # per-token dynamic INT8 with FP16 scales, shaped x.shape[:-1].
+        x = torch.randn(7, HEAD_DIM, dtype=torch.bfloat16, device="npu")
+        quantized, scale = _quantize_npu_indexer_activation(
+            x,
+            self.hadamard,
+            torch.int8,
+            torch.float16,
+            quant_mode=QUANT_MODE_TOKEN_INT8,
+        )
+        self.assertEqual(quantized.shape, (7, HEAD_DIM))
+        self.assertEqual(quantized.dtype, torch.int8)
+        self.assertEqual(scale.shape, (7,))
+        self.assertEqual(scale.dtype, torch.float16)
+
+    def test_mode0_empty_input(self):
+        x = torch.empty(0, HEAD_DIM, dtype=torch.bfloat16, device="npu")
+        quantized, scale = _quantize_npu_indexer_activation(
+            x,
+            self.hadamard,
+            torch.int8,
+            torch.float16,
+            quant_mode=QUANT_MODE_TOKEN_INT8,
+        )
+        self.assertEqual(quantized.shape, (0, HEAD_DIM))
+        self.assertEqual(quantized.dtype, torch.int8)
+        self.assertEqual(scale.shape, (0,))
+        self.assertEqual(scale.dtype, torch.float16)
+
+    def test_mode0_dequant_consistency(self):
+        # Dequantizing with the per-token-head FP16 scale must reproduce the
+        # hadamard-rotated input within int8 precision. The int8/fp16 ->
+        # float32 casts are unsupported on the NPU, so the dequant math runs
+        # on CPU.
+        x = torch.randn(64, HEAD_DIM, dtype=torch.bfloat16, device="npu")
+        quantized, scale = _quantize_npu_indexer_activation(
+            x,
+            self.hadamard,
+            torch.int8,
+            torch.float16,
+            quant_mode=QUANT_MODE_TOKEN_INT8,
+        )
+        rotated = x.cpu().float() @ self.hadamard.cpu().float()
+        dequantized = quantized.cpu().to(torch.float32) * scale.cpu().to(
+            torch.float32
+        )
+        torch.testing.assert_close(dequantized, rotated, rtol=0.05, atol=0.02)
+
     @unittest.skipUnless(HAVE_FP4X2, "torch.float4_e2m1fn_x2 required")
     def test_mode5_shapes_and_dtypes(self):
         # quant_mode 5: block-32 MXFP4; 2 e2m1 values packed per byte,
         # shaped x.shape[:-1] + (d//2,), with the mode-3 E8M0 (2, 2) tail.
         x = torch.randn(7, HEAD_DIM, dtype=torch.bfloat16, device="npu")
         quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn, QUANT_MODE_MXFP4
+            x,
+            self.hadamard,
+            torch.float8_e4m3fn,
+            torch.float32,
+            quant_mode=QUANT_MODE_MXFP4,
         )
         self.assertEqual(quantized.shape, (7, HEAD_DIM // 2))
         self.assertEqual(quantized.dtype, torch.float4_e2m1fn_x2)
@@ -217,7 +287,11 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
     def test_mode5_empty_input(self):
         x = torch.empty(0, HEAD_DIM, dtype=torch.bfloat16, device="npu")
         quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn, QUANT_MODE_MXFP4
+            x,
+            self.hadamard,
+            torch.float8_e4m3fn,
+            torch.float32,
+            quant_mode=QUANT_MODE_MXFP4,
         )
         self.assertEqual(quantized.shape, (0, HEAD_DIM // 2))
         self.assertEqual(quantized.dtype, torch.float4_e2m1fn_x2)
@@ -241,7 +315,11 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
         )
         x = torch.randn(64, HEAD_DIM, dtype=torch.bfloat16, device="npu")
         quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn, QUANT_MODE_MXFP4
+            x,
+            self.hadamard,
+            torch.float8_e4m3fn,
+            torch.float32,
+            quant_mode=QUANT_MODE_MXFP4,
         )
         rotated = x.cpu().float() @ self.hadamard.cpu().float()
         scales = scale.cpu().to(torch.float32)  # (64, 2, 2)
@@ -282,7 +360,7 @@ class TestQuantLightningIndexerOpSmoke(unittest.TestCase):
             self.num_k_tokens, N_HEADS_K, HEAD_DIM, dtype=torch.bfloat16, device="npu"
         )
         k_fp8, k_scale = _quantize_npu_indexer_activation(
-            self.k_bf16, self.hadamard, torch.float8_e4m3fn
+            self.k_bf16, self.hadamard, torch.float8_e4m3fn, torch.float32
         )
         self.pool.set_index_k_buffer(0, self.loc, k_fp8)
         self.pool.set_index_k_scale_buffer(0, self.loc, k_scale)
@@ -295,7 +373,7 @@ class TestQuantLightningIndexerOpSmoke(unittest.TestCase):
             device="npu",
         )
         self.query, self.query_scale = _quantize_npu_indexer_activation(
-            self.q_bf16, self.hadamard, torch.float8_e4m3fn
+            self.q_bf16, self.hadamard, torch.float8_e4m3fn, torch.float32
         )
         self.weights = torch.randn(
             self.num_q_tokens, N_HEADS_Q, dtype=torch.float32, device="npu"
@@ -376,12 +454,20 @@ class TestQuantLightningIndexerOpSmoke(unittest.TestCase):
         # (q_t, q_n), matching the kernel contract).
         pool = _make_pool(indexer_quant_mode=quant_mode)
         k_q, k_scale = _quantize_npu_indexer_activation(
-            self.k_bf16, pool.indexer_hadamard_128, torch.float8_e4m3fn, quant_mode
+            self.k_bf16,
+            pool.indexer_hadamard_128,
+            torch.float8_e4m3fn,
+            torch.float32,
+            quant_mode=quant_mode,
         )
         pool.set_index_k_buffer(0, self.loc, k_q)
         pool.set_index_k_scale_buffer(0, self.loc, k_scale)
         query, query_scale = _quantize_npu_indexer_activation(
-            self.q_bf16, pool.indexer_hadamard_128, torch.float8_e4m3fn, quant_mode
+            self.q_bf16,
+            pool.indexer_hadamard_128,
+            torch.float8_e4m3fn,
+            torch.float32,
+            quant_mode=quant_mode,
         )
         if quant_mode == QUANT_MODE_TOKEN_FP8:
             query_scale = query_scale.squeeze(-1)
