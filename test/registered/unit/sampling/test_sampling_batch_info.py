@@ -20,6 +20,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     DisallowedTokensLogitsProcessor,
 )
 from sglang.srt.sampling.grammar_mask import build_grammar_mask
+from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.sampling.penalties import PenaltyRows
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
@@ -137,8 +138,11 @@ class TestSamplingPipelineOrder(CustomTestCase):
     def test_deferred_decode_gathers_before_global_logit_bias(self):
         """A bias on a peer token needs full logits before the pipeline applies it."""
         pipeline, output, batch = self._deferred_decode_case()
-        batch.sampling_info.logit_bias = torch.zeros(1, VOCAB_SIZE)
-        batch.sampling_info.logit_bias[0, VOCAB_SIZE - 2] = 100.0
+        batch.sampling_info.logit_bias = LogitBiasRows(
+            rows=torch.tensor([0]),
+            token_ids=torch.tensor([VOCAB_SIZE - 2]),
+            values=torch.tensor([100.0]),
+        )
         batch.sampling_info.facts = SamplingFacts(all_greedy=True, logit_bias=True)
         with patch("sglang.srt.layers.sampler.SYNC_TOKEN_IDS_ACROSS_TP", False):
             ids = pipeline.sample(output, batch, observer=None, graph_token_ids=None)
