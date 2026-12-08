@@ -1293,8 +1293,8 @@ class Envs:
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
     SGLANG_USE_AITER_FP8_PER_TOKEN = EnvBool(False)
-    # Static FP8 Q enables FP8-by-FP8 QK in multi-sequence unified extend/mixed;
-    # validate long-context accuracy. Muse and speculative modes retain Q policy.
+    # On eligible gfx1250 prefill shapes, FP8 Q switches Triton 2D to Gluon 2D;
+    # QK also becomes FP8-by-FP8. Validate long-context accuracy before enabling.
     SGLANG_ENABLE_AITER_FP8_PREFILL_Q = EnvBool(False)
     SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR = EnvInt(8192)
     # Smaller MegaMoEV2 capacity for decode steps; a step with an extend on any
