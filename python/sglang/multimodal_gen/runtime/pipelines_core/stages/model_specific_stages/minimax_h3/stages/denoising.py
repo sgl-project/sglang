@@ -858,6 +858,8 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             )
 
         sampling = batch.sampling_params
+        # Taken before condition noise aug, which may noise the reference rows.
+        pinned_audio_rows = _pinned_reference_audio_rows(ctx, sampling)
         imgvid_noise_aug, audio_noise_aug = minimax_h3_condition_noise_aug(sampling)
         _apply_condition_noise_aug(
             ctx,
@@ -1023,6 +1025,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     ),
                     rollout_ctx=rollout_ctx,
                     renoise_generator=renoise_generator,
+                    pinned_audio_rows=pinned_audio_rows,
                 )
                 if rollout_ctx is not None:
                     batch.rollout_trajectory_data = (
@@ -1639,6 +1642,19 @@ def _condition_audio_lengths(ctx: _FullLoopContext) -> list[int]:
             if ref_audio_t > 0:
                 condition_audio_t.append(ref_audio_t)
     return condition_audio_t
+
+
+def _pinned_reference_audio_rows(
+    ctx: _FullLoopContext, sampling: Any
+) -> torch.Tensor | None:
+    """Clean rows of the first reference audio when ``pin_reference_audio`` is set."""
+
+    if not getattr(sampling, "pin_reference_audio", False):
+        return None
+    audio_lengths = _condition_audio_lengths(ctx)
+    if ctx.audio_ref_rows is None or not audio_lengths:
+        raise ValueError("pin_reference_audio requires an audio reference")
+    return ctx.audio_ref_rows[: 2 * audio_lengths[0]].clone()
 
 
 def _apply_condition_noise_aug(
