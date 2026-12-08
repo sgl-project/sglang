@@ -163,11 +163,38 @@ def _start_checkpoint_warmup(model_path: str) -> bool:
     # the disk is still being read exits without waiting for the remaining shards.
     cancel = threading.Event()
     atexit.register(cancel.set)
-    for i in range(min(_NUM_READERS, len(shards))):
+    threading.Thread(
+        target=_start_readers,
+        args=(pending, cancel, min(_NUM_READERS, len(shards))),
+        name="checkpoint-warmup-start",
+        daemon=True,
+    ).start()
+    return True
+
+
+def _gpu_shares_host_memory() -> bool:
+    """True on integrated GPUs (GB10 / DGX Spark), or when it cannot be told."""
+    from sglang.srt.runtime_context import get_platform
+
+    try:
+        return bool(get_platform().is_integrated_gpu)
+    except Exception as error:  # noqa: BLE001 -- unknown means stay out of the way
+        logger.debug("Checkpoint warmup skipped, GPU type unknown: %s", error)
+        return True
+
+
+def _start_readers(
+    shards: queue.SimpleQueue, cancel: threading.Event, num_readers: int
+) -> None:
+    # The GPU query starts CUDA, so it runs here rather than on the launcher's
+    # main thread. On an integrated GPU the page cache and the GPU's allocations
+    # share one pool of RAM; how the two interact there is unmeasured, so skip.
+    if _gpu_shares_host_memory():
+        return
+    for i in range(num_readers):
         threading.Thread(
             target=_reader,
-            args=(pending, cancel),
+            args=(shards, cancel),
             name=f"checkpoint-warmup-{i}",
             daemon=True,
         ).start()
-    return True

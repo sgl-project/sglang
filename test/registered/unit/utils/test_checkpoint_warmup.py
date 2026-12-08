@@ -17,6 +17,21 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(1.0, "base-a-test-cpu")
 
 _LOCAL_MOUNTS = [("/", "ext4")]
+_REAL_GPU_SHARES_HOST_MEMORY = cw._gpu_shares_host_memory
+
+
+def _join_starter(before):
+    for t in set(threading.enumerate()) - before:
+        if t.name == "checkpoint-warmup-start":
+            t.join(5)
+
+
+def _readers(before):
+    return [
+        t
+        for t in set(threading.enumerate()) - before
+        if t.name.startswith("checkpoint-warmup-") and t.name[-1].isdigit()
+    ]
 
 
 def _server_args(model_path, **overrides):
@@ -47,6 +62,7 @@ class TestCheckpointWarmup(CustomTestCase):
                 "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes",
                 lambda: 1 << 40,
             ),
+            mock.patch.object(cw, "_gpu_shares_host_memory", lambda: False),
         ]
         for p in patches:
             p.start()
@@ -151,15 +167,34 @@ class TestCheckpointWarmup(CustomTestCase):
         self.assertEqual(len(reads), 1)
         self.assertLess(time.monotonic() - start, 5)
 
+    def test_integrated_gpu_starts_no_readers(self):
+        """On a GPU that shares host memory, or one that cannot be identified, nothing is read."""
+        integrated = mock.Mock(return_value=SimpleNamespace(is_integrated_gpu=True))
+        unknown = mock.Mock(side_effect=RuntimeError("no GPU"))
+        for get_platform in (integrated, unknown):
+            with (
+                mock.patch.object(
+                    cw, "_gpu_shares_host_memory", _REAL_GPU_SHARES_HOST_MEMORY
+                ),
+                mock.patch("sglang.srt.runtime_context.get_platform", get_platform),
+            ):
+                before = set(threading.enumerate())
+                self.assertTrue(self._start())
+                _join_starter(before)
+                self.assertEqual(_readers(before), [])
+
     def test_readers_are_daemon_threads(self):
-        before = set(threading.enumerate())
-        self.assertTrue(self._start())
-        started = [
-            t
-            for t in threading.enumerate()
-            if t not in before and t.name.startswith("checkpoint-warmup")
-        ]
-        self.assertTrue(all(t.daemon for t in started))
+        """Readers must not hold up interpreter exit after a failed start."""
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        with mock.patch.object(cw, "_read_through", lambda path, cancel: gate.wait(5)):
+            before = set(threading.enumerate())
+            self.assertTrue(self._start())
+            _join_starter(before)
+            started = _readers(before)
+            self.assertTrue(started)
+            self.assertTrue(all(t.daemon for t in started))
+            gate.set()
 
 
 if __name__ == "__main__":
