@@ -608,5 +608,6 @@ POSITIONAL_FIELD_ORDER = (
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
+    "enable_dp_phase_lockstep",
 )
 # fmt: on
