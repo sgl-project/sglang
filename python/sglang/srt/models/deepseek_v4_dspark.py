@@ -17,7 +17,10 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
     can_use_fused_wo_a,
     fused_rope_wo_a_bf16,
 )
-from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
+from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
+    CommitKvProj,
+    low_latency_mxfp8_linear,
+)
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
@@ -914,20 +917,60 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.store_commit_kv(kvs=kvs, swa_loc=swa_loc, positions=positions, pool=pool)
 
     def project_commit_kv(
-        self, *, main_hidden: torch.Tensor, pool: DeepSeekV4TokenToKVPool
+        self,
+        *,
+        main_hidden: torch.Tensor,
+        pool: DeepSeekV4TokenToKVPool,
+        out: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         """The context rows' per-stage KV, before norm / rope / store; reads no KV
         location, so it can run before the accept decides what is committed."""
-        main_x = self.project_target_hidden(main_hidden)
+        stage0 = self.stages[0]
+        proj = stage0.main_proj
+        proj_scale = proj._parameters.get("weight_scale_inv_swizzled")
+        projected = low_latency_mxfp8_linear(main_hidden, proj.weight, proj_scale)
+        wkv_linears = [stage.self_attn.wkv for stage in self.stages]
+        main_x_mxfp8 = None
+        if projected is None:
+            main_x = self.project_target_hidden(main_hidden)
+        else:
+            from sglang.kernels.ops.layernorm.norm import (
+                can_use_rmsnorm_mxfp8_jit,
+                rmsnorm_mxfp8_jit,
+            )
+            from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
+                can_fuse_commit_kv_norm_mxfp8,
+            )
+
+            norm = stage0.main_norm
+            if (
+                isinstance(norm, RMSNorm)
+                and norm.weight.data.dtype == torch.bfloat16
+                and can_use_rmsnorm_mxfp8_jit(projected.shape[1], projected.dtype)
+                and can_fuse_commit_kv_norm_mxfp8(
+                    projected=projected, wkv_linears=wkv_linears
+                )
+            ):
+                main_x_mxfp8 = rmsnorm_mxfp8_jit(
+                    projected,
+                    norm.weight.data,
+                    norm.variance_epsilon,
+                    cast_x_before_out_mul=norm.cast_x_before_out_mul,
+                )
+                main_x = projected
+            else:
+                main_x = norm(projected)
         return CommitKvProj.execute(
             main_x=main_x,
-            wkv_linears=[stage.self_attn.wkv for stage in self.stages],
+            wkv_linears=wkv_linears,
             # The FlashMLA writer reads an explicit KV row stride, so views are fine.
             allow_strided_output=(
                 get_platform().is_blackwell
                 and not is_unified_kv_triton()
                 and not pool.uniform_fp8
             ),
+            out=out,
+            main_x_mxfp8=main_x_mxfp8,
         )
 
     def store_commit_kv(

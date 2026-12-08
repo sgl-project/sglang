@@ -23,6 +23,7 @@ enum class RMSNormMode {
   FUSED_ADD,        // res = T(x + res); x = norm(res) * w
   QUANT,            // out8 = fp8(norm(x) * w / scale)
   FUSED_ADD_QUANT,  // both
+  MXFP8,            // out8 = mxfp8(T(norm(x) * w)), mxfp8_scale = 128x4 swizzled UE8M0
 };
 using enum RMSNormMode;
 
@@ -67,15 +68,26 @@ struct RMSNormTile {
 struct RMSNormParams {
   const void* __restrict__ input;
   const void* __restrict__ weight;
-  void* __restrict__ output;        // PLAIN / QUANT only; the fused modes rewrite `input`
-  void* __restrict__ residual;      // fused modes: residual in, x + residual out
-  const float* __restrict__ scale;  // quant modes: per-tensor fp8 scale, device scalar
+  void* __restrict__ output;          // PLAIN / QUANT / MXFP8 only; fused modes rewrite `input`
+  void* __restrict__ residual;        // fused modes: residual in, x + residual out
+  const float* __restrict__ scale;    // quant modes: per-tensor fp8 scale, device scalar
+  uint8_t* __restrict__ mxfp8_scale;  // MXFP8 mode: 128x4-swizzled UE8M0 scale bytes
   int64_t input_stride;
   int64_t output_stride;
   int64_t residual_stride;
   uint32_t num_tokens;
   float eps;
 };
+
+SGL_DEVICE void mxfp8_ue8m0_scale(float const amax, uint32_t& sf, float& inv) {
+  uint32_t const bits = __float_as_uint(amax * (1.0f / 448.0f));
+  uint32_t const exponent = bits >> 23;
+  uint32_t const mantissa = bits & 0x7FFFFFu;
+  bool const bump = mantissa != 0u && !(exponent == 0u && mantissa <= 0x400000u);
+  uint32_t const bumped = exponent + static_cast<uint32_t>(bump);
+  sf = bits == 0u ? 0u : (bumped < 254u ? bumped : 254u);
+  inv = bits == 0u ? 0.0f : __uint_as_float((254u - sf) << 23);
+}
 
 // One row tile per CTA. The row stays in registers between its two uses, the weight slice is loaded
 // before `griddepcontrol.wait`, and rows spanning several warps reduce through shared memory with one
@@ -93,6 +105,7 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   constexpr uint32_t kWarpsPerRow = Tile::kWarpsPerRow;
   constexpr bool kFusedAdd = (kMode == RMSNormMode::FUSED_ADD || kMode == RMSNormMode::FUSED_ADD_QUANT);
   constexpr bool kQuant = (kMode == RMSNormMode::QUANT || kMode == RMSNormMode::FUSED_ADD_QUANT);
+  constexpr bool kMxfp8 = (kMode == RMSNormMode::MXFP8);
   constexpr float kInvDim = 1.0f / static_cast<float>(Tile::kDim);
   // `fma.rn.f32.bf16` is a Blackwell instruction; elsewhere it is a convert pair plus an FMA
   constexpr bool kMixedFMA = std::is_same_v<T, bf16_t> && SGL_ARCH_BLACKWELL_OR_GREATER;
@@ -213,7 +226,60 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
     }
   };
 
-  if constexpr (kQuant) {
+  if constexpr (kMxfp8) {
+    static_assert(std::is_same_v<T, bf16_t>, "MXFP8 mode requires bf16");
+    static_assert(Tile::kDim % 128 == 0 && Tile::kAligned, "MXFP8 mode requires aligned dim % 128 == 0");
+    constexpr uint32_t kThreadsPerMxBlock = 32u / Tile::kVecElems;
+    static_assert(kThreadsPerRow % kThreadsPerMxBlock == 0 && kThreadsPerMxBlock <= kWarpThreads);
+    constexpr uint32_t kGroups = static_cast<uint32_t>(Tile::kDim) / 32u;
+    constexpr uint32_t kColBlocks = (kGroups + 3u) / 4u;
+    using out_vec_t = AlignedVector<fp8x2_e4m3_t, kPacks>;
+    auto const output_ptr = assume_global(pointer::offset<fp8_e4m3_t>(params.output, row * params.output_stride));
+#pragma unroll
+    for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+      fp32x2_t f[kPacks];
+      float local_amax = 0.0f;
+#pragma unroll
+      for (uint32_t j = 0; j < kPacks; ++j) {
+        T2 const y_bf16 = cast<T2>(scaled(i, j));
+        f[j] = cast<fp32x2_t>(y_bf16);
+        local_amax = fmaxf(local_amax, fmaxf(fabsf(f[j].x), fabsf(f[j].y)));
+      }
+      float const amax = warp::reduce_max<kThreadsPerMxBlock>(local_amax);
+      uint32_t sf = 0u;
+      float inv = 0.0f;
+      mxfp8_ue8m0_scale(amax, sf, inv);
+      out_vec_t out_fp8;
+#pragma unroll
+      for (uint32_t j = 0; j < kPacks; ++j) {
+        out_fp8[j] = cast<fp8x2_e4m3_t>(fp32x2_t{f[j].x * inv, f[j].y * inv});
+      }
+      if (valid) {
+        uint32_t const vec_idx = i * kThreadsPerRow + tid;
+        out_fp8.store(output_ptr, vec_idx);
+        if ((tid % kThreadsPerMxBlock) == 0u) {
+          uint32_t const g = vec_idx / kThreadsPerMxBlock;
+          uint32_t const row_tile = row >> 7;
+          uint32_t const off =
+              row_tile * kColBlocks * 512u + (g >> 2) * 512u + ((row % 32u) * 4u + ((row >> 5) & 3u)) * 4u + (g & 3u);
+          params.mxfp8_scale[off] = static_cast<uint8_t>(sf);
+        }
+      }
+    }
+    if ((params.num_tokens & 127u) != 0u) {
+      uint32_t const last_row_tile = (params.num_tokens - 1u) >> 7;
+      uint32_t const last_tile_base = last_row_tile * kColBlocks * 512u;
+      for (uint32_t cb = blockIdx.x; cb < kColBlocks; cb += gridDim.x) {
+        auto* const tile_words = reinterpret_cast<uint32_t*>(params.mxfp8_scale + last_tile_base + cb * 512u);
+        for (uint32_t w = threadIdx.x; w < 128u; w += Tile::kNumThreads) {
+          uint32_t const pad_r = last_row_tile * 128u + (w & 3u) * 32u + (w >> 2);
+          if (pad_r >= params.num_tokens) {
+            tile_words[w] = 0u;
+          }
+        }
+      }
+    }
+  } else if constexpr (kQuant) {
     using out_vec_t = AlignedVector<fp8x2_e4m3_t, kPacks>;
     const auto output_ptr = assume_global(pointer::offset<fp8_e4m3_t>(params.output, row * params.output_stride));
 #pragma unroll
@@ -262,8 +328,9 @@ template <
 struct RMSNormKernel {
   static constexpr bool kFusedAdd = (kMode == RMSNormMode::FUSED_ADD || kMode == RMSNormMode::FUSED_ADD_QUANT);
   static constexpr bool kQuant = (kMode == RMSNormMode::QUANT || kMode == RMSNormMode::FUSED_ADD_QUANT);
+  static constexpr bool kMxfp8 = (kMode == RMSNormMode::MXFP8);
 #ifdef USE_ROCM
-  static_assert(!kQuant, "fp8 quant modes are CUDA-only");
+  static_assert(!kQuant && !kMxfp8, "fp8 quant modes are CUDA-only");
 #endif
   static_assert(kVecBytes <= device::kMaxVecBytes, "vector width exceeds this arch");
   using Tile = RMSNormTile<T, kDim, kVecBytes, kThreadsPerRow, kRowsPerCTA>;
@@ -300,7 +367,30 @@ struct RMSNormKernel {
     params.weight = weight.data_ptr();
     params.input_stride = input.stride(0);
     params.eps = eps;
-    if constexpr (kQuant) {
+    if constexpr (kMxfp8) {
+      CHECK_HOST(output.has_value() && scale.has_value()) << "MXFP8 mode needs `output` and `scale`";
+      TensorMatcher({N, D})  // fp8 output
+          .with_strides({-1, 1})
+          .with_dtype<fp8_e4m3_t>()
+          .with_device(device_sym)
+          .ensure_alignment(kVecBytes / 2)
+          .verify(output.value());
+      auto const& scale_value = scale.value();
+      int64_t const num_tokens_i64 = N.unwrap();
+      int64_t const expected_scale_bytes =
+          div_ceil(num_tokens_i64, int64_t{128}) * int64_t{128} * div_ceil(D / int64_t{32}, int64_t{4}) * int64_t{4};
+      CHECK_HOST(
+          is_type<uint8_t>(scale_value.dtype()) && scale_value.is_contiguous() &&
+          scale_value.numel() == expected_scale_bytes)
+          << "`scale` must be a contiguous uint8 buffer of " << expected_scale_bytes << " bytes";
+      CHECK_HOST(
+          scale_value.device().device_type == input.device().device_type &&
+          scale_value.device().device_id == input.device().device_id)
+          << "`scale` must be on the same device as `input`";
+      params.output = output.value().data_ptr();
+      params.output_stride = output.value().stride(0);
+      params.mxfp8_scale = static_cast<uint8_t*>(scale_value.data_ptr());
+    } else if constexpr (kQuant) {
       CHECK_HOST(output.has_value() && scale.has_value()) << "quant modes need `output` and `scale`";
       TensorMatcher({N, D})  // fp8 output
           .with_strides({-1, 1})

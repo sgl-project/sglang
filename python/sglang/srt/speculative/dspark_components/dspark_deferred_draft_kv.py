@@ -14,6 +14,7 @@ disarms the staging (commit lengths 0), so a staging is written once.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import List, Optional
 
@@ -28,6 +29,30 @@ logger = logging.getLogger(__name__)
 
 # Draft forwards between two counter lines.
 _LOG_EVERY = 4096
+
+
+def _joint_columns(kvs: List[torch.Tensor]) -> Optional[torch.Tensor]:
+    """``kvs`` as one [rows, sum of widths] view when they are adjacent column slices
+    of one row-major tensor (the stacked projection's strided outputs), else None."""
+    first = kvs[0]
+    if len(kvs) < 2 or first.dim() != 2 or first.stride(1) != 1:
+        return None
+    width = sum(kv.shape[1] for kv in kvs)
+    if first.stride(0) != width:
+        return None
+    offset = first.storage_offset()
+    for kv in kvs:
+        if (
+            kv.dim() != 2
+            or kv.dtype != first.dtype
+            or kv.shape[0] != first.shape[0]
+            or kv.stride() != first.stride()
+            or kv.untyped_storage().data_ptr() != first.untyped_storage().data_ptr()
+            or kv.storage_offset() != offset
+        ):
+            return None
+        offset += kv.shape[1]
+    return first.as_strided((first.shape[0], width), (width, 1))
 
 
 class DeferredDraftKVStore:
@@ -45,6 +70,10 @@ class DeferredDraftKVStore:
         self._kv_injector = kv_injector
         # Per draft stage [max_rows, kv width], made at the first (warmup) projection.
         self.kvs: Optional[List[torch.Tensor]] = None
+        # Backing [max_rows, sum of widths] buffer when project_commit_kv returns
+        # column-adjacent views of one tensor; enables zero-copy ``out`` projection.
+        self._kvs_joint: Optional[torch.Tensor] = None
+        self._project_accepts_out: Optional[bool] = None
         rows = self._max_rows
         self.cache_loc = torch.zeros((rows,), dtype=torch.int64, device=device)
         self.positions = torch.zeros((rows,), dtype=torch.int64, device=device)
@@ -85,36 +114,81 @@ class DeferredDraftKVStore:
 
     # Verify side: the projection (forked at the logits processor) and the staging.
 
-    def logits_pre_hook(self, module, args, kwargs) -> None:
+    def _project_into_kvs(self, main_hidden: torch.Tensor) -> None:
+        """The projection of the DSpark hidden into ``kvs``, on the current stream."""
+        if self._project_accepts_out is None:
+            self._project_accepts_out = (
+                "out"
+                in inspect.signature(
+                    self._kv_injector.draft_model.project_commit_kv
+                ).parameters
+            )
+        n_rows = main_hidden.shape[0]
+        out_buf = (
+            self._kvs_joint[:n_rows]
+            if self._kvs_joint is not None and self._project_accepts_out
+            else None
+        )
+        with draft_model_scope():
+            if out_buf is not None:
+                kvs = self._kv_injector.draft_model.project_commit_kv(
+                    main_hidden=main_hidden, pool=self._pool(), out=out_buf
+                )
+            else:
+                kvs = self._kv_injector.draft_model.project_commit_kv(
+                    main_hidden=main_hidden, pool=self._pool()
+                )
+        joint = _joint_columns(kvs)
+        if self.kvs is None:
+            assert not _capturing(), "the commit KV buffers are made at a warmup"
+            if joint is not None:
+                self._kvs_joint = joint.new_zeros((self._max_rows, joint.shape[1]))
+                self.kvs = list(
+                    self._kvs_joint.split([kv.shape[1] for kv in kvs], dim=1)
+                )
+            else:
+                self._kvs_joint = None
+                self.kvs = [kv.new_zeros((self._max_rows, kv.shape[1])) for kv in kvs]
+        n = kvs[0].shape[0]
+        if joint is not None and self._kvs_joint is not None:
+            if joint.data_ptr() != self._kvs_joint.data_ptr():
+                self._kvs_joint[:n].copy_(joint)
+        else:
+            for buf, kv in zip(self.kvs, kvs):
+                buf[:n].copy_(kv)
+
+    def logits_pre_hook(self, module, args, kwargs):
         """Forward pre-hook on the target's logits processor: in a static verify
         graph (capture or warmup), fork the projection of the DSpark hidden."""
         from sglang.srt.model_executor.runner import get_is_capture_mode
 
+        aux_in_args = len(args) > 4
         metadata = args[3] if len(args) > 3 else kwargs.get("logits_metadata")
-        aux = args[4] if len(args) > 4 else kwargs.get("aux_hidden_states")
+        aux = args[4] if aux_in_args else kwargs.get("aux_hidden_states")
         if (
             aux is None
             or not metadata.forward_mode.is_target_verify()
             or not get_is_capture_mode()
         ):
-            return
+            return None
+        packed_aux = pack_aux_hidden_states(aux)
         if self._proj_stream is None:
             self._proj_stream = torch.cuda.Stream(device=self._device)
             self._proj_done = torch.cuda.Event()
         self._proj_stream.wait_stream(torch.cuda.current_stream())
+        if isinstance(packed_aux, torch.Tensor):
+            packed_aux.record_stream(self._proj_stream)
         with torch.cuda.stream(self._proj_stream), torch.inference_mode():
-            with draft_model_scope():
-                kvs = self._kv_injector.draft_model.project_commit_kv(
-                    main_hidden=pack_aux_hidden_states(aux), pool=self._pool()
-                )
-            if self.kvs is None:
-                assert not _capturing(), "the commit KV buffers are made at a warmup"
-                self.kvs = [kv.new_zeros((self._max_rows, kv.shape[1])) for kv in kvs]
-            n = kvs[0].shape[0]
-            for buf, kv in zip(self.kvs, kvs):
-                buf[:n].copy_(kv)
+            self._project_into_kvs(packed_aux)
             self._proj_done.record()
         self._proj_unjoined = True
+        if packed_aux is aux:
+            return None
+        if aux_in_args:
+            return args[:4] + (packed_aux,) + args[5:], kwargs
+        new_kwargs = dict(kwargs)
+        new_kwargs["aux_hidden_states"] = packed_aux
+        return args, new_kwargs
 
     def join_projection(self) -> bool:
         """In the static epilogue: wait for this graph's projection; False if none ran."""

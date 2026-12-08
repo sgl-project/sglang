@@ -203,6 +203,61 @@ def markov_greedy_step_triton(
 _STACKED_WEIGHT_CACHE: dict[int, _StackedWkvWeight] = {}
 
 
+# (N, K) -> FlashInfer cutedsl low-latency tactic at 5-8 rows on Blackwell:
+# the main projection and the stacked wkv of the DSpark commit KV.
+_COMMIT_LL_TACTICS = {
+    (5120, 15360): (128, 12, 1, 2),
+    (1536, 5120): (128, 12, 1, 4),
+}
+
+
+def low_latency_mxfp8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: Optional[torch.Tensor],
+    *,
+    out: Optional[torch.Tensor] = None,
+    x_mxfp8: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` on FlashInfer's cutedsl low-latency MXFP8 GEMM for 1-8 rows,
+    or None where it does not apply."""
+    rows = x.shape[0]
+    if (
+        weight_scale is None
+        or not 0 < rows <= 8
+        or weight.dtype != torch.float8_e4m3fn
+        or weight.dim() != 2
+        or not weight.is_contiguous()
+        or weight.shape[1] % 128
+    ):
+        return None
+    try:
+        from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+    except ImportError:
+        return None
+    if not mxfp8_ll.supported():
+        return None
+    if x_mxfp8 is None:
+        q, sf = mxfp8_ll.quantize(x.contiguous())
+    else:
+        q, sf = x_mxfp8
+    tactic = _COMMIT_LL_TACTICS.get(tuple(weight.shape)) if rows > 4 else None
+    valid_out = (
+        out
+        if (
+            out is not None
+            and out.shape == (rows, weight.shape[0])
+            and out.dtype == torch.bfloat16
+            and out.is_contiguous()
+            and out.device == weight.device
+        )
+        else None
+    )
+    return mxfp8_ll.linear(
+        q, sf.reshape(-1), weight, weight_scale, out=valid_out, tactic=tactic
+    )
+
+
 class CommitKvProj:
     @classmethod
     def execute(
@@ -211,12 +266,16 @@ class CommitKvProj:
         main_x: torch.Tensor,
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
+        out: Optional[torch.Tensor] = None,
+        main_x_mxfp8: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> list[torch.Tensor]:
         if main_x.is_cuda and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears):
             return cls.triton(
                 main_x=main_x,
                 wkv_linears=wkv_linears,
                 allow_strided_output=allow_strided_output,
+                out=out,
+                main_x_mxfp8=main_x_mxfp8,
             )
         return cls.torch(main_x=main_x, wkv_linears=wkv_linears)
 
@@ -236,11 +295,15 @@ class CommitKvProj:
         main_x: torch.Tensor,
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
+        out: Optional[torch.Tensor] = None,
+        main_x_mxfp8: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> list[torch.Tensor]:
         return commit_kv_proj_fused(
             main_x=main_x,
             wkv_linears=wkv_linears,
             allow_strided_output=allow_strided_output,
+            out=out,
+            main_x_mxfp8=main_x_mxfp8,
         )
 
 
@@ -252,11 +315,48 @@ def commit_kv_proj(
     return [linear(main_x)[0] for linear in wkv_linears]
 
 
+def can_fuse_commit_kv_norm_mxfp8(
+    *,
+    projected: torch.Tensor,
+    wkv_linears: list[torch.nn.Module],
+) -> bool:
+    """Whether ``commit_kv_proj_fused`` will consume a pre-quantized MXFP8 input
+    through ``low_latency_mxfp8_linear`` (so RMSNorm + MXFP8 quant can be fused)."""
+    if (
+        not projected.is_cuda
+        or projected.dtype != torch.bfloat16
+        or not projected.is_contiguous()
+        or not 0 < projected.shape[0] <= 8
+        or projected.shape[1] % 128 != 0
+        or not _fused_commit_kv_proj_supported(wkv_linears=wkv_linears)
+    ):
+        return False
+    stacked = _stacked_wkv_weight(wkv_linears=wkv_linears)
+    if (
+        stacked.mxfp8_scale is None
+        or stacked.weight.dtype != torch.float8_e4m3fn
+        or stacked.weight.dim() != 2
+        or not stacked.weight.is_contiguous()
+        or stacked.weight.shape[1] != projected.shape[1]
+    ):
+        return False
+    quant_method = wkv_linears[0].quant_method
+    if quant_method.mxfp8_dense_backend.is_gfx95_mxfp8_aiter():
+        return False
+    try:
+        from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+    except ImportError:
+        return False
+    return bool(mxfp8_ll.supported())
+
+
 def commit_kv_proj_fused(
     *,
     main_x: torch.Tensor,
     wkv_linears: list[torch.nn.Module],
     allow_strided_output: bool = False,
+    out: Optional[torch.Tensor] = None,
+    main_x_mxfp8: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> list[torch.Tensor]:
     num_stages = len(wkv_linears)
     stacked = _stacked_wkv_weight(wkv_linears=wkv_linears)
@@ -276,13 +376,21 @@ def commit_kv_proj_fused(
                 ),
             )
         else:
-            kv_all = quant_method.w8a8_mxfp8_linear(
-                input=main_x,
-                weight=stacked.weight,
-                weight_scale=stacked.mxfp8_scale,
-                input_scale=None,
-                bias=None,
+            kv_all = low_latency_mxfp8_linear(
+                main_x,
+                stacked.weight,
+                stacked.mxfp8_scale,
+                out=out,
+                x_mxfp8=main_x_mxfp8,
             )
+            if kv_all is None:
+                kv_all = quant_method.w8a8_mxfp8_linear(
+                    input=main_x,
+                    weight=stacked.weight,
+                    weight_scale=stacked.mxfp8_scale,
+                    input_scale=None,
+                    bias=None,
+                )
     elif stacked.fp8_scale is not None:
         quant_method = wkv_linears[0].quant_method
         kv_all = quant_method.w8a8_block_fp8_linear(

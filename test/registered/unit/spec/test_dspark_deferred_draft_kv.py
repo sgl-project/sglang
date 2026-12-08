@@ -273,5 +273,49 @@ class TestOneLaunchStage(CustomTestCase):
                     self.assertTrue(torch.equal(got[name], want), name)
 
 
+class TestProjectIntoKvsZeroCopy(CustomTestCase):
+    def test_project_into_kvs_writes_in_place_via_out(self):
+        """When project_commit_kv accepts ``out`` and writes column-adjacent views
+        into it, _project_into_kvs passes ``_kvs_joint[:n]`` directly without copying."""
+        received_outs = []
+
+        class _ZeroCopyInjector(_Injector):
+            def __init__(self):
+                super().__init__()
+                self.draft_model.project_commit_kv = self._project
+
+            def _project(self, *, main_hidden, pool, out=None):
+                received_outs.append(out)
+                rows = main_hidden.shape[0]
+                width = 3 * KV_WIDTH
+                buf = (
+                    out
+                    if out is not None
+                    else torch.empty(rows, width, dtype=main_hidden.dtype)
+                )
+                for stage in range(3):
+                    buf[:, stage * KV_WIDTH : (stage + 1) * KV_WIDTH] = (
+                        main_hidden[:, :KV_WIDTH] + stage
+                    )
+                return list(buf.split(KV_WIDTH, dim=1))
+
+        injector = _ZeroCopyInjector()
+        store = DeferredDraftKVStore(
+            max_bs=MAX_BS, stride=STRIDE, device="cpu", kv_injector=injector
+        )
+        x0 = torch.randn(STRIDE, KV_WIDTH)
+        store._project_into_kvs(x0)
+        self.assertTrue(store._project_accepts_out)
+        self.assertIsNone(received_outs[0])
+        self.assertIsNotNone(store._kvs_joint)
+
+        x1 = torch.randn(STRIDE, KV_WIDTH)
+        store._project_into_kvs(x1)
+        self.assertIsNotNone(received_outs[1])
+        self.assertEqual(received_outs[1].data_ptr(), store._kvs_joint.data_ptr())
+        for stage, kv_buf in enumerate(store.kvs):
+            self.assertTrue(torch.equal(kv_buf[:STRIDE], x1 + stage))
+
+
 if __name__ == "__main__":
     unittest.main()
