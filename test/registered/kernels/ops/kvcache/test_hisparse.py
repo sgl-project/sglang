@@ -1178,10 +1178,6 @@ def test_load_cache_to_device_buffer_rocm_large_lru_writeback() -> None:
     assert torch.equal(lru_slots.cpu().view(-1), expected_lru)
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v", "-s"]))
-
-
 @pytest.mark.skipif(is_xpu(), reason="KPool tail columns use the JIT kernel.")
 @pytest.mark.parametrize("block_size", [256, 960, 1024])
 @pytest.mark.parametrize("seq_len", [3, 8192])
@@ -1249,3 +1245,7 @@ def test_kpool_tail_columns_and_chunked_scan(block_size, seq_len):
             lru[0].sort().values,
             torch.arange(hot_size, dtype=torch.int16, device=DEVICE),
         )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v", "-s"]))
