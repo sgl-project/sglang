@@ -105,7 +105,10 @@ from sglang.srt.layers.attention.graph_utils import (
     padded_extend_real_tokens,
     real_rows_scope,
 )
-from sglang.srt.layers.attention.graph_variants import DSV41_EARLY_VERIFY_VARIANTS
+from sglang.srt.layers.attention.graph_variants import (
+    DSV41_EARLY_VERIFY_VARIANTS,
+    HiSparseResidentGraphVariants,
+)
 from sglang.srt.layers.attention.verify_mask import (
     VerifyMask,
     maybe_create_verify_mask,
@@ -3573,6 +3576,18 @@ class DeepseekV4AttnBackend(
             return
         chosen_metadata.copy_(temp_metadata)
         self.forward_metadata = chosen_metadata
+
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ):
+        """HiSparse paged residency: a decode graph for batches whose requests all
+        keep their ratio-4 KV in the device pool (no swap-in; the top-k emits the
+        rows to read), and one for every other batch. The DeepSeek-V4.1 candidate
+        graphs, where they apply, take precedence in the graph runner."""
+        coordinator = self.hisparse_coordinator
+        if coordinator is not None and coordinator.enable_resident:
+            return HiSparseResidentGraphVariants(coordinator)
+        return None
 
     def get_cuda_graph_seq_len_fill_value(self):
         return 1

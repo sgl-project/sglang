@@ -40,6 +40,7 @@ from sglang.srt.layers.attention.dsv4.metadata import (
     PagedIndexerMetadata,
     iter_row_chunks,
 )
+from sglang.srt.layers.attention.graph_variants import HISPARSE_RESIDENT
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_row_bytes,
     mqa_logits_rows_per_chunk,
@@ -52,6 +53,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_attention_variant,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -887,6 +891,22 @@ class C4IndexerBackendMixin:
                 : c4_sparse_page_indices.size(0)
             ]
 
+        # HiSparse paged residency, all-resident decode graph: the top-k maps the
+        # selected positions through the resident page table, so it emits the rows
+        # attention reads (device or host rows) and no swap-in runs. Only the
+        # offloaded ratio-4 layers; the logits keep the logical table (index keys
+        # are addressed by the logical loc), as do resident layers.
+        topk_page_table = page_table
+        hisparse_resident_graph = (
+            hisparse_decode
+            and hisparse_coordinator.enable_resident
+            and get_capture_attention_variant() == HISPARSE_RESIDENT
+        )
+        if hisparse_resident_graph:
+            topk_page_table = hisparse_coordinator.resident_page_table_for(
+                page_table, c4_seq_lens, owner=indexer_metadata
+            )
+
         all_rows = slice(0, _c4sl.shape[0])
 
         def run_topk_transform(
@@ -899,7 +919,7 @@ class C4IndexerBackendMixin:
                 topk_transform_pytorch_vectorized(
                     logits,
                     c4_seq_lens[rows],
-                    page_table[rows],
+                    topk_page_table[rows],
                     c4_sparse_page_indices[rows],
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
@@ -908,7 +928,7 @@ class C4IndexerBackendMixin:
                 self.flashinfer_topk_transform(
                     logits,
                     c4_seq_lens[rows],
-                    page_table[rows],
+                    topk_page_table[rows],
                     c4_sparse_page_indices[rows],
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
@@ -925,7 +945,7 @@ class C4IndexerBackendMixin:
                 topk_transform_paged_v2(
                     logits,
                     c4_seq_lens[rows],
-                    page_table[rows],
+                    topk_page_table[rows],
                     c4_sparse_page_indices[rows],
                     indexer_metadata.compressed_page_size,
                     topk_plan,
@@ -935,7 +955,7 @@ class C4IndexerBackendMixin:
                 topk_transform_paged(
                     logits,
                     c4_seq_lens[rows],
-                    page_table[rows],
+                    topk_page_table[rows],
                     c4_sparse_page_indices[rows],
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
@@ -1072,11 +1092,18 @@ class C4IndexerBackendMixin:
                 compress_layer_id = token_to_kv_pool.layer_mapping[
                     c4_indexer.layer_id
                 ].compress_layer_id
+                # The all-resident graph's top-k already holds the rows to read;
+                # redirect needs them int32 and contiguous.
+                top_k_result = (
+                    core_metadata.c4_sparse_page_indices.to(torch.int32).contiguous()
+                    if hisparse_resident_graph
+                    else raw_indices
+                )
                 core_metadata.c4_sparse_page_indices = (
                     hisparse_coordinator.swap_in_selected_pages(
                         req_pool_indices=forward_batch.req_pool_indices,
                         compressed_seq_lens=indexer_metadata.compressed_seq_lens,
-                        top_k_result=raw_indices,
+                        top_k_result=top_k_result,
                         layer_id=compress_layer_id,
                     )
                 )
