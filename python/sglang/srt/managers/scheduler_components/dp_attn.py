@@ -49,7 +49,6 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_spec,
-    max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -370,8 +369,9 @@ class MLPSyncBatchInfo:
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
         self.global_decode_graph_max_seq_len = int(tp0_info_cpu[:, 15].max())
+        # Only a valid vote of 1 agrees: retiree garbage must not pick the greedy graph.
         self.global_draft_all_greedy = (
-            bool(tp0_info_cpu[:, 16].min()) if self.draft_vote_used else True
+            int(tp0_info_cpu[:, 16].min()) >= 1 if self.draft_vote_used else True
         )
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
@@ -582,13 +582,15 @@ def _local_attention_pairs(local_batch: Optional[ScheduleBatch]) -> int:
     return _prefill_attention_pairs(local_batch)
 
 
-def _local_decode_graph_max_seq_len(
-    local_batch: Optional[ScheduleBatch], spec_algorithm: SpeculativeAlgorithm
-) -> int:
+# Longer than any servable sequence; arbitrary, only compared against length limits.
+_UNBOUNDED_DECODE_SEQ_LEN = 1 << 30
+
+
+def _local_decode_graph_max_seq_len(local_batch: Optional[ScheduleBatch]) -> int:
     """Upper bound of the longest sequence this rank's decode step attends, read on the
-    host. Without a host seq_lens mirror (speculative acceptance in flight, or a merge
-    that dropped it) the committed lengths lag the device by up to one unprocessed step
-    plus this step's tokens, so reserve two steps' width."""
+    host mirror that plain decode keeps. Without it (only speculative merges drop it,
+    and their graphs have no length variants) the bound is unbounded, which selects
+    the variant that serves any length."""
     if (
         local_batch is None
         or not local_batch.forward_mode.is_decode()
@@ -597,12 +599,7 @@ def _local_decode_graph_max_seq_len(
         return 0
     if local_batch.seq_lens_cpu is not None and local_batch.seq_lens_cpu.numel() > 0:
         return int(local_batch.seq_lens_cpu.max())
-    step_width = (
-        1
-        if spec_algorithm.is_none()
-        else max(max_speculative_num_draft_tokens() or 0, 1)
-    )
-    return max(req.seqlen for req in local_batch.reqs) + 2 * step_width
+    return _UNBOUNDED_DECODE_SEQ_LEN
 
 
 def _draft_vote_used(spec_algorithm: SpeculativeAlgorithm) -> bool:
@@ -872,9 +869,7 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
-        decode_graph_max_seq_len=_local_decode_graph_max_seq_len(
-            local_batch, model_runner.spec_algorithm
-        ),
+        decode_graph_max_seq_len=_local_decode_graph_max_seq_len(local_batch),
         draft_all_greedy=_local_draft_all_greedy(
             local_batch, vote_used=draft_vote_used
         ),

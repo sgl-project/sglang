@@ -194,45 +194,38 @@ class TestMLPSyncDecodeBound(CustomTestCase):
 
     def test_local_bound(self):
         local = dp_attn._local_decode_graph_max_seq_len
-        none, eagle = SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.EAGLE
         decode = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             batch_size=lambda: 2,
             seq_lens_cpu=torch.tensor([9, 4000]),
             reqs=[],
         )
-        self.assertEqual(local(decode, eagle), 4000)
-        # Without the host mirror: committed lengths plus two steps' width.
+        self.assertEqual(local(decode), 4000)
+        # Without the host mirror every rank must take the variant serving any length.
         decode.seq_lens_cpu = None
         decode.reqs = [SimpleNamespace(seqlen=100), SimpleNamespace(seqlen=3990)]
-        with patch.object(dp_attn, "max_speculative_num_draft_tokens", return_value=4):
-            self.assertEqual(local(decode, eagle), 3998)
-        with patch.object(
-            dp_attn, "max_speculative_num_draft_tokens", return_value=None
-        ):
-            self.assertEqual(local(decode, eagle), 3992)
-        # Plain decode advances one token a step and never reads the spec config.
-        with patch.object(
-            dp_attn,
-            "max_speculative_num_draft_tokens",
-            side_effect=AssertionError("spec config read without speculation"),
-        ):
-            self.assertEqual(local(decode, none), 3992)
+        self.assertGreater(local(decode), 1 << 20)
+        self.assertEqual(
+            gv.DsaGraphVariants(index_topk=2048).select(
+                _batch(ForwardMode.DECODE, local(decode))
+            ),
+            gv.DSA_SPARSE,
+        )
         idle = SimpleNamespace(
             forward_mode=ForwardMode.IDLE,
             batch_size=lambda: 0,
             seq_lens_cpu=None,
             reqs=[],
         )
-        self.assertEqual(local(idle, eagle), 0)
-        self.assertEqual(local(None, eagle), 0)
+        self.assertEqual(local(idle), 0)
+        self.assertEqual(local(None), 0)
         extend = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             batch_size=lambda: 2,
             seq_lens_cpu=torch.tensor([9]),
             reqs=[],
         )
-        self.assertEqual(local(extend, eagle), 0)
+        self.assertEqual(local(extend), 0)
 
     def _gather_votes(self, votes, *, vote_used):
         infos = [
@@ -262,6 +255,8 @@ class TestMLPSyncDecodeBound(CustomTestCase):
     def test_gathered_draft_all_greedy_is_the_minimum_over_ranks(self):
         self.assertIs(self._gather_votes((1, 0, 1, 1), vote_used=True), False)
         self.assertIs(self._gather_votes((1, 1, 1, 1), vote_used=True), True)
+        # A retired slot's all-reduce garbage is not a greedy vote.
+        self.assertIs(self._gather_votes((1, -7, 1, 1), vote_used=True), False)
         # Without a reader the agreement is True without reducing the column.
         self.assertIs(self._gather_votes((1, 0, 1, 1), vote_used=False), True)
 
