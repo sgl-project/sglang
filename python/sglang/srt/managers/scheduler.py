@@ -168,6 +168,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BeginWeightUpdateReqInput,
+    CheckpointReqInput,
     CheckWeightsReqInput,
     ClearHiCacheReqInput,
     ClearHiCacheReqOutput,
@@ -277,6 +278,9 @@ from sglang.srt.managers.schedule_policy import (
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
+)
+from sglang.srt.managers.scheduler_components.checkpoint_manager import (
+    SchedulerCheckpointManager,
 )
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -817,6 +821,7 @@ class Scheduler(
         self.check_truncation_align_fits_chunk()
 
         self.init_weight_updater()
+        self.init_checkpoint_manager()
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -1392,18 +1397,7 @@ class Scheduler(
             _,
             _,
         ) = self.tp_worker.get_worker_info()
-        # DFlash auto-enables the legacy formula; other workloads opt in via
-        # --min-free-slots-delay. Built independently of the prefill delayer.
-        self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
-        min_free_slots = resolve_min_free_slots(
-            get_schedule().min_free_slots_delay,
-            self.max_running_requests,
-            is_dflash_family=self.spec_algorithm.is_dflash_family(),
-        )
-        if min_free_slots is not None:
-            self.min_free_slots_delayer = MinFreeSlotsDelayer(
-                min_free_slots=min_free_slots
-            )
+        # Must precede resolve_min_free_slots, which sizes its threshold to it.
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
                 "scheduler.pp_max_micro_batch_size_default",
@@ -1411,6 +1405,7 @@ class Scheduler(
                     self.max_running_requests // get_parallel().pp_size, 1
                 ),
             )
+        self.init_min_free_slots_delayer()
 
         self.tp_group = get_parallel().tp_group
         self.tp_cpu_group = self.tp_group.cpu_group
@@ -2196,6 +2191,7 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_wrapper.handle),
+                (CheckpointReqInput, self.checkpoint_manager.handle),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (UpdateCacheLinkerReqInput, self.update_cache_linker_wrapped),
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
@@ -2703,6 +2699,7 @@ class Scheduler(
             self._linker_ingress_pending = None
 
         self.flush_wrapper.check_pending()
+        self.checkpoint_manager.check_pending()
         if self.external_corpus_manager is not None:
             self.external_corpus_manager.check_pending_load()
 
@@ -2892,6 +2889,19 @@ class Scheduler(
             is_fully_idle=self.is_fully_idle,
             scheduler=self,
             metrics_collector=self.metrics_collector,
+        )
+
+    def init_checkpoint_manager(self) -> None:
+        self.checkpoint_manager = SchedulerCheckpointManager(
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            offload_tags=self.weight_updater.offload_tags,
+            is_engine_paused=lambda: self.pause_state.paused,
+            is_fully_idle=self.is_fully_idle,
+            release_memory_occupation=self.weight_updater.release_memory_occupation,
+            resume_memory_occupation=self.weight_updater.resume_memory_occupation,
+            all_gather_object=control_request_all_gather_object,
+            send_output=self.send_control_output,
+            pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
         )
 
     def init_lora_drainer(self) -> None:
@@ -3472,6 +3482,7 @@ class Scheduler(
             checkpoint_interval=self.tree_cache.window_checkpoint_interval(),
             # Admission cuts a chunk on this alignment, so no smaller chunk runs.
             chunk_align=self.truncation_align_size,
+            shares_prefixes=retirement.shares_prefixes,
         )
         if max_new_tokens is None or (prefill_handoff and max_new_tokens < 1):
             req.set_finish_with_abort(
@@ -5015,6 +5026,22 @@ class Scheduler(
             set_schedule_time_batch(ret)
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def init_min_free_slots_delayer(self):
+        # DFlash auto-enables the legacy formula; other workloads opt in via
+        # --min-free-slots-delay. Built independently of the prefill delayer.
+        # Re-run when pp_max_micro_batch_size changes, which sizes the default.
+        self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
+        min_free_slots = resolve_min_free_slots(
+            get_schedule().min_free_slots_delay,
+            self.max_running_requests,
+            is_dflash_family=self.spec_algorithm.is_dflash_family(),
+            admission_cap=get_parallel().pp_max_micro_batch_size,
+        )
+        if min_free_slots is not None:
+            self.min_free_slots_delayer = MinFreeSlotsDelayer(
+                min_free_slots=min_free_slots
+            )
 
     def get_num_allocatable_reqs(
         self,
