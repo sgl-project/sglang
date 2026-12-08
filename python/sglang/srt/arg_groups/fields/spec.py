@@ -277,6 +277,19 @@ class Spec(msgspec.Struct):
         Optional[str],
         "Path to a JSON config file for adaptive speculative decoding tuning knobs.",
     ] = None
+    speculative_adaptive_policy: A[
+        Optional[str],
+        Arg(
+            help=(
+                "Policy used by adaptive speculative decoding to adjust num_steps. "
+                "'ema' tracks batch-mean acceptance via EMA (default); 'distribution' "
+                "uses a rolling per-request accept-length quantile and wasted-draft tail "
+                "distribution for mixed workloads. When omitted, reads the optional "
+                "'policy' key from --speculative-adaptive-config or defaults to 'ema'."
+            ),
+            choices=["ema", "distribution"],
+        ),
+    ] = None
     spec_trace_dir: A[
         Optional[str], "Directory to write decoupled speculative decoding trace files."
     ] = None

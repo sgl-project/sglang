@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+ADAPTIVE_SPEC_POLICY_CHOICES = ("ema", "distribution")
+
 DEFAULT_ADAPTIVE_CONFIG: dict[str, dict] = {
     "1": {
         "candidate_steps": [1, 3, 5, 7],
@@ -104,6 +106,13 @@ def _load_adaptive_config(
             cfg = json.load(f)
     else:
         cfg = DEFAULT_ADAPTIVE_CONFIG
+
+    cfg_policy = cfg.get("policy")
+    if cfg_policy is not None and cfg_policy not in ADAPTIVE_SPEC_POLICY_CHOICES:
+        raise ValueError(
+            f"speculative_adaptive_config 'policy' must be one of "
+            f"{ADAPTIVE_SPEC_POLICY_CHOICES}, got {cfg_policy!r}"
+        )
 
     bs_entries: dict[int, dict] = {}
     for key, entry in cfg.items():
@@ -281,7 +290,7 @@ class AdaptiveSpeculativeParams:
         self._cuda_graph_bs: list[int] | None = None
 
         for bs, entry in sorted(bs_entries.items()):
-            self._slots[bs] = AdaptiveStepSlot(
+            self._slots[bs] = self._create_slot(
                 initial_steps=initial_steps,
                 cfg={**cfg, **entry},
             )
@@ -289,10 +298,13 @@ class AdaptiveSpeculativeParams:
         first_slot = self._slots[self._bs_list[0]]
         log_info_on_rank0(
             logger,
-            f"AdaptiveSpeculativeParams initialized: "
+            f"{type(self).__name__} initialized: "
             f"steps={first_slot.current_steps}, "
             f"candidate_steps={first_slot.candidate_steps}",
         )
+
+    def _create_slot(self, initial_steps: int, cfg: dict) -> AdaptiveStepSlot:
+        return AdaptiveStepSlot(initial_steps=initial_steps, cfg=cfg)
 
     @cached_property
     def candidate_steps(self) -> list[int]:
@@ -348,3 +360,35 @@ class AdaptiveSpeculativeParams:
     def _find_closest_bs(self, target: int) -> int:
         idx = bisect.bisect_right(self._bs_list, target) - 1
         return self._bs_list[max(0, idx)]
+
+
+def create_adaptive_spec_policy(
+    initial_steps: int,
+    cfg_path: str | None = None,
+    policy: str | None = None,
+) -> AdaptiveSpeculativeParams:
+    """Instantiate the configured adaptive speculative decoding policy.
+
+    CLI *policy* takes precedence over an optional top-level ``"policy"`` key in
+    the JSON config file. Defaults to ``"ema"`` when neither is specified.
+    """
+    cfg, _ = _load_adaptive_config(cfg_path)
+    resolved_policy = policy if policy is not None else cfg.get("policy", "ema")
+    if resolved_policy not in ADAPTIVE_SPEC_POLICY_CHOICES:
+        raise ValueError(
+            f"Unsupported adaptive speculative policy {resolved_policy!r}. "
+            f"Expected one of {ADAPTIVE_SPEC_POLICY_CHOICES}."
+        )
+    if resolved_policy == "distribution":
+        from sglang.srt.speculative.adaptive_distribution_policy import (
+            DistributionAdaptiveSpecPolicy,
+        )
+
+        return DistributionAdaptiveSpecPolicy(
+            initial_steps=initial_steps,
+            cfg_path=cfg_path,
+        )
+    return AdaptiveSpeculativeParams(
+        initial_steps=initial_steps,
+        cfg_path=cfg_path,
+    )

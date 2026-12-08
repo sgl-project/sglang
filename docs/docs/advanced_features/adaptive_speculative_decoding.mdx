@@ -211,8 +211,26 @@ The config file is optional. When provided, each integer BS-slot key must specif
       <td><code>10</code></td>
       <td>Number of verify batches to observe before switching</td>
     </tr>
+    <tr>
+      <td><code>policy</code></td>
+      <td><code>"ema"</code></td>
+      <td>Policy name: <code>"ema"</code> (default batch-mean EMA) or <code>"distribution"</code> (rolling per-request quantile + wasted-draft tail for mixed workloads). Overridden by <code>--speculative-adaptive-policy</code></td>
+    </tr>
   </tbody>
 </table>
+
+### Distribution policy parameters (`--speculative-adaptive-policy distribution`)
+
+When `policy` is `"distribution"`, each BS slot uses the rolling per-request accept-length distribution across recent verify batches instead of only the batch average while still switching among the pre-built CUDA graph tiers:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `window_batches` | `8` | Rolling window length in verify batches (cleared on tier switch) |
+| `target_quantile` | `0.5` | Empirical accept-length quantile used against rise/drop thresholds (0.5 = median) |
+| `tail_waste_threshold` | `0.75` | Per-request wasted-draft fraction `(steps - accepted) / steps` counted as heavy tail waste |
+| `max_tail_waste_ratio` | `0.45` | Fraction of requests in the waste tail that forces a one-tier downshift |
+| `max_upshift_tail_waste_ratio` | `0.25` | Maximum waste-tail fraction allowed when considering an upshift |
+| `tail_waste_cooldown_updates` | `2` | Update intervals to hold off upshifts after a tail-waste downshift |
 
 ## Monitoring
 
