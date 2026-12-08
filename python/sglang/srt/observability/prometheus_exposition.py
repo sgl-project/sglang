@@ -40,7 +40,7 @@ out = os.fdopen(int(sys.argv[1]), "wb")
 from prometheus_client import CollectorRegistry, multiprocess
 from prometheus_client.exposition import _bake_output
 
-registry = CollectorRegistry()
+registry = CollectorRegistry(support_collectors_without_names=True)
 multiprocess.MultiProcessCollector(registry)
 inp = sys.stdin.buffer
 while True:

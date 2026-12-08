@@ -90,7 +90,7 @@ class TestPrometheusExposition(CustomTestCase):
         subprocess.run([sys.executable, "-c", _WRITER], check=True)
 
     def test_responses_match_make_asgi_app(self):
-        registry = CollectorRegistry()
+        registry = CollectorRegistry(support_collectors_without_names=True)
         multiprocess.MultiProcessCollector(registry, path=self.dir)
         # The route as it was before the offload.
         expected_app = FastAPI()

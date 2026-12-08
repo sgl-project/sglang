@@ -49,7 +49,7 @@ def start_role_metrics_server(server_args: ServerArgs) -> None:
     # prometheus selects its storage backend at import time, after configure_metrics
     from prometheus_client import CollectorRegistry, multiprocess, start_http_server
 
-    registry = CollectorRegistry()
+    registry = CollectorRegistry(support_collectors_without_names=True)
     multiprocess.MultiProcessCollector(registry)
     start_http_server(server_args.port, addr=server_args.host, registry=registry)
 
