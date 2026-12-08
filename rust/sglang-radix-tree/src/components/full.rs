@@ -11,7 +11,6 @@ use crate::components::{ComponentType, FULL, Family};
 use crate::node::ChildKeyType;
 use crate::node::Node;
 use crate::node::{NodeId, NodeIdx_, TreeCoreRuntimeError, ValueSlotIdx};
-use crate::unified_lru_list::PriorityKey;
 use crate::unified_tree_core::{
     CacheActions, CacheTransferPhase, DecLockRefParams, EvictLayer, IncLockRefResult, InsertResult,
     MatchPrefixParams, MatchResult, PoolName, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
@@ -89,17 +88,10 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
     ) {
         let (new_parent, child) = tree_core.arena.node_pair_mut(new_parent_id, child_id);
         let split_len = new_parent.key.atom_len() as i64;
-        new_parent.copy_device_lock_ref(FULL, child);
-        new_parent.set_lock_ref_(FullComponent::HOST, child.host_lock_ref(FULL));
+        Node::split_path_slots(new_parent, child, FULL, split_len);
         // The boundary marks the older edge of the host-lock segment. A split
         // inserts the prefix at that edge, so move the boundary with it.
         new_parent.full_host_uuid = child.full_host_uuid.take();
-        if child.has_device_value(FULL) {
-            Node::redistribute_child_device_value(new_parent, child, FULL, split_len);
-        }
-        if child.has_host_value(FULL) {
-            Node::redistribute_child_host_value(new_parent, child, FULL, split_len);
-        }
     }
 
     fn evict_component(
@@ -200,6 +192,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
     fn evict_device_end(&self, tree_core: &mut UnifiedTreeCore<K>) {
         tree_core.set_evict_device_end(FULL);
         tree_core.full_evict_device_heap.clear();
+        tree_core.full_evict_host_heap = None;
     }
 
     fn reclaim_coexisting_host_values(
@@ -259,31 +252,35 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         cache_actions: &mut CacheActions,
     ) {
         let ct = FULL;
-        let arena = &tree_core.arena;
-        let strategy = &tree_core.eviction_strategy;
-        let mut heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>> = tree_core
-            .evictable_host_leaves
-            .iter()
-            .map(|id| Reverse((strategy.get_priority(arena.node(id)), id)))
-            .collect();
+        if tracker[&ct] >= num_tokens {
+            return;
+        }
+        if tree_core.full_evict_host_heap.is_none() {
+            let arena = &tree_core.arena;
+            let strategy = &tree_core.eviction_strategy;
+            tree_core.full_evict_host_heap = Some(
+                tree_core
+                    .evictable_host_leaves
+                    .iter()
+                    .map(|id| Reverse((strategy.get_priority(arena.node(id)), id)))
+                    .collect(),
+            );
+        }
         while tracker[&ct] < num_tokens {
-            let Some(Reverse((_, x))) = heap.pop() else {
+            let Some(Reverse((_, x))) = tree_core
+                .full_evict_host_heap
+                .as_mut()
+                .and_then(BinaryHeap::pop)
+            else {
                 break;
             };
             if !tree_core.evictable_host_leaves.contains(x) {
                 continue;
             }
-            // The parent id is captured before the eviction frees the leaf.
-            let parent = tree_core.arena.node(x).try_parent();
             tree_core.evict_host_leaf_(x, tracker, device_frees, host_frees, cache_actions);
-            if let Some(parent) = parent
-                && tree_core.evictable_host_leaves.contains(parent)
-            {
-                let key = tree_core
-                    .eviction_strategy
-                    .get_priority(tree_core.arena.node(parent));
-                heap.push(Reverse((key, parent)));
-            }
+        }
+        if !tree_core.component_state(FULL).is_evict_device_ongoing {
+            tree_core.full_evict_host_heap = None;
         }
     }
 
