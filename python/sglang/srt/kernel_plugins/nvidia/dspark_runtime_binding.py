@@ -11,10 +11,6 @@ raises at startup: the runtime and SGLang no longer match.
 The runtime's graphs are its own ``DecodeCudaGraphRunner`` subclasses
 (``target_graph_runner``, ``draft_graph_runner``), which the worker installs on the
 two model runners before either graph captures.
-
-Each round it reads the batch's sampling through ``DSparkBinding.round_sampling``,
-not SGLang's sampling modules: a change there updates it, and this file's tests, in
-the same PR.
 """
 
 from __future__ import annotations
@@ -107,26 +103,8 @@ BINDINGS: dict[str, WorkerMember] = {
 }
 
 
-# ---- Round: what a runtime reads of one decode round.
-
-
-class RoundSampling(msgspec.Struct, frozen=True):
-    """What a decode round's requests ask of sampling."""
-
-    sampled: bool  # some row samples
-    greedy: bool  # some row is greedy
-    grammar: bool  # some request has a grammar
-    logprobs: bool  # the batch returns logprobs
-    # A stage edits the verify logits (grammar, penalties, logit bias, custom logit
-    # processors, watermark, NaN sanitizing), or a sampling mask applies.
-    edits_logits: bool
-    truncates: bool  # some row truncates with top-k, top-p or min-p
-    seeded: bool  # some request carries its own seed
-
-
 class DSparkBinding:
-    """A runtime's view of its worker: the bindings it declared, read by name, and
-    the round methods."""
+    """A runtime's view of its worker: the bindings it declared, read by name."""
 
     __slots__ = ("_worker", "_names")
 
@@ -147,23 +125,6 @@ class DSparkBinding:
                 f"DSPARK binding {name!r} is {type(value).__name__}, not {member.type}"
             )
         return value
-
-    # The round methods.
-
-    @staticmethod
-    def round_sampling(batch: ScheduleBatch) -> RoundSampling:
-        info = batch.sampling_info
-        facts = info.facts
-        return RoundSampling(
-            sampled=not facts.all_greedy,
-            greedy=facts.any_greedy,
-            grammar=batch.has_grammar,
-            logprobs=batch.return_logprob,
-            edits_logits=facts.edits_logits
-            or info.sampling_mask_batch_indices is not None,
-            truncates=facts.truncates,
-            seeded=facts.seeded,
-        )
 
 
 def bind_dspark_runtime(
