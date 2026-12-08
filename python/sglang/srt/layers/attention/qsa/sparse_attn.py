@@ -675,6 +675,7 @@ def _compact_kv(
     BLOCK_TOPK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     ZERO_FILL: tl.constexpr,
+    SLOT_INDICES: tl.constexpr = False,
 ):
     batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
@@ -684,12 +685,16 @@ def _compact_kv(
     pack_start = tl.load(cu_k + batch)
     valid_count = tl.load(cu_k + batch + 1) - pack_start
     positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
-    valid = (cols < valid_count) & (positions >= 0) & (positions < length)
-    slots = tl.load(
-        req_to_token + req * req_stride + tl.where(valid, positions, 0),
-        mask=valid,
-        other=0,
-    )
+    if SLOT_INDICES:
+        valid = (cols < valid_count) & (positions >= 0)
+        slots = positions
+    else:
+        valid = (cols < valid_count) & (positions >= 0) & (positions < length)
+        slots = tl.load(
+            req_to_token + req * req_stride + tl.where(valid, positions, 0),
+            mask=valid,
+            other=0,
+        )
     # 64-bit element offsets: slot * heads * dim exceeds int32 once the pool holds
     # more than 2^31 / (heads * dim) tokens (~4.2M for 2 x 256), which an FP8 pool
     # on one GPU does reach.
@@ -751,6 +756,7 @@ def qwen_sparse_kv_extraction_compact_triton(
     batch,
     topk,
     zero_fill_cols: int = 0,
+    slot_indices: bool = False,
 ):
     """Gather the selected K/V rows into ``out_k``/``out_v``.
 
@@ -791,6 +797,7 @@ def qwen_sparse_kv_extraction_compact_triton(
         BLOCK_TOPK=block_topk,
         BLOCK_D=triton.next_power_of_2(dim),
         ZERO_FILL=zero_fill,
+        SLOT_INDICES=slot_indices,
         num_warps=8,
     )
 

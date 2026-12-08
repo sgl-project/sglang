@@ -405,6 +405,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         # (layer_id, k_full, v_full) of the prefill-CP K/V gather prefetch_cp_kv
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
+        self.hisparse_buffer = getattr(runner, "hisparse_global_lru_buffer", None)
+
+    def attach_hisparse_buffer(self, hisparse_buffer) -> None:
+        self.hisparse_buffer = hisparse_buffer
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
@@ -854,6 +858,14 @@ class QwenSparseAttnBackend(AttentionBackend):
                     sequence_lengths=sequence_lengths,
                     token_slot_table=token_slot_table,
                 )
+                if self.hisparse_buffer is not None:
+                    self.hisparse_buffer.prepare_decode_rows(
+                        row_req_pool_indices.shape[0]
+                    )
+                    decode_page_table = self.hisparse_buffer.indexer_page_table(
+                        req_pool_indices=row_req_pool_indices,
+                        num_pages=decode_page_table.shape[1],
+                    )
             pending_ring_slots = build_pending_ring_slots(
                 token_to_batch_idx=token_to_batch_idx,
                 req_pool_indices=row_req_pool_indices,
@@ -1184,6 +1196,13 @@ class QwenSparseAttnBackend(AttentionBackend):
                 seq_lens_cpu=seq_lens_cpu,
                 num_padding=num_padding,
             )
+            self._refresh_hisparse_replay_metadata(
+                metadata,
+                bs=bs,
+                forward_mode=forward_mode,
+                spec_info=spec_info,
+                num_padding=num_padding,
+            )
             self.forward_metadata = metadata
             return
         if seq_lens_cpu is None:
@@ -1216,7 +1235,49 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._update_qsa_cuda_graph_metadata(
             metadata.indexer_metadata, metadata.row_req_pool_indices
         )
+        self._refresh_hisparse_replay_metadata(
+            metadata,
+            bs=bs,
+            forward_mode=forward_mode,
+            spec_info=spec_info,
+            num_padding=num_padding,
+        )
         self.forward_metadata = metadata
+
+    def _refresh_hisparse_replay_metadata(
+        self,
+        metadata: QwenSparseAttnMetadata,
+        *,
+        bs: int,
+        forward_mode,
+        spec_info,
+        num_padding: int = 0,
+    ) -> None:
+        if self.hisparse_buffer is None:
+            return
+        pad = max(0, min(int(num_padding or 0), bs))
+        if forward_mode.is_idle():
+            num_real_rows = 0
+        elif forward_mode.is_target_verify():
+            num_real_rows = (bs - pad) * int(spec_info.draft_token_num)
+        else:
+            num_real_rows = bs - pad
+        self.hisparse_buffer.prepare_decode_rows(num_real_rows)
+        indexer = metadata.indexer_metadata
+        page_table = indexer.graph_compressed_page_table
+        if page_table is None:
+            return
+        full_page = (
+            indexer.token_to_kv_pool.qsa_compressed_page_size * indexer.compress_ratio
+        )
+        row_width_pages = self.req_to_token.shape[1] // full_page
+        num_pages = min(page_table.shape[1], row_width_pages)
+        if num_pages > 0:
+            table = self.hisparse_buffer.indexer_page_table(
+                req_pool_indices=metadata.row_req_pool_indices,
+                num_pages=num_pages,
+            )
+            page_table[:, :num_pages].copy_(table)
 
     def _can_replay_with_gpu_kernels(self, metadata, seq_lens) -> bool:
         # Guard NPU before the import, which precedes the is_cuda check below.
@@ -1576,7 +1637,8 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def _can_defer_block_expansion(self, forward_mode):
         return (
-            self._fused_kv_pool_eligible
+            self.hisparse_buffer is None
+            and self._fused_kv_pool_eligible
             and self.qsa_profile is not None
             and self.compress_ratio == 4
             and self.qsa_profile.block_topk == 512
@@ -1602,7 +1664,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _try_fused_kv_attention(self, q, k, v, layer, forward_batch, indices):
-        if not self._fused_kv_pool_eligible or not q.is_cuda or k is None or v is None:
+        if (
+            self.hisparse_buffer is not None
+            or not self._fused_kv_pool_eligible
+            or not q.is_cuda
+            or k is None
+            or v is None
+        ):
             return None
         mode = forward_batch.forward_mode
         if mode.is_decode():
@@ -2028,6 +2096,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices: torch.Tensor,
         trtllm_decode,
         new_kv=None,
+        gather_indices: Optional[torch.Tensor] = None,
+        slot_indices: bool = False,
     ) -> torch.Tensor:
         """Pack selected KV at page-aligned row strides for FlashInfer's paged decode,
         driven by a static arange block table and the per-row valid counts."""
@@ -2108,7 +2178,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     if metadata.row_req_pool_indices is not None
                     else forward_batch.req_pool_indices
                 ),
-                topk_indices,
+                gather_indices if gather_indices is not None else topk_indices,
                 sequence_lens,
                 cu_strided,
                 packed_k,
@@ -2116,6 +2186,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 batch,
                 topk,
                 zero_fill_cols=stride,
+                slot_indices=slot_indices,
             )
         num_kv_heads = k_buffer.shape[1]
         head_dim = k_buffer.shape[2]
@@ -2264,8 +2335,31 @@ class QwenSparseAttnBackend(AttentionBackend):
         v_buffer = pool.layer_router.read(layer.layer_id).value()
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
+        row_req_ids = (
+            metadata.row_req_pool_indices
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices
+        )
+
+        gather_indices = None
+        use_slot_indices = False
+        if self.hisparse_buffer is not None:
+            topk_indices = topk_indices.to(torch.int32).contiguous()
+            gather_indices = self.hisparse_buffer.swap_in_selected_pages(
+                row_req_ids,
+                metadata.sequence_lengths,
+                topk_indices,
+                layer.layer_id,
+            )
+            k_buffer, v_buffer = self.hisparse_buffer.decode_kv_buffers(layer.layer_id)
+            use_slot_indices = True
+
         if _is_npu or not q.is_cuda:
-            slots = self._logical_to_physical(topk_indices, metadata)
+            slots = (
+                gather_indices
+                if use_slot_indices
+                else self._logical_to_physical(topk_indices, metadata)
+            )
             if _is_npu:
                 attention = _npu_sparse_attention
             else:
@@ -2285,11 +2379,15 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata,
                 topk_indices,
                 trtllm_decode,
+                gather_indices=gather_indices,
+                slot_indices=use_slot_indices,
             )
 
         flydsl_decode = _resolve_flydsl_sparse_decode()
-        if flydsl_decode is not None and flydsl_decode.can_use_flydsl_qsa_sparse_decode(
-            q, k_buffer, v_buffer
+        if (
+            not use_slot_indices
+            and flydsl_decode is not None
+            and flydsl_decode.can_use_flydsl_qsa_sparse_decode(q, k_buffer, v_buffer)
         ):
             return self._forward_flydsl_fused_sparse(
                 flydsl_decode,
@@ -2339,18 +2437,15 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer,
             v_buffer,
             self.req_to_token_pool.req_to_token,
-            (
-                metadata.row_req_pool_indices
-                if metadata.row_req_pool_indices is not None
-                else forward_batch.req_pool_indices
-            ),
-            topk_indices,
+            row_req_ids,
+            gather_indices if use_slot_indices else topk_indices,
             sequence_lens,
             cu_seqlens_k,
             packed_k,
             packed_v,
             batch,
             topk,
+            slot_indices=use_slot_indices,
         )
         if is_hip():
             relative_indices = torch.arange(

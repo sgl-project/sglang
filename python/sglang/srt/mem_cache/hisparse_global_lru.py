@@ -447,6 +447,117 @@ def _copy_planned_misses_u8_kernel(
         tl.store(dst_ptr + offs, vals, mask=m)
 
 
+@triton.jit
+def _copy_planned_misses_kv_u8_kernel(
+    miss_src_loc_ptr,
+    miss_dst_phys_ptr,
+    miss_count_ptr,
+    k_host_binding_ptr,
+    v_host_binding_ptr,
+    dev_k_base_ptr,
+    dev_k_row_stride,
+    dev_v_base_ptr,
+    dev_v_row_stride,
+    dst_k_base_ptr,
+    dst_k_row_stride,
+    dst_v_base_ptr,
+    dst_v_row_stride,
+    PAGE_SIZE: tl.constexpr,
+    k_item_bytes: tl.constexpr,
+    v_item_bytes: tl.constexpr,
+    BLOCK_BYTES: tl.constexpr,
+):
+    """Copy planned K and V miss rows from pinned host or device pool into dst buffers."""
+    miss_id = tl.program_id(0)
+    n_miss = tl.load(miss_count_ptr)
+    if miss_id >= n_miss:
+        return
+
+    src_loc = tl.load(miss_src_loc_ptr + miss_id).to(tl.int64)
+    d_loc = tl.load(miss_dst_phys_ptr + miss_id).to(tl.int64)
+    if src_loc == -1 or d_loc < 0:
+        return
+
+    if src_loc >= 0:
+        page_id = src_loc // PAGE_SIZE
+        tok_in_page = src_loc % PAGE_SIZE
+        k_base = tl.load(k_host_binding_ptr + 0).to(tl.uint64)
+        k_page_stride = tl.load(k_host_binding_ptr + 1).to(tl.int64)
+        k_tok_stride = tl.load(k_host_binding_ptr + 2).to(tl.int64)
+        v_base = tl.load(v_host_binding_ptr + 0).to(tl.uint64)
+        v_page_stride = tl.load(v_host_binding_ptr + 1).to(tl.int64)
+        v_tok_stride = tl.load(v_host_binding_ptr + 2).to(tl.int64)
+        k_src_ptr = (
+            k_base
+            + (page_id * k_page_stride + tok_in_page * k_tok_stride).to(tl.uint64)
+        ).to(tl.pointer_type(tl.uint8))
+        v_src_ptr = (
+            v_base
+            + (page_id * v_page_stride + tok_in_page * v_tok_stride).to(tl.uint64)
+        ).to(tl.pointer_type(tl.uint8))
+    else:
+        dev_row = -(src_loc + 2)
+        k_src_ptr = dev_k_base_ptr + dev_row * dev_k_row_stride
+        v_src_ptr = dev_v_base_ptr + dev_row * dev_v_row_stride
+
+    k_dst_ptr = dst_k_base_ptr + d_loc * dst_k_row_stride
+    for off in range(0, k_item_bytes, BLOCK_BYTES):
+        offs = off + tl.arange(0, BLOCK_BYTES)
+        m = offs < k_item_bytes
+        vals = tl.load(k_src_ptr + offs, mask=m, eviction_policy="evict_first")
+        tl.store(k_dst_ptr + offs, vals, mask=m)
+
+    v_dst_ptr = dst_v_base_ptr + d_loc * dst_v_row_stride
+    for off in range(0, v_item_bytes, BLOCK_BYTES):
+        offs = off + tl.arange(0, BLOCK_BYTES)
+        m = offs < v_item_bytes
+        vals = tl.load(v_src_ptr + offs, mask=m, eviction_policy="evict_first")
+        tl.store(v_dst_ptr + offs, vals, mask=m)
+
+
+def _host_ref_strides_bytes(
+    ref: torch.Tensor, *, page_size: int, min_row_bytes: int
+) -> tuple[int, int, int]:
+    """Return (base_ptr, page_stride_bytes, tok_stride_bytes) for 2D/3D/4D host refs."""
+    if not ref.is_pinned():
+        raise ValueError(
+            "HiSparse global LRU needs pinned host rows covering device KV"
+        )
+    elem_bytes = ref.element_size()
+    if ref.stride(-1) != 1:
+        raise ValueError(
+            "HiSparse global LRU requires contiguous inner dimension on host"
+        )
+    if ref.ndim == 4:
+        if ref.shape[1] != page_size:
+            raise ValueError(
+                f"Expected 4D host page dimension {page_size}, got {ref.shape[1]}"
+            )
+        if ref.stride(2) != ref.shape[3]:
+            raise ValueError(
+                "HiSparse global LRU requires contiguous head/dim host rows"
+            )
+        page_stride_bytes = ref.stride(0) * elem_bytes
+        tok_stride_bytes = ref.stride(1) * elem_bytes
+    elif ref.ndim == 3:
+        if ref.stride(1) != ref.shape[2]:
+            raise ValueError(
+                "HiSparse global LRU requires contiguous head/dim host rows"
+            )
+        tok_stride_bytes = ref.stride(0) * elem_bytes
+        page_stride_bytes = tok_stride_bytes * page_size
+    elif ref.ndim == 2:
+        tok_stride_bytes = ref.stride(0) * elem_bytes
+        page_stride_bytes = tok_stride_bytes * page_size
+    else:
+        raise ValueError(f"Unsupported host ref ndim={ref.ndim}")
+    if tok_stride_bytes < min_row_bytes:
+        raise ValueError(
+            "HiSparse global LRU needs pinned host rows covering device KV"
+        )
+    return ref.data_ptr(), page_stride_bytes, tok_stride_bytes
+
+
 class HiSparseGlobalLRUBuffer:
     """Global cross-request (and optionally cross-layer) exact-LRU HiSparse buffer."""
 
@@ -461,7 +572,10 @@ class HiSparseGlobalLRUBuffer:
         max_host_slots: int,
         device: str = "cuda",
         guard_epochs: int = 2,
-        unified_cross_layer_pool: Optional[torch.Tensor] = None,
+        unified_cross_layer_pool: Optional[
+            torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+        ] = None,
+        max_rows: Optional[int] = None,
     ):
         self.pool = token_to_kv_pool
         self.req_to_token = req_to_token_pool.req_to_token
@@ -471,20 +585,58 @@ class HiSparseGlobalLRUBuffer:
         self.guard_epochs = int(guard_epochs)
         if self.guard_epochs < 0:
             raise ValueError(f"guard_epochs must be non-negative, got {guard_epochs}")
-        self.unified_cross_layer_pool = unified_cross_layer_pool
+
+        self.is_qsa = hasattr(token_to_kv_pool, "qsa_compressed_k_buffer_pool")
+        self.unified_cross_layer_pool = None
+        self.unified_k_pool: Optional[torch.Tensor] = None
+        self.unified_v_pool: Optional[torch.Tensor] = None
+        if unified_cross_layer_pool is not None:
+            if self.is_qsa:
+                if (
+                    not isinstance(unified_cross_layer_pool, tuple)
+                    or len(unified_cross_layer_pool) != 2
+                ):
+                    raise ValueError(
+                        "QSA unified_cross_layer_pool must be a (unified_k, unified_v) tuple"
+                    )
+                self.unified_k_pool, self.unified_v_pool = unified_cross_layer_pool
+                if (
+                    not self.unified_k_pool.is_contiguous()
+                    or not self.unified_v_pool.is_contiguous()
+                ):
+                    raise ValueError(
+                        "QSA unified_cross_layer_pool tensors must be contiguous"
+                    )
+            else:
+                self.unified_cross_layer_pool = unified_cross_layer_pool
 
         rows, context = self.req_to_token.shape
-        layers = self.pool.layer_num
-        self.layer_num = layers
         self.max_reqs = rows
+        self.max_rows = rows if max_rows is None else max(rows, int(max_rows))
 
-        self.index_buffers = [
-            b for b in self.pool.index_k_with_scale_buffer if b.shape[0] > 0
-        ]
-        self.base_pages = self.pool.size // self.page_size + 1
-        self.index_pages = (
-            self.index_buffers[0].shape[0] if self.index_buffers else self.base_pages
-        )
+        if self.is_qsa:
+            layers = len(self.pool.full_attention_layer_id_mapping)
+            self.k_buffers = self.pool.full_kv_pool.k_buffer
+            self.v_buffers = self.pool.full_kv_pool.v_buffer
+            self.index_buffers = self.pool.qsa_compressed_k_buffer_pool
+            self.qsa_compressed_page_size = self.pool.qsa_compressed_page_size
+            self.base_pages = self.pool.qsa_base_pages
+            self.index_pages = self.pool.qsa_index_pages
+        else:
+            layers = self.pool.layer_num
+            self.k_buffers = ()
+            self.v_buffers = ()
+            self.index_buffers = [
+                b for b in self.pool.index_k_with_scale_buffer if b.shape[0] > 0
+            ]
+            self.qsa_compressed_page_size = 1
+            self.base_pages = self.pool.size // self.page_size + 1
+            self.index_pages = (
+                self.index_buffers[0].shape[0]
+                if self.index_buffers
+                else self.base_pages
+            )
+        self.layer_num = layers
 
         self.host_locs = torch.full(
             (rows, context), -1, dtype=torch.int64, device=device
@@ -492,6 +644,12 @@ class HiSparseGlobalLRUBuffer:
         self.protected_lens = torch.zeros(rows, dtype=torch.int64, device=device)
         self.num_real_reqs = torch.zeros(1, dtype=torch.int32, device=device)
         self.host_bindings = torch.zeros((layers, 2), dtype=torch.int64, device=device)
+        self.k_host_bindings = torch.zeros(
+            (layers, 3), dtype=torch.int64, device=device
+        )
+        self.v_host_bindings = torch.zeros(
+            (layers, 3), dtype=torch.int64, device=device
+        )
         self.host_pool = None
         self.host_gen = torch.zeros(max_host_slots, dtype=torch.int32, device=device)
 
@@ -510,7 +668,8 @@ class HiSparseGlobalLRUBuffer:
         self.bucket_mask = self.num_buckets - 1
         dir_width = self.num_buckets * _WAYS + 1024
 
-        self.num_dirs = 1 if unified_cross_layer_pool is not None else layers
+        unified = self._is_unified()
+        self.num_dirs = 1 if unified else layers
         self.dir_keys = torch.full(
             (self.num_dirs, dir_width), -1, dtype=torch.int64, device=device
         )
@@ -541,7 +700,7 @@ class HiSparseGlobalLRUBuffer:
             (self.num_dirs, 1), dtype=torch.int32, device=device
         )
 
-        max_occ = rows * self.top_k
+        max_occ = self.max_rows * self.top_k
         self.max_miss = max_occ
         self.occ_keys = torch.empty((max_occ,), dtype=torch.int64, device=device)
         self.occ_resident = torch.empty((max_occ,), dtype=torch.int32, device=device)
@@ -554,10 +713,70 @@ class HiSparseGlobalLRUBuffer:
         )
         self.miss_count = torch.zeros((1,), dtype=torch.int32, device=device)
         self.result = torch.full(
-            (rows, self.top_k), -1, dtype=torch.int32, device=device
+            (self.max_rows, self.top_k), -1, dtype=torch.int32, device=device
         )
 
+    def _is_unified(self) -> bool:
+        return (
+            self.unified_k_pool is not None
+            if self.is_qsa
+            else self.unified_cross_layer_pool is not None
+        )
+
+    def _local_layer_id(self, layer_id: int) -> int:
+        if self.is_qsa:
+            return self.pool._transfer_full_attention_id(layer_id)
+        return layer_id - self.pool.start_layer
+
+    def decode_kv_buffers(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (k_buf, v_buf) indexed by swap_in_selected_pages for a QSA layer."""
+        if not self.is_qsa:
+            raise RuntimeError("decode_kv_buffers is only supported for QSA pools")
+        if self.unified_k_pool is not None and self.unified_v_pool is not None:
+            return self.unified_k_pool, self.unified_v_pool
+        local_layer = self._local_layer_id(layer_id)
+        return self.k_buffers[local_layer], self.v_buffers[local_layer]
+
     def attach_host_pool(self, host_pool, *, layer_offset: int = 0) -> None:
+        if self.is_qsa:
+            k_refs = host_pool.k_data_refs[layer_offset : layer_offset + self.layer_num]
+            v_refs = host_pool.v_data_refs[layer_offset : layer_offset + self.layer_num]
+            if len(k_refs) != self.layer_num or len(v_refs) != self.layer_num:
+                raise ValueError("HiSparse global LRU host/device layer counts differ")
+            k_bindings = []
+            v_bindings = []
+            for idx, (k_ref, v_ref) in enumerate(zip(k_refs, v_refs)):
+                dst_k = (
+                    self.unified_k_pool
+                    if self.unified_k_pool is not None
+                    else self.k_buffers[idx]
+                )
+                dst_v = (
+                    self.unified_v_pool
+                    if self.unified_v_pool is not None
+                    else self.v_buffers[idx]
+                )
+                k_row_bytes = dst_k[0].numel() * dst_k.element_size()
+                v_row_bytes = dst_v[0].numel() * dst_v.element_size()
+                k_bindings.append(
+                    _host_ref_strides_bytes(
+                        k_ref, page_size=self.page_size, min_row_bytes=k_row_bytes
+                    )
+                )
+                v_bindings.append(
+                    _host_ref_strides_bytes(
+                        v_ref, page_size=self.page_size, min_row_bytes=v_row_bytes
+                    )
+                )
+            self.k_host_bindings.copy_(
+                torch.tensor(k_bindings, dtype=torch.int64, device=self.device)
+            )
+            self.v_host_bindings.copy_(
+                torch.tensor(v_bindings, dtype=torch.int64, device=self.device)
+            )
+            self.host_pool = host_pool
+            return
+
         refs = host_pool.data_refs[layer_offset : layer_offset + self.layer_num]
         if len(refs) != self.layer_num:
             raise ValueError("HiSparse global LRU host/device layer counts differ")
@@ -579,16 +798,27 @@ class HiSparseGlobalLRUBuffer:
         )
         self.host_pool = host_pool
 
-    def prepare_forward(self, forward_batch) -> None:
+    def prepare_decode_rows(self, num_rows: int) -> None:
         if self.num_real_reqs.is_cuda and torch.cuda.is_current_stream_capturing():
             return
-        self.num_real_reqs.fill_(
+        self.num_real_reqs.fill_(max(0, int(num_rows)))
+
+    def prepare_forward(self, forward_batch) -> None:
+        self.prepare_decode_rows(
             0 if forward_batch.forward_mode.is_idle() else forward_batch.batch_size
         )
 
     def preserve_index(self, device_tokens: torch.Tensor, host_tokens: torch.Tensor):
         source = device_tokens[:: self.page_size] // self.page_size
         destination = self.base_pages + host_tokens[:: self.page_size] // self.page_size
+        if self.is_qsa:
+            cps = self.qsa_compressed_page_size
+            offsets = torch.arange(cps, device=source.device)
+            src_rows = (source[:, None] * cps + offsets[None, :]).reshape(-1)
+            dst_rows = (destination[:, None] * cps + offsets[None, :]).reshape(-1)
+            for buffer in self.index_buffers:
+                buffer[dst_rows] = buffer[src_rows]
+            return
         for buffer in self.index_buffers:
             buffer[destination] = buffer[source]
 
@@ -632,10 +862,12 @@ class HiSparseGlobalLRUBuffer:
                 f"got {tuple(top_k_result.shape)}"
             )
 
-        local_layer = layer_id - self.pool.start_layer
-        unified = self.unified_cross_layer_pool is not None
+        local_layer = self._local_layer_id(layer_id)
+        unified = self._is_unified()
         dir_id = 0 if unified else local_layer
         n_occ = num_reqs * self.top_k
+        if num_reqs > self.max_rows:
+            raise ValueError(f"Batch rows {num_reqs} exceeds max_rows {self.max_rows}")
         result = self.result[:num_reqs]
 
         # In unified mode, bump the shared epoch once per decode step (on layer 0).
@@ -707,6 +939,37 @@ class HiSparseGlobalLRUBuffer:
             N_OCC=n_occ,
             BLOCK_SIZE=256,
         )
+
+        if self.is_qsa:
+            dev_k = self.k_buffers[local_layer]
+            dev_v = self.v_buffers[local_layer]
+            dst_k, dst_v = self.decode_kv_buffers(layer_id)
+            dev_k_u8 = dev_k.view(torch.uint8)
+            dev_v_u8 = dev_v.view(torch.uint8)
+            dst_k_u8 = dst_k.view(torch.uint8)
+            dst_v_u8 = dst_v.view(torch.uint8)
+            k_item_bytes = dst_k[0].numel() * dst_k.element_size()
+            v_item_bytes = dst_v[0].numel() * dst_v.element_size()
+            _copy_planned_misses_kv_u8_kernel[(n_occ,)](
+                self.miss_src_loc,
+                self.miss_dst_phys,
+                self.miss_count,
+                self.k_host_bindings[local_layer],
+                self.v_host_bindings[local_layer],
+                dev_k_u8,
+                int(dev_k_u8.stride(0)),
+                dev_v_u8,
+                int(dev_v_u8.stride(0)),
+                dst_k_u8,
+                int(dst_k_u8.stride(0)),
+                dst_v_u8,
+                int(dst_v_u8.stride(0)),
+                PAGE_SIZE=self.page_size,
+                k_item_bytes=k_item_bytes,
+                v_item_bytes=v_item_bytes,
+                BLOCK_BYTES=1024,
+            )
+            return result
 
         dev_src_u8 = self.pool.kv_buffer[local_layer].view(torch.uint8)
         dst_u8 = self.unified_cross_layer_pool if unified else dev_src_u8
