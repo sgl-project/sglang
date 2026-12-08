@@ -94,6 +94,12 @@ class GroupedGemmaRMSNorm(nn.Module):
         return (x_norm * (1.0 + self.weight.float())).to(input_dtype)
 
 
+def _sm120_qwen_request_rows() -> int:
+    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+
+    return sm120_qwen_request_rows()
+
+
 class GatedResidual(nn.Module):
     def __init__(
         self,
@@ -258,11 +264,12 @@ class GatedResidual(nn.Module):
             )
             return mixed_input, (hyper_input, hyper_input, None)
 
-        # Past 16 rows the generic mix rounds differently, so batch-invariant mode stays on it.
+        # One request's rows on SM120 Qwen (at most the kernel's 16). Past 16 rows
+        # the generic mix rounds differently, so batch-invariant mode stays on it.
         if (
             self._sm120_mix_ok
             and hyper_input.ndim == 2
-            and hyper_input.shape[0] <= 16
+            and hyper_input.shape[0] <= min(16, _sm120_qwen_request_rows())
             and not is_batch_invariant_mode_enabled()
         ):
             from sglang.kernels.ops.gemm.hc_mix_sm120 import (

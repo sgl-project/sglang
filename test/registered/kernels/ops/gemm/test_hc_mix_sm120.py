@@ -99,13 +99,13 @@ _SM120_HC_KERNELS = [
 ]
 
 
-@torch.inference_mode()
-def test_batch_invariant_mode_skips_the_sm120_hc_kernels(monkeypatch):
+def _spied_gated_residual(monkeypatch, request_rows):
     import importlib
 
-    from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
     from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+    from sglang.srt.layers.quantization import unquant
 
+    monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", request_rows)
     calls = []
     for module_name, name in _SM120_HC_KERNELS:
         module = importlib.import_module(module_name)
@@ -122,13 +122,41 @@ def test_batch_invariant_mode_skips_the_sm120_hc_kernels(monkeypatch):
         hc_count=4, hidden_size=2048, hc_lowrank=256, hc_per_branch_norm=True
     )
     hc = GatedResidual(config, use_combine=False).cuda().to(torch.bfloat16)
-    x = torch.randn(16, 4 * 2048, device="cuda", dtype=torch.bfloat16)
+    return hc, calls
+
+
+@torch.inference_mode()
+def test_batch_invariant_mode_skips_the_sm120_hc_kernels(monkeypatch):
+    from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
+
+    hc, calls = _spied_gated_residual(monkeypatch, request_rows=8)
+    x = torch.randn(8, 4 * 2048, device="cuda", dtype=torch.bfloat16)
     hc.mix(x)
     assert calls
     calls.clear()
     with set_batch_invariant_mode(True):
         hc.mix(x)
     assert calls == []
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "request_rows, rows, used",
+    [
+        (8, 1, True),
+        (8, 8, True),
+        (8, 9, False),
+        (4, 5, False),
+        (32, 16, True),
+        (32, 17, False),
+        (0, 1, False),
+    ],
+)
+def test_sm120_hc_kernels_serve_one_qwen_request(monkeypatch, request_rows, rows, used):
+    """Only up to one request's rows (0 off SM120 or for non-Qwen models), capped at 16."""
+    hc, calls = _spied_gated_residual(monkeypatch, request_rows)
+    hc.mix(torch.randn(rows, 4 * 2048, device="cuda", dtype=torch.bfloat16))
+    assert bool(calls) == used
 
 
 if __name__ == "__main__":
