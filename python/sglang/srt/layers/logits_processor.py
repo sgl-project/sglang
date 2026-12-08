@@ -571,6 +571,10 @@ class LogitsProcessor(nn.Module):
         self.logit_scale = logit_scale
         self._lm_head_vp_group = lm_head_vp_group()
         self._lm_head_vp_spans_replicas = lm_head_vp_spans_replicas()
+        # The hidden rows of the largest captured decode step take the NVLink push.
+        self._lm_head_vp_slot_rows = (
+            get_exec().graph.cuda_graph_config.decode.max_bs or 0
+        ) * (get_spec().speculative_num_draft_tokens or 1)
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
         self.use_tp_lm_head_all_to_all = get_parallel().enable_tp_lm_head_all_to_all
         self.use_fp32_lm_head = get_exec().features.enable_fp32_lm_head or getattr(
@@ -1273,7 +1277,9 @@ class LogitsProcessor(nn.Module):
             padded = hidden_states.new_zeros((max_rows, hidden_states.shape[1]))
             padded[:local_rows].copy_(hidden_states)
         local_logits = self._compute_lm_head(
-            hidden_all_gather(group, padded), lm_head, embedding_bias
+            hidden_all_gather(group, padded, slot_rows=self._lm_head_vp_slot_rows),
+            lm_head,
+            embedding_bias,
         )
         apply_logit_scale(local_logits, self.logit_scale)
         out = logits_metadata.next_token_logits_buffer if use_logits_buffer else None

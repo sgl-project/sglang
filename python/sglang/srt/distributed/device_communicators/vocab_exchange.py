@@ -7,6 +7,7 @@ slice, and sends each peer back the slice of that peer's rows.
 from __future__ import annotations
 
 import functools
+import logging
 from typing import Optional
 
 import torch
@@ -16,31 +17,53 @@ from sglang.srt.distributed.device_communicators.symm_workspace import (
     v2_push_slot_bytes,
 )
 from sglang.srt.distributed.device_communicators.vocab_gather import (
+    NVLinkVocabGather,
     VocabGather,
     make_vocab_gather,
 )
 
-# A [102, 5120] BF16 hidden slice per rank; larger slices take NCCL.
-_PUSH_SLOT_BYTES = 1 << 20
+logger = logging.getLogger(__name__)
+
+# Arbitrary floor; a group of its own has no custom all-reduce slot to reuse.
+_MIN_PUSH_SLOT_BYTES = 1 << 20
 
 
 @functools.cache
-def vocab_gather_for(group, *, local_width: int, dtype: torch.dtype) -> VocabGather:
-    """The NVLink push gather for ``group`` where CUDA has one, else NCCL."""
-    # A --lm-head-vp-size group of its own has no custom all-reduce to size the slot.
-    return make_vocab_gather(
+def vocab_gather_for(
+    group, *, local_width: int, dtype: torch.dtype, slot_rows: int = 0
+) -> VocabGather:
+    """The NVLink push gather for ``group`` where CUDA has one, else NCCL.
+
+    Slices of up to ``slot_rows`` rows take the push path; larger ones take NCCL.
+    """
+    gather = make_vocab_gather(
         group,
         local_width=local_width,
         dtype=dtype,
         prefer_nvlink=torch.cuda.is_available() and torch.version.hip is None,
         symm_rows=0,
-        push_slot_bytes=v2_push_slot_bytes(group.cpu_group) or _PUSH_SLOT_BYTES,
+        push_slot_bytes=max(
+            v2_push_slot_bytes(group.cpu_group) or _MIN_PUSH_SLOT_BYTES,
+            slot_rows * local_width * dtype.itemsize,
+        ),
     )
+    if isinstance(gather, NVLinkVocabGather):
+        logger.info(
+            "Vocab gather on %s (width %d): NVLink push, slot %d KB",
+            group.unique_name,
+            local_width,
+            gather.slot_bytes >> 10,
+        )
+    return gather
 
 
-def hidden_all_gather(group, hidden: torch.Tensor) -> torch.Tensor:
+def hidden_all_gather(
+    group, hidden: torch.Tensor, *, slot_rows: int = 0
+) -> torch.Tensor:
     """``[rows, hidden]`` per rank -> ``[world_size * rows, hidden]``, rank-major."""
-    gather = vocab_gather_for(group, local_width=hidden.shape[1], dtype=hidden.dtype)
+    gather = vocab_gather_for(
+        group, local_width=hidden.shape[1], dtype=hidden.dtype, slot_rows=slot_rows
+    )
     return gather.gather_stacked(hidden.contiguous())
 
 
