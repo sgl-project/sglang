@@ -11,12 +11,13 @@ import torch
 
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.utils import get_global_tcp_store
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import is_cpu, is_cuda
+from sglang.srt.utils import is_cpu, is_cuda, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.eplb_manager import EPLBManager
@@ -255,10 +256,12 @@ class ElasticEPStateManager:
     def _select_device() -> torch.device:
         if is_cuda():
             return torch.device("cuda")
+        elif is_xpu():
+            return torch.device("xpu")
         elif is_cpu():
             return torch.device("cpu")
         else:
-            raise NotImplementedError("Only CUDA and CPU support elastic ep now.")
+            raise NotImplementedError("Only CUDA, XPU and CPU support elastic ep now.")
 
     @classmethod
     def _build_state(
@@ -1562,9 +1565,8 @@ def retire_barrier_post() -> _BarrierHandle:
 
 def retiree_local_cleanup() -> None:
     """CUDA quiesce, deactivate, then tear the backends down, all before sys.exit(0)."""
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
+    current_platform.synchronize()
+    current_platform.empty_cache()
     # Last Mooncake call: no tick follows, so nothing broadcasts once we are dropped.
     _mooncake_deactivate_self()
     _destroy_local_process_groups()

@@ -245,7 +245,7 @@ def measure_pre_model_load_memory(*, device: str, is_draft_worker: bool) -> floa
 
 def _resolve_backend(*, device: str) -> str:
     backend = get_default_distributed_backend(device)
-    if device == "cuda" and get_exec().moe.elastic_ep_backend == "mooncake":
+    if device in ("cuda", "xpu") and get_exec().moe.elastic_ep_backend == "mooncake":
         backend = "mooncake"
     return backend
 

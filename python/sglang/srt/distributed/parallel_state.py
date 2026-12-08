@@ -2657,7 +2657,11 @@ def init_distributed_environment(
             # Recover path also uses max_ws when equal to world_size (attach to pool).
             use_max_ws = use_max_ws or (recovered_rank and max_world_size == world_size)
             ar_size = max_world_size if use_max_ws else world_size
-            active_ranks = torch.zeros(ar_size, dtype=torch.int32, device="cuda")
+            active_ranks = torch.zeros(
+                ar_size,
+                dtype=torch.int32,
+                device=_group_coordinator_device(local_rank),
+            )
             active_ranks[:world_size] = 1
             if use_max_ws:
                 pg_options = MooncakeBackendOptions(

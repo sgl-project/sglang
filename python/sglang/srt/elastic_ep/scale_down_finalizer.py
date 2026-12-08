@@ -9,8 +9,6 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Dict, List, NoReturn, Optional
 
-import torch
-
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
     await_retirees_departed,
@@ -18,6 +16,7 @@ from sglang.srt.elastic_ep.elastic_ep import (
 from sglang.srt.elastic_ep.expert_map_repair import shrink_expert_metadata
 from sglang.srt.environ import envs
 from sglang.srt.eplb.eplb_manager import ExpertLayoutDivergence
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
@@ -99,7 +98,7 @@ def finalize_scale_down(
 
     ElasticEPStateManager.mark_syncing_new_world()
     # Drain lingering GPU work still holding an RDMA slot to a retiree pre-barrier.
-    torch.cuda.synchronize()
+    current_platform.synchronize()
     # Commit first, so a stuck barrier cannot strand old ep_size against new dp/mask.
     ElasticEPStateManager.commit_scale()
     scale_ready_barrier(target_size=target_size, log_tag="SURVIVOR")
