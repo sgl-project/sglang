@@ -33,10 +33,7 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.session.session_controller import (
-    Session,
-    SessionController,
-)
+from sglang.srt.session.session_controller import Session, SessionController
 from sglang.test.test_utils import CustomTestCase
 
 VOCAB = 1 << 20
@@ -381,7 +378,7 @@ class TestSessionShareHistory(CustomTestCase):
                 streaming=streaming,
                 share_history_supported=supported,
             )
-            # Aborting a request logs on rank 0 only.
+            # An abort logs on rank 0 only.
             with get_parallel().override(tp_rank=0):
                 (req,) = self._turns(session, share_history=True, count=1)
             self.assertIsNotNone(req.to_finish, (streaming, supported))

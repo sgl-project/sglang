@@ -465,7 +465,7 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
     ):
         """Input positions of the conv windows to snapshot for prefix caching: the
         last ``conv_kernel - 1`` tokens up to the last complete
-        ``mamba_cache_chunk_size`` boundary.
+        ``mamba_cache_chunk_size`` boundary, or an `exact_track_seqlen` depth.
 
         The padded tail is ZEROED, not left stale: the captured gather reads all
         ``batch_size`` rows while the track lengths cover only live requests, and

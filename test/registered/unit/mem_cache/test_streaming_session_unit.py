@@ -154,8 +154,8 @@ def test_finished_turn_leaves_its_record_in_the_slot():
 
 
 def test_a_turn_shares_only_under_its_sessions_tree_namespace():
-    """A turn's KV is also the session's path in the tree: inserting it under
-    another key namespace (new media, another cache salt) would own it twice."""
+    """Inserting a turn's KV under another key namespace than its session's
+    (new media, another cache salt) would own it twice."""
     tree_cache = _single_row_cache()
     _finished_turn(
         tree_cache, _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)

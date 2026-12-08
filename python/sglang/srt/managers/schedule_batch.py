@@ -374,26 +374,6 @@ def prefill_checkpoint_boundary(
     return prefix_len + extend_len // checkpoint_grid * checkpoint_grid
 
 
-def _advance_state_tracking(
-    *,
-    req_to_token_pool: ReqToTokenPool,
-    token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
-    req: Req,
-    boundary: int,
-    track_position: int,
-) -> None:
-    kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).advance(
-        req,
-        tracking=TrackingAdvance(
-            boundary=boundary,
-            last_position=track_position,
-            next_position=track_position
-            if get_exec().mamba.enable_mamba_extra_buffer_lazy
-            else req_to_token_pool.get_mamba_ping_pong_other_idx(track_position),
-        ),
-    )
-
-
 def branch_checkpoint(
     prefix_len: int,
     branching_seqlen: Optional[int],
@@ -1251,12 +1231,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
-            _advance_state_tracking(
-                req_to_token_pool=self.req_to_token_pool,
-                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-                req=req,
-                boundary=mamba_track_seqlen_aligned,
-                track_position=track_position,
+            self._advance_state_tracking(
+                req, boundary=mamba_track_seqlen_aligned, track_position=track_position
             )
 
         return _MambaRadixCacheV2TrackEntry(
@@ -1268,27 +1244,40 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     def _streaming_turn_track_entry(
         self, *, req: Req, checkpoint_grid: int, state_chunk_size: int
     ) -> _MambaRadixCacheV2TrackEntry:
-        """A streaming turn resumes where the last one ended, off the page grid,
-        so a checkpoint counted from its prefix names no radix page. Track the
-        last page boundary the extend crosses instead, at an exact depth
-        (`exact_track_seqlen`); the conv state there must lie inside the extend."""
+        """A streaming turn resumes off the page grid, so a checkpoint counted from
+        its prefix names no radix page: track the last page boundary the extend
+        crosses at an exact depth, which must leave a full state chunk inside it."""
         boundary = req.extend_end // checkpoint_grid * checkpoint_grid
         track_position = req.kv.mamba_next_track_idx
         if boundary - req.prefix_len < state_chunk_size:
             return _MambaRadixCacheV2TrackEntry(
                 track_mask=False, track_position=track_position, track_seqlen=-1
             )
-        _advance_state_tracking(
-            req_to_token_pool=self.req_to_token_pool,
-            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-            req=req,
-            boundary=boundary,
-            track_position=track_position,
+        self._advance_state_tracking(
+            req, boundary=boundary, track_position=track_position
         )
         return _MambaRadixCacheV2TrackEntry(
             track_mask=True,
             track_position=track_position,
             track_seqlen=exact_track_seqlen(boundary),
+        )
+
+    def _advance_state_tracking(
+        self, req: Req, *, boundary: int, track_position: int
+    ) -> None:
+        kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator).advance(
+            req,
+            tracking=TrackingAdvance(
+                boundary=boundary,
+                last_position=track_position,
+                next_position=(
+                    track_position
+                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
+                    else self.req_to_token_pool.get_mamba_ping_pong_other_idx(
+                        track_position
+                    )
+                ),
+            ),
         )
 
     def _collect_deferred_mamba_cow_and_clear(self, reqs):

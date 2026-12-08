@@ -1,5 +1,5 @@
 """Tracking windows preserve Torch's floor division, clamping, and padded rows,
-and end at the exact depth a track seqlen below -1 names."""
+and exact-depth rows."""
 
 import pytest
 import torch
@@ -84,8 +84,8 @@ def test_negative_offsets_large_prefixes_and_clamping(chunk, total, width):
 @requires_cuda
 @pytest.mark.parametrize("has_prefix", [False, True])
 def test_exact_depth_rows_end_off_the_chunk_grid(has_prefix):
-    # A normal row, a row that tracks nothing (-1), and rows that name an exact
-    # depth -(depth + 2): mid-chunk, on a chunk, and at the extend's end.
+    # Rows: normal, tracks nothing (-1), then exact depths mid-chunk, on a chunk,
+    # and at the extend's end.
     query_starts = torch.tensor([0, 600, 1200, 1800, 2400, 3000], device="cuda")
     base = torch.full((5,), 300 if has_prefix else 0, device="cuda")
     depths = torch.tensor([0, 0, 468, 512, 600], device="cuda") + base
@@ -108,7 +108,7 @@ def test_exact_depth_rows_end_off_the_chunk_grid(has_prefix):
         torch.cat([query_starts, query_starts[-1:]]), tracked, prefix, 6, 3, 5, 128
     )
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
-    # The exact rows end at their depth: 468, 512 and 600 tokens into the extend.
+    # Independent of the reference: the exact rows end 468, 512, 600 tokens in.
     torch.testing.assert_close(
         output[2:5, -1].cpu(),
         query_starts[2:5].cpu() + torch.tensor([468, 512, 600]) - 1,

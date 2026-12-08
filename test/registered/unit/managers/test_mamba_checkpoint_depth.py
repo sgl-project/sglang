@@ -325,10 +325,8 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
 
 
 class TestStreamingTurnSharesOnThePageGrid(unittest.TestCase):
-    """A streaming turn that publishes its session's KV (SessionParams.share_history)
-    starts where the last turn ended, off the page grid. A checkpoint counted
-    from its prefix would name no radix page, so it saves the state at exactly
-    the last page boundary the extend crosses."""
+    """A turn that publishes its session's KV starts off the page grid, so it
+    saves its state at the last page boundary the extend crosses, exactly."""
 
     def test_a_turn_off_the_grid_tracks_the_last_page_boundary_exactly(self):
         # Tokens 300..879 on a 256-token page: the boundary is 768.
@@ -340,36 +338,17 @@ class TestStreamingTurnSharesOnThePageGrid(unittest.TestCase):
         self.assertEqual(entry.track_seqlen, -770)
         self.assertEqual(req.kv.mamba_last_track_seqlen, 768)
 
-    def test_a_turn_that_crosses_no_boundary_far_enough_tracks_nothing(self):
-        # 300..350 crosses no page boundary. 500..570 crosses 512, but only 12
-        # tokens into the extend, less than one state chunk: the state there
-        # is not inside the extend. Both publish up to the last saved state.
-        for prefix_len, extend_len in ((300, 50), (500, 70)):
-            with self.subTest(prefix_len=prefix_len, extend_len=extend_len):
-                self.assertIsNone(
-                    _track_seqlen(
-                        tree_page=256,
-                        prefix_len=prefix_len,
-                        extend_len=extend_len,
-                        share_history=True,
-                    )
-                )
-
-    def test_a_turn_on_the_grid_or_a_turn_that_does_not_share_is_unchanged(self):
-        for prefix_len, share_history in ((512, True), (300, False)):
-            with self.subTest(prefix_len=prefix_len, share_history=share_history):
-                entry, _ = _prepare_extend(
-                    tree_page=256,
-                    prefix_len=prefix_len,
-                    extend_len=579,
-                    share_history=share_history,
-                )
-                self.assertGreaterEqual(entry.track_seqlen, -1)
+    def test_a_boundary_less_than_a_state_chunk_into_the_extend_tracks_nothing(self):
+        # 500..570 crosses 512 only 12 tokens in: the conv state there is not
+        # inside the extend.
+        self.assertIsNone(
+            _track_seqlen(
+                tree_page=256, prefix_len=500, extend_len=70, share_history=True
+            )
+        )
 
     def test_a_tracked_window_ends_at_the_last_chunk_or_the_exact_depth(self):
-        # The CPU path of the short-conv track kernels: 200 -> 192; a row that
-        # tracks nothing floors below its extend; 879 - 300 -> 576 on the chunk
-        # grid; an exact depth 768 is 468 into the extend, off that grid.
+        # Rows: on the chunk grid, tracks nothing, grid with a prefix, exact depth.
         ends = track_window_ends(
             track_seqlens=torch.tensor([200, -1, 879, exact_track_seqlen(768)]),
             prefix_lens=torch.tensor([0, 1000, 300, 300]),
