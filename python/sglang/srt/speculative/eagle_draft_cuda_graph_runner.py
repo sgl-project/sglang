@@ -99,6 +99,19 @@ def _relay_private_inputs() -> frozenset[str]:
     return frozenset()
 
 
+def _clamp_topk_for_graph(
+    topk_p: torch.Tensor, topk_index: torch.Tensor, vocab_size: int
+):
+    """Keep malformed draft top-k inputs inside the captured graph's domain.
+
+    ``maybe_detect_oob`` is the assertion path when async asserts are enabled;
+    this clamp is the fallback for disabled asserts so the static graph buffer
+    cannot receive an out-of-range index. Detecting a changed value here would
+    need a GPU sync on every replay, so it is intentionally silent.
+    """
+    return topk_p.clamp(0.0, 1.0), topk_index.clamp(0, vocab_size - 1)
+
+
 class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     """EAGLE draft cuda-graph runner.
 
@@ -709,10 +722,12 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ]
         if not _topk_in_place(forward_batch.spec_info, buffers):
             copy_dsts += [buffers.topk_p[:raw_bs], buffers.topk_index[:raw_bs]]
-            copy_srcs += [
+            topk_p, topk_index = _clamp_topk_for_graph(
                 forward_batch.spec_info.topk_p,
                 forward_batch.spec_info.topk_index,
-            ]
+                self.model_runner.model_config.vocab_size,
+            )
+            copy_srcs += [topk_p, topk_index]
         if self.model_runner.model_config.model_is_mrope:
             if bs != raw_bs or forward_batch.mrope_positions is None:
                 buffers.mrope_positions.zero_()
