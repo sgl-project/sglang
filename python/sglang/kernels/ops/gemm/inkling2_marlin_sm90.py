@@ -654,7 +654,6 @@ def _swiglu_fake_quantize_mxfp8(
     UP_CAP: tl.constexpr,
     split_stride=0,
     SPLITS: tl.constexpr = 1,
-    QUANT: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     expert = tl.load(Ids + row) - start
@@ -668,14 +667,12 @@ def _swiglu_fake_quantize_mxfp8(
     gate, up = gate.to(tl.float32), up.to(tl.float32)
     y = _capped_swiglu(gate, up, tl.load(Gammas + row), GATE_CAP, UP_CAP)
     y = y.to(tl.bfloat16).to(tl.float32)
-    if QUANT:
-        values, exponent = _mxfp8_block(tl.reshape(y, (BLOCK // 32, 32)))
-        q = values.to(tl.float32) * _ue8m0(exponent)[:, None]
-        y = tl.reshape(q, (BLOCK,))
-    tl.store(Y + row * N + cols, y.to(tl.bfloat16), mask)
+    values, exponent = _mxfp8_block(tl.reshape(y, (BLOCK // 32, 32)))
+    q = values.to(tl.float32) * _ue8m0(exponent)[:, None]
+    tl.store(Y + row * N + cols, tl.reshape(q, (BLOCK,)).to(tl.bfloat16), mask)
 
 
-def swiglu_fake_quantize_mxfp8(acc, ids, gammas, start, num_local, caps, quantize=True):
+def swiglu_fake_quantize_mxfp8(acc, ids, gammas, start, num_local, caps):
     """routed_swiglu of the BF16 w13 output rows (source order) followed by the MXFP8
     fake quantization of the w2 input; rows not routed here are left unset. acc may
     be (splits, rows, 2 * width) FP32 split-K partials, summed and rounded here."""
@@ -695,7 +692,6 @@ def swiglu_fake_quantize_mxfp8(acc, ids, gammas, start, num_local, caps, quantiz
             *caps,
             split_stride=acc.numel() if splits > 1 else 0,
             SPLITS=splits,
-            QUANT=quantize,
             enable_fp_fusion=False,
         )
     return y

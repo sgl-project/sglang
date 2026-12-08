@@ -18,6 +18,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.moe.inkling2_experts_sm90 import _ue8m0
+from sglang.kernels.ops.moe.inkling2_moe import _capped_swiglu
 from sglang.kernels.ops.moe.inkling2_route import ROUTE_MAX_IDS, route_metadata
 from sglang.kernels.ops.moe.inkling_moe import (
     compute_expert_block_metadata,
@@ -599,3 +600,62 @@ def expert_gemm(
             num_stages=cfg.stages,
         )
     return partials if cfg.split_k > 1 else out.unsqueeze(0)
+
+
+@triton.jit
+def _swiglu_bf16(
+    X,
+    Ids,
+    Gammas,
+    Y,
+    start,
+    num_local,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+    GATE_CAP: tl.constexpr,
+    UP_CAP: tl.constexpr,
+    split_stride=0,
+    SPLITS: tl.constexpr = 1,
+):
+    row = tl.program_id(0).to(tl.int64)
+    expert = tl.load(Ids + row) - start
+    if (expert < 0) | (expert >= num_local):
+        return
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < N
+    offs = row * 2 * N + 2 * cols
+    gate = tl.load(X + offs, mask, other=0)
+    up = tl.load(X + offs + 1, mask, other=0)
+    if SPLITS > 1:  # split-K partials: their sum in split order, as a BF16 reduce
+        for split in tl.static_range(1, SPLITS):
+            gate += tl.load(X + split * split_stride + offs, mask, other=0)
+            up += tl.load(X + split * split_stride + offs + 1, mask, other=0)
+        gate, up = gate.to(tl.bfloat16), up.to(tl.bfloat16)
+    gate, up = gate.to(tl.float32), up.to(tl.float32)
+    y = _capped_swiglu(gate, up, tl.load(Gammas + row), GATE_CAP, UP_CAP)
+    tl.store(Y + row * N + cols, y.to(tl.bfloat16), mask)
+
+
+def swiglu_bf16(acc, ids, gammas, start, num_local, caps, block=256):
+    """BF16 capped SwiGLU times the route weight of expert_gemm's w13 result
+    (interleaved gate/up rows in source order; split-K partials are summed in split
+    order and rounded to BF16 first). Rows not routed to this rank are left unset."""
+    splits = acc.shape[0]
+    rows, width = acc.shape[1], acc.shape[2] // 2
+    y = torch.empty((rows, width), dtype=torch.bfloat16, device=acc.device)
+    if rows:
+        _swiglu_bf16[(rows, triton.cdiv(width, block))](
+            acc,
+            ids,
+            gammas,
+            y,
+            start,
+            num_local,
+            width,
+            block,
+            *caps,
+            split_stride=acc[0].numel() if splits > 1 else 0,
+            SPLITS=splits,
+            enable_fp_fusion=False,
+        )
+    return y

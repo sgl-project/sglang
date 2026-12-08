@@ -287,14 +287,8 @@ class Inkling2QuarkExperts(nn.Module):
             num_experts=num_global,
             zero_point=self.w13_weight_zero_point,
         )
-        hidden = marlin_sm90.swiglu_fake_quantize_mxfp8(
-            acc,
-            flat,
-            gammas,
-            start,
-            num_local,
-            (self.gate_cap, self.up_cap),
-            quantize=False,
+        hidden = experts_hip.swiglu_bf16(
+            acc, flat, gammas, start, num_local, (self.gate_cap, self.up_cap)
         )
         down = experts_hip.expert_gemm(
             hidden,

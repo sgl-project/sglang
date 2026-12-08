@@ -516,7 +516,6 @@ def test_moe_forward_routes_unquantized_input(monkeypatch, variant):
         assert module is experts and seen_x is x and rest == ["weights", "ids", combine]
     # a prefill step on this rank reads every input row
     assert layer.local_input_rows(4096, combine=True) is None
-    _target(monkeypatch, variant).load_weights(list(_export(variant).items()))
 
 
 def test_expert_parallel_sums_are_reduced_over_the_expert_group(monkeypatch):
@@ -572,9 +571,8 @@ def test_config_json_to_layout_to_the_real_model(tmp_path, variant):
     assert len(model.llm.layers) == 24
     for layer in model.llm.layers:
         assert isinstance(layer.mlp.experts, quark.Inkling2QuarkExperts)
-        w13 = (
-            layer.mlp.experts.w13_weight
-        )  # 128 experts, hidden 2304, intermediate 1152
+        # 128 experts, hidden 2304, intermediate 1152
+        w13 = layer.mlp.experts.w13_weight
         assert (w13.shape, w13.dtype) == (
             ((128, 2304, 1152), U8)
             if EXPERT_FORMAT[variant] == "mxfp4"

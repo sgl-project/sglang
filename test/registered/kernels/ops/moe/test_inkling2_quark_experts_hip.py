@@ -12,7 +12,6 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
 from sglang.srt.layers.quantization import fp8_utils
-from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.models.inkling_common import inkling2_moe as moe
 from sglang.srt.models.inkling_common.inkling2_quark import (
@@ -22,7 +21,12 @@ from sglang.srt.models.inkling_common.inkling2_quark import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.kernels.gluon_moe_reference import quantize_dequantize
+from sglang.test.cpu_test_utils import native_w8a8_per_token_matmul
+from sglang.test.kernels.gluon_moe_reference import (
+    dequantize_weight,
+    quantize_dequantize,
+)
+from sglang.test.kernels.moe_lora import rel_l2
 
 register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
 
@@ -53,11 +57,6 @@ REPEAT_TOL = 0.01  # two runs differ by BF16 rounding of aiter's output (2**-9)
 
 
 # --- references and synthetic packed experts ---------------------------------------
-def rel_l2(a, b):
-    a, b = a.double(), b.double()
-    return float((a - b).norm() / b.norm())
-
-
 def unpack_n8(packed):
     """int32 [..., R, C/8] AutoAWQ words -> [..., R, C] values 0..15 (nibble i holds
     column (0, 2, 4, 6, 1, 3, 5, 7)[i])."""
@@ -77,17 +76,6 @@ def dequant_uint4(weight, scale, zero_point):
         grouped = q.reshape(k // 128, 128, n) - zp[:, None]
         out.append((grouped * s.float()[:, None]).reshape(k, n).t().bfloat16())
     return torch.stack(out)
-
-
-def dequant_mxfp4(weight, scale):
-    """weight uint8 [E, N, K/2], E8M0 scale [E, N, K/32] -> BF16 [E, N, K]."""
-    table = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=weight.device)
-    value = torch.stack(
-        [table[(weight & 0xF).long()], table[(weight >> 4).long()]], -1
-    ).reshape(*weight.shape[:-1], -1)
-    blocks = value.reshape(*value.shape[:-1], -1, 32)
-    power = scale.view(torch.float8_e8m0fnu).float()
-    return (blocks * power.unsqueeze(-1)).reshape(value.shape).bfloat16()
 
 
 def synth_uint4(experts, n, k, seed):
@@ -120,7 +108,9 @@ def synth_mxfp4(experts, n, k, seed):
         118, 125, (experts, n, k // 32), generator=g, dtype=torch.uint8
     )
     weight, scale = weight.cuda(), scale.cuda()
-    return {"weight": weight, "scale": scale, "expected": dequant_mxfp4(weight, scale)}
+    # E2M1 times a power of two: exact in BF16
+    expected = dequantize_weight(weight, scale).bfloat16()
+    return {"weight": weight, "scale": scale, "expected": expected}
 
 
 def make_inputs(tokens, num_experts, seed, x_scale=1.0, outliers=False):
@@ -239,6 +229,32 @@ def test_uint4_forward_equals_the_torch_pipeline(uint4, tokens):
     assert rel_l2(routed.rows, ref_sums) <= UINT4_TOL_SUMS
 
 
+@pytest.mark.parametrize("splits", (1, 3))
+def test_uint4_swiglu_sums_the_partials_then_applies_the_route_weight(splits):
+    """swiglu_bf16 on the w13 result (interleaved gate/up, source rows): the partials
+    summed and rounded to BF16, the capped SwiGLU times the route weight, one BF16
+    rounding; rows of other ranks' experts are not read."""
+    tokens, start, num_local = 64, 4, 8
+    x, gammas, ids = make_inputs(tokens, E, 7)
+    rows = ids.numel()
+    if splits == 1:
+        acc = (torch.randn(1, rows, 2 * I, device="cuda") * 4).bfloat16()
+        gate_up = acc[0].float()
+    else:
+        acc = torch.randn(splits, rows, 2 * I, device="cuda") * 2
+        gate_up = acc.sum(0).bfloat16().float()
+    flat = ids.flatten()
+    local = (flat >= start) & (flat < start + num_local)
+    acc[:, ~local] = float("nan")  # must not reach the routed rows
+    out = experts_hip.swiglu_bf16(
+        acc, flat, gammas.flatten(), start, num_local, (GATE_CAP, UP_CAP)
+    )
+    ref = moe._capped_swiglu(gate_up, gammas.flatten(), GATE_CAP, UP_CAP).bfloat16()
+    assert out.dtype == torch.bfloat16 and out.shape == (rows, I)
+    # within one BF16 rounding step: the kernel's exp and tanh are not torch's
+    torch.testing.assert_close(out[local], ref[local], rtol=2**-7, atol=1e-5)
+
+
 # one case per row of the config table (a rank of 16 of 128 experts), the model's w13
 # and w2 shapes
 GEMM_CASES = [
@@ -273,6 +289,21 @@ def test_uint4_decoder_matches_the_dequant_oracle(tokens, n, k):
     ref, local = reference_grouped(x, data["expected"], ids, TOP_K, start)
     assert local.any() and rel_l2(out[local], ref[local]) <= 1e-5
     assert torch.equal(run()[local], out[local])
+
+
+@pytest.mark.parametrize("tokens", (1, 64, 513))
+def test_uint4_expert_parallel_ranks_add_up_to_the_full_result(uint4, tokens):
+    x, weights, ids = make_inputs(tokens, E, tokens, x_scale=0.25)
+    partial = []
+    for rank in range(2):
+        with ep_group(2, rank):
+            experts = build_experts(UINT4, E, *uint4)
+            partial.append(experts(x, weights, ids, combine=False).rows)
+        part = slice(rank * E // 2, (rank + 1) * E // 2)
+        expected = uint4_oracle_sums(uint4, x, weights, ids, part)
+        assert rel_l2(partial[rank], expected) <= UINT4_TOL_SUMS
+    full = uint4_oracle_sums(uint4, x, weights, ids)
+    assert rel_l2(partial[0] + partial[1], full) <= UINT4_TOL_SUMS
 
 
 @pytest.mark.parametrize("tokens", (1, 8, 64))
@@ -438,10 +469,8 @@ FP8_SPEC = dict(
         dtype="fp8_e4m3", qscheme="per_channel", per_token=True, is_dynamic=True
     ),
 )
-FP8_RELATIVE_L2, BF16_RELATIVE_L2 = (
-    1e-2,
-    1e-3,
-)  # a BF16 GEMM on dequantized weights: 1.9e-2
+# FP8 projections vs the FP8 reference; skipping the activation quantization is 1.9e-2
+FP8_RELATIVE_L2, BF16_RELATIVE_L2 = 1e-2, 1e-3
 PIECES = ("q", "k", "v", "r", "gate", "sinks")
 FP8_PROJECTIONS = {"q": "wq_du", "k": "wk_dv", "v": "wv_dv", "gate": "gate_attn"}
 BF16_PROJECTIONS = {"r": "wr_du", "sinks": "attn_sink_proj"}
@@ -558,11 +587,14 @@ def activations(tokens, columns, seed):
 
 
 def fp8_reference(x, weight, scale):
-    """x [T, K] against FP8 weight [N, K] with one scale per output channel."""
+    """x [T, K], quantized to FP8 per token, against FP8 weight [N, K] with one scale
+    per output channel."""
     x = x.float()
     token_scale = x.abs().amax(-1, keepdim=True).clamp_min(1e-10) / 448.0
     quantized = (x * (1.0 / token_scale)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    return (quantized.float() @ weight.float().T) * token_scale * scale.float()
+    return native_w8a8_per_token_matmul(
+        quantized, weight, token_scale, scale.float(), None, torch.float32
+    )
 
 
 @pytest.mark.parametrize("tokens", (1, 8, 64, 513))
@@ -578,9 +610,8 @@ def test_fp8_attention_projections_match_the_fp8_reference(
     pieces = dict(zip(PIECES, attn._project_qkvr(x)))
     torch.cuda.synchronize()
     one_fp8_linear(fp8_calls)
-    assert (
-        len({piece.stride() for piece in pieces.values()}) == 1
-    )  # the prologue's stride
+    # views of one stacked output
+    assert len({piece.stride() for piece in pieces.values()}) == 1
     for piece, name in FP8_PROJECTIONS.items():
         reference = fp8_reference(
             x,
