@@ -49,7 +49,7 @@ class _Req:
         self.arrival_processed_tokens = 0
         self.cache_request_handle = None
         self.time_stats = SimpleNamespace(wait_queue_entry_time=0.0)
-        self.kv = SimpleNamespace(holds_kv=holds_row)
+        self.kv = SimpleNamespace(holds_kv=holds_row, holds_mamba=False)
         self.beam_group = None
         self.token_indices_to_pool = None
 
