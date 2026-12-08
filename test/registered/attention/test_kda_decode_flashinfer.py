@@ -219,6 +219,40 @@ def test_kda_target_verify_flashinfer_matches_triton(batch_size, num_spec):
     assert o_err.mean().item() < 1e-3, f"verify out mean diff {o_err.mean().item():.2e}"
 
 
+@pytest.mark.parametrize("batch_size,num_spec", [(1, 7), (8, 3)])
+def test_kda_target_verify_flashinfer_strided_qkv(batch_size, num_spec):
+    """Strided q/k/v views of a packed qkv projection must verify exactly like
+    contiguous q/k/v."""
+    torch.manual_seed(2000 + batch_size + num_spec)
+    d = _make_verify_inputs(batch_size, 1 + num_spec)
+    qk, vd = H * K, HV * V
+    qkv = torch.cat(
+        [
+            d["q"].reshape(1, d["seq"], qk),
+            d["k"].reshape(1, d["seq"], qk),
+            d["v"].reshape(1, d["seq"], vd),
+        ],
+        dim=-1,
+    )
+    strided = dict(
+        d,
+        q=qkv[..., :qk].view(1, d["seq"], H, K),
+        k=qkv[..., qk : 2 * qk].view(1, d["seq"], H, K),
+        v=qkv[..., 2 * qk :].view(1, d["seq"], HV, V),
+    )
+    assert not strided["q"].is_contiguous()
+    fi = FlashInferKDAKernel()
+
+    ref_states = d["intermediate_states"].clone()
+    ref_out = _verify(fi, d, d["ssm"].clone(), ref_states).float()
+    got_states = d["intermediate_states"].clone()
+    out = _verify(fi, strided, d["ssm"].clone(), got_states).float()
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(got_states, ref_states, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "batch_size,num_spec,extra_steps",
     [(1, 7, 0), (8, 7, 0), (32, 3, 2)],
