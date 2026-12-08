@@ -1732,14 +1732,21 @@ class UnifiedRadixCache(BasePrefixCache):
     def maybe_hand_to_session(self, req: Req) -> None:
         self.session.take(req)
 
-    def free_kv_row(self, kv: ReqKvInfo, ranges: list[tuple[int, int]]) -> None:
+    def free_kv_row(
+        self,
+        kv: ReqKvInfo,
+        ranges: list[tuple[int, int]],
+        *,
+        rotation_base: Optional[int] = None,
+    ) -> None:
         # A restore's host-to-device copy may still be writing this row's
         # pages; they must not return to the allocator before it finishes.
         self._finish_restore(kv)
         if len(self.window_slots()) > 1:
+            # Window pools never run under logical-page KV sharding.
             self.kv_storage().free_row(kv, ranges)
         else:
-            super().free_kv_row(kv, ranges)
+            super().free_kv_row(kv, ranges, rotation_base=rotation_base)
 
     def claim_kv_row(self, req: Req) -> bool:
         if (
