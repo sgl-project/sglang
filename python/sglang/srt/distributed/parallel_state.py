@@ -52,6 +52,9 @@ from sglang.srt.distributed.utils import (
     set_global_tcp_store,
 )
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+    record_arc_allreduce,
+)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -1153,6 +1156,8 @@ class GroupCoordinator:
             torch_symm_mem_comm.all_reduce(input_, out=input_)
         else:
             torch.distributed.all_reduce(input_, group=self.device_group)
+            if input_.is_xpu:
+                record_arc_allreduce(self.device_group, input_)
 
     def reduce_scatter_along_dim(
         self, input_: torch.Tensor, dim: int = -1
@@ -1389,10 +1394,11 @@ class GroupCoordinator:
         return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
-        # Aiter custom all-gather (ROCm). Set SGLANG_USE_AITER_AG=0 to disable.
-        # Aiter's should_custom_ag still owns shape/layout validation:
-        # 16B alignment, weak-contiguous, supported topology, and per-rank
-        # size <= max_size/(world*2).
+        # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4.
+        # Set SGLANG_USE_AITER_AG=0 to disable both.
+        # The communicator's should_custom_ag owns shape/layout validation
+        # (for AITER: 16B alignment, weak-contiguous, supported topology, and
+        # per-rank size <= max_size/(world*2)).
         # On a hit, writes directly into the caller's pre-allocated `output` via
         # all_gather_reg during CUDA-graph capture, and all_gather_unreg
         # under torch_memory_saver and other paths.
@@ -2381,10 +2387,6 @@ def get_shared_experts_tp_group() -> GroupCoordinator:
 
 def get_attn_cp_group() -> GroupCoordinator:
     return get_parallel().attn_cp_group
-
-
-def get_dcp_group_no_assert() -> Optional[GroupCoordinator]:
-    return _DCP
 
 
 def get_dcp_group() -> GroupCoordinator:
@@ -3435,11 +3437,13 @@ def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     from sglang.srt.distributed.bootstrap import reset_parallel_initialised
     from sglang.srt.platforms import current_platform
+    from sglang.srt.runtime_context import get_resources
 
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
     reset_parallel_initialised()
     get_parallel().clear_stamp()
+    get_resources().attn_tp_push_comm = None
     dwdp_mgr = get_global_dwdp_manager()
     if dwdp_mgr is not None:
         dwdp_mgr.cleanup()

@@ -45,7 +45,7 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 register_cpu_ci(est_time=70, suite="extra-test-cpu-intel")
 
 
@@ -2867,6 +2867,51 @@ null
         self.assertIsInstance(structural_tag, xgr.StructuralTag)
         grammar = xgr.Grammar.from_structural_tag(structural_tag)
         self.assertIsInstance(grammar, xgr.Grammar)
+
+
+class TestQwen4ToolCallParser(unittest.TestCase):
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "days": {"type": "integer"},
+                        },
+                        "required": ["city"],
+                    },
+                ),
+            )
+        ]
+        self.text = (
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+            "</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"
+            "</tool_call>"
+        )
+
+    def test_non_stream(self):
+        normal, calls = FunctionCallParser(self.tools, "qwen4").parse_non_stream(
+            self.text
+        )
+        self.assertEqual(normal, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "get_weather")
+        self.assertEqual(json.loads(calls[0].parameters), {"city": "Paris", "days": 3})
+
+    def test_stream(self):
+        parser = FunctionCallParser(self.tools, "qwen4")
+        name, args = None, ""
+        for i in range(0, len(self.text), 7):
+            _, calls = parser.parse_stream_chunk(self.text[i : i + 7])
+            for call in calls:
+                name = name or call.name
+                args += call.parameters or ""
+        self.assertEqual(name, "get_weather")
+        self.assertEqual(json.loads(args), {"city": "Paris", "days": 3})
 
 
 class TestGptOssDetector(unittest.TestCase):

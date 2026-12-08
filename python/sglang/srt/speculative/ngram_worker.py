@@ -336,8 +336,8 @@ class NGRAMWorker(BaseSpecWorker):
         tree_mask.copy_(torch.from_numpy(mask), non_blocking=True)
         draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
 
-        # Staged for the grammar bitmask and the row prefixes, derived after the
-        # verify launch below.
+        # Staged for the grammar bitmask and the uncommitted output ids, derived
+        # after the verify launch below.
         self.staged_tree_parts = (mask, req_drafts)
 
         # generate positions and some indices using tree_mask
