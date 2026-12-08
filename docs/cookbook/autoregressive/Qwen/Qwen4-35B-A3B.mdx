@@ -248,7 +248,7 @@ The `model` argument in the examples below is the BF16 repo id. Each precision i
 
 ### 3.1 Reasoning
 
-Qwen4-35B-A3B **thinks by default** (`reasoning_effort=high`, `preserve_thinking` on). Launch with `--trust-remote-code` and `--reasoning-parser qwen4` (toggle **Reasoning Parser** in the **Parsers** card of the [Playground above](#playground)) to separate thinking into `reasoning_content`; `--reasoning-parser auto` resolves to the same parser for Qwen4 checkpoints.
+Qwen4-35B-A3B **thinks by default** (`reasoning_effort=high`, `preserve_thinking` on). Launch with `--trust-remote-code` and `--reasoning-parser auto` (toggle **Reasoning Parser** in the **Parsers** card of the [Playground above](#playground)) to separate thinking into `reasoning_content`; explicit `--reasoning-parser qwen4` resolves to the same dedicated Qwen4 parser.
 
 **Why `qwen4` and not `qwen3` / `qwen3-thinking`.** Qwen4-35B-A3B needs its own parser:
 
@@ -363,7 +363,7 @@ Pending update...
 
 ### 3.2 Tool Calling
 
-Launch with `--tool-call-parser qwen4` alongside `--reasoning-parser qwen4` and `--trust-remote-code` (toggle **Tool Call Parser** in the **Parsers** card of the [Playground above](#playground)) to surface structured tool calls via `message.tool_calls`; `--tool-call-parser auto` resolves to the same parser for Qwen4 checkpoints.
+Launch with `--tool-call-parser auto` alongside `--reasoning-parser auto` and `--trust-remote-code` (toggle **Tool Call Parser** in the **Parsers** card of the [Playground above](#playground)) to surface structured tool calls via `message.tool_calls`; explicit `--tool-call-parser qwen4` resolves to the same dedicated Qwen4 parser.
 
 The dedicated `qwen4` tool-call parser reads Qwen4's native XML call format:
 

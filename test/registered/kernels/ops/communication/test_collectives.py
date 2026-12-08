@@ -28,7 +28,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=21, stage="base-c", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=44, stage="base-c", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=480, stage="nightly", runner_config="8-gpu-b200")
 
 
@@ -62,8 +62,12 @@ def _device():
 
 
 def _require_sm100():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0):
-        pytest.skip("Kimi K3 collectives require SM100+")
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() < (10, 0)
+        or torch.cuda.get_device_capability()[0] == 12
+    ):
+        pytest.skip("Kimi K3 collectives require SM100+ (excluding SM12x)")
 
 
 @cache_once
@@ -379,13 +383,99 @@ def test_attention_residual_direct_all_gather():
     assert handle is not None
 
 
+@pytest.mark.parametrize(
+    "num_tokens,num_bank_rows,with_residual",
+    [
+        (1, 1, True),
+        (16, 3, False),
+        (17, 4, True),
+        (80, 8, True),
+        (81, 3, False),
+    ],
+)
+@torch.inference_mode()
+def test_attention_residual_lamport_all_reduce(
+    num_tokens, num_bank_rows, with_residual
+):
+    _require_sm100()
+    comm = _init_comm()
+    local = torch.Generator(device="cuda").manual_seed(60 + dist.get_rank())
+    shared = torch.Generator(device="cuda").manual_seed(60)
+    shape = (num_tokens, _HIDDEN_SIZE)
+    residual = (
+        torch.randn(shape, generator=shared, device=_device(), dtype=torch.bfloat16)
+        if with_residual
+        else None
+    )
+    # Allocate NB=8 slots (matching production) so nvb < NB exercises stride_bm.
+    bank = torch.randn(
+        (num_tokens, attn_res._MAX_BANK_ROWS, _HIDDEN_SIZE),
+        generator=shared,
+        device=_device(),
+        dtype=torch.bfloat16,
+    )
+    combine_weight = torch.linspace(
+        -0.01, 0.01, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+    )
+    output_weight = torch.linspace(
+        1.25, 0.75, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+    )
+    _, nccl_group = _init_world()
+    out = torch.empty(shape, device=_device(), dtype=torch.bfloat16)
+    prefix = torch.empty(shape, device=_device(), dtype=torch.bfloat16)
+    out_ref = torch.empty_like(out)
+    # Three calls with fresh inputs and NaN-poisoned outputs cover both push
+    # epochs, slot reuse, and missing Lamport clears.
+    for _ in range(3):
+        x = torch.randn(shape, generator=local, device=_device(), dtype=torch.bfloat16)
+        summed = x.float()
+        dist.all_reduce(summed, group=nccl_group)
+        prefix_ref = (
+            (summed.bfloat16().float() + residual.float()).bfloat16()
+            if residual is not None
+            else summed.bfloat16()
+        )
+        attn_res.attn_res_fused_tma(
+            prefix_ref,
+            bank,
+            combine_weight,
+            output_weight,
+            out_ref,
+            num_bank_rows,
+            1e-6,
+        )
+        out.fill_(float("nan"))
+        prefix.fill_(float("nan"))
+        attn_res_collective.attn_res_fused_lamport(
+            comm.world_size,
+            x,
+            residual,
+            bank,
+            combine_weight,
+            output_weight,
+            out,
+            prefix,
+            num_bank_rows,
+            1e-6,
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(prefix, prefix_ref)
+        torch.testing.assert_close(out, out_ref, rtol=2e-2, atol=3e-2)
+
+
 def _precompile(num_gpus):
+    cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+    has_sm100 = cap >= (10, 0) and cap[0] != 12
     for world_size in num_gpus:
         nvlink_comm._jit_push_module(torch.bfloat16, world_size)
         sp_collective._jit_module(world_size)
         if world_size in gemm_ag.WORLD_SIZES:
             gemm_ag._jit_module(world_size)
-    attn_res._jit_fused_tma_module(4, 1, 200)
+        if has_sm100:
+            for two_shot, cluster_size in ((False, 4), (True, 4), (True, 1)):
+                attn_res._jit_fused_lamport_module(world_size, two_shot, cluster_size)
+    if has_sm100:
+        attn_res._jit_fused_tma_module(4, 1, 200)
 
 
 if __name__ == "__main__":
