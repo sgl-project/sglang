@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 WORLD_SIZE: int = 8
 NUM_BLOCKS: int = 64
-MAX_SLOTS: int = 1024
+MAX_SLOTS: int = 4608
 MAX_HEAD_DIM: int = 512
 _VECS_PER_SLOT: int = MAX_HEAD_DIM // 8 + 1
 DATA_BYTES: int = 2 * MAX_SLOTS * WORLD_SIZE * _VECS_PER_SLOT * 16
@@ -25,6 +25,9 @@ class DcpLLComm(NamedTuple):
     comm: CustomAllreduce
     data_ptrs: torch.Tensor
     epochs: torch.Tensor
+    a2a_enabled: bool = True
+    a2a_stream: Optional[torch.cuda.Stream] = None
+    a2a_validated_streams: frozenset[int] = frozenset()
 
 
 def preflight_dcp_a2a_hip() -> bool:
@@ -83,7 +86,7 @@ def dcp_a2a_hip_shape_eligible(
     Contiguity and pointer alignment are normalized per rank inside
     ``dcp_a2a_lse_reduce_hip`` so ranks never diverge on collective selection.
     """
-    if comm is None:
+    if comm is None or not comm.a2a_enabled:
         return False
     if cp_attn_out.dim() != 3 or cp_attn_lse.dim() != 2:
         return False
@@ -122,13 +125,32 @@ def dcp_a2a_lse_reduce_hip(
     b, h_total, d = cp_attn_out.shape
     h_local = h_total // WORLD_SIZE
     out = cp_attn_out.new_empty((b, h_local, d))
-    _module().run(
-        cp_attn_out,
-        cp_attn_lse,
-        out,
-        int(comm.comm._ptr),
-        comm.data_ptrs,
-        comm.epochs,
-        bool(is_lse_base_on_e),
-    )
+    caller_stream = torch.cuda.current_stream(cp_attn_out.device)
+    if (
+        comm.a2a_stream is not None
+        and caller_stream.cuda_stream not in comm.a2a_validated_streams
+    ):
+        pinned = comm.a2a_stream
+        pinned.wait_stream(caller_stream)
+        with torch.cuda.stream(pinned):
+            _module().run(
+                cp_attn_out,
+                cp_attn_lse,
+                out,
+                int(comm.comm._ptr),
+                comm.data_ptrs,
+                comm.epochs,
+                bool(is_lse_base_on_e),
+            )
+        caller_stream.wait_stream(pinned)
+    else:
+        _module().run(
+            cp_attn_out,
+            cp_attn_lse,
+            out,
+            int(comm.comm._ptr),
+            comm.data_ptrs,
+            comm.epochs,
+            bool(is_lse_base_on_e),
+        )
     return out
