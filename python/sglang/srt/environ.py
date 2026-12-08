@@ -636,6 +636,11 @@ class Envs:
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)
     SGLANG_DSPARK_FOLDED_PROPOSAL = EnvBool(True)
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
+    # DSpark draft KV commit into an FP8 draft pool (--speculative-draft-kv-cache-dtype
+    # fp8_e4m3): quantize inside the fused one-launch write instead of falling back to
+    # the per-layer write. V stores the same bits as that write; K comes from the fused
+    # kernel's norm + RoPE, as it does for a BF16 pool.
+    SGLANG_DSPARK_FUSED_KV_WRITE_FP8 = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)

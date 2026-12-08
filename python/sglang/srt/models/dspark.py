@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -23,7 +24,12 @@ from sglang.srt.layers.quantization.unquant import (
     sm12x_bf16_lm_head,
     sm12x_bf16_lm_head_applies,
 )
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
+from sglang.srt.mem_cache.memory_pool import (
+    KVWriteLoc,
+    _fp8_fused_prefix_valid_supported,
+    _resolve_fused_scale,
+    layer_window_locs,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
 from sglang.srt.runtime_context import get_parallel, get_spec
@@ -128,6 +134,43 @@ class FusedKvWriteBundle(msgspec.Struct, frozen=True):
     head_dim: int
     rotary_dim: int
     is_neox_style: bool
+    # FP8 pools only: each layer's [K scale, V scale], a tensor of the pools' FP8
+    # dtype, and whether the per-layer write takes each scale as a device tensor.
+    fp8_scales: Optional[torch.Tensor] = None
+    fp8_pool: Optional[torch.Tensor] = None
+    k_scale_is_tensor: bool = False
+    v_scale_is_tensor: bool = False
+
+
+def _fused_kv_pool_is_fp8(pool, k_buf, v_buf) -> Optional[bool]:
+    """False for a BF16 draft KV pool, True for an FP8 one (stored as FP8 or as
+    its byte view), None for anything the fused write does not handle."""
+    if k_buf.dtype == torch.bfloat16 and v_buf.dtype == torch.bfloat16:
+        return False
+    stores_fp8 = getattr(pool, "dtype", None) == fp8_dtype
+    for buf in (k_buf, v_buf):
+        if buf.dtype != fp8_dtype and not (buf.dtype == torch.uint8 and stores_fp8):
+            return None
+    return True
+
+
+def _fused_fp8_layer_scales(attn) -> Optional[tuple]:
+    """(K scale, K is tensor, V scale, V is tensor) as the per-layer FP8 write
+    resolves this layer's scales, or None for a scale it would not take to its
+    quantizing kernel. A layer without a scale stores ``x`` itself: scale 1."""
+    resolved = []
+    for scale, scale_float in (
+        (attn.k_scale, attn.k_scale_float),
+        (attn.v_scale, attn.v_scale_float),
+    ):
+        if scale is None:
+            resolved += [1.0, False]
+            continue
+        value = _resolve_fused_scale(scale, scale, scale_float)
+        if value is None:
+            return None
+        resolved += [value, isinstance(scale, torch.Tensor) and scale.is_cuda]
+    return tuple(resolved)
 
 
 # DSpark confidence is a per-token score that must stay in [0, 1].
@@ -830,8 +873,20 @@ class DSparkDraftMixin:
         cached = self._fused_kv_write_cache
         if cached is not None and cached[0] == id(pool):
             return cached[1]
+        self._fused_kv_write_refusal = None
         bundle = self._build_fused_kv_write_bundle(pool)
         self._fused_kv_write_cache = (id(pool), bundle)
+        if bundle is None:
+            logger.info(
+                "DSpark draft KV commit: per-layer write (%s); the fused one-launch "
+                "write is not used.",
+                self._fused_kv_write_refusal or "unsupported draft layers or pool",
+            )
+        else:
+            logger.info(
+                "DSpark draft KV commit: fused one-launch write into the %s pool.",
+                "BF16" if bundle.fp8_scales is None else "FP8",
+            )
         return bundle
 
     def _build_fused_kv_write_bundle(self, pool) -> Optional[FusedKvWriteBundle]:
@@ -856,7 +911,7 @@ class DSparkDraftMixin:
         return [layer.self_attn.k_norm.weight.data for layer in self.layers]
 
     def _fused_kv_write_layout(self, pool, *, project) -> Optional[FusedKvWriteBundle]:
-        """Validate the bf16 pool layout and plain RoPE the fused kernel needs.
+        """Validate the BF16 or FP8 pool layout and plain RoPE the fused kernel needs.
 
         ``project`` maps the context hidden to every layer's [K | V] columns,
         layer-major.
@@ -889,6 +944,7 @@ class DSparkDraftMixin:
             return None
         eps = attn0.k_norm.variance_epsilon
         meta_rows = []
+        fp8_rows, fp8_pool = [], None
         for layer in layers:
             attn = layer.self_attn
             if attn.head_dim != head_dim or attn.kv_size != kv_size:
@@ -906,9 +962,31 @@ class DSparkDraftMixin:
             nh = kv_size // head_dim
             # A bf16 pool stores K/V unscaled (set_kv_buffer applies k/v scales
             # only when quantizing), so layer scales do not gate the fused write.
-            for buf in (k_buf, v_buf):
-                if buf.dtype != torch.bfloat16:
+            # An FP8 pool stores x / scale, quantized in the kernel.
+            is_fp8 = _fused_kv_pool_is_fp8(pool, k_buf, v_buf)
+            if is_fp8 is None:
+                self._fused_kv_write_refusal = f"{k_buf.dtype} draft KV pool"
+                return None
+            if is_fp8:
+                if not envs.SGLANG_DSPARK_FUSED_KV_WRITE_FP8.get():
+                    self._fused_kv_write_refusal = (
+                        "FP8 draft KV pool with SGLANG_DSPARK_FUSED_KV_WRITE_FP8 off"
+                    )
                     return None
+                if not _fp8_fused_prefix_valid_supported():
+                    # The per-layer write quantizes eagerly there; so does this.
+                    self._fused_kv_write_refusal = (
+                        "FP8 draft KV pool on a device without the fused FP8 store"
+                    )
+                    return None
+                layer_scales = _fused_fp8_layer_scales(attn.attn)
+                if layer_scales is None:
+                    self._fused_kv_write_refusal = "an FP8 KV scale it cannot resolve"
+                    return None
+                fp8_rows.append(layer_scales)
+                if fp8_pool is None:
+                    fp8_pool = k_buf.view(fp8_dtype)
+            for buf in (k_buf, v_buf):
                 if buf.shape[1:] != (nh, head_dim):
                     return None
                 if buf.stride(1) != head_dim or buf.stride(2) != 1:
@@ -917,6 +995,23 @@ class DSparkDraftMixin:
                 [k_buf.data_ptr(), v_buf.data_ptr(), k_buf.stride(0), v_buf.stride(0)]
             )
         device = k_norm_weights[0].device
+        fp8_scales = None
+        k_scale_is_tensor = v_scale_is_tensor = False
+        if fp8_rows:
+            # One kernel serves every layer: pools and scale kinds must agree.
+            if len(fp8_rows) != len(layers) or any(
+                (row[1], row[3]) != (fp8_rows[0][1], fp8_rows[0][3]) for row in fp8_rows
+            ):
+                self._fused_kv_write_refusal = (
+                    "draft layers that mix KV dtypes or scale kinds"
+                )
+                return None
+            fp8_scales = torch.tensor(
+                [[row[0], row[2]] for row in fp8_rows],
+                dtype=torch.float32,
+                device=device,
+            )
+            k_scale_is_tensor, v_scale_is_tensor = fp8_rows[0][1], fp8_rows[0][3]
         # k_buf/v_buf data_ptr() can set the top bit on XPU (USM addresses),
         # which dtype=torch.int64 rejects while unpacking; pack unsigned and view.
         return FusedKvWriteBundle(
@@ -930,6 +1025,10 @@ class DSparkDraftMixin:
             head_dim=head_dim,
             rotary_dim=rotary_dim,
             is_neox_style=rotary.is_neox_style,
+            fp8_scales=fp8_scales,
+            fp8_pool=fp8_pool,
+            k_scale_is_tensor=k_scale_is_tensor,
+            v_scale_is_tensor=v_scale_is_tensor,
         )
 
     def _stacked_ctx_kv_params(self) -> Optional[dict]:
@@ -1017,6 +1116,10 @@ class DSparkDraftMixin:
                 locs_row_width=locs_row_width,
                 is_neox_style=bundle.is_neox_style,
                 rotary_dim=bundle.rotary_dim,
+                fp8_scales=bundle.fp8_scales,
+                fp8_pool=bundle.fp8_pool,
+                k_scale_is_tensor=bundle.k_scale_is_tensor,
+                v_scale_is_tensor=bundle.v_scale_is_tensor,
             )
             return
 
