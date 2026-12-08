@@ -76,6 +76,31 @@ docker run \
 
 </Accordion>
 
+<Accordion title="Install and prepare Ascend NPUs">
+
+Use a Linux host with the Ascend driver and a compatible CANN / TorchNPU environment.
+Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation)
+to start a container with the NPU devices, driver mounts, and checkpoint directory;
+run the generated **Python** command inside it (on A3, the Docker tab uses the same image).
+
+```bash Command
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+```
+
+Source the CANN and ATB environments before launching; apply host CPU/NUMA tuning if needed.
+
+```bash Command
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+```
+
+In the panel below, the A3 row uses the ModelSlim W8A8 checkpoint for Flash Official and the
+W4A8 `Eco-Tech/DeepSeek-V4-Pro-0813-w4a8` checkpoint for Pro Official, which bundles the
+DSpark draft head; the original Pro variant has no A3 recipe. The 950PR/DT (A5) row serves
+Flash Official from the official FP8 checkpoint.
+
+</Accordion>
+
 For **MI355X → Pro / Pro Official → FP4 → Multi-Nodes**, the panel generates a **1P1D deployment**: one prefill node and one decode node, each running an independent worker. Select **Router**, **Prefill**, or **Decode** to copy its command. Start the [UMBP tier](#3-8-unified-cache-external-linker-umbp) on the prefill node, then both workers, then the router. Send client requests to the router on port `8000`.
 
 The MI355X multi-node strategies **Low-Latency**, **Balanced**, and **High-Throughput** use fixed concurrency presets of **16**, **48**, and **256**, respectively. **Pro** uses EAGLE/MTP; **Pro Official (0813)** uses DSpark. Both enable UMBP on prefill by default. The Playground inherits the selected worker, including its speculative decoder and cache settings.
