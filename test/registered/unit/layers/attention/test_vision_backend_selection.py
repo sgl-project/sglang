@@ -249,7 +249,7 @@ def test_packed_segment_batching_needs_the_flash_kernel(
 @pytest.mark.parametrize("lengths", [[5], [5, 5]])
 def test_one_or_two_segments_skip_batch_planning(monkeypatch, lengths):
     probe = Mock(side_effect=AssertionError("fewer than three segments never batch"))
-    monkeypatch.setattr(vision_utils, "can_batch_packed_segments", probe)
+    monkeypatch.setattr(vision_utils, "_flash_can_batch", probe)
     monkeypatch.setattr(vision_utils, "_batch_plan", probe)
     monkeypatch.setattr(vision_utils, "_on_nvidia", lambda q: True)
     bounds = (0, *itertools.accumulate(lengths))
@@ -280,7 +280,7 @@ def _attend(q, k, v, out):
 
 def test_attend_packed_segments_batched_matches_per_segment_calls(monkeypatch):
     monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: False)
-    monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: True)
+    monkeypatch.setattr(vision_utils, "_flash_can_batch", lambda q: True)
     torch.manual_seed(0)
     bounds = (0, 5, 5, 10, 15, 22)  # three 5s batched, the 7 alone
     qkv = torch.randn(22, 3, 4, 8)
@@ -317,11 +317,11 @@ def test_attend_packed_segments_batched_leaves_other_layouts_to_the_caller(
     q, k, v = torch.randn(3, 20, 2, 8)
     batched = vision_utils.attend_packed_segments_batched
     monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: False)
-    monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: False)
+    monkeypatch.setattr(vision_utils, "_flash_can_batch", lambda q: False)
     assert batched(q, k, v, (0, 5, 10, 15, 20), _attend) is None
     # a layout that does not halve the calls never asks about the device
     probe = Mock(side_effect=AssertionError("planned layout must be rejected first"))
-    monkeypatch.setattr(vision_utils, "can_batch_packed_segments", probe)
+    monkeypatch.setattr(vision_utils, "_flash_can_batch", probe)
     assert batched(q, k, v, (0, 5, 12, 20), _attend) is None
 
 
@@ -364,7 +364,7 @@ def test_sdpa_packed_segments_keeps_the_layout_of_one_call_per_segment(
 
     monkeypatch.setattr(F, "scaled_dot_product_attention", recording_sdpa)
     monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: False)
-    monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: batch)
+    monkeypatch.setattr(vision_utils, "_flash_can_batch", lambda q: batch)
     monkeypatch.setattr(vision_utils, "_on_nvidia", lambda q: nvidia)
     vision_utils.release_packed_segment_indices()
     actual = vision_utils.sdpa_packed_segments(q, k, v, lengths, scale=0.3)

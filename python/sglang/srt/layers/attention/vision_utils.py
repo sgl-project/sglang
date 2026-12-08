@@ -26,17 +26,16 @@ def _flash_serves(device_index: int, head_dim: int) -> bool:
     )
 
 
-def can_batch_packed_segments(query: torch.Tensor) -> bool:
-    """Whether segments of ``query`` may run as one batch.
+def _flash_can_batch(query: torch.Tensor) -> bool:
+    """Whether PyTorch's flash forward may run segments of ``query`` as one batch.
 
-    Only NVIDIA fp16/bf16 inputs that PyTorch's flash forward serves, outside
-    autograd, torch.compile and graph capture, and only while cuDNN SDPA is
-    off: cuDNN chooses its kernel per shape, and on Hopper a batch did not
-    always match its segments bitwise. Other kernels keep one call per segment.
+    Only NVIDIA fp16/bf16 inputs that the flash forward serves, outside
+    autograd, torch.compile and graph capture. The caller has already checked
+    that cuDNN SDPA is off: cuDNN chooses its kernel per shape, and on Hopper a
+    batch did not always match its segments bitwise.
     """
     return (
-        not torch.backends.cuda.cudnn_sdp_enabled()
-        and torch.backends.cuda.flash_sdp_enabled()
+        torch.backends.cuda.flash_sdp_enabled()
         and query.is_cuda
         and torch.version.hip is None
         and query.dtype in (torch.float16, torch.bfloat16)
@@ -120,11 +119,12 @@ def _attend_plan(query, key, value, plan: _SegmentPlan, attend) -> torch.Tensor:
 
 
 def _plan_if_batched(query, layout, kind) -> _SegmentPlan | None:
+    # cuDNN SDPA keeps one call per segment; read its flag once, before the layout.
     if torch.backends.cuda.cudnn_sdp_enabled():
         return None
     # Reject unprofitable layouts before querying the device.
     plan = _batch_plan(tuple(layout), _flash_key_block(query.shape[-1]), kind)
-    if plan is not None and can_batch_packed_segments(query):
+    if plan is not None and _flash_can_batch(query):
         return plan
     return None
 
@@ -145,8 +145,8 @@ def attend_packed_segments_batched(
     views into ``out``. Equal-length segments that fit in one flash key block
     run as one batch: the kernel cannot split their keys whatever the batch
     size, so each row keeps the arithmetic of its own call. Other segments get
-    one call each, on the views the caller's loop takes. Batching needs
-    ``can_batch_packed_segments`` and must at least halve the calls. Pass an
+    one call each, on the views the caller's loop takes. Batching needs cuDNN
+    SDPA off and ``_flash_can_batch``, and must at least halve the calls. Pass an
     ``attend`` that always runs the flash forward, without dropout. Rows
     outside every segment are left unset.
     """
