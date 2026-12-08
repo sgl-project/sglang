@@ -1095,8 +1095,13 @@ class C4IndexerBackendMixin:
                     compress_layer_id = token_to_kv_pool.layer_mapping[
                         c4_indexer.layer_id
                     ].compress_layer_id
+                    req_pool_indices = (
+                        forward_batch.req_pool_indices_cpu
+                        if forward_batch.req_pool_indices_cpu is not None
+                        else forward_batch.req_pool_indices
+                    )
                     hisparse_coordinator.record_prefill_tail_topk(
-                        req_pool_indices=forward_batch.req_pool_indices,
+                        req_pool_indices=req_pool_indices,
                         extend_seq_lens=forward_batch.extend_seq_lens_cpu,
                         seq_lens=forward_batch.seq_lens_cpu.tolist(),
                         layer_id=compress_layer_id,

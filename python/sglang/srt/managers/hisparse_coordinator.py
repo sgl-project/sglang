@@ -13,7 +13,6 @@ from typing import (
     Union,
 )
 
-import numpy as np
 import torch
 
 from sglang.srt.utils import get_device_module, is_hip, is_xpu
@@ -318,56 +317,46 @@ class HiSparseSpecSwapManager:
     def seed_layer_cache(
         self, req_pool_idx: int, layer_id: int, warm_tokens: torch.Tensor
     ) -> torch.Tensor:
-        """Seed one layer's 2-bank SpecSwap hash index for arbitrary warmed tokens.
-
-        Mirrors ``ring_hash_slot`` and ``ring_hash_slot_secondary`` in
-        ``hisparse_spec.cuh``. Returns the subset of ``warm_tokens`` (in order,
-        placed at slots ``0..n-1``) that inserted cleanly without a 2-bank
-        collision so the lookup table stays non-degraded.
-        """
+        """Seed one layer's 2-bank SpecSwap hash index on device (mirrors hisparse_spec.cuh)."""
         if not self.enabled or warm_tokens.numel() == 0:
             return warm_tokens
         hash_size = self._cache_index.shape[-1]
-        mask = np.uint32(hash_size - 1)
-        toks_u32 = warm_tokens.detach().cpu().numpy().astype(np.uint32, copy=False)
-
-        # Primary: Knuth multiplicative hash. Secondary: Murmur3 32-bit finalizer.
-        h0 = (toks_u32 * np.uint32(2654435761)) & mask
-        h1 = toks_u32.copy()
-        h1 ^= h1 >> np.uint32(16)
-        h1 *= np.uint32(0x7FEB352D)
-        h1 ^= h1 >> np.uint32(15)
-        h1 *= np.uint32(0x846CA68B)
-        h1 ^= h1 >> np.uint32(16)
-        h1 &= mask
-
-        bank0 = np.full(hash_size, -1, dtype=np.int64)
-        bank1 = np.full(hash_size, -1, dtype=np.int64)
-        placed_tokens: list[int] = []
-        for idx in range(len(toks_u32)):
-            tok = int(toks_u32[idx])
-            slot = len(placed_tokens)
-            entry = (slot << 32) | tok
-            b0 = int(h0[idx])
-            if bank0[b0] == -1:
-                bank0[b0] = entry
-                placed_tokens.append(tok)
-                continue
-            b1 = int(h1[idx])
-            if bank1[b1] == -1:
-                bank1[b1] = entry
-                placed_tokens.append(tok)
-
+        mask = hash_size - 1
+        u32 = 0xFFFFFFFF
         dev = self._cache_index.device
-        self._cache_index[layer_id, req_pool_idx, 0].copy_(
-            torch.from_numpy(bank0).to(dev, non_blocking=True)
-        )
-        self._cache_index[layer_id, req_pool_idx, 1].copy_(
-            torch.from_numpy(bank1).to(dev, non_blocking=True)
-        )
+        toks = warm_tokens.to(device=dev, dtype=torch.int64) & u32
+        n = toks.numel()
+        pos = torch.arange(n, dtype=torch.int64, device=dev)
+
+        # Primary: Knuth multiplicative hash; secondary: Murmur3 32-bit finalizer.
+        h0 = (toks * self.HASH_MULTIPLIER) & mask
+        h1 = toks ^ (toks >> 16)
+        h1 = (h1 * 0x7FEB352D) & u32
+        h1 = h1 ^ (h1 >> 15)
+        h1 = (h1 * 0x846CA68B) & u32
+        h1 = (h1 ^ (h1 >> 16)) & mask
+
+        # Bank 0 takes the earliest token per h0 bucket; bank 1 takes the earliest remaining per h1.
+        b0_first = torch.full((hash_size,), n, dtype=torch.int64, device=dev)
+        b0_first.scatter_reduce_(0, h0, pos, reduce="amin", include_self=True)
+        in_b0 = b0_first[h0] == pos
+
+        b1_cand = torch.where(in_b0, n, pos)
+        b1_first = torch.full((hash_size,), n, dtype=torch.int64, device=dev)
+        b1_first.scatter_reduce_(0, h1, b1_cand, reduce="amin", include_self=True)
+        in_b1 = (~in_b0) & (b1_first[h1] == pos)
+
+        placed_mask = in_b0 | in_b1
+        slots = torch.cumsum(placed_mask.to(torch.int64), dim=0) - 1
+        entries_pad = torch.empty((n + 1,), dtype=torch.int64, device=dev)
+        entries_pad[:n] = (slots << 32) | toks
+        entries_pad[n] = -1
+
+        self._cache_index[layer_id, req_pool_idx, 0].copy_(entries_pad[b0_first])
+        self._cache_index[layer_id, req_pool_idx, 1].copy_(entries_pad[b1_first])
         self._cache_policy[layer_id, 0, req_pool_idx] = 0
         self._cache_policy[layer_id, req_pool_idx + 1].zero_()
-        return torch.tensor(placed_tokens, dtype=torch.int32, device=warm_tokens.device)
+        return warm_tokens.to(device=dev, dtype=torch.int32)[placed_mask]
 
     def reset(self, req_pool_idx: int) -> None:
         if not self.enabled:
@@ -644,12 +633,6 @@ class HiSparseSpecSwapManager:
 
 
 class HiSparseCoordinator:
-    # Disabled default so unit-test stubs using HiSparseCoordinator.__new__
-    # without __init__ still read prefill_warmup safely.
-    prefill_warmup: HiSparsePrefillWarmup = HiSparsePrefillWarmup(
-        warmup_tokens=0, device_buffer_size=0, layer_num=0
-    )
-
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -1064,12 +1047,9 @@ class HiSparseCoordinator:
             # must preload all tokens from host pool into the device buffer
             # TODO(hzh0425): Optimize this.
             self._preload_to_device_buffer(req)
-        elif not self.prefill_warmup.apply_to_device_buffer(
-            self, req.kv.req_pool_idx, host_len
-        ):
-            # Long sequence without prefill warm-up: reset device_buffer_tokens
-            # to -1 so the kernel sees all slots as empty -> every top-k lookup
-            # is a miss -> host load.
+        else:
+            # Long sequence: reset device_buffer_tokens to -1 so the kernel
+            # sees all slots as empty -> every top-k lookup is a miss -> host load.
             self.req_device_buffer_tokens[
                 :, req.kv.req_pool_idx, : self.device_buffer_size
             ] = -1

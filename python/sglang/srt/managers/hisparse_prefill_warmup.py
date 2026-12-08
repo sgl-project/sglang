@@ -1,19 +1,7 @@
-"""Prefill tail Top-k union warm-up for HiSparse decode device buffers.
-
-Inspired by MFlashKV (Section 6.3): for long prompts whose length exceeds
-``device_buffer_size``, keeping only the first ``device_buffer_size`` tokens
-(staging path) or starting with an empty ``-1`` buffer (direct-to-host PD path)
-causes heavy cold-start misses on decode step 1.
-
-Recording the union of Top-k positions selected by the trailing
-``min(L_ext, prefill_warmup_tokens)`` prefill query tokens—ranked by most-recent
-selecting query position—seeds each layer's decode device buffer with salient
-historical KV before step 1 at zero steady-state decode overhead.
-"""
+"""Prefill tail Top-k union warm-up for HiSparse decode device buffers."""
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Dict, Optional, Sequence
 
 import torch
@@ -21,12 +9,11 @@ import torch
 if TYPE_CHECKING:
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 
-logger = logging.getLogger(__name__)
-
-# Bit-packing shift for `(token_id << _RANK_BITS) | rank`:
+# Bit-packing shift for `((token_id + 1) << _RANK_BITS) | rank`:
 # supports up to 1M query tokens per prefill and up to 2^42 token IDs in int64.
 _RANK_BITS = 20
 _RANK_MASK = (1 << _RANK_BITS) - 1
+_TOK_MASK = (1 << 32) - 1
 
 
 def select_tail_topk_union(
@@ -38,91 +25,67 @@ def select_tail_topk_union(
     prev_tokens: Optional[torch.Tensor] = None,
     prev_ranks: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute up to ``capacity`` distinct salient token IDs from ``tail_topk``.
+    """Return fixed-size ``(tokens_i32, ranks_i32)`` sorted most-recent first.
 
-    Args:
-        tail_topk: ``[W, K]`` integer tensor of logical KV positions selected by
-            the trailing ``W`` prefill query rows.
-        max_token_exclusive: Upper bound (exclusive) on valid KV positions
-            (typically ``seq_len - 1`` so ``newest_token`` stays in its
-            dedicated slot outside LRU).
-        capacity: Maximum number of warmed tokens (``device_buffer_size``).
-        rank_offset: Monotonic base rank for multi-chunk prefill merging.
-        prev_tokens: Optional ``[M]`` int32 token IDs from an earlier prefill
-            chunk of the same request and layer.
-        prev_ranks: Optional ``[M]`` int32 last-selecting ranks for ``prev_tokens``.
-
-    Returns:
-        ``(tokens_i32, ranks_i32)`` sorted in descending recency order (index 0
-        is hottest / MRU), length ``<= capacity``.
+    Excludes tokens ``>= max_token_exclusive`` (keeping ``newest_token`` out of
+    LRU) and pads unused tail slots with ``(-1, 0)`` so no host sync occurs.
     """
     device = tail_topk.device
-    empty_i32 = torch.empty((0,), dtype=torch.int32, device=device)
     if capacity <= 0 or max_token_exclusive <= 0:
-        return empty_i32, empty_i32
+        empty = torch.empty((0,), dtype=torch.int32, device=device)
+        return empty, empty
 
-    chunks_tok: list[torch.Tensor] = []
-    chunks_rank: list[torch.Tensor] = []
+    chunks_packed: list[torch.Tensor] = []
 
     if prev_tokens is not None and prev_tokens.numel() > 0:
         assert prev_ranks is not None
-        keep = (prev_tokens >= 0) & (prev_tokens < max_token_exclusive)
-        if torch.any(keep):
-            chunks_tok.append(prev_tokens[keep].to(torch.int64))
-            chunks_rank.append(prev_ranks[keep].to(torch.int64))
+        p_tok = prev_tokens.to(torch.int64)
+        p_rank = prev_ranks.to(torch.int64).clamp(min=0, max=_RANK_MASK)
+        p_valid = (p_tok >= 0) & (p_tok < max_token_exclusive) & (p_rank > 0)
+        p_packed = ((p_tok + 1) << _RANK_BITS) | p_rank
+        chunks_packed.append(torch.where(p_valid, p_packed, 0))
 
     if tail_topk.numel() > 0:
         w, k = tail_topk.shape
         tok_flat = tail_topk.reshape(-1).to(torch.int64)
-        # 1-based rank so every valid entry has rank >= 1, clamped to _RANK_MASK.
         row_ranks = (
             torch.arange(1, w + 1, dtype=torch.int64, device=device) + rank_offset
         ).clamp_(max=_RANK_MASK)
         rank_flat = row_ranks.unsqueeze(1).expand(w, k).reshape(-1)
         valid = (tok_flat >= 0) & (tok_flat < max_token_exclusive)
-        if torch.any(valid):
-            chunks_tok.append(tok_flat[valid])
-            chunks_rank.append(rank_flat[valid])
+        t_packed = ((tok_flat + 1) << _RANK_BITS) | rank_flat
+        chunks_packed.append(torch.where(valid, t_packed, 0))
 
-    if not chunks_tok:
-        return empty_i32, empty_i32
+    if not chunks_packed:
+        empty = torch.empty((0,), dtype=torch.int32, device=device)
+        return empty, empty
 
-    all_tok = torch.cat(chunks_tok) if len(chunks_tok) > 1 else chunks_tok[0]
-    all_rank = torch.cat(chunks_rank) if len(chunks_rank) > 1 else chunks_rank[0]
-
-    # Sort descending by `(tok << _RANK_BITS) | rank`: for each unique token,
-    # its first occurrence carries its maximum (most recent) selecting rank.
-    packed = (all_tok << _RANK_BITS) | (all_rank & _RANK_MASK)
+    packed = torch.cat(chunks_packed) if len(chunks_packed) > 1 else chunks_packed[0]
+    # Descending sort places each unique token's max rank first and 0 sentinels last.
     packed_sorted, _ = torch.sort(packed, descending=True)
-    tok_sorted = packed_sorted >> _RANK_BITS
+    tok_plus1 = packed_sorted >> _RANK_BITS
 
-    is_first = torch.empty_like(tok_sorted, dtype=torch.bool)
-    is_first[0] = True
-    if tok_sorted.numel() > 1:
-        is_first[1:] = tok_sorted[1:] != tok_sorted[:-1]
+    is_first = torch.empty_like(tok_plus1, dtype=torch.bool)
+    is_first[0] = tok_plus1[0] > 0
+    if tok_plus1.numel() > 1:
+        is_first[1:] = (tok_plus1[1:] > 0) & (tok_plus1[1:] != tok_plus1[:-1])
 
-    uniq_packed = packed_sorted[is_first]
-    uniq_tok = uniq_packed >> _RANK_BITS
-    uniq_rank = uniq_packed & _RANK_MASK
+    rank_sorted = packed_sorted & _RANK_MASK
+    recency_key = torch.where(
+        is_first,
+        (rank_sorted << 32) | tok_plus1,
+        torch.zeros_like(packed_sorted),
+    )
 
-    # Order unique tokens by descending recency (tie-break by higher token ID,
-    # favoring more recent positions within the context).
-    recency_key = (uniq_rank << 32) | uniq_tok
-    if recency_key.numel() > capacity:
-        _, top_idx = torch.topk(recency_key, k=capacity, largest=True, sorted=True)
-    else:
-        _, top_idx = torch.sort(recency_key, descending=True)
-
-    return uniq_tok[top_idx].to(torch.int32), uniq_rank[top_idx].to(torch.int32)
+    k_out = min(capacity, recency_key.numel())
+    top_keys, _ = torch.topk(recency_key, k=k_out, largest=True, sorted=True)
+    out_tok = torch.where(top_keys > 0, (top_keys & _TOK_MASK) - 1, -1).to(torch.int32)
+    out_rank = (top_keys >> 32).to(torch.int32)
+    return out_tok, out_rank
 
 
 class HiSparsePrefillWarmup:
-    """Per-request prefill tail Top-k union tracker for HiSparse decode warm-up.
-
-    Holds lightweight temporary GPU tensors only for active prefilling requests
-    when ``warmup_tokens > 0``; all state for a request is freed immediately
-    once its decode device buffer is warmed (or if the request is released).
-    """
+    """Tracks trailing prefill Top-k tokens per request to warm decode buffers."""
 
     def __init__(
         self,
@@ -143,10 +106,8 @@ class HiSparsePrefillWarmup:
         self.layer_num = int(layer_num)
         self.compress_ratio = int(compress_ratio)
         self._pool_layer_index = pool_layer_index
-        # Maps skip_layer -> anchor_layer for shared-index prefetch groups so
-        # skip layers inherit their anchor's exact slot layout (lockstep).
+        # Maps skip_layer -> anchor_layer so skip layers inherit the anchor's slot layout.
         self._shared_index_anchor: Dict[int, int] = dict(shared_index_anchor or {})
-
         # req_pool_idx -> {pool_layer_id: (tokens_i32, ranks_i32, next_rank_offset)}
         self._pending: Dict[int, Dict[int, tuple[torch.Tensor, torch.Tensor, int]]] = {}
 
@@ -162,18 +123,22 @@ class HiSparsePrefillWarmup:
     def record_extend_topk(
         self,
         *,
-        req_pool_indices: torch.Tensor,
+        req_pool_indices: torch.Tensor | Sequence[int],
         extend_seq_lens: Sequence[int],
         seq_lens: Sequence[int],
         layer_id: int,
         topk_indices: torch.Tensor,
         already_compressed: bool = False,
     ) -> None:
-        """Record trailing prefill Top-k selections for each request in a batch."""
         if not self.enabled or topk_indices.numel() == 0:
             return
         pool_layer = self._resolve_layer(layer_id)
         if pool_layer in self._shared_index_anchor:
+            return
+        # Short prompts fit inside device_buffer_size; skip before touching req_pool_indices.
+        if not any(
+            int(s) // self.compress_ratio > self.device_buffer_size for s in seq_lens
+        ):
             return
 
         req_ids = (
@@ -192,10 +157,8 @@ class HiSparsePrefillWarmup:
             tail_slice = topk_indices[tail_start : offset + ext_len]
             offset += ext_len
 
-            # Convert to HiSparse buffer coordinate space when compressed (e.g. C4).
             host_seq_len = seq_len // self.compress_ratio
             if host_seq_len <= self.device_buffer_size:
-                # Short prompts already fit entirely in device_buffer_size.
                 continue
 
             if self.compress_ratio > 1 and not already_compressed:
@@ -224,29 +187,6 @@ class HiSparsePrefillWarmup:
     def has_warm_tokens(self, req_pool_idx: int) -> bool:
         return bool(self._pending.get(int(req_pool_idx)))
 
-    def export_warm_tokens(self, req_pool_idx: int) -> Dict[int, torch.Tensor]:
-        """Export recorded warm token IDs per layer (e.g. for PD prefill->decode handoff)."""
-        req_map = self._pending.get(int(req_pool_idx))
-        if not req_map:
-            return {}
-        return {layer_id: entry[0].clone() for layer_id, entry in req_map.items()}
-
-    def import_warm_tokens(
-        self, req_pool_idx: int, warm_by_layer: Dict[int, torch.Tensor]
-    ) -> None:
-        """Import precomputed warm token IDs on a decode node before direct admission."""
-        if not self.enabled or not warm_by_layer:
-            return
-        req_map = self._pending.setdefault(int(req_pool_idx), {})
-        for layer_id, tokens in warm_by_layer.items():
-            if tokens.numel() == 0:
-                continue
-            clipped = tokens[: self.device_buffer_size].to(dtype=torch.int32)
-            ranks = torch.arange(
-                clipped.numel(), 0, -1, dtype=torch.int32, device=clipped.device
-            )
-            req_map[int(layer_id)] = (clipped, ranks, int(clipped.numel()))
-
     def clear(self, req_pool_idx: int) -> None:
         self._pending.pop(int(req_pool_idx), None)
 
@@ -259,11 +199,7 @@ class HiSparsePrefillWarmup:
         req_pool_idx: int,
         host_len: int,
     ) -> bool:
-        """Seed each layer's decode device buffer from host DRAM using recorded salient tokens.
-
-        Returns True if any layer was warmed. Always clears temporary tracking state
-        for ``req_pool_idx`` before returning.
-        """
+        """Seed each warmed layer's decode device buffer from host DRAM."""
         req_map = self._pending.pop(int(req_pool_idx), None)
         if (
             not self.enabled
@@ -274,7 +210,8 @@ class HiSparsePrefillWarmup:
 
         warmed_any = False
         buf_size = coordinator.device_buffer_size
-        io_backend = "kernel"
+        lru_dtype = coordinator.lru_slots.dtype
+        lru_dev = coordinator.lru_slots.device
 
         for pool_layer in range(self.layer_num):
             src_layer = self._shared_index_anchor.get(pool_layer, pool_layer)
@@ -282,7 +219,6 @@ class HiSparsePrefillWarmup:
             if entry is None:
                 continue
             warm_tokens = entry[0]
-            # Defensive guard: keep only valid in-range tokens (< host_len - 1).
             valid = (warm_tokens >= 0) & (warm_tokens < host_len - 1)
             warm_tokens = warm_tokens[valid][:buf_size]
             if warm_tokens.numel() == 0:
@@ -315,7 +251,7 @@ class HiSparsePrefillWarmup:
                 host_indices,
                 device_locs,
                 mem_layer_id,
-                io_backend=io_backend,
+                io_backend="kernel",
             )
 
             coordinator.req_device_buffer_tokens[pool_layer, req_pool_idx, :n] = (
@@ -325,9 +261,15 @@ class HiSparsePrefillWarmup:
                 coordinator.req_device_buffer_tokens[
                     pool_layer, req_pool_idx, n:buf_size
                 ] = -1
-            coordinator.lru_slots[pool_layer, req_pool_idx, :].copy_(
-                coordinator._lru_init
+            # hisparse.cuh evicts from index 0 upward: empty slots first, then
+            # warm slots from coldest (n - 1) to hottest (0).
+            lru_order = torch.cat(
+                (
+                    torch.arange(n, buf_size, dtype=lru_dtype, device=lru_dev),
+                    torch.arange(n - 1, -1, -1, dtype=lru_dtype, device=lru_dev),
+                )
             )
+            coordinator.lru_slots[pool_layer, req_pool_idx, :].copy_(lru_order)
             warmed_any = True
 
         return warmed_any

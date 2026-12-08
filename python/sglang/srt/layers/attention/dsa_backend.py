@@ -3079,7 +3079,12 @@ class DeepseekSparseAttnBackend(
                 "(DLLM_EXTEND under --dllm-algorithm)."
             )
 
-        if self.use_fused_topk and not dcp_gathered:
+        hisparse_prefill_warmup = (
+            self.hisparse_coordinator is not None
+            and self.hisparse_coordinator.prefill_warmup_enabled
+            and not forward_batch.forward_mode.is_target_verify()
+        )
+        if self.use_fused_topk and not dcp_gathered and not hisparse_prefill_warmup:
             if topk_indices is not None:
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
 
@@ -3134,22 +3139,30 @@ class DeepseekSparseAttnBackend(
                 ).view(num_reqs * num_steps, -1)
             else:
                 if (
-                    self.hisparse_coordinator.prefill_warmup_enabled
+                    hisparse_prefill_warmup
                     and shared_topk_indices is not None
                     and metadata.dsa_extend_seq_lens_list is not None
                     and forward_batch.seq_lens_cpu is not None
                 ):
+                    req_pool_indices = (
+                        forward_batch.req_pool_indices_cpu
+                        if forward_batch.req_pool_indices_cpu is not None
+                        else forward_batch.req_pool_indices
+                    )
                     self.hisparse_coordinator.record_prefill_tail_topk(
-                        req_pool_indices=forward_batch.req_pool_indices,
+                        req_pool_indices=req_pool_indices,
                         extend_seq_lens=metadata.dsa_extend_seq_lens_list,
                         seq_lens=forward_batch.seq_lens_cpu.tolist(),
                         layer_id=layer.layer_id,
                         topk_indices=shared_topk_indices,
                     )
-                # flash_mla_sparse_fwd / tilelang require int32 page indices.
-                page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
-                    page_table_1
-                ).to(torch.int32)
+                if topk_transform_method == TopkTransformMethod.PAGED:
+                    # flash_mla_sparse_fwd / tilelang require int32 page indices.
+                    page_table_1 = (
+                        self.token_to_kv_pool.translate_loc_to_hisparse_device(
+                            page_table_1
+                        ).to(torch.int32)
+                    )
 
         if dsa_impl == "tilelang":
             if q_rope is not None:
@@ -5746,6 +5759,7 @@ class DeepseekSparseAttnBackend(
                 and (
                     forward_batch.forward_mode.is_decode_or_idle()
                     or forward_batch.forward_mode.is_target_verify()
+                    or self.hisparse_coordinator.prefill_warmup_enabled
                 )
             )
             # The gathered prefix is addressed by position, not by slot.
