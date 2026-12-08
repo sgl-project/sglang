@@ -10,6 +10,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     MatchResult,
 )
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -279,6 +280,53 @@ def test_session_rewind_keeps_component_cursors_page_aligned(operation, componen
         if component == "swa"
         else [list(range(32, 64))]
     )
+
+
+def test_cache_answers_node_queries_on_a_session_virtual_node():
+    """Storage prefetch and DFS ranking walk the matched node; a session's
+    virtual node is not in the tree, never backed up, and has no hash; the
+    prefix it ends is in the row the turn borrowed."""
+
+    class _TreeCore:
+        def __init__(self):
+            self.dfs_args = None
+
+        def root_node_handle(self, extra_key=None):
+            return "root"
+
+        def dfs_weight_order(self, node_ids):
+            self.dfs_args = list(node_ids)
+            return list(range(len(node_ids)))
+
+        def __getattr__(self, name):
+            raise AssertionError(f"tree core asked {name} about a virtual node")
+
+    core = _TreeCore()
+    cache = SimpleNamespace(tree_core=core)
+    cache.root_node_handle = lambda extra_key=None: core.root_node_handle(extra_key)
+    virtual = SessionSlot().virtual_node
+
+    assert not UnifiedRadixCache.is_backuped(cache, virtual)
+    assert not UnifiedRadixCache.is_root(cache, virtual)
+    assert UnifiedRadixCache.get_last_hash_value(cache, virtual) is None
+    assert UnifiedRadixCache.get_prefix_hash_values(cache, virtual) == []
+    assert UnifiedRadixCache.dfs_weight_order(cache, [7, virtual]) == [0, 1]
+    assert core.dfs_args == [7, "root"]
+
+    cache.uocr_doc_reuse = None
+    cache.req_to_token_pool = SimpleNamespace(
+        req_to_token=torch.arange(24).reshape(2, 12)
+    )
+    req = SimpleNamespace(
+        last_node=virtual, prefix_len=5, kv=SimpleNamespace(req_pool_idx=1)
+    )
+    assert UnifiedRadixCache.prefix_device_indices(cache, req).tolist() == [
+        12,
+        13,
+        14,
+        15,
+        16,
+    ]
 
 
 if __name__ == "__main__":

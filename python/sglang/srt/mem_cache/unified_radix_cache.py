@@ -3018,15 +3018,21 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def is_backuped(self, node_id: NodeId) -> bool:
-        return self.tree_core.is_backuped(node_id)
+        # A session's virtual node ends a prefix only its slot's row holds:
+        # never backed up and never hashed, so it anchors no storage lookup.
+        return not is_virtual_node(node_id) and self.tree_core.is_backuped(node_id)
 
     def is_root(self, node_id: NodeId) -> bool:
-        return self.tree_core.is_root(node_id)
+        return not is_virtual_node(node_id) and self.tree_core.is_root(node_id)
 
     def get_last_hash_value(self, node_id: NodeId) -> Optional[str]:
+        if is_virtual_node(node_id):
+            return None
         return self.tree_core.get_last_hash_value(node_id)
 
     def get_prefix_hash_values(self, node_id: NodeId) -> list[str]:
+        if is_virtual_node(node_id):
+            return []
         return self.tree_core.get_prefix_hash_values(node_id)
 
     def rotation_base_of(self, node_id: Optional[NodeId]) -> Optional[int]:
@@ -5769,6 +5775,10 @@ class UnifiedRadixCache(BasePrefixCache):
             indices = self.uocr_doc_reuse.prefix_device_indices(req)
             if indices is not None:
                 return indices
+        if is_virtual_node(req.last_node):
+            # A streaming turn's prefix is in the session row it borrowed.
+            row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+            return row[: req.prefix_len]
         root = self.root_node_handle(req.extra_key)
         path = self.tree_core.collect_full_device_indices(req.last_node, root)
         if self.linker is not None:
@@ -5786,4 +5796,9 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.tree_core.root_node_handle(extra_key)
 
     def dfs_weight_order(self, node_handles: Sequence[NodeId]) -> list[int]:
-        return self.tree_core.dfs_weight_order(node_handles)
+        # A session turn matches no tree node: it ranks with the requests
+        # that match none.
+        root = self.root_node_handle()
+        return self.tree_core.dfs_weight_order(
+            [root if is_virtual_node(node) else node for node in node_handles]
+        )
