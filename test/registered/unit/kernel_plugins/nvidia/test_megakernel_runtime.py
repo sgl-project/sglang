@@ -452,13 +452,13 @@ class TestDFlashBinding(CustomTestCase):
         # and the members DFlashBinding's round methods read
         attrs = {member.attr for member in kimi_k31_dflash_binding.BINDINGS.values()}
         attrs |= {"_accept_block", "_simulated_acc_len_rng", "target_worker"}
-        missing = sorted(
-            attr
-            for attr in attrs
-            if attr not in assigned
-            and not hasattr(dflash_worker_v2.DFlashWorkerV2, attr)
-        )
-        self.assertEqual(missing, [])
+        # what the class or a base defines (methods, properties)
+        defined = {
+            name
+            for cls in dflash_worker_v2.DFlashWorkerV2.__mro__
+            for name in vars(cls)
+        }
+        self.assertEqual(sorted(attrs - assigned - defined), [])
 
 
 class TestDFlashRound(CustomTestCase):
