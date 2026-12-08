@@ -135,7 +135,7 @@ from sglang.test.mem_cache_utils import finish_req
 from sglang.test.test_utils import CustomTestCase, enter_scope
 from sglang.test.tree_slots import tree_slots_of
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 N = 4  # shard size
 PS = 16  # physical page size
@@ -892,6 +892,7 @@ class _GraftReq:
         self.output_ids = array("q", [])
         self.kv = ReqKvInfo(req_pool_idx=req_pool_idx)
         self.extra_key = None
+        self.bidir_prefix_len = -1
         self.cache_salt = None
         self.media_prefix_identity = None
         self._user_cache_salt = None

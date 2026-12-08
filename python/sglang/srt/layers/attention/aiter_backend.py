@@ -187,6 +187,42 @@ logger = logging.getLogger(__name__)
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
 
+# Measured on gfx950 (bf16 KV, 16 heads): 2, 4 and 8 splits keep every row bitwise
+# equal at any batch size. 8, the largest, keeps long-KV decode parallel at small
+# batches. An empirical property of aiter's split-KV kernel (aiter 285579b62 and
+# 581579ab51); test_aiter_mla_decode_deterministic.py rechecks it on gfx950.
+_DETERMINISTIC_MLA_KV_SPLITS = 8
+
+
+def _check_deterministic_mla_decode(
+    *,
+    num_head: int,
+    kernel_num_head_padded: int,
+    input_dtype: torch.dtype,
+    kv_cache_dtype: torch.dtype,
+) -> None:
+    """Startup check for MLA decode with the fixed split count in deterministic mode."""
+    if kernel_num_head_padded != 16:
+        # Measured on gfx950: with fixed splits the split-KV kernel is batch-invariant
+        # at 16 heads; at 32 and 128 heads rows still change with the batch.
+        raise ValueError(
+            "Deterministic inference runs aiter MLA decode only with 16 attention "
+            f"heads per GPU (after padding), but there are {num_head} per GPU. Use "
+            "--decode-attention-backend triton, or a TP size without DP attention "
+            "that gives 16 or fewer heads per GPU."
+        )
+    if kv_cache_dtype != torch.bfloat16 or input_dtype != torch.bfloat16:
+        # The resolved dtypes: --kv-cache-dtype auto takes an FP8-KV checkpoint's or
+        # follows --dtype; fp8 MLA decode may dispatch to Gluon or the persistent
+        # kernel, and only bf16 activations with a bf16 cache were verified.
+        raise ValueError(
+            "Deterministic inference runs aiter MLA decode only with bf16 activations "
+            f"and a bf16 KV cache, but they resolved to {input_dtype} and "
+            f"{kv_cache_dtype}. Use --dtype bfloat16 with --kv-cache-dtype bf16 (or "
+            "auto on a checkpoint without an FP8 KV cache), or "
+            "--decode-attention-backend triton."
+        )
+
 
 # Use fp8 prefill only on gfx95
 def _muse_gfx95_like() -> bool:
@@ -752,6 +788,7 @@ class AiterAttnBackend(AttentionBackend):
     # declare here to avoid CI failure in test_aiter_fp8_q_unified_attention.py
     use_mla_auto_kv_splits: bool = False
     use_aiter_triton_mla_decode: bool = False
+    deterministic_mla_kv_splits: Optional[int] = None
 
     # Set in __init__; declared here for tests that build the backend without it
     # (test_aiter_fp8_kv_scales_paths.py).
@@ -967,6 +1004,19 @@ class AiterAttnBackend(AttentionBackend):
         # sizes the launch, and 1 selects a non-causal mask), so every call gets the
         # same value, one that covers any extend: at most one chunk.
         self.deterministic_prefill_max_q = None
+        # Deterministic mode: MLA decode gets a fixed KV split count, since aiter's own
+        # pick follows the batch size and total KV length. Not under speculative
+        # decoding, where deterministic mode keeps the target off aiter decode and a
+        # draft on aiter keeps aiter's own splits.
+        self.deterministic_mla_kv_splits = (
+            _DETERMINISTIC_MLA_KV_SPLITS
+            if get_exec().deterministic.enable_deterministic_inference
+            and get_spec().speculative_algorithm is None
+            else None
+        )
+        if self.deterministic_mla_kv_splits is not None:
+            # Chosen once here, so normal-mode decode runs main's lookup unchanged.
+            self._kernel_num_kv_splits = self._fixed_kernel_num_kv_splits
         if get_exec().deterministic.enable_deterministic_inference:
             self._reject_deterministic_fp8_kv_prefill(
                 getattr(model_runner, "prefill_attention_backend_str", None),
@@ -1229,6 +1279,20 @@ class AiterAttnBackend(AttentionBackend):
                 (self.mla_kernel_num_head_padded == 16 and self.head_pad_mode != "zero")
                 or self.mla_kernel_num_head_padded == 128
             ) and self.kv_cache_dtype is not fp8_dtype:
+                _use_mla_ps_kernel = False
+                fast_mode = False
+                intra_batch_mode = False
+            # The persistent kernel's work split follows the batch (and aiter swaps it
+            # for the split-KV kernel above a batch size), so deterministic mode runs
+            # the split-KV kernel with a fixed split count.
+            if self.deterministic_mla_kv_splits is not None:
+                if may_run_mla_decode:
+                    _check_deterministic_mla_decode(
+                        num_head=self.num_head,
+                        kernel_num_head_padded=self.mla_kernel_num_head_padded,
+                        input_dtype=self.input_dtype,
+                        kv_cache_dtype=self.kv_cache_dtype,
+                    )
                 _use_mla_ps_kernel = False
                 fast_mode = False
                 intra_batch_mode = False
@@ -2411,6 +2475,10 @@ class AiterAttnBackend(AttentionBackend):
         if self.use_mla_auto_kv_splits:
             return None
         return self.forward_metadata.num_kv_splits
+
+    def _fixed_kernel_num_kv_splits(self) -> Optional[int]:
+        """Deterministic mode's `_kernel_num_kv_splits`: the fixed split count."""
+        return self.deterministic_mla_kv_splits
 
     def _forward_mla_decode(
         self,
