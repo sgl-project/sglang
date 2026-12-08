@@ -91,6 +91,8 @@ class UnlimitedOCRV2Metadata:
         "seq_lens",
         "context_lens",
         "cu_seqlens_q",
+        "cu_seqlens_q_host",
+        "prefix_lens_host",
         "max_query_len",
         "max_seq_len",
         "max_block",
@@ -123,6 +125,8 @@ class UnlimitedOCRV2Metadata:
         self.win = None
         self.use_decode_twin = False
         self.use_prefill_twin = False
+        self.cu_seqlens_q_host = None
+        self.prefix_lens_host = None
 
 
 class UnlimitedOCRV2AttnBackend(AttentionBackend):
@@ -130,6 +134,9 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
 
     # max_seq_len drives the eager block-table width (graphs pin it instead).
     needs_cpu_seq_lens = True
+    # DASH has no FIA node in its decode graph, so the runner's host-side
+    # actual_seq_lengths_kv rebind has no consumer.
+    npu_graph_skips_length_update = True
     # Document KV reuse whose queued edits run before each forward.
     doc_reuse: Optional[uocr_doc_reuse.DocReuse] = None
 
@@ -972,6 +979,19 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
         else:
             md.decode_query_len = 0
             md.max_query_len = int(max(forward_batch.extend_seq_lens_cpu))
+            # Host-side geometry for the prefill attention loop: the batch already
+            # carries these as Python ints, so the per-layer loop never syncs.
+            seq_host = forward_batch.extend_seq_lens_cpu
+            prefix_host = forward_batch.extend_prefix_lens_cpu
+            if seq_host is not None and prefix_host is not None:
+                cu = [0]
+                for n in seq_host:
+                    cu.append(cu[-1] + n)
+                md.cu_seqlens_q_host = cu
+                md.prefix_lens_host = prefix_host
+            else:
+                md.cu_seqlens_q_host = None
+                md.prefix_lens_host = None
             if md.use_prefill_twin:
                 # FULL prefill graph twins: its kernels read context_lens /
                 # cu_seqlens_q by pointer, so these must be the `_p_*` buffers.
@@ -1491,6 +1511,9 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
                 # Allocate split-K scratch at maximum row/chunk geometry before
                 # capture; shrinking batches may need more chunks.
                 cg_rows=self.cg_max_bs if md.use_decode_twin else None,
+                # The router writes its real budget, then -1 padding up to the
+                # next power of two; the padding slots must not be read.
+                real_topk=self.routers[layer_id].budget_remote,
             )
         else:
             dash_sparse_attn(
@@ -1509,6 +1532,8 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
                 out_view,
                 local_blocks=self.local_blocks,
                 sparse_block_size=self.block_size,
+                cu_seqlens_q_host=md.cu_seqlens_q_host,
+                prefix_lens_host=md.prefix_lens_host,
             )
         return out
 

@@ -10,7 +10,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.ops.attention.unlimited_ocr_dash.dispatch import (
-    apply_page2d_rope_pair,
+    apply_page2d_rope_quad,
 )
 from sglang.srt.configs.unlimited_ocr import UnlimitedVLConfig
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -162,10 +162,18 @@ class UnlimitedOCRV2Attention(nn.Module):
         # No 1D-rope fallback; a step with no coordinates is the dummy run.
         cs_main = backend.cos_sin("main", q.dtype)
         if cs_main is not None:
-            q, k = apply_page2d_rope_pair(q, k, cs_main[0], cs_main[1], self.head_dim)
             cs_idx = backend.cos_sin("index", idx_q.dtype)
-            idx_q, idx_k = apply_page2d_rope_pair(
-                idx_q, idx_k, cs_idx[0], cs_idx[1], self.idx_head_dim
+            q, k, idx_q, idx_k = apply_page2d_rope_quad(
+                q,
+                k,
+                cs_main[0],
+                cs_main[1],
+                self.head_dim,
+                idx_q,
+                idx_k,
+                cs_idx[0],
+                cs_idx[1],
+                self.idx_head_dim,
             )
 
         attn_out = self.attn(
