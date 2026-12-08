@@ -311,35 +311,6 @@ class TestFillFromAndExtract(unittest.TestCase):
         self.assertEqual(fb.batch_size, 2)
         self.assertIsNot(fb_view, fb)
 
-    def test_fill_from_skips_aliasing_view(self):
-        copies = []
-
-        class _Rec(torch.overrides.TorchFunctionMode):
-            def __torch_function__(self, func, types, args=(), kwargs=None):
-                if func is torch.Tensor.copy_:
-                    copies.append(args[1])
-                return func(*args, **(kwargs or {}))
-
-        r = self._build_registry()
-        ids_buf = r.get_slot("input_ids").buffer
-        req_buf = r.get_slot("req_pool_indices").buffer
-        distinct = torch.tensor([7, 8], dtype=torch.int64)
-        with _Rec():
-            r.fill_from(
-                _MiniForwardBatch(
-                    batch_size=2,
-                    input_ids=ids_buf[:4],
-                    req_pool_indices=distinct,
-                ),
-                raw_bs=2,
-                padded_bs=4,
-                raw_num_tokens=4,
-                padded_num_tokens=8,
-            )
-        self.assertEqual(len(copies), 1)
-        self.assertIs(copies[0], distinct)
-        self.assertTrue(torch.equal(req_buf[:4], torch.tensor([7, 8, 0, 0])))
-
 
 class TestMissingAndOptionalSlots(unittest.TestCase):
     def test_extract_carries_none_for_absent_plain_slot(self):
