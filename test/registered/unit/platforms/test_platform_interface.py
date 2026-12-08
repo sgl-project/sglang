@@ -292,6 +292,17 @@ class TestCpuDeviceMixin(CustomTestCase):
         self.assertEqual(mock_machine.call_count, call_count)
 
 
+class TestFutureMapAdoptionDefault(CustomTestCase):
+    def test_default_keeps_the_scheduler_future_map(self):
+        future_map = object()
+        self.assertIs(
+            SRTPlatform().adopt_future_map(
+                future_map, draft_worker=None, schedule_stream=None
+            ),
+            future_map,
+        )
+
+
 class TestLegacyKvPoolHookDeprecation(CustomTestCase):
     """get_kv_pool_cls() still serves platforms on the removed class hooks.
 

@@ -2006,6 +2006,11 @@ class Scheduler(
             needs_cpu_seq_lens=needs_cpu_seq_lens,
             needs_confidence_relay=needs_confidence_relay,
         )
+        self.future_map = current_platform.adopt_future_map(
+            self.future_map,
+            draft_worker=self.draft_worker,
+            schedule_stream=self.schedule_stream,
+        )
 
         self._confidence_budget_prepare = None
         if (

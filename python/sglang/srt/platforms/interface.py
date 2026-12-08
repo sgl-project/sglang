@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.io_struct import ProfileReq
+    from sglang.srt.managers.overlap_utils import FutureMap
     from sglang.srt.model_executor.runner_backend.base_breakable_graph_backend import (
         BaseBreakableGraphBackend,
     )
@@ -280,6 +281,25 @@ class SRTPlatform(DeviceMixin):
         ``capabilities.graph_capture`` is False.
         """
         return None
+
+    def adopt_future_map(
+        self,
+        future_map: FutureMap,
+        *,
+        draft_worker: Optional[Any],
+        schedule_stream: Any,
+    ) -> FutureMap:
+        """Return the FutureMap the scheduler relays through; the default keeps it.
+
+        Called once per scheduler in ``init_overlap``, after startup graph
+        capture and right after ``future_map`` is built, with or without a
+        draft worker. It is not called again, for example after a runtime
+        graph recapture. A platform whose graphs own relay buffers may return
+        a ``FutureMap`` subclass that shares them; the platform keeps those
+        buffers valid for the map's lifetime. ``schedule_stream`` is the
+        scheduler's initial stream; the event loop may replace it later.
+        """
+        return future_map
 
     def get_quantization_config(
         self, quantization: str
