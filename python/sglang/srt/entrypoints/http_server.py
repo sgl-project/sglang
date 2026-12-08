@@ -3019,10 +3019,9 @@ def _run_granian_server(
         server.serve()
 
 
-# Measured on Qwen3-VL preprocessing of one 1080p image: up to 24 CPUs the default
-# of one thread per CPU is fastest; on larger hosts 24 threads are as fast, and
-# on two-socket hosts the default is 2-3x slower.
-_MAX_TOKENIZER_INTRA_OP_THREADS = 24
+# Measured on Qwen3-VL preprocessing of one 1080p to 8K image with 64-128 CPUs:
+# 48 threads are at least as fast as torch's default; 24 are up to 7% slower on 4K.
+_MAX_TOKENIZER_INTRA_OP_THREADS = 48
 
 
 def _tokenizer_intra_op_threads(*, default: int, cpus: int) -> int:
@@ -3036,7 +3035,7 @@ def _limit_tokenizer_intra_op_threads() -> None:
     each of them spins before it sleeps, so on a large host the tokenizer's
     feature copies and preprocessing burn many cores. Every thread that runs a
     parallel op gets its own pool of this size, including processor and I/O
-    worker threads. The cap is 24 threads and the CPU quota on the process's own
+    worker threads. The cap is 48 threads and the CPU quota on the process's own
     cgroup; below both, torch's default stays. Both HTTP launchers call this
     before starting the engine; Engine leaves the caller's setting.
     Multi-tokenizer workers already run one thread each. OMP_NUM_THREADS or

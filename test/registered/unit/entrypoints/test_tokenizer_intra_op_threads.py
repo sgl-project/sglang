@@ -34,7 +34,7 @@ def test_http_launchers_size_the_tokenizer_threads_before_the_engine(
     monkeypatch, launcher
 ):
     """`sglang serve --use-ray` must get the same tokenizer thread count as the
-    default HTTP server: capped by the CPUs and at 24, never above torch's default."""
+    default HTTP server: capped by the CPUs and at 48, never above torch's default."""
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
     monkeypatch.delenv("MKL_NUM_THREADS", raising=False)
     monkeypatch.setattr(http_server, "_reserve_http_socket", lambda server_args: None)
@@ -53,7 +53,7 @@ def test_http_launchers_size_the_tokenizer_threads_before_the_engine(
                 launcher(monkeypatch, staticmethod(record))
     finally:
         torch.set_num_threads(original)
-    assert seen == [8, 24, 4]
+    assert seen == [8, 48, 4]
 
 
 if __name__ == "__main__":
