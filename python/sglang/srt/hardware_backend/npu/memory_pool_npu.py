@@ -1207,19 +1207,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             )
         return kv_size_bytes
 
-    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
-        if self.pd_host_pool is None or not self.dsa_kv_cache_store_c8:
-            return super().move_kv_cache(tgt_loc, src_loc)
-
-        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_state import (
-            move_fp8_kv,
-        )
-
-        size_limit = self.size + self.page_size
-        maybe_detect_oob(tgt_loc, 0, size_limit, "move_kv_cache tgt_loc")
-        maybe_detect_oob(src_loc, 0, size_limit, "move_kv_cache src_loc")
-        move_fp8_kv(self, tgt_loc.view(-1).long(), src_loc.view(-1).long())
-
     def _raise_if_native_kv_cache_disabled(self):
         if (
             getattr(self, "k_buffer", None) is None
