@@ -95,7 +95,8 @@ class TestSamplingPipelineOrder(CustomTestCase):
 
         info = _make_info(facts=SamplingFacts(all_greedy=True))
         output = LogitsProcessorOutput(
-            next_token_logits=full[:, : VOCAB_SIZE // 2],
+            next_token_logits=None,
+            next_token_logits_shard=full[:, : VOCAB_SIZE // 2],
             next_token_logits_deferred_processor=Processor(),
         )
         batch = SimpleNamespace(
@@ -173,14 +174,14 @@ class TestSamplingPipelineOrder(CustomTestCase):
             )
             for _ in range(2):
                 output = dataclasses.replace(
-                    cached, next_token_logits=cached.next_token_logits[:1]
+                    cached, next_token_logits_shard=cached.next_token_logits_shard[:1]
                 )
                 ids = pipeline.sample(
                     output, batch, observer=None, graph_token_ids=None
                 )
                 self.assertEqual(ids.tolist(), [VOCAB_SIZE - 1])
                 self.assertIsNone(output.next_token_logits)
-                self.assertIsNotNone(cached.next_token_logits)
+                self.assertIsNotNone(cached.next_token_logits_shard)
                 self.assertIsNotNone(cached.next_token_logits_deferred_processor)
 
     def test_sample_runs_every_stage_in_one_fixed_order(self):

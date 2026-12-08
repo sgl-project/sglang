@@ -1366,6 +1366,9 @@ class ModelRunner:
 
     @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
+        from sglang.srt.layers.logits_processor import configure_deferred_decode_logits
+
+        configure_deferred_decode_logits(self.model)
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
         # if get_moe_runner_backend().is_flashinfer_megamoe():

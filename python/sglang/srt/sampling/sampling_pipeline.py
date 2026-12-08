@@ -96,7 +96,6 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         append, read by the custom logit processors.
         """
         sampling_info = forward_batch.sampling_info
-        maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
         deferred = logits_output.next_token_logits_deferred_processor
@@ -124,16 +123,15 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             # must choose the same payload size for the following logits gather.
             if deferred.sharded_greedy_consensus(eligible):
                 next_token_ids = deferred.deferred_argmax(
-                    logits_output.next_token_logits, torch_compatible=True
+                    logits_output.next_token_logits_shard, torch_compatible=True
                 )
                 self.sampler._sync_token_ids_across_tp(next_token_ids, sampling_info)
                 logits_output.next_token_logits_deferred_processor = None
                 logits_output.next_token_logits = None
+                logits_output.next_token_logits_shard = None
                 return next_token_ids
-            logits_output.next_token_logits = deferred.finish_deferred_gather(
-                logits_output.next_token_logits
-            )
-            logits_output.next_token_logits_deferred_processor = None
+            logits_output.resolve_next_token_logits()
+        maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         observer_state = _adjust_before_watermark(
             logits_output.next_token_logits, sampling_info, observer=observer
         )
@@ -204,12 +202,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         """The requested tokens' logprobs, without sampling or the watermark."""
         if not forward_batch.token_ids_logprobs:
             return
-        deferred = logits_output.next_token_logits_deferred_processor
-        if deferred is not None:
-            logits_output.next_token_logits = deferred.finish_deferred_gather(
-                logits_output.next_token_logits
-            )
-            logits_output.next_token_logits_deferred_processor = None
+        logits_output.resolve_next_token_logits()
         sampling_info = forward_batch.sampling_info
         _adjust_before_watermark(
             logits_output.next_token_logits, sampling_info, observer=None

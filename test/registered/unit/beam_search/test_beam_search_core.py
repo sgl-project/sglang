@@ -99,7 +99,8 @@ class TestBeamLogitsCapture(CustomTestCase):
                 return torch.cat((local, full[:, 4:]), dim=-1)
 
         cached = LogitsProcessorOutput(
-            next_token_logits=shard,
+            next_token_logits=None,
+            next_token_logits_shard=shard,
             next_token_logits_deferred_processor=Processor(),
         )
         output = dataclasses.replace(cached)

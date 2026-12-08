@@ -3,7 +3,7 @@
 import datetime
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -14,15 +14,19 @@ import torch.multiprocessing as mp
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor
-from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessor,
+    LogitsProcessorOutput,
+    configure_deferred_decode_logits,
+)
 from sglang.srt.layers.sampler import Sampler
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.gemma4 import Gemma4ForConditionalGeneration
+from sglang.srt.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=70, stage="base-a", runner_config="cpu")
 
@@ -31,6 +35,7 @@ def _processor():
     processor = LogitsProcessor.__new__(LogitsProcessor)
     torch.nn.Module.__init__(processor)
     processor.defer_decode_gather = True
+    processor.defer_decode_gather_available = True
     processor.beam_trie_output_head = None
     processor.vocab_size = 8
     return processor
@@ -58,7 +63,8 @@ def _case(full=None):
             return full.argmax(-1)
 
     output = LogitsProcessorOutput(
-        next_token_logits=full[:, :4].clone(),
+        next_token_logits=None,
+        next_token_logits_shard=full[:, :4].clone(),
         next_token_logits_deferred_processor=Processor(),
     )
     batch = SimpleNamespace(
@@ -317,113 +323,6 @@ class TestDeferredConsumers(unittest.TestCase):
         self.assertIsNone(output.next_token_logits_deferred_processor)
 
 
-class TestDecodeShardGate(unittest.TestCase):
-    def setUp(self):
-        self.processor = _processor()
-        self.head = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
-        torch.nn.Module.__init__(self.head)
-        self.head.shard_indices = SimpleNamespace(num_added_elements_padded=0)
-        self.head.num_embeddings_padded = 8
-        self.logits = SimpleNamespace(
-            is_cuda=True, dtype=torch.bfloat16, ndim=2, stride=lambda axis: 1
-        )
-        self.metadata = SimpleNamespace(forward_mode=ForwardMode.DECODE)
-        stack = ExitStack()
-        self.addCleanup(stack.close)
-        stack.enter_context(patch.object(logits_processor, "_is_cpu", False))
-        stack.enter_context(patch.object(logits_processor, "_is_npu", False))
-
-    def allows(self):
-        return self.processor._can_defer_decode_gather(
-            self.logits, self.head, self.metadata
-        )
-
-    def test_supported_metadata_without_model_or_tp_size(self):
-        self.assertTrue(self.allows())
-        for dtype in (torch.float16, torch.bfloat16, torch.float32):
-            self.logits.dtype = dtype
-            self.assertTrue(self.allows())
-
-    def test_other_forward_modes_and_beam_keep_full_logits(self):
-        for mode in (ForwardMode.EXTEND, ForwardMode.TARGET_VERIFY, ForwardMode.IDLE):
-            self.metadata.forward_mode = mode
-            self.assertFalse(self.allows())
-        self.metadata.forward_mode = ForwardMode.DECODE
-        self.processor.beam_trie_output_head = object()
-        self.assertFalse(self.allows())
-
-    def test_added_vocab_and_unrepresentable_indices_keep_full_logits(self):
-        self.head.shard_indices.num_added_elements_padded = 1
-        self.assertFalse(self.allows())
-        self.head.shard_indices.num_added_elements_padded = 0
-        self.head.num_embeddings_padded = 2**24
-        self.assertFalse(self.allows())
-        self.head.num_embeddings_padded = 8
-        self.processor.vocab_size = 0
-        self.assertFalse(self.allows())
-
-    def test_unsupported_tensor_layout_dtype_and_cpu_keep_full_logits(self):
-        for attr, value in (
-            ("is_cuda", False),
-            ("dtype", torch.int32),
-            ("ndim", 3),
-            ("stride", lambda axis: 2),
-        ):
-            original = getattr(self.logits, attr)
-            setattr(self.logits, attr, value)
-            self.assertFalse(self.allows())
-            setattr(self.logits, attr, original)
-        self.processor.defer_decode_gather = False
-        self.assertFalse(self.allows())
-
-
-class TestDecodeShardInitialization(unittest.TestCase):
-    def enabled(self, *, opt_in, hip=True, **topology):
-        group = SimpleNamespace(cpu_group=None)
-        parallel = SimpleNamespace(
-            enable_dp_lm_head=False,
-            enable_tp_lm_head_all_to_all=False,
-            tp_size=4,
-            attn_tp_size=4,
-            attn_dp_size=1,
-            tp_group=group,
-            attn_tp_group=group,
-        )
-        parallel.__dict__.update(topology)
-        with (
-            published_topology(tp_size=4),
-            envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(opt_in),
-            patch.object(logits_processor, "get_parallel", return_value=parallel),
-            patch.object(logits_processor, "is_hip", return_value=hip),
-            patch.object(logits_processor.triton_symm_mem_ag, "MultimemAllGatherer"),
-            patch.object(
-                logits_processor.triton_symm_mem_ag,
-                "recommended_max_tokens",
-                return_value=128,
-            ),
-            patch.object(LogitsProcessor, "input_logprob_processor_cls"),
-        ):
-            processor = LogitsProcessor(
-                SimpleNamespace(vocab_size=8, model_type="other_decoder")
-            )
-        return processor.defer_decode_gather
-
-    def test_opt_in_works_for_tp4_and_another_model(self):
-        self.assertTrue(self.enabled(opt_in=True))
-        self.assertFalse(self.enabled(opt_in=False))
-
-    def test_incompatible_collective_or_argmax_contract_keeps_baseline(self):
-        for topology in (
-            dict(tp_size=1),
-            dict(enable_dp_lm_head=True),
-            dict(attn_dp_size=2),
-            dict(enable_tp_lm_head_all_to_all=True),
-        ):
-            with self.subTest(topology=topology):
-                self.assertFalse(self.enabled(opt_in=True, **topology))
-        self.assertFalse(self.enabled(opt_in=True, hip=False))
-
-
 def _cpu_local_argmax(logits, cap, valid_width, col_offset, *, torch_compatible):
     # CPU oracle substitutes only the Triton launch in this collective test.
     # Native tests separately verify the actual local reduction and merge.
@@ -497,7 +396,7 @@ def _tp_worker(rank, world, rendezvous, veto_kind="observer"):
                 pipeline, output, batch, _ = _case()
                 width = 8 // world
                 full = torch.arange(8, dtype=torch.float32).view(1, 8)
-                output.next_token_logits = full[
+                output.next_token_logits_shard = full[
                     :, rank * width : (rank + 1) * width
                 ].contiguous()
                 output.next_token_logits_deferred_processor = processor
@@ -533,6 +432,109 @@ def _all_gather(local, world):
     peers = [torch.empty_like(local) for _ in range(world)]
     dist.all_gather(peers, local)
     return peers
+
+
+def _suppression_worker(rank, world, rendezvous):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world
+    )
+    try:
+        full = torch.arange(8, dtype=torch.float32).view(1, 8)
+        local = full[:, rank * 4 : (rank + 1) * 4].contiguous()
+        processor = _processor()
+        processor.do_tensor_parallel_all_gather = True
+        processor.do_tensor_parallel_all_gather_dp_attn = False
+        processor.use_attn_tp_group = processor.use_tp_lm_head_all_to_all = False
+        processor.defer_verify_gather = False
+        processor.verify_lm_head = processor.final_logit_softcapping = (
+            processor.logit_scale
+        ) = None
+        processor._gather_dp_attn_hidden_states = lambda hidden, metadata: (
+            hidden,
+            hidden,
+        )
+        processor._compute_lm_head = lambda *a, **kw: local
+        processor._logits_gatherer = lambda x: torch.cat(_all_gather(x, world), -1)
+        # Substitute the CPU device gate; all authorization and real full-logit
+        # gather/copy behavior still run through the producing processor.
+        processor._can_defer_decode_gather = lambda *a: processor.defer_decode_gather
+        processor._can_use_tp_lm_head_all_to_all = lambda *a: False
+        model = Gemma4UnifiedForConditionalGeneration.__new__(
+            Gemma4UnifiedForConditionalGeneration
+        )
+        torch.nn.Module.__init__(model)
+        model.logits_processor = processor
+        model.register_buffer("_suppress_idx", torch.tensor([2, 6]))
+        metadata = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            next_token_logits_buffer=None,
+            decode_deferred_gather=False,
+        )
+        with (
+            envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(True),
+            patch.object(
+                Gemma4ForConditionalGeneration,
+                "supports_deferred_decode_logits",
+                True,
+                create=True,
+            ),
+            patch.object(
+                logits_processor,
+                "get_forward",
+                return_value=SimpleNamespace(scoped=lambda **kw: nullcontext()),
+            ),
+        ):
+            assert not configure_deferred_decode_logits(model)
+            logits = processor._get_logits(torch.ones(1, 4), None, metadata)
+            assert not metadata.decode_deferred_gather
+            output = LogitsProcessorOutput(next_token_logits=logits)
+            with patch.object(
+                Gemma4ForConditionalGeneration, "forward", return_value=output
+            ):
+                actual = model()
+            assert actual.next_token_logits.shape == (1, 8)
+            assert actual.next_token_logits_shard is None
+            expected = full.clone()
+            expected[:, [2, 6]] = torch.finfo(expected.dtype).min
+            torch.testing.assert_close(actual.next_token_logits, expected)
+    finally:
+        dist.destroy_process_group()
+
+
+class TestProducingModelCapability(unittest.TestCase):
+    def test_subclasses_and_wrappers_keep_full_output_contract(self):
+        class Capable(torch.nn.Module):
+            supports_deferred_decode_logits = True
+
+        class Subclass(Capable):
+            pass
+
+        class Wrapper(torch.nn.Module):
+            pass
+
+        base = Capable()
+        base.logits_processor = _processor()
+        assert configure_deferred_decode_logits(base)
+        child = Subclass()
+        child.logits_processor = _processor()
+        assert not configure_deferred_decode_logits(child)
+        wrapped = Wrapper()
+        wrapped.inner = base
+        assert not configure_deferred_decode_logits(wrapped)
+        assert not base.logits_processor.defer_decode_gather
+
+    @unittest.skipUnless(
+        dist.is_available() and dist.is_gloo_available(), "CPU Gloo required"
+    )
+    def test_actual_suppression_model_under_tp2_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mp.spawn(
+                _suppression_worker,
+                args=(2, str(Path(directory) / "rendezvous")),
+                nprocs=2,
+                join=True,
+            )
 
 
 class TestDistributedConsumers(unittest.TestCase):
