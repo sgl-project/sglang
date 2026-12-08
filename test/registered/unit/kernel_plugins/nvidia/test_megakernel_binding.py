@@ -236,5 +236,53 @@ class TestMegakernelBindingDsa(CustomTestCase):
                 binding.assert_live()
 
 
+class TestQwenBinding(CustomTestCase):
+    """The Qwen megakernel binding: the plugin reads each member of SGLang's Qwen
+    classes by key, so a renamed member fails here, not at a GPU server's first
+    covered step."""
+
+    @staticmethod
+    def _members(cls) -> set:
+        """What instances of ``cls`` have: what it or a base defines, annotates or
+        assigns on ``self``."""
+        import ast
+        import inspect
+
+        names = set()
+        for base in cls.__mro__:
+            names |= set(vars(base)) | set(getattr(base, "__annotations__", {}))
+            if base.__module__.startswith("sglang."):
+                tree = ast.parse(inspect.getsource(base))
+                names |= {
+                    node.attr
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Attribute)
+                    and isinstance(node.ctx, ast.Store)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "self"
+                }
+        return names
+
+    def test_every_binding_names_a_member_its_owners_define(self):
+        from sglang.srt.kernel_plugins.nvidia import qwen_binding
+
+        missing = []
+        for key, attr in qwen_binding.BINDINGS.items():
+            owners = qwen_binding.OWNERS[key.split(".", 1)[0]]
+            for owner in owners if isinstance(owners, tuple) else (owners,):
+                if attr not in self._members(owner):
+                    missing.append(f"{key}: {owner.__name__}.{attr}")
+        self.assertEqual(missing, [])
+
+    def test_member_reads_and_writes_the_attribute_the_table_names(self):
+        from sglang.srt.kernel_plugins.nvidia import qwen_binding
+
+        obj = SimpleNamespace(renamed=1)
+        with patch.dict(qwen_binding.BINDINGS, {"gdn.attn": "renamed"}):
+            self.assertEqual(qwen_binding.member(obj, "gdn.attn"), 1)
+            qwen_binding.set_member(obj, "gdn.attn", 2)
+        self.assertEqual(obj.renamed, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
