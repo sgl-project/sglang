@@ -869,8 +869,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_tokens_bufs: List[torch.Tensor] = []
         self._accept_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
-        self._sharded_greedy_logits = (
-            is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
+        self._sharded_greedy_logits = is_hip() and (
+            envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
+            or envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
         )
         self._target_logits_processor = self._defer_target_verify_gather()
         # LiLiCorr stages the same candidate ids and q rows as the selector.
@@ -887,10 +888,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             is_cuda() or is_hip()
         ) and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
         self._use_aux_graph = (
-            is_cuda()
+            (is_cuda() or is_hip())
+            and envs.SGLANG_OPT_DFLASH_AUX_GRAPH.get()
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             and self.lilicorr is None
-            and envs.SGLANG_OPT_DFLASH_AUX_GRAPH.get()
         )
         self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
         # A megakernel's decode round (kimi_k31_dflash_binding.py), or None for the stock
@@ -1125,6 +1126,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 pool=self.draft_model_runner.token_to_kv_pool,
                 req_pool_rows=self.model_runner.req_to_token_pool.req_to_token.shape[0],
             )
+            self.corrector_context.warm_verify_locs(
+                min(self.model_runner.req_to_token_pool.req_to_token.shape[0], 64),
+                int(self.block_size),
+            )
 
     def _init_draft_kv_ring(self) -> None:
         parallel = get_parallel()
@@ -1240,8 +1245,54 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+            if is_gfx95_supported() and capture_decode_cuda_graph:
+                self._warm_aux_a16w16()
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+
+    def _warm_aux_a16w16(self) -> None:
+        """Warm FlyDSL HGEMM shapes used by lazily captured aux decode graphs."""
+        capture_bs = (
+            getattr(self.draft_model_runner, "decode_cuda_graph_capture_bs", None) or []
+        )
+        rows_list = sorted(
+            {
+                int(bs) * int(self.block_size)
+                for bs in capture_bs
+                if 0 < int(bs) * int(self.block_size) <= 256
+            }
+        )
+        if not rows_list:
+            return
+        from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+
+        ctx = self._mla_context_kv()
+        ctx_w = (
+            ctx.kv_a_weight
+            if ctx is not None
+            and ctx.kv_a_weight.is_cuda
+            and ctx.kv_a_weight.dtype == torch.bfloat16
+            else None
+        )
+        max_rows = rows_list[-1]
+        with torch.inference_mode():
+            if ctx_w is not None:
+                x_ctx = torch.zeros(
+                    (max_rows, ctx_w.shape[1]),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+                for rows in rows_list:
+                    a16w16_linear(x_ctx[:rows], ctx_w)
+            if self.corrector is not None:
+                corr_k = self.corrector.blocks[0].cross_kv.weight.shape[1]
+                x_corr = torch.zeros(
+                    (max_rows, corr_k),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+                for rows in rows_list:
+                    self.corrector.project_context(x_corr[:rows])
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -2731,9 +2782,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         if corrector_locs is not None:
             inputs += (corrector_locs,)
         if entry is None:
-            static = tuple(torch.empty_like(t) for t in inputs)
-            for dst, src in zip(static, inputs):
-                dst.copy_(src)
+            # When running synchronously on the target graph's static aux buffer,
+            # bind directly to avoid an 8 MB copy on every decode replay.
+            zero_copy_hidden = (
+                not self._aux_overlap and not projected and inputs[0].is_contiguous()
+            )
+            if zero_copy_hidden:
+                static = (inputs[0],) + tuple(torch.empty_like(t) for t in inputs[1:])
+                for dst, src in zip(static[1:], inputs[1:]):
+                    dst.copy_(src)
+            else:
+                static = tuple(torch.empty_like(t) for t in inputs)
+                for dst, src in zip(static, inputs):
+                    dst.copy_(src)
             hidden_buf, loc_buf, pos_buf, commit_buf, *corrector_bufs = static
 
             def append():
@@ -2766,9 +2827,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         elif self._batched_small_copy and try_small_copy(
             list(entry[0][1:]), list(inputs[1:])
         ):
-            entry[0][0].copy_(inputs[0])
+            if (
+                inputs[0].data_ptr() != entry[0][0].data_ptr()
+                or not inputs[0].is_contiguous()
+            ):
+                entry[0][0].copy_(inputs[0])
         else:
-            for dst, src in zip(entry[0], inputs):
+            if (
+                inputs[0].data_ptr() != entry[0][0].data_ptr()
+                or not inputs[0].is_contiguous()
+            ):
+                entry[0][0].copy_(inputs[0])
+            for dst, src in zip(entry[0][1:], inputs[1:]):
                 dst.copy_(src)
         if self._aux_overlap:
             self._replay_aux_overlapped(entry[1])
@@ -2921,6 +2991,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         """
         if not self._need_mamba_verify_commit:
             return
+        self._run_target_mamba_state_commit(
+            batch=batch,
+            seq_lens_pre_verify=seq_lens_pre_verify,
+            seq_lens_post_verify=seq_lens_post_verify,
+            commit_lens=commit_lens,
+        )
+
+    def _run_target_mamba_state_commit(
+        self,
+        *,
+        batch: ScheduleBatch,
+        seq_lens_pre_verify: torch.Tensor,
+        seq_lens_post_verify: torch.Tensor,
+        commit_lens: torch.Tensor,
+    ) -> None:
         attn_backend = self.target_worker.model_runner.attn_backend
 
         mamba_steps_to_track = None
@@ -3115,6 +3200,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                     verify_num_draft_tokens=int(self.block_size),
                     cutoff_verify_lens=cutoff_verify_lens,
                 )
+            elif self._use_triton_accept_bonus and SIMULATE_ACC_LEN > 0:
+                (
+                    num_correct_drafts,
+                    accept_lens,
+                    bonus_tokens,
+                    accept_tokens,
+                    new_seq_lens,
+                ) = self._next_accept_bonus_buffers(bs)
             elif self._use_triton_accept_bonus:
                 try:
                     (
@@ -3558,17 +3651,67 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
 
-        if self._full_embed_gpu is not None:
-            # A borrowed embedding may use target-wide collectives, while
-            # other DP replicas are idle or looking up different token IDs.
-            noise_embedding = torch.nn.functional.embedding(
-                block_ids, self._full_embed_gpu
+        bonus_ids = draft_input.bonus_tokens.view(-1)
+        if block_size > 1:
+            embed_src = (
+                self._full_embed_gpu if self._full_embed_gpu is not None else embed_module
+            )
+            embed_w = (
+                self._full_embed_gpu
+                if self._full_embed_gpu is not None
+                else getattr(embed_module, "weight", None)
+            )
+            mask_cache_key = (
+                id(embed_src),
+                getattr(embed_w, "_version", 0),
+                int(self._mask_token_id),
+                float(self._noise_embed_scale),
+                device,
+            )
+            mask_cache = getattr(self, "_cached_mask_embed", None)
+            if mask_cache is None or mask_cache[0] != mask_cache_key:
+                mask_id_t = torch.tensor(
+                    [int(self._mask_token_id)], dtype=block_ids.dtype, device=device
+                )
+                if self._full_embed_gpu is not None:
+                    mask_vec = torch.nn.functional.embedding(
+                        mask_id_t, self._full_embed_gpu
+                    )[0]
+                else:
+                    mask_vec = embed_module(mask_id_t)[0]
+                if self._noise_embed_scale != 1.0:
+                    mask_vec = mask_vec * self._noise_embed_scale
+                mask_vec = mask_vec.contiguous()
+                self._cached_mask_embed = (mask_cache_key, mask_vec)
+            else:
+                mask_vec = mask_cache[1]
+            # Embed only the bs bonus tokens (6x-8x smaller TP all-reduce) and
+            # fill slots 1..block_size-1 from the cached mask embedding vector.
+            if self._full_embed_gpu is not None:
+                bonus_embeds = torch.nn.functional.embedding(
+                    bonus_ids, self._full_embed_gpu
+                )
+            else:
+                bonus_embeds = embed_module(bonus_ids)
+            from sglang.srt.speculative.dflash_utils import (
+                assemble_dflash_noise_embeds,
+            )
+
+            input_embeds = assemble_dflash_noise_embeds(
+                bonus_embeds, mask_vec, block_size, self._noise_embed_scale
             )
         else:
-            noise_embedding = embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+            if self._full_embed_gpu is not None:
+                # A borrowed embedding may use target-wide collectives, while
+                # other DP replicas are idle or looking up different token IDs.
+                noise_embedding = torch.nn.functional.embedding(
+                    block_ids, self._full_embed_gpu
+                )
+            else:
+                noise_embedding = embed_module(block_ids)
+            if self._noise_embed_scale != 1.0:
+                noise_embedding = noise_embedding * self._noise_embed_scale
+            input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
 
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
@@ -3851,8 +3994,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         draft_tokens = self._draft_block_tokens_buf[:bs]
         if not (
-            bs == 1
-            and self._batched_small_copy
+            self._batched_small_copy
             and try_small_copy(
                 [draft_tokens[:, 0], draft_tokens[:, 1:]], [block_ids[:, 0], draft_next]
             )
@@ -3961,6 +4103,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             sparse_on_shard = (
                 not argmax_on_shard
                 and self._sparse_verify is not None
+                # pack_shard_topk reads fp32 shards; a half-precision one gathers
+                and logits_output.next_token_logits.dtype == torch.float32
                 and layout is None
                 and self._selector_sample is not None
                 and self._sparse_verify.eligible(

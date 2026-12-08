@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.kvcache.paged_rows import paged_layout
 from sglang.kernels.ops.speculative.dflash_mla_ctx import (
+    fused_norm_rope_write_ctx_kv_fp8,
     stacked_latent_rmsnorm,
     write_ctx_kv_fp8,
 )
@@ -167,7 +168,6 @@ class MlaContextKV:
                 and self.kv_a_weight.dtype == torch.bfloat16
                 and not pool.use_dsa
                 and not pool.dsa_kv_cache_store_fp8
-                and pool._write_loc_dcp_span == 1
             )
             if fusable:
                 layer_buffers = [
@@ -189,6 +189,11 @@ class MlaContextKV:
                         device=first.device,
                     )
                     self._layer_buffer_stride = first.stride(0)
+                    # the pool's owner rule (_write_mla_kv_buffer): rank loc % span
+                    self._dcp_world = pool._write_loc_dcp_span
+                    self._dcp_rank = (
+                        get_parallel().attn_dcp_rank if self._dcp_world > 1 else 0
+                    )
             self._fused_write_static = fusable
             if get_parallel().tp_rank == 0:
                 logger.info("DFLASH MLA context KV one-launch write: %s", fusable)
@@ -200,9 +205,81 @@ class MlaContextKV:
             and commit_lens.shape[0] == cache_loc_2d.shape[0]
         )
 
+    def _fused_rope_tables(
+        self,
+    ) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+        rope = self.rotary_emb
+        if type(rope).__name__ not in (
+            "RotaryEmbedding",
+            "YaRNScalingRotaryEmbedding",
+            "DeepseekScalingRotaryEmbedding",
+        ):
+            return None
+        if not (
+            getattr(rope, "rotary_dim", None) == self.P
+            and getattr(rope, "head_size", None) == self.P
+            and hasattr(rope, "is_neox_style")
+            and self.P >= 2
+            and (self.P & (self.P - 1) == 0)
+        ):
+            return None
+        cache = getattr(rope, "cos_sin_cache", None)
+        if (
+            isinstance(cache, torch.Tensor)
+            and cache.is_cuda
+            and cache.is_contiguous()
+            and cache.ndim == 2
+            and cache.shape[1] == self.P
+        ):
+            return cache, None
+        cos_cache = getattr(rope, "cos_cache", None)
+        sin_cache = getattr(rope, "sin_cache", None)
+        half = self.P // 2
+        if (
+            isinstance(cos_cache, torch.Tensor)
+            and isinstance(sin_cache, torch.Tensor)
+            and cos_cache.is_cuda
+            and sin_cache.is_cuda
+            and cos_cache.is_contiguous()
+            and sin_cache.is_contiguous()
+            and cos_cache.shape == sin_cache.shape
+            and cos_cache.shape[-1] == half
+            and cos_cache.numel() == cos_cache.shape[0] * half
+        ):
+            return cos_cache, sin_cache
+        return None
+
     def _write_fused(self, positions, hidden, cache_loc_2d, commit_lens):
         n, L, R, P = hidden.shape[0], len(self.attns), self.R, self.P
-        lat = F.linear(hidden, self.kv_a_weight).view(n, L, R + P)
+        if (
+            n <= 256
+            and hidden.is_cuda
+            and hidden.dtype == self.kv_a_weight.dtype == torch.bfloat16
+        ):
+            from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+
+            lat = a16w16_linear(hidden, self.kv_a_weight).view(n, L, R + P)
+        else:
+            lat = F.linear(hidden, self.kv_a_weight).view(n, L, R + P)
+        rope_tables = self._fused_rope_tables()
+        if rope_tables is not None:
+            cos_or_cs, sin_cache = rope_tables
+            fused_norm_rope_write_ctx_kv_fp8(
+                lat,
+                self.norm_weight,
+                self.eps,
+                cos_or_cs,
+                positions.contiguous(),
+                self._layer_buffer_ptrs,
+                self._layer_buffer_stride,
+                cache_loc_2d,
+                commit_lens,
+                is_neox_style=bool(self.rotary_emb.is_neox_style),
+                dcp_world_size=self._dcp_world,
+                dcp_rank=self._dcp_rank,
+                sin_cache=sin_cache,
+            )
+            return
         k_nope = stacked_latent_rmsnorm(lat, self.norm_weight, self.eps)
         k_pe = lat[..., R:].contiguous()
         _, k_pe = self.rotary_emb(positions, torch.empty_like(k_pe), k_pe)
@@ -215,4 +292,6 @@ class MlaContextKV:
             k_pe,
             cache_loc_2d,
             commit_lens,
+            dcp_world_size=self._dcp_world,
+            dcp_rank=self._dcp_rank,
         )

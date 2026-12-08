@@ -1361,7 +1361,9 @@ class LogitsProcessor(nn.Module):
             and bool(self.final_logit_softcapping)
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
-            and logits.dtype == torch.float32
+            # A half-precision shard is gathered as is and cast in the softcap
+            # pass: the same FP32 values as the gather, cast and softcap launches.
+            and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
             and logits.dim() == 2
             and logits.is_contiguous()
             and not self._can_use_tp_lm_head_all_to_all(

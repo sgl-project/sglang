@@ -1,5 +1,12 @@
 """Dense steps of the Domino transformer corrector's rollout, fused.
 
+A corrector block (``sglang.srt.speculative.domino_corrector``) is twelve
+launches per slot on a few rows. Here it is six: ``corrector_norm_gemm`` runs an
+out-projection residual, the next RMSNorm and the next GEMM, with the MLP's
+SiLU-and-mul as an epilogue; ``corrector_residual`` is the down projection; the
+two attentions are unchanged. ``corrector_head_correction`` is the output head's
+input for a slot.
+
 Coverage: CUDA, BF16 streams of at most ``MAX_ROWS`` rows and a power-of-two
 width in [``MIN_WIDTH``, ``MAX_WIDTH``]. Sums accumulate in FP32 and round to BF16
 where the unfused ops store, but in another order than their GEMMs, so a result
@@ -10,18 +17,21 @@ import torch
 import triton
 import triton.language as tl
 
-# One program holds every row of the streams: 8 requests of 2 streams.
-MAX_ROWS = 16
+# Row tile held by each program along axis 1; 2D grid covers up to MAX_ROWS
+# (64 requests of 2 streams) while keeping rows <= 16 identical to 1D launch.
+_TILE_ROWS = 16
+MAX_ROWS = 128
 # The GEMM tiles are 64 wide.
 MIN_WIDTH = 64
-# A program holds the whole [MAX_ROWS, width] residual; at 1024 it no longer fits shared memory.
+# A program holds the whole [MAX_ROWS, width] residual: at width 1024 it no longer
+# fits a launch's shared memory.
 MAX_WIDTH = 512
 _K_TILE = 64
 
 
 @triton.jit
 def _norm_gemm_kernel(
-    X,  # [rows, WIDTH] the streams before the residual
+    X,  # [x_rows, WIDTH] the streams before the residual
     RES_IN,  # [rows, RES_WIDTH] the out-projection input
     W_RES,  # [RES_WIDTH, WIDTH] input-major
     X_OUT,  # [rows, WIDTH] the streams after the residual
@@ -29,6 +39,8 @@ def _norm_gemm_kernel(
     W_OUT,  # [WIDTH, OUT_WIDTH] input-major
     OUT,  # [rows, OUT_WIDTH], or [rows, OUT_WIDTH // 2] with ACT
     rows,
+    x_row_stride,
+    x_row_offset,
     TOKEN_TABLE,  # with HAS_GATHER: [vocab, WIDTH]
     PREVIOUS,  # [requests] token ids, previous_stride apart
     previous_stride,
@@ -46,7 +58,7 @@ def _norm_gemm_kernel(
     BLOCK_ROWS: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    row = tl.arange(0, BLOCK_ROWS)
+    row = tl.program_id(1) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
     row_mask = (row < rows)[:, None]
     col = tl.arange(0, WIDTH)
     # Every program derives the same streams, so only program 0 stores them.
@@ -72,7 +84,11 @@ def _norm_gemm_kernel(
         if pid == 0:
             tl.store(X + row[:, None] * WIDTH + col[None, :], x, mask=row_mask)
     else:
-        x = tl.load(X + row[:, None] * WIDTH + col[None, :], mask=row_mask, other=0.0)
+        x = tl.load(
+            X + x_row_offset + row[:, None] * x_row_stride + col[None, :],
+            mask=row_mask,
+            other=0.0,
+        )
     if HAS_RES:
         acc = tl.zeros([BLOCK_ROWS, WIDTH], tl.float32)
         for k_start in range(0, RES_WIDTH, K_TILE):
@@ -124,7 +140,7 @@ def _residual_kernel(
     K_TILE: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
 ):
-    row = tl.arange(0, BLOCK_ROWS)
+    row = tl.program_id(1) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
     row_mask = (row < rows)[:, None]
     out_col = tl.program_id(0) * OUT_TILE + tl.arange(0, OUT_TILE)
     acc = tl.zeros([BLOCK_ROWS, OUT_TILE], tl.float32)
@@ -142,7 +158,7 @@ def _residual_kernel(
 
 @triton.jit
 def _head_correction_kernel(
-    STREAMS,  # [requests, 2, WIDTH]; stream 1 is read
+    STREAMS,  # [requests, NUM_STREAMS, WIDTH]; last stream is read
     NORM_W,  # [WIDTH]
     HIDDEN_PART,  # request b at HIDDEN_PART + b * hidden_part_stride, [EMB] FP32
     hidden_part_stride,
@@ -154,11 +170,13 @@ def _head_correction_kernel(
     WIDTH: tl.constexpr,
     EMB: tl.constexpr,
     EMB_TILE: tl.constexpr,
+    NUM_STREAMS: tl.constexpr,
 ):
     request = tl.program_id(0)
     emb = tl.program_id(1) * EMB_TILE + tl.arange(0, EMB_TILE)
     col = tl.arange(0, WIDTH)
-    x = tl.load(STREAMS + (request * 2 + 1) * WIDTH + col).to(tl.float32)
+    stream_idx = request * NUM_STREAMS + (NUM_STREAMS - 1)
+    x = tl.load(STREAMS + stream_idx * WIDTH + col).to(tl.float32)
     inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / WIDTH + EPS)
     state = (x * inv_rms) * tl.load(NORM_W + col).to(tl.float32)
     state_t = tl.load(
@@ -168,6 +186,38 @@ def _head_correction_kernel(
         state[:, None] * state_t, axis=0
     )
     tl.store(OUT + request * EMB + emb, pre / (1.0 + tl.exp(-pre)))
+
+
+@triton.jit
+def _cand_scores_bf16_kernel(
+    UNARY,  # [bs, ..., K] bf16 or fp32, row stride unary_s0
+    CAND_W,  # [bs, K, EMB] bf16/fp32 contiguous
+    CORR,  # [bs, EMB] fp32 contiguous
+    OUT,  # [bs, K] fp32 contiguous
+    unary_s0,
+    K,
+    EMB: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    E_TILE: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    kt = tl.program_id(1)
+    k_offs = kt * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = k_offs < K
+    acc = tl.load(UNARY + b * unary_s0 + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+    w_base = CAND_W + (b * K + k_offs[:, None].to(tl.int64)) * EMB
+    c_base = CORR + b * EMB
+    for e_start in range(0, EMB, E_TILE):
+        e_offs = e_start + tl.arange(0, E_TILE)
+        e_mask = e_offs < EMB
+        c = tl.load(c_base + e_offs, mask=e_mask, other=0.0).to(tl.float32)
+        w = tl.load(
+            w_base + e_offs[None, :],
+            mask=k_mask[:, None] & e_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc += tl.sum(w * c[None, :], axis=1)
+    tl.store(OUT + b * K + k_offs, acc, mask=k_mask)
 
 
 def _check_streams(x: torch.Tensor) -> tuple[int, int]:
@@ -191,6 +241,8 @@ def corrector_norm_gemm(
     token_table: torch.Tensor | None = None,
     previous: torch.Tensor | None = None,
     slot_inputs: torch.Tensor | None = None,
+    x_row_stride: int | None = None,
+    x_row_offset: int = 0,
 ) -> torch.Tensor:
     """``rmsnorm(x) @ w_out``, [rows, out], after an optional update of ``x``.
 
@@ -199,9 +251,10 @@ def corrector_norm_gemm(
     [requests] and ``slot_inputs`` [requests, 2, width], they are
     ``token_table[previous][:, None] + slot_inputs`` and are stored to ``x``. With
     ``act`` the result is the SiLU-and-mul of the product's halves. Weights are
-    input-major and contiguous.
+    input-major and contiguous. Optional ``x_row_stride``/``x_row_offset`` select
+    a strided row subset of ``x`` (e.g. stream 1 only) without copying.
     """
-    rows, width = _check_streams(x)
+    x_rows, width = _check_streams(x)
     out_width = w_out.shape[1]
     assert w_out.shape[0] == width and w_out.is_contiguous()
     assert w_out.dtype == x.dtype
@@ -210,11 +263,19 @@ def corrector_norm_gemm(
     else:
         out_cols, out_tile = out_width, 64
     assert out_cols % out_tile == 0, out_width
-    out = x.new_empty((rows, out_cols))
     has_res, has_gather = res_in is not None, token_table is not None
     assert not (has_res and has_gather)
+    if x_row_stride is not None:
+        assert has_res and x_out is not None
+        rows = res_in.shape[0]
+        assert 0 < rows <= x_rows
+    else:
+        rows = x_rows
+        x_row_stride = width
+        assert x_row_offset == 0
+    out = x.new_empty((rows, out_cols))
     if has_res:
-        assert x_out is not x and x_out.shape == x.shape and x_out.is_contiguous()
+        assert x_out is not x and x_out.shape == (rows, width) and x_out.is_contiguous()
         assert res_in.shape[0] == rows and res_in.is_contiguous()
         assert w_res.shape == (res_in.shape[1], width) and w_res.is_contiguous()
         assert res_in.dtype == w_res.dtype == x_out.dtype == x.dtype
@@ -232,7 +293,7 @@ def corrector_norm_gemm(
     else:
         token_table, previous, slot_inputs = x, x, x
         previous_stride = slot_request_stride = 0
-    _norm_gemm_kernel[(out_cols // out_tile,)](
+    _norm_gemm_kernel[(out_cols // out_tile, triton.cdiv(rows, _TILE_ROWS))](
         x,
         res_in,
         w_res,
@@ -241,6 +302,8 @@ def corrector_norm_gemm(
         w_out,
         out,
         rows,
+        x_row_stride,
+        x_row_offset,
         token_table,
         previous,
         previous_stride,
@@ -255,7 +318,7 @@ def corrector_norm_gemm(
         HAS_RES=has_res,
         HAS_GATHER=has_gather,
         ACT=act,
-        BLOCK_ROWS=MAX_ROWS,
+        BLOCK_ROWS=_TILE_ROWS,
         num_warps=4,
     )
     return out
@@ -270,7 +333,7 @@ def corrector_residual(
     assert w_res.shape == (res_in.shape[1], width) and w_res.is_contiguous()
     assert res_in.dtype == w_res.dtype == x.dtype and res_in.shape[1] % _K_TILE == 0
     out_tile = 32
-    _residual_kernel[(width // out_tile,)](
+    _residual_kernel[(width // out_tile, triton.cdiv(rows, _TILE_ROWS))](
         x,
         res_in,
         w_res,
@@ -279,7 +342,7 @@ def corrector_residual(
         RES_WIDTH=res_in.shape[1],
         OUT_TILE=out_tile,
         K_TILE=_K_TILE,
-        BLOCK_ROWS=MAX_ROWS,
+        BLOCK_ROWS=_TILE_ROWS,
         num_warps=4,
     )
 
@@ -291,11 +354,11 @@ def corrector_head_correction(
     hidden_part: torch.Tensor,
     state_t: torch.Tensor,
 ) -> torch.Tensor:
-    """``silu(hidden_part + rmsnorm(streams[:, 1].float()) @ state_t)``, [requests,
+    """``silu(hidden_part + rmsnorm(streams[:, -1].float()) @ state_t)``, [requests,
     emb] FP32: the output head's correction input for a slot."""
     bs, num_streams, width = streams.shape
     emb = state_t.shape[1]
-    assert streams.is_cuda and streams.is_contiguous() and num_streams == 2
+    assert streams.is_cuda and streams.is_contiguous() and num_streams in (1, 2)
     assert width & (width - 1) == 0 and state_t.shape[0] == width
     assert state_t.dtype == hidden_part.dtype == torch.float32
     assert hidden_part.shape == (bs, emb) and hidden_part.stride(1) == 1
@@ -315,6 +378,41 @@ def corrector_head_correction(
         WIDTH=width,
         EMB=emb,
         EMB_TILE=emb_tile,
+        NUM_STREAMS=num_streams,
         num_warps=4,
     )
+    return out
+
+
+def corrector_cand_scores_bf16(
+    unary_scores_slot: torch.Tensor,
+    candidate_weight: torch.Tensor,
+    correction: torch.Tensor,
+) -> torch.Tensor:
+    """Compute ``unary_scores_slot.float() + candidate_weight.float() @ correction``
+    in FP32 while keeping ``candidate_weight`` [bs, K, emb] in BF16 (halving HBM
+    bandwidth and eliminating the per-step 50 MB FP32 cast).
+    """
+    bs, k, emb = candidate_weight.shape
+    assert unary_scores_slot.is_cuda and unary_scores_slot.shape == (bs, k)
+    assert unary_scores_slot.stride(1) == 1
+    assert candidate_weight.is_cuda and candidate_weight.is_contiguous()
+    assert correction.is_cuda and correction.is_contiguous()
+    assert correction.shape == (bs, emb) and correction.dtype == torch.float32
+    out = torch.empty((bs, k), dtype=torch.float32, device=candidate_weight.device)
+    if bs and k:
+        block_k = 64
+        e_tile = min(64, triton.next_power_of_2(emb))
+        _cand_scores_bf16_kernel[(bs, triton.cdiv(k, block_k))](
+            unary_scores_slot,
+            candidate_weight,
+            correction,
+            out,
+            unary_scores_slot.stride(0),
+            k,
+            EMB=emb,
+            BLOCK_K=block_k,
+            E_TILE=e_tile,
+            num_warps=4,
+        )
     return out

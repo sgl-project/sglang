@@ -852,6 +852,15 @@ class TritonAttnBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
     ):
         """Fill all cuda-graph buffers for target_verify mode."""
+        if self.mla_dcp_window_verify is not None:
+            # MlaDcpWindowVerify builds its own window indices from req_to_token
+            # and never reads qo_indptr, kv_indptr, custom_mask, or mask_indptr.
+            return (
+                self.qo_indptr[: bs + 1],
+                None,
+                None,
+                self.mask_indptr[: bs + 1],
+            )
         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
         qo_indptr = self.qo_indptr[: bs + 1]
         qo_indptr[: bs + 1] = torch.arange(
@@ -1918,6 +1927,37 @@ class TritonAttnBackend(AttentionBackend):
             and self._can_run_dense_fp8_chunked_mha(q, k, v, layer, forward_batch)
         ):
             return self._forward_dense_fp8_chunked_mha(q, k, v, layer, forward_batch)
+
+        if (
+            self.dcp_size > 1
+            and self.mla_dcp_window_verify is not None
+            and k is None
+            and v is None
+            and layer.sliding_window_size is not None
+            and layer.sliding_window_size > -1
+        ):
+            if score_mod is not None:
+                raise NotImplementedError(
+                    "DCP Triton extend does not support score_mod"
+                )
+            if sinks is not None:
+                raise NotImplementedError("DCP Triton extend does not support sinks")
+            if self.forward_metadata.custom_mask is not None:
+                raise NotImplementedError(
+                    "DCP Triton extend does not support custom masks"
+                )
+            causal = not (
+                layer.is_cross_attention
+                or layer.attn_type == AttentionType.ENCODER_ONLY
+                or (
+                    layer.attn_type == AttentionType.DECODER_BIDIRECTIONAL
+                    and (
+                        self.allow_bidirectional_attention_in_extend
+                        or forward_batch.forward_mode.is_dllm_extend()
+                    )
+                )
+            )
+            return self.mla_dcp_window_verify.forward(q, layer, forward_batch, causal)
 
         # TODO: reuse the buffer across layers
         attn_out = getattr(forward_batch, "_attn_output", None)

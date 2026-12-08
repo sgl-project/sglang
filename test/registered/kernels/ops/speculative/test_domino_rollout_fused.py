@@ -31,13 +31,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 EPS = 1e-5
-# Both paths round the same FP32 sums, taken in different orders, to BF16: a sum
-# on a rounding boundary lands one BF16 ulp apart, at most 2^-7 of the value.
+# Both paths round the same FP32 sums, taken in different orders, to BF16: where
+# the sums straddle a rounding boundary the results are one BF16 ulp apart, at
+# most 2^-7 of the value. A sum that cancels also keeps the orders' FP32 error.
 BF16_ULP = 2.0**-7
-# A GEMM also reads inputs rounded that way: one ulp off moves an output by at most
-# 2^-7 * |input * weight|, and the bound allows this many of the largest such terms.
+# A GEMM also reads inputs that were rounded that way. An input k that is one ulp
+# off moves output n by at most 2^-7 * |input[k] * weight[k, n]|; the bound allows
+# this many of the largest such terms.
 GEMM_INPUT_FLIPS = 4
-SHAPES = [(1, MIN_WIDTH), (MAX_ROWS, MAX_WIDTH)]
+SHAPES = [(1, MIN_WIDTH), (MAX_ROWS, MIN_WIDTH), (1, MAX_WIDTH), (MAX_ROWS, MAX_WIDTH)]
 
 
 def _randn(shape, gen, scale=1.0):
@@ -120,11 +122,15 @@ def test_down_projection_residual_matches_addmm(rows, width):
     _assert_one_rounding(x, ref, hidden_mlp, w_down)
 
 
-def test_gathered_streams_are_bitwise_for_strided_tokens_and_slots():
-    """The gather must honor the strides of ``previous`` and of the slot's inputs:
-    ``propose`` passes column views, and read as unit-stride every request after
-    the first gets another request's token."""
-    bs, width, vocab, slots, slot = MAX_ROWS // 2, MIN_WIDTH, 97, 5, 3
+@pytest.mark.parametrize("bs", [1, MAX_ROWS // 2])
+def test_gathered_streams_are_bitwise_for_strided_tokens_and_slots(bs):
+    """The gather must honor the strides of ``previous`` and of the slot's inputs.
+
+    ``propose`` hands it column views: the anchors are every block_size-th input
+    id and a slot's inputs are one slot of [batch, slots, 2, width]. Read as
+    unit-stride, every request after the first gets another request's token.
+    """
+    width, vocab, slots, slot = MIN_WIDTH, 97, 5, 3
     gen = torch.Generator(device="cuda").manual_seed(bs)
     norm = _norm(width, gen)
     token_table = _randn((vocab, width), gen)
@@ -147,7 +153,9 @@ def test_gathered_streams_are_bitwise_for_strided_tokens_and_slots():
     _assert_gemm_close(out, torch.matmul(normed, w_qkv), normed, w_qkv)
 
 
-@pytest.mark.parametrize("bs,width,emb", [(1, MIN_WIDTH, 32), (8, MAX_WIDTH, 192)])
+@pytest.mark.parametrize(
+    "bs,width,emb", [(1, MIN_WIDTH, 32), (8, 256, 192), (8, MAX_WIDTH, 256)]
+)
 def test_head_correction_matches_the_unfused_head(bs, width, emb):
     slots, slot, hidden_size = 3, 1, 40
     gen = torch.Generator(device="cuda").manual_seed(bs * 1000 + width + emb)
@@ -224,7 +232,7 @@ ROLLOUT_ATOL_OF_MAX = 0.04
 
 @pytest.mark.parametrize(
     "bs,width,layers,emb",
-    [(1, MIN_WIDTH, 1, 64), (3, 256, 2, 256), (MAX_ROWS // 2, MAX_WIDTH, 2, 96)],
+    [(1, MIN_WIDTH, 1, 64), (3, 256, 2, 256), (18, 256, 2, 256), (MAX_ROWS // 2, MAX_WIDTH, 2, 96)],
 )
 def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
     """The rollout's wiring: which streams, weights and slot each launch reads."""
@@ -244,7 +252,8 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
         ) as head_correction,
     ):
         out, _, _ = _propose(bs, width, layers, emb=emb)
-    assert norm_gemm.call_count == 3 * layers * slots
+    # The (slots - 1) unary slots skip the last block's cross-attn and MLP norm_gemms.
+    assert norm_gemm.call_count == 3 * layers * slots - 2 * (slots - 1)
     # An emb that is neither a multiple of 64 nor a power of two keeps the unfused head.
     assert head_correction.call_count == (emb != 96)
     atol = ROLLOUT_ATOL_OF_MAX * ref.abs().amax().item()
@@ -255,15 +264,13 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
     "kwargs",
     [
         dict(bs=MAX_ROWS // 2 + 1, width=MIN_WIDTH),
-        dict(bs=18, width=MIN_WIDTH),
         dict(bs=2, width=MIN_WIDTH // 2),
         dict(bs=2, width=2 * MAX_WIDTH),
         dict(bs=2, width=96, heads=3),
         dict(bs=2, width=MIN_WIDTH, table_view=True),
     ],
     ids=[
-        "9-requests",
-        "18-requests",
+        "over-max-requests",
         "narrow",
         "wide",
         "width-96",

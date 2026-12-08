@@ -150,10 +150,19 @@ class MlaDcpWindowVerify:
                 "target-verify forwards"
             )
         indices, _ = self.window_sparse_indices(layer, forward_batch)
-        q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        q_rope = layer.__dict__.pop("_dcp_win_q_rope", None)
+        if q_rope is not None:
+            q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+            q_rope = q_rope.view(
+                -1, layer.tp_q_head_num, layer.qk_head_dim - layer.v_head_dim
+            )
+        else:
+            q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+            q_nope = q[..., : layer.v_head_dim]
+            q_rope = q[..., layer.v_head_dim :]
         out, lse = triton_sparse_mla_fwd(
-            q_nope=q[..., : layer.v_head_dim],
-            q_rope=q[..., layer.v_head_dim :],
+            q_nope=q_nope,
+            q_rope=q_rope,
             kv=self.backend.token_to_kv_pool.get_key_buffer(layer.layer_id),
             indices=indices.unsqueeze(1),
             sm_scale=layer.scaling,
