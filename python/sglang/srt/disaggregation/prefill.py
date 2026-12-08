@@ -2160,8 +2160,6 @@ class SchedulerDisaggregationPrefillMixin:
                     self.req_to_token_pool.state_sub_pool
                 )
                 req_pool_idx = req.kv.req_pool_idx
-                # Keep the slot 1-D so UnitIds.slot_space() gathers on device
-                # instead of synchronizing a 0-D scalar index on the host.
                 mamba_ids = state_ids.ids(
                     self.req_to_token_pool.req_index_to_mamba_index_mapping[
                         req_pool_idx : req_pool_idx + 1
