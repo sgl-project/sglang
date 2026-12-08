@@ -41,7 +41,7 @@ from sglang.srt.server_args import ServerArgs, set_global_server_args_for_schedu
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=17, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=24, stage="base-b", runner_config="1-gpu-large")
 
 # Global configuration for all indexer tests
 DEFAULT_CONFIG = {
@@ -240,6 +240,7 @@ class MockModelRunner:
                     dtype=torch.int32,
                     device=self.device,
                 ),
+                "row_width": max_context_len,
             },
         )()
 
@@ -1593,6 +1594,7 @@ class TestDSAIndexer(CustomTestCase):
                 backend.req_to_token = torch.empty(
                     2, 4096, dtype=torch.int32, device=self.device
                 )
+                backend.max_kv_len = 4096
 
                 with (
                     envs.SGLANG_OPT_USE_TOPK_V2.override(True),
