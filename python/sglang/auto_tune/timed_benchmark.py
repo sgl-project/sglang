@@ -9,8 +9,9 @@ every iteration.
 ``--mode eager`` times each call as it is launched from Python. ``--mode graph`` captures ``--ingraph-calls`` calls
 into a CUDA graph inside the backend's capture context and times each replay.
 
-``bench_impl`` returns the ``iterations`` frame, ``it | rank | size | t0 | t1 | calls`` (see ``raw_results``), one row
-per timed iteration and rank. Nothing is averaged here. Rank 0 gathers the frames of all ranks and writes them to
+``bench_impl`` returns the ``iterations`` frame, ``it | rank | size | t0 | t1 | calls | rel_l2 | max_abs`` (see
+``raw_results``), one row per timed iteration and rank. Nothing is averaged here. ``rel_l2`` and ``max_abs`` say how far
+the backend's output is from a float32 ``dist.all_reduce`` of the same input, so lossy codecs can be told apart. Rank 0 gathers the frames of all ranks and writes them to
 ``<raw results dir>/<backend>_<mode>/<backend>_<timestamp>.csv``; ``summarize_allreduce`` reads those files.
 
 ``t0`` and ``t1`` are host ``time.perf_counter()`` seconds with the device synchronized at both points, so ``t1 - t0``
@@ -20,6 +21,7 @@ holds the Python call, the launch, the kernel (including the wait for the slowes
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -46,6 +48,7 @@ from sglang.auto_tune.allreduce_tuner import (
     scan_kwargs,
 )
 from sglang.auto_tune.raw_results import COLUMNS, RawResults
+from sglang.auto_tune.run_meta import RunMeta
 
 _STACK_DIR = os.environ.get("ALLREDUCE_TUNE_STACK_DIR", "/tmp/ar-tune-stacks")
 _STACK_PERIOD_S = 20
@@ -233,6 +236,26 @@ def get_message_sizes() -> List[int]:
 
 
 @torch.inference_mode()
+def measure_accuracy(name: str, backend: _Backend, inp: torch.Tensor) -> Tuple[float, float]:
+    """(rel_l2, max_abs) of one call of ``backend`` against a float32 ``dist.all_reduce`` of the same input.
+
+    A collective: every rank calls it for the same sizes. The call gets a copy, because some backends reduce in
+    place. A non-finite output has ``inf`` for both, so it is never taken for an exact one.
+    """
+    reference = inp.float()
+    dist.all_reduce(reference)
+    out = backend.call(inp.clone())
+    if out is None:
+        raise RuntimeError(f"[{name}] the call returned None after its check passed")
+    error = out.float() - reference
+    rel_l2 = (error.norm() / reference.norm().clamp_min(1e-30)).item()
+    max_abs = error.abs().max().item()
+    if not (math.isfinite(rel_l2) and math.isfinite(max_abs)):
+        return float("inf"), float("inf")
+    return rel_l2, max_abs
+
+
+@torch.inference_mode()
 def bench_impl(
     name: str,
     backend: _Backend,
@@ -248,8 +271,9 @@ def bench_impl(
     """Time ``backend`` at every size and return this rank's ``iterations`` frame.
 
     One row per timed iteration: ``it``, ``rank``, ``size`` (bytes), ``t0`` and ``t1`` (``time.perf_counter()``
-    seconds before and after the call, the device synchronized at both) and ``calls`` (all-reduces between them: 1
-    eager, ``ingraph_calls`` for a graph replay). Nothing is averaged. A size the backend declines on any rank is
+    seconds before and after the call, the device synchronized at both), ``calls`` (all-reduces between them: 1
+    eager, ``ingraph_calls`` for a graph replay) and ``rel_l2`` and ``max_abs`` (``measure_accuracy``, one value per
+    size). Nothing is averaged. A size the backend declines on any rank is
     skipped on every rank and has no rows.
     """
     rank = dist.get_rank()
@@ -280,8 +304,18 @@ def bench_impl(
 
         num_iters = iters_small if size_bytes <= (1 * 1024 * 1024) else iters_large
         calls = ingraph_calls if mode == "graph" else 1
+        rel_l2, max_abs = measure_accuracy(name, backend, inp)
         iterations = pd.DataFrame(
-            {"it": range(num_iters), "rank": rank, "size": size_bytes, "t0": 0.0, "t1": 0.0, "calls": calls}
+            {
+                "it": range(num_iters),
+                "rank": rank,
+                "size": size_bytes,
+                "t0": 0.0,
+                "t1": 0.0,
+                "calls": calls,
+                "rel_l2": rel_l2,
+                "max_abs": max_abs,
+            }
         )
         if mode == "graph":
             graph = _capture_graph(step, backend.capture, ingraph_calls, barrier, warmup)
@@ -373,6 +407,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                     failed = True
                 else:
                     path = RawResults.write(merged, args.raw_results_dir, args.reduce_backend, args.mode)
+                    RawResults.write_meta(path, RunMeta.collect(args, world_size))
                     print(f"[{args.reduce_backend}] {args.mode}: wrote {path}", flush=True)
     finally:
         # Close together: a rank that frees its IPC buffers early can leave a peer still using them.
