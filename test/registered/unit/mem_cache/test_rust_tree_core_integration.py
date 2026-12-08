@@ -3179,6 +3179,27 @@ def test_internal_swa_write_back_preserves_window_until_ack(
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
+def test_internal_swa_write_back_backs_up_the_window_of_a_host_backed_node(backend):
+    """A host-backed internal node's device-only window rows reach host before its tombstone."""
+    case = _internal_swa_write_back_case(backend)
+    cache, core = case.cache, case.core
+    parent, leaf = case.nodes
+    # The parent's Full KV reaches host without its window rows.
+    core.commit_backup(parent, case.full[parent] + 10000, {})
+    core.mark_write_through_pending([parent], parent)
+    core.finish_write_through([parent], parent)
+    _mock_swa_write_back_io(case)
+    swa = cache.window_sub_pool_of_slot(ComponentType.SWA)
+
+    cache.evict(EvictParams(window_num_tokens={swa: case.segment}))
+
+    matched = cache.match_prefix(MatchPrefixParams(key=_key(list(range(case.segment)))))
+    assert matched.window_host_hit_lengths.get(swa, 0) == case.segment
+    cache.dec_lock_ref(leaf, case.leaf_lock)
+    core.sanity_check([], [])
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
 def test_internal_swa_write_back_reserves_entire_unbacked_window(backend):
     case = _internal_swa_write_back_case(backend, prefix_nodes=2)
     cache, core = case.cache, case.core

@@ -3515,6 +3515,29 @@ fn internal_swa_write_back_keeps_full_and_host_window_after_backup() {
 }
 
 #[test]
+fn internal_swa_write_back_backs_up_device_only_rows_of_a_host_backed_node() {
+    let (mut tc, [a, _b, _c]) = internal_swa_write_back_fixture(2, 1, false);
+    // A's Full KV reaches host without its window row.
+    let (full, mut transfers) = tc.build_backup_spec(a).unwrap();
+    transfers.retain(|ct, _| *ct != SWA);
+    tc.commit_backup(a, full + 1000, transfers).unwrap();
+    let nodes = tc.mark_write_through_pending(vec![a], a).unwrap();
+    tc.finish_write_through(nodes, a).unwrap();
+
+    // The SWA walk asks for internal node A's row copy before its tombstone.
+    tc.evict_device_start(SWA, 1);
+    request_internal_swa_backup(&mut tc, a, 1);
+    commit_internal_swa_backup(&mut tc, a);
+    tc.finish_swa_state_eviction(a);
+    tc.evict_device_end(SWA);
+
+    // A later request for A's token finds its window row on host.
+    let matched = tc.match_prefix(&match_params(&vec![1]));
+    assert_eq!(matched.swa_host_hit_length, 1);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
 fn internal_swa_failed_backup_still_frees_and_obeys_the_budget() {
     let (mut tc, [a, b, _]) = internal_swa_write_back_fixture(2, 1, false);
     tc.evict_device_start(SWA, 1);
@@ -3624,7 +3647,6 @@ fn internal_swa_backup_guards_keep_the_existing_inline_tombstone() {
         "no_hicache",
         "write_through",
         "no_swa_pool",
-        "full_host",
         "swa_host",
         "pending",
     ] {
@@ -3634,12 +3656,6 @@ fn internal_swa_backup_guards_keep_the_existing_inline_tombstone() {
             "no_hicache" => tc.enable_hicache = false,
             "write_through" => tc.is_write_back = false,
             "no_swa_pool" => tc.has_swa_host_pool = false,
-            "full_host" => {
-                tc.commit_backup(a, Tensor::from_slice(&[100i64]), HashMap::new())
-                    .unwrap();
-                tc.mark_write_through_pending(vec![a], a).unwrap();
-                tc.finish_write_through(vec![a], a).unwrap();
-            }
             "swa_host" => {
                 let (_, mut transfers) = tc.build_backup_spec(a).unwrap();
                 transfers.get_mut(&SWA).unwrap()[0].host_indices =
