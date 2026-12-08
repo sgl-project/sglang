@@ -19,6 +19,8 @@ SOURCE = Path(os.environ.get('WORKER_SOURCE', str(
 def stage(batch, mrope=True, model=None):
     tree = ast.parse(SOURCE.read_text())
     blocks = [node for node in ast.walk(tree) if isinstance(node, ast.If)
+              and any(isinstance(value, ast.Constant) and value.value == 'mrope_section'
+                      for value in ast.walk(node.test))
               and any(isinstance(s, ast.Assign) and any(
                   isinstance(t, ast.Attribute) and t.attr == 'mrope_positions'
                   and isinstance(t.value, ast.Name) and t.value.id == 'forward_batch'

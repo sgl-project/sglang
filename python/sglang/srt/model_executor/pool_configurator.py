@@ -9,6 +9,7 @@ from available GPU memory using a unified coeff+bias model:
 from __future__ import annotations
 
 import logging
+import os
 from bisect import bisect_right
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -158,6 +159,26 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
     if cell_size is None or int(cell_size) <= 0:
         return 0
     return int(cell_size) * kvc.dflash_draft_loc_space_scale
+
+
+def _charges_dmtp_private_state(kvc: KVCacheConfigurator) -> bool:
+    return (
+        not kvc.is_draft_worker
+        and kvc.spec_algorithm.is_dflash_family()
+        and os.getenv("SGLANG_DMTP_T1_RESIDUAL", "0") == "1"
+    )
+
+
+def _dmtp_private_cell_size(
+    kvc: KVCacheConfigurator, native_attention_cell_size: int
+) -> int:
+    """Charge one native MTP attention layer and the target hidden row."""
+    if not _charges_dmtp_private_state(kvc):
+        return 0
+    hidden_cell_size = kvc.model_config.hidden_size * torch._utils._element_size(
+        kvc.model_dtype
+    )
+    return int(native_attention_cell_size) + hidden_cell_size
 
 
 def dflash_draft_kv_follows_target_swa(kvc: KVCacheConfigurator) -> bool:
@@ -425,6 +446,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kvc.dflash_draft_loc_space_scale,
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
+        self._cell_size += self._dmtp_private_cell_size(kvc)
+
+    def _dmtp_private_cell_size(self, kvc: KVCacheConfigurator) -> int:
+        native_attention_cell_size = (
+            self._compute_cell_size(kvc, 1)
+            if _charges_dmtp_private_state(kvc)
+            else 0
+        )
+        return _dmtp_private_cell_size(kvc, native_attention_cell_size)
 
     def _compute_cell_size(
         self,
@@ -903,6 +933,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self._draft_follows_swa:
             self._draft_swa_cell_size = self._draft_cell_size
             self._draft_cell_size = 0
+        self._dmtp_private_cell_size = _dmtp_private_cell_size(
+            kvc, self._full_per_token
+        )
 
         self._recompute_cell_size()
 
@@ -941,6 +974,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 + self._swa_full_tokens_ratio * self._swa_cell_bytes()
                 + self._draft_cell_size
             )
+        self._cell_size += self._dmtp_private_cell_size
 
     def _draft_pool_bytes_per_token(self) -> int:
         return int(
@@ -1158,6 +1192,7 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
                 self._full_cell_bytes()
                 + self._swa_per_token * self._draft_swa_full_layers_num
                 + self._draft_cell_size
+                + self._dmtp_private_cell_size
             )
             full_tokens = (
                 int((available_bytes - fixed_swa_bytes) // full_cell_size) // page_size

@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager
 from functools import wraps
 
 from sglang.srt.arg_groups.arg_utils import namespace_of
+from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 
@@ -36,7 +37,9 @@ def mtp_config(owner):
         speculative_eagle_topk=1,
         speculative_num_steps=1,
         speculative_num_draft_tokens=8,
-        speculative_draft_attention_backend="fa3",
+        speculative_draft_attention_backend=(
+            owner.server_args.speculative_draft_attention_backend or "fa3"
+        ),
     )
 
 
@@ -50,17 +53,52 @@ def validate_recipe():
     ):
         if cfg(name):
             raise ValueError(f"DMTP does not support {name}")
-    if cfg("page_size") != 1 or cfg("quantization") is not None:
-        raise ValueError("DMTP requires page size 1 and unquantized weights")
+    if (cfg("disaggregation_mode") or "null") != "null":
+        raise ValueError("DMTP does not support P/D disaggregation")
+    backend = cfg("speculative_draft_attention_backend")
+    if backend not in ("fa3", "ascend"):
+        raise ValueError("DMTP requires FA3 or Ascend draft attention")
+    if cfg("quantization") is not None:
+        raise ValueError("DMTP requires unquantized weights")
+    if backend == "ascend":
+        if cfg("enable_strict_thinking"):
+            raise ValueError("Ascend DMTP does not support enable_strict_thinking")
+        if cfg("enable_hierarchical_cache"):
+            raise ValueError("Ascend DMTP does not support HiCache")
+        if not cuda_graph_fully_disabled() or not cfg("disable_overlap_schedule"):
+            raise ValueError(
+                "Ascend DMTP requires decode/prefill graphs and overlap scheduling "
+                "to be disabled"
+            )
+        graph_flags = (
+            "SGLANG_MTP_PREFIX_MTP_GRAPH",
+            "SGLANG_MTP_PREFIX_TWO_DRAFT_GRAPHS",
+            "SGLANG_MTP_PREFIX_CONDITIONER_GRAPH",
+            "SGLANG_MTP_PREFIX_HEAD_CONDITIONER_GRAPH",
+            "SGLANG_MTP_PREFIX_HEAD_GRAPH",
+            "SGLANG_MTP_PREFIX_ANCHOR_WINDOW_GRAPH",
+        )
+        if any(os.getenv(name, "0") != "0" for name in graph_flags):
+            raise ValueError("Ascend DMTP requires eager execution")
+    expected_page_size = 1 if backend == "fa3" else 16
+    if cfg("page_size") != expected_page_size:
+        raise ValueError(
+            f"DMTP {backend} requires page size {expected_page_size}"
+        )
     if cfg("speculative_num_draft_tokens") != 8:
         raise ValueError(
             "DMTP requires eight Target slots, not the checkpoint's DF block size"
         )
-    if cfg("speculative_draft_attention_backend") != "fa3":
-        raise ValueError("DMTP requires FA3 draft attention")
     capacity = cfg("max_running_requests")
     if capacity is None or not 1 <= capacity <= 32:
         raise ValueError("DMTP requires an explicit request capacity in 1..32")
+    if os.getenv("SGLANG_DFLASH_SEQUENTIAL_VERIFY", "0") == "1":
+        if backend != "ascend":
+            raise ValueError("Sequential verify is supported only on Ascend DMTP")
+        if not 1 <= capacity <= 2:
+            raise ValueError(
+                "Ascend sequential verify requires max_running_requests in 1..2"
+            )
 
 
 def validate_mtp_target(config):

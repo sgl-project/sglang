@@ -1,4 +1,4 @@
-"""GPU-only DFlash verification -> native MTP draft-extend bridge."""
+"""DFlash verification -> native MTP draft-extend bridge."""
 
 from copy import deepcopy
 from functools import partial
@@ -79,10 +79,15 @@ def _stage(candidates, bonus, hidden, locations, reqs, prefix, counts,
 def validate_bridge_proposals(controller):
     # Commit consumes accepted tokens/counts, not proposal probabilities. Sparse
     # selector q is owned by the verifier, so it does not change this KV bridge.
-    if (not getattr(controller, 'native_selector', False)
-            or controller.trace_dir or controller.batch_trace):
-        raise ValueError('GPU bridge requires native sampled proposals '
-                         'without per-request debug traces')
+    if (
+        not getattr(controller, "native_selector", False)
+        or controller.trace_dir
+        or controller.batch_trace
+    ):
+        raise ValueError(
+            "Native MTP bridge requires native sampled proposals "
+            "without per-request debug traces"
+        )
 
 
 class NativeMTPBridge:
@@ -93,18 +98,26 @@ class NativeMTPBridge:
         validate_bridge_proposals(self.controller)
         runner = native.worker.model_runner
         self.backend = DraftBackendFactory(runner, 1, 1).create_draft_extend_backend()
-        if runner.server_args.attention_backend == 'triton' and os.getenv('SGLANG_MTP_PREFIX_QUERY_TILE', '0') == '1':
-            self.backend.extend_attention_fwd = partial(self.backend.extend_attention_fwd,
-                                                      mtp_query_tile=True)
-            print('MTP_QUERY_TILE block_m=16 block_n=unchanged', flush=True)
-        from sglang.srt.speculative.mtp_anchor_fa3 import Fixed8FA3Metadata
-        assert self.backend.fa_impl_ver == 3
-        self.backend.mtp_fixed8_metadata = Fixed8FA3Metadata(self.backend)
-        self.backend.init_forward_metadata_out_graph = self.backend.mtp_fixed8_metadata
-        print('MTP_FA3_BACKEND', type(self.backend).__name__, flush=True)
-        self.graph = DMTPMTPGraphRunner(native, self.backend)
-        self.max_batch = self.graph.max_bs
-        self.capacity = self.max_batch*8
+        if (
+            runner.server_args.attention_backend == "triton"
+            and os.getenv("SGLANG_MTP_PREFIX_QUERY_TILE", "0") == "1"
+        ):
+            self.backend.extend_attention_fwd = partial(
+                self.backend.extend_attention_fwd, mtp_query_tile=True
+            )
+            print("MTP_QUERY_TILE block_m=16 block_n=unchanged", flush=True)
+        self.graph = None
+        if native.graph_requested:
+            from sglang.srt.speculative.mtp_anchor_fa3 import Fixed8FA3Metadata
+
+            assert self.backend.fa_impl_ver == 3
+            self.backend.mtp_fixed8_metadata = Fixed8FA3Metadata(self.backend)
+            self.backend.init_forward_metadata_out_graph = (
+                self.backend.mtp_fixed8_metadata
+            )
+            print("MTP_FA3_BACKEND", type(self.backend).__name__, flush=True)
+        self.max_batch = native.owner.server_args.max_running_requests
+        self.capacity = self.max_batch * 8
         self.mapping = runner.req_to_token_pool.req_to_token
         self.context_limit = self.mapping.shape[1]
         self.scratch = native.pending_base + native.target_mapping.req_to_token.shape[0]
@@ -127,7 +140,7 @@ class NativeMTPBridge:
         self.token_by_req = torch.full_like(self.anchor_by_req, -1)
         self.fused_t1_state = (self.controller.two_graphs
             and os.getenv('SGLANG_DMTP_FUSED_T1_STATE', '0') == '1')
-        self.fast_pipeline = True
+        self.fast_pipeline = device.type == "cuda"
         self.overlap_commit = True
         self._commit_ready_event = torch.cuda.Event() if device.type == 'cuda' else None
         self._commit_done_event = torch.cuda.Event() if device.type == 'cuda' else None
@@ -149,7 +162,10 @@ class NativeMTPBridge:
         self.verified_batches = set()
         self.graph_audit_count = 0
         self.hits = self.fallbacks = 0
-        self.batches = {bs: self._batch(bs) for bs in self.graph.capture_bs}
+        self.batches = {}
+        if native.graph_requested:
+            self.graph = DMTPMTPGraphRunner(native, self.backend)
+            self.batches = {bs: self._batch(bs) for bs in self.graph.capture_bs}
 
     def _batch(self, bs):
         n = bs*8
@@ -213,7 +229,7 @@ class NativeMTPBridge:
             expected = self.anchor_by_req.index_select(0, c.req_indices)
             tokens = self.token_by_req.index_select(0, c.req_indices)
             torch._assert_async(((expected == self.prefix) & (tokens == block_ids[:, 0])).all(),
-                                'MTP GPU request/anchor/cache state is not aligned')
+                                'Native MTP request/anchor/cache state is not aligned')
         c.sampling = c.validate_sampling(batch)
         c.hidden = None if fused else self.hidden_by_req.index_select(0, c.req_indices)
         if c.two_graphs:
@@ -257,6 +273,16 @@ class NativeMTPBridge:
     def commit_async(self, candidates, accept_len, bonus, target_features, next_positions, locations):
         c = self.controller
         bs = candidates.shape[0]
+        counts = accept_len.to(torch.int32) + 1
+        torch._assert_async(
+            (
+                (counts >= 1)
+                & (counts <= 8)
+                & (next_positions == self.prefix + counts)
+                & (self.prefix >= 1)
+            ).all(),
+            "Native MTP commit counts/positions mismatch",
+        )
         hint = self.owner._draft_seq_lens_cpu_buf[:bs]
         can_overlap = (
             getattr(self, 'overlap_commit', False)

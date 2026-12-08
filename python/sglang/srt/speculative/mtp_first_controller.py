@@ -8,8 +8,8 @@ from pathlib import Path
 
 import torch
 
-from sglang.srt.speculative.native_sglang_mtp import NativeSGLangMTP
 from sglang.srt.speculative.mtp_prefix_mask import build_full_prefix_mask
+from sglang.srt.speculative.native_sglang_mtp import NativeSGLangMTP, _kv_token_rows
 from sglang.srt.distributed import get_tp_group
 
 
@@ -31,6 +31,12 @@ class MTPFirstController:
             backend.mtp_anchor_fa3 = AnchorFA3Forward(backend, window=window)
             backend.forward_extend = backend.mtp_anchor_fa3
             return
+        if type(backend).__name__ == "AscendAttnBackend":
+            from sglang.srt.speculative.mtp_anchor_ascend import AnchorAscendForward
+
+            backend.mtp_anchor_ascend = AnchorAscendForward(backend)
+            backend.forward_mtp = backend.mtp_anchor_ascend
+            return
         if window != 4096:
             raise ValueError('Non-4096 anchor windows currently require FA3')
         if getattr(backend, 'enable_deterministic', False):
@@ -45,21 +51,30 @@ class MTPFirstController:
     def __init__(self, worker):
         self.two_graphs = os.getenv('SGLANG_MTP_PREFIX_TWO_DRAFT_GRAPHS', '0') == '1'
         args = worker.server_args
-        if (not 1 <= args.max_running_requests <= 32
-                or args.quantization is not None
-                or worker.use_compact_draft_cache):
-            raise ValueError('MTP-first requires 1..32 requests, '
-                             'no quantization; compact draft KV parity is not yet validated')
-        if args.speculative_draft_attention_backend != 'fa3':
-            raise ValueError('FA3 alignment runtime requires FA3 draft attention')
-        if float(os.getenv('SGLANG_SIMULATE_ACC_LEN', '0')) > 0:
-            raise ValueError('MTP-first must not use mock acceptance')
+        if (
+            not 1 <= args.max_running_requests <= 32
+            or args.quantization is not None
+            or worker.use_compact_draft_cache
+        ):
+            raise ValueError(
+                "MTP-first requires 1..32 requests, "
+                "no quantization; compact draft KV parity is not yet validated"
+            )
+        if args.speculative_draft_attention_backend not in ("fa3", "ascend"):
+            raise ValueError("MTP-first requires FA3 or Ascend draft attention")
+        if float(os.getenv("SGLANG_SIMULATE_ACC_LEN", "0")) > 0:
+            raise ValueError("MTP-first must not use mock acceptance")
         self.draft_slots = 8
         self.window = worker.draft_model.config.dflash_config['swa_window_size']
         self.worker = worker
-        self.opt_sync = os.getenv('SGLANG_MTP_PREFIX_OPT_SYNC', '1') == '1'
-        self.fused_mask = os.getenv('SGLANG_MTP_PREFIX_FUSED_MASK', '1') == '1'
-        self.fused_append = os.getenv('SGLANG_MTP_PREFIX_FUSED_APPEND', '1') == '1'
+        self.ascend_sequential = (
+            args.speculative_draft_attention_backend == "ascend"
+            and os.getenv("SGLANG_DFLASH_SEQUENTIAL_VERIFY", "0") == "1"
+        )
+        self.native_replay_chunk_size = 256
+        self.opt_sync = os.getenv("SGLANG_MTP_PREFIX_OPT_SYNC", "1") == "1"
+        self.fused_mask = os.getenv("SGLANG_MTP_PREFIX_FUSED_MASK", "1") == "1"
+        self.fused_append = os.getenv("SGLANG_MTP_PREFIX_FUSED_APPEND", "1") == "1"
         self.target_only = False
         self.native_selector = True
         target = worker.target_worker.model_runner.model
@@ -99,17 +114,19 @@ class MTPFirstController:
                 raise RuntimeError('DMTP two-graph mode requires MTP and DF capture')
             return
         from sglang.srt.speculative.dmtp_selector_graph import DMTPSelectorGraphs
-        enabled = self.worker.draft_model_runner.decode_cuda_graph_runner is not None
+
+        runner = self.worker.draft_model_runner.decode_cuda_graph_runner
+        enabled = getattr(runner, "captured_req_width", None) is not None
         self.t1_selector = DMTPSelectorGraphs(self, t1=True, enable_graph=enabled)
         self.tail_selector = DMTPSelectorGraphs(self, t1=False, enable_graph=enabled)
         self.conditioner_graphs = None
+        self.t1_combined = None
         if os.getenv("SGLANG_MTP_PREFIX_CONDITIONER_GRAPH", "0") == "1":
             from sglang.srt.speculative.mtp_conditioner_graph import ConditionerGraphs
             module = self.worker.draft_model.mtp_prefix_conditioner
             self.conditioner_graphs = ConditionerGraphs(
                 module, self.worker.server_args.max_running_requests, owner=self)
             module.forward = self.conditioner_graphs.run
-        self.t1_combined = None
         if os.getenv("SGLANG_MTP_PREFIX_HEAD_CONDITIONER_GRAPH", "0") == "1":
             if self.conditioner_graphs is None:
                 raise ValueError("Sampled T1 combination requires the original conditioner graph")
@@ -148,15 +165,26 @@ class MTPFirstController:
 
     def alloc_hidden_cache(self):
         pool = self.native.worker.model_runner.token_to_kv_pool
-        rows = pool.get_key_buffer(pool.start_layer).shape[0]
-        self.target_hidden_cache = torch.empty((rows, self.final_buffer.shape[1]),
-                                                device=self.final_buffer.device,
-                                                dtype=self.final_buffer.dtype)
+        keys, _ = _kv_token_rows(pool, self.worker.server_args.page_size)
+        rows = keys.shape[0]
+        self.target_hidden_cache = torch.empty(
+            (rows, self.final_buffer.shape[1]),
+            device=self.final_buffer.device,
+            dtype=self.final_buffer.dtype,
+        )
 
     def validate_sampling(self, batch):
         info = batch.sampling_info
         if info is None:
-            raise ValueError('MTP-first needs explicit sampling info')
+            raise ValueError("MTP-first needs explicit sampling info")
+        worker = getattr(self, "worker", None)
+        server_args = getattr(worker, "server_args", None)
+        if (
+            getattr(server_args, "speculative_draft_attention_backend", None)
+            == "ascend"
+            and not info.is_all_greedy
+        ):
+            raise ValueError("Ascend DMTP currently requires temperature=0")
         penalizer = info.penalizer_orchestrator
         if (info.need_min_p_sampling or info.has_custom_logit_processor
                 or info.logit_bias is not None or info.grammars or info.grammar_mask is not None
@@ -177,6 +205,29 @@ class MTPFirstController:
                  int(info.top_ks[i]), float(info.top_ps[i]))
                 for i in range(batch.req_pool_indices.numel())]
 
+    def _append_prefix_replay_chunks(
+        self, tokens, hidden_rows, req_indices, slots, native_lengths
+    ):
+        outputs = []
+        row_start = 0
+        for index, length in enumerate(native_lengths):
+            for prefix in range(0, length, self.native_replay_chunk_size):
+                width = min(self.native_replay_chunk_size, length - prefix)
+                row_end = row_start + width
+                outputs.append(
+                    self.native.append(
+                        tokens[row_start:row_end],
+                        hidden_rows[row_start:row_end],
+                        req_indices[index : index + 1],
+                        slots[row_start:row_end],
+                        [prefix],
+                        [width],
+                        continuation=prefix > 0,
+                    )
+                )
+                row_start = row_end
+        return torch.cat(outputs)
+
     @torch.no_grad()
     def prefill(self, batch, anchor, features):
         if getattr(self.native, 'bridge', None) is not None:
@@ -196,14 +247,34 @@ class MTPFirstController:
                 if cache is None:
                     raise ValueError('Prefix reuse requires target normalized-hidden cache')
                 req = int(batch.req_pool_indices[i])
-                mapping = getattr(self.native, 'target_mapping',
-                                  self.native.worker.model_runner.req_to_token_pool).req_to_token
-                boundary_slot = mapping[req, prefix-1:prefix].long()
-                tokens.append(torch.cat((batch.input_ids[start:start+n], anchors[i:i+1])))
-                hidden_rows.append(torch.cat((cache[boundary_slot], final[start:start+n])))
-                slots.append(torch.cat((boundary_slot, batch.out_cache_loc[start:start+n])))
-                native_prefixes.append(prefix-1)
-                native_lengths.append(n+1)
+                mapping = getattr(
+                    self.native,
+                    "target_mapping",
+                    self.native.worker.model_runner.req_to_token_pool,
+                ).req_to_token
+                prefix_slots = mapping[req, :prefix].long()
+                prefix_tokens = torch.tensor(
+                    batch.reqs[i].get_fill_ids()[1:prefix],
+                    dtype=batch.input_ids.dtype,
+                    device=batch.input_ids.device,
+                )
+                tokens.append(
+                    torch.cat(
+                        (
+                            prefix_tokens,
+                            batch.input_ids[start : start + n],
+                            anchors[i : i + 1],
+                        )
+                    )
+                )
+                hidden_rows.append(
+                    torch.cat((cache[prefix_slots], final[start : start + n]))
+                )
+                slots.append(
+                    torch.cat((prefix_slots, batch.out_cache_loc[start : start + n]))
+                )
+                native_prefixes.append(0)
+                native_lengths.append(prefix + n)
             else:
                 tokens.append(torch.cat((batch.input_ids[start+1:start+n], anchors[i:i+1])))
                 hidden_rows.append(final[start:start+n])
@@ -211,9 +282,23 @@ class MTPFirstController:
                 native_prefixes.append(0)
                 native_lengths.append(n)
             start += n
-        hidden = self.native.append(torch.cat(tokens), torch.cat(hidden_rows),
-                                    batch.req_pool_indices, torch.cat(slots),
-                                    native_prefixes, native_lengths)
+        if getattr(self, "ascend_sequential", False) and any(prefixes):
+            hidden = self._append_prefix_replay_chunks(
+                torch.cat(tokens),
+                torch.cat(hidden_rows),
+                batch.req_pool_indices,
+                torch.cat(slots),
+                native_lengths,
+            )
+        else:
+            hidden = self.native.append(
+                torch.cat(tokens),
+                torch.cat(hidden_rows),
+                batch.req_pool_indices,
+                torch.cat(slots),
+                native_prefixes,
+                native_lengths,
+            )
         start, native_start = 0, 0
         for i, (req, n) in enumerate(zip(batch.req_pool_indices.tolist(), lengths)):
             self.request += 1
@@ -285,6 +370,9 @@ class MTPFirstController:
             self.native.bridge.wait_commit()
 
     def mask(self, seq_lens):
+        backend = self.worker.draft_model_runner.attn_backend
+        if getattr(backend, "mtp_anchor_ascend", None) is not None:
+            return None
         if os.getenv('SGLANG_DMTP_FA3_SKIP_DENSE_MASK', '0') == '1':
             from sglang.srt.speculative.mtp_anchor_fa3 import AnchorFA3Forward
             backend = self.worker.draft_model_runner.attn_backend

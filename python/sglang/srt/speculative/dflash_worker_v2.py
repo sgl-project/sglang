@@ -482,8 +482,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
         self.selector = self.draft_model.candidate_selector
-        # Ascend keeps selector proposal aligned with its greedy-only verify path.
-        self._selector_sampling_enabled = not _is_npu
+        # Ascend defaults to greedy-only verify; sampled selector verify is opt-in.
+        self._selector_sampling_enabled = not _is_npu or os.getenv(
+            "SGLANG_DFLASH_NPU_SELECTOR_SAMPLING", "0"
+        ) == "1"
         self.lilicorr = self.draft_model.lilicorr
         # The sampled commit rides the selector's accept path.
         self._lilicorr_sampling_enabled = self.lilicorr is not None and (
@@ -2420,6 +2422,99 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    def _forward_sequential_verify(self, verify_forward_batch, batch):
+        from copy import copy
+
+        bs = verify_forward_batch.req_pool_indices.shape[0]
+        block_size = int(self.block_size)
+        attn_backend = self.target_worker.model_runner.attn_backend
+        attn_backend.init_forward_metadata(verify_forward_batch)
+        state_slots = attn_backend.forward_state_slots(bs, batch.mamba_track_indices)
+        working = state_slots.working[:bs]
+        mamba_caches = (
+            attn_backend.linear_attn_backend.state_pool.get_speculative_mamba2_params_all_layers()
+        )
+        initial_ssm = mamba_caches.temporal[:, working].clone()
+        initial_conv = mamba_caches.conv[0][:, working].clone()
+        mamba_caches.conv[0][:, working, :3, :] = initial_conv[..., -3:, :]
+        logits = []
+        hidden = []
+        token_ids = []
+        conv_steps = []
+        target_out = None
+        dmtp = getattr(self, "_dmtp_controller", None)
+        normalized_hidden = (
+            torch.empty(
+                (bs, block_size, dmtp.final_buffer.shape[1]),
+                dtype=dmtp.final_buffer.dtype,
+                device=dmtp.final_buffer.device,
+            )
+            if dmtp is not None
+            else None
+        )
+        for slot in range(block_size):
+            forward_batch = copy(verify_forward_batch)
+            forward_batch.forward_mode = ForwardMode.DECODE
+            forward_batch.batch_size = bs
+            forward_batch.input_ids = (
+                verify_forward_batch.input_ids.reshape(bs, block_size)[:, slot]
+                .contiguous()
+            )
+            forward_batch.req_pool_indices = verify_forward_batch.req_pool_indices[:bs]
+            forward_batch.seq_lens = verify_forward_batch.seq_lens[:bs] + slot + 1
+            forward_batch.seq_lens_sum = int(forward_batch.seq_lens.sum().item())
+            forward_batch.out_cache_loc = (
+                verify_forward_batch.out_cache_loc.reshape(bs, block_size)[:, slot]
+                .contiguous()
+            )
+            forward_batch.positions = (
+                verify_forward_batch.positions.reshape(bs, block_size)[:, slot]
+                .contiguous()
+            )
+            if forward_batch.mrope_positions is not None:
+                forward_batch.mrope_positions = verify_forward_batch.mrope_positions[
+                    :, slot::block_size
+                ].contiguous()
+            forward_batch.seq_lens_cpu = verify_forward_batch.seq_lens_cpu[:bs] + (
+                slot + 1 - block_size
+            )
+            forward_batch.spec_info = None
+            forward_batch.global_num_token_non_padded_cpu = bs
+            forward_batch.original_global_num_tokens_cpu = None
+            target_out = self.target_worker.forward_batch_generation(
+                batch=None,
+                forward_batch=forward_batch,
+                is_verify=False,
+            )
+            if dmtp is not None:
+                normalized_hidden[:, slot].copy_(dmtp.target_hidden(bs))
+            logits.append(target_out.logits_output.next_token_logits[:bs])
+            hidden.append(target_out.logits_output.hidden_states[:bs])
+            token_ids.append(target_out.next_token_ids[:bs])
+            mamba_caches.intermediate_ssm[:, :bs, slot].copy_(
+                mamba_caches.temporal[:, working]
+            )
+            conv_steps.append(mamba_caches.conv[0][:, working, :3, :].clone())
+        if dmtp is not None:
+            dmtp.final_buffer[: bs * block_size].view(bs, block_size, -1).copy_(
+                normalized_hidden
+            )
+        current_conv = initial_conv.clone()
+        current_conv[:, :, :2] = initial_conv[:, :, -2:]
+        for layer in range(current_conv.shape[0]):
+            for slot, conv_step in enumerate(conv_steps):
+                current_conv[layer, :, 2 + slot] = conv_step[layer, :, 2]
+        mamba_caches.conv[0][:, working] = current_conv
+        target_out.logits_output.next_token_logits = torch.stack(logits).transpose(
+            0, 1
+        ).reshape(bs * block_size, -1)
+        target_out.logits_output.hidden_states = torch.stack(hidden).transpose(
+            0, 1
+        ).reshape(bs * block_size, -1)
+        target_out.next_token_ids = torch.stack(token_ids).transpose(0, 1).reshape(-1)
+        target_out.can_run_cuda_graph = False
+        return target_out, (mamba_caches, working, initial_ssm)
+
     def _accept_block(
         self,
         *,
@@ -3202,14 +3297,22 @@ class DFlashWorkerV2(BaseSpecWorker):
         if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
             verify_forward_batch.can_run_decode_cuda_graph = False
 
-        target_out = self.target_worker.forward_batch_generation(
-            batch=None,
-            forward_batch=verify_forward_batch,
-            is_verify=True,
-            skip_attn_backend_init=(
-                None if _is_npu or get_parallel().attn_dp_enabled else True
-            ),
-        )
+        sequential_state = None
+        if os.getenv("SGLANG_DFLASH_SEQUENTIAL_VERIFY", "0") == "1":
+            if bs not in (1, 2) or not _is_all_greedy(sampling_info):
+                raise ValueError("Sequential verify requires a greedy B1/B2 batch")
+            target_out, sequential_state = self._forward_sequential_verify(
+                verify_forward_batch, batch
+            )
+        else:
+            target_out = self.target_worker.forward_batch_generation(
+                batch=None,
+                forward_batch=verify_forward_batch,
+                is_verify=True,
+                skip_attn_backend_init=(
+                    None if _is_npu or get_parallel().attn_dp_enabled else True
+                ),
+            )
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
@@ -3292,6 +3395,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 out_tokens.reshape(-1),
                 chain_stride=block_size,
             )
+
+        if sequential_state is not None:
+            mamba_caches, working, initial_ssm = sequential_state
+            mamba_caches.temporal[:, working] = initial_ssm
 
         if self._need_mamba_verify_commit:
             assert seq_lens_pre_verify is not None

@@ -23,6 +23,17 @@ proposals must be invalidated when slots are recycled or sampling state changes.
 Graph weight/layout changes require a restart. The regression tests also cover
 embedding/conditioner replacement and sampling-row refresh.
 
+On Ascend, `SGLANG_DFLASH_SEQUENTIAL_VERIFY=1` enables the greedy B1/B2
+correctness path that replays target verify slots through regular decode. It
+requires an explicit `--max-running-requests` of 1 or 2 and is rejected for other
+backends. It is slower than batched verify and is not a performance optimization.
+This path preserves every final-norm target hidden row in independent staging
+for native MTP commit; the separate DFlash aux feature tensor is not a substitute
+for those normalized rows. Prefix-cache hits rebuild private MTP KV from cached
+target hidden rows in bounded continuation chunks rather than one full-length
+replay; cached prefixes may contain generated tokens. The mock tests cover
+metadata and state layouts; real TP2 output parity is still required.
+
 These operator and lifecycle tests do not replace real-model CUDA Graph, KV
 parity, or tensor-parallel generation checks. QSA-specific optimizations are
 maintained on `main`; this PR contains only common runtime changes.

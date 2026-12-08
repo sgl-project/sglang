@@ -18,6 +18,9 @@ if not is_cpu():
     from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
         fused_sigmoid_gating_delta_rule_update,
     )
+    from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+        fused_sigmoid_gating_delta_rule_update as fused_sigmoid_gating_delta_rule_update_generic,
+    )
 
 if is_npu():
     from sgl_kernel_npu.fla.chunk import chunk_gated_delta_rule_npu
@@ -256,7 +259,12 @@ class TritonGDNKernel(LinearAttnKernelBase):
         retrieve_parent_token: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        return fused_sigmoid_gating_delta_rule_update(
+        kernel = (
+            fused_sigmoid_gating_delta_rule_update_generic
+            if is_npu()
+            else fused_sigmoid_gating_delta_rule_update
+        )
+        return kernel(
             A_log=A_log,
             dt_bias=dt_bias,
             q=q,
