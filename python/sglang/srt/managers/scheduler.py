@@ -4518,6 +4518,16 @@ class Scheduler(
         for the rid, and a release through the retirer would end cache work keyed
         by the live request's rid.
         """
+        if (
+            self._linker_ingress_pending
+            and recv_req.rid is not None
+            and any(
+                item[0].rid == recv_req.rid for item in self._linker_ingress_pending
+            )
+        ):
+            # Earlier PP0 linker-batched arrivals are not in a request list yet;
+            # flush them so PP0 and later stages agree on whether the rid is live.
+            self._flush_linker_ingress_batch()
         if self.live_rids.get(recv_req.rid) is None:
             return False
         error_msg = f"Duplicate request ID detected: {recv_req.rid}"

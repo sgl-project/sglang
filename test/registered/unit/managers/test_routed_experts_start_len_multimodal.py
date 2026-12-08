@@ -29,6 +29,7 @@ def _scheduler():
     scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
     scheduler._try_apply_padded_mm_input_ids.return_value = False
     scheduler._lacks_decode_peer.return_value = False
+    scheduler._refuse_duplicate_rid.return_value = False
     scheduler.uocr_runtime = None
     scheduler.max_req_input_len = 1 << 20
     scheduler._handle_generate_request = functools.partial(

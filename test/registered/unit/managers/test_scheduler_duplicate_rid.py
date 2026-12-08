@@ -30,7 +30,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     AbortReq,
     BatchTokenIDOutput,
@@ -110,8 +109,8 @@ def _scheduler(*, grammar=False):
     waiting queue (or the grammar queue, with `grammar`)."""
     s = Scheduler.__new__(Scheduler)
     empty_request_lists(s)
-    s.disaggregation_mode = DisaggregationMode.NULL
     s.enable_session_radix_cache = False
+    s.enable_unified_cache_external_linker = False
     s.enable_priority_scheduling = False
     s.abort_on_priority_when_disabled = False
     s.model_config = SimpleNamespace(
@@ -240,6 +239,35 @@ class TestDuplicateRidRefused(_Case):
         self.assertRefused("shared", "worker-b")
         self.assertEqual(len(s.waiting_queue), 1)
 
+    def test_duplicate_rid_against_pending_linker_ingress_is_refused(self):
+        """A PP0 request buffered in `_linker_ingress_pending` is flushed before
+        the duplicate check so a same-round duplicate is still refused."""
+        s = _scheduler()
+        s.tree_cache.linker = SimpleNamespace(
+            finish_ingress_matches=MagicMock(),
+            hit_markers={},
+        )
+        first_in = _generate("shared", "worker-a", detokenize_id="d-a")
+        first = s._create_generation_req(
+            first_in,
+            first_in.rid,
+            first_in.input_text,
+            first_in.input_ids,
+            first_in.sampling_params,
+            http_worker_ipc=first_in.http_worker_ipc,
+            detokenize_id=first_in.detokenize_id,
+        )
+        first.external_cache_hit_length = 0
+        first.external_cache_store_start = None
+        s._linker_ingress_pending = [(first, first_in, "plan-1")]
+
+        s.handle_generate_request(_generate("shared", "worker-b", detokenize_id="d-b"))
+
+        self.assertRefused("shared", "worker-b")
+        s.tree_cache.linker.finish_ingress_matches.assert_called_once_with(["plan-1"])
+        self.assertEqual(s._linker_ingress_pending, [])
+        self.assertEqual(list(s.waiting_queue), [first])
+
 
 class TestRidReuse(_Case):
     def test_a_rid_is_free_once_its_request_finishes(self):
@@ -297,6 +325,34 @@ class TestRidReuse(_Case):
         (third,) = list(s.waiting_queue)
         self.assertEqual(third.http_worker_ipc, "worker-c")
 
+    def test_a_rid_is_free_while_previous_request_is_in_post_output_pd_lists(self):
+        """PD_RELEASING and PD_OFFLOADING hold requests after their final output
+        has already gone out, so an immediate retry or reuse of the rid succeeds."""
+        for kind in (ListKind.PD_RELEASING, ListKind.PD_OFFLOADING):
+            with self.subTest(kind=kind):
+                self.sent.clear()
+                s = _scheduler()
+                s.handle_generate_request(_generate("shared", "worker-a"))
+                (first,) = list(s.waiting_queue)
+                held = (
+                    IndexedReqList(kind, req_of=lambda entry: entry[0].req)
+                    if kind is ListKind.PD_RELEASING
+                    else IndexedReqList(kind)
+                )
+                item = (
+                    (SimpleNamespace(req=first),)
+                    if kind is ListKind.PD_RELEASING
+                    else first
+                )
+                move([item], held)
+
+                s.handle_generate_request(_generate("shared", "worker-b"))
+
+                self.assertEqual(self.sent, [])
+                (second,) = list(s.waiting_queue)
+                self.assertIsNot(second, first)
+                self.assertEqual(second.http_worker_ipc, "worker-b")
+
 
 def _queued(rid, queue):
     req = FakeReq(rid=rid)
@@ -319,13 +375,15 @@ class TestLiveRids(CustomTestCase):
         retirer.release(req)
         self.assertIsNone(rids.get("r"))
 
-    def test_a_deferred_response_holds_no_rid(self):
-        """Only the output rank holds deferred responses, so counting one would
-        make TP ranks refuse different requests."""
-        rids, held = LiveRids(), IndexedReqList(ListKind.DEFERRED)
-        req = _queued("r", held)
-        rids.add(req)
-        self.assertIsNone(rids.get("r"))
+    def test_post_output_lists_hold_no_rid(self):
+        """DEFERRED (output rank only), PD_RELEASING, and PD_OFFLOADING hold
+        requests whose final response already went out, so none keeps a rid live."""
+        for kind in (ListKind.DEFERRED, ListKind.PD_RELEASING, ListKind.PD_OFFLOADING):
+            with self.subTest(kind=kind):
+                rids, held = LiveRids(), IndexedReqList(kind)
+                req = _queued("r", held)
+                rids.add(req)
+                self.assertIsNone(rids.get("r"))
 
     def test_no_rid_is_never_live(self):
         rids = LiveRids()

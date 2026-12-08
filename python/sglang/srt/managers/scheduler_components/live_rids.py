@@ -11,6 +11,17 @@ if TYPE_CHECKING:
 # The map is swept no sooner than at this size.
 MIN_SWEEP_SIZE = 1024
 
+# Lists that hold a request after its final output has already gone out (and the
+# tokenizer has dropped its rid). Excluding them keeps immediate retries/reuses
+# accepted and preserves TP parity (DEFERRED is held only on the output rank).
+_POST_OUTPUT_LIST_KINDS = frozenset(
+    {
+        ListKind.DEFERRED,
+        ListKind.PD_RELEASING,
+        ListKind.PD_OFFLOADING,
+    }
+)
+
 
 class LiveRids:
     """The live request each queued rid belongs to, for refusing a second live
@@ -21,13 +32,16 @@ class LiveRids:
     The scheduler refuses a second live request with the same rid at intake.
 
     A request is live while it is in one of the scheduler's request lists
-    (``Req.owner_list``), except a finished response held for deferred output:
-    only the output rank holds those, and every TP rank must refuse the same
-    requests. Requests leave the lists through many paths, so an entry is
-    checked when it is read instead of removed when its request ends: a stale
-    entry is simply ignored. Entries hold weak references, so a stale one keeps
-    no request alive, and they are swept whenever the map doubles, keeping it
-    within twice the live requests at O(1) amortized per request.
+    (``Req.owner_list``), except post-output lists (``DEFERRED``,
+    ``PD_RELEASING``, ``PD_OFFLOADING``): those hold requests whose final
+    response has already gone out and whose rid the tokenizer has already
+    dropped (and ``DEFERRED`` is held only on the output rank, while every TP
+    rank must refuse the same requests). Requests leave the lists through many
+    paths, so an entry is checked when it is read instead of removed when its
+    request ends: a stale entry is simply ignored. Entries hold weak references,
+    so a stale one keeps no request alive, and they are swept whenever the map
+    doubles, keeping it within twice the live requests at O(1) amortized per
+    request.
     """
 
     def __init__(self) -> None:
@@ -63,5 +77,5 @@ def _is_live(req: Optional[Req]) -> bool:
     return (
         req is not None
         and req.owner_list is not None
-        and req.owner_list.kind is not ListKind.DEFERRED
+        and req.owner_list.kind not in _POST_OUTPUT_LIST_KINDS
     )
