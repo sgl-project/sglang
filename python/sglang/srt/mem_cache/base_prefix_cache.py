@@ -638,6 +638,19 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def evict(self, params: EvictParams) -> EvictResult:
         pass
 
+    def evict_all(self) -> EvictResult:
+        """Evict all currently unlocked (evictable) device entries from the cache.
+
+        Entries that are still locked (for example, held by an active request
+        or an in-flight PD-prefill transfer) remain protected and untouched.
+        """
+        if self.disable:
+            return EvictResult()
+        num_tokens = self.evictable_size()
+        if num_tokens <= 0:
+            return EvictResult()
+        return self.evict(EvictParams(num_tokens=num_tokens))
+
     def evict_for_alloc(self, demand: KVDemand) -> EvictResult:
         """Evict so that an allocation of ``demand`` (what it will take, not
         what to evict) can be served, by the pool's reclaim discipline

@@ -1313,6 +1313,47 @@ class TestRadixCache(CustomTestCase):
         # The cache size should be within reasonable bounds of the actual allocated memory.
         self.assertLess(torch_allocated, cache_size_bytes * 2)
 
+    def test_evict_all_evicts_unlocked_and_preserves_locked(self):
+        allocator = TokenToKVPoolAllocator(
+            size=16,
+            dtype=torch.float16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        cache = RadixCache.create_simulated(
+            mock_allocator=allocator, enable_kv_cache_events=False
+        )
+        # Empty cache is a no-op.
+        self.assertEqual(cache.evict_all(), EvictResult())
+
+        key_a = RadixKey(array("q", [1, 2, 3, 4]))
+        key_b = RadixKey(array("q", [5, 6, 7, 8]))
+        cache.insert(InsertParams(key=key_a, value=allocator.alloc(4)))
+        cache.insert(InsertParams(key=key_b, value=allocator.alloc(4)))
+        match_a = cache.match_prefix(MatchPrefixParams(key=key_a))
+        lock_a = cache.lock(match_a.last_device_node)
+
+        # Only unlocked key_b is evicted; locked key_a stays intact.
+        res = cache.evict_all()
+        self.assertEqual(res.num_tokens_evicted, 4)
+        self.assertEqual(cache.evictable_size(), 0)
+        self.assertEqual(cache.protected_size(), 4)
+        self.assertEqual(allocator.available_size(), 12)
+        self.assertEqual(
+            cache.match_prefix(MatchPrefixParams(key=key_a)).device_prefix_len, 4
+        )
+        self.assertEqual(
+            cache.match_prefix(MatchPrefixParams(key=key_b)).device_prefix_len, 0
+        )
+
+        # Unlocking key_a allows evict_all to release the remaining pages.
+        cache.unlock(lock_a)
+        res2 = cache.evict_all()
+        self.assertEqual(res2.num_tokens_evicted, 4)
+        self.assertEqual(cache.evictable_size(), 0)
+        self.assertEqual(allocator.available_size(), 16)
+
 
 if __name__ == "__main__":
     unittest.main()
