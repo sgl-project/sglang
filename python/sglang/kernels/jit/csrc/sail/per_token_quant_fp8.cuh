@@ -18,6 +18,10 @@
 #include <cuda_pipeline.h>
 #include <type_traits>
 
+#if defined(SGL_PER_TOKEN_QUANT_SAIL_BULK) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#include <cuda/ptx>
+#endif
+
 namespace sglang {
 
 constexpr uint32_t kPerTokenQuantWarpSize = 32;
@@ -164,7 +168,7 @@ SGL_DEVICE void per_token_quant_store(
   }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(SGL_PER_TOKEN_QUANT_SAIL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 template <typename Dtype, bool trans>
 __device__ __forceinline__ void load_128b_aiu(
     void* smem_ptr,
@@ -195,6 +199,32 @@ __device__ __forceinline__ void load_128b_aiu(
       "r"(z_offset),
       "r"(0),
       "r"(swzl_mode));
+}
+#endif
+
+#if defined(SGL_PER_TOKEN_QUANT_SAIL_BULK) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void load_token_aiu_bulk(void* dst, const void* src, uint32_t bytes, uint64_t* barrier) {
+  namespace ptx = cuda::ptx;
+  const int lane_id = threadIdx.x & (kPerTokenQuantWarpSize - 1);
+
+  __syncwarp();
+  if (lane_id == 0) {
+    ptx::mbarrier_init(barrier, 1);
+    ptx::fence_proxy_async(ptx::space_shared);
+    (void)ptx::mbarrier_arrive_expect_tx(ptx::sem_release, ptx::scope_cta, ptx::space_shared, barrier, bytes);
+    ptx::cp_async_bulk(ptx::space_cluster, ptx::space_global, dst, src, bytes, barrier);
+  }
+  __syncwarp();
+
+  while (!ptx::mbarrier_try_wait_parity(barrier, 0)) {
+  }
+  __syncwarp();
+  if (lane_id == 0) {
+    // This SDK's cuda::ptx API does not expose mbarrier.inval.
+    const uint32_t bar_addr = static_cast<uint32_t>(__cvta_generic_to_shared(barrier));
+    asm volatile("mbarrier.inval.shared.b64 [%0];" ::"r"(bar_addr) : "memory");
+  }
+  __syncwarp();
 }
 #endif
 
@@ -315,6 +345,15 @@ __global__ void per_token_quant_fp8_persistent_kernel(
   const int warp_smem_stride = (hidden_dim * static_cast<int>(sizeof(T)) + 127) / 128 * 128;
   T* smem_buf = reinterpret_cast<T*>(smem_buffer + warp_id * warp_smem_stride);
 
+#if defined(SGL_PER_TOKEN_QUANT_SAIL_BULK) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  uint64_t* aiu_bar = nullptr;
+  if constexpr (useAIU && sizeof(T) == 2) {
+    // Static storage is accounted for by the compiler and occupancy API.
+    __shared__ uint64_t aiu_barriers[kTokensPerCTA];
+    aiu_bar = &aiu_barriers[warp_id];
+  }
+#endif
+
   // Number of 16B copies per kVecSize-element chunk (compile-time constant)
   constexpr int kCopiesPerVec = kVecSize * static_cast<int>(sizeof(T)) / 16;
 
@@ -327,29 +366,36 @@ __global__ void per_token_quant_fp8_persistent_kernel(
     // Use outer loop over num_vec_elems + inner unrolled loop (kCopiesPerVec is
     // compile-time: 2 for fp16/bf16, 4 for fp32) to enable full unrolling.
     const T* src = input + token_id * hidden_dim;
-    // hidden_dim x fp16 per warp
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    if constexpr (sizeof(T) == 2 and useAIU) {
-      constexpr int AIU_CHUNK_SLISE_4 = 16 * 64;
-      for (int aiu_cp_offset = 0; aiu_cp_offset < hidden_dim; aiu_cp_offset += AIU_CHUNK_SLISE_4) {
-        load_128b_aiu<T, false>(smem_buf + aiu_cp_offset, src + aiu_cp_offset, 64, 16, 64, 16, 0, 0);
-      }
+#if defined(SGL_PER_TOKEN_QUANT_SAIL_BULK) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (useAIU && sizeof(T) == 2) {
+      load_token_aiu_bulk(smem_buf, src, static_cast<uint32_t>(hidden_dim * sizeof(T)), aiu_bar);
     } else
 #endif
     {
-      for (int32_t i = lane_id; i < num_vec_elems; i += kPerTokenQuantWarpSize) {
+      // hidden_dim x fp16 per warp
+#if defined(SGL_PER_TOKEN_QUANT_SAIL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+      if constexpr (sizeof(T) == 2 and useAIU) {
+        constexpr int AIU_CHUNK_SLISE_4 = 16 * 64;
+        for (int aiu_cp_offset = 0; aiu_cp_offset < hidden_dim; aiu_cp_offset += AIU_CHUNK_SLISE_4) {
+          load_128b_aiu<T, false>(smem_buf + aiu_cp_offset, src + aiu_cp_offset, 64, 16, 64, 16, 0, 0);
+        }
+      } else
+#endif
+      {
+        for (int32_t i = lane_id; i < num_vec_elems; i += kPerTokenQuantWarpSize) {
 #pragma unroll
-        for (int j = 0; j < kCopiesPerVec; ++j) {
-          __pipeline_memcpy_async(
-              reinterpret_cast<char*>(smem_buf + i * kVecSize) + j * 16,
-              reinterpret_cast<const char*>(src + i * kVecSize) + j * 16,
-              16);
+          for (int j = 0; j < kCopiesPerVec; ++j) {
+            __pipeline_memcpy_async(
+                reinterpret_cast<char*>(smem_buf + i * kVecSize) + j * 16,
+                reinterpret_cast<const char*>(src + i * kVecSize) + j * 16,
+                16);
+          }
         }
       }
+      __pipeline_commit();
+      __pipeline_wait_prior(0);
+      __syncwarp();
     }
-    __pipeline_commit();
-    __pipeline_wait_prior(0);
-    __syncwarp();
 
     //
     // Pass-1: read from smem, compute warp-level absolute max

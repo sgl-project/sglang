@@ -19,22 +19,44 @@ def _jit_per_token_quant_fp8_module(dtype: torch.dtype) -> Module:
         raise RuntimeError(
             f"Unsupported dtype {dtype}. Supported: float16, bfloat16, float32"
         )
+    if is_sail_runtime():
+        return _jit_per_token_quant_fp8_module_sail(dtype)
+    return _jit_per_token_quant_fp8_module_cuda(dtype)
+
+
+def _jit_per_token_quant_fp8_module_cuda(dtype: torch.dtype) -> Module:
     use_fast_math = current_arch().is_sm(9, 0)
     math_mode = "fast_math" if use_fast_math else "precise_math"
-    # SAIL ships its own persistent-prefill / small-batch-decode kernels.
-    cuda_file = (
-        "sail/per_token_quant_fp8.cuh"
-        if is_sail_runtime()
-        else "gemm/per_token_quant_fp8.cuh"
-    )
     args = make_cpp_args(dtype)
     return load_jit(
         "per_token_quant_fp8",
         math_mode,
         *args,
-        cuda_files=[cuda_file],
+        cuda_files=["gemm/per_token_quant_fp8.cuh"],
         cuda_wrappers=[("per_token_quant_fp8", f"per_token_quant_fp8<{args}>")],
         extra_cuda_cflags=["--use_fast_math"] if use_fast_math else [],
+    )
+
+
+def _jit_per_token_quant_fp8_module_sail(dtype: torch.dtype) -> Module:
+    from sglang.kernels.jit.utils.compile.toolchain import toolkit_home
+
+    cuda_cflags = ["--use_fast_math", "-DSGL_PER_TOKEN_QUANT_SAIL"]
+    include_paths = []
+    if torch.cuda.get_device_capability()[0] >= 9:
+        cccl = toolkit_home() / "include" / "cccl"
+        if (cccl / "cuda" / "ptx").is_file():
+            cuda_cflags.append("-DSGL_PER_TOKEN_QUANT_SAIL_BULK")
+            include_paths.append(str(cccl))
+    args = make_cpp_args(dtype)
+    return load_jit(
+        "per_token_quant_fp8",
+        "fast_math",
+        *args,
+        cuda_files=["sail/per_token_quant_fp8.cuh"],
+        cuda_wrappers=[("per_token_quant_fp8", f"per_token_quant_fp8<{args}>")],
+        extra_cuda_cflags=cuda_cflags,
+        extra_include_paths=include_paths,
     )
 
 

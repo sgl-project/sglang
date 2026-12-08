@@ -1,9 +1,12 @@
+import importlib.util
 import unittest
+from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+import sglang
 from sglang.srt.layers.attention import graph_utils
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
@@ -340,6 +343,138 @@ class TestDSABackendDPPadding(CustomTestCase):
         self.assertEqual(output.shape, (2 if is_prefill else 4, 1, 2, 2))
         self.assertTrue(torch.all(output[:2] == 1))
         self.assertTrue(torch.all(output[2:] == 0))
+
+
+class TestSailDSAFA3Contract(CustomTestCase):
+    def setUp(self):
+        from sglang.srt.runtime_context import reset_context
+
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def _load_wrapper(self, vendor):
+        wheel = ModuleType("flash_attn_interface")
+        wheel.flash_attn_with_kvcache = vendor
+        wheel.flash_attn_varlen_func = lambda **kw: kw["q"] + kw["v"]
+        wheel.get_scheduler_metadata = lambda *args: None
+        debug = ModuleType("sgl_kernel.debug_utils")
+        debug.maybe_wrap_debug_kernel = lambda fn: fn
+        name = "sglang.srt.hardware_backend.sail.attention.flash_attention"
+        path = (
+            Path(sglang.__file__).parent
+            / "srt/hardware_backend/sail/attention/flash_attention.py"
+        )
+        spec = importlib.util.spec_from_file_location(name, path)
+        wrapper = importlib.util.module_from_spec(spec)
+        with patch.dict(
+            "sys.modules",
+            {"flash_attn_interface": wheel, "sgl_kernel.debug_utils": debug},
+        ):
+            spec.loader.exec_module(wrapper)
+        return name, wrapper
+
+    def test_only_qv_emulation_preserves_scores_and_reuses_zero_cache(self):
+        caches = []
+
+        def vendor(*, q, k_cache, v_cache, qv, softmax_scale, **kwargs):
+            self.assertNotIn("only_qv", kwargs)
+            caches.append(k_cache)
+            scores = torch.einsum(
+                "qhd,kd->qhk", q.float(), k_cache.flatten(0, 2).float()
+            )
+            scores += torch.einsum(
+                "qhd,kd->qhk", qv.float(), v_cache.flatten(0, 2).float()
+            )
+            return torch.einsum(
+                "qhk,kd->qhd",
+                (scores * softmax_scale).softmax(-1),
+                v_cache.flatten(0, 2).float(),
+            )
+
+        _, wrapper = self._load_wrapper(vendor)
+        values = torch.tensor([[[[1.0, 0.0]], [[0.0, 2.0]], [[3.0, 1.0]]]])
+        for value in (1.0, 2.0):
+            qv = torch.full((2, 2, 2), value)
+            out = wrapper.flash_attn_with_kvcache(
+                None, None, values, qv=qv, only_qv=True
+            )
+            scores = torch.einsum("qhd,kd->qhk", qv, values[0, :, 0]) / 2**0.5
+            expected = torch.einsum("qhk,kd->qhd", scores.softmax(-1), values[0, :, 0])
+            torch.testing.assert_close(out, expected)
+        self.assertIs(caches[0], caches[1])
+        self.assertTrue(torch.all(caches[0] == 0))
+
+    def test_dsa_zero_rope_uses_native_vendor_mode(self):
+        def vendor(*, qv, v_cache, only_qv=False, **kwargs):
+            self.assertTrue(only_qv)
+            return qv + v_cache.sum(dim=(0, 1, 2))
+
+        name, wrapper = self._load_wrapper(vendor)
+        from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
+            SailDeepseekSparseAttnBackend,
+        )
+
+        backend = SailDeepseekSparseAttnBackend.__new__(SailDeepseekSparseAttnBackend)
+        backend.dsa_index_kpool, backend.num_splits = 1, 1
+        qv = torch.ones((2, 2, 2))
+        kv = torch.arange(6, dtype=torch.float32).view(3, 1, 2)
+        with patch.dict("sys.modules", {name: wrapper}):
+            out = backend._forward_fa3(
+                q_rope=torch.empty((2, 2, 0)),
+                kv_cache=kv,
+                v_head_dim=2,
+                q_nope=qv,
+                page_table=torch.tensor([[0, 1], [1, 2]], dtype=torch.int32),
+                cache_seqlens=torch.tensor([2, 2], dtype=torch.int32),
+                cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
+                cu_seqlens_k=torch.tensor([0, 2, 4], dtype=torch.int32),
+                max_seqlen_q=1,
+                sm_scale=0.5,
+                logit_cap=0.0,
+                page_size=1,
+            )
+            torch.testing.assert_close(out, qv + kv.sum(dim=(0, 1)))
+            torch.testing.assert_close(
+                backend._call_flash_attn_varlen_func(q=qv, v=qv * 2), qv * 3
+            )
+
+    def test_int8_cache_rejected_without_losing_in_place_updates(self):
+        def vendor(**kwargs):
+            raise AssertionError("invalid cache must not reach the vendor")
+
+        _, wrapper = self._load_wrapper(vendor)
+        for name in ("k_cache", "v_cache"):
+            with self.subTest(cache=name):
+                caches = {
+                    key: torch.zeros((1, 2, 1, 2)) for key in ("k_cache", "v_cache")
+                }
+                caches[name] = torch.ones((1, 2, 1, 2), dtype=torch.int8)
+                with self.assertRaisesRegex(ValueError, f"{name} with dtype=int8"):
+                    wrapper.flash_attn_with_kvcache(torch.ones((1, 1, 2)), **caches)
+                self.assertEqual(caches[name].dtype, torch.int8)
+                self.assertTrue(torch.all(caches[name] == 1))
+
+    def test_vendor_qv_error_is_actionable_and_other_errors_are_preserved(self):
+        for message in (
+            "q_v is only supported for Hopper GPUs",
+            "unrelated launch failure",
+        ):
+            error = RuntimeError(message)
+
+            def vendor(**kwargs):
+                raise error
+
+            _, wrapper = self._load_wrapper(vendor)
+            with (
+                self.subTest(message=message),
+                self.assertRaises(RuntimeError) as caught,
+            ):
+                wrapper.flash_attn_with_kvcache(torch.ones((1, 1, 2)), None, None)
+            if "q_v" in message:
+                self.assertIn("--dsa-decode-backend flashmla_kv", str(caught.exception))
+                self.assertIs(caught.exception.__cause__, error)
+            else:
+                self.assertIs(caught.exception, error)
 
 
 if __name__ == "__main__":

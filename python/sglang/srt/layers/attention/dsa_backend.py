@@ -222,11 +222,6 @@ elif _is_xpu:
         flash_attn_varlen_func,
         flash_attn_with_kvcache,
     )
-else:
-    from sglang.kernels.ops.attention.flash_attention import (
-        flash_attn_varlen_func,
-        flash_attn_with_kvcache,
-    )
 
 
 def _eager_max_seqlen_k(forward_batch, draft_token_num: int, static_width: int) -> int:
@@ -857,6 +852,24 @@ class DeepseekSparseAttnBackend(
 
     def _forward_flashmla_sparse_q8_paged(self, **kwargs):
         raise NotImplementedError("flashmla_sparse_q8 PAGED requires the SAIL backend")
+
+    def _call_flash_attn_varlen_func(self, **kwargs):
+        if _is_hip or _is_xpu:
+            return flash_attn_varlen_func(**kwargs)
+        from sglang.kernels.ops.attention.flash_attention import (
+            flash_attn_varlen_func as fn,
+        )
+
+        return fn(**kwargs)
+
+    def _call_flash_attn_with_kvcache(self, **kwargs):
+        if _is_xpu:
+            return flash_attn_with_kvcache(**kwargs)
+        from sglang.kernels.ops.attention.flash_attention import (
+            flash_attn_with_kvcache as fn,
+        )
+
+        return fn(**kwargs)
 
     def _call_flashmla_sparse_q8kv8_fwd(self, **kwargs):
         from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
@@ -3717,7 +3730,7 @@ class DeepseekSparseAttnBackend(
         c_kv_cache = c_kv_cache.view(num_blocks, page_size, 1, v_head_dim)
         if self.dsa_index_kpool > 1:
             page_table = page_table.clamp(min=0)
-        o = flash_attn_with_kvcache(
+        o = self._call_flash_attn_with_kvcache(
             q=None if only_qv else q_rope,
             k_cache=k_rope_cache,
             v_cache=c_kv_cache,
@@ -4545,7 +4558,7 @@ class DeepseekSparseAttnBackend(
             return self._zero_padded_extend_rows(out, forward_batch)
 
         # Use FA3 for SM90 (Hopper/H200)
-        return flash_attn_varlen_func(
+        return self._call_flash_attn_varlen_func(
             q=q,
             k=k,
             v=v,

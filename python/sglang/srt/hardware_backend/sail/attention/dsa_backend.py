@@ -286,6 +286,20 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
     _supports_paged_q8 = True
     _sail_q8_q_graph_buf: Optional[torch.Tensor] = None
 
+    def _call_flash_attn_varlen_func(self, **kwargs):
+        from sglang.srt.hardware_backend.sail.attention.flash_attention import (
+            flash_attn_varlen_func,
+        )
+
+        return flash_attn_varlen_func(**kwargs)
+
+    def _call_flash_attn_with_kvcache(self, **kwargs):
+        from sglang.srt.hardware_backend.sail.attention.flash_attention import (
+            flash_attn_with_kvcache,
+        )
+
+        return flash_attn_with_kvcache(**kwargs)
+
     def _validate_sparse_q8_backend(self):
         if "flashmla_sparse_q8" not in (self.dsa_prefill_impl, self.dsa_decode_impl):
             return super()._validate_sparse_q8_backend()
