@@ -4,7 +4,9 @@ With --enable-prefill-cp each CP rank holds two zigzag segments of a prompt's
 tokens; intel_xpu writes the all-gathered chunk K/V to its pool and runs each
 segment against the full cache with that segment's own lengths. Pass keys at the
 start, middle and end of a long prompt sit in different segments, so a wrong
-segment length or a missed gather returns the wrong key.
+segment length or a missed gather returns the wrong key. The same check runs
+eager, with a decode XPU graph, and with a breakable prefill graph whose CP-local
+segments replay around eager CP attention.
 """
 
 import random
@@ -23,7 +25,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_xpu_ci(est_time=600, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
+register_xpu_ci(est_time=400, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
 
 _XPU_DEVICE_COUNT = torch.xpu.device_count() if torch.xpu.is_available() else 0
 _SKIP_REASON = f"Prefill CP needs 2 XPUs, found {_XPU_DEVICE_COUNT}"
@@ -48,9 +50,9 @@ def _prompt(keys: dict[str, int], asked: str) -> str:
     )
 
 
-@unittest.skipUnless(_XPU_DEVICE_COUNT >= 2 or is_in_ci(), _SKIP_REASON)
-class TestXpuGqaPrefillCp(CustomTestCase):
+class _XpuGqaPrefillCpBase:
     model = "Qwen/Qwen3-0.6B"
+    graph_args: list[str] = []
 
     @classmethod
     def setUpClass(cls):
@@ -81,6 +83,7 @@ class TestXpuGqaPrefillCp(CustomTestCase):
                 "1024",
                 "--mem-fraction-static",
                 "0.60",
+                *cls.graph_args,
             ],
         )
 
@@ -106,6 +109,31 @@ class TestXpuGqaPrefillCp(CustomTestCase):
                 out = response.json()
                 self.assertGreater(out["meta_info"]["prompt_tokens"], 2000)
                 self.assertIn(str(keys[asked]), out["text"])
+
+
+@unittest.skipUnless(_XPU_DEVICE_COUNT >= 2 or is_in_ci(), _SKIP_REASON)
+class TestXpuGqaPrefillCp(_XpuGqaPrefillCpBase, CustomTestCase):
+    pass
+
+
+@unittest.skipUnless(_XPU_DEVICE_COUNT >= 2 or is_in_ci(), _SKIP_REASON)
+class TestXpuGqaPrefillCpDecodeGraph(_XpuGqaPrefillCpBase, CustomTestCase):
+    graph_args = ["--cuda-graph-backend-decode", "full"]
+
+
+@unittest.skipUnless(_XPU_DEVICE_COUNT >= 2 or is_in_ci(), _SKIP_REASON)
+class TestXpuGqaPrefillCpBreakablePrefillGraph(_XpuGqaPrefillCpBase, CustomTestCase):
+    # Buckets cover a 1,024-token chunk and the short final chunk.
+    graph_args = [
+        "--cuda-graph-backend-decode",
+        "full",
+        "--cuda-graph-backend-prefill",
+        "breakable",
+        "--cuda-graph-bs-prefill",
+        "256",
+        "512",
+        "1024",
+    ]
 
 
 if __name__ == "__main__":
