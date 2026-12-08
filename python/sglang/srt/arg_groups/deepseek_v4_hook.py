@@ -307,19 +307,112 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
     cfg = resolving_view(server_args)
     if not cfg.enable_encoder_swa_bounded_replay:
         return
-    # A hit's first chunk also runs up to 128 replay rows and floors its extend to
-    # whole pages, so a smaller chunk leaves the hit no page and it never admits.
-    min_chunk = 128 + (cfg.page_size or 1)
-    if (
-        cfg.max_running_requests is None
-        or cfg.max_running_requests <= 0
-        or not cfg.chunked_prefill_size
-        or cfg.chunked_prefill_size < min_chunk
-    ):
+    if not _encoder_replay_budget_fits(cfg):
         raise ValueError(
             "encoder SWA replay requires --max-running-requests > 0 and at least "
-            f"{min_chunk} chunked prefill tokens per attention DP rank (128 replay "
-            "tokens plus one page)"
+            f"{_encoder_replay_min_chunk(cfg)} chunked prefill tokens per attention "
+            "DP rank (128 replay tokens plus one page)"
+        )
+
+
+def _encoder_replay_min_chunk(cfg) -> int:
+    # A hit's first chunk also runs up to 128 replay rows and floors its extend to
+    # whole pages, so a smaller chunk leaves the hit no page and it never admits.
+    return 128 + (cfg.page_size or 1)
+
+
+def _encoder_replay_budget_fits(cfg) -> bool:
+    return (
+        cfg.max_running_requests is not None
+        and cfg.max_running_requests > 0
+        and bool(cfg.chunked_prefill_size)
+        and cfg.chunked_prefill_size >= _encoder_replay_min_chunk(cfg)
+    )
+
+
+def _resolve_deepseek_v41_encoder_replay(server_args: ServerArgs, cfg) -> None:
+    """Turn encoder SWA bounded replay on unless the configuration cannot run it.
+
+    An explicit --enable-encoder-swa-bounded-replay fails on an incompatible
+    feature; the unset default resolves to off instead and logs why.
+    """
+    incompatible = (
+        (
+            "hardware other than CUDA or gfx950",
+            not (
+                get_platform().is_cuda
+                or (get_platform().is_hip and is_gfx95_supported())
+            ),
+        ),
+        (
+            "prefill CUDA graphs other than breakable",
+            cfg.cuda_graph_config.prefill.backend
+            not in (Backend.DISABLED, Backend.BREAKABLE),
+        ),
+        # ROCm replays hits in a forward of their own, outside the graph.
+        (
+            "the prefill CUDA graph on ROCm",
+            cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+            and get_platform().is_hip,
+        ),
+        # attn_cp_size is derived from --enable-prefill-cp only after this check
+        # (validate_deepseek_v4_cp), so read the flag too.
+        ("context parallelism", cfg.enable_prefill_cp or cfg.attn_cp_size > 1),
+        # ROCm replays hits in a forward of their own, which only the hitting
+        # attention-DP ranks would enter; CUDA folds them into the extend.
+        ("DP attention on ROCm", get_platform().is_hip and attn_dp_enabled_of(cfg)),
+        ("unified memory", cfg.enable_unified_memory),
+        # Decode receives the last SWA window from prefill and never replays.
+        ("PD decode", cfg.disaggregation_mode == "decode"),
+        # On ROCm the draft keeps paged SWA, so it cannot share the window's pages.
+        (
+            "PD prefill on ROCm",
+            cfg.disaggregation_mode == "prefill" and get_platform().is_hip,
+        ),
+        ("mixed prefill/decode", cfg.enable_mixed_chunk),
+        # --lora-paths turns enable_lora on only in a later hook (check_lora_server_args).
+        (
+            "LoRA",
+            cfg.enable_lora or (cfg.enable_lora is None and bool(cfg.lora_paths)),
+        ),
+        ("radix sessions", cfg.enable_session_radix_cache),
+        ("the TRT-LLM attention backend", cfg.dsv4_attn_backend == "trtllm"),
+        # Replayed rows carry no weight version.
+        ("prefill weight versions", cfg.enable_prefill_weight_versions),
+    )
+    if cfg.enable_encoder_swa_bounded_replay:
+        for feature, enabled in incompatible:
+            if enabled:
+                raise ValueError(
+                    f"--enable-encoder-swa-bounded-replay does not support {feature} yet"
+                )
+        return
+
+    if cfg.enable_encoder_swa_bounded_replay is False:
+        return
+
+    blockers = [feature for feature, enabled in incompatible if enabled]
+    if not _encoder_replay_budget_fits(cfg):
+        blockers.append(
+            f"a prefill chunk below {_encoder_replay_min_chunk(cfg)} tokens per "
+            "attention DP rank"
+        )
+    # Image requests are refused off CUDA under encoder replay (request
+    # validation), so ROCm keeps it opt-in rather than reject them by default.
+    if not get_platform().is_cuda:
+        blockers.append("image requests off CUDA")
+    enabled = not blockers
+    declare_resolution(
+        server_args,
+        "validate_deepseek_v41_features",
+        enable_encoder_swa_bounded_replay=enabled,
+    )
+    if enabled:
+        logger.info("DeepSeek-V4.1 encoder SWA bounded replay resolved to True")
+    else:
+        logger.info(
+            "DeepSeek-V4.1 encoder SWA bounded replay resolved to False: %s",
+            "; ".join(blockers),
         )
 
 
@@ -344,47 +437,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
             "disabled or breakable"
         )
-    if cfg.enable_encoder_swa_bounded_replay:
-        incompatible = (
-            (
-                "hardware other than CUDA or gfx950",
-                not (
-                    get_platform().is_cuda
-                    or (get_platform().is_hip and is_gfx95_supported())
-                ),
-            ),
-            (
-                "prefill CUDA graphs other than breakable",
-                cfg.cuda_graph_config.prefill.backend
-                not in (Backend.DISABLED, Backend.BREAKABLE),
-            ),
-            # ROCm replays hits in a forward of their own, outside the graph.
-            (
-                "the prefill CUDA graph on ROCm",
-                cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
-                and get_platform().is_hip,
-            ),
-            ("context parallelism", cfg.attn_cp_size > 1),
-            # ROCm replays hits in a forward of their own, which only the hitting
-            # attention-DP ranks would enter; CUDA folds them into the extend.
-            ("DP attention on ROCm", get_platform().is_hip and attn_dp_enabled_of(cfg)),
-            ("unified memory", cfg.enable_unified_memory),
-            # Decode receives the last SWA window from prefill and never replays.
-            ("PD decode", cfg.disaggregation_mode == "decode"),
-            # On ROCm the draft keeps paged SWA, so it cannot share the window's pages.
-            (
-                "PD prefill on ROCm",
-                cfg.disaggregation_mode == "prefill" and get_platform().is_hip,
-            ),
-            ("mixed prefill/decode", cfg.enable_mixed_chunk),
-            ("LoRA", cfg.enable_lora),
-            ("radix sessions", cfg.enable_session_radix_cache),
-        )
-        for feature, enabled in incompatible:
-            if enabled:
-                raise ValueError(
-                    f"--enable-encoder-swa-bounded-replay does not support {feature} yet"
-                )
+    _resolve_deepseek_v41_encoder_replay(server_args, cfg)
 
     unsupported = (
         (
@@ -394,10 +447,6 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         ),
         ("HiSparse", cfg.enable_hisparse),
         ("the unified KV layout", is_unified_kv_triton()),
-        (
-            "TRT-LLM with encoder SWA bounded replay",
-            cfg.dsv4_attn_backend == "trtllm" and cfg.enable_encoder_swa_bounded_replay,
-        ),
         ("two-batch overlap", cfg.enable_two_batch_overlap),
         ("pipeline parallelism", cfg.pp_size > 1),
     )
