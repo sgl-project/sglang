@@ -3,7 +3,6 @@ from contextlib import nullcontext
 from unittest.mock import patch
 
 import torch
-
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import ConfigManager, Envs
 from sglang_simulator.simulation.sglang.forward_timing import ForwardClock

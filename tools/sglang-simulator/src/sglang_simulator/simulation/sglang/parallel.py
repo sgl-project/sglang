@@ -5,7 +5,6 @@ from copy import copy
 from typing import TYPE_CHECKING, Any
 
 from msgspec.structs import asdict
-
 from sglang_simulator.utils import get_logger
 
 if TYPE_CHECKING:

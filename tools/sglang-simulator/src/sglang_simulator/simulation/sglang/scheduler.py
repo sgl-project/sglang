@@ -479,7 +479,8 @@ class C_SchedulerHook(BaseHook):
             # batch may also retire after the final token has been committed.
             decode_lengths = (
                 [len(req.output_ids) for req in batch.reqs]
-                if batch is not None and self.server_args.disaggregation_mode == "decode"
+                if batch is not None
+                and self.server_args.disaggregation_mode == "decode"
                 else None
             )
             timing = getattr(

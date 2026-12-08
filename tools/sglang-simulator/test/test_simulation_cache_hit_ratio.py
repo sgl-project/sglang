@@ -1,14 +1,13 @@
 import json
 
 import pytest
+from sglang_simulator.simulation.benchmark import BenchmarkConfig
 from test_simulation_sglang_runner import make_fixed_dataset, make_sglang_runner
 from test_simulation_sglang_serving import (
     SIM_CONFIGS,
     SGLangServingRunner,
     assert_decode_metrics,
 )
-
-from sglang_simulator.simulation.benchmark import BenchmarkConfig
 
 
 def test_in_process_runner_reports_each_cache_tier(tmp_path):

@@ -78,11 +78,11 @@ if __name__ == "__main__":
     install_simulator_runtime_hooks()
     validate_launch_runtime()
 
+    from sglang_simulator.simulation.sglang.parallel import simulation_server_args
+
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils import kill_process_tree
-
-    from sglang_simulator.simulation.sglang.parallel import simulation_server_args
 
     parser = argparse.ArgumentParser()
 

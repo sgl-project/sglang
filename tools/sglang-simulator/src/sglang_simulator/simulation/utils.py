@@ -1,5 +1,4 @@
 import numpy as np
-
 from sglang_simulator.simulation.types import RequestStats
 
 
