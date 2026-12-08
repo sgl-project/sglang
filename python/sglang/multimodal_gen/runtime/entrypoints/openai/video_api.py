@@ -119,6 +119,7 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "skip_softmax_params",
     "step_precision",
     "ulysses_comm_quantization",
+    "vae_decoder",
 )
 
 
@@ -278,6 +279,7 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "enable_teacache": request.enable_teacache,
         "use_diffusion_decoder": request_extra_value(request, "use_diffusion_decoder"),
         "enable_cache_dit": request_extra_value(request, "enable_cache_dit"),
+        "vae_decoder": request_extra_value(request, "vae_decoder"),
         "cache_dit_params": request_extra_value(request, "cache_dit_params"),
         "cfg_gate_step": request_extra_value(request, "cfg_gate_step"),
         "attention_backend_override": request_extra_value(
@@ -456,6 +458,8 @@ async def create_video(
     input_reference: Optional[UploadFile] = File(None),
     reference_url: Optional[str] = Form(None),
     video_reference: Optional[UploadFile] = File(None),
+    audio_reference: Optional[UploadFile] = File(None),
+    reference_image_files: Optional[list[UploadFile]] = File(None),
     video_url: Optional[str] = Form(None),
     video_path: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
@@ -522,6 +526,41 @@ async def create_video(
         )
         try:
             if is_multipart:
+                if reference_image_files:
+                    if "reference_images" not in get_declared_request_extra_fields(
+                        sampling_params_cls, "video"
+                    ):
+                        raise ValueError(
+                            "The selected model does not accept ordered reference images"
+                        )
+                    if (
+                        input_reference
+                        or reference_url
+                        or extra_from_form.get("reference_images") is not None
+                    ):
+                        raise ValueError(
+                            "Supply reference_image_files as the only image references"
+                        )
+                    extra_from_form["reference_images"] = [
+                        await save_first_input_image(
+                            image, f"{request_id}_ref_{index}", uploads_dir
+                        )
+                        for index, image in enumerate(reference_image_files)
+                    ]
+                if audio_reference is not None:
+                    if "audio_path" not in get_declared_request_extra_fields(
+                        sampling_params_cls, "video"
+                    ):
+                        raise ValueError(
+                            "The selected model does not accept an audio upload"
+                        )
+                    if extra_from_form.get("audio_path") is not None:
+                        raise ValueError(
+                            "Supply only one of audio_reference and audio_path"
+                        )
+                    extra_from_form["audio_path"] = await save_first_input_image(
+                        audio_reference, f"audio_{request_id}", uploads_dir
+                    )
                 video_input_path = None
                 image_sources = merge_image_input_list(input_reference, reference_url)
                 if video_reference is not None:
@@ -578,6 +617,11 @@ async def create_video(
                     for key, value in extra_from_form.items()
                     if key not in request_field_names
                 }
+                # Let the request schema supply its default when duration is omitted.
+                # Model hooks can then honor their own duration via model_fields_set.
+                seconds_val = form_value("seconds", seconds)
+                if seconds_val is not None:
+                    extra_request_fields["seconds"] = seconds_val
                 fps_val = form_value("fps", fps)
                 num_frames_val = form_value("num_frames", num_frames)
                 width_val = form_value("width", width)
@@ -603,7 +647,6 @@ async def create_video(
                     num_outputs_per_prompt=form_value(
                         "num_outputs_per_prompt", num_outputs_per_prompt
                     ),
-                    seconds=form_value("seconds", seconds) or 4,
                     size=form_value("size", size),
                     fps=fps_val,
                     num_frames=num_frames_val,

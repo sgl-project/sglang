@@ -66,8 +66,9 @@ from sglang.srt.rust_server.config import (
 from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     PythonMmFallback,
+    RustMmAudioSpec,
+    RustMmModelSpec,
     RustMmProcessor,
-    RustMmSpec,
     RustMmVideoSpec,
     settle_shm_buffers,
 )
@@ -227,7 +228,7 @@ class RustServer:
         self,
         server: Server,
         http_port: int,
-        mm_spec: Optional[RustMmSpec] = None,
+        mm_spec: Optional[RustMmModelSpec] = None,
         max_per_poll: int = 256,
     ):
         self.server = server
@@ -328,7 +329,7 @@ class RustServer:
         return load_rust_extension("sglang.srt.rust_extensions._server")
 
     @classmethod
-    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmSpec]:
+    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmModelSpec]:
         """Resolve the built-in Rust MM pipeline for a multimodal model, or
         ``None`` to serve it with the Python processor (no pipeline, or
         ``SGLANG_FORCE_PYTHON_MM_PROCESSOR``). A model package whose
@@ -1427,13 +1428,21 @@ class RustServer:
             return b""
 
     @classmethod
-    def _build_mm_spec(cls, spec: RustMmSpec) -> MmSpec:
+    def _build_mm_spec(cls, spec: RustMmModelSpec) -> MmSpec:
         """The typed MM configuration for ``Server.start_mm_workers``: the
         :class:`RustMmSpec` fields the Rust pipeline consumes, as the Rust
         extension's own ``MmSpec`` class (same required-keyword contract as
         :func:`_build_server_args`; ``family`` / ``resample`` become the
         extension's ``MmFamily`` / ``MmResample`` enums)."""
         ext = cls._load_extension()
+        if isinstance(spec, RustMmAudioSpec):
+            return ext.MmSpec.qwen3_asr(
+                audio_token_id=spec.audio_token_id,
+                audio_start_id=spec.audio_start_id,
+                audio_end_id=spec.audio_end_id,
+                max_bytes=spec.max_bytes,
+                max_frames=spec.max_frames,
+            )
         family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
             spec.resample
