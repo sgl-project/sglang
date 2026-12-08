@@ -715,7 +715,16 @@ class TestWindowDemandUnderCheckpointRetention(CustomTestCase):
 
 
 def _window_rows_beside_the_locked_prompt(
-    *, prefix, prompt, chunk, release, page=4, window=32, interval=8, overlap=True
+    *,
+    prefix,
+    prompt,
+    chunk,
+    release,
+    page=4,
+    window=32,
+    interval=8,
+    overlap=True,
+    running_pricings=None,
 ):
     """The most window rows one request makes unavailable from its last
     admission on, past what was unavailable then, and the window demand that
@@ -726,7 +735,9 @@ def _window_rows_beside_the_locked_prompt(
     with no forward. Under overlap each decode step is allocated before the
     previous step's result is processed, so the retirement frontier trails
     the allocation, and the last chunk enters the tree after the first decode
-    step is allocated."""
+    step is allocated. With ``running_pricings`` (a list), each re-pricing
+    also appends the window tokens `request_demand` gives and the ones
+    `ChainPrefillBudget.reserve_running_windows` commits."""
     from array import array
 
     from sglang.srt.managers.req import Req
@@ -897,17 +908,22 @@ def _window_rows_beside_the_locked_prompt(
             req.decode_batch_idx = step - 1
             if len(req.output_ids) < new_tokens:
                 record()
-                running.append(
-                    (
-                        budget.request_demand(
-                            0,
-                            new_tokens - len(req.output_ids),
-                            purpose=DemandPurpose.RUNNING,
-                            held_window_tokens=budget._retiring_window_rows(req),
-                        ).window_tokens[name],
-                        len(trace) - 1,
+                recommitted = budget.request_demand(
+                    0,
+                    new_tokens - len(req.output_ids),
+                    purpose=DemandPurpose.RUNNING,
+                    held_window_tokens=budget._retiring_window_rows(req),
+                ).window_tokens[name]
+                running.append((recommitted, len(trace) - 1))
+                if running_pricings is not None:
+                    before = budget.window_offsets[name]
+                    budget.reserve_running_windows(
+                        [req], [new_tokens - len(req.output_ids)]
                     )
-                )
+                    running_pricings.append(
+                        (recommitted, budget.window_offsets[name] - before)
+                    )
+                    budget.window_offsets[name] = before
             batch.maybe_evict_swa()
             record()
             # The step writes position prompt + step - 1, in whole pages.
@@ -980,6 +996,104 @@ class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
             cached_tokens=4224,
         ).window_tokens["swa"]
         self.assertEqual(demand, 256)
+
+
+class TestRunningWindowPricing(CustomTestCase):
+    """Every admission pass re-prices every running request, by a pricing that
+    takes the request-independent terms once per pool; it must give exactly
+    `request_demand`'s window tokens."""
+
+    def test_the_replayed_scheduler_re_pricing(self):
+        """At every decode step of the replayed scheduler (real storage, tree
+        and window retirement), `reserve_running_windows` commits exactly what
+        `request_demand` gives the running request."""
+        cases = {
+            "cached by another request": dict(prefix=96, prompt=104, chunk=64),
+            "its own earlier chunks": dict(prefix=0, prompt=132, chunk=64),
+            "unaligned window, page 16": dict(
+                prefix=96, prompt=104, chunk=64, page=16, window=33, interval=3
+            ),
+            "interval shorter than a page": dict(
+                prefix=96, prompt=104, chunk=64, page=16, window=31, interval=1
+            ),
+            "window of whole pages, page 64": dict(
+                prefix=256, prompt=300, chunk=128, page=64, window=128, interval=128
+            ),
+            "window short of a page, page 64": dict(
+                prefix=256, prompt=300, chunk=128, page=64, window=127, interval=1
+            ),
+        }
+        for label, case in cases.items():
+            for release, overlap in itertools.product((False, True), (True, False)):
+                with self.subTest(label, release=release, overlap=overlap):
+                    pricings = []
+                    _window_rows_beside_the_locked_prompt(
+                        release=release,
+                        overlap=overlap,
+                        running_pricings=pricings,
+                        **case,
+                    )
+                    self.assertTrue(pricings)
+                    for uncached, cached in pricings:
+                        self.assertEqual(cached, uncached)
+
+    def test_every_geometry_and_estimate(self):
+        """Over windows, pages, intervals, checkpoints, decode-aheads, prefix
+        sharing, held rows and decode estimates (fractional ones too, as an
+        early-EOS ratio makes them), the pricing equals `request_demand`."""
+        from sglang.srt.mem_cache.kv.alloc.demand import (
+            DemandPurpose,
+            decode_estimate_tokens,
+            demand_inputs,
+            running_window_pricing,
+        )
+
+        estimates = (0, 1, 2, 3, 15, 16, 17, 63, 64, 65, 129, 600, 4096, 0.5, 37.25)
+        for page, window, interval, checkpoint, ahead, shares in itertools.product(
+            (1, 4, 16, 64),
+            (None, 0, 3, 31, 32, 33, 127, 128, 4096),
+            (1, 3, 8, 128),
+            (0, 8, 64),
+            (0, 1, 2),
+            (True, False),
+        ):
+            windows = (("w", window), ("full", None))
+            pricing = running_window_pricing(
+                windows,
+                page_size=page,
+                eviction_interval=interval,
+                checkpoint_interval=checkpoint,
+                decode_retire_lag=ahead,
+                shares_prefixes=shares,
+            )
+            for estimate, held in itertools.product(
+                estimates, (0, 1, page, 2 * page + 1, 300)
+            ):
+                expected = demand_inputs(
+                    DemandPurpose.RUNNING,
+                    0,
+                    estimate,
+                    windows=dict(windows),
+                    page_size=page,
+                    chunk_limit=None,
+                    prefill_retire_lag=0,
+                    eviction_interval=interval,
+                    checkpoint_interval=checkpoint,
+                    decode_retire_lag=ahead,
+                    held_window_tokens={"w": held},
+                    shares_prefixes=shares,
+                ).demand()
+                offsets = {"w": 0, "full": 0}
+                pricing.add_window_tokens(
+                    offsets, decode_estimate_tokens(estimate), {"w": held}
+                )
+                if offsets != dict(expected.window_tokens):
+                    self.fail(
+                        f"page {page} window {window} interval {interval} "
+                        f"checkpoint {checkpoint} ahead {ahead} shares {shares} "
+                        f"estimate {estimate} held {held}: {offsets} != "
+                        f"{dict(expected.window_tokens)}"
+                    )
 
 
 class TestWindowDemandWithoutPrefixSharing(CustomTestCase):

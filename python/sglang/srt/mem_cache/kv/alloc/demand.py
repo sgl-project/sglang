@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import enum
+import functools
 import math
-from typing import Callable, Iterable, Mapping, NamedTuple, Optional
+from typing import Callable, Dict, Iterable, Mapping, NamedTuple, Optional
 
 import msgspec
 
@@ -79,6 +80,28 @@ def retained_window_tokens(
     return ceil_align(max(sliding_window_size, page_size), page_size)
 
 
+def _decode_rows_past_the_cursor(
+    window: int,
+    page_size: int,
+    *,
+    retention: int,
+    checkpoint_interval: int,
+    ahead: int,
+    shares_prefixes: bool,
+) -> int:
+    """The rows decode retirement lets a request keep past a page-aligned
+    cursor, before the decode's own length caps them (`_decode_window_rows`)."""
+    kept = retained_window_tokens(
+        window, page_size, supports_prefix_sharing=shares_prefixes
+    )
+    lead = ahead + 1
+    own = ceil_align(max(window + retention, kept + page_size) - 1 + lead, page_size)
+    if checkpoint_interval:
+        # The checkpoint's floor (`swa_retain_floor`) is cut to a page too.
+        own += page_size
+    return own
+
+
 def _decode_window_rows(
     window: int,
     page_size: int,
@@ -106,14 +129,14 @@ def _decode_window_rows(
     and retention less one, plus that lead; when a retirement frees no whole
     page, the cursor stays until the frontier is a page past the kept length.
     """
-    kept = retained_window_tokens(
-        window, page_size, supports_prefix_sharing=shares_prefixes
+    own = _decode_rows_past_the_cursor(
+        window,
+        page_size,
+        retention=retention,
+        checkpoint_interval=checkpoint_interval,
+        ahead=ahead,
+        shares_prefixes=shares_prefixes,
     )
-    lead = ahead + 1
-    own = ceil_align(max(window + retention, kept + page_size) - 1 + lead, page_size)
-    if checkpoint_interval:
-        # The checkpoint's floor (`swa_retain_floor`) is cut to a page too.
-        own += page_size
     if not shares_prefixes:
         return own
     # Rows below the page the prompt ends in belong to the tree; the request
@@ -345,6 +368,131 @@ def decode_estimate_tokens(max_new_tokens: int) -> int:
     from sglang.srt.environ import envs
 
     return min(max_new_tokens, envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get())
+
+
+class _RunningWindow(msgspec.Struct, frozen=True):
+    """One window's terms of a running request's bound that do not depend on
+    the request (`RunningWindowPricing`)."""
+
+    name: str
+    # The retained window; None or 0 when the sub-pool retires no row.
+    window: Optional[int]
+    # The prefill term before the request's held rows, with no decode left
+    # and with one.
+    prefill_idle: int = 0
+    prefill_decoding: int = 0
+    # The rows decode retirement keeps past a page-aligned cursor.
+    decode_kept: int = 0
+    # What the tree locks beside the decode of the prompt rows the request
+    # writes: a running request has no prompt row left to write.
+    prompt_lock: int = 0
+
+
+class RunningWindowPricing(msgspec.Struct, frozen=True):
+    """`request_demand`'s window bound for a running request
+    (`DemandPurpose.RUNNING`: no prompt left, nothing cached, no host hit),
+    with every term that depends only on the pool computed once
+    (`running_window_pricing`). Per request only its decode estimate and the
+    rows it holds remain, so pricing every running request on every admission
+    pass costs a few integer operations each. Equal to `request_demand`'s
+    window tokens for the same inputs, operation for operation."""
+
+    page_size: int
+    decode_retire_lag: int
+    shares_prefixes: bool
+    windows: tuple[_RunningWindow, ...]
+
+    def add_window_tokens(
+        self,
+        offsets: Dict[str, float],
+        max_new_tokens: float,
+        held_window_tokens: Mapping[str, int],
+    ) -> None:
+        """Add to ``offsets`` (by window) what a running request holding
+        ``held_window_tokens`` may still add decoding ``max_new_tokens``, the
+        decode estimate (`decode_estimate_tokens`) applied already."""
+        page = self.page_size
+        decodes = max_new_tokens > 0
+        ahead = self.decode_retire_lag if decodes else 0
+        # With prefix sharing, the decode's own length caps what it keeps.
+        decode_cap = (
+            ceil_align(max_new_tokens - 1 + ahead, page)
+            if decodes and self.shares_prefixes
+            else None
+        )
+        for w in self.windows:
+            held = max_new_tokens + ahead
+            if w.window is not None and w.window > 0:
+                own = held_window_tokens.get(w.name, 0)
+                if decodes:
+                    kept = w.decode_kept
+                    if decode_cap is not None:
+                        kept = min(kept, decode_cap) + w.prompt_lock
+                    held = min(
+                        held, max(0, w.prefill_decoding - own, kept - own - page)
+                    )
+                else:
+                    held = min(held, max(0, w.prefill_idle - own, 0 - page))
+            offsets[w.name] += held + page
+
+
+@functools.lru_cache(maxsize=64)
+def running_window_pricing(
+    windows: tuple[tuple[str, Optional[int]], ...],
+    *,
+    page_size: int,
+    eviction_interval: int,
+    checkpoint_interval: int,
+    decode_retire_lag: int,
+    shares_prefixes: bool,
+) -> RunningWindowPricing:
+    """`RunningWindowPricing` for ``windows`` ((name, retained window) pairs)
+    under these retirement parameters, as `request_demand` prices a request
+    with no prompt left (no prefill lag, nothing cached)."""
+    if decode_retire_lag < 0 or eviction_interval < 1 or checkpoint_interval < 0:
+        raise ValueError(
+            f"retirement lag {decode_retire_lag}, interval {eviction_interval} "
+            f"and checkpoint interval {checkpoint_interval}"
+        )
+    retention = max(eviction_interval, checkpoint_interval)
+    # The last chunk is empty, so only the checkpoint tail is beside it.
+    tail = max(checkpoint_interval - 1, 0)
+    priced = []
+    for name, window in windows:
+        if window is None or window <= 0:
+            priced.append(_RunningWindow(name=name, window=window))
+            continue
+        retained = retained_window_tokens(window, page_size)
+
+        def beside(retention: int) -> int:
+            rows = max(tail, retention - 1)
+            if checkpoint_interval:
+                rows = max(rows, min(2 * retained - page_size, 0))
+            return rows
+
+        priced.append(
+            _RunningWindow(
+                name=name,
+                window=window,
+                prefill_idle=retained + beside(0) + 0,
+                prefill_decoding=retained + beside(retention) + decode_retire_lag,
+                decode_kept=_decode_rows_past_the_cursor(
+                    window,
+                    page_size,
+                    retention=retention,
+                    checkpoint_interval=checkpoint_interval,
+                    ahead=decode_retire_lag,
+                    shares_prefixes=shares_prefixes,
+                ),
+                prompt_lock=min(0, 2 * retained - page_size),
+            )
+        )
+    return RunningWindowPricing(
+        page_size=page_size,
+        decode_retire_lag=decode_retire_lag,
+        shares_prefixes=shares_prefixes,
+        windows=tuple(priced),
+    )
 
 
 class WindowRetirement(NamedTuple):
