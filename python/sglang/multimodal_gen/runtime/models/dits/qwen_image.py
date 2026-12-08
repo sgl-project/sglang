@@ -634,7 +634,8 @@ def _joint_qkv_operands_match(
     ):
         return False
     return all(
-        layer.weight.dtype == dtype
+        not use_intel_amx_backend(layer)
+        and layer.weight.dtype == dtype
         and (layer.bias is None or layer.bias.dtype == dtype)
         for layer in layers
     )

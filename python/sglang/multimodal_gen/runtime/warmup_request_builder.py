@@ -33,6 +33,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.registry import get_pipeline_config_classes
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import (
     ServerArgs,
     is_ltx2_two_stage_pipeline_name,
@@ -563,13 +564,14 @@ def should_include_warmup_image(
         return False
     if task_type.requires_image_input():
         return True
-    if getattr(server_args, "enable_breakable_cuda_graph", False) is True:
-        # BCG replays only exact input signatures. A synthetic warmup image
-        # flips optional-TI2V pipelines (e.g. LTX-2) into image-conditioned
-        # kwargs (denoise-mask -> per-token timestep) that pure T2V serving
-        # never produces, so every T2V request would miss the captured
-        # graphs and silently run eager. Capture the T2V signature instead;
-        # image-conditioned requests fall back to eager.
+    if getattr(server_args, "enable_breakable_cuda_graph", False) is True or (
+        current_platform.is_cpu()
+        and getattr(server_args, "enable_torch_compile", False) is True
+    ):
+        # BCG and CPU torch.compile distinguish text-only vs image-conditioned
+        # input signatures (e.g. 1D vs 2D per-token timesteps on optional-TI2V
+        # pipelines like Wan2.2-TI2V and LTX-2). Warm up the text-only signature
+        # instead of injecting a synthetic image that pure T2V requests never send.
         return False
     if type(server_args.pipeline_config).__name__ == "GlmImagePipelineConfig":
         return False
@@ -689,8 +691,11 @@ def build_warmup_reqs(
         )
         if (
             server_args.enable_breakable_cuda_graph is True
-            and sampling_defaults.image_path
-        ):
+            or (
+                current_platform.is_cpu()
+                and getattr(server_args, "enable_torch_compile", False) is True
+            )
+        ) and sampling_defaults.image_path:
             # Optional image conditioning changes the captured signature. Use
             # the configured references rather than capturing text-only inputs.
             req_kwargs["image_path"] = sampling_defaults.image_path

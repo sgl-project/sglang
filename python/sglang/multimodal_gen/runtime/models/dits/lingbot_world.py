@@ -111,6 +111,7 @@ from sglang.multimodal_gen.runtime.realtime.states import (
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.utils import use_intel_amx_backend
 
 logger = init_logger(__name__)
 
@@ -1257,6 +1258,7 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
             or all(bias is not None for bias in biases)
         ) and all(
             getattr(layer, "quant_config", None) is None
+            and not use_intel_amx_backend(layer)
             and hasattr(layer, "weight")
             and layer.weight is not None
             for layer in layers

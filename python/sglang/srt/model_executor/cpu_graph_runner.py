@@ -573,6 +573,7 @@ def register_fake_ops(tp_size: int):
         "shm_allreduce",
         "shm_allgather_into_tensor",
         "shm_reduce_scatter_tensor",
+        "shm_alltoall",
         "bmm_cpu",
         "fused_add_rmsnorm_cpu",
         "decode_attention_cpu",
@@ -639,7 +640,8 @@ def register_fake_ops(tp_size: int):
         return q_out, k_out, gate_out
 
     @register_cpu_compile_fake("shm_allgather")
-    def _(data, dim):
+    def _(data, dim, handle=-1):
+        del handle
         return torch.cat([data] * _CPU_COMPILE_FAKE_TP_SIZE, dim=dim)
 
     @register_cpu_compile_fake("fused_experts_cpu")

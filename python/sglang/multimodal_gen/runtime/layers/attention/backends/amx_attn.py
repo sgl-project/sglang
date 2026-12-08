@@ -18,15 +18,47 @@ logger = init_logger(__name__)
 flash_attn_varlen_func = torch.ops.sgl_kernel.flash_attn_varlen_func
 
 
-def _get_cu_seqlens(bsz: int, seqlen: int) -> torch.Tensor:
-    if torch.compiler.is_compiling():
-        return torch.arange(0, (bsz + 1) * seqlen, step=seqlen, dtype=torch.int32)
-    return _cached_get_cu_seqlens(bsz, seqlen)
-
-
 @lru_cache(maxsize=128)
 def _cached_get_cu_seqlens(bsz: int, seqlen: int) -> torch.Tensor:
     return torch.arange(0, (bsz + 1) * seqlen, step=seqlen, dtype=torch.int32)
+
+
+@torch.library.custom_op("sglang_diffusion::amx_flash_attn", mutates_args=())
+def _amx_flash_attn(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    causal: bool,
+    softmax_scale: float,
+) -> torch.Tensor:
+    bsz, seqlen_q, nheads_q, head_size = query.shape
+    _, seqlen_k, nheads_k, _ = key.shape
+    out = flash_attn_varlen_func(
+        query.reshape(bsz * seqlen_q, nheads_q, head_size),
+        key.reshape(bsz * seqlen_k, nheads_k, head_size),
+        value.reshape(bsz * seqlen_k, nheads_k, value.shape[-1]),
+        _cached_get_cu_seqlens(bsz, seqlen_q),
+        _cached_get_cu_seqlens(bsz, seqlen_k),
+        seqlen_q,
+        seqlen_k,
+        causal,
+        softmax_scale,
+    )
+    return out.view(bsz, seqlen_q, nheads_q, -1)
+
+
+@_amx_flash_attn.register_fake
+def _amx_flash_attn_fake(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    causal: bool,
+    softmax_scale: float,
+) -> torch.Tensor:
+    del key, causal, softmax_scale
+    return query.new_empty(
+        (query.shape[0], query.shape[1], query.shape[2], value.shape[-1])
+    )
 
 
 class AMXAttentionBackend(AttentionBackend):
@@ -64,14 +96,23 @@ class AMXATTNImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
+        del attn_metadata
+        if torch.compiler.is_compiling():
+            return _amx_flash_attn(
+                query,
+                key,
+                value,
+                self.causal,
+                self.softmax_scale,
+            )
         bsz, seqlen_q, nheads_q, head_size = query.shape
         _, seqlen_k, nheads_k, _ = key.shape
         out = flash_attn_varlen_func(
             query.reshape(bsz * seqlen_q, nheads_q, head_size),
             key.reshape(bsz * seqlen_k, nheads_k, head_size),
             value.reshape(bsz * seqlen_k, nheads_k, value.shape[-1]),
-            _get_cu_seqlens(bsz, seqlen_q),
-            _get_cu_seqlens(bsz, seqlen_k),
+            _cached_get_cu_seqlens(bsz, seqlen_q),
+            _cached_get_cu_seqlens(bsz, seqlen_k),
             seqlen_q,
             seqlen_k,
             self.causal,
