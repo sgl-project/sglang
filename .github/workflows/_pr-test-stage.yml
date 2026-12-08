@@ -71,7 +71,7 @@ on:
         default: ''
 
       nvidia_gb300:
-        description: 'Use the rootless NVIDIA execution profile; other callers retain host execution.'
+        description: 'Use the rootless NVIDIA manual pilot; other callers retain host execution.'
         type: boolean
         default: false
 
@@ -106,6 +106,8 @@ env:
   HF_HUB_ETAG_TIMEOUT: 300
   SKIP_PR_TEST_HEALTH_CHECK: ${{ (inputs.scheduled || fromJson(inputs.caller_inputs).skip_pr_test_health_check || fromJson(inputs.caller_inputs).test_parallel_dispatch || fromJson(inputs.caller_inputs).run_all_tests) && 'true' || 'false' }}
   PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+  # Keep NVIDIA's own shard fail-fast while ordinary lanes ignore pilot failures.
+  NVIDIA_GB300_PILOT: ${{ inputs.nvidia_gb300 && 'true' || 'false' }}
   USE_VENV: false
 
 jobs:

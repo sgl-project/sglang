@@ -25,7 +25,7 @@ async function check({
   failedJobNames = ['model-test'], jobs, independentTestJobPrefix = '',
   lintErrors = [], jobErrors = [], quotaWait = () => assert.fail('unexpected quota wait'),
   maxQuotaWaitMinutes = '2', pageSizes = [], warnings = [],
-  skipPrTestHealthCheck = '', run = checkPrTestHealth,
+  skipPrTestHealthCheck = '', nvidiaGb300Pilot = '', run = checkPrTestHealth,
 } = {}) {
   const failures = [];
   let labelReads = 0;
@@ -72,6 +72,7 @@ async function check({
   const env = {
     GITHUB_WORKSPACE: WORKSPACE, INDEPENDENT_TEST_JOB_PREFIX: independentTestJobPrefix,
     MAX_QUOTA_WAIT_MINUTES: maxQuotaWaitMinutes, SKIP_PR_TEST_HEALTH_CHECK: skipPrTestHealthCheck,
+    NVIDIA_GB300_PILOT: nvidiaGb300Pilot,
   };
   const previousEnv = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   const timer = mock.method(require('node:timers/promises'), 'setTimeout', quotaWait);
@@ -94,6 +95,52 @@ for (const [name, run] of [
   ['NVIDIA workflow step', githubScript(nvidiaStep, '          ')],
 ]) {
   const failedJobNames = ['base-c-test-2-gpu-gb300 / test (0)'];
+  const pilotName = 'NVIDIA base-c-test-4-gpu-gb300';
+  const pilotJobs = [
+    { name: pilotName, steps: [] },
+    { name: `${pilotName} / nvidia-checks`,
+      steps: [{ name: 'Validate the NVIDIA execution profile', conclusion: 'failure' }] },
+    ...['Initialize containers', 'Download native ARM64 Rust extensions',
+      'Install rootless NVIDIA dependencies', 'Run test'].map(step => ({
+      name: `${pilotName} / NVIDIA base-c-test-4-gpu-gb300 (0)`,
+      steps: [{ name: step, conclusion: 'failure' }],
+    })),
+    { name: `${pilotName} / NVIDIA base-c-test-4-gpu-gb300 (1)`,
+      steps: [{ name: 'Run test', status: 'in_progress', conclusion: null }] },
+  ].map(job => ({ ...job, status: 'completed', conclusion: 'failure' }));
+
+  test(`${name}: NVIDIA pilot setup and test failures do not stop ordinary jobs`, async () => {
+    for (const nvidiaGb300Pilot of ['', 'false']) {
+      assert.deepEqual(await check({ run, jobs: pilotJobs, nvidiaGb300Pilot }),
+        { failures: [], labelReads: 1, jobReads: 1 });
+    }
+  });
+
+  test(`${name}: NVIDIA shards retain fail-fast within the pilot`, async () => {
+    assert.deepEqual((await check({ run, jobs: pilotJobs, nvidiaGb300Pilot: 'true' })).failures,
+      [`Fail-fast: skipping — root cause job(s): ${pilotJobs.map(job => job.name).join(', ')}`]);
+    assert.deepEqual(await check({ run, jobs: pilotJobs, nvidiaGb300Pilot: 'true',
+      skipPrTestHealthCheck: 'true',
+    }), { failures: [], labelReads: 0, jobReads: 0 });
+  });
+
+  test(`${name}: pilot isolation preserves other lanes, shared builds and lint failures`, async () => {
+    const requiredNames = [
+      `${pilotName}-extra / test (0)`,
+      'NVIDIA base-c-test-4-gpu-gb3000 / test (0)',
+      'base-c-test-4-gpu-gb300 / test (0)',
+      'rust-ext-build-aarch64',
+      'sgl-router-build-aarch64',
+    ];
+    const requiredJobs = requiredNames.map(name => ({
+      name, status: 'completed', conclusion: 'failure',
+      steps: [{ name: 'Run test', conclusion: 'failure' }],
+    }));
+    assert.deepEqual((await check({ run, jobs: [...pilotJobs, ...requiredJobs] })).failures,
+      [`Fail-fast: skipping — root cause job(s): ${requiredNames.join(', ')}`]);
+    assert.deepEqual(await check({ run, jobs: pilotJobs, lint: 'failure' }),
+      { failures: ['Fail-fast: lint check failed'], labelReads: 0, jobReads: 0 });
+  });
 
   test(`${name}: a completed earlier shard stops the next normal shard`, async () => {
     const result = await check({ run, failedJobNames });

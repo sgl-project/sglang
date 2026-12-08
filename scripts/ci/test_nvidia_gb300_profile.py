@@ -24,8 +24,7 @@ HEAD = "a" * 40
 def valid_environment():
     return {
         "GITHUB_REPOSITORY": "sgl-project/sglang",
-        "GITHUB_EVENT_NAME": "pull_request_target",
-        "GITHUB_BASE_REF": "main",
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
         "EXPECTED_HEAD": HEAD,
         "LOGICAL_RUNNER": "4-gpu-gb300",
         "SUITE_NAME": SUITE,
@@ -36,7 +35,7 @@ def valid_environment():
         "WARMUP_SERVER_MODELS": "",
         "RUST_ARTIFACT": "rust-ext-aarch64",
         "ROUTER_ARTIFACT": "sgl-router-aarch64",
-        "CALLER_INPUTS": "{}",
+        "CALLER_INPUTS": json.dumps({"enable_nvidia_gb300": True}),
         "CHECK_CHANGES": json.dumps(
             {
                 "main_package": "true",
@@ -54,28 +53,58 @@ def valid_environment():
 
 
 class TestNativeProfilePolicy(unittest.TestCase):
-    def test_native_pr_and_branch_dispatch_keep_full_plan_and_failfast_policy(self):
-        for event in ("pull_request_target", "workflow_dispatch"):
-            for continue_on_error in ("false", "true"):
-                with self.subTest(event=event, continue_on_error=continue_on_error):
-                    env = valid_environment()
-                    env["GITHUB_EVENT_NAME"] = event
-                    changes = json.loads(env["CHECK_CHANGES"])
-                    changes["continue_on_error"] = continue_on_error
-                    env["CHECK_CHANGES"] = json.dumps(changes)
-                    output = validate(env, HEAD)
-                    self.assertEqual(output["runs_on"], "nvoss-sg-l-gb300-4-a")
-                    self.assertEqual(output["max_parallel"], "1")
-                    self.assertEqual(
-                        json.loads(output["container"])["options"], "--user 1001"
-                    )
+    def test_opted_in_branch_dispatch_keeps_full_plan_and_failfast_policy(self):
+        for continue_on_error in ("false", "true"):
+            with self.subTest(continue_on_error=continue_on_error):
+                env = valid_environment()
+                changes = json.loads(env["CHECK_CHANGES"])
+                changes["continue_on_error"] = continue_on_error
+                env["CHECK_CHANGES"] = json.dumps(changes)
+                output = validate(env, HEAD)
+                self.assertEqual(output["runs_on"], "nvoss-sg-l-gb300-4-a")
+                self.assertEqual(output["max_parallel"], "1")
+                self.assertEqual(
+                    json.loads(output["container"])["options"], "--user 1001"
+                )
+
+    def test_pilot_requires_explicit_boolean_opt_in_on_each_manual_run(self):
+        for caller in ({}, {"run_all_tests": True}):
+            with (
+                self.subTest(caller=caller),
+                self.assertRaisesRegex(ValueError, "opt-in"),
+            ):
+                validate(
+                    dict(valid_environment(), CALLER_INPUTS=json.dumps(caller)), HEAD
+                )
+        for value in (False, None, "true", "false", 1):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "opt-in"),
+            ):
+                validate(
+                    dict(
+                        valid_environment(),
+                        CALLER_INPUTS=json.dumps({"enable_nvidia_gb300": value}),
+                    ),
+                    HEAD,
+                )
+        for event in (
+            "pull_request_target",
+            "pull_request",
+            "schedule",
+            "workflow_call",
+        ):
+            with (
+                self.subTest(event=event),
+                self.assertRaisesRegex(ValueError, "dispatch"),
+            ):
+                validate(dict(valid_environment(), GITHUB_EVENT_NAME=event), HEAD)
 
     def test_rejects_stale_source_and_unsupported_execution_context(self):
         for field, value in {
             "EXPECTED_HEAD": "main",
             "GITHUB_REPOSITORY": "someone/sglang",
             "GITHUB_EVENT_NAME": "pull_request",
-            "GITHUB_BASE_REF": "release",
             "LOGICAL_RUNNER": "2-gpu-gb300",
             "SUITE_NAME": "nightly-test-4-gpu-gb300",
             "SCHEDULED": "true",
@@ -97,20 +126,33 @@ class TestNativeProfilePolicy(unittest.TestCase):
         for caller in (
             {"git_ref": "main"},
             {"git_ref": "b" * 40},
+            {"git_ref": HEAD},
             {"runner_filter": "4-gpu-b200"},
         ):
             with self.subTest(caller=caller), self.assertRaises(ValueError):
                 validate(
-                    dict(valid_environment(), CALLER_INPUTS=json.dumps(caller)), HEAD
+                    dict(
+                        valid_environment(),
+                        CALLER_INPUTS=json.dumps(
+                            {"enable_nvidia_gb300": True, **caller}
+                        ),
+                    ),
+                    HEAD,
                 )
         for caller in (
-            {"git_ref": HEAD},
+            {"git_ref": ""},
             {"runner_filter": "all"},
             {"run_all_tests": True},
         ):
             with self.subTest(caller=caller):
                 validate(
-                    dict(valid_environment(), CALLER_INPUTS=json.dumps(caller)), HEAD
+                    dict(
+                        valid_environment(),
+                        CALLER_INPUTS=json.dumps(
+                            {"enable_nvidia_gb300": True, **caller}
+                        ),
+                    ),
+                    HEAD,
                 )
         with self.assertRaisesRegex(ValueError, "did not select CUDA"):
             validate(dict(valid_environment(), CHECK_CHANGES="{}"), HEAD)
@@ -301,8 +343,24 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
     def test_additive_lane_requires_opt_in_native_gate_and_stage_dependencies(self):
         jobs = self.caller["jobs"]
         lane = jobs["base-c-test-nvidia-gb300"]
-        self.assertIn("vars.ENABLE_NVIDIA_GB300_CI == 'true'", lane["if"])
+        opt_in = self.caller["on"]["workflow_dispatch"]["inputs"]["enable_nvidia_gb300"]
+        self.assertEqual(opt_in["type"], "boolean")
+        self.assertEqual(opt_in["default"], "false")
+        self.assertNotIn(
+            "enable_nvidia_gb300", self.caller["on"]["workflow_call"]["inputs"]
+        )
+        self.assertNotIn("vars.ENABLE_NVIDIA_GB300_CI", lane["if"])
         self.assertIn("github.repository == 'sgl-project/sglang'", lane["if"])
+        # The pilot is manual-only. In particular, PRs and reusable release
+        # callers must skip it before admission. Keep guards as AND conditions.
+        condition = " ".join(lane["if"].split())
+        for guard in (
+            "github.event_name == 'workflow_dispatch'",
+            "inputs.enable_nvidia_gb300 == true",
+            "!inputs.git_ref",
+        ):
+            with self.subTest(guard=guard):
+                self.assertIn(f"&& {guard} &&", condition)
         self.assertIn("needs.call-gate.outputs.opted-in != 'false'", lane["if"])
         self.assertIn("!failure() && !cancelled()", lane["if"])
         self.assertNotIn("secrets", lane)
@@ -323,6 +381,14 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
         )
         self.assertEqual(lane["with"]["caller_inputs"], "${{ toJson(inputs) }}")
         self.assertEqual(lane["with"]["nvidia_gb300"], "true")
+        # Shared health checks use this exact caller name to isolate the pilot.
+        self.assertEqual(lane["name"], "NVIDIA base-c-test-4-gpu-gb300")
+
+    def test_pilot_has_a_separate_concurrency_group_from_ordinary_manual_runs(self):
+        original = "pr-test-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref_name || 'default' }}-${{ inputs.git_ref || 'all' }}"
+        suffix = "${{ github.event_name == 'workflow_dispatch' && inputs.enable_nvidia_gb300 == true && '-nvidia-gb300-pilot' || '' }}"
+        # Preserve every existing run group; only opted-in dispatches get a suffix.
+        self.assertEqual(self.caller["concurrency"]["group"], original + suffix)
 
     def test_existing_host_lane_and_default_stage_remain_available(self):
         host = self.caller["jobs"]["base-c-test-aarch64"]
@@ -350,9 +416,13 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
         )
         self.assertIn("|| ''", run["container"])
 
-    def test_failure_aggregation_includes_nvidia_and_does_not_hide_test_errors(self):
+    def test_pilot_is_nonblocking_but_required_jobs_and_test_errors_stay_visible(self):
         finish = self.caller["jobs"]["pr-test-finish"]
-        self.assertIn("base-c-test-nvidia-gb300", finish["needs"])
+        pilot = "base-c-test-nvidia-gb300"
+        self.assertNotIn(pilot, finish["needs"])
+        for name, job in self.caller["jobs"].items():
+            with self.subTest(job=name):
+                self.assertNotIn(pilot, job.get("needs", []))
         self.assertEqual(finish["if"], "always()")
         checker = next(
             step
@@ -373,36 +443,49 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
         self.assertIn("--auto-partition-size", test_step["run"])
         self.assertIn("$CONTINUE_ON_ERROR_FLAG", test_step["run"])
 
-        # Exercise the real finish script: the additive lane must not turn a
-        # failure/cancellation green, while the disabled lane may remain skipped.
-        for result, succeeds in (
+        # Execute the actual finish script with the dependency projection it
+        # receives. A failed or unfinished pilot must not affect required jobs;
+        # required host failures/cancellations must still fail the finish check.
+        for host_result, succeeds in (
             ("success", True),
             ("skipped", True),
             ("failure", False),
             ("cancelled", False),
         ):
-            with self.subTest(nvidia_result=result):
-                finished = subprocess.run(
-                    ["bash", "-eo", "pipefail", "-c", checker["run"]],
-                    env={
-                        **os.environ,
-                        "NEEDS_JSON": json.dumps(
-                            {
-                                "base-c-test-aarch64": {"result": "success"},
-                                "base-c-test-nvidia-gb300": {"result": result},
-                            }
-                        ),
-                    },
-                    text=True,
-                    capture_output=True,
-                )
-                self.assertEqual(
-                    finished.returncode == 0,
-                    succeeds,
-                    finished.stdout + finished.stderr,
-                )
+            for pilot_result in (
+                "success",
+                "failure",
+                "cancelled",
+                "skipped",
+                "in_progress",
+            ):
+                with self.subTest(host_result=host_result, pilot_result=pilot_result):
+                    results = {name: {"result": "success"} for name in finish["needs"]}
+                    results["base-c-test-aarch64"] = {"result": host_result}
+                    results[pilot] = {"result": pilot_result}
+                    finished = subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", checker["run"]],
+                        env={
+                            **os.environ,
+                            "NEEDS_JSON": json.dumps(
+                                {name: results[name] for name in finish["needs"]}
+                            ),
+                        },
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertEqual(
+                        finished.returncode == 0,
+                        succeeds,
+                        finished.stdout + finished.stderr,
+                    )
+                    self.assertNotIn(pilot, finished.stdout)
 
     def test_each_nvidia_shard_checks_health_before_artifacts_and_install(self):
+        self.assertEqual(
+            self.stage["env"]["NVIDIA_GB300_PILOT"],
+            "${{ inputs.nvidia_gb300 && 'true' || 'false' }}",
+        )
         # The CPU check alone cannot see failures occurring after it completed.
         steps = self.stage["jobs"]["run"]["steps"]
         health = next(

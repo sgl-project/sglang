@@ -93,10 +93,18 @@ async function checkPrTestHealth({ github, context, core }) {
     core.info(`[health-check] Failed jobs (before filtering): ${failedJobs.map(j => `${j.name}(${j.conclusion})`).join(', ') || 'none'}`);
 
     const independentTestJobPrefix = process.env.INDEPENDENT_TEST_JOB_PREFIX || '';
+    const nvidiaPilotName = 'NVIDIA base-c-test-4-gpu-gb300';
 
     // Find jobs that failed from a real error, not from fail-fast cascade
     const rootCauseFailures = jobs.filter(j => {
       if (j.status !== 'completed' || j.conclusion !== 'failure') return false;
+      // The optional pilot reports its own failures without stopping ordinary
+      // CI, including admission/install failures. Its own shards still fail fast.
+      if (process.env.NVIDIA_GB300_PILOT !== 'true' &&
+          (j.name === nvidiaPilotName || j.name.startsWith(`${nvidiaPilotName} / `))) {
+        core.info(`[health-check] Non-blocking NVIDIA pilot failure: ${j.name}`);
+        return false;
+      }
       // h20 runners are flaky (dirty GPU state from prior runs); their failures
       // should not cascade fail-fast to other stages. j.name shape from
       // listJobsForWorkflowRun: "<job-key>" + optional " / <reusable-job>"

@@ -1,8 +1,8 @@
 """Resolve the rootless GB300 profile after native workflow admission.
 
-The native caller owns approval and stage ordering. This guard checks source,
-artifact and suite compatibility before allocating a GPU job. It does not
-replace the PR gate or enable the repository's rollout switch.
+The native caller owns admission and per-run opt-in. This guard checks source,
+artifact and suite compatibility before allocating a GPU job. The initial
+pilot accepts only an explicitly opted-in maintainer branch dispatch.
 """
 
 import json
@@ -45,11 +45,9 @@ def validate(environ, checkout_head, profile=None):
     )
     event = environ.get("GITHUB_EVENT_NAME")
     _require(
-        event in {"pull_request_target", "workflow_dispatch"},
-        "Only native PR admission or maintainer branch dispatch is supported",
+        event == "workflow_dispatch",
+        "The NVIDIA pilot requires a maintainer branch dispatch",
     )
-    if event == "pull_request_target":
-        _require(environ.get("GITHUB_BASE_REF") == "main", "Expected a main-base PR")
     for name, value in {
         "LOGICAL_RUNNER": "4-gpu-gb300",
         "SUITE_NAME": SUITE,
@@ -63,7 +61,10 @@ def validate(environ, checkout_head, profile=None):
     }.items():
         _require(environ.get(name) == value, f"Unsupported NVIDIA profile {name}")
     caller = _object(environ, "CALLER_INPUTS")
-    _require(caller.get("git_ref", "") in ("", expected), "Unexpected source override")
+    _require(
+        caller.get("enable_nvidia_gb300") is True, "Explicit per-run opt-in is required"
+    )
+    _require(caller.get("git_ref", "") == "", "Unexpected source override")
     _require(
         caller.get("runner_filter") in (None, "", "all", "4-gpu-gb300"),
         "Caller excludes the GB300 suite",
