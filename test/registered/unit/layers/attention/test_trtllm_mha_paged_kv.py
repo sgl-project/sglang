@@ -186,7 +186,34 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         return TRTLLMHAAttnBackend(runner), initialize
 
 
-class TestTRTLLMHAPagedKV(unittest.TestCase):
+class TestTRTLLMHAPagedKV(CustomTestCase):
+    def test_draft_splits_logical_pages_without_moving_slots(self):
+        runner = _fake_runner(req_to_token_row_width=512)
+        runner.page_size = 256
+        runner.is_draft_worker = True
+        runner.token_to_kv_pool = SimpleNamespace(use_hnd=False)
+        backend, _ = _construct_backend(runner, xqa=True)
+        layer = SimpleNamespace(tp_k_head_num=2, tp_v_head_num=2)
+        keys = _strided_rows(512, (2, 8), 32)
+        key_pages, _ = backend._reshape_paged_kv_cache(keys, keys, layer, head_dim=8)
+        self.assertEqual(runner.page_size, 256)
+        self.assertEqual(backend.max_num_pages, 8)
+        self.assertEqual(key_pages.shape, (8, 2, 64, 8))
+        torch.testing.assert_close(key_pages.permute(0, 2, 1, 3).flatten(0, 1), keys)
+        # A ring indexes the original 256-token pages, so it cannot use the
+        # 64-token kernel view without translating its page IDs.
+        ring = SimpleNamespace(paged=True, sink_rows=256, pages_per_req=2)
+        with self.assertRaisesRegex(ValueError, "same page size"):
+            backend.set_draft_kv_ring(ring)
+
+    def test_draft_rejects_splitting_hnd_pages(self):
+        runner = _fake_runner(req_to_token_row_width=512)
+        runner.page_size = 256
+        runner.is_draft_worker = True
+        runner.token_to_kv_pool = SimpleNamespace(use_hnd=True)
+        with self.assertRaisesRegex(ValueError, "slot-major"):
+            _construct_backend(runner, xqa=True)
+
     def test_graph_variants_keep_decode_prefix_sums_and_verify_row_map_alive(self):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
         backend.device = "cpu"
