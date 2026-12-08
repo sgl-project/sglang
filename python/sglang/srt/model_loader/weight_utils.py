@@ -154,6 +154,8 @@ def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
 _PREFETCH_BLOCK_SIZE = None
 _PREFETCH_STOP_TIMEOUT_SECONDS = 60.0
 CAPTURE_SAFE_WEIGHT_SENTINEL = 1e-3
+# Arbitrary; bounds the float16 buffer of a dummy FP8 fill to 128 MiB.
+_DUMMY_FP8_CHUNK_NUMEL = 1 << 26
 
 
 def _get_prefetch_block_size() -> int:
@@ -2060,11 +2062,14 @@ def initialize_dummy_weights(
             # storage dtype through `.data`, but their wrapper `uniform_` also
             # updates side tensors such as block scales.
             if torch.finfo(param.dtype).bits < 16:
-                # uniform_ doesn't support < 16-bit datatypes (FP8)
-                dtype = param.data.dtype
-                tmp_param = param.data.to(torch.float16)
-                tmp_param = tmp_param.uniform_(low, high, generator=generator).to(dtype)
-                param.data.copy_(tmp_param)
+                # uniform_ doesn't support < 16-bit datatypes (FP8);
+                # a float16 copy of a whole weight may not fit in free memory.
+                for chunk in param.data.view(-1).split(_DUMMY_FP8_CHUNK_NUMEL):
+                    chunk.copy_(
+                        torch.empty_like(chunk, dtype=torch.float16).uniform_(
+                            low, high, generator=generator
+                        )
+                    )
             else:
                 param.uniform_(low, high, generator=generator)
 
