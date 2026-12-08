@@ -365,10 +365,12 @@ class TestSharedFeatureTransport(CustomTestCase):
             unlink(name, dir_fd=dir_fd)
 
         with (
+            # Outside the cache prefix: another process's first share would sweep
+            # the unheld leftover before this test reaches it.
             patch.object(
                 shared_feature,
                 "make_shm_name",
-                lambda kind: f"sgl_shm_{kind}_{os.getpid()}_{draw}",
+                lambda kind: f"sgl_shm_test_{kind}_{os.getpid()}_{draw}",
             ),
             patch.object(shared_feature.resource_tracker, "register"),
         ):
