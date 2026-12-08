@@ -92,20 +92,6 @@ class TestPlatformRequestValidation(CustomTestCase):
     def test_default_admits_request(self):
         self.platform.validate_request.side_effect = SRTPlatform().validate_request
         self.handle()
-        self.scheduler._reject_bad_request.assert_not_called()
-        self.scheduler._add_request_to_queue.assert_called_once_with(self.req)
-
-    def test_platform_message_rejects_request(self):
-        self.platform.validate_request.return_value = "sampling is unsupported"
-        self.handle()
-        self.platform.validate_request.assert_called_once_with(self.req, self.scheduler)
-        self.scheduler._reject_bad_request.assert_called_once_with(
-            self.req, "sampling is unsupported"
-        )
-        self.assert_not_admitted()
-
-    def test_none_admits_request(self):
-        self.handle()
         self.platform.validate_request.assert_called_once_with(self.req, self.scheduler)
         self.scheduler._reject_bad_request.assert_not_called()
         self.scheduler._add_request_to_queue.assert_called_once_with(self.req)
@@ -117,6 +103,7 @@ class TestPlatformRequestValidation(CustomTestCase):
         self.platform.validate_request.return_value = "sampling is unsupported"
         with patch.object(scheduler_module, "prepare_abort") as prepare_abort:
             self.handle()
+        self.platform.validate_request.assert_called_once_with(self.req, self.scheduler)
         prepare_abort.assert_called_once_with(
             self.req, "sampling is unsupported", status_code=HTTPStatus.BAD_REQUEST
         )
