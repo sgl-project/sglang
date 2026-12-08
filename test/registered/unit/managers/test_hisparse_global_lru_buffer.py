@@ -1,4 +1,4 @@
-"""GPU unit tests for HiSparseGlobalLRUBuffer (MFlashKV §6.1-§6.2 Global Exact-LRU)."""
+"""GPU unit tests for HiSparseGlobalLRUBuffer."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
         layers: int = 2,
         num_pool_slots: int = 128,
         top_k: int = 64,
+        guard_epochs: int = 1,
         unified_cross_layer: bool = False,
     ):
         pool = DSATokenToKVPool(
@@ -72,11 +73,11 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
             pool_slots=pool_slots,
             max_host_slots=host_size,
             device="cuda",
-            guard_epochs=1,
+            guard_epochs=guard_epochs,
             unified_cross_layer_pool=unified_buf,
         )
 
-        # Layer-interleaved pinned host storage with +16B stride padding to test runtime stride.
+        # +16B stride padding verifies runtime host stride handling.
         host_storage = torch.zeros(
             (host_size, layers, row_bytes + 16), dtype=torch.uint8, pin_memory=True
         )
@@ -91,14 +92,12 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
         return pool, reqs, cache, host, unified_buf, row_bytes
 
     def test_shared_prefix_dedup_and_kv_preservation_bf16_and_fp8(self):
-        """Two requests sharing a demoted prefix trigger 1x host copies and share 1 HBM slot."""
         for dtype in (torch.bfloat16, torch.float8_e4m3fn):
             with self.subTest(dtype=dtype):
                 pool, reqs, cache, host, _, row_bytes = self._build(dtype=dtype)
                 req_ids = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
                 seq_lens = torch.full((2,), 256, dtype=torch.int32, device="cuda")
 
-                # Populate 256 canonical host tokens shared by both requests 1 and 2.
                 host_tokens = torch.arange(128, 384, dtype=torch.int64, device="cuda")
                 gen = torch.Generator(device="cuda").manual_seed(17)
                 expected = []
@@ -117,7 +116,6 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
                     reqs.req_to_token[rid, :256] = -1
                     cache.host_locs[rid, :256] = host_tokens
 
-                # Both requests select the exact same 64 shared-prefix tokens!
                 sel = (
                     torch.arange(64, dtype=torch.int32, device="cuda")
                     .unsqueeze(0)
@@ -129,7 +127,6 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
                         req_ids, seq_lens, sel, pool.start_layer + lid
                     )
                     torch.cuda.synchronize()
-                    # Deduplication: only 64 misses (NOT 128!), and both reqs share identical slots!
                     self.assertEqual(int(cache.miss_count.item()), 64)
                     self.assertTrue(torch.equal(locs[0], locs[1]))
                     actual = (
@@ -138,7 +135,6 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
                     torch.testing.assert_close(actual[0], expected[lid][:64])
                     torch.testing.assert_close(actual[1], expected[lid][:64])
 
-                    # Re-selecting same tokens -> 0 misses (100% hit rate)!
                     locs2 = cache.swap_in_selected_pages(
                         req_ids, seq_lens, sel, pool.start_layer + lid
                     )
@@ -163,7 +159,6 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
             host.data_refs[lid][host_tokens.cpu()] = vals.cpu()
             expected.append(vals)
 
-        # Keep [0..63] and [192..255] resident on GPU; demote [64..191] to host.
         for rid in (1, 2):
             reqs.req_to_token[rid, :256] = dev_tokens
             reqs.req_to_token[rid, 64:192] = -1
@@ -188,7 +183,6 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
                 req_ids, seq_lens, sel, pool.start_layer + lid
             )
             torch.cuda.synchronize()
-            # Only the 32 unique demoted tokens should miss across both requests!
             self.assertEqual(int(cache.miss_count.item()), 32)
             torch.testing.assert_close(
                 locs[resident_mask], dev_tokens[sel.long()][resident_mask]
@@ -196,8 +190,147 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
             actual = pool.kv_buffer[lid].view(torch.uint8)[locs.long()].squeeze(-2)
             torch.testing.assert_close(actual, expected[lid][sel.long()])
 
+    def test_unified_mode_copies_resident_tokens_into_unified_address_space(self):
+        pool, reqs, cache, host, unified_buf, row_bytes = self._build(
+            num_pool_slots=32, top_k=8, unified_cross_layer=True
+        )
+        assert unified_buf is not None
+        req_ids = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
+        seq_lens = torch.full((2,), 16, dtype=torch.int32, device="cuda")
+        cache.prepare_forward(
+            SimpleNamespace(forward_mode=ForwardMode.DECODE, batch_size=1)
+        )
+
+        dev_rows = torch.tensor([100, 101, 102, 103], dtype=torch.int32, device="cuda")
+        gen = torch.Generator(device="cuda").manual_seed(77)
+        res_vals = torch.randint(
+            256, (4, row_bytes), dtype=torch.uint8, device="cuda", generator=gen
+        )
+        host_vals = torch.randint(
+            256, (4, row_bytes), dtype=torch.uint8, device="cuda", generator=gen
+        )
+        pool.kv_buffer[0].view(torch.uint8)[dev_rows.long()] = res_vals.unsqueeze(1)
+        host.data_refs[0][10:14] = host_vals.cpu()
+
+        reqs.req_to_token[1, :4] = dev_rows
+        reqs.req_to_token[1, 4:8] = -1
+        cache.host_locs[1, 4:8] = torch.arange(10, 14, dtype=torch.int64, device="cuda")
+
+        sel = torch.arange(8, dtype=torch.int32, device="cuda").unsqueeze(0)
+        locs = cache.swap_in_selected_pages(
+            req_ids[:1], seq_lens[:1], sel, pool.start_layer
+        )
+        torch.cuda.synchronize()
+        # Every returned row must index unified_buf [0..31], never dev_rows [100..103].
+        self.assertTrue(((locs >= 0) & (locs < 32)).all())
+        torch.testing.assert_close(unified_buf[locs[0, :4].long()], res_vals)
+        torch.testing.assert_close(unified_buf[locs[0, 4:8].long()], host_vals)
+
+    def test_hot_run_never_evicted_during_ring_wraparound(self):
+        pool, reqs, cache, host, _, row_bytes = self._build(
+            num_pool_slots=64, top_k=32, guard_epochs=2
+        )
+        req_ids = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
+        seq_lens = torch.full((2,), 512, dtype=torch.int32, device="cuda")
+
+        gen = torch.Generator(device="cuda").manual_seed(55)
+        vals = torch.randint(
+            256, (512, row_bytes), dtype=torch.uint8, device="cuda", generator=gen
+        )
+        host.data_refs[0][:512] = vals.cpu()
+        for rid in (1, 2):
+            reqs.req_to_token[rid, :512] = -1
+            cache.host_locs[rid, :512] = torch.arange(
+                512, dtype=torch.int64, device="cuda"
+            )
+
+        hot = torch.arange(32, dtype=torch.int32, device="cuda")
+        for step in range(40):
+            base = 32 + step * 2
+            cold_sel = torch.cat(
+                [
+                    hot[:30],
+                    torch.tensor([base, base + 1], dtype=torch.int32, device="cuda"),
+                ]
+            )
+            sel = torch.stack([hot, cold_sel], dim=0)
+            locs = cache.swap_in_selected_pages(
+                req_ids, seq_lens, sel, pool.start_layer
+            )
+            torch.cuda.synchronize()
+            self.assertTrue((locs >= 0).all(), f"dropped token at step {step}")
+            torch.testing.assert_close(
+                pool.kv_buffer[0].view(torch.uint8)[locs[0].long()].squeeze(-2),
+                vals[:32],
+            )
+            torch.testing.assert_close(
+                pool.kv_buffer[0].view(torch.uint8)[locs[1, 30:].long()].squeeze(-2),
+                vals[base : base + 2],
+            )
+
+    def test_bucket_overflow_with_nine_keys_in_same_bucket(self):
+        pool, reqs, cache, host, _, row_bytes = self._build(
+            num_pool_slots=16, top_k=1, guard_epochs=1
+        )
+        req_ids = torch.tensor([1], dtype=torch.int64, device="cuda")
+        seq_lens = torch.tensor([16], dtype=torch.int32, device="cuda")
+        cache.prepare_forward(
+            SimpleNamespace(forward_mode=ForwardMode.DECODE, batch_size=1)
+        )
+
+        # Find 9 distinct host slot IDs that hash to bucket 0.
+        mask = cache.bucket_mask
+        same_bucket = []
+        h = 0
+        while len(same_bucket) < 9:
+            b = (((h * 11400714819323198485) & ((1 << 64) - 1)) >> 32) & mask
+            if b == 0:
+                same_bucket.append(h)
+            h += 1
+
+        gen = torch.Generator(device="cuda").manual_seed(61)
+        vals = torch.randint(
+            256, (9, row_bytes), dtype=torch.uint8, device="cuda", generator=gen
+        )
+        for i, hloc in enumerate(same_bucket):
+            host.data_refs[0][hloc] = vals[i].cpu()
+            reqs.req_to_token[1, i] = -1
+            cache.host_locs[1, i] = hloc
+
+        # Insert all 9 keys sequentially into the 8-way bucket: 9th must succeed (no -1).
+        for i in range(9):
+            sel = torch.tensor([[i]], dtype=torch.int32, device="cuda")
+            locs = cache.swap_in_selected_pages(
+                req_ids, seq_lens, sel, pool.start_layer
+            )
+            torch.cuda.synchronize()
+            self.assertGreaterEqual(int(locs[0, 0].item()), 0)
+            torch.testing.assert_close(
+                pool.kv_buffer[0].view(torch.uint8)[locs[0, 0].long()].squeeze(0),
+                vals[i],
+            )
+
+    def test_shape_validation_rejects_3d_or_mismatched_k(self):
+        pool, _, cache, _, _, _ = self._build(num_pool_slots=128, top_k=64)
+        req_ids = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
+        seq_lens = torch.full((2,), 128, dtype=torch.int32, device="cuda")
+
+        with self.assertRaises(ValueError):
+            cache.swap_in_selected_pages(
+                req_ids,
+                seq_lens,
+                torch.zeros((2, 2, 64), dtype=torch.int32, device="cuda"),
+                pool.start_layer,
+            )
+        with self.assertRaises(ValueError):
+            cache.swap_in_selected_pages(
+                req_ids,
+                seq_lens,
+                torch.zeros((2, 32), dtype=torch.int32, device="cuda"),
+                pool.start_layer,
+            )
+
     def test_eviction_wraparound_and_exact_kv_integrity(self):
-        """Force global pool ring to wrap around 4x and verify exact O(1) eviction."""
         pool, reqs, cache, host, _, row_bytes = self._build(
             num_pool_slots=128, top_k=64
         )
@@ -214,7 +347,6 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
             reqs.req_to_token[rid, :512] = -1
             cache.host_locs[rid, :512] = host_tokens
 
-        # 8 disjoint waves of 64 tokens = 512 tokens through a 128-slot pool (4 full wrap-arounds).
         for wave in range(8):
             start = wave * 64
             sel = (
@@ -231,7 +363,6 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
             actual = pool.kv_buffer[0].view(torch.uint8)[locs.long()].squeeze(-2)
             torch.testing.assert_close(actual[0], vals[start : start + 64])
 
-        # Re-accessing wave 0 (which was evicted) must re-fetch cleanly without stale hash entries!
         sel0 = (
             torch.arange(0, 64, dtype=torch.int32, device="cuda")
             .unsqueeze(0)
@@ -278,16 +409,13 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
         torch.cuda.synchronize()
         self.assertEqual(int(cache.miss_count.item()), 128)
 
-        # Recycle h1 with brand-new bytes + O(1) generation bump; h2 remains warm!
         v1_new = v1 ^ 255
         host.data_refs[0][h1.cpu()] = v1_new.cpu()
         cache.invalidate_host_slots(h1)
 
         locs = cache.swap_in_selected_pages(req_ids, seq_lens, sel, pool.start_layer)
         torch.cuda.synchronize()
-        self.assertEqual(
-            int(cache.miss_count.item()), 64
-        )  # ONLY h1 missed; h2 stayed hit!
+        self.assertEqual(int(cache.miss_count.item()), 64)
         torch.testing.assert_close(
             pool.kv_buffer[0].view(torch.uint8)[locs[0].long()].squeeze(-2), v1_new
         )
@@ -295,10 +423,13 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
             pool.kv_buffer[0].view(torch.uint8)[locs[1].long()].squeeze(-2), v2
         )
 
-    def test_unified_cross_layer_pool_elasticity(self):
-        """Hot Layer 0 (128 tokens) borrows unused slots from cold Layer 1 (32 tokens) in a 192-slot pool."""
+    def test_unified_cross_layer_pool_elasticity_and_step_epoch(self):
         pool, reqs, cache, host, unified_buf, row_bytes = self._build(
-            num_pool_slots=192, top_k=64, unified_cross_layer=True
+            layers=4,
+            num_pool_slots=192,
+            top_k=64,
+            guard_epochs=2,
+            unified_cross_layer=True,
         )
         assert unified_buf is not None
         req_ids = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
@@ -319,19 +450,15 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
         reqs.req_to_token[2, :160] = -1
         cache.host_locs[1, :128] = h_r1
         cache.host_locs[2, :128] = h_r2
-        # Positions [128..159] are shared by both reqs (32 unique host slots) for cold Layer 1.
         cache.host_locs[1, 128:160] = h_r1[:32]
         cache.host_locs[2, 128:160] = h_r1[:32]
 
-        # Hot Layer 0 needs 128 distinct slots (> 96 rigid per-layer share!):
-        # req 1 selects [0..63] (host 0..63), req 2 selects [0..63] (host 128..191).
         sel_l0 = (
             torch.arange(64, dtype=torch.int32, device="cuda")
             .unsqueeze(0)
             .expand(2, -1)
             .contiguous()
         )
-        # Cold Layer 1 only needs 32 distinct tokens (logical 128..159 repeated twice).
         sel_l1 = (
             torch.arange(128, 160, dtype=torch.int32, device="cuda")
             .repeat(2)
@@ -340,14 +467,13 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
             .contiguous()
         )
 
-        locs0 = cache.swap_in_selected_pages(
-            req_ids, seq_lens, sel_l0, pool.start_layer
-        )
-        locs1 = cache.swap_in_selected_pages(
-            req_ids, seq_lens, sel_l1, pool.start_layer + 1
-        )
+        ep_before = int(cache.cur_epoch[0].item())
+        cache.swap_in_selected_pages(req_ids, seq_lens, sel_l0, pool.start_layer)
+        cache.swap_in_selected_pages(req_ids, seq_lens, sel_l1, pool.start_layer + 1)
         torch.cuda.synchronize()
-        # Verify both layers fit simultaneously (128 + 32 = 160 <= 192 slots) with 0 misses on repeat!
+        # Shared epoch increments once per decode step (on local_layer == 0), not per layer.
+        self.assertEqual(int(cache.cur_epoch[0].item()), ep_before + 1)
+
         locs0_r = cache.swap_in_selected_pages(
             req_ids, seq_lens, sel_l0, pool.start_layer
         ).clone()
@@ -363,7 +489,6 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
         torch.testing.assert_close(unified_buf[locs1_r[0, :32].long()], v_l1[:32])
 
     def test_cuda_graph_capture_and_replay_with_varying_selections(self):
-        """Capture swap_in_selected_pages inside a CUDA Graph and replay with changing misses."""
         pool, reqs, cache, host, _, row_bytes = self._build(
             num_pool_slots=256, top_k=64
         )
@@ -386,7 +511,6 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
             .contiguous()
         )
         stream = torch.cuda.Stream()
-        # Warmup JIT outside capture
         with torch.cuda.stream(stream):
             out_locs = cache.swap_in_selected_pages(
                 req_ids, seq_lens, sel_buf, pool.start_layer
@@ -400,7 +524,6 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
             )
         torch.cuda.synchronize()
 
-        # Replay with 3 different selections (hit, new miss wave, mixed) — zero CPU sync inside graph!
         for start, expected_misses in [(0, 0), (64, 64), (128, 64), (64, 0)]:
             sel_buf.copy_(
                 torch.arange(start, start + 64, dtype=torch.int32, device="cuda")
