@@ -66,12 +66,13 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4_moe import Glm4MoeMLP
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_stream
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
+_is_xpu = is_xpu()
 _use_aiter = use_aiter()
 
 if _is_npu:
@@ -238,7 +239,8 @@ class MiniCPM5Moe(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             quant_config=quant_config,
-            routed_scaling_factor=self.routed_scaling_factor,
+            # On XPU _combine applies this factor after the expert reduction.
+            routed_scaling_factor=1.0 if _is_xpu else self.routed_scaling_factor,
             routing_method_type=RoutingMethodType.DeepSeekV3,
             prefix=add_prefix("experts", prefix),
         )
