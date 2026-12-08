@@ -782,6 +782,10 @@ def publishes_recurrent_checkpoints(kv_events_config: Optional[str]) -> bool:
     return KVEventsConfig.from_cli(kv_events_config).publish_recurrent_checkpoints
 
 
+# KVEventsConfig fields consumed by the cache event recorder, not by publishers.
+RECORDER_ONLY_KV_EVENT_OPTIONS = ("format", "publish_recurrent_checkpoints")
+
+
 class EventPublisherFactory:
     _registry: dict[str, Callable[..., EventPublisher]] = {
         "null": NullEventPublisher,
@@ -801,8 +805,11 @@ class EventPublisherFactory:
             return NullEventPublisher()
         config = KVEventsConfig.from_cli(config)
         config_dict = config.model_dump()
-        # The cache event recorder uses the format. The publisher does not accept it.
-        config_dict.pop("format")
+        # The cache event recorder reads these options; publishers do not accept
+        # them. List every new recorder-only field here, or it reaches the
+        # publisher constructor as an unexpected keyword argument.
+        for option in RECORDER_ONLY_KV_EVENT_OPTIONS:
+            config_dict.pop(option)
 
         kind = config_dict.pop("publisher", "null")
         try:
