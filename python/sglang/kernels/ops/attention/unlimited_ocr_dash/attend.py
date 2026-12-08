@@ -569,6 +569,9 @@ def _dash_sparse_attn_prefill_ref(
     local_blocks: int,
     sparse_block_size: int,
     tile: int = 1024,
+    *,
+    cu_seqlens_q_host: list[int] | None = None,
+    prefix_lens_host: list[int] | None = None,
 ) -> None:
     """Block-driven DASH prefill for Ascend.
 
@@ -588,14 +591,19 @@ def _dash_sparse_attn_prefill_ref(
     assert Hq == H, f"NPU DASH prefill needs MHA, got {Hq} q heads / {H} kv heads"
     bs = sparse_block_size
     n_loc = local_blocks + 1
-    W = topk_idx.shape[-1]
     dev = q.device
     has_bias = blk_bias is not None
     dt = q.dtype
     off_bs = torch.arange(bs, device=dev)
     off_loc = torch.arange(n_loc, device=dev)
-    cu_cpu = cu_seqlens_q.tolist()
-    prefix_cpu = prefix_lens.tolist()
+    # Both are batch host lists when the backend can supply them; tolist() here
+    # would sync the device once per layer.
+    cu_cpu = (
+        cu_seqlens_q_host if cu_seqlens_q_host is not None else cu_seqlens_q.tolist()
+    )
+    prefix_cpu = (
+        prefix_lens_host if prefix_lens_host is not None else prefix_lens.tolist()
+    )
     idx_all = topk_idx[0]
     bias_all = blk_bias[0] if has_bias else None
 
@@ -681,6 +689,8 @@ def dash_sparse_attn(
     output: torch.Tensor,
     local_blocks: int = 0,
     sparse_block_size: int = SPARSE_BLOCK_SIZE,
+    cu_seqlens_q_host: list[int] | None = None,
+    prefix_lens_host: list[int] | None = None,
 ) -> None:
     """Bias-aware block-sparse prefill attention. block_size_q == 1."""
     if PlatformInfo.detect().device_type == "npu":
@@ -700,6 +710,8 @@ def dash_sparse_attn(
             output,
             local_blocks,
             sparse_block_size,
+            cu_seqlens_q_host=cu_seqlens_q_host,
+            prefix_lens_host=prefix_lens_host,
         )
     _, num_heads, head_dim = q.shape
     batch = cu_seqlens_q.shape[0] - 1
@@ -881,12 +893,14 @@ def _dash_sparse_attn_decode_ref(
     decode_query_len: int,
     local_blocks: int,
     sparse_block_size: int,
+    real_topk: int | None = None,
 ) -> None:
-    """Torch DASH decode; Ascend cannot launch the fused kernel.
+    """Torch DASH decode with one gather and one batched matmul.
 
-    The router expands one index row across KV heads, so a single page gather
-    and one batched matmul cover every head. q/k/v stay in the model dtype (the
-    cube unit accumulates in fp32); only the logits are computed in fp32.
+    Remote slots and the local tail are pages of the same table, so they are
+    gathered and multiplied as one block list; only the mask and the bias tell
+    them apart. ``real_topk`` trims the router's widened output (16 slots for a
+    budget of 12) to the slots that can be valid.
     """
     B, Hq, D = q.shape
     if decode_query_len != 1 or topk_idx.stride(0) != 0:
@@ -907,15 +921,18 @@ def _dash_sparse_attn_decode_ref(
         )
 
     dev = q.device
-    R, H, W = B, num_kv_heads, topk_idx.shape[-1]
+    R, H = B, num_kv_heads
     bs = sparse_block_size
     gqa = Hq // H
     n_loc = local_blocks + 1
-    n, nl = W * bs, n_loc * bs
+    W = topk_idx.shape[-1]
+    if real_topk is not None:
+        W = min(W, int(real_topk))
+    n_blocks = W + n_loc
+    n = n_blocks * bs
     off_bs = torch.arange(bs, device=dev)
 
-    idx = topk_idx[0]
-    valid = idx >= 0
+    idx = topk_idx[0][:, :W]
     # A captured decode graph replays over a padded batch whose spare rows are
     # never written by the update kernel. On Ascend an out-of-range index is not
     # an inert gather but a wild GM address (aivec error 0x800000), so bound both
@@ -924,44 +941,44 @@ def _dash_sparse_attn_decode_ref(
     seq_len = seq_lens[:R].to(torch.long)
     q_pos = seq_len - 1
     local_start = (q_pos - local_blocks * bs + 1).clamp(min=0)
-
-    pages = torch.gather(block_table[:R], 1, safe).clamp(
-        min=0, max=k_cache.shape[0] - 1
-    )
-    pos = safe[:, :, None] * bs + off_bs[None, None, :]
-    keep = (
-        valid[:, :, None]
-        & (pos < seq_len[:, None, None])
-        & (pos < local_start[:, None, None])
-    )
-
-    q3 = q.reshape(R * H, gqa, D)
-    k_r = (
-        k_cache.index_select(0, pages.reshape(-1))
-        .reshape(R, W, bs, H, D)
-        .permute(0, 3, 1, 2, 4)
-        .reshape(R, H, n, D)
-    )
-    v_r = (
-        v_cache.index_select(0, pages.reshape(-1))
-        .reshape(R, W, bs, H, D)
-        .permute(0, 3, 1, 2, 4)
-        .reshape(R, H, n, D)
-    )
-    logits = torch.bmm(q3, k_r.reshape(R * H, n, D).transpose(1, 2)).view(R, H, gqa, n)
-    logits = logits.to(torch.float32) * sm_scale
-    if blk_bias is not None:
-        logits = logits + blk_bias[0].to(torch.float32)[
-            :, None, None, :
-        ].repeat_interleave(bs, dim=-1)
-    logits = logits.masked_fill(~keep.reshape(R, 1, 1, n), float("-inf"))
-
     q_blk = q_pos // bs
+
+    pages_r = torch.gather(block_table[:R], 1, safe)
     lbs = q_blk[:, None] - torch.arange(n_loc, device=dev)[None, :]
     loc_ok = lbs >= 0
     safe_l = lbs.clamp(min=0)
-    pages_l = torch.gather(block_table[:R], 1, safe_l).clamp(
-        min=0, max=k_cache.shape[0] - 1
+    pages_l = torch.gather(block_table[:R], 1, safe_l)
+    pages = torch.cat([pages_r, pages_l], dim=1).clamp(min=0, max=k_cache.shape[0] - 1)
+
+    k_all = (
+        k_cache.index_select(0, pages.reshape(-1))
+        .reshape(R, n_blocks, bs, H, D)
+        .permute(0, 3, 1, 2, 4)
+        .reshape(R, H, n, D)
+    )
+    v_all = (
+        v_cache.index_select(0, pages.reshape(-1))
+        .reshape(R, n_blocks, bs, H, D)
+        .permute(0, 3, 1, 2, 4)
+        .reshape(R, H, n, D)
+    )
+    q3 = q.reshape(R * H, gqa, D)
+    logits = torch.bmm(q3, k_all.reshape(R * H, n, D).transpose(1, 2)).view(
+        R, H, gqa, n
+    )
+    logits = logits.to(torch.float32) * sm_scale
+    if blk_bias is not None:
+        # One bias per block, broadcast over its 32 tokens; local slots carry 0.
+        lb = torch.zeros((R, n_blocks), dtype=torch.float32, device=dev)
+        lb[:, :W] = blk_bias[0][:, :W].to(torch.float32)
+        logits = logits.view(R, H, gqa, n_blocks, bs) + lb[:, None, None, :, None]
+        logits = logits.view(R, H, gqa, n)
+
+    pos_r = safe[:, :, None] * bs + off_bs[None, None, :]
+    keep_r = (
+        (idx[:, :, None] >= 0)
+        & (pos_r < seq_len[:, None, None])
+        & (pos_r < local_start[:, None, None])
     )
     pos_l = safe_l[:, :, None] * bs + off_bs[None, None, :]
     keep_l = (
@@ -970,35 +987,18 @@ def _dash_sparse_attn_decode_ref(
         & (pos_l <= q_pos[:, None, None])
         & (pos_l < seq_len[:, None, None])
     )
-    k_l = (
-        k_cache.index_select(0, pages_l.reshape(-1))
-        .reshape(R, n_loc, bs, H, D)
-        .permute(0, 3, 1, 2, 4)
-        .reshape(R, H, nl, D)
-    )
-    v_l = (
-        v_cache.index_select(0, pages_l.reshape(-1))
-        .reshape(R, n_loc, bs, H, D)
-        .permute(0, 3, 1, 2, 4)
-        .reshape(R, H, nl, D)
-    )
-    logits_l = torch.bmm(q3, k_l.reshape(R * H, nl, D).transpose(1, 2)).view(
-        R, H, gqa, nl
-    )
-    logits_l = logits_l.to(torch.float32) * sm_scale
-    logits_l = logits_l.masked_fill(~keep_l.reshape(R, 1, 1, nl), float("-inf"))
+    keep = torch.cat([keep_r, keep_l], dim=1).reshape(R, 1, 1, n)
+    logits = logits.masked_fill(~keep, float("-inf"))
 
-    lg = torch.cat([logits, logits_l], dim=-1)
-    vals = torch.cat([v_r, v_l], dim=2)
     # Padded batch rows have no valid key at all; an all -inf row makes softmax
     # emit NaN, which faults the Ascend vector core instead of staying inert.
-    empty = ~(keep.reshape(R, -1).any(dim=1) | keep_l.reshape(R, -1).any(dim=1))
-    if lg.shape[0] == empty.shape[0]:
-        lg = lg.masked_fill(empty[:, None, None, None], 0.0)
-    probs = torch.softmax(lg, dim=-1)
+    empty = ~keep.reshape(R, -1).any(dim=1)
+    if logits.shape[0] == empty.shape[0]:
+        logits = logits.masked_fill(empty[:, None, None, None], 0.0)
+    probs = torch.softmax(logits, dim=-1)
     out = torch.bmm(
-        probs.view(R * H, gqa, n + nl).to(vals.dtype),
-        vals.reshape(R * H, n + nl, D),
+        probs.view(R * H, gqa, n).to(v_all.dtype),
+        v_all.reshape(R * H, n, D),
     )
     output.copy_(out.view(B, Hq, D).to(output.dtype))
 
@@ -1104,6 +1104,7 @@ def dash_sparse_attn_decode(
     sparse_block_size: int = SPARSE_BLOCK_SIZE,
     chunk_width: int | None = None,
     cg_rows: int | None = None,
+    real_topk: int | None = None,
 ) -> None:
     """Bias-aware block-sparse decode with split-K merging.
 
@@ -1113,6 +1114,27 @@ def dash_sparse_attn_decode(
     total_q, num_heads, head_dim = q.shape
     assert total_q == seq_lens.shape[0] * decode_query_len
     if PlatformInfo.detect().device_type == "npu":
+        from sglang.kernels.ops.attention.unlimited_ocr_dash.npu_decode import (
+            dash_sparse_attn_decode_npu,
+        )
+
+        if dash_sparse_attn_decode_npu(
+            q,
+            k_cache,
+            v_cache,
+            topk_idx,
+            blk_bias,
+            block_table,
+            seq_lens,
+            num_kv_heads,
+            sm_scale,
+            output,
+            decode_query_len,
+            local_blocks,
+            sparse_block_size,
+            real_topk=real_topk,
+        ):
+            return
         return _dash_sparse_attn_decode_ref(
             q,
             k_cache,
@@ -1127,6 +1149,7 @@ def dash_sparse_attn_decode(
             decode_query_len,
             local_blocks,
             sparse_block_size,
+            real_topk=real_topk,
         )
     use_pdl = current_arch().supports_pdl
     bias_t, b_strides = _bias_operand(blk_bias, topk_idx)
