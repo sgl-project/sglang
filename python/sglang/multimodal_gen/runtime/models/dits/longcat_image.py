@@ -440,6 +440,7 @@ class _LongCatJointAttention(nn.Module):
 
         self.attn = USPAttention(
             num_heads=self.num_local_heads,
+            global_num_heads=num_attention_heads,
             head_size=attention_head_dim,
             causal=False,
         )
@@ -517,7 +518,7 @@ class _LongCatJointAttention(nn.Module):
 class _LongCatSingleAttention(nn.Module):
     """Single-stream attention for _SingleTransformerBlock.
 
-    txt and img are already concatenated by the block before calling here.
+    The single-stream stack keeps text tokens before the image tokens.
     No output projection — the block handles proj_out itself.
 
     TP: Q/K/V use ColumnParallelLinear with gather_output=False (head-sharded).
@@ -559,6 +560,7 @@ class _LongCatSingleAttention(nn.Module):
 
         self.attn = USPAttention(
             num_heads=self.num_local_heads,
+            global_num_heads=num_attention_heads,
             head_size=attention_head_dim,
             causal=False,
         )
@@ -644,7 +646,7 @@ class _SingleTransformerBlock(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        encoder_hidden_states: torch.Tensor,
+        text_seq_len: int,
         temb: torch.Tensor,
         image_rotary_emb=None,
         cos_sin_cache=None,
@@ -652,9 +654,6 @@ class _SingleTransformerBlock(nn.Module):
         modulation_cache=None,
         **kwargs,
     ):
-        text_seq_len = encoder_hidden_states.shape[1]
-        hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
-
         residual = hidden_states
         norm_hidden_states, gate = self.norm(
             hidden_states, emb=temb, modulation_cache=modulation_cache
@@ -688,11 +687,7 @@ class _SingleTransformerBlock(nn.Module):
         if hidden_states.dtype == torch.float16:
             hidden_states = hidden_states.clip(-65504, 65504)
 
-        encoder_hidden_states, hidden_states = (
-            hidden_states[:, :text_seq_len],
-            hidden_states[:, text_seq_len:],
-        )
-        return encoder_hidden_states, hidden_states
+        return hidden_states
 
 
 class _TransformerBlock(nn.Module):
@@ -860,14 +855,14 @@ class LongCatImageTransformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         super().__init__(config=config, hf_config=hf_config or {})
         arch = config.arch_config
 
-        patch_size = getattr(arch, "patch_size", 1)
-        in_channels = getattr(arch, "in_channels", 64)
-        num_layers = getattr(arch, "num_layers", 19)
-        num_single_layers = getattr(arch, "num_single_layers", 38)
-        attention_head_dim = getattr(arch, "attention_head_dim", 128)
-        num_attention_heads = getattr(arch, "num_attention_heads", 24)
-        joint_attention_dim = getattr(arch, "joint_attention_dim", 3584)
-        axes_dims_rope = getattr(arch, "axes_dims_rope", [16, 56, 56])
+        patch_size = arch.patch_size
+        in_channels = arch.in_channels
+        num_layers = arch.num_layers
+        num_single_layers = arch.num_single_layers
+        attention_head_dim = arch.attention_head_dim
+        num_attention_heads = arch.num_attention_heads
+        joint_attention_dim = arch.joint_attention_dim
+        axes_dims_rope = arch.axes_dims_rope
 
         self.config = config
         self.out_channels = in_channels
@@ -1044,16 +1039,20 @@ class LongCatImageTransformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 modulation_cache=modulation_cache,
             )
 
-        for block in self.single_transformer_blocks:
-            encoder_hidden_states, hidden_states = block(
-                hidden_states=hidden_states,
-                encoder_hidden_states=encoder_hidden_states,
-                temb=temb,
-                image_rotary_emb=image_rotary_emb,
-                cos_sin_cache=cos_sin_cache,
-                positions=positions,
-                modulation_cache=modulation_cache,
-            )
+        if self.single_transformer_blocks:
+            text_seq_len = encoder_hidden_states.shape[1]
+            joint_states = torch.cat((encoder_hidden_states, hidden_states), dim=1)
+            for block in self.single_transformer_blocks:
+                joint_states = block(
+                    hidden_states=joint_states,
+                    text_seq_len=text_seq_len,
+                    temb=temb,
+                    image_rotary_emb=image_rotary_emb,
+                    cos_sin_cache=cos_sin_cache,
+                    positions=positions,
+                    modulation_cache=modulation_cache,
+                )
+            hidden_states = joint_states[:, text_seq_len:]
 
         hidden_states = self.norm_out(hidden_states, temb)
         output, _ = self.proj_out(hidden_states)
