@@ -466,6 +466,7 @@ def _gluon_up_ok(a, w13, bm):
         _HAS_GLUON
         and bm == 128
         and a.is_cuda
+        and torch.version.hip is None
         and torch.cuda.get_device_capability(a.device)[0] == 9
         # A block resident: K // 64 tiles of 16 KB next to a 128 KB weight ring.
         and k % _GL_BK == 0
@@ -553,6 +554,12 @@ def _init_sms(dev):
         _NUM_SMS = torch.cuda.get_device_properties(dev).multi_processor_count
 
 
+_UNSUPPORTED_ARCH_MSG = (
+    "magi2_moe_bf16_ranked runs on sm90 with Gluon or on sm100; "
+    "check magi2_moe_ranked_supported first"
+)
+
+
 def magi2_moe_ranked_supported(
     device: torch.device, head_dim: int, intermediate_size: int
 ) -> bool:
@@ -561,6 +568,7 @@ def magi2_moe_ranked_supported(
     if (
         device.type != "cuda"
         or torch.version.cuda is None
+        or torch.version.hip is not None
         or head_dim % 64
         or head_dim > 256
         or (2 * intermediate_size) % 256
@@ -598,12 +606,16 @@ def _grouped_experts(
             f"inter ({inter}) % {dn_bk} and head_dim % {min(dn_bn, d)} to be 0"
         )
     dev = a.device
+    major = (
+        torch.cuda.get_device_capability(dev)[0] if torch.version.hip is None else None
+    )
+    if major not in (9, 10) or (major == 9 and not _gluon_up_ok(a, w13, bm)):
+        raise ValueError(_UNSUPPORTED_ARCH_MSG)
     h = torch.empty((m_max, inter), dtype=torch.bfloat16, device=dev)
-    major = torch.cuda.get_device_capability(dev)[0]
-    if major == 9 and _gluon_up_ok(a, w13, bm):
+    if major == 9:
         _gluon_up(a, w13.contiguous(), blk_e, npp, h, alpha, limit, bm)
         down, down_cfg = _down_bf16_kernel, dn_cfg
-    elif major == 10:
+    else:
         # Tuned on B200 at the preview's shapes (4 warps; 4 and 3 stages).
         _up_swiglu_bf16_ws_kernel[(_NUM_SMS,)](
             a,
@@ -626,11 +638,6 @@ def _grouped_experts(
             num_stages=4,
         )
         down, down_cfg = _down_bf16_ws_kernel, (4, 3)
-    else:
-        raise ValueError(
-            "magi2_moe_bf16_ranked runs on sm90 with Gluon or on sm100; "
-            "check magi2_moe_ranked_supported first"
-        )
     y = torch.empty((m_max, d), dtype=torch.bfloat16, device=dev)
     down[(_NUM_SMS,)](
         h,
@@ -678,6 +685,8 @@ def magi2_moe_bf16_ranked(
     int32, ``counts`` [E] int32, ``w13`` [E, 2I, D] with gate and up rows
     interleaved, ``w2`` [E, D, I]. Padding rows of the GEMM operands stay
     uninitialized; nothing reads their results."""
+    if torch.version.hip is not None:
+        raise ValueError(_UNSUPPORTED_ARCH_MSG)
     a, blk_e, npp, pos = _ranked_permute(tokens, topk_ids, ranks, counts, bm)
     return _grouped_experts(
         a,

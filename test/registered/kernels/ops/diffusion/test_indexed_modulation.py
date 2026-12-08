@@ -68,6 +68,10 @@ def _fp32_table(rows: int, hidden: int, seed: int) -> torch.Tensor:
     return table[:, 2 * hidden : 3 * hidden]
 
 
+@pytest.mark.skipif(
+    torch.version.hip is not None,
+    reason="FP32 indexed modulation kernels use PTX mul.rn.f32",
+)
 @pytest.mark.parametrize("hidden", HIDDEN)
 @pytest.mark.parametrize("rows", ROWS)
 def test_indexed_scale_shift_fp32_matches_torch(rows: int, hidden: int) -> None:
@@ -81,6 +85,10 @@ def test_indexed_scale_shift_fp32_matches_torch(rows: int, hidden: int) -> None:
     assert torch.equal(indexed_scale_shift_fp32_(x.clone(), shift, scale, indices), ref)
 
 
+@pytest.mark.skipif(
+    torch.version.hip is not None,
+    reason="FP32 indexed modulation kernels use PTX mul.rn.f32",
+)
 @pytest.mark.parametrize("hidden", HIDDEN)
 @pytest.mark.parametrize("rows", ROWS)
 def test_indexed_gate_fp32_matches_torch(rows: int, hidden: int) -> None:
