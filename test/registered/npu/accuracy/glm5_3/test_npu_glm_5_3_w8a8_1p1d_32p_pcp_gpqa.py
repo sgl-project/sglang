@@ -33,7 +33,6 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ENVS = {
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
     # "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
-    "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     "TASK_QUEUE_ENABLE": "2",
     "ENABLE_PROFILING": "0",
     # "DEEPEP_HCCL_BUFFSIZE": "2500",
@@ -319,8 +318,6 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
                 **mooncake_envs,
             },
             "router_args": [
-                "--policy",
-                "round_robin",
                 "--request-timeout-secs",
                 7200,
                 "--disable-circuit-breaker",
