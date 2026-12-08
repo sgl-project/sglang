@@ -250,6 +250,7 @@ class TestLocalKvHintSources(CustomTestCase):
         scheduler.max_req_len = 38
         scheduler.max_req_input_len = 32
         scheduler.startup_time = {}
+        scheduler.reasoning_preference_info = {}
         scheduler.page_size = 64
         scheduler.enable_hierarchical_cache = True
         scheduler.enable_unified_cache_external_linker = False
@@ -282,6 +283,29 @@ class TestLocalKvHintSources(CustomTestCase):
                     self.assertEqual(info["kv_event_sources"], [self._source(0)])
                 else:
                     self.assertNotIn("kv_event_sources", info)
+
+    def test_controller_preserves_reasoning_preference_fallback(self):
+        preference = {
+            "requested": True,
+            "effective": False,
+            "reason": "empty_reasoning_end_token_ids",
+            "parser": "response_template",
+        }
+        controller = DataParallelController.__new__(DataParallelController)
+        controller._scheduler_init_info_lock = threading.Lock()
+        controller._scheduler_init_infos = [
+            {"reasoning_text_preference": preference},
+            {"reasoning_text_preference": preference},
+        ]
+        controller.max_total_num_tokens = 64
+        controller.max_req_len = 38
+        controller.max_req_input_len = 32
+        controller.startup_time = {}
+
+        init_info = controller.get_init_info()
+
+        self.assertFalse(init_info["prefer_reasoning_text"])
+        self.assertEqual(init_info["reasoning_text_preference"], preference)
 
     def test_controller_collects_all_scheduler_sources(self):
         from sglang.srt.managers import data_parallel_controller as module

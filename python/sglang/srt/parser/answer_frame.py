@@ -20,6 +20,7 @@ class AnswerFrame:
     """
 
     framed_key_types: Tuple[str, ...] = ()
+    thinking_openers: Tuple[str, ...] = ()
 
     def framing_token_ids(self) -> List[int]:
         """Token IDs that may only match as frame tokens, never as content text."""
@@ -58,6 +59,7 @@ def _token(name: str) -> dict:
 
 class InklingAnswerFrame(AnswerFrame):
     framed_key_types = ("json", "regex", "ebnf")
+    thinking_openers = (MESSAGE_MODEL + CONTENT_THINKING,)
 
     def framing_token_ids(self) -> List[int]:
         # Inkling's control tokens decode to their literal spellings, so text

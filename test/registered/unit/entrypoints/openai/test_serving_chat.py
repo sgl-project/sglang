@@ -4355,6 +4355,55 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(message.content, "\n\nThe answer is 42.\n")
 
     # ------------- reasoning config tests -------------
+    def test_qwen4_preferred_reasoning_keeps_delimiter_for_chat_and_messages(self):
+        """A stripped Qwen4 delimiter makes the answer part of the reasoning."""
+        from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+        from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+
+        self.chat.reasoning_parser = "qwen4"
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+        messages = [{"role": "user", "content": "19 + 23?"}]
+        for preference, thinking, stream in itertools.product(
+            (False, True), (False, True), (False, True)
+        ):
+            with (
+                self.subTest(preference=preference, thinking=thinking, stream=stream),
+                get_context().override_server_args(
+                    enable_strict_thinking=True, prefer_reasoning_text=preference
+                ),
+            ):
+                chat = ChatCompletionRequest(
+                    messages=messages,
+                    model="x",
+                    stream=stream,
+                    chat_template_kwargs={"enable_thinking": thinking},
+                )
+                anthropic = AnthropicServing(
+                    self.chat
+                )._convert_to_chat_completion_request(
+                    AnthropicMessagesRequest(
+                        messages=messages,
+                        model="x",
+                        max_tokens=2048,
+                        stream=stream,
+                        thinking={"type": "enabled", "budget_tokens": 1024}
+                        if thinking
+                        else {"type": "disabled"},
+                    )
+                )
+                for request in (
+                    chat,
+                    anthropic,
+                    chat.model_copy(update={"separate_reasoning": False}),
+                ):
+                    adapted, _ = self._convert_rendered_as([1, 2, 3], request)
+                    self.assertIs(
+                        adapted.sampling_params["skip_special_tokens"],
+                        not (preference and thinking and request.separate_reasoning),
+                    )
+
     def test_get_reasoning_from_request_default_true_toggle(self):
         self.tm.server_args.reasoning_parser = "qwen3"
         self.chat.reasoning_parser = "qwen3"

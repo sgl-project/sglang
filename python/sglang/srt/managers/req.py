@@ -430,6 +430,9 @@ class Req(ReqDllmMixin):
         self.reasoning_tokens = 0
         self._think_end_matcher: Optional[TokenSequenceMatcher] = None
         self._think_end_match_len = 0
+        self._think_end_tool_matchers: Tuple[TokenSequenceMatcher, ...] = ()
+        self._think_end_tool_match_lengths: Tuple[int, ...] = ()
+        self._reasoning_token_history: List[int] = []
         self._think_start_match_len = 0
 
         # The request clips its limits in place; the incoming params stay as
@@ -1707,7 +1710,14 @@ class Req(ReqDllmMixin):
         self.request_finish(FINISH_ABORT(error_msg, status_code, err_type))
 
     def update_reasoning_tokens(
-        self, token_id, think_end_ids, think_end_lookahead_id=None
+        self,
+        token_id,
+        think_end_ids,
+        think_end_lookahead_id=None,
+        think_end_tool_sequences=(),
+        tool_boundary_decode=None,
+        thinking_header_length=0,
+        think_end_whitespace_tail_ids=(),
     ):
         if self._is_reasoning_over:
             return
@@ -1717,21 +1727,67 @@ class Req(ReqDllmMixin):
 
         if self._think_end_matcher is None:
             self._think_end_matcher = TokenSequenceMatcher(think_end_ids)
+            self._thinking_header_remaining = thinking_header_length
+            self._think_end_whitespace_tail_ids = tuple(
+                think_end_whitespace_tail_ids or ()
+            )
+            self._think_end_tool_matchers = tuple(
+                TokenSequenceMatcher(ids)
+                for ids in sorted(think_end_tool_sequences or (), key=len, reverse=True)
+            )
+            self._think_end_tool_match_lengths = (0,) * len(
+                self._think_end_tool_matchers
+            )
 
+        if self._thinking_header_remaining:
+            consumed = min(self._thinking_header_remaining, len(token_id))
+            self._thinking_header_remaining -= consumed
+            token_id = token_id[consumed:]
         matched = self._think_end_match_len
+        tool_matchers = self._think_end_tool_matchers
+        tool_matches = self._think_end_tool_match_lengths
+        pending = max(tool_matches, default=0)
         for position, token in enumerate(token_id):
             if token == think_end_lookahead_id:
-                self.reasoning_tokens += position
+                self.reasoning_tokens += pending + position
                 self._is_reasoning_over = True
                 return
-            matched = self._think_end_matcher.advance(matched, token)
+            boundary_token = token
+            if (
+                matched == len(self._think_end_matcher) - 1
+                and token in self._think_end_whitespace_tail_ids
+            ):
+                boundary_token = self._think_end_matcher.pattern[-1]
+            matched = self._think_end_matcher.advance(matched, boundary_token)
             if matched == len(self._think_end_matcher):
-                self.reasoning_tokens += position + 1
+                self.reasoning_tokens += pending + position + 1
                 self._is_reasoning_over = True
                 return
+            if tool_matchers:
+                if tool_boundary_decode is None:
+                    tool_matches = tuple(
+                        matcher.advance(length, token)
+                        for matcher, length in zip(tool_matchers, tool_matches)
+                    )
+                else:
+                    history = self._reasoning_token_history
+                    tool_matches = tuple(
+                        matcher.advance_at_line_start(
+                            length, token, history, tool_boundary_decode
+                        )
+                        for matcher, length in zip(tool_matchers, tool_matches)
+                    )
+                    history.append(token)
+                for matcher, length in zip(tool_matchers, tool_matches):
+                    if length == len(matcher):
+                        self.reasoning_tokens += pending + position + 1 - length
+                        self._is_reasoning_over = True
+                        return
 
         self._think_end_match_len = matched
-        self.reasoning_tokens += len(token_id)
+        # Count a partial opener only after it can no longer be part of a tool call.
+        self._think_end_tool_match_lengths = tool_matches
+        self.reasoning_tokens += pending + len(token_id) - max(tool_matches, default=0)
 
     def update_self_opened_reasoning_tokens(
         self, token_id, think_start_ids, think_end_ids

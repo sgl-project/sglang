@@ -216,10 +216,14 @@ class TestCreateGrammarBackend(CustomTestCase):
             create_grammar_backend(args, None, 32000)
 
     @patch("sglang.srt.constrained.xgrammar_backend.XGrammarGrammarBackend")
-    def test_prefer_reasoning_text_requires_single_token_end_marker(
+    def test_prefer_reasoning_text_accepts_multi_token_end_marker(
         self, mock_xgrammar_cls
     ):
-        """A multi-token marker must not silently disable the opted-in feature."""
+        """A tokenizer with a split end marker can enable the preference."""
+        from sglang.srt.constrained.reasoner_grammar_backend import (
+            ReasonerGrammarBackend,
+        )
+
         mock_backend = MagicMock(spec=BaseGrammarBackend)
         mock_backend.is_support_token_filter = True
         mock_xgrammar_cls.return_value = mock_backend
@@ -233,8 +237,10 @@ class TestCreateGrammarBackend(CustomTestCase):
         tokenizer.eos_token_id = None
         tokenizer.encode.return_value = [42, 43]
 
-        with self.assertRaisesRegex(ValueError, "single-token reasoning end marker"):
-            create_grammar_backend(args, tokenizer, 32000, think_end_ids=[42, 43])
+        backend = create_grammar_backend(args, tokenizer, 32000, think_end_ids=[42, 43])
+        self.assertIsInstance(backend, ReasonerGrammarBackend)
+        self.assertTrue(backend.prefer_reasoning_text)
+        self.assertEqual(backend.think_end_ids, [42, 43])
 
     def test_invalid_backend_raises(self):
         args = self._make_server_args("nonexistent_backend")

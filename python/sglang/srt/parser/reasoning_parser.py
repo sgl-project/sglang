@@ -123,11 +123,54 @@ class BaseReasoningFormatDetector:
     def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
 
+    def get_think_end_whitespace_tail_ids(
+        self, tokenizer: PreTrainedTokenizerBase, end_ids: List[int]
+    ) -> List[int]:
+        """Closing tokens whose decode also includes trailing whitespace."""
+        if len(end_ids) <= 1 or not callable(getattr(tokenizer, "decode", None)):
+            return []
+        variants = []
+        for suffix in (" ", "\n", "\n\n", "\r\n"):
+            text = self.think_end_token + suffix
+            ids = tokenizer.encode(text, add_special_tokens=False)
+            if (
+                len(ids) == len(end_ids)
+                and ids[:-1] == end_ids[:-1]
+                and ids[-1] != end_ids[-1]
+                and tokenizer.decode(
+                    ids, skip_special_tokens=False, spaces_between_special_tokens=False
+                )
+                == text
+            ):
+                variants.append(ids[-1])
+        return list(dict.fromkeys(variants))
+
     def get_think_end_lookahead_id(
         self, tokenizer: PreTrainedTokenizerBase
     ) -> Optional[int]:
         """Token that ends the reasoning without belonging to it; None if none."""
         return None
+
+    def get_think_end_tool_sequences(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[List[int]]:
+        """Canonical tool openers that end reasoning and belong to the call."""
+        return [
+            tokenizer.encode(marker, add_special_tokens=False)
+            for marker in self.tool_start_tokens
+        ]
+
+    def get_required_think_start_token_ids(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[int]:
+        """Header required when opting in to reasoning on a channel protocol."""
+        return []
+
+    def get_think_preference_stop_ids(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[int]:
+        """Additional control tokens that can exit an already open reasoning block."""
+        return []
 
     def get_optional_think_start_token_id(
         self, tokenizer: PreTrainedTokenizerBase
@@ -152,22 +195,26 @@ class BaseReasoningFormatDetector:
             ret.normal_text, ret.reasoning_text = ret.reasoning_text, ret.normal_text
         return ret
 
-    def _find_tool_start(self, text: str, preceded_by: str = "") -> int:
-        """Index of the first tool_start_token that interrupts reasoning, or -1.
+    @property
+    def tool_start_tokens(self) -> tuple[str, ...]:
+        return (self.tool_start_token,) if self.tool_start_token else ()
 
-        `preceded_by` is the character just before `text`, for a streaming
-        buffer whose leading newline was already emitted as reasoning."""
-        if not self.tool_start_token:
-            return -1
-        idx = text.find(self.tool_start_token)
-        while idx != -1:
-            prev = text[idx - 1] if idx > 0 else preceded_by
-            # Nothing precedes the token at the absolute start of generation;
-            # that counts as line start too.
-            if not self.tool_start_at_line_start or prev in ("", "\n"):
-                return idx
-            idx = text.find(self.tool_start_token, idx + 1)
-        return -1
+    def _find_tool_start(self, text: str, preceded_by: str = "") -> int:
+        """Index of the first tool marker that interrupts reasoning, or -1.
+
+        `preceded_by` is the character before a streaming buffer whose leading
+        newline may already have been emitted as reasoning.
+        """
+        first = len(text)
+        for marker in self.tool_start_tokens:
+            idx = text.find(marker)
+            while 0 <= idx < first:
+                prev = text[idx - 1] if idx > 0 else preceded_by
+                if not self.tool_start_at_line_start or prev in ("", "\n"):
+                    first = idx
+                    break
+                idx = text.find(marker, idx + 1)
+        return first if first < len(text) else -1
 
     def detect_and_parse(self, text: str) -> StreamingParseResult:
         """
@@ -192,8 +239,7 @@ class BaseReasoningFormatDetector:
 
         end_idx = processed_text.find(self.think_end_token)
         if self.think_end_token not in self.previous_content:
-            # Check for tool_start_token interruption. A marker before the think end
-            # still ends the block: streaming and the grammar cannot see that end yet.
+            # A complete tool marker before the explicit end also ends reasoning.
             tool_idx = self._find_tool_start(processed_text)
             if tool_idx != -1 and (end_idx == -1 or tool_idx < end_idx):
                 reasoning_text = processed_text[:tool_idx]
@@ -246,9 +292,11 @@ class BaseReasoningFormatDetector:
         think_start_text = self.think_start_token + self.think_start_self_label
 
         # If the current text is a prefix of the think token, keep buffering
-        tokens_to_check = [think_start_text, self.think_end_token]
-        if self.tool_start_token:
-            tokens_to_check.append(self.tool_start_token)
+        tokens_to_check = [
+            think_start_text,
+            self.think_end_token,
+            *self.tool_start_tokens,
+        ]
         if any(
             token.startswith(current_text) and token != current_text
             for token in tokens_to_check
@@ -297,9 +345,7 @@ class BaseReasoningFormatDetector:
                 )
             if self.stream_reasoning:
                 # Minus any trailing slice that could be a token split across chunks.
-                holdback_tokens = [self.think_end_token]
-                if self.tool_start_token:
-                    holdback_tokens.append(self.tool_start_token)
+                holdback_tokens = [self.think_end_token, *self.tool_start_tokens]
                 if not self.stripped_think_start:
                     # force_reasoning never saw the opening token; it can still split.
                     holdback_tokens.append(think_start_text)
@@ -832,6 +878,8 @@ class K2V3Detector(BaseReasoningFormatDetector):
     selects the matching IFM token pair.
     """
 
+    _NATIVE_TOOL_START_TOKENS = ("<ifm|tool_call>", "<ifm|tool_calls>")
+
     _EFFORT_TOKENS = {
         "high": ("<ifm|think>", "</ifm|think>"),
         "medium": ("<ifm|think_fast>", "</ifm|think_fast>"),
@@ -846,6 +894,7 @@ class K2V3Detector(BaseReasoningFormatDetector):
         previous_content: str = "",
         force_nonempty_content: bool = False,
         reasoning_effort: object = "high",
+        prefer_reasoning_text: bool = False,
     ):
         if not force_reasoning:
             raise ValueError("K2-v3 reasoning parser requires force_reasoning=True")
@@ -865,9 +914,6 @@ class K2V3Detector(BaseReasoningFormatDetector):
             end_token,
             force_reasoning=True,
             stream_reasoning=stream_reasoning,
-            # Common prefix of the singular and plural tool-call open tags.
-            # This also closes reasoning for a malformed turn that omits its
-            # explicit </ifm|think...> token.
             tool_start_token="<ifm|tool_call",
             continue_final_message=continue_final_message,
             previous_content=previous_content,
@@ -876,9 +922,28 @@ class K2V3Detector(BaseReasoningFormatDetector):
         )
         # Catalog only: scheduler-side request validation encodes these, but
         # the active matcher must use just the delimiter selected above.
+        self._prefer_reasoning_text = prefer_reasoning_text
         self.request_selectable_think_end_tokens = tuple(
             tokens[1] for tokens in self._EFFORT_TOKENS.values()
         )
+
+    @property
+    def tool_start_tokens(self) -> tuple[str, ...]:
+        # Match full tags. The common text prefix encodes differently from
+        # either of the two native tool openers.
+        return (
+            self._NATIVE_TOOL_START_TOKENS
+            if self._prefer_reasoning_text
+            else super().tool_start_tokens
+        )
+
+    def get_think_end_tool_sequences(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[List[int]]:
+        return [
+            tokenizer.encode(marker, add_special_tokens=False)
+            for marker in self._NATIVE_TOOL_START_TOKENS
+        ]
 
 
 class KimiK3Detector(BaseReasoningFormatDetector):
@@ -912,6 +977,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        prefer_reasoning_text: bool = False,
     ):
         # strict-thinking flattens these to single token ids, so the full marker
         # "<|open|>response<|sep|>" is inexpressible. The bare name works: it
@@ -940,6 +1006,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         # Unlike the base class, K3 cannot use `normal_text == ""` alone:
         # skipped-think and truncated marker-free reasoning end up identical.
         self._force_nonempty_content = force_nonempty_content
+        self._prefer_reasoning_text = prefer_reasoning_text
         self._reasoning_done = False
         self._tools_passthrough = False
         self._stream_text = ""
@@ -1009,6 +1076,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             )
 
         reasoning_text = text[start:close_idx]
+        if self._prefer_reasoning_text:
+            reasoning_text = strip_partial_marker_suffix(reasoning_text)
         rest = text[close_idx + len(self.think_end_token) :]
         return StreamingParseResult(
             reasoning_text=reasoning_text, normal_text=self._clean_content(rest)
@@ -1069,6 +1138,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
 
             if close_idx != -1 and not (tools_idx != -1 and tools_idx < close_idx):
                 reasoning_text = buf[:close_idx]
+                if self._prefer_reasoning_text:
+                    reasoning_text = strip_partial_marker_suffix(reasoning_text)
                 self._buffer = buf[close_idx + len(self.think_end_token) :]
                 self._in_reasoning = False
                 self._reasoning_done = True
@@ -1291,6 +1362,28 @@ class GptOssDetector(BaseReasoningFormatDetector):
             force_nonempty_content=force_nonempty_content,
         )
         self.parser = HarmonyParser()
+
+    def get_required_think_start_token_ids(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[int]:
+        return tokenizer.encode(self.think_start_token, add_special_tokens=False)
+
+    def get_think_end_tool_sequences(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[List[int]]:
+        # These control tokens belong to the next channel or tool action.
+        return [[token] for token in self.get_think_preference_stop_ids(tokenizer)]
+
+    def get_think_preference_stop_ids(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[int]:
+        # Harmony can emit a tool action from analysis, and native Responses
+        # ends a generation on call/return even without <|end|>.
+        return [
+            ids[0]
+            for marker in ("<|call|>", "<|return|>", "<|start|>", "<|channel|>")
+            if len(ids := tokenizer.encode(marker, add_special_tokens=False)) == 1
+        ]
 
     def detect_and_parse(self, text: str) -> StreamingParseResult:
         events = self.parser.parse(text)
@@ -2297,6 +2390,7 @@ class CohereCommand4Detector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        prefer_reasoning_text: bool = False,
     ):
         # The chat template puts <|START_THINKING|> in the assistant prefix
         # when reasoning is enabled, so the *generated* text usually starts
@@ -2319,10 +2413,20 @@ class CohereCommand4Detector(BaseReasoningFormatDetector):
         # When ``reasoning=False`` the chat template emits both START/END
         # thinking in the prefix and step 1 is empty; the generated stream
         # then starts directly with the text or action block.
+        self._prefer_reasoning_text = prefer_reasoning_text
         self._reasoning_done = False
         self._saw_text_start = False
         self._saw_text_end = False
         self._in_action_mode = False
+
+    def get_think_end_tool_sequences(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[List[int]]:
+        # Both block openers cross from thinking into constrained generation.
+        return [
+            tokenizer.encode(marker, add_special_tokens=False)
+            for marker in (self.TEXT_START_TOKEN, self.ACTION_START_TOKEN)
+        ]
 
     @classmethod
     def _strip_text_markers(cls, raw: str) -> str:
@@ -2365,7 +2469,18 @@ class CohereCommand4Detector(BaseReasoningFormatDetector):
         end_think_idx = text.find(self.think_end_token)
         text_start_idx = text.find(self.TEXT_START_TOKEN)
         action_start_idx = text.find(self.ACTION_START_TOKEN)
-        if end_think_idx != -1:
+        implicit = min(
+            (index for index in (text_start_idx, action_start_idx) if index >= 0),
+            default=-1,
+        )
+        if (
+            self._prefer_reasoning_text
+            and implicit != -1
+            and (end_think_idx == -1 or implicit < end_think_idx)
+        ):
+            reasoning = text[:implicit]
+            rest = text[implicit:]
+        elif end_think_idx != -1:
             reasoning = text[:end_think_idx]
             rest = text[end_think_idx + len(self.think_end_token) :]
         elif text_start_idx != -1:
@@ -2575,6 +2690,19 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         self._pending_reasoning = ""
         self._tool_call_parser_active = tool_call_parser_active
         self._saw_reasoning_block = False
+
+    def get_required_think_start_token_ids(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[int]:
+        return tokenizer.encode(self.think_start_token, add_special_tokens=False)
+
+    def get_think_end_tool_sequences(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[List[int]]:
+        return [
+            tokenizer.encode(marker, add_special_tokens=False)
+            for marker in (EOT, START)
+        ]
 
     def _sink(self, recipient: Optional[str]) -> str:
         return "reasoning" if recipient == "self" else "normal"
@@ -2792,6 +2920,8 @@ class ReasoningParser:
         tokenizer=None,
         tool_call_parser_active: bool = False,
         prefix: str | None = None,
+        *,
+        prefer_reasoning_text: bool = False,
     ):
         if not model_type:
             raise ValueError("Model type must be specified")
@@ -2842,6 +2972,17 @@ class ReasoningParser:
         if model_type.lower() == "granite_thinking_parser":
             if chat_template_kwargs.get("enable_thinking") is False:
                 kwargs["force_nonempty_content"] = True
+
+        if issubclass(
+            detector_class,
+            (
+                CohereCommand4Detector,
+                K2V3Detector,
+                KimiK3Detector,
+                ResponseTemplateReasoningDetector,
+            ),
+        ):
+            kwargs["prefer_reasoning_text"] = prefer_reasoning_text
 
         if model_type.lower() == "k2_horizon":
             # Template kwargs are the final values passed to Jinja and therefore

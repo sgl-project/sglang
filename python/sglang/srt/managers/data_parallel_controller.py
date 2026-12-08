@@ -914,6 +914,9 @@ class DataParallelController:
             for info in self._scheduler_init_infos:
                 if info.get("router_l3_layout"):
                     init_info["router_l3_layout"] = info["router_l3_layout"]
+                if preference := info.get("reasoning_text_preference"):
+                    init_info["reasoning_text_preference"] = preference
+                    init_info["prefer_reasoning_text"] = preference["effective"]
         if layout is not None:
             init_info["hicache_object_layout"] = layout
         return init_info

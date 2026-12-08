@@ -62,15 +62,31 @@ Enable `--reasoning-parser` so responses separate `reasoning_content` from the f
 Add `--prefer-reasoning-text` to a server launched with
 `--enable-strict-thinking` and a reasoning parser. The option is off by default
 and requires tokenizer initialization.
-It applies to requests that enter the thinking phase of the two-phase grammar
-wrapper and have a single-token reasoning end marker.
+It applies once a request enters a reasoning phase. With the option off,
+existing reasoning masks, parser boundaries, and token accounting apply.
+If a configured parser returns an empty end-token sequence, the server
+continues starting with the preference inactive and logs a warning.
+`/server_info` reports `prefer_reasoning_text: false` and a
+`reasoning_text_preference` object with the requested value, effective value,
+parser, and reason `empty_reasoning_end_token_ids`.
 
-Until the model emits visible reasoning text, the wrapper masks the end marker,
-the model and tokenizer EOS IDs, and a single-token tool marker if the parser
-recognizes it as an implicit reasoning exit. Whitespace, control characters
-and standalone combining marks do not count as visible text. Grammars that
-describe the reasoning themselves or own the entire assistant turn keep their
-existing rules.
+Until the model emits visible reasoning text, the wrapper masks tokens that
+complete an early exit. It uses the parser's end marker, EOS IDs, and
+supported implicit boundaries. It holds matching prefixes and ignores
+framing, whitespace, control characters, and standalone combining marks.
+
+The constraint supports single- and multi-token boundaries, line-anchored
+tool openers, and fixed response-template lookaheads. For GPT-OSS/Harmony and
+Muse Glimmer, it completes the canonical reasoning header for a thinking
+request before tracking body text. It also observes supported adaptive
+openers without forcing them on non-thinking requests.
+
+When a whole-turn grammar owns the output, the preference narrows the
+grammar's mask inside a recognized reasoning block. If the grammar has
+already forced an exit, its mask takes precedence. Tokenized variants that
+share a multi-token closer's prefix and carry trailing whitespace are gated
+too. In a two-phase constrained answer, the closer remains separate from
+the answer so the next grammar sees the complete payload.
 
 The hard thinking budget takes precedence and can end reasoning before visible
 text is generated. Other request stop conditions, such as the total output

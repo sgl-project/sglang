@@ -224,7 +224,7 @@ class Serving(msgspec.Struct):
     ] = False
     prefer_reasoning_text: A[
         bool,
-        "Delay early reasoning exits until reasoning text is generated. Applies to two-phase decoding with a single-token reasoning end marker. Requires --enable-strict-thinking.",
+        "Delay early reasoning exits until reasoning text is generated. Applies to two-phase decoding with a reasoning end marker. Requires --enable-strict-thinking.",
     ] = False
     tool_call_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
     tool_server: A[

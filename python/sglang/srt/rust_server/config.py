@@ -532,6 +532,7 @@ def _launch_server_info(scheduler: Scheduler) -> str:
         "max_req_len": scheduler.max_req_len,
         "max_req_input_len": scheduler.max_req_input_len,
     }
+    scheduler_info.update(getattr(scheduler, "reasoning_preference_info", {}))
     info = msgspec_to_builtins(
         redact_watermark_secrets(
             build_server_info(scheduler.server_args, scheduler_info)

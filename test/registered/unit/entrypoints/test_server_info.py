@@ -32,10 +32,12 @@ import msgspec.structs
 from sglang.srt.arg_groups.validation_hook import check_load_publish_args
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.entrypoints import http_server
+from sglang.srt.entrypoints.server_utils import apply_scheduler_reasoning_preference
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
-from sglang.srt.runtime_context import get_parallel, publish, reset_context
+from sglang.srt.runtime_context import get_parallel, get_serving, publish, reset_context
 from sglang.srt.rust_server import config as rust_config
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -122,6 +124,82 @@ class TestServerInfoTransportParity(CustomTestCase):
         # `test_rust_server_followers_skip_runtime_metadata_server`), so pin the
         # mode against an inherited SGLANG_RUST_SERVER=1.
         self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
+
+    def test_empty_end_marker_reports_requested_and_effective_preference(self):
+        """Rust snapshots launch metadata before the scheduler creates its grammar backend."""
+        metadata = {
+            "prefer_reasoning_text": False,
+            "reasoning_text_preference": {
+                "requested": True,
+                "effective": False,
+                "reason": "empty_reasoning_end_token_ids",
+                "parser": "deepseek-r1",
+            },
+        }
+        args = ServerArgs(
+            model_path="dummy",
+            grammar_backend="xgrammar",
+            prefer_reasoning_text=True,
+            enable_strict_thinking=True,
+            reasoning_parser="deepseek-r1",
+        )
+        self.addCleanup(reset_context)
+        publish(args, role="scheduler")
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.server_args = args
+        scheduler.skip_tokenizer_init = False
+        scheduler.model_config = SimpleNamespace(
+            is_generation=True,
+            is_multimodal=False,
+            think_end_ids=None,
+            vocab_size=128,
+            hf_eos_token_id=None,
+        )
+        scheduler.max_total_num_tokens = 2048
+        scheduler.max_req_len = 1030
+        scheduler.max_req_input_len = 1024
+        tokenizer = MagicMock()
+        tokenizer.encode.return_value = []
+        with (
+            patch(
+                "sglang.srt.managers.scheduler.get_tokenizer", return_value=tokenizer
+            ),
+            patch("sglang.srt.managers.scheduler.logger.warning") as warn,
+        ):
+            scheduler.init_tokenizer()
+        self.assertFalse(hasattr(scheduler, "grammar_manager"))
+        rust_info = json.loads(rust_config._launch_server_info(scheduler))
+        self.assertFalse(rust_info["prefer_reasoning_text"])
+        self.assertIn("empty end-token sequence", warn.call_args.args[0])
+        self.assertEqual(scheduler.reasoning_preference_info, metadata)
+        scheduler.dp_tp_cpu_group = None
+        scheduler.dp_tp_group = SimpleNamespace(
+            world_size=1, first_rank=0, is_first_rank=True
+        )
+        scheduler.pp_group = None
+        with (
+            get_parallel().override(pp_rank=0, pp_size=1),
+            patch(
+                "sglang.srt.constrained.xgrammar_backend.XGrammarGrammarBackend"
+            ) as backend,
+        ):
+            scheduler.init_grammar_manager()
+        self.assertIs(scheduler.grammar_manager.grammar_backend, backend.return_value)
+
+        publish(args, role="tokenizer")
+        apply_scheduler_reasoning_preference(scheduler.reasoning_preference_info)
+        self.assertFalse(get_serving().prefer_reasoning_text)
+        self.assertTrue(args.prefer_reasoning_text)
+
+        http_info = _call_server_info_with(
+            args, scheduler_info=scheduler.reasoning_preference_info
+        )
+        for info in (http_info, rust_info):
+            self.assertFalse(info["prefer_reasoning_text"])
+            self.assertTrue(info["enable_strict_thinking"])
+            self.assertEqual(
+                info["reasoning_text_preference"], metadata["reasoning_text_preference"]
+            )
 
     def test_rust_launch_info_redacts_the_api_keys(self):
         # Only the API key (or nothing) guards /server_info, so reporting the

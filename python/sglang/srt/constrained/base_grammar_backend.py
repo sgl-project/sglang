@@ -381,16 +381,16 @@ def create_grammar_backend(
     name = get_exec().kernel.grammar_backend
 
     prefer_reasoning_text = get_serving().prefer_reasoning_text
+    reasoning_parser_name = get_serving().reasoning_parser
     if prefer_reasoning_text and (
         not get_serving().enable_strict_thinking
-        or not get_serving().reasoning_parser
-        or len(think_end_ids or ()) != 1
+        or not reasoning_parser_name
+        or not think_end_ids
         or name in GRAMMAR_BACKEND_REGISTRY
     ):
         raise ValueError(
             "--prefer-reasoning-text requires --enable-strict-thinking, "
-            "a reasoning parser with a single-token reasoning end marker, "
-            "and a built-in grammar backend."
+            "a reasoning parser with an encodable end marker, and a built-in grammar backend."
         )
 
     # Custom grammar backend has the highest priority
@@ -461,15 +461,16 @@ def create_grammar_backend(
     else:
         raise ValueError(f"Invalid grammar backend: {name}")
 
-    if get_serving().reasoning_parser and think_end_ids:
+    if reasoning_parser_name and think_end_ids:
         from sglang.srt.constrained.reasoner_grammar_backend import (
             ReasonerGrammarBackend,
         )
 
         reasoning_parser = ReasoningParser(
-            model_type=get_serving().reasoning_parser,
+            model_type=reasoning_parser_name,
             stream_reasoning=False,
             tokenizer=tokenizer,
+            prefer_reasoning_text=prefer_reasoning_text,
         )
 
         grammar_backend = ReasonerGrammarBackend(
