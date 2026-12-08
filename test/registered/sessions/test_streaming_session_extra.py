@@ -1,7 +1,10 @@
 import unittest
 
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.kits.streaming_session_kit import StreamingSessionKitMixin
+from sglang.test.kits.streaming_session_kit import (
+    SpecStreamingSessionKitMixin,
+    StreamingSessionKitMixin,
+)
 from sglang.test.server_fixtures.streaming_session_fixture import (
     StreamingSessionServerBase,
 )
@@ -10,8 +13,8 @@ from sglang.test.test_utils import (
     DEFAULT_TARGET_MODEL_EAGLE3,
 )
 
-register_cuda_ci(est_time=511, stage="extra-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=562, suite="extra-a-test-1-gpu-large-amd")
+register_cuda_ci(est_time=513, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=564, suite="extra-a-test-1-gpu-large-amd")
 
 
 class TestStreamingSessionRetractMixedChunk(
@@ -51,7 +54,9 @@ _EAGLE3_SPEC_ARGS = [
 ]
 
 
-class TestStreamingSessionEagle(StreamingSessionServerBase, StreamingSessionKitMixin):
+class TestStreamingSessionEagle(
+    StreamingSessionServerBase, StreamingSessionKitMixin, SpecStreamingSessionKitMixin
+):
     """EAGLE3 spec v2, overlap disabled."""
 
     model = DEFAULT_TARGET_MODEL_EAGLE3
@@ -64,7 +69,9 @@ class TestStreamingSessionEagle(StreamingSessionServerBase, StreamingSessionKitM
     env_overrides = [("SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN", True)]
 
 
-class TestStreamingSessionEagleV2(StreamingSessionServerBase, StreamingSessionKitMixin):
+class TestStreamingSessionEagleV2(
+    StreamingSessionServerBase, StreamingSessionKitMixin, SpecStreamingSessionKitMixin
+):
     """EAGLE3 spec v2 (overlap on)."""
 
     model = DEFAULT_TARGET_MODEL_EAGLE3

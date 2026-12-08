@@ -42,7 +42,6 @@ _KV_WATERMARK_METHODS = (
     "allocate_prealloc",
     "commit_prealloc",
     "commit_decode",
-    "commit_finished",
     "truncate_committed",
     "truncate",
 )
@@ -149,8 +148,6 @@ _OWNER_SITES = {
     # streaming session tail trimming
     (_SS, "StreamingSession._free_tail", "truncate"): 1,
     (_SS, "StreamingSession._trim_overshoot", "truncate"): 1,
-    # Inherit the authoritative finished length (not the lagging req clock).
-    (_SS, "StreamingSession.try_cache_finished_req", "commit_finished"): 1,
     # NPU page-boundary clamp on the shared req/slot clock.
     (_SS, "StreamingSession.try_match_prefix", "truncate_committed"): 1,
 }
