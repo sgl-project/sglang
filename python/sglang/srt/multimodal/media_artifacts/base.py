@@ -24,8 +24,7 @@ media, a prompt-specific ``MultimodalDataItem``, or a ViT embedding-cache entry.
 from __future__ import annotations
 
 import asyncio
-import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
@@ -100,29 +99,6 @@ class MediaArtifactInput:
     modality: Modality
     # the original media input that has been loaded and decoded (e.g., PIL.Image)
     media: Any
-
-
-def _matches_identity(value: Any, key: str, content_digest: str) -> bool:
-    return (
-        isinstance(value, MediaArtifact)
-        and value.artifact_key == key
-        and value.content_digest == content_digest
-    )
-
-
-def _claim_once() -> Callable[[str], bool]:
-    """A thread-safe claim that succeeds once per key."""
-    claimed: set[str] = set()
-    lock = threading.Lock()
-
-    def claim(key: str) -> bool:
-        with lock:
-            if key in claimed:
-                return False
-            claimed.add(key)
-            return True
-
-    return claim
 
 
 class MediaArtifactCacheMixin:
@@ -296,7 +272,11 @@ class MediaArtifactCacheMixin:
         """
         artifact = self.mm_preprocess_cache.get_if_present(
             key,
-            lambda value: _matches_identity(value, key, content_digest),
+            lambda value: (
+                isinstance(value, MediaArtifact)
+                and value.artifact_key == key
+                and value.content_digest == content_digest
+            ),
             evict_on_reject=True,
         )
         if artifact is not None:
@@ -308,48 +288,26 @@ class MediaArtifactCacheMixin:
                 return None
         return artifact
 
-    def _snapshot_and_decode(
-        self,
-        *,
-        index: int,
-        source: Any,
-        modality: Modality,
-        caller_hash: Optional[str],
-        allow_featureless: Optional[bool] = None,
-        claim_decode: Optional[Callable[[str], bool]] = None,
-    ) -> tuple[MediaSnapshot, Any]:
-        """Snapshot one input and decode it in the same worker call.
-
-        With ``allow_featureless`` set, the decode is skipped when the cache
-        already holds or is computing a usable artifact for it, or when
-        ``claim_decode`` reports that another input of the request decodes the
-        same key. The cache check is advisory; the caller's lookup decides.
-        """
+    def _snapshot_checked(
+        self, *, index: int, source: Any, modality: Modality, caller_hash: Optional[str]
+    ) -> MediaSnapshot:
+        """Snapshot one input and check it against the caller's content hash."""
         snapshot = self.snapshot_media_source(source, modality)
-        self._check_caller_hash(index, caller_hash, snapshot)
-        if allow_featureless is not None:
-            key = self._artifact_key(snapshot.content_digest, source, modality=modality)
-            if self.mm_preprocess_cache.can_resolve(
-                key,
-                lambda value: (
-                    _matches_identity(value, key, snapshot.content_digest)
-                    and self.artifact_usable(value, allow_featureless=allow_featureless)
-                ),
-            ):
-                return snapshot, None
-            if claim_decode is not None and not claim_decode(key):
-                return snapshot, None
-        return snapshot, self.decode_media_snapshot(snapshot, modality)
-
-    @staticmethod
-    def _check_caller_hash(
-        index: int, caller_hash: Optional[str], snapshot: MediaSnapshot
-    ) -> None:
         if caller_hash is not None and caller_hash != snapshot.content_digest:
             raise ValueError(
                 f"content hash mismatch for media_data[{index}]: "
                 f"expected {caller_hash}, got {snapshot.content_digest}"
             )
+        return snapshot
+
+    def _snapshot_and_decode(
+        self, *, index: int, source: Any, modality: Modality, caller_hash: Optional[str]
+    ) -> tuple[MediaSnapshot, Any]:
+        """Snapshot, check and decode one input in a single worker call."""
+        snapshot = self._snapshot_checked(
+            index=index, source=source, modality=modality, caller_hash=caller_hash
+        )
+        return snapshot, self.decode_media_snapshot(snapshot, modality)
 
     async def prepare_media_artifacts(
         self,
@@ -417,26 +375,23 @@ class MediaArtifactCacheMixin:
                     continue
             load_indices.append(index)
 
-        # 2. read cache: snapshot each input, decoding likely misses in the same
-        # worker call (once per key), then look up the key built from the snapshot
-        claim_decode = _claim_once()
-        load_futures = {
+        # 2. read cache: build artifact key from media snapshot then try reading
+        # cache. Misses decode only once claimed (step 4), so concurrent requests
+        # for one uncached input share its decode.
+        snapshot_futures = {
             index: self.io_executor.submit(
-                self._snapshot_and_decode,
+                self._snapshot_checked,
                 index=index,
                 source=media_data[index],
                 modality=modality,
                 caller_hash=content_hashes[index],
-                allow_featureless=featureless_hit_mask[index],
-                claim_decode=claim_decode,
             )
             for index in load_indices
         }
-        group = list(load_futures.values())
+        group = list(snapshot_futures.values())
         await wait_for_all(group)
-        decoded: list[Any] = [None] * media_count
-        for index, future in load_futures.items():
-            snapshot, decoded[index] = await worker_result(future, group)
+        for index, future in snapshot_futures.items():
+            snapshot = await worker_result(future, group)
             snapshots[index] = snapshot
             key = self._artifact_key(
                 snapshot.content_digest, media_data[index], modality=modality
@@ -449,12 +404,7 @@ class MediaArtifactCacheMixin:
                 allow_featureless=featureless_hit_mask[index],
             )
 
-        # 3. deduplicate misses; a key's first miss takes the one decode of it
-        decoded_by_key = {
-            keys[index]: decoded[index]
-            for index in load_indices
-            if decoded[index] is not None
-        }
+        # 3. deduplicate misses before decode
         first_index_by_key: dict[str, int] = {}
         previous_metadata: dict[str, MediaArtifact] = {}
         for index in load_indices:
@@ -464,7 +414,6 @@ class MediaArtifactCacheMixin:
             assert key is not None
             if key not in first_index_by_key:
                 first_index_by_key[key] = index
-                decoded[index] = decoded_by_key.get(key)
                 previous = self.mm_preprocess_cache.pop(key)
                 if previous is not None:
                     previous_metadata[key] = previous
@@ -493,7 +442,6 @@ class MediaArtifactCacheMixin:
                     misses_to_compute,
                     first_index_by_key,
                     snapshots,
-                    decoded,
                     previous_metadata,
                     resolved_by_key,
                     modality,
@@ -597,7 +545,6 @@ class MediaArtifactCacheMixin:
         misses_to_compute: Sequence[CacheMiss[str, MediaArtifact]],
         first_index_by_key: Mapping[str, int],
         snapshots: Sequence[Optional[MediaSnapshot]],
-        decoded: Sequence[Any],
         previous_metadata: Mapping[str, MediaArtifact],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
@@ -609,26 +556,22 @@ class MediaArtifactCacheMixin:
         CPU cache. The two values differ when a CUDA feature must not be cached.
         """
         try:
-            # 1. decode the unique misses the snapshot pass did not decode
-            indices = [first_index_by_key[missed.key] for missed in misses_to_compute]
-            late_decodes = {
-                index: self.io_executor.submit(
-                    self.decode_media_snapshot, snapshots[index], modality
-                )
-                for index in indices
-                if decoded[index] is None
-            }
-            group = list(late_decodes.values())
-            await wait_for_all(group)
-            missed_media = []
-            for missed, index in zip(misses_to_compute, indices):
-                snapshot = snapshots[index]
+            # 1. decode (load media) each unique miss, all at once
+            missed_snapshots = []
+            for missed in misses_to_compute:
+                snapshot = snapshots[first_index_by_key[missed.key]]
                 assert snapshot is not None
-                media = (
-                    await worker_result(late_decodes[index], group)
-                    if index in late_decodes
-                    else decoded[index]
-                )
+                missed_snapshots.append(snapshot)
+            decodes = [
+                self.io_executor.submit(self.decode_media_snapshot, snapshot, modality)
+                for snapshot in missed_snapshots
+            ]
+            await wait_for_all(decodes)
+            missed_media = []
+            for missed, snapshot, future in zip(
+                misses_to_compute, missed_snapshots, decodes
+            ):
+                media = await worker_result(future, decodes)
                 missed_media.append(
                     MediaArtifactInput(
                         content_digest=snapshot.content_digest,
