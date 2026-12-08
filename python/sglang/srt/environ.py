@@ -897,6 +897,10 @@ class Envs:
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
     SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS = EnvStr("{}")
     SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX = EnvBool(True)
+    # PP PD prefill (Mooncake): each stage sends a request's last KV chunk when its
+    # forward ends; only the last stage, which samples the first token, sends the aux.
+    # Set to 0 to disable; layouts outside the verified set keep the regular path.
+    SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND = EnvBool(True)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
@@ -1894,8 +1898,10 @@ class Envs:
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
     # FlashInfer's batch-invariant kernels under the deterministic and
-    # batch-invariant modes on SM100/SM103/SM107 (the BF16 GEMM today); False
-    # returns to the previous DeepGEMM/Triton kernels.
+    # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM, the MXFP8
+    # activation quantizer and the dense MXFP8 GEMM. False returns to the
+    # previous kernels (DeepGEMM/Triton for BF16; the previous quantizer and the
+    # pinned GEMM tactic for MXFP8).
     SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     # ROCm: only an explicit value is read; unset means on only for single-node
     # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
