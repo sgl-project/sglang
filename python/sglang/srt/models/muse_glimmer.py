@@ -42,6 +42,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -974,15 +975,13 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
                 "MuseGlimmerForConditionalGeneration needs a vision_config; a checkpoint "
                 "with no vision tower should declare MuseGlimmerForCausalLM instead."
             )
-        # Keep vision modules unquantized under online quantization (e.g.
-        # --quantization fp8 on a BF16 checkpoint), matching vLLM, while
-        # forwarding quant_config for serialized quantized checkpoints.
-        vision_quant_config = (
-            quant_config
-            if quant_config is not None
-            and getattr(quant_config, "is_checkpoint_fp8_serialized", True)
-            else None
+        # Online FP8 (--quantization fp8 on a BF16 checkpoint) keeps the vision path in
+        # BF16; serialized quantized checkpoints still need quant_config for their scales.
+        is_online_fp8 = (
+            isinstance(quant_config, Fp8Config)
+            and not quant_config.is_checkpoint_fp8_serialized
         )
+        vision_quant_config = None if is_online_fp8 else quant_config
         self.vision_tower = MuseGlimmerVisionModel(
             config.vision_config,
             quant_config=vision_quant_config,
