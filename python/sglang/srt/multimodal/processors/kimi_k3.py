@@ -74,7 +74,6 @@ from sglang.srt.multimodal.serving_preprocessing import (
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
-from sglang.srt.runtime_context import get_mm
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -331,9 +330,7 @@ def _splice_k3_media(
 
 
 class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
-    def __init__(
-        self, hf_processor, image_token, image_token_id, config, *, gpu_preprocessing
-    ):
+    def __init__(self, hf_processor, image_token, image_token_id, config):
         self.preprocess_config = config
         super().__init__(
             hf_processor,
@@ -346,14 +343,8 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             fixed_output_tokens=config.fixed_output_tokens,
             image_mean=config.image_mean,
             image_std=config.image_std,
-            gpu_preprocessing=gpu_preprocessing,
         )
         self._transparent_bg_config = config.transparent_bg_config
-
-    @property
-    def preprocesses_on_gpu(self) -> bool:
-        """Whether K3 image preprocessing, here or deferred to the encoder, uses the GPU."""
-        return self.gpu_preprocessing and is_cuda()
 
     def preprocess_fingerprint_payload(self):
         return self.preprocess_config
@@ -378,7 +369,7 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
         # device="cpu" is the base processor's retry after a GPU OOM.
-        if images and self.preprocesses_on_gpu and kwargs.get("device") != "cpu":
+        if images and is_cuda() and kwargs.get("device") != "cpu":
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -524,7 +515,7 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             for width, height in image_sizes
         ]
 
-        if images and allow_gpu and self.preprocesses_on_gpu:
+        if images and allow_gpu and is_cuda():
             pixel_values, grid_thws = retry_on_cpu_after_gpu_oom(
                 lambda: self._gpu_preprocess(images, resize_configs),
                 lambda: self._checkpoint_preprocess(images),
@@ -592,7 +583,6 @@ class KimiK3ImageProcessor(
             image_token=mm_tokens.image_token,
             image_token_id=mm_tokens.image_token_id,
             config=preprocess_config,
-            gpu_preprocessing=get_mm().image_processor_backend != "pil",
         )
         super().__init__(hf_config, server_args, processor, *args, **kwargs)
         self.mm_tokens = mm_tokens
@@ -609,7 +599,7 @@ class KimiK3ImageProcessor(
         if (
             not images
             or self._feature_transport.mm_feature_transport != "cpu"
-            or not self._processor.preprocesses_on_gpu
+            or not is_cuda()
             or not all(
                 isinstance(image, Image.Image)
                 or (isinstance(image, torch.Tensor) and image.dtype == torch.uint8)

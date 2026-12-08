@@ -198,7 +198,6 @@ def test_kimi_cpu_device_runs_the_checkpoint_processor_on_a_gpu_host():
     wrapper._hf_processor = hf_processor
     wrapper._image_token = "<|media_pad|>"
     wrapper._image_token_id = 7
-    wrapper.gpu_preprocessing = True
     image = torch.arange(3 * 4 * 2, dtype=torch.uint8).reshape(3, 4, 2)
 
     with (
@@ -408,7 +407,6 @@ def _k3_wrapper():
         image_token="<|media_pad|>",
         image_token_id=99,
         config=_k3_preprocess_config(),
-        gpu_preprocessing=True,
     )
     return wrapper, hf
 
@@ -476,15 +474,17 @@ _KIMI_HF_CONFIG = SimpleNamespace(
 )
 
 
+class _GpuPreprocessing(Exception):
+    pass
+
+
 @pytest.mark.parametrize(
     "processor_cls, module",
     [(KimiK2_5VLImageProcessor, "kimi_k25"), (KimiK3ImageProcessor, "kimi_k3")],
 )
-def test_kimi_pil_backend_keeps_preprocessing_on_the_checkpoint_processor(
-    processor_cls, module
-):
-    """--image-processor-backend pil leaves the base processor's device unset, so
-    Kimi's GPU path ran without the CPU retry and a GPU OOM failed the request."""
+def test_kimi_pil_backend_keeps_gpu_preprocessing(processor_cls, module):
+    """Kimi's GPU preprocessing matches the checkpoint processor bit for bit, so
+    --image-processor-backend pil must not move it to the slower CPU path."""
     hf = _CheckpointProcessor()
     hf.tokenizer = _AnySizeTokenizer()
     server_args = _kimi_server_args(image_processor_backend="pil")
@@ -504,10 +504,11 @@ def test_kimi_pil_backend_keeps_preprocessing_on_the_checkpoint_processor(
                 ),
                 patch(
                     f"sglang.srt.multimodal.processors.{module}._gpu_preprocess_images",
-                    side_effect=torch.cuda.OutOfMemoryError("CUDA out of memory"),
+                    side_effect=_GpuPreprocessing,
                 ),
+                pytest.raises(_GpuPreprocessing),
             ):
-                out = processor.process_mm_data(
+                processor.process_mm_data(
                     "a<|media_pad|>b",
                     images=[Image.new("RGB", (28, 56))],
                     sglang_original_input_ids=[1, 42, 2],
@@ -517,8 +518,7 @@ def test_kimi_pil_backend_keeps_preprocessing_on_the_checkpoint_processor(
     finally:
         reset_context()
 
-    assert len(hf.medias) == 1
-    assert torch.equal(out["pixel_values"], torch.ones(8, 588))
+    assert hf.medias == []
 
 
 def test_kimi_k3_cpu_redo_after_a_gpu_oom_runs_off_the_event_loop():
@@ -604,30 +604,6 @@ _K3_GPU_OOM = patch(
 _K3_ON_CUDA = patch(
     "sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True
 )
-
-
-@pytest.mark.parametrize("cache_mb", [1, 0], ids=["cache", "no-cache"])
-def test_kimi_k3_pil_backend_does_not_defer_preprocessing_to_the_gpu(cache_mb):
-    """Under --image-processor-backend pil on CUDA with CPU feature transport, a
-    small image was still deferred to GPU preprocessing in the encoder."""
-    hf = _CheckpointProcessor()
-    hf.tokenizer = _AnySizeTokenizer()
-    request = SimpleNamespace(video_data=None, mm_content_hashes=None)
-    with (
-        _k3_processor(
-            hf, image_processor_backend="pil", mm_preprocess_cache_size_mb=cache_mb
-        ) as processor,
-        _K3_ON_CUDA,
-    ):
-        output = asyncio.run(
-            processor.process_mm_data_async(
-                [_png_image_data(28, 56)], [1, 42, 2], request
-            )
-        )
-
-    (item,) = output.mm_items
-    assert DEFERRED_PREPROCESSING_KEY not in item.model_specific_data
-    assert len(hf.medias) == 1
 
 
 def test_kimi_k3_cpu_redos_after_gpu_ooms_run_one_at_a_time_off_the_io_pool():
