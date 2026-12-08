@@ -6453,6 +6453,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
             "--checkpoint-engine-wait-weights-before-ready"
         ],
         "delete_ckpt_after_loading": ["--delete-ckpt-after-loading"],
+        "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
     }
