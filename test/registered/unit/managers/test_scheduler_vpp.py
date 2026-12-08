@@ -444,88 +444,60 @@ class TestSchedulingVPPCore(CustomTestCase):
             )
         scheduler._pp_vpp_activation_receiver.queue.append(wire)
 
-    def test_first_pass_publication_survives_completion_and_slot_reuse(self):
-        """Retired batch zero must never publish batch two's identity or span."""
-        for same_request in (False, True):
-            for ack_tick in (1, 4, 5):
-                with self.subTest(same_request=same_request, ack_tick=ack_tick):
-                    advanced = []
+    def test_many_chunk_and_nonchunk_waves_need_no_first_pass_ack(self):
+        """More than the old four-entry capacity must drain with no obsolete ACK."""
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                count = 24
 
-                    def before_tick(scheduler, context):
-                        tick = context["tick"]
-                        if tick == 0:
-                            self._tick_batches(scheduler, 4)
-                            scheduler._pp_vpp_advance_prefix_mapping = lambda *args: (
-                                advanced.append(args)
-                            )
-                            scheduler._pp_vpp_register_prefix_batch = lambda batch: None
-                            scheduler._pp_vpp_apply_prefix_materialized = (
-                                lambda envelope: None
-                            )
-                            for seq in (0, 2):
-                                batch = scheduler.batches[seq]
-                                req = batch.reqs[0]
-                                batch.chunked_req = req
-                                batch.disagg_prefill_chunk_end_by_rid = {
-                                    req.rid: 8 if seq == 0 else 16
-                                }
-                            if same_request:
-                                old = scheduler.batches[0].reqs[0]
-                                new = scheduler.batches[2]
-                                scheduler.waiting_queue.remove(new.reqs[0])
-                                new.reqs = [old]
-                                new.chunked_req = old
-                                new.disagg_prefill_chunk_end_by_rid = {old.rid: 16}
-                        if tick == 4 and same_request:
-                            scheduler.waiting_queue.append(scheduler.batches[0].reqs[0])
-                        if tick in (2, 3, 6, 7):
-                            seq = {2: 0, 3: 1, 6: 2, 7: 3}[tick]
-                            self._tick_activation(scheduler, seq, 2)
-                        if tick in (4, 5, 8, 9):
-                            seq = {4: 0, 5: 1, 8: 2, 9: 3}[tick]
-                            envelope, wire = self._control_message(
-                                scheduler, PipelineControlKind.COMPLETION, seq=seq
-                            )
-                            wire["next_token_ids"] = torch.tensor([seq + 4])
-                            scheduler.controls.append((envelope, wire))
-                        if tick == ack_tick or tick == 9:
-                            scheduler.controls.append(
-                                self._control_message(
-                                    scheduler,
-                                    PipelineControlKind.FIRST_PASS_DONE,
-                                    seq=0,
-                                )
-                            )
-                        # Consume the other batches, including those without
-                        # chunked_req. The repeated ack for zero must be inert.
-                        if tick == 9:
-                            for seq in (1, 2, 3):
-                                scheduler.controls.append(
-                                    self._control_message(
-                                        scheduler,
-                                        PipelineControlKind.FIRST_PASS_DONE,
-                                        seq=seq,
-                                    )
-                                )
+                def before_tick(scheduler, context):
+                    tick = context["tick"]
+                    if tick == 0:
+                        self._tick_batches(scheduler, count)
+                        if chunked:
+                            for batch in scheduler.batches.values():
+                                batch.chunked_req = batch.reqs[0]
+                    # Each pair needs two S0 ticks, two S2 ticks and completions.
+                    wave, phase = divmod(tick, 4)
+                    if phase in (2, 3) and 2 * wave + phase - 2 < count:
+                        seq = 2 * wave + phase - 2
+                        self._tick_activation(scheduler, seq, 2)
+                    if wave > 0 and phase in (0, 1):
+                        seq = 2 * (wave - 1) + phase
+                        envelope, wire = self._control_message(
+                            scheduler, PipelineControlKind.COMPLETION, seq=seq
+                        )
+                        wire["next_token_ids"] = torch.tensor([seq + 4])
+                        scheduler.controls.append((envelope, wire))
 
-                    scheduler, context = self._control_loop(
-                        rank=0, core_type=_TickCore, ticks=10, before_tick=before_tick
-                    )
-                    commits = [
-                        wire
+                scheduler, context = self._control_loop(
+                    rank=0,
+                    core_type=_TickCore,
+                    ticks=4 * (count // 2) + 2,
+                    before_tick=before_tick,
+                )
+                self.assertEqual(len(scheduler.actions), 2 * count)
+                self.assertEqual(len(scheduler.finalized), count)
+                self.assertEqual(context["rank_schedule"].inflight_count, 0)
+                self.assertEqual(scheduler._pp_vpp_slot_batch_seqs, [None, None])
+                self.assertNotIn("first_passes", context)
+                self.assertNotIn("pending_chunk_batches", context)
+                self.assertFalse(
+                    any(
+                        wire["kind"] in ("first_pass_done", "prefix_commit")
                         for wire in scheduler.published
-                        if wire["kind"] == PipelineControlKind.PREFIX_COMMIT.value
-                        and wire["batch_seq"] == 0
-                    ]
-                    self.assertEqual(len(commits), 1)
-                    self.assertEqual(
-                        commits[0]["payload"],
-                        {"rid": "request-0", "request_generation": 1, "end": 8},
                     )
-                    self.assertEqual(advanced[0], ("request-0", 1, 8))
-                    self.assertFalse(context["pending_first_pass"])
-                    if "first_passes" in context:
-                        self.assertFalse(context["first_passes"].snapshots)
+                )
+        # A pending materialization must still block reset after slots are empty.
+        loop, context = self._control_loop()
+        loop._pp_flush_idle = lambda: True
+        loop._pp_flush_vote = lambda values: values
+        self.assertTrue(context["flush_idle"]())
+        loop._pp_vpp_pending_materialized.append((0, 0, "request", 1, 8))
+        self.assertFalse(context["flush_idle"]())
+        loop._pp_vpp_pending_materialized.clear()
+        loop._pp_vpp_pending_batch_controls.append((None, {}))
+        self.assertFalse(context["flush_idle"]())
 
     def test_native_ticks_run_two_batch_waves_and_reuse_retired_slots(self):
         def before_tick(scheduler, context):
@@ -692,42 +664,40 @@ class TestSchedulingVPPCore(CustomTestCase):
             rank=0, core_type=_TickCore, ticks=2, before_tick=before_tick
         )
         self.assertEqual(scheduler.actions, [(0, 0), (1, 0)])
-        self.assertEqual(context["pending_chunk_batches"], {0})
+        self.assertEqual(context["rank_schedule"].inflight_count, 2)
         self.assertEqual(scheduler.finalized, [])
 
-    def test_native_ticks_quarantine_next_generation_until_completion_returns(self):
+    def test_native_ticks_reuse_slot_before_delayed_and_duplicate_ack(self):
+        """S1 of B+2 runs before ACK(B); late/duplicate ACK cannot retire B+2."""
         snapshots = {}
 
         def before_tick(scheduler, context):
             tick = context["tick"]
             if tick == 0:
                 self._tick_batches(scheduler, 3)
-            snapshots[tick] = (
-                tuple(scheduler._pp_vpp_slot_batch_seqs),
-                tuple(scheduler.mbs),
-            )
+            snapshots[tick] = tuple(scheduler._pp_vpp_slot_batch_seqs)
             if tick in (0, 1, 2, 3, 4):
                 seq, stage = [(0, 1), (1, 1), (0, 3), (1, 3), (2, 1)][tick]
                 self._tick_activation(scheduler, seq, stage)
-            if tick in (4, 5):
+            if tick in (5, 6, 7):
                 scheduler.controls.append(
                     self._control_message(
                         scheduler,
                         PipelineControlKind.COMPLETION,
-                        seq=tick - 4,
+                        seq=0 if tick < 7 else 1,
                         returned=True,
                     )
                 )
 
         scheduler, context = self._control_loop(
-            rank=1, core_type=_TickCore, ticks=6, before_tick=before_tick
+            rank=1, core_type=_TickCore, ticks=8, before_tick=before_tick
         )
         self.assertEqual(scheduler.actions, [(0, 1), (1, 1), (0, 3), (1, 3), (2, 1)])
-        self.assertEqual(snapshots[4], ((0, 1), (None, None)))
+        self.assertEqual(snapshots[4], (None, None))
+        self.assertEqual(snapshots[5], (2, None))
         self.assertEqual(context["rank_schedule"].slot_batch_seqs, (2, None))
         self.assertEqual(scheduler._pp_vpp_slot_batch_seqs, [2, None])
-        self.assertEqual(scheduler._pp_vpp_early_activations, {})
-        self.assertEqual(scheduler._pp_vpp_ready_proxies, {})
+        self.assertEqual(context["pending_completion_acks"], set())
         self.assertEqual(scheduler.output_waits, [0, 1])
         self.assertEqual(
             [(seq, released) for seq, released, _ in scheduler.finalized],
@@ -828,7 +798,6 @@ class TestSchedulingVPPCore(CustomTestCase):
             PipelineControlKind.CANCEL,
             PipelineControlKind.COMPLETION,
             PipelineControlKind.PREFIX_MATERIALIZED,
-            PipelineControlKind.PREFIX_COMMIT,
         )
         for kind in kinds:
             envelope, wire = self._control_message(scheduler, kind, seq=0)
@@ -869,24 +838,51 @@ class TestSchedulingVPPCore(CustomTestCase):
         action = schedule.dispatch(0, 0, 1)
         self.assertTrue(schedule.complete(action).cancelled)
 
-    def test_returned_completion_retires_only_its_owned_slot(self):
-        scheduler, context = self._control_loop()
-        schedule = context["rank_schedule"]
-        schedule.admit(0)
-        schedule.mark_completed(0)
-        scheduler._pp_vpp_slot_batch_seqs[0] = 0
-        scheduler._pp_vpp_highest_admitted_batch_seq = 0
-        context["pending_chunk_batches"].add(0)
+    def test_pending_ack_prevents_idle_and_flush_after_slots_are_free(self):
+        """A free slot does not make unacknowledged output safe to reset."""
+        from dataclasses import replace
+
+        def before_tick(scheduler, context):
+            tick = context["tick"]
+            if tick == 0:
+                self._tick_batches(scheduler, 2)
+                scheduler._pp_flush_idle = lambda: True
+                scheduler._pp_flush_vote = lambda values: values
+            if tick < 4:
+                seq, stage = [(0, 1), (1, 1), (0, 3), (1, 3)][tick]
+                self._tick_activation(scheduler, seq, stage)
+
+        scheduler, context = self._control_loop(
+            rank=1, core_type=_TickCore, ticks=6, before_tick=before_tick
+        )
+        self.assertEqual(context["rank_schedule"].inflight_count, 0)
+        self.assertEqual(scheduler._pp_vpp_slot_batch_seqs, [None, None])
+        self.assertFalse(context["flush_idle"]())
+        self.assertNotIn(4, scheduler.idle_ticks)
+        self.assertNotIn(5, scheduler.idle_ticks)
+        for field, value in (("runtime_epoch", 2), ("slot_id", 1), ("batch_seq", -1)):
+            bad, bad_wire = self._control_message(
+                scheduler, PipelineControlKind.COMPLETION, seq=0, returned=True
+            )
+            bad = replace(bad, **{field: value})
+            with self.assertRaisesRegex(
+                RuntimeError, "invalid VPP local completion ACK"
+            ):
+                context["handle_control"](bad, bad_wire)
+            self.assertFalse(context["flush_idle"]())
         envelope, wire = self._control_message(
             scheduler, PipelineControlKind.COMPLETION, seq=0, returned=True
         )
         context["handle_control"](envelope, wire)
-        self.assertEqual(schedule.inflight_count, 0)
-        self.assertEqual(scheduler._pp_vpp_slot_batch_seqs, [None, None])
-        self.assertEqual(context["pending_chunk_batches"], set())
-        self.assertEqual(list(scheduler._pp_vpp_control_outbox), [])
-        with self.assertRaisesRegex(RuntimeError, "does not own its slot"):
-            context["handle_control"](envelope, wire)
+        self.assertFalse(context["flush_idle"]())
+        envelope, wire = self._control_message(
+            scheduler, PipelineControlKind.COMPLETION, seq=1, returned=True
+        )
+        context["handle_control"](envelope, wire)
+        self.assertTrue(context["flush_idle"]())
+        # A delayed duplicate stays a no-op even after both slots are free.
+        context["handle_control"](envelope, wire)
+        self.assertTrue(context["flush_idle"]())
 
     def test_request_ring_preserves_payload_and_stops_at_its_source(self):
         scheduler, context = self._control_loop()
@@ -1800,11 +1796,239 @@ class TestSchedulingVPPCore(CustomTestCase):
         self.assertEqual(list(scheduler._pp_vpp_fixed_waves), [[2, 3]])
         scheduler._pp_vpp_ready_proxies[(3, 2)] = PPProxyTensors({})
         self.assertIsNone(scheduler._pp_vpp_fixed_next_task(schedule))
-        # Without a first-pass alternative, preserve the normal GPU dependency.
+        # Even without a first-pass alternative, require the receive fence.
         scheduler._pp_vpp_ready_proxies[(2, 2)] = PPProxyTensors(
             {"_vpp_local_recv_event": SimpleNamespace(query=lambda: False)}
         )
+        self.assertIsNone(scheduler._pp_vpp_fixed_next_task(schedule))
+        scheduler._pp_vpp_ready_proxies[(2, 2)] = PPProxyTensors(
+            {"_vpp_local_recv_event": SimpleNamespace(query=lambda: True)}
+        )
         self.assertEqual(scheduler._pp_vpp_fixed_next_task(schedule), (2, 2))
+
+    def test_partial_wave_ready_second_pass_precedes_new_first_pass(self):
+        """A reconstructed head must not lose a stage call just to fill a wave."""
+        for gpu_ready, peer_ready in (
+            (False, False),
+            (False, True),
+            (True, False),
+            (True, True),
+        ):
+            with self.subTest(gpu_ready=gpu_ready, peer_ready=peer_ready):
+                scheduler = self._fixed_scheduler()
+                schedule = PipelineRankSchedule(0, 2, 2, 4)
+                schedule.admit(0)
+                schedule.admit(1)
+                first = scheduler._pp_vpp_fixed_select_tp_action(
+                    schedule, 0, lambda batch, stage: True
+                )
+                schedule.complete(first)
+                scheduler._pp_vpp_ready_proxies[(0, 2)] = PPProxyTensors(
+                    {"_vpp_local_recv_event": SimpleNamespace(query=lambda: gpu_ready)}
+                )
+                scheduler._pp_vpp_fixed_received.append((0, 2))
+                scheduler._pp_vpp_arrivals.append((0, 2))
+
+                def vote(values):
+                    return torch.tensor([list(values), [int(peer_ready)]])
+
+                with patch.object(
+                    scheduler, "_pp_vpp_all_gather_cpu_state", side_effect=vote
+                ):
+                    action = scheduler._pp_vpp_fixed_select_tp_action(
+                        schedule, 1, lambda batch, stage: True
+                    )
+                ready = gpu_ready and peer_ready
+                self.assertEqual(
+                    (action.batch_seq, action.stage_id), (0, 2) if ready else (1, 0)
+                )
+                schedule.complete(action)
+                if ready:
+                    self.assertFalse(scheduler._pp_vpp_fixed_waves)
+                    following = scheduler._pp_vpp_fixed_select_tp_action(
+                        schedule, 2, lambda batch, stage: True
+                    )
+                    self.assertEqual((following.batch_seq, following.stage_id), (1, 0))
+                    schedule.complete(following)
+                    self.assertEqual(list(scheduler._pp_vpp_fixed_waves), [[1]])
+                else:
+                    self.assertEqual(list(scheduler._pp_vpp_fixed_waves), [[0, 1]])
+                    scheduler._pp_vpp_ready_proxies[(0, 2)] = PPProxyTensors({})
+                    following = scheduler._pp_vpp_fixed_select_tp_action(
+                        schedule, 2, lambda batch, stage: True
+                    )
+                    self.assertEqual((following.batch_seq, following.stage_id), (0, 2))
+                    schedule.complete(following)
+                    self.assertEqual(list(scheduler._pp_vpp_fixed_waves), [[1]])
+                scheduler._pp_vpp_ready_proxies[(1, 2)] = PPProxyTensors({})
+                scheduler._pp_vpp_fixed_received.append((1, 2))
+                scheduler._pp_vpp_arrivals.append((1, 2))
+                last = scheduler._pp_vpp_fixed_select_tp_action(
+                    schedule, 3, lambda batch, stage: True
+                )
+                self.assertEqual((last.batch_seq, last.stage_id), (1, 2))
+                schedule.complete(last)
+                self.assertFalse(scheduler._pp_vpp_fixed_waves)
+                self.assertEqual(list(scheduler._pp_vpp_fixed_received), [])
+                self.assertIsNone(scheduler._pp_vpp_fixed_next_task(schedule))
+
+    def test_partial_wave_without_new_first_pass_waits_for_all_tp(self):
+        """A lone S2 cannot enter collectives while a peer still lacks its input."""
+        scheduler = self._fixed_scheduler()
+        schedule = PipelineRankSchedule(0, 2, 2, 2)
+        schedule.admit(0)
+        action = scheduler._pp_vpp_fixed_select_tp_action(
+            schedule, 0, lambda batch, stage: True
+        )
+        schedule.complete(action)
+        scheduler._pp_vpp_ready_proxies[(0, 2)] = PPProxyTensors({})
+        scheduler._pp_vpp_fixed_received.append((0, 2))
+        scheduler._pp_vpp_arrivals.append((0, 2))
+        with patch.object(
+            scheduler,
+            "_pp_vpp_all_gather_cpu_state",
+            return_value=torch.tensor([[1], [0]]),
+        ):
+            self.assertIsNone(
+                scheduler._pp_vpp_fixed_select_tp_action(
+                    schedule, 1, lambda batch, stage: True
+                )
+            )
+        self.assertEqual(list(scheduler._pp_vpp_fixed_waves), [[0]])
+        action = scheduler._pp_vpp_fixed_select_tp_action(
+            schedule, 2, lambda batch, stage: True
+        )
+        self.assertEqual((action.batch_seq, action.stage_id), (0, 2))
+        schedule.complete(action)
+        self.assertFalse(scheduler._pp_vpp_fixed_waves)
+
+    def test_merged_head_vote_preserves_peer_fences_credits_and_fifo(self):
+        """Either lane's unfinished receive or full send window must gate dispatch."""
+        for gpu_ready in (False, True):
+            for peer_ready in (False, True):
+                for local_credit in (False, True):
+                    for peer_credit in (False, True):
+                        with self.subTest(
+                            gpu_ready=gpu_ready,
+                            peer_ready=peer_ready,
+                            local_credit=local_credit,
+                            peer_credit=peer_credit,
+                        ):
+                            scheduler = self._fixed_scheduler()
+                            schedule = PipelineRankSchedule(0, 2, 2, 4)
+                            schedule.admit(0)
+                            schedule.admit(1)
+                            action = scheduler._pp_vpp_fixed_select_tp_action(
+                                schedule, 0, lambda batch, stage: True
+                            )
+                            schedule.complete(action)
+                            scheduler._pp_vpp_ready_proxies[(0, 2)] = PPProxyTensors(
+                                {
+                                    "_vpp_local_recv_event": SimpleNamespace(
+                                        query=lambda: gpu_ready
+                                    ),
+                                }
+                            )
+                            scheduler._pp_vpp_fixed_received.append((0, 2))
+                            scheduler._pp_vpp_arrivals.append((0, 2))
+                            # The later S2 must never bypass the head.
+                            scheduler._pp_vpp_ready_proxies[(1, 2)] = PPProxyTensors({})
+                            pending = deque(
+                                []
+                                if local_credit
+                                else [
+                                    SimpleNamespace(poll=lambda: False),
+                                    SimpleNamespace(poll=lambda: False),
+                                ]
+                            )
+                            calls = []
+
+                            def vote(values):
+                                calls.append(tuple(values))
+                                return torch.tensor(
+                                    [
+                                        list(values),
+                                        [int(peer_ready), int(peer_credit)],
+                                    ]
+                                )
+
+                            with patch.object(
+                                scheduler,
+                                "_pp_vpp_all_gather_cpu_state",
+                                side_effect=vote,
+                            ):
+                                result = scheduler._pp_vpp_fixed_select_tp_action(
+                                    schedule, 1, lambda batch, stage: True, pending
+                                )
+                            self.assertEqual(
+                                calls, [(int(gpu_ready), int(local_credit))]
+                            )
+                            if local_credit and peer_credit:
+                                expected = (
+                                    (0, 2) if gpu_ready and peer_ready else (1, 0)
+                                )
+                                self.assertEqual(
+                                    (result.batch_seq, result.stage_id), expected
+                                )
+                            else:
+                                self.assertIsNone(result)
+                                self.assertIsNone(schedule.running)
+                                self.assertEqual(
+                                    list(scheduler._pp_vpp_fixed_waves), [[0]]
+                                )
+                                self.assertEqual(
+                                    list(scheduler._pp_vpp_fixed_received), [(0, 2)]
+                                )
+
+    def test_merged_credit_snapshot_is_reaped_and_never_reused(self):
+        """A new blocked queue must invalidate the previous dispatch's credit."""
+        scheduler = self._fixed_scheduler()
+        schedule = PipelineRankSchedule(0, 2, 2, 4)
+        schedule.admit(0)
+        schedule.admit(1)
+        first = scheduler._pp_vpp_fixed_select_tp_action(
+            schedule, 0, lambda batch, stage: True
+        )
+        schedule.complete(first)
+        for batch in (0, 1):
+            scheduler._pp_vpp_ready_proxies[(batch, 2)] = PPProxyTensors({})
+            scheduler._pp_vpp_fixed_received.append((batch, 2))
+            scheduler._pp_vpp_arrivals.append((batch, 2))
+        pending = deque(
+            [
+                SimpleNamespace(poll=lambda: True),
+                SimpleNamespace(poll=lambda: True),
+            ]
+        )
+        second = scheduler._pp_vpp_fixed_select_tp_action(
+            schedule, 1, lambda batch, stage: True, pending
+        )
+        self.assertEqual((second.batch_seq, second.stage_id), (0, 2))
+        self.assertFalse(pending)
+        schedule.complete(second)
+        first = scheduler._pp_vpp_fixed_select_tp_action(
+            schedule, 2, lambda batch, stage: True, pending
+        )
+        self.assertEqual((first.batch_seq, first.stage_id), (1, 0))
+        schedule.complete(first)
+        pending.extend(
+            [
+                SimpleNamespace(poll=lambda: False),
+                SimpleNamespace(poll=lambda: False),
+            ]
+        )
+        self.assertIsNone(
+            scheduler._pp_vpp_fixed_select_tp_action(
+                schedule, 3, lambda batch, stage: True, pending
+            )
+        )
+        self.assertEqual(list(scheduler._pp_vpp_fixed_waves), [[1]])
+        pending.clear()
+        final = scheduler._pp_vpp_fixed_select_tp_action(
+            schedule, 4, lambda batch, stage: True, pending
+        )
+        self.assertEqual((final.batch_seq, final.stage_id), (1, 2))
+        self.assertFalse(scheduler._pp_vpp_fixed_waves)
 
     def test_configured_slots_keep_two_batch_waves_and_reuse_retired_slots(self):
         for slots in (2, 3, 4, 8, 16):
@@ -2983,20 +3207,39 @@ class TestNativeVPPAdapter(CustomTestCase):
                 raise RuntimeError("planning failed")
         self.assertIs(scheduler.chunked_req, req)
 
-    def test_prefix_publication_preserves_span_until_native_result_processing(self):
-        """Publishing remote completion cannot erase the span just executed."""
+    def test_prefix_admission_validates_actual_batch_before_any_plan(self):
+        """No RID lookup or reused slot may validate a different incarnation."""
         scheduler = object.__new__(SchedulerVPPMixin)
-        req = SimpleNamespace(
-            prefix_len=4,
-            extend_end=8,
-            session_generation=0,
-            kv=SimpleNamespace(holds_kv=True, kv_allocated_len=8),
+        scheduler._vpp_layout = SimpleNamespace(logical_size=4)
+        scheduler._pp_vpp_prefix_registry = PipelinePrefixRegistry()
+        scheduler._pp_vpp_find_req = lambda rid: self.fail(
+            "admission must use batch requests"
         )
-        scheduler._pp_vpp_find_req = lambda rid: req
-        scheduler._pp_vpp_advance_prefix_mapping("request", 0, 8)
-        self.assertEqual(req.extend_end - req.prefix_len, 4)
+
+        def request(generation, allocated=8):
+            return SimpleNamespace(
+                rid="request",
+                prefix_len=4,
+                extend_end=8,
+                session_generation=generation,
+                skip_radix_cache_insert=False,
+                kv=SimpleNamespace(holds_kv=True, kv_allocated_len=allocated),
+            )
+
+        old, new = request(1), request(2)
+        batch = SimpleNamespace(reqs=[old, new], prefix_lens=[4, 4], extend_lens=[4, 5])
         with self.assertRaisesRegex(RuntimeError, "allocated request row"):
-            scheduler._pp_vpp_advance_prefix_mapping("request", 0, 9)
+            scheduler._pp_vpp_register_prefix_batch(batch)
+        self.assertIsNone(scheduler._pp_vpp_prefix_registry.get("request", 1))
+        self.assertFalse(old.skip_radix_cache_insert)
+        batch.extend_lens[1] = 4
+        scheduler._pp_vpp_register_prefix_batch(batch)
+        self.assertEqual(old.extend_end - old.prefix_len, 4)
+        self.assertEqual(new.extend_end - new.prefix_len, 4)
+        for generation in (1, 2):
+            entry = scheduler._pp_vpp_prefix_registry.get("request", generation)
+            self.assertEqual((entry.planned_end, entry.committed_end), (8, 4))
+            self.assertTrue(entry.locked)
 
     def test_scheduler_mro_resolves_native_adapter_hooks(self):
         """An earlier PP mixin must not shadow the VPP runtime entry."""
