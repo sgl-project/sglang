@@ -31,7 +31,7 @@ The following table summarizes the A3 and A5 script settings. For parameter deta
 | MoE communication | `--moe-a2a-backend deepep` and `--deepep-mode auto` | `--moe-a2a-backend deepep` and `--deepep-mode auto` |
 | DP language-model head | `--enable-dp-lm-head` | `--enable-dp-lm-head` |
 | NPU graph decode batch sizes | `--cuda-graph-bs-decode 1 2 4 8 16 25` | `--cuda-graph-bs-decode 1 2 4 8 16 25` |
-| DSPARK | Disabled by default. When enabled, also sets draft-model quantization to `modelslim` and draft KV cache dtype to `bf16`. | Disabled by default; optional arguments are included in the script. |
+| DSpark | Disabled by default. When enabled, also sets draft-model quantization to `modelslim` and draft KV cache dtype to `bf16`. | Disabled by default; optional arguments are included in the script. |
 
 
 ## Prerequisites
@@ -230,7 +230,7 @@ DIST_INIT_ADDR="${MASTER_ADDR}:${DIST_PORT}"
 export HCCL_SOCKET_IFNAME="$HCCL_IF"
 DSPARK_ARGS=()
 
-# Speculative decoding (DSPARK)
+# Speculative decoding (DSpark)
 ENABLE_DSPARK="${ENABLE_DSPARK:-0}"
 if [[ "$ENABLE_DSPARK" == "1" ]]; then
   export SGLANG_ENABLE_SPEC_V2=1
@@ -353,7 +353,7 @@ DIST_INIT_ADDR="${MASTER_ADDR}:${DIST_PORT}"
 export HCCL_SOCKET_IFNAME="$HCCL_IF"
 DSPARK_ARGS=()
 
-# Speculative decoding (DSPARK)
+# Speculative decoding (DSpark)
 ENABLE_DSPARK="${ENABLE_DSPARK:-0}"
 if [[ "$ENABLE_DSPARK" == "1" ]]; then
   export SGLANG_ENABLE_SPEC_V2=1
@@ -405,37 +405,47 @@ python3 -m sglang.launch_server \
 
 ## Functional verification
 
-Once the server prints `The server is fired up and ready to roll!` in the terminal, it is ready to accept requests. For
-more testing examples (health checks, Generate, Chat Completions, and port usage), see
-[Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
-
-Send a chat completion request to the service endpoint on port `30000`:
+The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
+Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
+`docker exec -it ${NAME} bash` session) and invoke the model:
 
 ```shell
-curl -i http://127.0.0.1:30000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"dsv41","messages":[{"role":"user","content":"Hello"}]}'
+curl http://127.0.0.1:30000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "What is the capital of France?"}]
+  }'
 ```
 
-Expected result: an HTTP 200 response containing a generated answer.
+Expected result: an HTTP 200 response with the generated text containing "Paris".
+
+<Tip>
+The commands on this page assume the default service address `127.0.0.1:30000` of the single-node deployment above. If you
+started the service with a different `--host` or `--port`, replace the address in these commands accordingly.
+</Tip>
 
 For a multi-node deployment, send the request to the service endpoint reachable from the client, typically on the
 rank-0 node (`MASTER_ADDR`). The service output is displayed in the terminal on each node.
 
+For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
+see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
+
 ## Accuracy evaluation
 
-A quick GSM8K accuracy check with `sgl-eval`:
+A quick accuracy check on GSM8K with `sgl-eval`:
 
-```bash
+```shell
 sgl-eval run gsm8k \
-  --model /path/to/model-checkpoint \
   --base-url http://127.0.0.1:30000/v1 \
-  --num-examples 10 \
-  --max-tokens 16384
+  --num-examples 10 --max-tokens 16384
 ```
 
-If the shell reports `sgl-eval: command not found`, install it with `pip install sgl-eval==0.1.3` and run the command again. If you do not want to change the server's Python environment, install it in an isolated venv instead;
-Replace `/path/to/model-checkpoint` with the checkpoint path used by the server. For multi-node deployment, use the service address reachable from the client.
+If the shell reports `sgl-eval: command not found`, install it with `pip install sgl-eval==0.1.3` and run the command
+again. If you do not want to change the server's Python environment, install it in an isolated venv instead; see
+[How to install sgl-eval in an isolated venv](/docs/hardware-platforms/ascend-npus/faq#10-how-to-install-sgl-eval-in-an-isolated-venv)
+in the FAQ. For multi-node deployment, use the service address reachable from the client.
+
+For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
 
 ### Accuracy Tests
 
@@ -479,26 +489,28 @@ was smoke-tested.
 
 ## Performance
 
-A quick serving benchmark with random input and output lengths:
+A quick performance benchmark with random input/output lengths:
 
-```bash
+```shell
 python -m sglang.benchmark.serving \
-  --dataset-name random \
-  --backend sglang \
-  --host 127.0.0.1 \
-  --port 6688 \
-  --max-concurrency 64 \
-  --num-prompts 64 \
-  --random-input-len 1000 \
-  --random-output-len 100 \
-  --random-range-ratio 1 \
-  --seed 1
+    --dataset-name random \
+    --backend sglang \
+    --host 127.0.0.1 \
+    --port 30000 \
+    --max-concurrency 64 \
+    --num-prompts 64 \
+    --random-input-len 1000 \
+    --random-output-len 100 \
+    --random-range-ratio 1 \
+    --seed 1
 ```
 
-The `sglang` backend benchmarks the `/generate` endpoint. To benchmark the OpenAI-compatible chat endpoint, use
-`--backend sglang-oai-chat`. For multi-node deployment, use the service address reachable from the benchmark client.
-This tutorial does not provide DeepSeek-V4.1-Flash A3 or A5 performance results.
+<Note>
+`--backend sglang` targets `/generate`, so this measures raw text throughput without the chat template or reasoning parser. To benchmark the `/v1/chat/completions` path verified above, use `--backend sglang-oai-chat`.
+</Note>
 
+For multi-node deployment, use the service address reachable from the benchmark client. This tutorial does not provide
+DeepSeek-V4.1-Flash A3 or A5 performance results.
 
 For performance data and benchmark commands, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
 
