@@ -5,10 +5,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-
 
 class TestPerfettoConversion(unittest.TestCase):
     def test_partial_request_does_not_hide_complete_requests(self):
@@ -38,9 +34,7 @@ class TestPerfettoConversion(unittest.TestCase):
             },
             "scopeSpans": [{"spans": spans}],
         }
-        script = (
-            Path(__file__).resolve().parents[4] / "scripts/convert_otel_2_perfetto.py"
-        )
+        script = Path(__file__).resolve().parents[1] / "convert_otel_2_perfetto.py"
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp, "input.json"), Path(tmp, "output.json")
             src.write_text(json.dumps([{"resourceSpans": [batch]}]), encoding="utf-8")
