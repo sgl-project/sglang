@@ -1117,8 +1117,13 @@ def _run_fp8_per_tensor_scale_moe(
     else:
         assert TopKOutputChecker.format_is_bypassed(topk_output)
         config = topk_output.topk_config
+        # DeepSeekV3 routing picks experts from sigmoid(logits) + bias; keep the
+        # gate's FP32 logits so close scores aren't rounded together in BF16.
+        routing_logits = topk_output.router_logits
+        if quant_info.routing_method_type != RoutingMethodType.DeepSeekV3:
+            routing_logits = routing_logits.to(torch.bfloat16)
         result = trtllm_fp8_per_tensor_scale_moe_wrapper(
-            routing_logits=topk_output.router_logits.to(torch.bfloat16),
+            routing_logits=routing_logits,
             routing_bias=config.correction_bias,
             top_k=config.top_k,
             n_group=config.num_expert_group,
