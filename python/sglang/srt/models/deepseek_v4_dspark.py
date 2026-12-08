@@ -1042,12 +1042,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             num_experts=(n_routed_experts + self.num_fused_shared_experts),
         )
 
-        if _uses_stage_local_draft_weights():
-            from sglang.srt.layers.quantization.modelslim.modelslim import (
-                remap_dspark_weight_name_npu as remap,
-            )
-        else:
-            remap = self._remap_dspark_weight_name
+        remap = (
+            _model_ops.stage_local_draft_weight_mapper()
+            if self.uses_own_vocab_modules
+            else self._remap_dspark_weight_name
+        )
         for name, loaded_weight in weights:
             mapped = remap(name)
             if mapped is None:

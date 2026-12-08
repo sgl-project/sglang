@@ -812,7 +812,7 @@ class TestGatherEquivalence(CustomTestCase):
                 patch.object(
                     engram_mod, "resolve_engram_config", return_value=EngramConfig()
                 ),
-                patch.object(engram_mod, "_model_ops", model_ops),
+                patch.object(engram_mod, "_get_model_ops", return_value=model_ops),
                 patch.object(model_ops, "needs_fp8_byte_gather", return_value=True),
                 patch.object(
                     engram_mod,
@@ -861,7 +861,9 @@ def _routing_patches(config, soc_version):
     with (
         patch.object(engram_mod, "resolve_engram_config", return_value=config),
         patch.object(
-            engram_mod, "_model_ops", model_ops if soc_version is not None else None
+            engram_mod,
+            "_get_model_ops",
+            return_value=model_ops if soc_version is not None else None,
         ),
         patch.object(
             engram_mod.torch,

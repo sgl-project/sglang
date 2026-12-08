@@ -5643,7 +5643,6 @@ class DeepseekV4ForCausalLM(
         cache_compressor_weight = {}
         COMPRESSOR_PART = ".compressor.w"
 
-        fuse_wqa_wkv = envs.SGLANG_OPT_FUSE_WQA_WKV.get()
         cache_wqkv_a_weight: dict[str, dict[str, torch.Tensor]] = {}
         skipped_by_group: dict[str, int] = {}
         # V4 checkpoints must load every compressor / indexer tensor.
@@ -5878,9 +5877,12 @@ class DeepseekV4ForCausalLM(
                                     loaded_params.add(param_name)
                                     cache_compressor_weight.pop(key)
                             elif (
-                                fuse_wqa_wkv
-                                and ".compressor." not in name
+                                ".compressor." not in name
                                 and ".engram." not in name
+                                and name.replace(".wq_a.", ".wqkv_a.").replace(
+                                    ".wkv.", ".wqkv_a."
+                                )
+                                in params_dict
                                 and (
                                     name.endswith(".wq_a.weight")
                                     or name.endswith(".wq_a.weight_scale_inv")

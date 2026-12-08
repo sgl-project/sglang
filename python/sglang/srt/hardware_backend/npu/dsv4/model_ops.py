@@ -10,6 +10,7 @@ __all__ = [
     "mhc",
     "rope",
     "uses_stage_local_draft_weights",
+    "stage_local_draft_weight_mapper",
     "needs_fp8_byte_gather",
     "engram_signed_root",
     "supports_engram_host_uva",
@@ -21,6 +22,14 @@ def uses_stage_local_draft_weights() -> bool:
     # The 910 export carries MTP-local QuaRot embedding/head weights;
     # the native 950 draft shares the target vocabulary.
     return not is_npu_arch35()
+
+
+def stage_local_draft_weight_mapper():
+    from sglang.srt.layers.quantization.modelslim.modelslim import (
+        remap_dspark_weight_name_npu,
+    )
+
+    return remap_dspark_weight_name_npu
 
 
 def needs_fp8_byte_gather() -> bool:

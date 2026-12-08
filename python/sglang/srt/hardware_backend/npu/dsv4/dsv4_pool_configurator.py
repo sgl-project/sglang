@@ -88,9 +88,9 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 get_a3_c2_state_bank_count,
             )
 
-            # CompressorV2 addresses complete rings, including TP-padded banks.
-            return get_a3_c2_state_bank_count(num_req_slots), ring_size
-        return super()._c2_state_bank_layout(num_req_slots, ring_size)
+            num_req_slots = get_a3_c2_state_bank_count(num_req_slots)
+        # Both NPU pools expose complete rings via state_cache_page_size.
+        return num_req_slots, ring_size
 
     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (

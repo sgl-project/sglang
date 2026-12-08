@@ -81,7 +81,6 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
-from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -92,12 +91,19 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 
 logger = logging.getLogger(__name__)
-_model_ops = current_platform.get_dsv4_model_ops()
 
 
 _MILLER_RABIN_WITNESSES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
 
 _is_hip = is_hip()
+
+
+@functools.cache
+def _get_model_ops():
+    # EngramHasher is also used on its own; it doesn't need the DSV4 backend.
+    from sglang.srt.platforms import current_platform
+
+    return current_platform.get_dsv4_model_ops()
 
 
 def _cuda_kernels(t: torch.Tensor) -> bool:
@@ -1414,16 +1420,17 @@ class EngramEmbedding(nn.Module):
         # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
         config = resolve_engram_config(len(column_bounds) - 1)
+        model_ops = _get_model_ops()
         if weight_dtype == torch.int8 and config.lookup == EngramLookup.PEER_READ:
             raise ValueError("INT8 Engram requires device-local table shards")
         if config.host_uva:
-            if _model_ops is None or not _model_ops.supports_engram_host_uva():
+            if model_ops is None or not model_ops.supports_engram_host_uva():
                 raise ValueError("--engram-config: host_uva requires an Ascend A2 NPU")
             if weight_dtype != torch.int8:
                 raise ValueError("--engram-config: host_uva requires an INT8 table")
         elif config.placement == EngramPlacement.CPU:
-            if _model_ops is not None:
-                self._offload_backend = _model_ops.make_engram_offload_backend(
+            if model_ops is not None:
+                self._offload_backend = model_ops.make_engram_offload_backend(
                     layout, dim, layer_id, weight_dtype
                 )
                 self._offload_backend.install_params(self)
@@ -1712,7 +1719,7 @@ class EngramEmbedding(nn.Module):
                 # INT8/UINT8 gathers and FP32 arithmetic.
                 weight = weight[local]
                 scale = _e8m0_to_float(scale[local])
-            elif _model_ops is not None and _model_ops.needs_fp8_byte_gather():
+            elif (ops := _get_model_ops()) is not None and ops.needs_fp8_byte_gather():
                 weight = weight.view(torch.uint8)[local].view(torch.float8_e4m3fn)
                 scale = _e8m0_to_float(scale.view(torch.uint8)[local])
             else:
@@ -1918,10 +1925,11 @@ def engram_gate(
     dot = (h * weight * key).sum(-1) * rstd * dim**-0.5
     # Signed square root before the sigmoid, matching the training kernel.
     magnitude = dot.abs().clamp_min(clamp_value).sqrt()
+    model_ops = _get_model_ops()
     signed_root = (
         torch.copysign(magnitude, dot)
-        if _model_ops is None
-        else _model_ops.engram_signed_root(magnitude, dot)
+        if model_ops is None
+        else model_ops.engram_signed_root(magnitude, dot)
     )
     gate = torch.sigmoid(signed_root)
     out = (residual + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(x.dtype)

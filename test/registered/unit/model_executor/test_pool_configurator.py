@@ -2213,17 +2213,23 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 planner.calculate_pool_sizes(budget - 1, 128).max_total_num_tokens, 384
             )
 
-    def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
+    def test_npu_v41_c2_state_budget_matches_physical_rings(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"
         npu_layout = "sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout"
-        with (
-            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
-            patch(f"{npu_layout}.get_a3_c2_state_bank_count", return_value=6),
-            self._planner("v41", None, 128, 128, [2], [0], npu=True) as planner,
-        ):
-            planner.ring_sizes[2] = 8
-            # Six banks, one guard ring, and one guard row round to eight rings.
-            self.assertEqual(planner._get_c2_state_fixed_bytes(2), 64 * 2 * 512 * 4)
+        for arch35, banks in ((False, 6), (True, 3)):
+            with (
+                self.subTest(arch35=arch35),
+                patch(f"{npu_utils}.is_npu_arch35", return_value=arch35),
+                patch(f"{npu_layout}.get_a3_c2_state_bank_count", return_value=6),
+                self._planner("v41", None, 128, 128, [2], [0], npu=True) as planner,
+            ):
+                for ring in (2, 8):
+                    planner.ring_sizes[2] = ring
+                    # One guard ring plus one guard row occupy two whole rings.
+                    rows = (banks + 2) * ring
+                    self.assertEqual(
+                        planner._get_c2_state_fixed_bytes(2), rows * 2 * 512 * 4
+                    )
 
 
 if __name__ == "__main__":

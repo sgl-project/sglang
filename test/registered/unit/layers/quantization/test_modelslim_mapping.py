@@ -83,61 +83,65 @@ class TestModelSlimMapping(CustomTestCase):
             self.assertNotIn(target, other.quant_description)
             self.assertIn(target, ModelSlimConfig.from_config(desc).quant_description)
 
-    def test_arch22_clipped_swiglu_dispatch(self):
+    def test_int8_swiglu_limit_by_transport(self):
         from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig, ascend
         from sglang.srt.layers.moe.utils import MoeA2ABackend
 
-        for model_type, arch, arch22, eager_limit, grouped_fused in (
-            ("deepseek_v41", "DeepseekV4ForCausalLM", True, 10.0, False),
-            ("deepseek_v41", "DeepseekV4ForCausalLMDSpark", True, 10.0, False),
-            ("deepseek_v41", "DeepseekV4ForCausalLM", False, None, False),
-            ("deepseek_v4", "DeepseekV4ForCausalLM", True, None, True),
-            ("deepseek_v4", "DeepseekV4ForCausalLM", False, None, False),
-            ("glm5_next", "Glm5NextForConditionalGeneration", True, None, True),
-            ("deepseek_v41", None, True, None, False),  # Same W2, not ModelSlim.
+        for model_type, arch35, limit, effective_limit, grouped_fused in (
+            ("deepseek_v41", False, 1.0, 1.0, False),
+            ("deepseek_v4", False, 1.0, 1.0, True),
+            ("glm5_next", False, 1.0, 1.0, True),
+            ("deepseek_v41", True, 1.0, None, False),
+            ("deepseek_v4", False, None, None, False),
+            ("glm5_next", False, 0.0, None, False),
         ):
-            hf = SimpleNamespace(model_type=model_type, architectures=[arch])
-            quant = (
-                ModelSlimConfig.from_config({"hf_config": hf})
-                if arch is not None
-                else SimpleNamespace()
-            )
             for cls in (ascend.NPUW4A8Int8MoEMethod, ascend.NPUW8A8Int8MoEMethod):
-                layer = SimpleNamespace(
-                    quant_config=quant, w13_kernel=None, w2_kernel=Mock(spec=cls)
+                config = MoeRunnerConfig(
+                    layer=SimpleNamespace(w13_kernel=None, w2_kernel=Mock(spec=cls)),
+                    swiglu_limit=limit,
                 )
-                config = MoeRunnerConfig(layer=layer, swiglu_limit=10.0)
-                for backend, constructor in (
-                    (MoeA2ABackend.NONE, "NPUSwigluQuant"),
-                    (MoeA2ABackend.DEEPEP, "NPUSwigluDeepEPKernel"),
-                    (MoeA2ABackend.ASCEND_OPS, "NPUSwigluDeepEPKernel"),
+                with (
+                    self.subTest(model=model_type, arch35=arch35, limit=limit, w2=cls),
+                    patch.object(ascend, "is_npu_arch35", return_value=arch35),
+                    patch.object(
+                        ascend,
+                        "process_model_config",
+                        return_value=SimpleNamespace(
+                            hf_config=SimpleNamespace(model_type=model_type)
+                        ),
+                    ),
+                    patch.object(ascend, "get_moe_a2a_backend") as backend,
                 ):
-                    with (
-                        self.subTest(
-                            quant=quant, arch22=arch22, kernel=cls, backend=backend
-                        ),
-                        patch.object(ascend, "is_npu_arch22", return_value=arch22),
-                        patch.object(
-                            ascend,
-                            "process_model_config",
-                            return_value=SimpleNamespace(hf_config=hf),
-                        ),
-                        patch.object(
-                            ascend, "get_moe_a2a_backend", return_value=backend
-                        ),
-                        patch.object(ascend, constructor) as activation,
-                    ):
-                        ascend.AscendRunnerCore(config)
-                        activation.assert_called_once()
-                        kwargs = activation.call_args.kwargs
-                        if backend is MoeA2ABackend.NONE:
-                            self.assertEqual(kwargs["swiglu_limit"], eager_limit)
-                        else:
+                    backend.return_value = MoeA2ABackend.NONE
+                    inner = ascend.AscendRunnerCore(config).activation
+                    self.assertIsInstance(inner, ascend.NPUSwigluQuant)
+                    self.assertEqual(inner.swiglu_limit, effective_limit)
+                    if effective_limit is not None:
+                        # With L=1 both gates clip to 1, the two up values to 1
+                        # and 0.5. Check the actual W2 inputs, not just dispatch.
+                        x = torch.tensor([[4.0, 1.0, 2.0, 0.5], [0.0, 0.0, 0.0, 0.0]])
+                        codes, scales = inner._apply_activation(x)
+                        torch.testing.assert_close(
+                            codes, torch.tensor([[127, 64], [0, 0]], dtype=torch.int8)
+                        )
+                        torch.testing.assert_close(
+                            scales,
+                            torch.tensor(
+                                [torch.sigmoid(torch.tensor(1.0)) / 127, 1e-30]
+                            ),
+                            atol=0,
+                            rtol=1e-6,
+                        )
+
+                    for grouped in (MoeA2ABackend.DEEPEP, MoeA2ABackend.ASCEND_OPS):
+                        backend.return_value = grouped
+                        with patch.object(
+                            ascend, "NPUSwigluDeepEPKernel"
+                        ) as activation:
+                            ascend.AscendRunnerCore(config)
+                            kwargs = activation.call_args.kwargs
+                            self.assertEqual(kwargs["swiglu_limit"], effective_limit)
                             self.assertEqual(kwargs["fused_limit"], grouped_fused)
-                            self.assertEqual(
-                                kwargs["swiglu_limit"],
-                                10.0 if grouped_fused else eager_limit,
-                            )
 
     def test_clipped_swiglu_quant_preserves_pre_silu_limit(self):
         from sglang.srt.hardware_backend.npu.moe.activation import _clipped_swiglu_quant
@@ -240,7 +244,13 @@ class TestModelSlimMapping(CustomTestCase):
 
         # The 1017 W8A8 export has FLOAT attention inputs despite its INT8 experts.
         q, kv = torch.arange(24, dtype=torch.bfloat16).view(6, 4).split((2, 4))
-        source = [("layers.0.attn.wkv.weight", kv), ("layers.0.attn.wq_a.weight", q)]
+        source = [
+            ("layers.0.attn.wkv.weight", kv),
+            ("layers.0.attn.wq_a.weight", q),
+            # A FLOAT projection has no destination for optional checkpoint scales.
+            ("layers.0.attn.wkv.scale", torch.ones(4, 1)),
+            ("layers.0.attn.wq_a.scale", torch.ones(2, 1)),
+        ]
         x = torch.eye(4, dtype=q.dtype)
         prefix = "model.layers.0.self_attn."
         cfg = ModelSlimConfig(
