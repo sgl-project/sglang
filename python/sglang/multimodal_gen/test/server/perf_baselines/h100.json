@@ -4180,6 +4180,53 @@
             "load_peak_host_anon_mb": null,
             "runtime_peak_host_anon_mb": null,
             "estimated_full_test_time_s": 420.0
+        },
+        "vidu_s3_avatar_mini": {
+            "stages_ms": {
+                "ViduS3TextEncodingStage": 284.39,
+                "ViduS3AudioEncodingStage": 305.46,
+                "ViduS3MediaStage": 19.84,
+                "ViduS3VisualEncodingStage": 744.54,
+                "ViduS3BackboneStage": 1393.42,
+                "ViduS3RefineDecodeStage": 3736.26,
+                "per_frame_generation": null
+            },
+            "denoise_step_ms": {},
+            "expected_e2e_ms": 6487.75,
+            "expected_load_ms": 29936.37,
+            "expected_avg_denoise_ms": 0.0,
+            "expected_median_denoise_ms": 0.0,
+            "load_peak_vram_mb": 26852.0,
+            "runtime_peak_vram_mb": 44758.0,
+            "warmup_peak_vram_mb": 0.0,
+            "load_peak_allocated_mb": 26696.17,
+            "runtime_peak_allocated_mb": 38196.95,
+            "load_peak_host_anon_mb": 2279.54,
+            "runtime_peak_host_anon_mb": 2279.54,
+            "estimated_full_test_time_s": 45.2
+        },
+        "vidu_s3_editing_mini": {
+            "stages_ms": {
+                "ViduS3TextEncodingStage": 279.4,
+                "ViduS3MediaStage": 54.05,
+                "ViduS3VisualEncodingStage": 2066.76,
+                "ViduS3BackboneStage": 1235.04,
+                "ViduS3RefineDecodeStage": 4623.71,
+                "per_frame_generation": null
+            },
+            "denoise_step_ms": {},
+            "expected_e2e_ms": 8262.49,
+            "expected_load_ms": 26865.62,
+            "expected_avg_denoise_ms": 0.0,
+            "expected_median_denoise_ms": 0.0,
+            "load_peak_vram_mb": 16590.0,
+            "runtime_peak_vram_mb": 34520.0,
+            "warmup_peak_vram_mb": 0.0,
+            "load_peak_allocated_mb": 16439.6,
+            "runtime_peak_allocated_mb": 24628.9,
+            "load_peak_host_anon_mb": 2028.0,
+            "runtime_peak_host_anon_mb": 2028.0,
+            "estimated_full_test_time_s": 40.2
         }
     }
 }

@@ -1778,6 +1778,7 @@ STANDALONE_FILES = {
         "../single_test_file/test_generate_zimage_turbo_cli.py",
         "../single_test_file/test_nomas_offline.py",
         "../single_test_file/test_update_weights_from_disk.py",
+        "test_server_vidu_s3.py",
     ],
     "2-gpu": [
         "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py",
@@ -1867,6 +1868,8 @@ STANDALONE_FILE_EST_TIMES = {
         # This is a partitioning estimate, not a performance gate.
         "../single_test_file/test_nomas_offline.py": 100.0,
         "../single_test_file/test_update_weights_from_disk.py": 200.0,
+        # H200 with cached weights: Avatar and Editing Mini servers, 101 s
+        "test_server_vidu_s3.py": 150.0,
     },
     "2-gpu": {
         "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py": 450.0,
