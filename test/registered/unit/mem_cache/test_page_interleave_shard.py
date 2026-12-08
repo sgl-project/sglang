@@ -2094,6 +2094,8 @@ class TestShardedStorageAttach(CustomTestCase):
                     )
                     config = controller.storage_config
                     self.assertTrue(config.kv_sharded_store)
+                    # A rank reads only its own pages: no read-rate samples.
+                    self.assertFalse(controller._samples_prefetch_read)
                     self.assertEqual(config.model_name, "model-dtype_float16")
                     self.assertEqual(
                         config.is_storage_writer, cp_rank * 2 + tp_rank in writers
@@ -2315,6 +2317,7 @@ class TestShardedStorageAttach(CustomTestCase):
         create_backend.assert_called_once_with("dynamic", config, pool)
         self.assertEqual(config.model_name, "model-external-format-dtype_float16")
         self.assertFalse(config.kv_sharded_store)
+        self.assertTrue(controller._samples_prefetch_read)
         self.assertTrue(controller.backup_skip)
         self.assertEqual(controller.page_get_func, controller._generic_page_get)
         self.assertEqual(controller.page_set_func, controller._generic_page_set)

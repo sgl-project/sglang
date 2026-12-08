@@ -73,7 +73,10 @@ class TestBatchResultPublish(CustomTestCase):
         ]:
             with self.subTest(mode=mode):
                 batch = SimpleNamespace(
-                    reqs=[], forward_mode=mode, is_dllm=lambda: False
+                    reqs=[],
+                    forward_mode=mode,
+                    is_dllm=lambda: False,
+                    prefill_stats=None,
                 )
                 s.process_batch_result(batch, MagicMock())
                 s.publish_load_snapshot.assert_called_with(force=forced)

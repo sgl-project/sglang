@@ -750,6 +750,7 @@ class TestEarliestCompletionPrefetch(unittest.TestCase):
             hash_value=["h"] * pages,
             host_indices=torch.arange(pages),
             is_terminated=lambda: False,
+            kv_event_metadata=None,
         )
         self.assertEqual(
             super(HybridCacheController, cc)._page_transfer(operation), pages
