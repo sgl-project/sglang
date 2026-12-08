@@ -2757,6 +2757,10 @@ class FlashAttentionBackend(AttentionBackend):
                     cache_seqlens = metadata.pa_swa_cache_seqlens
                     window_size = (-1, -1)
                     pa_swa_active = True
+                if ver == 3 and window_size[0] >= 0 and self.deterministic_inference:
+                    page_table = _keep_fa3_window(
+                        page_table, page_size=self.page_size, window_left=window_size[0]
+                    )
 
                 q_reshaped = q.contiguous().view(
                     -1, layer.tp_q_head_num, layer.head_dim
