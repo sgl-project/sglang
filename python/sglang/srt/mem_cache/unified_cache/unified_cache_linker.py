@@ -279,7 +279,10 @@ class UnifiedCacheLinker(ABC):
         return None
 
     def submit_lookup(
-        self, rid: str, transfers: list[PoolTransfer]
+        self,
+        rid: str,
+        transfers: list[PoolTransfer],
+        peer_hint: Optional[str] = None,
     ) -> Future[PrefetchLookupResult] | None:
         """Submit a non-blocking lookup."""
         logger.warning_once(
