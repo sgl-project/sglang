@@ -35,6 +35,22 @@ pre-commit run --all-files
 - Documentation links and anchors are checked with Mintlify in CI. To run the same version locally, install it with `npm install -g mint@4.2.559`, then run `cd docs && mint broken-links --check-anchors --check-redirects`.
 - The manual `lychee` pre-commit hook checks links in the repository-level `README.md`: `pre-commit run --hook-stage manual lychee --all-files`.
 
+### License headers
+
+Every Python, CUDA, C++, and Rust source file you create or modify must carry an SPDX license header within its first 30 lines (`//` instead of `#` for CUDA/C++/Rust):
+
+```
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+```
+
+- **New files** use the header above. Do not add company copyright notices.
+- **Existing files**: when you modify a file that has no SPDX header, add the standard header above. Never add any other copyright holder or license identifier to an existing SGLang file.
+- **Third-party ports** keep their original copyright notice and must use an allowlisted permissive license (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0`). Importing code from a project whose copyright holder is not yet in the tree requires adding the holder to `ALLOWED_COPYRIGHT_HOLDERS` in `scripts/lint/check_license_headers.py` with a justification.
+- The copyright line is recommended but optional; a license-only `# SPDX-License-Identifier: Apache-2.0` line is accepted.
+
+The `check-license-header` pre-commit hook and the Lint workflow enforce this as a ratchet: only files touched by a commit or PR are checked, and pre-existing files without headers are grandfathered until modified.
+
 ## Run and add unit tests
 
 If you add a feature or fix a bug, add focused regression coverage when the test protects a concrete behavior, invariant, or bookkeeping contract.
