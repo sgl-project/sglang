@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
     device_uses_allocator,
     get_allocator_from_storage,
+    hip_host_memory_is_gtt,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
@@ -44,15 +45,24 @@ HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
 
 
+def fixed_host_token_capacity(host_size: float, size_per_token: int) -> int:
+    """Tokens a --hicache-size host pool holds, before the padding page."""
+    return int(host_size * 1e9 // size_per_token)
+
+
 def prepare_page_unified_write_back_staging(
     geometry: PageUnifiedLayout,
     *,
     dtype: torch.dtype,
     device: torch.device,
-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
+    page_capacity: int | None = None,
     staging: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Prepare scratch before KV sizing, or reuse it when the host pool is built."""
+    """Prepare scratch before KV sizing, or reuse it when the host pool is built.
+
+    ``page_capacity`` bounds the scratch by the host pool's pages; None leaves
+    only the per-round chunk.
+    """
     if not (
         (_is_cuda or _is_hip)
         and can_use_page_unified_write_back_jit_kernel(
@@ -66,7 +76,10 @@ def prepare_page_unified_write_back_staging(
             "and load-back JIT kernels, which could not be built for a "
             f"{geometry.group_bytes}-byte {row_kind} row."
         )
-    shape = geometry.page_dims(min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK))
+    page_num = _WRITE_BACK_STAGING_PAGE_CHUNK
+    if page_capacity is not None:
+        page_num = min(page_capacity, page_num)
+    shape = geometry.page_dims(page_num)
     if staging is None:
         return torch.empty(shape, dtype=dtype, device=device)
     if (
@@ -149,6 +162,8 @@ def _hugetlb_supported(
         and device is not None
         and device_uses_allocator(device)
         and allocator.supports_hugetlb()
+        # hipHostMalloc takes no hugepages, so its pools get no hugetlb credit
+        and not hip_host_memory_is_gtt(allocator)
     )
 
 
@@ -229,6 +244,12 @@ def host_memory_budget_plain_hugetlb(
             else free_hugetlb_bytes
         )
     ranks = ranks_per_host()
+    # ROCm pins host memory only up to the amdgpu TTM page limit and free GTT
+    if is_hip():
+        from sglang.srt.mem_cache.pool_host.rocm_budget import clamp_plain_budget
+
+        plain_share = clamp_plain_budget(plain=plain // ranks, allocator=allocator)
+        return plain_share, pool // ranks
     return plain // ranks, pool // ranks
 
 
@@ -410,6 +431,11 @@ class HostKVCache(abc.ABC):
     # Names this pool's page byte format in storage keys when it has one of its
     # own, so pages persisted in another format miss instead of loading.
     storage_format_tag: Optional[str] = None
+    # Page strides are multiples of this many bytes (get_storage_page_align); the
+    # bytes from a page's end up to the next multiple belong to that page.
+    storage_page_align = 1
+    # Whether a retraction backup into this pool needs the host to wait for its copy.
+    backup_needs_host_wait = False
 
     def __init__(
         self,
@@ -463,7 +489,8 @@ class HostKVCache(abc.ABC):
         else:
             if host_size > 0:
                 self.size = sync_fixed_hicache_size(
-                    int(host_size * 1e9 // self.size_per_token), host_size
+                    fixed_host_token_capacity(host_size, self.size_per_token),
+                    host_size,
                 )
             else:
                 self.size = int(device_capacity_tokens * host_to_device_ratio)
@@ -612,6 +639,19 @@ class HostKVCache(abc.ABC):
         """
         return token_indices[:: self.page_size] // self.page_size
 
+    def _page_unified_buffer_meta(
+        self, indices: torch.Tensor
+    ) -> tuple[list[int], list[int]]:
+        """One (address, size) run per page; unified L3 chunks cut it by span."""
+        assert len(indices) % self.page_size == 0
+        bytes_per_page = self.page_unified_layout.bytes_per_page
+        base = self.kv_buffer.data_ptr()
+        ptr_list = [
+            base + page_id * bytes_per_page
+            for page_id in self._page_ids(indices).tolist()
+        ]
+        return ptr_list, [bytes_per_page] * len(ptr_list)
+
     def _init_page_unified_staging(self, staging: torch.Tensor | None = None) -> None:
         """Device-side scratch the write-back relayouts into before the D2H.
 
@@ -646,14 +686,6 @@ class HostKVCache(abc.ABC):
         if not self._is_device_layer_sharded(device_pool):
             return 0, device_pool.layer_num
         return device_pool._owned_local_layer_range()
-
-    def _effective_host_layer_num(self, device_pool=None) -> int:
-        """Number of layers the host pool allocates for this rank."""
-        device_pool = device_pool or self.device_pool
-        if not self._is_device_layer_sharded(device_pool):
-            return device_pool.layer_num
-        shard_size = device_pool.layer_shard_size
-        return (device_pool.layer_num + shard_size - 1) // shard_size
 
     def _is_device_layer_owned(self, device_pool, layer_id: int) -> bool:
         start, end = self._device_owned_layer_range(device_pool)
@@ -795,10 +827,6 @@ class HostKVCache(abc.ABC):
 
     @synchronized
     def clear(self):
-        # Initialize memory states and tracking structures.
-        self.mem_state = torch.zeros(
-            (self.logical_size,), dtype=torch.uint8, device=self.device
-        )
         self.free_slots = torch.arange(self.logical_size, dtype=torch.int64)
         # Keep freed chunks aside and consume them lazily from alloc() to avoid
         # concatenating a large free-list on every host-pool free.

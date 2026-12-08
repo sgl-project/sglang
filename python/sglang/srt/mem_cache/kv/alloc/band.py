@@ -3279,17 +3279,6 @@ class FloatBand(Band):
         hi = min(hi, self.num_pages)
         return lo, hi
 
-    def pages_in_band(self, *, low_byte: int, high_byte: int) -> int:
-        """Pages obtainable from ``[low_byte, high_byte)`` on this pool's OWN
-        page grid. A raw ``(high - low) // entry_bytes_per_page`` over-counts by
-        a page whenever ``low_byte`` is off the grid, which is the generic case:
-        the bounding frontier is a multiple of the NEIGHBOUR's entry size.
-        """
-        epp = self.entry_bytes_per_page
-        lo = max((low_byte + epp - 1) // epp, self.min_page_index)
-        hi = min(high_byte // epp, self.num_pages)
-        return max(0, hi - lo)
-
     def _gap_pages(self) -> Tuple[int, int]:
         """(gap_low, gap_high) in own page units; both == the whole region
         when the span is empty/parked."""
