@@ -3019,27 +3019,35 @@ def _run_granian_server(
         server.serve()
 
 
-def _tokenizer_intra_op_threads(cpus: int) -> int:
-    # Measured on H200 with Qwen3-VL-4B image preprocessing: on 94 CPUs, 8 threads
-    # keep TTFT at the default's level while 4 add ~5 ms per 1080p image; on 8 CPUs,
-    # 4 threads beat the default of 8. Fewer than 4 slow preprocessing sharply.
-    return min(cpus, 8, max(4, cpus // 2))
+# Measured on Qwen3-VL preprocessing of one 1080p image: up to 24 CPUs the default
+# of one thread per CPU is fastest; on larger hosts 24 threads are as fast, and
+# on two-socket hosts the default is 2-3x slower.
+_MAX_TOKENIZER_INTRA_OP_THREADS = 24
+
+
+def _tokenizer_intra_op_threads(*, default: int, cpus: int) -> int:
+    return min(default, cpus, _MAX_TOKENIZER_INTRA_OP_THREADS)
 
 
 def _limit_tokenizer_intra_op_threads() -> None:
-    """Size torch's intra-op thread pool in the process that runs the tokenizer.
+    """Cap torch's intra-op thread pool in the process that runs the tokenizer.
 
     torch defaults to one OpenMP thread per CPU, and after every parallel op
-    each of them spins before it sleeps, so the tokenizer's feature copies burn
-    several cores. Every thread that runs a parallel op gets its own pool of
-    this size, including processor and I/O worker threads. Both HTTP launchers
-    call this before starting the engine; Engine leaves the caller's setting.
+    each of them spins before it sleeps, so on a large host the tokenizer's
+    feature copies and preprocessing burn many cores. Every thread that runs a
+    parallel op gets its own pool of this size, including processor and I/O
+    worker threads. The cap is 24 threads and the CPU quota on the process's own
+    cgroup; below both, torch's default stays. Both HTTP launchers call this
+    before starting the engine; Engine leaves the caller's setting.
     Multi-tokenizer workers already run one thread each. OMP_NUM_THREADS or
     MKL_NUM_THREADS, when set, still decide.
     """
     if "OMP_NUM_THREADS" in os.environ or "MKL_NUM_THREADS" in os.environ:
         return
-    threads = _tokenizer_intra_op_threads(available_cpu_count())
+    default = torch.get_num_threads()
+    threads = _tokenizer_intra_op_threads(default=default, cpus=available_cpu_count())
+    if threads == default:
+        return
     torch.set_num_threads(threads)
     logger.info("Tokenizer process: %d torch intra-op threads.", threads)
 
