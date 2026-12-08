@@ -76,13 +76,13 @@ def test_dispatch_is_qwen_one_request_and_not_router(monkeypatch):
         return unquant._sm120_pdl_gemv_eligible(x, w, layer=layer)
 
     # NEXTN with 4 draft tokens: one request verifies 4 rows.
-    monkeypatch.setattr(unquant, "_sm120_pdl_gemv_max_rows", 4)
+    monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", 4)
     assert eligible(1) and eligible(4)
     assert not eligible(8)  # two requests
     assert not eligible(4, layer=router)
 
     # Off for non-Qwen models.
-    monkeypatch.setattr(unquant, "_sm120_pdl_gemv_max_rows", 0)
+    monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", 0)
     assert not eligible(1)
 
 
