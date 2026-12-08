@@ -1102,7 +1102,8 @@ class SchedulePolicy:
             return
         order, share = out
         self.peek_fairness_share = share
-        if lead and now - arrival[order[0]] >= PEEK_AGE_BUDGET_S:
+        # An empty queue gives an empty order; the credit stays due.
+        if lead and order and now - arrival[order[0]] >= PEEK_AGE_BUDGET_S:
             self._peek_led = waiting_queue[order[0]].rid
         waiting_queue[:] = [waiting_queue[i] for i in order]
 

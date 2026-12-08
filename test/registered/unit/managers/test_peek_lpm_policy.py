@@ -1304,6 +1304,19 @@ class TestPeekOrder(CustomTestCase):
             sp.calc_priority(q)
         self.assertLess(sp.peek_fairness_credit, 1.0)
 
+    def test_due_credit_with_an_empty_queue(self):
+        # The credit can be due when the queue empties (its requests admitted);
+        # the empty order must not be read (it crashed the scheduler).
+        warm = list(range(300, 360))
+        self._insert(warm)
+        sp = self._peek()
+        q = [_req("a", warm + [1], 1190.0), _req("b", warm + [2], 1190.1)]
+        with patch.object(spm.time, "perf_counter", return_value=1200.0):
+            sp.calc_priority(q)
+            sp.peek_fairness_credit = 1.0
+            self.assertEqual(sp.calc_priority([]), [])
+            self.assertEqual(sp.peek_fairness_credit, 1.0)
+
     def test_random_queues_are_permutations_and_deterministic(self):
         rng = random.Random(3)
         heads = [
