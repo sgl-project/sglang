@@ -112,7 +112,7 @@ This section provides deployment configurations optimized for different hardware
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--attention-backend`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Attention computation backend</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`flashinfer` (NVIDIA GPUs)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`flashinfer`</td>
     </tr>
   </tbody>
 </table>
@@ -171,7 +171,7 @@ python -m sglang.launch_server \
   --port 8000
 ```
 
-On Intel Xeon CPUs (omit `--attention-backend flashinfer`):
+On Intel Xeon CPUs:
 
 ```shell Command
 python -m sglang.launch_server \
@@ -183,7 +183,6 @@ python -m sglang.launch_server \
   --trust-remote-code \
   --mem-fraction-static 0.8 \
   --max-running-requests 1 \
-  --disable-decode-cuda-graph \
   --host 0.0.0.0 \
   --port 8000
 ```

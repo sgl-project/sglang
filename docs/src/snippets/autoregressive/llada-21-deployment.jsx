@@ -56,9 +56,7 @@ export const LLaDA21Deployment = () => {
     args.push(`--trust-remote-code`);
     args.push(`--mem-fraction-static 0.8`);
     args.push(`--max-running-requests 1`);
-    if (hardware === 'xeon') {
-      args.push(`--disable-decode-cuda-graph`);
-    } else if (hardware === 'h100' || hardware === 'h200' || hardware === 'b200' || hardware === 'b300') {
+    if (hardware === 'h100' || hardware === 'h200' || hardware === 'b200' || hardware === 'b300') {
       args.push(`--attention-backend flashinfer`);
     }
 
