@@ -260,6 +260,16 @@ REASONING_MODE_RULES = (
         ),
     ),
     DetectionRule(
+        name="qwen4_reasoning_effort",
+        value=ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        ),
+        # Thinking is on unless enable_thinking is false or reasoning_effort is
+        # "off"; serving folds the effort into the toggle. Lambda because
+        # _is_qwen4 is defined below.
+        predicate=lambda ctx: _is_qwen4(ctx),
+    ),
+    DetectionRule(
         name="explicit_enable_thinking_default_false",
         value=ReasoningToggleConfig(
             toggle_param="enable_thinking", default_enabled=False
@@ -570,6 +580,16 @@ def _is_qwen3_coder(ctx):
     return ctx.has_text("<function=") and ctx.has_text("<parameter=")
 
 
+def _is_qwen4(ctx):
+    # The system line every Qwen4 prompt opens with, as rendered by the
+    # checkpoint's tokenizer-compat/chat_template.jinja.
+    return (
+        ctx.has_text("Reasoning effort is set to ")
+        and ctx.has_text("preserve_thinking")
+        and _is_qwen3_coder(ctx)
+    )
+
+
 def _is_qwen3(ctx):
     return ctx.reasoning_config == ReasoningToggleConfig(
         toggle_param="enable_thinking", default_enabled=True
@@ -613,6 +633,7 @@ def _is_iquest_q1(ctx):
 # ---------------------------------------------------------------------------
 
 REASONING_PARSER_RULES = (
+    DetectionRule(name="qwen4", value="qwen4", predicate=_is_qwen4),
     DetectionRule(name="iquest_q1", value="iquest_q1", predicate=_is_iquest_q1),
     DetectionRule(name="k2_horizon", value="k2_horizon", predicate=_is_k2_v3),
     DetectionRule(name="apertus2509", value="apertus2509", predicate=_is_apertus2509),
@@ -661,6 +682,7 @@ REASONING_PARSER_RULES = (
 # ---------------------------------------------------------------------------
 
 TOOL_CALL_PARSER_RULES = (
+    DetectionRule(name="qwen4", value="qwen4", predicate=_is_qwen4),
     DetectionRule(name="iquest_q1", value="iquest_q1", predicate=_is_iquest_q1),
     DetectionRule(name="gigachat35", value="gigachat35", predicate=_is_gigachat35),
     DetectionRule(name="k2_horizon", value="k2_horizon", predicate=_is_k2_v3),
@@ -953,6 +975,21 @@ def _checkpoint_python_chat_template(server_args, template):
     return resolve_python_chat_template(config, template)
 
 
+_QWEN4_MODEL_TYPES = ("qwen4", "qwen4_moe")
+
+
+def is_qwen4_checkpoint(config) -> bool:
+    text_config = getattr(config, "text_config", config)
+    return any(
+        value in _QWEN4_MODEL_TYPES
+        for value in (
+            getattr(config, "model_type", None),
+            getattr(text_config, "model_type", None),
+            getattr(text_config, "source_model_type", None),
+        )
+    )
+
+
 def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str, str]:
     """The parsers the model architecture implies, for the fields still on auto."""
     from sglang.srt.entrypoints.openai.chat_encoding import is_deepseek_v41_arch
@@ -993,6 +1030,8 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
         reasoning_parser, tool_call_parser = "minimax-m3", "minimax-m3"
     elif arch == "MiniMaxM2ForCausalLM" or model_type == "minimax_m2":
         reasoning_parser, tool_call_parser = "minimax", "minimax-m2"
+    elif is_qwen4_checkpoint(config):
+        reasoning_parser, tool_call_parser = "qwen4", "qwen4"
     else:
         return {}
 

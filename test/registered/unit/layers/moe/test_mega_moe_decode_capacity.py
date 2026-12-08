@@ -7,7 +7,7 @@ collectives and graph replay are out of scope.
 """
 
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -78,9 +78,6 @@ def runtime(monkeypatch):
             None,
         ),
     )
-    utils = ModuleType("sglang.srt.models.deepseek_common.utils")
-    utils._use_aiter = True
-    monkeypatch.setitem(sys.modules, utils.__name__, utils)
 
     class FakeMegaMoEV2:
         """The surface of aiter's MegaMoEV2 that mega_moe_flydsl drives."""
