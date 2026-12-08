@@ -58,10 +58,12 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
     if on_hip:
         runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
-        if quantization != "mxfp4" or runner != "aiter":
+        # triton: the gfx950 MXFP4 x BF16 experts and the model's fused MoE launches.
+        if quantization != "mxfp4" or runner not in ("aiter", "triton"):
             raise ValueError(
                 "Ergo on ROCm requires MXFP4 experts on --moe-runner-backend "
-                f"aiter; got quantization={quantization!r}, runner={runner!r}."
+                f"aiter or triton; got quantization={quantization!r}, "
+                f"runner={runner!r}."
             )
         if cfg.moe_a2a_backend != "none":
             raise ValueError(
