@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::{
     Json, Router,
@@ -45,12 +46,12 @@ use super::{
 };
 use crate::api_server::core::{CoreEvent, CoreOutput, OpenAiRequest};
 use crate::api_server::handlers::CoreCall;
-use crate::message::config::{DefaultSamplingParams, ServerArgs};
+use crate::message::config::{DefaultSamplingParams, HiddenStatesMode, ServerArgs};
 use crate::message::finish_reason::{FinishKind, FinishReason, Matched};
 use crate::message::ids::Rid;
 use crate::message::multimodal::MmItem;
-use crate::message::request::{GenerateRequest, MmData};
-use crate::message::response::ChunkExtras;
+use crate::message::request::{GenerateRequest, MmData, PromptTokenIdsSlot};
+use crate::message::response::{ChunkExtras, RequestStats};
 use crate::message::sampling::SamplingParams;
 use crate::message::types::OneOrMany;
 use crate::utils::response::sse_response;
@@ -70,8 +71,101 @@ pub(super) struct ChatRequest {
     /// Python's `skip_special_tokens` request extension; absent keeps the
     /// sampling default (drop them).
     skip_special_tokens: Option<bool>,
+    /// Python's per-choice output extensions (`return_prompt_token_ids`,
+    /// `return_token_ids`, `return_meta_info`); unary only.
+    #[serde(flatten)]
+    outputs: ChatOutputExtensions,
+    /// Python's `return_hidden_states`: `true` or a mode name.
+    return_hidden_states: Option<Value>,
     #[serde(flatten)]
     routing: PDRoutingFields,
+}
+
+/// Python's per-choice output extensions on a unary chat completion. Each
+/// choice reports its prompt's final ids (`return_prompt_token_ids`, also
+/// implied by `return_token_ids`), its output ids (`return_token_ids`) and the
+/// native `meta_info` (`return_meta_info`).
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub(crate) struct ChatOutputExtensions {
+    #[serde(default)]
+    return_prompt_token_ids: bool,
+    #[serde(default)]
+    return_token_ids: bool,
+    #[serde(default)]
+    return_meta_info: bool,
+}
+
+impl ChatOutputExtensions {
+    fn any(self) -> bool {
+        self.return_prompt_token_ids || self.return_token_ids || self.return_meta_info
+    }
+
+    fn wants_prompt_token_ids(self) -> bool {
+        self.return_prompt_token_ids || self.return_token_ids
+    }
+
+    /// Python's `_validate_request` refusals for a streaming request.
+    fn streaming_error(self) -> Option<&'static str> {
+        if self.return_prompt_token_ids {
+            Some(
+                "return_prompt_token_ids is not supported with streaming. \
+                 Please set stream=false when using return_prompt_token_ids=true.",
+            )
+        } else if self.return_token_ids {
+            Some(
+                "return_token_ids is not supported with streaming on \
+                 /v1/chat/completions. Please set stream=false when using \
+                 return_token_ids=true.",
+            )
+        } else if self.return_meta_info {
+            Some(
+                "return_meta_info is not supported with streaming. \
+                 Please set stream=false when using return_meta_info=true.",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// The choice's extension fields, keyed as Python's
+    /// `ChatCompletionResponseChoice` serializes them.
+    fn fields(
+        self,
+        output: &CoreOutput,
+        id: &str,
+        e2e_latency: f64,
+    ) -> serde_json::Map<String, Value> {
+        let mut fields = serde_json::Map::new();
+        if self.wants_prompt_token_ids()
+            && let Some(ids) = output.prompt_token_ids.as_deref()
+        {
+            fields.insert("prompt_token_ids".into(), Value::from(ids.to_vec()));
+        }
+        if self.return_token_ids {
+            fields.insert(
+                "response_token_ids".into(),
+                Value::from(output.token_ids.clone()),
+            );
+        }
+        if self.return_meta_info {
+            let mut meta = serde_json::to_value(output.meta_info(id, Some(e2e_latency)))
+                .unwrap_or(Value::Null);
+            // The finished request's scheduler stats, as `/generate` adds them.
+            if let (Some(meta), Some(RequestStats(stats))) = (
+                meta.as_object_mut(),
+                output
+                    .extras
+                    .as_deref()
+                    .and_then(|extras| extras.request_stats.as_ref()),
+            ) {
+                for (key, value) in stats {
+                    meta.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+            fields.insert("meta_info".into(), meta);
+        }
+        fields
+    }
 }
 
 /// A chat request with its raw JSON, which SGLang's renderers read for fields
@@ -94,6 +188,7 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let started = Instant::now();
     if let Some(response) = lowered::chat(&state, &headers, &body).await {
         return response;
     }
@@ -102,6 +197,8 @@ async fn chat_completions(
             ChatRequest {
                 request,
                 skip_special_tokens,
+                outputs,
+                return_hidden_states,
                 routing,
                 ..
             },
@@ -136,6 +233,25 @@ async fn chat_completions(
     }
     if request.messages.is_empty() {
         return openai_error(StatusCode::BAD_REQUEST, "messages cannot be empty", false);
+    }
+    if request.stream.unwrap_or(false)
+        && let Some(message) = outputs.streaming_error()
+    {
+        return openai_error(StatusCode::BAD_REQUEST, message, false);
+    }
+    // Forwarded so the scheduler's checks refuse it as Python's do when the
+    // server keeps no hidden states; a server that keeps them would compute
+    // states this route does not report yet, so it is refused here.
+    let return_hidden_states = return_hidden_states
+        .as_ref()
+        .is_some_and(|value| !matches!(value, Value::Null | Value::Bool(false)));
+    if return_hidden_states && state.server_args.hidden_states_mode() != HiddenStatesMode::Null {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "return_hidden_states is not supported on /v1/chat/completions by the Rust \
+             server yet; use /generate.",
+            false,
+        );
     }
     let (images, videos) = match chat_media(
         &request.messages,
@@ -339,6 +455,10 @@ async fn chat_completions(
             // Python's thinking mode: the grammar starts after the reasoning,
             // which the scheduler also counts.
             require_reasoning: reasoning_options.force_reasoning == Some(true),
+            prompt_token_ids: outputs
+                .wants_prompt_token_ids()
+                .then(PromptTokenIdsSlot::default),
+            return_hidden_states,
             mm: (!images.is_empty() || !videos.is_empty()).then(|| {
                 Box::new(MmData {
                     image_data: images.clone(),
@@ -394,6 +514,8 @@ async fn chat_completions(
             parallel_tool_calls,
             service_tier,
             state.server_args.enable_cache_report,
+            outputs,
+            started,
         )
         .await
     }
@@ -660,8 +782,10 @@ pub(super) async fn unary_chat(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
+    outputs: ChatOutputExtensions,
+    started: Instant,
 ) -> Response {
-    match unary_chat_response(
+    match unary_chat_response_parts(
         submitted,
         response_id,
         model,
@@ -672,10 +796,32 @@ pub(super) async fn unary_chat(
         parallel_tool_calls,
         service_tier,
         cache_report,
+        outputs,
+        started,
     )
     .await
     {
-        Ok(response) => Json(response).into_response(),
+        Ok((response, _)) if !outputs.any() => Json(response).into_response(),
+        Ok((response, fields)) => {
+            let mut response = match serde_json::to_value(&response) {
+                Ok(response) => response,
+                Err(error) => {
+                    return openai_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        error.to_string(),
+                        false,
+                    );
+                }
+            };
+            if let Some(choices) = response["choices"].as_array_mut() {
+                for (choice, fields) in choices.iter_mut().zip(fields) {
+                    if let Some(choice) = choice.as_object_mut() {
+                        choice.extend(fields);
+                    }
+                }
+            }
+            Json(response).into_response()
+        }
         Err((status, message)) => openai_error(status, message, false),
     }
 }
@@ -695,6 +841,48 @@ pub(crate) async fn unary_chat_response(
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
 ) -> Result<CreateChatCompletionResponse, (StatusCode, String)> {
+    unary_chat_response_parts(
+        submitted,
+        response_id,
+        model,
+        created,
+        want_logprobs,
+        parsing,
+        prompt_stub_tokens,
+        parallel_tool_calls,
+        service_tier,
+        cache_report,
+        ChatOutputExtensions::default(),
+        Instant::now(),
+    )
+    .await
+    .map(|(response, _)| response)
+}
+
+/// [`unary_chat_response`] with each choice's [`ChatOutputExtensions`]
+/// fields, in choice order.
+#[allow(clippy::too_many_arguments)]
+async fn unary_chat_response_parts(
+    submitted: Vec<(usize, CoreCall)>,
+    response_id: String,
+    model: String,
+    created: u32,
+    want_logprobs: bool,
+    parsing: OutputParsing,
+    prompt_stub_tokens: u32,
+    parallel_tool_calls: bool,
+    service_tier: Option<ChatServiceTier>,
+    cache_report: bool,
+    outputs: ChatOutputExtensions,
+    started: Instant,
+) -> Result<
+    (
+        CreateChatCompletionResponse,
+        Vec<serde_json::Map<String, Value>>,
+    ),
+    (StatusCode, String),
+> {
+    let mut choice_fields = Vec::with_capacity(submitted.len());
     let mut choices = Vec::with_capacity(submitted.len());
     let mut prompt_tokens = 0;
     let mut cached_tokens = 0;
@@ -703,6 +891,13 @@ pub(crate) async fn unary_chat_response(
 
     for (index, call) in submitted {
         let output = collect_output(call).await?;
+        if outputs.any() {
+            choice_fields.push(outputs.fields(
+                &output,
+                &format!("{response_id}-{index}"),
+                started.elapsed().as_secs_f64(),
+            ));
+        }
 
         if prompt_tokens == 0 {
             prompt_tokens = output.prompt_tokens.saturating_sub(prompt_stub_tokens);
@@ -790,7 +985,7 @@ pub(crate) async fn unary_chat_response(
         });
     }
 
-    Ok(CreateChatCompletionResponse {
+    let response = CreateChatCompletionResponse {
         id: response_id,
         choices,
         created,
@@ -804,7 +999,8 @@ pub(crate) async fn unary_chat_response(
             reasoning_tokens,
             cache_report.then_some(cached_tokens),
         )),
-    })
+    };
+    Ok((response, choice_fields))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1268,6 +1464,7 @@ pub(crate) fn prompt_opens_gemma4_reasoning(reasoning_parser: Option<&str>, prom
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Instant;
 
     use super::super::ChatFormatter;
     use super::super::test_utils::{
@@ -1276,8 +1473,8 @@ mod tests {
         with_cached_tokens,
     };
     use super::{
-        OutputParsing, SamplingDefaults, chat_event_stream, chat_logprobs, chat_media,
-        chat_sampling_params, merge_template_stops, unary_chat,
+        ChatOutputExtensions, ChatRequest, OutputParsing, SamplingDefaults, chat_event_stream,
+        chat_logprobs, chat_media, chat_sampling_params, merge_template_stops, unary_chat,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
     use crate::message::response::{ChunkEvent, ChunkExtras, ResponseItem};
@@ -1507,6 +1704,8 @@ mod tests {
             true,
             None,
             true,
+            ChatOutputExtensions::default(),
+            Instant::now(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1528,6 +1727,105 @@ mod tests {
         );
         // `--enable-cache-report`: the first choice's cached tokens.
         assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+    }
+
+    /// Python's per-choice extensions: `return_token_ids` reports the output
+    /// ids, `return_meta_info` the native `meta_info`; without them a choice
+    /// carries neither.
+    #[tokio::test]
+    async fn unary_chat_reports_requested_output_extensions() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk("r0", "Paris", true)).await.unwrap();
+        let outputs: ChatOutputExtensions = serde_json::from_value(
+            serde_json::json!({"return_token_ids": true, "return_meta_info": true}),
+        )
+        .unwrap();
+        let response = unary_chat(
+            vec![choice],
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            text_parsing(None),
+            0,
+            true,
+            None,
+            false,
+            outputs,
+            Instant::now(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let choice = &value["choices"][0];
+        assert_eq!(choice["message"]["content"], "Paris");
+        assert_eq!(choice["response_token_ids"], serde_json::json!([1]));
+        assert_eq!(choice["meta_info"]["id"], "chatcmpl-test-0");
+        assert_eq!(choice["meta_info"]["prompt_tokens"], 5);
+        assert_eq!(choice["meta_info"]["completion_tokens"], 1);
+        assert!(choice["meta_info"]["e2e_latency"].as_f64().is_some());
+
+        let (choice, tx) = chat_submitted(0, "r1");
+        tx.send(chunk("r1", "Paris", true)).await.unwrap();
+        let response = unary_chat(
+            vec![choice],
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            text_parsing(None),
+            0,
+            true,
+            None,
+            false,
+            ChatOutputExtensions::default(),
+            Instant::now(),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for key in ["prompt_token_ids", "response_token_ids", "meta_info"] {
+            assert!(value["choices"][0].get(key).is_none(), "{key}");
+        }
+    }
+
+    /// The extensions parse off the chat body, `return_token_ids` implies the
+    /// prompt ids, and streaming refuses each with Python's message.
+    #[test]
+    fn chat_output_extensions_parse_and_refuse_streaming() {
+        let body: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "return_token_ids": true,
+        }))
+        .unwrap();
+        assert!(body.outputs.return_token_ids);
+        assert!(body.outputs.wants_prompt_token_ids());
+        assert!(!ChatOutputExtensions::default().any());
+        for (field, message) in [
+            (
+                "return_prompt_token_ids",
+                "return_prompt_token_ids is not supported with streaming. Please set stream=false when using return_prompt_token_ids=true.",
+            ),
+            (
+                "return_token_ids",
+                "return_token_ids is not supported with streaming on /v1/chat/completions. Please set stream=false when using return_token_ids=true.",
+            ),
+            (
+                "return_meta_info",
+                "return_meta_info is not supported with streaming. Please set stream=false when using return_meta_info=true.",
+            ),
+        ] {
+            let outputs: ChatOutputExtensions =
+                serde_json::from_value(serde_json::json!({ field: true })).unwrap();
+            assert_eq!(outputs.streaming_error(), Some(message), "{field}");
+        }
+        assert_eq!(ChatOutputExtensions::default().streaming_error(), None);
     }
 
     /// The first choice's message for `body`, against a core answering `text`.
@@ -1808,6 +2106,8 @@ mod tests {
             true,
             None,
             false,
+            ChatOutputExtensions::default(),
+            Instant::now(),
         )
         .await;
         let value = body_json(response).await;
@@ -1920,6 +2220,8 @@ mod tests {
             true,
             None,
             false,
+            ChatOutputExtensions::default(),
+            Instant::now(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
