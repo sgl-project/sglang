@@ -27,7 +27,7 @@ def _flash_serves(device_index: int, head_dim: int) -> bool:
 
 
 def can_batch_packed_segments(query: torch.Tensor) -> bool:
-    """Whether attend_packed_segments may batch segments of ``query``.
+    """Whether segments of ``query`` may run as one batch.
 
     Only NVIDIA fp16/bf16 inputs that PyTorch's flash forward serves, outside
     autograd, torch.compile and graph capture, and only while cuDNN SDPA is
@@ -54,25 +54,39 @@ class _SegmentPlan(NamedTuple):
     segments: int  # non-empty segments, i.e. calls without batching
 
 
-@functools.lru_cache(maxsize=256)
 def _segment_plan(
-    layout: tuple[int, ...], max_batched_len: int, *, from_lengths: bool = False
+    segments: Sequence[tuple[int, int]], max_batched_len: int
 ) -> _SegmentPlan:
-    bounds = tuple(itertools.accumulate(layout, initial=0)) if from_lengths else layout
     singles, starts_by_len = [], {}
-    for start, stop in zip(bounds[:-1], bounds[1:]):
+    for start, stop in segments:
         if start < stop <= start + max_batched_len:
             starts_by_len.setdefault(stop - start, []).append(start)
         elif start < stop:
             singles.append((start, stop))
     groups = []
     for length, starts in starts_by_len.items():
-        if len(starts) == 1:
-            singles.append((starts[0], starts[0] + length))
+        # a batch's gathers and copies cost more than the one call two segments save
+        if len(starts) < 3:
+            singles.extend((start, start + length) for start in starts)
         else:
             groups.append((length, tuple(starts)))
-    segments = len(singles) + sum(len(starts) for _, starts in groups)
-    return _SegmentPlan(tuple(singles), tuple(groups), segments)
+    count = len(singles) + sum(len(starts) for _, starts in groups)
+    return _SegmentPlan(tuple(singles), tuple(groups), count)
+
+
+@functools.lru_cache(maxsize=256)
+def _batch_plan(layout: tuple, max_batched_len: int, kind: str) -> _SegmentPlan | None:
+    """The batched plan for ``layout``, or None when batching does not at least
+    halve the attention calls: below that, a batch's gathers and copies cost
+    more than the calls it saves. ``kind`` names the layout: segment
+    ``"offsets"`` (cu_seqlens) or ``"lengths"``.
+    """
+    if kind == "lengths":
+        layout = tuple(itertools.accumulate(layout, initial=0))
+    plan = _segment_plan(tuple(zip(layout[:-1], layout[1:])), max_batched_len)
+    if 2 * (len(plan.singles) + len(plan.groups)) <= plan.segments:
+        return plan
+    return None
 
 
 @functools.lru_cache(maxsize=64)
@@ -105,32 +119,43 @@ def _attend_plan(query, key, value, plan: _SegmentPlan, attend) -> torch.Tensor:
     return out
 
 
-def attend_packed_segments(
+def _plan_if_batched(query, layout, kind) -> _SegmentPlan | None:
+    # the cached host plan first: it rejects most layouts before any device query
+    plan = _batch_plan(layout, _flash_key_block(query.shape[-1]), kind)
+    if plan is not None and can_batch_packed_segments(query):
+        return plan
+    return None
+
+
+def attend_packed_segments_batched(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     bounds: tuple[int, ...],
     attend: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None],
-    *,
-    batch: bool = True,
-) -> torch.Tensor:
-    """Attention within each segment of packed ``[tokens, heads, head_dim]`` inputs.
+) -> torch.Tensor | None:
+    """Attention within each segment of packed ``[tokens, heads, head_dim]``
+    inputs with equal short segments run as one batch, or None where that does
+    not apply; the caller then keeps its own loop.
 
     ``bounds`` are the segment offsets on the host (``cu_seqlens``);
     ``attend(q, k, v, out)`` computes one batch of ``[n, length, heads, dim]``
     views into ``out``. Equal-length segments that fit in one flash key block
     run as one batch: the kernel cannot split their keys whatever the batch
-    size, so each row keeps the arithmetic of its own call. Inputs outside
-    ``can_batch_packed_segments`` run one call per segment. Pass
-    ``batch=False`` when ``attend`` may pick another kernel or a batch would
-    change the result, e.g. with dropout. Rows outside every segment are left
-    unset.
+    size, so each row keeps the arithmetic of its own call. Other segments get
+    one call each, on the views the caller's loop takes. Batching needs
+    ``can_batch_packed_segments`` and must at least halve the calls. Pass an
+    ``attend`` that always runs the flash forward, without dropout. Rows
+    outside every segment are left unset.
     """
-    max_batched_len = 0
-    if batch and can_batch_packed_segments(query):
-        max_batched_len = _flash_key_block(query.shape[-1])
-    plan = _segment_plan(tuple(bounds), max_batched_len)
-    return _attend_plan(query, key, value, plan, attend)
+    if len(bounds) < 4:  # a batch needs three segments
+        return None
+    plan = _plan_if_batched(query, tuple(bounds), "offsets")
+    return None if plan is None else _attend_plan(query, key, value, plan, attend)
+
+
+def _on_nvidia(query: torch.Tensor) -> bool:
+    return query.is_cuda and torch.version.hip is None
 
 
 def sdpa_packed_segments(
@@ -148,20 +173,15 @@ def sdpa_packed_segments(
 
     Every call that runs alone sees its segment with the strides of
     ``t[start:stop].transpose(0, 1).unsqueeze(0)``: cuDNN's result can depend
-    on them. Without batching, this runs the loop SRT or Kimi-K3 had. The
-    result may be a non-contiguous ``[tokens, heads, head_dim]`` view.
+    on them. The result may be a non-contiguous ``[tokens, heads, head_dim]``
+    view.
     """
     num_segments = len(lengths)
-    if num_segments != 1 and not dropout_p and can_batch_packed_segments(query):
-        plan = _segment_plan(
-            tuple(lengths), _flash_key_block(query.shape[-1]), from_lengths=True
-        )
-        # batch only when that at least halves the attention calls: a batch
-        # adds gathers and copies that a few saved calls do not pay for
-        if 2 * (len(plan.singles) + len(plan.groups)) <= plan.segments:
-            return _attend_plan(
-                query, key, value, plan, functools.partial(_sdpa_into, scale=scale)
-            )
+    if num_segments > 2 and not dropout_p:  # a batch needs three segments
+        plan = _plan_if_batched(query, tuple(lengths), "lengths")
+        if plan is not None:
+            attend = functools.partial(_sdpa_into, scale=scale)
+            return _attend_plan(query, key, value, plan, attend)
     # split_with_sizes, not split: the latter's Python wrapper costs host time
     q, k, v = (
         t.transpose(0, 1).unsqueeze(0).split_with_sizes(lengths, dim=2)
@@ -170,21 +190,27 @@ def sdpa_packed_segments(
     # Both loops make the same calls on the same views. Kimi-K3's joins the
     # outputs with one plain copy but runs two more host ops per segment;
     # SRT's joins them with a transposing copy and leaves the caller a second
-    # one. On H200 Kimi-K3's is faster for up to four segments, or when every
+    # one. On NVIDIA Kimi-K3's is faster for up to four segments, or when every
     # segment is long enough for the GPU, not the host, to set the pace: from
-    # 512 tokens with 8 or more heads per rank, from 768 with fewer.
-    long_segment = 512 if query.shape[1] >= 8 else 768
-    if num_segments <= 4 or min(lengths) >= long_segment:
-        outs = [
-            F.scaled_dot_product_attention(qi, ki, vi, dropout_p=dropout_p, scale=scale)
-            .squeeze(0)
-            .transpose(0, 1)
-            for qi, ki, vi in zip(q, k, v)
-        ]
-        return outs[0] if len(outs) == 1 else torch.cat(outs)
+    # 512 tokens with 8 or more heads per rank, from 768 with fewer. Elsewhere
+    # it was not measured, so SRT's loop stays.
+    if _on_nvidia(query):
+        long_segment = 512 if query.shape[1] >= 8 else 768
+        if num_segments <= 4 or min(lengths) >= long_segment:
+            outs = [
+                F.scaled_dot_product_attention(
+                    qi, ki, vi, dropout_p=dropout_p, scale=scale
+                )
+                .squeeze(0)
+                .transpose(0, 1)
+                for qi, ki, vi in zip(q, k, v)
+            ]
+            return outs[0] if len(outs) == 1 else torch.cat(outs)
     out = torch.cat(
         [
-            F.scaled_dot_product_attention(qi, ki, vi, dropout_p=dropout_p, scale=scale)
+            F.scaled_dot_product_attention(
+                qi, ki, vi, dropout_p=dropout_p, is_causal=False, scale=scale
+            )
             for qi, ki, vi in zip(q, k, v)
         ],
         dim=2,

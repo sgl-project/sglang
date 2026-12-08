@@ -31,7 +31,9 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.srt.layers.attention.vision_utils import attend_packed_segments
+from sglang.srt.layers.attention.vision_utils import (
+    attend_packed_segments_batched,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
@@ -288,6 +290,11 @@ class SDPAImpl(AttentionImpl):
             return output[:, :, :query_len].transpose(1, 2).contiguous()
         return output.transpose(1, 2)
 
+    def _attend_into(self, q, k, v, out) -> None:
+        # same call as forward, written in place instead of copied
+        if not self.forward_into(q, k, v, out, None):
+            out.copy_(self.forward(q, k, v, None))
+
     def forward_varlen(
         self,
         query: torch.Tensor,
@@ -350,44 +357,53 @@ class SDPAImpl(AttentionImpl):
             if cu_seqlens_host is not None
             else tuple(int(item) for item in cu_seqlens.tolist())
         )
-        lengths = {stop - start for start, stop in zip(bounds[:-1], bounds[1:])}
-        covers_query = bounds[0] == 0 and bounds[-1] == query.shape[0]
-        if (
-            type(self) is not SDPAImpl
-            and query.device.type != "mps"
-            and covers_query
-            and len(lengths) == 1
-            and 0 not in lengths
+        if type(self) is not SDPAImpl:
+            lengths = {stop - start for start, stop in zip(bounds[:-1], bounds[1:])}
+            if (
+                query.device.type != "mps"
+                and bounds[0] == 0
+                and bounds[-1] == query.shape[0]
+                and len(lengths) == 1
+                and 0 not in lengths
+            ):
+                # Subclasses (cuDNN SDPA) never take the native varlen op above, so
+                # equal segments (e.g. packed CFG pairs) run as one batch instead.
+                segments = len(bounds) - 1
+                output = self.forward(
+                    query.reshape(segments, -1, *query.shape[1:]),
+                    key.reshape(segments, -1, *key.shape[1:]),
+                    value.reshape(segments, -1, *value.shape[1:]),
+                    None,
+                )
+                return output.reshape(query.shape)
+        elif (
+            len(bounds) > 3
+            and not self.allow_cudnn_sdp
+            and not self.dropout
+            and query.is_cuda
         ):
-            # Subclasses (cuDNN SDPA) never take the native varlen op above, so
-            # equal segments (e.g. packed CFG pairs) run as one batch instead.
-            segments = len(bounds) - 1
-            output = self.forward(
-                query.reshape(segments, -1, *query.shape[1:]),
-                key.reshape(segments, -1, *key.shape[1:]),
-                value.reshape(segments, -1, *value.shape[1:]),
-                None,
-            )
-            return output.reshape(query.shape)
-        if query.device.type != "mps":
-
-            def attend(q, k, v, out):
-                # same call as forward, written in place instead of copied
-                if not self.forward_into(q, k, v, out, None):
-                    out.copy_(self.forward(q, k, v, None))
-
             # cuDNN subclasses and allow_cudnn_sdp may pick a kernel whose
-            # arithmetic depends on the batch shape, so only plain SDPA batches.
-            batch = (
-                type(self) is SDPAImpl and not self.allow_cudnn_sdp and not self.dropout
+            # arithmetic depends on the batch shape, so only plain SDPA batches
+            output = attend_packed_segments_batched(
+                query, key, value, bounds, self._attend_into
             )
-            return attend_packed_segments(
-                query, key, value, bounds, attend, batch=batch
-            )
+            if output is not None:
+                return output
         output = torch.empty_like(query)
         for start, stop in zip(bounds[:-1], bounds[1:]):
             if start == stop:
                 continue
+            if query.device.type != "mps":
+                q_seg, k_seg, v_seg = (
+                    t[start:stop].unsqueeze(0) for t in (query, key, value)
+                )
+                # same call as forward, written in place instead of copied
+                if not self.forward_into(
+                    q_seg, k_seg, v_seg, output[start:stop].unsqueeze(0), None
+                ):
+                    output[start:stop].copy_(self.forward(q_seg, k_seg, v_seg, None)[0])
+                continue
+
             # mps SDPA materializes a quadratic temporary for a varlen segment
             # chunking query rows keeps every row's complete K/V context intact
             keys = key[start:stop].unsqueeze(0)
@@ -466,7 +482,6 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         )
 
         self.causal = causal
-        self.dropout = extra_impl_args.get("dropout_p", 0.0)
         self.head_size = head_size
         capability = (
             torch.cuda.get_device_capability() if torch.cuda.is_available() else None

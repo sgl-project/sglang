@@ -286,13 +286,11 @@ def test_packed_sdpa_preserves_training_dropout_and_missing_api_fallbacks():
     attention.dropout = 0.0
     with (
         torch.no_grad(),
-        _cudnn_sdp(False),
         patch.object(sdpa_backend, "torch_varlen_attn", None),
         patch.object(attention, "forward", wraps=attention.forward) as forward,
     ):
         attention.forward_varlen(q, k, v, **kwargs)
-    # two equal segments within one flash key block run as one batch
-    assert forward.call_count == 1
+    assert forward.call_count == 2
 
 
 @pytest.mark.skipif(not is_cuda(), reason="CUDA packed SDPA fallback test")
@@ -301,7 +299,7 @@ def test_packed_sdpa_preserves_training_dropout_and_missing_api_fallbacks():
     [
         # Qwen2.5-VL windows of a 1024 px image: 64-token windows, short edges
         ([64] * 9 + [16]) * 9 + [16] * 9 + [4],
-        [64, 0, 64, 32, 784, 32, 64],
+        [64, 0, 64, 32, 784, 32, 64, 32],
         [784, 784, 784],
     ],
 )

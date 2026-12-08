@@ -197,21 +197,39 @@ def test_per_sequence_sdpa_matches_masked(flatten_batch, cu):
 
 
 def test_packed_segment_plan_groups_short_equal_segments():
-    bounds = (0, 4, 8, 8, 10, 14, 30, 32)
-    plan = vision_utils._segment_plan(bounds, 8)
-    lengths = (4, 4, 0, 2, 4, 16, 2)
-    assert vision_utils._segment_plan(lengths, 8, from_lengths=True) == plan
-    # lengths 4, 4, 0, 2, 4, 16, 2: the 16-token segment exceeds the block
-    assert plan.singles == ((14, 30),) and plan.segments == 6
-    assert plan.groups == ((4, (0, 4, 10)), (2, (8, 30)))
+    lengths = (4, 4, 0, 2, 4, 16, 2, 2, 4)
+    bounds = (0, *itertools.accumulate(lengths))
+    pairs = tuple(zip(bounds[:-1], bounds[1:]))
+    plan = vision_utils._batch_plan(bounds, 8, "offsets")
+    assert vision_utils._batch_plan(lengths, 8, "lengths") == plan
+    # the 16-token segment exceeds the block
+    assert plan.singles == ((14, 30),) and plan.segments == 8
+    assert plan.groups == ((4, (0, 4, 10, 34)), (2, (8, 30, 32)))
     covered = [
         vision_utils._group_index(length, starts, torch.device("cpu"))
         for length, starts in plan.groups
     ]
     covered = torch.cat(covered).tolist() + list(range(14, 30))
-    assert sorted(covered) == list(range(32))
-    plan = vision_utils._segment_plan(bounds, 0)
-    assert plan.groups == () and len(plan.singles) == 6
+    assert sorted(covered) == list(range(38))
+    assert vision_utils._segment_plan(pairs, 0).groups == ()
+    # two equal segments are not worth a batch
+    plan = vision_utils._segment_plan(((0, 3), (3, 6), (6, 9), (9, 11), (11, 13)), 8)
+    assert plan.groups == ((3, (0, 3, 6)),)
+    assert plan.singles == ((9, 11), (11, 13))
+
+
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        (3, 3),
+        (5, 7, 8, 7),
+        (3, 3, 3, 5, 6),  # one batch and two calls do not halve five calls
+        (16, 16, 16),  # nothing fits in the block
+        (5,),
+    ],
+)
+def test_packed_segment_plan_rejects_batches_that_save_too_few_calls(lengths):
+    assert vision_utils._batch_plan(lengths, 8, "lengths") is None
 
 
 @pytest.mark.parametrize(
@@ -228,33 +246,47 @@ def test_packed_segment_batching_needs_the_flash_kernel(
     assert vision_utils._flash_serves.__wrapped__(0, head_dim) is served
 
 
-def test_single_sdpa_segment_skips_batch_planning(monkeypatch):
-    probe = Mock(side_effect=AssertionError("single segment cannot be batched"))
+@pytest.mark.parametrize("lengths", [[5], [5, 5]])
+def test_one_or_two_segments_skip_batch_planning(monkeypatch, lengths):
+    probe = Mock(side_effect=AssertionError("fewer than three segments never batch"))
     monkeypatch.setattr(vision_utils, "can_batch_packed_segments", probe)
-    q, k, v = torch.randn(5, 3, 2, 4).unbind(1)
-    expected = F.scaled_dot_product_attention(
-        *(t.transpose(0, 1).unsqueeze(0) for t in (q, k, v))
-    )[0].transpose(0, 1)
-    actual = vision_utils.sdpa_packed_segments(q, k, v, [5])
-    assert torch.equal(actual, expected)
-    assert actual.stride() == expected.stride()
+    monkeypatch.setattr(vision_utils, "_batch_plan", probe)
+    monkeypatch.setattr(vision_utils, "_on_nvidia", lambda q: True)
+    bounds = (0, *itertools.accumulate(lengths))
+    q, k, v = torch.randn(bounds[-1], 3, 2, 4).unbind(1)
+    expected = [
+        F.scaled_dot_product_attention(
+            *(t[a:b].transpose(0, 1).unsqueeze(0) for t in (q, k, v))
+        )[0].transpose(0, 1)
+        for a, b in zip(bounds[:-1], bounds[1:])
+    ]
+    actual = vision_utils.sdpa_packed_segments(q, k, v, lengths)
+    if len(lengths) == 1:
+        # one segment needs no join
+        assert torch.equal(actual, expected[0])
+        assert actual.stride() == expected[0].stride()
+    else:
+        assert torch.equal(actual, torch.cat(expected))
+    assert vision_utils.attend_packed_segments_batched(q, k, v, bounds, None) is None
 
 
-def test_attend_packed_segments_matches_per_segment_calls():
+def _attend(q, k, v, out):
+    out.copy_(
+        F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), enable_gqa=True
+        ).transpose(1, 2)
+    )
+
+
+def test_attend_packed_segments_batched_matches_per_segment_calls(monkeypatch):
+    monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: True)
     torch.manual_seed(0)
-    bounds = (0, 5, 5, 12, 20)
-    qkv = torch.randn(20, 3, 4, 8)
+    bounds = (0, 5, 5, 10, 15, 22)  # three 5s batched, the 7 alone
+    qkv = torch.randn(22, 3, 4, 8)
     q = qkv[:, 0]  # strided, as split from a fused projection
     k, v = qkv[:, 1, :2].contiguous(), qkv[:, 2, :2].contiguous()
 
-    def attend(q, k, v, out):
-        out.copy_(
-            F.scaled_dot_product_attention(
-                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), enable_gqa=True
-            ).transpose(1, 2)
-        )
-
-    actual = vision_utils.attend_packed_segments(q, k, v, bounds, attend)
+    actual = vision_utils.attend_packed_segments_batched(q, k, v, bounds, _attend)
     for start, stop in zip(bounds[:-1], bounds[1:]):
         if start == stop:
             continue
@@ -264,21 +296,39 @@ def test_attend_packed_segments_matches_per_segment_calls():
             v[start:stop].transpose(0, 1),
             enable_gqa=True,
         ).transpose(0, 1)
-        assert torch.equal(actual[start:stop], expected)
+        if stop - start == 7:
+            assert torch.equal(actual[start:stop], expected)
+        else:
+            torch.testing.assert_close(actual[start:stop], expected)
+
+
+def test_attend_packed_segments_batched_leaves_other_layouts_to_the_caller(
+    monkeypatch,
+):
+    q, k, v = torch.randn(3, 20, 2, 8)
+    batched = vision_utils.attend_packed_segments_batched
+    monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: False)
+    assert batched(q, k, v, (0, 5, 10, 15, 20), _attend) is None
+    # a layout that does not halve the calls never asks about the device
+    probe = Mock(side_effect=AssertionError("planned layout must be rejected first"))
+    monkeypatch.setattr(vision_utils, "can_batch_packed_segments", probe)
+    assert batched(q, k, v, (0, 5, 12, 20), _attend) is None
 
 
 @pytest.mark.parametrize(
-    ("batch", "lengths", "calls", "contiguous"),
+    ("nvidia", "batch", "lengths", "calls", "contiguous"),
     [
-        (False, [3, 3, 3, 0, 3, 3, 3, 5], 8, False),  # SRT's loop
-        (True, [3, 3, 3, 0, 3, 3, 3, 5], 2, True),  # six 3s batched, the 5 alone
-        (True, [5, 7, 8, 7], 4, True),  # batching two 7s saves too few calls
-        (False, [300, 400], 2, True),  # up to four segments take Kimi-K3's loop
-        (False, [800] * 5, 5, True),  # so do long ones
+        (True, False, [3, 3, 3, 0, 3, 3, 3, 5], 8, False),  # SRT's loop
+        (True, True, [3, 3, 3, 0, 3, 3, 3, 5], 2, True),  # six 3s batched, the 5 alone
+        (True, True, [5, 7, 8, 7], 4, True),  # batching two 7s saves too few calls
+        (True, False, [300, 400], 2, True),  # up to four segments take Kimi-K3's loop
+        (True, False, [800] * 5, 5, True),  # so do long ones
+        (False, False, [300, 400], 2, False),  # elsewhere SRT's loop stays
+        (False, False, [800] * 5, 5, False),
     ],
 )
 def test_sdpa_packed_segments_keeps_the_layout_of_one_call_per_segment(
-    monkeypatch, batch, lengths, calls, contiguous
+    monkeypatch, nvidia, batch, lengths, calls, contiguous
 ):
     torch.manual_seed(0)
     bounds = (0, *itertools.accumulate(lengths))
@@ -304,6 +354,7 @@ def test_sdpa_packed_segments_keeps_the_layout_of_one_call_per_segment(
 
     monkeypatch.setattr(F, "scaled_dot_product_attention", recording_sdpa)
     monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: batch)
+    monkeypatch.setattr(vision_utils, "_on_nvidia", lambda q: nvidia)
     vision_utils.release_packed_segment_indices()
     actual = vision_utils.sdpa_packed_segments(q, k, v, lengths, scale=0.3)
 
