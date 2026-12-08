@@ -110,6 +110,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_loader.utils import resolve_transformer_layer_model
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
@@ -325,13 +326,12 @@ def _send_waiter(scheduler) -> NetworkTransferWaiter:
 
 
 def _decoder_layers(model: torch.nn.Module) -> Optional[torch.nn.ModuleList]:
-    # Model classes differ: a causal LM keeps its decoder stack at
-    # `model.layers`, a multimodal wrapper at `language_model.model.layers`.
-    for owner in (model, getattr(model, "language_model", None)):
-        layers = getattr(getattr(owner, "model", None), "layers", None)
-        if isinstance(layers, torch.nn.ModuleList):
-            return layers
-    return None
+    """The decoder stack, as the prefill CUDA graph runner resolves it."""
+    try:
+        layers = resolve_transformer_layer_model(model).layers
+    except RuntimeError:
+        return None
+    return layers if isinstance(layers, torch.nn.ModuleList) else None
 
 
 class _LaunchTimeTransferPolls:
@@ -354,10 +354,18 @@ class _LaunchTimeTransferPolls:
         if self._handles is not None:
             return
         layers = _decoder_layers(model)
+        if layers is None:
+            self._handles = []
+            logger.warning(
+                "PD prefill: found no decoder layers on %s; finished KV transfers "
+                "retire only after a forward's launch",
+                type(model).__name__,
+            )
+            return
         stride = PREFILL_TRANSFER_POLL_LAYER_STRIDE
         self._handles = [
             layer.register_forward_pre_hook(self._hook)
-            for index, layer in enumerate(layers if layers is not None else ())
+            for index, layer in enumerate(layers)
             if index % stride == stride - 1
         ]
         logger.info(
@@ -1211,6 +1219,8 @@ class SchedulerDisaggregationPrefillMixin:
             req.time_stats.set_prefill_kv_transfer_finish_time()
             req.time_stats.set_completion_time()
             req.disagg_output_streamed = True
+        # Streaming logs the time stats once, including these metrics.
+        self._observe_kv_transfer_metrics(done)
         # Streaming fills a missing finished_len, which the release reads for the
         # KV range it frees; the release must see the value from before it.
         lens_before = [req.finished_len for req in done]
@@ -1931,23 +1941,10 @@ class SchedulerDisaggregationPrefillMixin:
             if not req.disagg_output_streamed:
                 req.time_stats.set_completion_time()
 
-        for req in done_reqs:
-            if isinstance(req.finished_reason, FINISH_ABORT):
-                continue
-            if req.bootstrap_host == FAKE_BOOTSTRAP_HOST:
-                continue
-            kv_mgr = getattr(req.disagg_kv_sender, "kv_mgr", None)
-            if kv_mgr and getattr(kv_mgr, "is_dummy_cp_rank", False):
-                continue
-            metrics = req.time_stats.compute_and_observe_kv_transfer_metrics(
-                req.disagg_kv_sender.get_transfer_metric()
-            )
-            if metrics:
-                # Update last-value for REST API
-                if "latency_ms" in metrics:
-                    self.metrics_reporter.kv_transfer_latency_ms = metrics["latency_ms"]
-                if "speed_gb_s" in metrics:
-                    self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
+        # A launch-time poll observed the metrics of the requests it streamed.
+        self._observe_kv_transfer_metrics(
+            [req for req in done_reqs if not req.disagg_output_streamed]
+        )
 
         # Stream requests which have finished transfer, unless a launch-time poll did
         to_stream = [req for req in done_reqs if not req.disagg_output_streamed]
@@ -1965,6 +1962,26 @@ class SchedulerDisaggregationPrefillMixin:
             self._release_mm_inputs(req)
 
         return done_reqs
+
+    def _observe_kv_transfer_metrics(self: Scheduler, reqs: List[Req]) -> None:
+        """Record the transfer metrics that a request's streamed time stats print."""
+        for req in reqs:
+            if isinstance(req.finished_reason, FINISH_ABORT):
+                continue
+            if req.bootstrap_host == FAKE_BOOTSTRAP_HOST:
+                continue
+            kv_mgr = getattr(req.disagg_kv_sender, "kv_mgr", None)
+            if kv_mgr and getattr(kv_mgr, "is_dummy_cp_rank", False):
+                continue
+            metrics = req.time_stats.compute_and_observe_kv_transfer_metrics(
+                req.disagg_kv_sender.get_transfer_metric()
+            )
+            if metrics:
+                # Update last-value for REST API
+                if "latency_ms" in metrics:
+                    self.metrics_reporter.kv_transfer_latency_ms = metrics["latency_ms"]
+                if "speed_gb_s" in metrics:
+                    self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
 
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req, requested_abort: bool = False

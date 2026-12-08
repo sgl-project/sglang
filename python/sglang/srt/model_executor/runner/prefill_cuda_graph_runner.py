@@ -172,7 +172,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_s
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
-from sglang.srt.model_loader.utils import resolve_language_model
+from sglang.srt.model_loader.utils import resolve_transformer_layer_model
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
@@ -222,29 +222,6 @@ def _chunked_prefix_variant(num_chunks: int) -> str:
 
 def _ceil_div(a: int, b: int) -> int:
     return -(-a // b)
-
-
-def _resolve_transformer_layer_model(model: torch.nn.Module) -> torch.nn.Module:
-    """Find the module that owns decoder layers behind language/model wrappers."""
-    try:
-        layer_model = resolve_language_model(model)
-    except AttributeError:
-        layer_model = getattr(model, "language_model", model)
-
-    seen = set()
-    while not hasattr(layer_model, "layers") and hasattr(layer_model, "model"):
-        obj_id = id(layer_model)
-        if obj_id in seen:
-            break
-        seen.add(obj_id)
-        layer_model = layer_model.model
-
-    if not hasattr(layer_model, "layers"):
-        raise RuntimeError(
-            f"could not resolve inner layer_model on {type(model).__name__}; "
-            f"resolved to {type(layer_model).__name__} without layers."
-        )
-    return layer_model
 
 
 def set_external_prefill_body(model: torch.nn.Module, body: Any) -> None:
@@ -808,7 +785,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # graph bs-invariant so req_slots is not bound by an (req_slots, vocab) buffer.
         if self._is_full_backend or self._is_breakable_backend:
             try:
-                self.layer_model = _resolve_transformer_layer_model(
+                self.layer_model = resolve_transformer_layer_model(
                     self.model_runner.model
                 )
             except RuntimeError as exc:

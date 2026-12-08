@@ -1153,11 +1153,19 @@ class TestPrefillResultPolling(CustomTestCase):
                 self.assertEqual(len(polled), (index + 1) // stride)
         polls.remove()
         self.assertFalse(any(layer._forward_pre_hooks for layer in layers))
-        # A multimodal wrapper keeps the decoder stack under its language model;
-        # a model with neither layout gets no polls.
+        # A multimodal wrapper keeps the decoder stack under its language model,
+        # Qwen3-Omni under its thinker; a model with no decoder stack gets no
+        # polls, with a warning.
         wrapper = SimpleNamespace(language_model=causal_lm)
         self.assertIs(_decoder_layers(wrapper), layers)
+        omni = type("Qwen3OmniMoeForConditionalGeneration", (), {})()
+        omni.thinker = causal_lm
+        self.assertIs(_decoder_layers(omni), layers)
         self.assertIsNone(_decoder_layers(torch.nn.Module()))
+        bare = _LaunchTimeTransferPolls(poll=lambda: polled.append(True))
+        with self.assertLogs("sglang.srt.disaggregation.prefill", "WARNING"):
+            bare.install(model=torch.nn.Module())
+        bare.remove()
 
     def test_normal_loop_polls_from_layers_only_while_launching_with_transfers(self):
         stride = PREFILL_TRANSFER_POLL_LAYER_STRIDE
@@ -1244,6 +1252,14 @@ class TestPrefillResultPolling(CustomTestCase):
         scheduler.disagg_prefill_transfer_queue = _sending(list(reqs.values()))
         stream = scheduler.output_streamer.stream_output
         done = reqs["done"]
+        # Its streamed time stats print the transfer metrics, so they are
+        # observed before the stream and not again at the release.
+        done.bootstrap_host = "10.0.0.1"
+        done.disagg_kv_sender.get_transfer_metric = Mock(return_value=None)
+        observe = Mock(
+            side_effect=lambda metric: self.assertEqual(stream.call_count, 0)
+        )
+        done.time_stats.compute_and_observe_kv_transfer_metrics = observe
         with _single_rank_gloo_group(), published_topology():
             streamed = scheduler.stream_transferred_outputs()
             # Streamed during the launch, but nothing is released: the pages,
@@ -1258,8 +1274,10 @@ class TestPrefillResultPolling(CustomTestCase):
             # A second launch-time poll does not stream it again.
             self.assertEqual(scheduler.stream_transferred_outputs(), [])
             self.assertEqual(stream.call_count, 1)
+            observe.assert_called_once_with(None)
 
             retired = scheduler.process_disagg_prefill_transfer_queue()
+        observe.assert_called_once_with(None)
         # The queue's poll retires both concluded transfers and streams only
         # the one whose output was not sent yet.
         self.assertEqual({req.rid for req in retired}, {"done", "logprob"})

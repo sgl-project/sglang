@@ -1607,13 +1607,13 @@ def _install_prefill_body(
 ) -> None:
     """Route the layer module's forward, as the prefill graph runner resolves it."""
     from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
-        _resolve_transformer_layer_model,
         set_external_prefill_body,
     )
+    from sglang.srt.model_loader.utils import resolve_transformer_layer_model
 
     if not isinstance(dispatch.built, SupportsPrefillBody):
         _refuse([f"{spec.name} sets prefill_graph without SupportsPrefillBody"])
-    layer_model = _resolve_transformer_layer_model(model)
+    layer_model = resolve_transformer_layer_model(model)
     layer_model.forward = dispatch.wrapped_body(layer_model.forward)
     set_external_prefill_body(model, dispatch.built)
     logger.info("NVIDIA megakernel: %s plans the prefill body", spec.name)
