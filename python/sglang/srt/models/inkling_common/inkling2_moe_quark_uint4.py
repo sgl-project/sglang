@@ -1,124 +1,66 @@
-"""UINT4-AWQ (W4A16, zero points) Quark experts on sglang's Triton fused MoE: the
-checkpoint's AutoAWQ tensors are repacked once at load into the layout of
-``use_int4_w4a16``, and the forward chains its two grouped GEMMs with ``situ_and_mul``."""
+"""Forward of the UINT4-AWQ (W4A16) Quark experts on the native split-K expert GEMM
+(``expert_gemm`` with zero points) on the checkpoint's AutoAWQ tensors, with the
+rounding points of the BF16 expert path: the split-K partials of GEMM1 are summed in
+split order and rounded to BF16, the capped SwiGLU times the route weight is formed in
+FP32 and rounded once, GEMM2's partials are rounded to BF16 the same way and each token
+sums its rows in FP32 in top-k order."""
 
 import torch
-import triton.language as tl
 
 from sglang.kernels.ops.activation import situ_and_mul
-from sglang.kernels.ops.moe.fused_moe_triton_kernels import invoke_fused_moe_kernel
-from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
-    _prepare_fused_moe_run,
-)
-from sglang.srt.layers.quantization.inkling2_quark import UINT4_GROUP_SIZE
-
-# AutoAWQ packs 8 nibbles of an int32 in this order along the output axis.
-_AWQ_ORDER = [0, 4, 1, 5, 2, 6, 3, 7]
-_EXPERT_CHUNK = 16
-
-
-def _unpack_n(packed: torch.Tensor) -> torch.Tensor:
-    """int32 [E, A, N/8] -> uint8 [E, A, N] nibbles in output order."""
-    nib = packed.view(torch.uint8)[..., None] >> torch.tensor(
-        [0, 4], dtype=torch.uint8, device=packed.device
-    )
-    nib = (nib & 0xF).reshape(*packed.shape[:2], -1, 8)[..., _AWQ_ORDER]
-    return nib.reshape(*packed.shape[:2], -1)
-
-
-def repack_uint4(weight, scale, zero_point, gate_up_interleaved):
-    """Checkpoint layout -> (uint8 [E, N, K/2], bf16 [E, N, K/g], uint8 [E, N/2, K/g]).
-    Gate/up rows interleaved on N become [gate | up] for the activation."""
-    num_experts, _, n8 = weight.shape
-    n = n8 * 8
-    order = (
-        torch.cat([torch.arange(0, n, 2), torch.arange(1, n, 2)]).to(weight.device)
-        if gate_up_interleaved
-        else torch.arange(n, device=weight.device)
-    )
-    w_out = torch.empty(
-        num_experts, n, weight.shape[1] // 2, dtype=torch.uint8, device=weight.device
-    )
-    z_out = torch.empty(
-        num_experts,
-        n // 2,
-        zero_point.shape[1],
-        dtype=torch.uint8,
-        device=weight.device,
-    )
-    for lo in range(0, num_experts, _EXPERT_CHUNK):
-        sl = slice(lo, lo + _EXPERT_CHUNK)
-        w = _unpack_n(weight[sl]).index_select(2, order).transpose(1, 2)
-        w_out[sl] = w[..., 1::2] * 16 + w[..., ::2]
-        z = _unpack_n(zero_point[sl]).index_select(2, order).transpose(1, 2)
-        z_out[sl] = z[:, 1::2] * 16 + z[:, ::2]
-    # BF16 scales were widened to FP32 by the loader: lossless to narrow again
-    s_out = scale.index_select(2, order).transpose(1, 2).to(torch.bfloat16)
-    return w_out, s_out.contiguous(), z_out
-
-
-def finalize_experts(experts) -> None:
-    for name, interleaved in (("w13", True), ("w2", False)):
-        w, s, z = repack_uint4(
-            getattr(experts, name + "_weight"),
-            getattr(experts, name + "_scale"),
-            getattr(experts, name + "_weight_zero_point"),
-            interleaved,
-        )
-        getattr(experts, name + "_weight").data = w
-        getattr(experts, name + "_scale").data = s
-        getattr(experts, name + "_weight_zero_point").data = z
+from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
 
 
 def forward_experts(experts, x, weights, ids, combine):
-    """The rounding points of the BF16 expert path: GEMM1 rounds to BF16, the capped
-    SwiGLU times the route weight is formed in FP32 and rounded once, GEMM2 rounds each
-    row to BF16 and the rows of a token are summed in FP32."""
-    x = x.contiguous()
-    if experts.ep_size > 1:
-        # this rank holds experts [start, start + n): the kernel zeroes the rows of the
-        # others (id -1) and finish_forward all-reduces the FP32 sums of the ranks
-        local = ids - experts.ep_rank * experts.num_local_experts
-        ids = torch.where((local >= 0) & (local < experts.num_local_experts), local, -1)
     top_k = ids.shape[1]
-    kernel_args = {
-        "compute_type": tl.bfloat16,
-        "use_fp8_w8a8": False,
-        "use_int8_w8a8": False,
-        "use_int8_w8a16": False,
-        "use_int4_w4a16": True,
-        "per_channel_quant": False,
-        "block_shape": [0, UINT4_GROUP_SIZE],
-    }
-    config, down_config, _, _, sorted_ids, expert_ids, padded = _prepare_fused_moe_run(
-        x,
-        experts.w13_weight,
-        experts.w2_weight,
-        ids,
-        use_fp8_w8a8=False,
-        use_int8_w8a8=False,
-        use_int8_w8a16=False,
-        use_int4_w4a16=True,
-        per_channel_quant=False,
-        block_shape=kernel_args["block_shape"],
+    num_local = experts.num_local_experts
+    num_global = experts.num_global_experts
+    start = experts.ep_rank * num_local
+    flat, gammas = ids.flatten(), weights.flatten()
+    rows = flat.numel()
+    # both GEMMs take the same block height: the config table keys on rows
+    block_m = experts_hip.uint4_config(rows, num_global).bm
+    route = experts_hip.route(
+        flat, start, num_local, num_global, gammas, block_m=block_m
     )
-    routing = (weights, ids, sorted_ids, expert_ids, padded)
-    gate_up = x.new_empty(ids.numel(), experts.output_sizes["w13"])
-    invoke_fused_moe_kernel(
-        x, experts.w13_weight, None, gate_up, None, experts.w13_scale,
-        experts.w13_weight_zero_point, *routing, False, top_k, config, **kernel_args,
-    )  # fmt: skip
+    acc = experts_hip.expert_gemm(
+        x.contiguous(),
+        experts.w13_weight,
+        experts.w13_scale,
+        route,
+        experts.output_sizes["w13"],
+        top_k,
+        torch.bfloat16,
+        rows,
+        num_experts=num_global,
+        zero_point=experts.w13_weight_zero_point,
+    )
+    # rows of other ranks' experts come out zero; gate and up alternate on the columns
+    gate_up = marlin_sm90.source_partial(
+        acc, flat, (None, None, None), start, num_local, 1, round_bf16=True
+    )
+    gate_up = torch.cat((gate_up[:, 0::2], gate_up[:, 1::2]), 1).to(x.dtype)
     act = situ_and_mul(
         gate_up,
-        gate_up.new_empty(ids.numel(), experts.intermediate_size, dtype=torch.float32),
+        gate_up.new_empty(rows, experts.intermediate_size, dtype=torch.float32),
         experts.gate_cap,
         experts.up_cap,
     )
-    hidden = (act * weights.reshape(-1, 1)).to(x.dtype)
-    down = x.new_empty(ids.shape[0], top_k, experts.hidden_size)
-    invoke_fused_moe_kernel(
-        hidden, experts.w2_weight, None, down, None, experts.w2_scale,
-        experts.w2_weight_zero_point, *routing, False, 1, down_config or config,
-        **kernel_args,
-    )  # fmt: skip
-    return experts.finish_forward(down.float().sum(1), combine, x.dtype)
+    hidden = (act * gammas.reshape(-1, 1)).to(x.dtype)
+    down = experts_hip.expert_gemm(
+        hidden,
+        experts.w2_weight,
+        experts.w2_scale,
+        route,
+        experts.output_sizes["w2"],
+        1,
+        torch.bfloat16,
+        rows,
+        num_experts=num_global,
+        zero_point=experts.w2_weight_zero_point,
+    )
+    sums = marlin_sm90.source_partial(
+        down, flat, (None, None, None), start, num_local, top_k, round_bf16=True
+    )
+    return experts.finish_forward(sums, combine, x.dtype)

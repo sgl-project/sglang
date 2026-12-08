@@ -113,16 +113,7 @@ class Inkling2QuarkExperts(nn.Module):
             raise ValueError(
                 "Quark MXFP4/UINT4 experts of Inkling-2 run on ROCm gfx950 only"
             )
-        specs = self._specs
-        if self.expert_format == "uint4_awq":
-            from sglang.srt.models.inkling_common.inkling2_moe_quark_uint4 import (
-                finalize_experts,
-            )
-
-            if self.w13_weight.dtype == torch.int32:  # checkpoint layout: repack once
-                finalize_experts(self)
-            specs = {}  # repacked for the Triton kernel, no longer the checkpoint layout
-        for name, (shape, dtype) in specs.items():
+        for name, (shape, dtype) in self._specs.items():
             param = getattr(self, name)
             if param.dtype != dtype or tuple(param.shape) != shape:
                 raise ValueError(
@@ -152,7 +143,7 @@ class Inkling2QuarkExperts(nn.Module):
             sum(module.packed_bytes() for module in experts) / (1 << 30),
             "aiter.fused_moe"
             if experts[0].expert_format == "mxfp4"
-            else "triton.fused_moe_int4",
+            else "sglang.kernels.ops.moe.inkling2_experts_hip",
         )
 
     def finish_forward(self, sums, combine, out_dtype):

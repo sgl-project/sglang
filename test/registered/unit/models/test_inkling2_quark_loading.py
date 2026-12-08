@@ -122,27 +122,23 @@ def test_packed_experts_load_bitwise_without_dequantizing(
         target = _target(monkeypatch, variant, ep_size=ep_size, ep_rank=rank)
         assert target.load_weights(weights) == set(dict(target.named_parameters()))
         experts = target.llm.layers[0].mlp.experts
-        assert experts._identity is not None  # finalize_load ran
-        if variant == "UINT4-AWQ":
-            continue  # repacked for the Triton kernel, see the repack test
         for name, value in weights:
             actual = getattr(experts, _leaf(name))
             expected = value.chunk(ep_size, dim=0)[rank]
+            if name.endswith("_weight_scale") and variant == "UINT4-AWQ":
+                expected = expected.to(F32)  # the one lossless upcast
             assert actual.dtype == expected.dtype
             assert torch.equal(actual.view(U8), expected.contiguous().view(U8)), name
+        assert experts._identity is not None  # finalize_load ran
 
 
 @pytest.mark.parametrize("variant", ["MXFP4-RTN", "UINT4-AWQ"])
 def test_finalize_load_makes_no_copy_of_the_packed_weights(monkeypatch, variant):
     experts = _experts(monkeypatch, variant)
-    if variant == "UINT4-AWQ":
-        experts.finalize_load()  # the one repack
     with Materialization(*experts.parameters()) as watch:
         experts.finalize_load()
         experts.finalize_load()
     assert not watch.copies, watch.copies
-    if variant == "UINT4-AWQ":
-        return
     experts.w13_weight.data = experts.w13_weight.data.to(BF16)
     with pytest.raises(ValueError, match="must stay packed: w13_weight"):
         experts.finalize_load()
@@ -308,8 +304,6 @@ def test_moe_forward_routes_unquantized_input(monkeypatch, variant):
         assert module is experts and seen_x is x and rest == ["weights", "ids", combine]
     # a prefill step on this rank reads every input row
     assert layer.local_input_rows(4096, combine=True) is None
-    for fake in FORWARD_MODULES.values():  # the repack of finalize_load is the real one
-        monkeypatch.delitem(sys.modules, fake)
     _target(monkeypatch, variant).load_weights(list(_export(variant).items()))
 
 
@@ -421,33 +415,17 @@ def test_config_json_to_layout_to_the_real_model(tmp_path, variant):
     assert _get_quantization_config(draft, LoadConfig()) is None
 
 
-@pytest.mark.parametrize("interleaved", [True, False])
-def test_uint4_repack_keeps_every_dequantized_value(interleaved):
-    from sglang.srt.models.inkling_common.inkling2_moe_quark_uint4 import repack_uint4
-    from sglang.test.inkling2_quark_kernel_test_utils import synth_uint4
+def test_uint4_config_table_fits_the_model_shapes():
+    """Every UINT4-AWQ tile has a K tile inside one 128-wide scale group, divides the K
+    of w13 (hidden 2304) and w2 (intermediate 1152) and its K split divides the K
+    tiles of both (no clamping)."""
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
 
-    experts, n, k = 3, 256, 256
-    data = synth_uint4(experts, n, k, seed=5, scale_dtype=BF16)
-    weight, scale, zero = repack_uint4(
-        data["weight"],
-        data["weight_scale"].to(F32),
-        data["weight_zero_point"],
-        interleaved,
-    )
-    groups = k // 128
-    nib = torch.stack((weight & 15, weight >> 4), -1).reshape(experts, n, k)
-    zp = torch.stack((zero & 15, zero >> 4), 2).reshape(experts, n, groups)
-    dequant = (
-        (nib.view(experts, n, groups, 128).float() - zp[..., None].float())
-        * scale.float()[..., None]
-    ).reshape(experts, n, k)
-    order = (
-        torch.cat([torch.arange(0, n, 2), torch.arange(1, n, 2)])
-        if interleaved  # gate/up rows of w13 become [gate | up]
-        else torch.arange(n)
-    )
-    assert scale.dtype == BF16
-    assert torch.equal(dequant.to(BF16), data["expected"][:, order])
+    for rows in (8, 64, 320, 1040, 2400, 4104, 70000):
+        cfg = experts_hip.uint4_config(rows, 128)
+        assert 128 % cfg.bk == 0 and 2304 % cfg.bn == 0
+        for k in (2304, 1152):
+            assert k % cfg.bk == 0 and (k // cfg.bk) % cfg.split_k == 0, (rows, k)
 
 
 if __name__ == "__main__":
