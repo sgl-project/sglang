@@ -20,7 +20,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.model_executor.runner import flashinfer_autotune as autotune
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_resources
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -34,7 +34,11 @@ class TestAutotuneCachePhases(CustomTestCase):
         tuner = AutoTuner.get()
         tuner.clear_cache()
         self.addCleanup(tuner.clear_cache)
-        runner = SimpleNamespace(device="cuda", forward_stream=torch.cuda.Stream())
+        runner = SimpleNamespace(
+            device="cuda", forward_stream=torch.cuda.Stream(), is_draft_worker=False
+        )
+        # The process-wide store decision this target records.
+        self.addCleanup(setattr, get_resources(), "flashinfer_autotune_root", None)
         with tempfile.TemporaryDirectory() as directory:
             target, draft = (
                 Path(directory) / name for name in ("target.json", "draft.json")
