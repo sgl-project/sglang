@@ -107,14 +107,19 @@ class Qwen2AudioForConditionalGeneration(nn.Module):
         )
 
         audio_embeds = self.audio_tower(input_features).last_hidden_state
-        audio_embeds = self.multi_modal_projector(audio_embeds)
 
-        audio_feature_lens = torch.cat([item.audio_feature_lens for item in items])
-        new_embeds = []
-        for i, d in zip(audio_feature_lens, audio_embeds):
-            new_embeds.append(d[: i.item()])
-
-        return torch.cat(new_embeds, dim=0)
+        # The projector acts on each frame independently. Drop padding before
+        # expanding the audio features to the language model's hidden size.
+        lengths = torch.cat([item.audio_feature_lens for item in items]).tolist()
+        if len(lengths) == 1:
+            valid_frames = audio_embeds[0, : lengths[0]]
+        elif all(length == audio_embeds.size(1) for length in lengths):
+            valid_frames = audio_embeds.flatten(0, 1)
+        else:
+            valid_frames = torch.cat(
+                [clip[:length] for clip, length in zip(audio_embeds, lengths)]
+            )
+        return self.multi_modal_projector(valid_frames)
 
     def forward(
         self,
