@@ -34,7 +34,10 @@ from sglang.srt.distributed.parallel_state import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
-from sglang.srt.layers.attention.linear.utils import verify_scratch_source_rows
+from sglang.srt.layers.attention.linear.utils import (
+    kda_replayssm_verify_commits_in_place,
+    verify_scratch_source_rows,
+)
 from sglang.srt.layers.cp.base import disable_cp_strategy
 from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -1238,9 +1241,7 @@ def commit_mamba_states_after_verify(
     ):
         from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
             commit_kda_replayssm_after_verify,
-            kda_replayssm_verify_commits_in_place,
         )
-        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         ring_indices = None
@@ -1261,10 +1262,7 @@ def commit_mamba_states_after_verify(
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             ring_indices=ring_indices,
             ssm_committed_in_verify=kda_replayssm_verify_commits_in_place(
-                draft_token_num=draft_token_num,
-                speculative_algorithm=SpeculativeAlgorithm.from_string(
-                    get_spec().speculative_algorithm
-                ),
+                draft_token_num
             ),
         )
         return

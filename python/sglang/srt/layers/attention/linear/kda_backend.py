@@ -7,9 +7,6 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention import kda_fused_decode
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.kda import _compiled_chunk_index_capacity
-from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-    kda_replayssm_verify_commits_in_place,
-)
 from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
     kda_verify_gfx950_supported,
 )
@@ -34,11 +31,11 @@ from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
     bound_linear_attn_backends,
     build_verify_intermediate_state_indices,
+    kda_replayssm_verify_commits_in_place,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 from sglang.srt.utils.log_utils import rank0_log
@@ -1451,14 +1448,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         ragged_layout = forward_batch.ragged_verify_layout
         step0_inplace = (
             replayssm_on
-            and draft_token_num == 1
             and self.state_pool.replayssm_spec_fold
-            and kda_replayssm_verify_commits_in_place(
-                draft_token_num=draft_token_num,
-                speculative_algorithm=SpeculativeAlgorithm.from_string(
-                    get_spec().speculative_algorithm
-                ),
-            )
+            and kda_replayssm_verify_commits_in_place(draft_token_num)
         )
         if step0_inplace:
             # The commit skips the fold on the same predicate; a ragged layout
