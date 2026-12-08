@@ -173,7 +173,7 @@ pub struct ServerArgs {
 
     /// Dispatch attempts per request, including the first. A request that fails
     /// before any response reaches the client (transport error, 5xx, 429) is
-    /// retried on a worker it has not tried yet. 1 disables retries; 3 is typical.
+    /// retried on a worker it has not tried yet. 1 disables retries.
     #[arg(long, default_value_t = ProxyConfig::default().max_attempts)]
     pub retry_max_attempts: NonZeroU32,
     /// Backoff before the first retry, in milliseconds; doubles per retry, with
@@ -1558,6 +1558,7 @@ mod tests {
         assert_eq!(c.model.policy, PolicyKind::PowerOfTwo);
         assert_eq!(c.model.id, "qwen3-0.6b");
         assert_eq!(c.proxy.request_timeout_secs, 300);
+        assert_eq!(c.proxy.max_attempts.get(), 2);
         assert_eq!(c.router_inflight_load.stale_request_timeout_secs, 600);
         assert_eq!(c.server.shutdown_drain_secs, 30);
         assert!(c.server.worker_management_auth.is_none());
