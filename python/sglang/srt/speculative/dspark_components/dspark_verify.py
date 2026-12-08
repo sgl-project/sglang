@@ -329,12 +329,7 @@ class TargetVerifyExecutor:
             batch.hisparse_coordinator.prepare_spec_verify(batch)
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
-        if (
-            getattr(
-                self.target_worker.model_runner.attn_backend, "needs_cpu_seq_lens", True
-            )
-            and not self._verify_backend_self_adds_seq_lens()
-        ):
+        if self._needs_verify_seq_lens_cpu():
             if seq_lens_cpu_backup is not None:
                 batch.seq_lens_cpu = seq_lens_cpu_backup + verify_w
                 batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
@@ -450,7 +445,7 @@ class TargetVerifyExecutor:
         batch.out_cache_loc = ragged_window.verify_cache_loc
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
-        if seq_lens_cpu_backup is not None:
+        if seq_lens_cpu_backup is not None and self._needs_verify_seq_lens_cpu():
             verify_lens_cpu = (
                 layout.verify_lens_cpu
                 if layout.verify_lens_cpu is not None
@@ -547,6 +542,14 @@ class TargetVerifyExecutor:
         logits_output.next_token_logits = strided_logits
         logits_output.hidden_states = hidden_strided
         return target_verify, hidden_strided
+
+    def _needs_verify_seq_lens_cpu(self) -> bool:
+        return (
+            getattr(
+                self.target_worker.model_runner.attn_backend, "needs_cpu_seq_lens", True
+            )
+            and not self._verify_backend_self_adds_seq_lens()
+        )
 
     def _verify_backend_self_adds_seq_lens(self) -> bool:
         if self._verify_backend_self_adds_seq_lens_cache is None:
