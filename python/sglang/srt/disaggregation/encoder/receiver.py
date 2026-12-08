@@ -796,14 +796,37 @@ class WaitingMMRequestStatus(IntEnum):
     TIMEOUT = -2
 
 
-def _select_mm_processor_prompt(recv_req, mm_processor):
+def _to_token_list(raw_ids):
+    if isinstance(raw_ids, list):
+        return raw_ids
+    if hasattr(raw_ids, "tolist"):
+        return raw_ids.tolist()
+    return list(raw_ids)
+
+
+def _select_mm_processor_prompt(
+    recv_req, mm_processor, *, extra_meta=None, recv_embedding=None
+):
     """Mirror tokenizer-side prompt selection for scheduler-side EPD rebuilds."""
     # The scheduler holds input_ids as array("q"); processors accept str or
-    # list[int], not array.
-    input_ids = None if recv_req.input_ids is None else list(recv_req.input_ids)
-    if mm_processor.prefer_tokenized_input and input_ids is not None:
-        return input_ids
-    return recv_req.input_text or input_ids
+    # list[int], not array. Convert lazily only when tokenized input wins.
+    raw_ids = recv_req.input_ids
+    has_video = (
+        extra_meta is not None and extra_meta.get("video_grid_thw") is not None
+    ) or (recv_embedding is not None and Modality.VIDEO in recv_embedding)
+    prefer_tokenized = bool(
+        getattr(mm_processor, "prefer_tokenized_input", False)
+        or (
+            getattr(mm_processor, "prefer_tokenized_epd_input", False) and not has_video
+        )
+    )
+    if prefer_tokenized and raw_ids is not None:
+        return _to_token_list(raw_ids)
+    if recv_req.input_text:
+        return recv_req.input_text
+    if raw_ids is None:
+        return recv_req.input_text
+    return _to_token_list(raw_ids)
 
 
 def create_part_req_id(original_req_id: str, part_idx: int) -> str:
@@ -1080,10 +1103,16 @@ class WaitingMMRequestBase(ABC):
 
     def _finish_assemble(self, recv_embedding) -> None:
         """Build validated mm data, bind its pool slot, then publish it."""
+        extra_meta = self.recv_embedding_data.get_mm_extra_meta()
         mm_inputs = self.mm_processor.get_validated_mm_data(
-            _select_mm_processor_prompt(self.recv_req, self.mm_processor),
+            _select_mm_processor_prompt(
+                self.recv_req,
+                self.mm_processor,
+                extra_meta=extra_meta,
+                recv_embedding=recv_embedding,
+            ),
             recv_embedding,
-            **self.recv_embedding_data.get_mm_extra_meta(),
+            **extra_meta,
         )
         attach_mm_routing_labels(
             mm_inputs.mm_items,

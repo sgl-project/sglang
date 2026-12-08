@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -212,6 +214,44 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     assert glm_decode_frames_at(video, [0], config, budget_frame_count=3) == (
         "presize",
     )
+
+
+def test_glm4v_encoder_disaggregated_prompt_keeps_image_grid_positions():
+    processor = _processor()
+    processor.IM_START_TOKEN_ID = 97
+    processor.IM_END_TOKEN_ID = 96
+    processor.VIDEO_TOKEN_ID = 100
+    processor.hf_config = SimpleNamespace(
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+
+    output = processor.get_mm_data(
+        [5, 97, 99, 96, 7],
+        {Modality.IMAGE: torch.zeros(6, 8)},
+        img_grid_thw=torch.tensor([[1, 4, 6]]),
+    )
+
+    assert output.input_ids == [5, 97, 99, 99, 99, 99, 99, 99, 96, 7]
+    assert torch.equal(
+        output.mrope_positions,
+        torch.tensor(
+            [
+                [0, 1, 2, 2, 2, 2, 2, 2, 5, 6],
+                [0, 1, 2, 2, 2, 3, 3, 3, 5, 6],
+                [0, 1, 2, 3, 4, 2, 3, 4, 5, 6],
+            ],
+            dtype=torch.long,
+        ),
+    )
+    assert torch.equal(output.mrope_position_delta, torch.tensor([[-3]]))
+
+
+def test_glm4v_prefers_tokenized_epd_input_only():
+    assert Glm4vImageProcessor.prefer_tokenized_input is False
+    assert Glm4vImageProcessor.prefer_tokenized_epd_input is True
 
 
 if __name__ == "__main__":

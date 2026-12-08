@@ -238,6 +238,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # process shares its GPU with the scheduler); the other outcome is a 500.
     retry_on_cpu_after_gpu_oom = True
     prefer_tokenized_input = False
+    # Opt-in for scheduler-side EPD prompt rebuilds (`get_mm_data`) to reuse
+    # pre-tokenized `input_ids` without changing non-EPD `process_mm_data_async`.
+    prefer_tokenized_epd_input = False
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
     preserve_processor_input_ids = False

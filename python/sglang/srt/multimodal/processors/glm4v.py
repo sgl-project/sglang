@@ -3,6 +3,7 @@ import json
 import math
 from typing import List, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 from transformers import ProcessorMixin
@@ -514,6 +515,7 @@ def _passthrough_video_metadata(video, video_config):
 class Glm4vImageProcessor(SGLangBaseProcessor):
     smart_rgb_conversion = True
     video_preprocessing_device = "cpu"
+    prefer_tokenized_epd_input = True
     models = [
         m
         for m in [
@@ -608,6 +610,23 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             attention_mask=attention_mask,
         )
         return mrope_positions.squeeze(1), mrope_position_delta
+
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        # An encoder-disaggregated request arrives as embeddings plus grids; the
+        # multimodal tokens' T/H/W positions must be rebuilt here from those grids.
+        output = super().get_mm_data(prompt, embeddings, **kwargs)
+        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
+            input_ids=torch.tensor(output.input_ids, dtype=torch.long).unsqueeze(0),
+            hf_config=self.hf_config,
+            image_grid_thw=kwargs.get("img_grid_thw"),
+            video_grid_thw=kwargs.get("video_grid_thw"),
+            attention_mask=None,
+        )
+        return msgspec.structs.replace(
+            output,
+            mrope_positions=mrope_positions.squeeze(1),
+            mrope_position_delta=mrope_position_delta,
+        )
 
     async def process_mm_data_async(
         self,
