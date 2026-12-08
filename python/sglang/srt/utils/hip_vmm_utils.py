@@ -39,6 +39,7 @@ _HIP_MEM_HANDLE_TYPE_FABRIC = 0x8
 _HIP_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED = 95
 _HIP_FABRIC_HANDLE_BYTES = 64
 _HIP_MEM_LOCATION_TYPE_DEVICE = 1
+_HIP_MEM_ACCESS_FLAGS_PROT_READ = 1
 _HIP_MEM_ACCESS_FLAGS_PROT_READ_WRITE = 3
 _HIP_MEM_ALLOC_GRANULARITY_RECOMMENDED = 0x1
 _HIP_ERROR_OUT_OF_MEMORY = 2
@@ -243,6 +244,41 @@ class _DeviceArray:
         }
 
 
+def hip_allocation_granularity(prop: _HipMemAllocationProp) -> int:
+    size = ctypes.c_size_t()
+    _check(
+        _hip().hipMemGetAllocationGranularity(
+            ctypes.byref(size),
+            ctypes.byref(prop),
+            _HIP_MEM_ALLOC_GRANULARITY_RECOMMENDED,
+        ),
+        "hipMemGetAllocationGranularity",
+    )
+    return size.value
+
+
+def export_hip_posix_fd(handle: ctypes.c_void_p) -> int:
+    fd = ctypes.c_int(-1)
+    _check(
+        _hip().hipMemExportToShareableHandle(
+            ctypes.byref(fd), handle, _HIP_MEM_HANDLE_TYPE_POSIX_FD, 0
+        ),
+        "hipMemExportToShareableHandle(POSIX_FD)",
+    )
+    return fd.value
+
+
+def import_hip_posix_fd(fd: int) -> ctypes.c_void_p:
+    handle = ctypes.c_void_p()
+    _check(
+        _hip().hipMemImportFromShareableHandle(
+            ctypes.byref(handle), ctypes.c_void_p(fd), _HIP_MEM_HANDLE_TYPE_POSIX_FD
+        ),
+        "hipMemImportFromShareableHandle(POSIX_FD)",
+    )
+    return handle
+
+
 class HipSymmetricBuffer:
     """One ``nbytes`` VMM allocation per rank, mapped into every rank's address space.
 
@@ -295,16 +331,7 @@ class HipSymmetricBuffer:
         prop.requestedHandleTypes = self.handle_type
         prop.location.type = _HIP_MEM_LOCATION_TYPE_DEVICE
         prop.location.id = self.device.index
-        granularity = ctypes.c_size_t()
-        _check(
-            lib.hipMemGetAllocationGranularity(
-                ctypes.byref(granularity),
-                ctypes.byref(prop),
-                _HIP_MEM_ALLOC_GRANULARITY_RECOMMENDED,
-            ),
-            "hipMemGetAllocationGranularity",
-        )
-        gran = granularity.value
+        gran = hip_allocation_granularity(prop)
         self.size = (nbytes + gran - 1) // gran * gran
 
         # Every rank learns every rank's outcome before the handle exchange, so
@@ -324,14 +351,7 @@ class HipSymmetricBuffer:
                     )
                     local_fabric.append(bytes(fabric.data))
                 else:
-                    fd = ctypes.c_int(-1)
-                    _check(
-                        lib.hipMemExportToShareableHandle(
-                            ctypes.byref(fd), handle, self.handle_type, 0
-                        ),
-                        "hipMemExportToShareableHandle(POSIX_FD)",
-                    )
-                    local_fds.append(fd.value)
+                    local_fds.append(export_hip_posix_fd(handle))
             outcome = (self.handle_type, chunk_sizes, local_fabric)
         except RuntimeError as e:
             outcome = str(e)
@@ -388,14 +408,7 @@ class HipSymmetricBuffer:
                     else:
                         peer_fd = peer_fds.pop((peer, idx))
                         try:
-                            _check(
-                                lib.hipMemImportFromShareableHandle(
-                                    ctypes.byref(handle),
-                                    ctypes.c_void_p(peer_fd),
-                                    self.handle_type,
-                                ),
-                                f"hipMemImportFromShareableHandle(rank={peer})",
-                            )
+                            handle = import_hip_posix_fd(peer_fd)
                         finally:
                             os.close(peer_fd)
                     self._handles.append(handle)
