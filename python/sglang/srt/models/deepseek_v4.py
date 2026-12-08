@@ -172,6 +172,10 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
+from sglang.srt.model_loader.auto_loader import WeightsMapper
+from sglang.srt.model_loader.deepseek_v4_names import (
+    remap_weight_name_to_dpsk_hf_format,
+)
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
@@ -196,9 +200,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_hip,
     _is_npu,
     _is_xpu,
-    _use_aiter_bpreshuffle_gfx95,
     is_wint4afp8_or_wint4a16_config,
-    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE
 from sglang.srt.models.deepseek_v4_platform_stage import (
@@ -212,7 +214,6 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
     in_replay_tail_graph,
 )
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     image_token_types,
@@ -228,14 +229,15 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     LazyValue,
     ceil_align,
-    get_bool_env_var,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
     log_info_on_rank0,
 )
+from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 from sglang.srt.utils.custom_op import register_custom_op
 
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 if _is_npu:
     from sgl_kernel_npu.operators import matmul as npu_matmul_ops
     from sgl_kernel_npu.operators import norm as npu_norm_ops
@@ -397,7 +399,7 @@ def _flashinfer_hc_pre(
     return layer_input, post.squeeze(-1), comb
 
 
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
@@ -941,6 +943,15 @@ def deepseek_v4_write_tail_source_kv(layer, x, positions) -> None:
 
 def _write_tail_source_kv_on_capture(layer, x, positions) -> None:
     get_attn_backend().tail_source_kv_layer_id = layer.layer_id
+
+
+def maybe_prefetch_next_layer_kv(
+    forward_batch: ForwardBatch, next_layer_id: int
+) -> None:
+    """One-layer-ahead KV owner-broadcast under cache layer-split."""
+    maybe = getattr(get_token_to_kv_pool(), "maybe_prefetch_next_layer", None)
+    if maybe is not None:
+        maybe(next_layer_id, forward_batch)
 
 
 # The captured tail reads this layer id to skip the source layer's compressor,
@@ -4586,15 +4597,23 @@ class DeepseekV4Model(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         from sglang.srt.batch_overlap.operations import execute_overlapped_operations
-        from sglang.srt.batch_overlap.operations_strategy import OperationsStrategy
+        from sglang.srt.batch_overlap.operations_strategy import (
+            OperationsStrategy,
+            compute_moe_deepseek_v4_layer_operations_strategy_tbo,
+        )
         from sglang.srt.batch_overlap.two_batch_overlap import (
             _model_forward_filter_inputs,
             _model_forward_tbo_merge_key,
         )
 
         layers = [self.layers[i] for i in range(self.start_layer, self.end_layer)]
-        operations_strategy = OperationsStrategy.init_new_tbo(
-            layers, forward_batch.global_forward_mode
+        operations_strategy = OperationsStrategy.concat(
+            [
+                compute_moe_deepseek_v4_layer_operations_strategy_tbo(
+                    layer, forward_batch.global_forward_mode
+                )
+                for layer in layers
+            ]
         )
 
         # Split the per-rank batch into the 2 ubatches (token-range slice + pad
@@ -4859,6 +4878,11 @@ class DeepseekV4Model(nn.Module):
                     mhc_stream_mean(
                         completed, out=dspark_aux_hidden_states.slot(completed[:, 0])
                     )
+                # Layer-split prefetch (loop-body tail, matching the hc-pre
+                # loop): layer i's reads consumed kick(i), and kick(i+1) issued
+                # here overlaps the next layer's head kernels. No-op unless the
+                # layer-split pool is active.
+                maybe_prefetch_next_layer_kv(forward_batch, i + 1)
             if _is_cuda:
                 hidden_states = residual_batch.read_output(
                     hidden_states, forward_batch, hc_boundary.FinalRead(), None
@@ -5175,7 +5199,7 @@ class DeepseekV4ForCausalLM(
         model is built."""
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "
@@ -5563,77 +5587,6 @@ class DeepseekV4ForCausalLM(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
             )
 
-    @staticmethod
-    def remap_weight_name_to_dpsk_hf_format(
-        name: str,
-        is_nextn: bool = False,
-        num_hidden_layers: Optional[int] = None,
-    ) -> str:
-        if name.startswith("vision."):
-            return name.replace(".attn.wqkv.", ".attn.qkv_proj.").replace(
-                ".attn.wo.", ".attn.proj."
-            )
-        if name.startswith(("aligner.", "image_")):
-            return name
-        if name.startswith("embed."):
-            return "model.embed_tokens." + name.removeprefix("embed.")
-        if name.startswith("head."):
-            return "lm_head." + name.removeprefix("head.")
-        if name == "norm.weight":
-            return "model.norm.weight"
-        if name.startswith("hc_head_"):
-            return "model." + name
-
-        if is_nextn and name.startswith("mtp."):
-            parts = name.split(".", 2)
-            if len(parts) >= 3:
-                rest = parts[2]
-                nextn_spec_prefixes = [
-                    "e_proj",
-                    "h_proj",
-                    "emb",
-                    "enorm",
-                    "hnorm",
-                    "norm",
-                    "head",
-                    "hc_head",
-                ]
-                is_nextn_spec = any(rest.startswith(p) for p in nextn_spec_prefixes)
-                if is_nextn_spec:
-                    if rest.startswith("emb.tok_emb"):
-                        rest = rest.replace("emb.tok_emb", "embed_tokens")
-                    elif rest == "norm.weight":
-                        rest = "shared_head.norm.weight"
-                    elif rest.startswith("head."):
-                        rest = "shared_head.head.weight"
-                    elif rest == "e_proj.scale":
-                        rest = "e_proj.weight_scale_inv"
-                    elif rest == "h_proj.scale":
-                        rest = "h_proj.weight_scale_inv"
-                name = f"model.layers.{num_hidden_layers}." + rest
-
-        if name.startswith("layers."):
-            name = "model." + name
-        name = name.replace(".attn.", ".self_attn.")
-        name = name.replace(".ffn.", ".mlp.")
-        name = name.replace(".attn_norm.", ".input_layernorm.")
-        name = name.replace(".ffn_norm.", ".post_attention_layernorm.")
-
-        if "self_attn" in name and name.endswith(".scale"):
-            name = name.removesuffix(".scale") + ".weight_scale_inv"
-        if ".engram.wkv." in name and name.endswith(".scale"):
-            name = name.removesuffix(".scale") + ".weight_scale_inv"
-
-        name = name.replace(".gate.tid2eid", ".topk.tid2eid")
-        name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
-        name = name.replace(".w1.", ".gate_proj.")
-        name = name.replace(".w2.", ".down_proj.")
-        name = name.replace(".w3.", ".up_proj.")
-        if "mlp" in name and name.endswith(".scale"):
-            name = name.removesuffix(".scale") + ".weight_scale_inv"
-
-        return name
-
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.
 
@@ -5786,7 +5739,7 @@ class DeepseekV4ForCausalLM(
                 try:
                     use_async_loading = should_async_load(loaded_weight)
 
-                    name = self.remap_weight_name_to_dpsk_hf_format(
+                    name = remap_weight_name_to_dpsk_hf_format(
                         name,
                         is_nextn=is_nextn,
                         num_hidden_layers=self.config.num_hidden_layers,
