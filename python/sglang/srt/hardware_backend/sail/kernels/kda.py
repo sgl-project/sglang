@@ -188,20 +188,35 @@ def recurrent_update(
     fused_forward_k_last, _ = _load_decode()
 
     def _gate_cast(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
-        # The operator builds the softplus gate from A_log/dt_bias on the
-        # state-update path; it wants them in the activation dtype there and
-        # keeps the verify (state-read) path's own dtype.
+        # A_log has its own native dtype dispatch. Keep verify precision and
+        # match the release caller's activation-dtype conversion for decode.
         if t is None:
             return None
         return t if disable_state_update else t.to(q.dtype)
 
-    kda_lower_bound = (
-        (lower_bound if lower_bound is not None else 0.0) if is_kda else None
+    # None selects the unbounded softplus gate; zero would disable decay.
+    kda_lower_bound = lower_bound if is_kda else None
+    batch_size = cu_seqlens.numel() - 1 if cu_seqlens is not None else q.shape[0]
+    mtp_verify = (
+        disable_state_update
+        or intermediate_states_buffer is not None
+        or intermediate_state_indices is not None
+        or cache_steps is not None
+        or retrieve_parent_token is not None
+        or (
+            q.shape[1] > 1
+            and not (
+                cu_seqlens is not None and q.shape[0] == 1 and q.shape[1] == batch_size
+            )
+        )
     )
+    # The native kernel reads dt_bias as FP32 only for KDA MTP/verify;
+    # GDN verify and single-token decode read the activation dtype.
+    bias_dtype = torch.float32 if is_kda and mtp_verify else q.dtype
     return fused_forward_k_last(
         _gate_cast(A_log),
         a,
-        _gate_cast(dt_bias),
+        dt_bias.to(bias_dtype),
         softplus_beta,
         softplus_threshold,
         q,
@@ -234,20 +249,19 @@ def packed_decode(
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Packed single-token decode on PLA; returns ``(out, final_state)``."""
+    """Packed GDN decode on PLA; returns ``(out, final_state)``."""
     _, fused_packed = _load_decode()
 
     B = mixed_qkv.shape[0]
-    K = initial_state.shape[-1]
     out = fused_packed(
         mixed_qkv,
         a,
         b,
-        A_log,
-        dt_bias,
+        A_log.to(mixed_qkv.dtype),
+        dt_bias.to(mixed_qkv.dtype),
         PLA_SOFT_BETA,
         PLA_SOFT_THRESHOLD,
-        K**-0.5,
+        scale,
         initial_state,
         ssm_state_indices,
         out,

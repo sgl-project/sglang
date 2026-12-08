@@ -1,4 +1,4 @@
-"""Packed PLA GDN parity, physical views, state writes and cold Graph fallback."""
+"""PLA prefill/decode parity, gate ABI, state writes and cold Graph fallback."""
 
 import unittest
 from unittest.mock import patch
@@ -89,6 +89,142 @@ def run(kernel, d, pool, **extra):
     "native PLA GDN regressions are validated on SAIL SM89",
 )
 class TestPLAPrefillNumerics(CustomTestCase):
+    def test_gdn_packed_fp32_parameters_preserve_state_decay(self):
+        from sglang.srt.hardware_backend.sail.kernels import kda as sail_kda
+
+        batch, heads, dim = 2, 16, 128
+        qkv = torch.zeros(batch, 3 * heads * dim, device="cuda", dtype=torch.bfloat16)
+        a = torch.zeros(batch, heads, device="cuda", dtype=qkv.dtype)
+        slots = torch.tensor([1, 3], device="cuda", dtype=torch.int32)
+        for param_dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(param_dtype=param_dtype):
+                a_log = torch.full((heads,), 0.12345, device="cuda", dtype=param_dtype)
+                dt_bias = torch.full_like(a_log, 0.12345)
+                originals = (a_log.clone(), dt_bias.clone())
+                state = torch.ones(5, heads, dim, dim, device="cuda")
+                out = torch.empty(batch, 1, heads, dim, device="cuda", dtype=qkv.dtype)
+                actual, final_state = sail_kda.packed_decode(
+                    qkv, a, a, a_log, dt_bias, 0.25, state, out, slots
+                )
+                gate = torch.exp(
+                    -torch.exp(a_log.to(qkv.dtype).float())
+                    * torch.nn.functional.softplus(dt_bias.to(qkv.dtype).float())
+                )
+                expected = torch.ones_like(state)
+                expected[slots.long()] = gate[None, :, None, None]
+                torch.testing.assert_close(state, expected, atol=2e-4, rtol=2e-4)
+                torch.testing.assert_close(
+                    actual, torch.zeros_like(out), atol=0, rtol=0
+                )
+                self.assertIs(final_state, state)
+                torch.testing.assert_close(a_log, originals[0], atol=0, rtol=0)
+                torch.testing.assert_close(dt_bias, originals[1], atol=0, rtol=0)
+
+    def test_recurrent_gate_mode_and_verify_parameter_dtypes(self):
+        from sglang.srt.hardware_backend.sail.kernels import kda as sail_kda
+
+        batch, heads, dim = 2, 12, 128
+        slots = torch.tensor([1, 3], device="cuda", dtype=torch.int32)
+        for is_kda in (False, True):
+            for verify in (False, True):
+                for lower_bound in (None, -5.0) if is_kda else (None,):
+                    for param_dtype in (torch.float32, torch.bfloat16):
+                        with self.subTest(
+                            is_kda=is_kda,
+                            verify=verify,
+                            lower_bound=lower_bound,
+                            param_dtype=param_dtype,
+                        ):
+                            steps = 3 if verify else 1
+                            qkv = torch.zeros(
+                                1,
+                                batch * steps,
+                                heads,
+                                dim,
+                                device="cuda",
+                                dtype=torch.bfloat16,
+                            )
+                            a = torch.zeros(
+                                1,
+                                batch * steps,
+                                heads * (dim if is_kda else 1),
+                                device="cuda",
+                                dtype=qkv.dtype,
+                            )
+                            b = torch.zeros(
+                                1, batch * steps, heads, device="cuda", dtype=qkv.dtype
+                            )
+                            a_log = torch.zeros(heads, device="cuda", dtype=param_dtype)
+                            dt_bias = torch.zeros(
+                                heads * (dim if is_kda else 1),
+                                device="cuda",
+                                dtype=param_dtype,
+                            )
+                            state = torch.ones(5, heads, dim, dim, device="cuda")
+                            cache = (
+                                torch.full(
+                                    (4, steps, heads, dim, dim), -3.0, device="cuda"
+                                )
+                                if verify
+                                else None
+                            )
+                            indices = (
+                                torch.tensor([2, 0], device="cuda", dtype=torch.int32)
+                                if verify
+                                else None
+                            )
+                            offsets = torch.arange(
+                                0,
+                                (batch + 1) * steps,
+                                steps,
+                                device="cuda",
+                                dtype=torch.int32,
+                            )
+                            actual = sail_kda.recurrent_update(
+                                a_log,
+                                a,
+                                dt_bias,
+                                1.0,
+                                20.0,
+                                qkv,
+                                qkv,
+                                qkv,
+                                b,
+                                state,
+                                slots,
+                                cu_seqlens=offsets,
+                                use_qk_l2norm_in_kernel=True,
+                                is_kda=is_kda,
+                                lower_bound=lower_bound,
+                                disable_state_update=verify,
+                                intermediate_states_buffer=cache,
+                                intermediate_state_indices=indices,
+                                cache_steps=steps if verify else None,
+                            )
+                            decay = (
+                                0.5
+                                if lower_bound is None
+                                else torch.exp(torch.tensor(lower_bound / 2)).item()
+                            )
+                            expected = torch.ones_like(state)
+                            if verify:
+                                expected_cache = torch.full_like(cache, -3.0)
+                                for step in range(steps):
+                                    expected_cache[indices.long(), step] = decay ** (
+                                        step + 1
+                                    )
+                                torch.testing.assert_close(
+                                    cache, expected_cache, atol=3e-4, rtol=3e-4
+                                )
+                            else:
+                                expected[slots.long()] = decay
+                            torch.testing.assert_close(
+                                state, expected, atol=3e-4, rtol=3e-4
+                            )
+                            torch.testing.assert_close(
+                                actual, torch.zeros_like(actual), atol=0, rtol=0
+                            )
+
     def test_packed_raw_gating_matches_triton_and_preserves_inputs(self):
         from pla.prefill import flashqla
 

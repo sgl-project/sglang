@@ -60,7 +60,18 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe import post_experts_output_is_complete
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.layers.moe.utils import (
+    get_moe_a2a_backend,
+    get_num_fused_shared_experts,
+)
+from sglang.srt.layers.ple_host_table import (
+    PLE_FILE_PREFETCH_MIN_ROWS,
+    advise_rows_willneed,
+    allocate_ple_host_table,
+    device_faults_pageable_pages,
+    make_ple_file_prefetcher,
+    make_ple_file_rss_trimmer,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
@@ -96,25 +107,16 @@ from sglang.srt.models.qwen3_5 import (
     _qwen3_5_is_moe,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.models.qwen4_exp_ple_table import (
-    PLE_FILE_PREFETCH_MIN_ROWS,
-    advise_rows_willneed,
-    allocate_ple_host_table,
-    device_faults_pageable_pages,
-    make_ple_file_prefetcher,
-    make_ple_file_rss_trimmer,
-)
 from sglang.srt.runtime_context import (
     get_forward,
     get_memory,
     get_parallel,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu, logger
+from sglang.srt.utils import is_cuda, is_npu, logger
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
@@ -148,6 +150,12 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
     allocates a new bridge when ``output`` is None."""
     # Read the live batch on every replay of this eager break.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    if getattr(forward_batch, "global_num_token_non_padded_cpu", None) == 0:
+        # Idle DP ranks replay a dummy EXTEND graph for collective participation.
+        # Their skipped metadata init can leave the preceding request mapping.
+        assert output is not None, "qsa top-k bridge not allocated before replay"
+        output.zero_()
+        return
     topk = layer._compute_qsa_topk_indices_eager(
         hidden_states=hidden_states,
         positions=positions,
@@ -2127,13 +2135,9 @@ class Qwen4ExpAttentionDecoderLayer(
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        from sglang.srt.layers.attention.qsa.glue import (
-            get_qsa_indexer_metadata,
-            resolve_qsa_sparse_backend,
-        )
+        from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
 
-        backend = get_attn_backend()
-        sparse_backend = resolve_qsa_sparse_backend(backend)
+        sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
         if should_reuse is not None and should_reuse(forward_batch):
             # MTP decode steps reuse the draft-extend's target-aligned
@@ -2142,7 +2146,7 @@ class Qwen4ExpAttentionDecoderLayer(
                 forward_batch, self.layer_id
             )
         indexer_metadata = get_qsa_indexer_metadata(
-            backend, self.layer_id, forward_batch
+            sparse_backend, self.layer_id, forward_batch
         )
         indexer_kwargs = {}
         if _shards_rows_over_cp(forward_batch):
@@ -2209,13 +2213,9 @@ class Qwen4ExpAttentionDecoderLayer(
             attention_kwargs["topk_indices"] = topk_indices
         elif self.is_qsa:
             if _shards_rows_over_cp(forward_batch) and not get_is_capture_mode():
-                from sglang.srt.layers.attention.qsa.glue import (
-                    resolve_qsa_sparse_backend,
-                )
-
                 # Every CP rank issues the K/V gather before the index-key
                 # gather, overlapping it with the indexer's local computation.
-                resolve_qsa_sparse_backend(get_attn_backend()).prefetch_cp_kv(
+                get_attn_backend().resolve(forward_batch.forward_mode).prefetch_cp_kv(
                     self.attn, k, v, forward_batch
                 )
             attention_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
@@ -2529,11 +2529,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if prepare is not None:
             prepare(model_runner)
 
+    shared_experts_appended_by_layer = True
+
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         return Qwen4ExpVLModel.shared_experts_fusion_disable_reason(
             hf_config, quant_config
         )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return Qwen4ExpVLModel.num_fusable_shared_experts(hf_config)
 
     def __init__(
         self,
@@ -2543,6 +2549,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         language_model_cls=Qwen4ExpVLModel,
     ) -> None:
         super().__init__(config, quant_config, prefix, language_model_cls)
+        # A fused shared expert is loaded into routed slot `num_experts`.
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}
         )
@@ -2630,13 +2638,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         num_experts = getattr(self.config, "num_experts", None)
         # A fused shared expert lives in routed slot `num_experts`, so the
         # mapping has to cover one more expert than the config declares.
-        num_fused_shared_experts = 0
-        if _use_aiter:
-            for module in self.modules():
-                fused = getattr(module, "num_fused_shared_experts", 0)
-                if fused:
-                    num_fused_shared_experts = fused
-                    break
+        num_fused_shared_experts = self.num_fused_shared_experts
         expert_params_mapping = (
             FusedMoE.make_expert_params_mapping(
                 ckpt_gate_proj_name="gate_proj",
@@ -2849,11 +2851,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ):
                 continue
 
-            if (
-                _use_aiter
-                and num_fused_shared_experts > 0
-                and "mlp.shared_expert." in name
-            ):
+            if num_fused_shared_experts > 0 and "mlp.shared_expert." in name:
                 # Map mlp.shared_expert.xx_proj to mlp.experts.{num_experts}.xx_proj
                 name = name.replace(
                     "mlp.shared_expert.",

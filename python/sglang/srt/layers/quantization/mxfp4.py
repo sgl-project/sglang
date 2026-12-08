@@ -46,6 +46,9 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.srt.layers.quantization.batch_invariant_quant import (
+    use_flashinfer_bi_quantizers,
+)
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import (
@@ -64,6 +67,7 @@ from sglang.srt.utils import (
     round_up,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
 
 # Serialized MXFP4 scales use raw UE8M0 bytes. Keep fresh parameters valid for
@@ -90,21 +94,27 @@ def _prepare_flashinfer_mxfp8_activations(
 
         prepared = route_quant_handoff.take(x)
 
+    # The deterministic mode runs FlashInfer's batch-invariant kernel (fp32 too).
+    batch_invariant = use_flashinfer_bi_quantizers(x.device)
     if prepared is not None:
         prepared_packed_topk, x_quant, x_scale = prepared
         x_scale = x_scale.view(torch.float8_e4m3fn)
     # FlashInfer handles SM107 inputs unless K3 reaches this fallback with an
     # exact-width FP32 tensor, which its quantizer rejects. Use SGLang's compatible
     # MXFP8/UE8M0 quantizer for that case; padded inputs still need alignment.
-    elif x.shape[-1] != hidden_size or (
-        _is_sm107_supported() and x.dtype != torch.float32
+    elif (
+        x.shape[-1] != hidden_size
+        or (_is_sm107_supported() and x.dtype != torch.float32)
+        or batch_invariant
     ):
         from sglang.srt.layers.quantization.fp8_utils import (
             flashinfer_mxfp8_quantize,
         )
 
         prepared_packed_topk = None
-        x_quant, x_scale = flashinfer_mxfp8_quantize(x, False, alignment=hidden_size)
+        x_quant, x_scale = flashinfer_mxfp8_quantize(
+            x, False, alignment=hidden_size, batch_invariant=batch_invariant
+        )
         x_scale = x_scale.view(torch.float8_e4m3fn).reshape(*x.shape[:-1], -1)
     else:
         from sglang.kernels.ops.quantization.per_token_group_quant import (
@@ -205,7 +215,7 @@ _is_cpu = is_cpu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_sail = is_sail()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _aiter_k3_opt = _use_aiter and get_bool_env_var("SGLANG_AITER_K3_OPT")
 _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -275,8 +285,11 @@ class Mxfp4Config(QuantizationConfig):
         ignored_layers: Optional[list[str]] = None,
         is_checkpoint_mxfp4_serialized: bool = False,
         fp8_channelwise_layers: Optional[list[str]] = None,
+        packed_modules_mapping: Optional[dict[str, list[str]]] = None,
     ):
         super().__init__()
+        if packed_modules_mapping is not None:
+            self.update_packed_modules_mapping(packed_modules_mapping)
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.ignored_layers = ignored_layers
         self.fp8_channelwise_layers = fp8_channelwise_layers
@@ -299,8 +312,8 @@ class Mxfp4Config(QuantizationConfig):
                 )
 
         if _is_sail:
-            # Only SAIL's dense MXFP4 path honors the checkpoint's skip lists;
-            # elsewhere they keep being ignored, as upstream always did.
+            # SAIL honors the mixed-precision checkpoint's skip lists and fused
+            # projection mapping; other platforms retain their native defaults.
             return cls(
                 ignored_layers=cls.get_from_keys_or(
                     config,
@@ -310,6 +323,9 @@ class Mxfp4Config(QuantizationConfig):
                 is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized,
                 fp8_channelwise_layers=cls.get_from_keys_or(
                     config, ["fp8_channelwise_layers"], None
+                ),
+                packed_modules_mapping=cls.get_from_keys_or(
+                    config, ["packed_modules_mapping"], None
                 ),
             )
         return cls(is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized)
@@ -340,6 +356,9 @@ class Mxfp4Config(QuantizationConfig):
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        if _is_sail and not isinstance(layer, (LinearBase, FusedMoE)):
+            return None
 
         # fp8 channelwise
         if self.fp8_channelwise_layers and is_layer_skipped(
@@ -372,6 +391,20 @@ class Mxfp4Config(QuantizationConfig):
             else:
                 raise NotImplementedError
         elif isinstance(layer, FusedMoE):
+            if _is_sail and self.ignored_layers:
+                from sglang.srt.layers.quantization.compressed_tensors.utils import (
+                    should_ignore_layer,
+                )
+                from sglang.srt.layers.quantization.unquant import (
+                    UnquantizedFusedMoEMethod,
+                )
+
+                if should_ignore_layer(
+                    prefix,
+                    ignore=self.ignored_layers,
+                    fused_mapping=self.packed_modules_mapping,
+                ):
+                    return UnquantizedFusedMoEMethod()
             if self.is_checkpoint_mxfp4_serialized:
                 return Mxfp4MoEMethod(prefix=prefix)
             else:

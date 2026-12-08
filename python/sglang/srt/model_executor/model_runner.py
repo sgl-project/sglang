@@ -1152,6 +1152,7 @@ class ModelRunner:
         self.req_to_token_pool = result.req_to_token_pool
         self.sampling_params_pool = result.sampling_params_pool
         self.token_to_kv_pool = result.token_to_kv_pool
+        self.fused_sparse_kv_manager = None
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.memory_pool_config = result.memory_pool_config
         if self.is_hybrid_swa:
@@ -1266,6 +1267,24 @@ class ModelRunner:
 
         ElasticEPStateManager.instance().reset()
 
+    def get_or_create_fused_sparse_kv_manager(self, sparse_topk: int):
+        if not (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
+            and envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.get()
+        ):
+            return None
+
+        if self.fused_sparse_kv_manager is None:
+            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager import (
+                FusedSparseKVCacheManager,
+            )
+
+            self.fused_sparse_kv_manager = FusedSparseKVCacheManager(
+                self.req_to_token_pool, sparse_topk, index_k_pool=self.token_to_kv_pool
+            )
+            self.token_to_kv_pool.pd_host_pool = self.fused_sparse_kv_manager.host_pool
+        return self.fused_sparse_kv_manager
+
     @_in_model_scope
     def init_attention_backends(self):
         """Initialize attention backends only (no cuda graph capture)."""
@@ -1303,7 +1322,6 @@ class ModelRunner:
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-        from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
@@ -1323,7 +1341,10 @@ class ModelRunner:
 
         n_prepared = 0
         for m in self.model.modules():
-            if not isinstance(m, DeepseekV2AttentionMLA) or m.w_kc is None:
+            if (
+                not getattr(m, "supports_dcp_replicated_q_proj", False)
+                or m.w_kc is None
+            ):
                 continue
             qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
             # q-replicate needs a 16-bit or per-tensor fp8 absorb weight;
@@ -1538,7 +1559,9 @@ class ModelRunner:
                     self.model_config, self.load_config
                 )
             self._unresolved_role_config = ModelExecutionConfig(
-                moe_backends=moe_backends, shared_experts=shared_experts
+                moe_backends=moe_backends,
+                shared_experts=shared_experts,
+                quantization=self.model_config.quantization,
             )
         try:
             with self._load_format_scope(draft_load_format), self.model_context():

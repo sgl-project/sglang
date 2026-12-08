@@ -65,6 +65,7 @@ _NON_WEIGHT_DIFFUSERS_COMPONENT_HINTS = (
     "scheduler",
     "processor",
     "feature_extractor",
+    "guider",
 )
 _WEIGHT_FILE_PATTERNS = (
     "*.safetensors",

@@ -282,10 +282,20 @@ class SailTritonGDNKernel(TritonGDNKernel):
         retrieve_parent_token: Optional[torch.Tensor],
         **kwargs,
     ) -> torch.Tensor:
-        if self._recurrent_kwargs or not sail_kda.recurrent_update_supported(
-            bool(kwargs.get("cache_ring", False)),
-            ssm_states,
-            intermediate_states_buffer,
+        # PLA does not write the lossless (u, k, g) tuples used by accept-state
+        # replay; preserve those buffers even when the state pool is fp32.
+        has_tuple_buffers = any(
+            kwargs.get(name) is not None
+            for name in ("u_states_buffer", "k_states_buffer", "g_states_buffer")
+        )
+        if (
+            has_tuple_buffers
+            or self._recurrent_kwargs
+            or not sail_kda.recurrent_update_supported(
+                bool(kwargs.get("cache_ring", False)),
+                ssm_states,
+                intermediate_states_buffer,
+            )
         ):
             return super().target_verify(
                 A_log,
