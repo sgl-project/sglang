@@ -445,6 +445,19 @@ class TestLayerRunnerDispatch(CustomTestCase):
             )
             self.assertTrue(torch.equal(out_triton, expected))
 
+            int64_ids = torch.tensor([[0, 2, -1]], dtype=torch.int64).as_subclass(
+                _FakeCudaTensor
+            )
+            with patch.object(standard_mod, "_is_cuda", False):
+                out_int64_eager = standard_mod._map_topk_ids_to_local_experts(
+                    int64_ids, mapping
+                )
+            mock_triton.assert_called_once()
+            self.assertEqual(out_int64_eager.dtype, mapping.dtype)
+            self.assertTrue(
+                torch.equal(out_int64_eager.as_subclass(torch.Tensor), expected)
+            )
+
 
 if __name__ == "__main__":
     import pytest

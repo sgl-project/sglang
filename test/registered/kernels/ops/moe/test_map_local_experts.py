@@ -17,50 +17,59 @@ _DEVICE = "cuda"
 class TestMapLocalExperts(CustomTestCase):
     def test_matches_eager_and_oob_handling(self):
         torch.manual_seed(17)
-        for dtype in (torch.int32, torch.int64):
-            for num_experts, topk in ((72, 8), (128, 8), (288, 8)):
-                mapping = torch.full(
-                    (num_experts,), -1, dtype=torch.int32, device=_DEVICE
-                )
-                half = num_experts // 2
-                mapping[half:] = torch.arange(
-                    num_experts - half, dtype=torch.int32, device=_DEVICE
-                )
-                for m_rows in (0, 1, 16, 64):
-                    with self.subTest(
-                        dtype=dtype, num_experts=num_experts, m_rows=m_rows
-                    ):
-                        raw = torch.randint(
-                            -1, num_experts, (m_rows, topk), dtype=dtype, device=_DEVICE
-                        )
-                        if m_rows > 0:
-                            raw[0, :5] = torch.tensor(
-                                [-1, 0, half - 1, half, num_experts - 1],
+        for mapping_dtype in (torch.int32, torch.int64):
+            for dtype in (torch.int32, torch.int64):
+                for num_experts, topk in ((72, 8), (128, 8), (288, 8)):
+                    mapping = torch.full(
+                        (num_experts,), -1, dtype=mapping_dtype, device=_DEVICE
+                    )
+                    half = num_experts // 2
+                    mapping[half:] = torch.arange(
+                        num_experts - half, dtype=mapping_dtype, device=_DEVICE
+                    )
+                    for m_rows in (0, 1, 16, 64):
+                        with self.subTest(
+                            mapping_dtype=mapping_dtype,
+                            dtype=dtype,
+                            num_experts=num_experts,
+                            m_rows=m_rows,
+                        ):
+                            raw = torch.randint(
+                                -1,
+                                num_experts,
+                                (m_rows, topk),
                                 dtype=dtype,
                                 device=_DEVICE,
                             )
-                        expected = torch.where(
-                            raw < 0,
-                            torch.tensor(-1, dtype=dtype, device=_DEVICE),
-                            mapping[raw.clamp(0, num_experts - 1)].to(dtype),
-                        )
-                        out = map_topk_ids_to_local_experts(
-                            topk_ids=raw, local_expert_mapping=mapping
-                        )
-                        self.assertEqual(out.dtype, dtype)
-                        self.assertTrue(torch.equal(out, expected))
-
-                        if m_rows > 0:
-                            oob = raw.clone()
-                            oob[0, 0] = -7
-                            oob[0, 1] = num_experts
-                            oob[0, 2] = num_experts + 5
-                            out_oob = map_topk_ids_to_local_experts(
-                                topk_ids=oob, local_expert_mapping=mapping
+                            if m_rows > 0:
+                                raw[0, :5] = torch.tensor(
+                                    [-1, 0, half - 1, half, num_experts - 1],
+                                    dtype=dtype,
+                                    device=_DEVICE,
+                                )
+                            expected = torch.where(
+                                raw < 0,
+                                -1,
+                                mapping[raw.clamp(0, num_experts - 1)],
                             )
-                            self.assertEqual(int(out_oob[0, 0].item()), -1)
-                            self.assertEqual(int(out_oob[0, 1].item()), -1)
-                            self.assertEqual(int(out_oob[0, 2].item()), -1)
+                            out = map_topk_ids_to_local_experts(
+                                topk_ids=raw, local_expert_mapping=mapping
+                            )
+                            self.assertEqual(out.dtype, mapping.dtype)
+                            self.assertTrue(torch.equal(out, expected))
+
+                            if m_rows > 0:
+                                oob = raw.clone()
+                                oob[0, 0] = -7
+                                oob[0, 1] = num_experts
+                                oob[0, 2] = num_experts + 5
+                                out_oob = map_topk_ids_to_local_experts(
+                                    topk_ids=oob, local_expert_mapping=mapping
+                                )
+                                self.assertEqual(out_oob.dtype, mapping.dtype)
+                                self.assertEqual(int(out_oob[0, 0].item()), -1)
+                                self.assertEqual(int(out_oob[0, 1].item()), -1)
+                                self.assertEqual(int(out_oob[0, 2].item()), -1)
 
     def test_cuda_graph_replay(self):
         num_experts, m_rows, topk = 288, 16, 8
