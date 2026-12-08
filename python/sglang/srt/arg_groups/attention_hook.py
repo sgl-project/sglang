@@ -132,6 +132,21 @@ def _check_xpu_dcp_dsa(view: Any, model_config: Any) -> None:
             f"cache, got --kv-cache-dtype {view.kv_cache_dtype}: the sparse MLA "
             "kernel reads bfloat16 only."
         )
+    # A DSA model never builds XPUAttentionBackend, so the capture refusal in
+    # its _assert_dcp_supported never runs; refuse it here instead.
+    captured = [
+        phase
+        for phase in Phase.ALL
+        if view.cuda_graph_config[phase].backend != Backend.DISABLED
+    ]
+    if captured:
+        raise ValueError(
+            "--dcp-size > 1 with a DSA model on Intel XPU needs graph capture "
+            f"off, but it is enabled for {', '.join(captured)}: the per-forward "
+            "DCP metadata is built only on the eager path, so a replayed graph "
+            f"would attend one rank's shard. Pass --cuda-graph-backend-{captured[0]}"
+            " disabled."
+        )
 
 
 def _check_xpu_dcp_mha(

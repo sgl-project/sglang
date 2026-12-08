@@ -6,6 +6,11 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import (
     DEFAULT_HYBRID_GDN_SMALL_MODEL_NAME_FOR_TEST,
@@ -487,6 +492,17 @@ class TestXPUDCPStartupChecks(CustomTestCase):
             dsa_decode_backend="triton",
         )
 
+    def test_dsa_graph_capture_rejected(self):
+        for phase in ("decode", "prefill"):
+            for backend in ("full", "breakable"):
+                with self.subTest(phase=phase, backend=backend):
+                    self._assert_rejected(
+                        "needs graph capture off",
+                        model_path=DSA_MODEL_PATH,
+                        attention_backend=None,
+                        **{f"cuda_graph_backend_{phase}": backend},
+                    )
+
     def test_dsa_architecture_allowlist(self):
         from sglang.srt.arg_groups.attention_hook import (
             XPU_DCP_DSA_ARCHS,
@@ -497,6 +513,10 @@ class TestXPUDCPStartupChecks(CustomTestCase):
             dsa_prefill_backend="intel_xpu",
             dsa_decode_backend="intel_xpu",
             kv_cache_dtype="auto",
+            cuda_graph_config=CudaGraphConfig(
+                decode=PhaseConfig(backend=Backend.DISABLED),
+                prefill=PhaseConfig(backend=Backend.DISABLED),
+            ),
         )
 
         def check(arch):
@@ -607,9 +627,10 @@ class TestXPUDCPBackendGates(CustomTestCase):
     ``init_forward_metadata_out_graph`` nor ``init_forward_metadata_in_graph``
     ever builds it. Capturing would therefore record a forward with no DCP
     metadata at all rather than fail loudly, which is why the gate -- not the
-    collectives -- is what keeps DCP correct. Every collective the DCP merges
-    need does capture and replay on torch 2.14, so this gate must not be relaxed
-    on the strength of that.
+    collectives -- is what keeps DCP correct. The collectives the DCP merges need
+    capture and replay correctly only from oneccl 2022.1.2 on; with the 2022.1.1
+    that torch 2.14.0+xpu pins they come back stale, so this gate must not be
+    relaxed on the strength of a capture that appeared to work.
     """
 
     @staticmethod

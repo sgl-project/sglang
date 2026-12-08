@@ -31,6 +31,9 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN, is_in_ci
 
 register_xpu_ci(est_time=300, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
+# The DCP decode class below is tp=2 prefill plus tp=2 dcp=2 decode, so it only
+# runs where four cards are visible.
+register_xpu_ci(est_time=600, suite="nightly-kernel-main-test-4-gpu-xpu", nightly=True)
 
 _XPU_AVAILABLE = torch.xpu.is_available()
 # PD disaggregation needs two devices: the fixture puts decode on
@@ -57,19 +60,24 @@ class _DisaggregationXpuTestMixin:
 
     transfer_backend_name: str
     backend_module: str
+    model_name = DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN
+    decode_dcp_size = 1
+    min_xpu_device_count = 2
     # The XPU runners have no RDMA NIC; in CI the fixture would otherwise pass its
     # CUDA-runner default (mlx5_roce*), which Mooncake rejects at startup.
     use_rdma = False
 
     @classmethod
     def setUpClass(cls):
-        if _XPU_DEVICE_COUNT < 2:
-            raise RuntimeError(_SKIP_REASON)
+        if _XPU_DEVICE_COUNT < cls.min_xpu_device_count:
+            raise RuntimeError(
+                f"{_SKIP_REASON} (this class needs {cls.min_xpu_device_count})"
+            )
         # Fail rather than skip, so a CI image missing a backend build from
         # docker/xpu.Dockerfile shows up red instead of silently green.
         importlib.import_module(cls.backend_module)
         super().setUpClass()
-        cls.model = DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN
+        cls.model = cls.model_name
         cls.transfer_backend = [
             "--disaggregation-transfer-backend",
             cls.transfer_backend_name,
@@ -79,6 +87,11 @@ class _DisaggregationXpuTestMixin:
         xpu_args = ["--device", "xpu", "--attention-backend", "intel_xpu"]
         cls.extra_prefill_args = xpu_args + ["--chunked-prefill-size", "256"]
         cls.extra_decode_args = xpu_args
+        if cls.decode_dcp_size > 1:
+            cls.extra_decode_args = cls.extra_decode_args + [
+                "--dcp-size",
+                str(cls.decode_dcp_size),
+            ]
         cls.launch_all()
 
     def test_completion_returns_text(self):
@@ -187,6 +200,36 @@ class TestDisaggregationNixlBasic(
 
     transfer_backend_name = "nixl"
     backend_module = "nixl._api"
+
+
+@unittest.skipUnless(
+    _XPU_DEVICE_COUNT >= 4, f"DCP decode needs 4 XPUs, found {_XPU_DEVICE_COUNT}"
+)
+class TestDisaggregationNixlDcpDecode(
+    _DisaggregationXpuTestMixin, PDDisaggregationServerBase
+):
+    """Prefill tp=2 dcp=1 handing KV to a decode tp=2 dcp=2 side.
+
+    The decode side owns every other page slot per rank, so the prefill side
+    packs the rows each rank owns and sends them as one buffer. A row delivered
+    to the wrong rank is read back as another token's KV, which changes the
+    greedy answer rather than failing loudly.
+    """
+
+    transfer_backend_name = "nixl"
+    backend_module = "nixl._api"
+    # Relayout from dcp=1 to dcp>1 is an MLA-only path; Qwen would be refused.
+    # Same model as the non-PD XPU DCP tests, so a failure here is about P/D.
+    model_name = "deepseek-ai/DeepSeek-V2-Lite"
+    prefill_tp_size = 2
+    decode_tp_size = 2
+    decode_base_gpu_id = 2
+    decode_dcp_size = 2
+    min_xpu_device_count = 4
+
+    def test_decode_side_runs_dcp(self):
+        info = requests.get(self.decode_url + "/server_info", timeout=60).json()
+        self.assertEqual(info.get("dcp_size"), 2, info.get("dcp_size"))
 
 
 if __name__ == "__main__":

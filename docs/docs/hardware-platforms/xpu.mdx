@@ -456,11 +456,13 @@ that the per-forward DCP metadata is never built on a capture path:
 `init_forward_metadata`, and neither `init_forward_metadata_out_graph` nor
 `init_forward_metadata_in_graph` builds it. A captured graph would replay with no
 DCP metadata at all, which is wrong output rather than an error, so the
-configuration is refused instead. The collectives themselves are no longer the
-obstacle --- on torch 2.14.0+xpu
-`all_gather`, `all_reduce`, `reduce_scatter` and `all_to_all_single` all capture
-and replay correctly, where `all_to_all_single` used to fail with "Graph nodes
-cannot depend on events from outside the graph".
+configuration is refused instead. The collectives stop being an obstacle only
+from oneccl 2022.1.2 on, where `all_gather`, `all_reduce`, `reduce_scatter` and
+`all_to_all_single` all capture and replay correctly and `all_to_all_single` no
+longer fails with "Graph nodes cannot depend on events from outside the graph".
+With the oneccl 2022.1.1 that torch 2.14.0+xpu pins, a collective recorded in an
+XPU graph comes back stale on replay, so the refusal above is the only thing
+standing between that pin and silently wrong output.
 
 With P/D disaggregation, DCP on XPU takes the same DCP pack fast path as CUDA:
 the prefill side gathers the rows each decode rank owns into one registered
