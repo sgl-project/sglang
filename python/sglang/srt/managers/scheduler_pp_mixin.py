@@ -744,24 +744,22 @@ class SchedulerPPMixin:
         if not self.pp_group.is_last_rank and self.send_req_work:
             self._pp_commit_comm_work(self.send_req_work)
             self.send_req_work = []
-        while (
-            getattr(wu, "has_pending_pp_vmm_control", False)
-            and self._pp_pipeline_ring_drained()
-        ):
+        while getattr(wu, "has_pending_pp_vmm_control", False):
             wu.execute_pending_pp_vmm_controls()
             deferred = getattr(self, "_pp_deferred_after_vmm", None)
             if not deferred:
                 break
             to_run = list(deferred)
             deferred.clear()
-            self.process_input_requests(to_run)
-            # Flush any verdict requests (e.g. RpcReqInput between Wake and Swap)
-            # before looping into a subsequent world_group VMM operation!
-            if getattr(self, "_pp_verdict_send_work", None):
-                self._pp_commit_comm_work(self._pp_verdict_send_work)
-                self._pp_verdict_send_work = []
-            if getattr(self, "_pp_reqs_awaiting_verdict", None):
-                self._pp_answer_verdict_requests()
+            for req in to_run:
+                self.process_input_requests([req])
+                # Flush each deferred verdict (e.g. RpcReqInput between Wake and
+                # Swap, or back-to-back RPCs) individually before advancing!
+                if getattr(self, "_pp_verdict_send_work", None):
+                    self._pp_commit_comm_work(self._pp_verdict_send_work)
+                    self._pp_verdict_send_work = []
+                if getattr(self, "_pp_reqs_awaiting_verdict", None):
+                    self._pp_answer_verdict_requests()
 
     def _pp_apply_war_barrier(self: Scheduler) -> None:
         """Order later schedule-stream writes after the launched forward's reads.

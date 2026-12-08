@@ -277,9 +277,9 @@ class SchedulerWeightUpdaterManager:
         if scheduler is None:
             return False
         sargs = getattr(scheduler, "server_args", None)
-        if sargs is not None and getattr(sargs, "weight_cache_mode", None) not in (
-            None,
-            "disabled",
+        if sargs is not None and getattr(sargs, "weight_cache_mode", None) in (
+            "client",
+            "daemon",
         ):
             return True
         return self._all_runners_vmm_hotswap(self._select_runners())
@@ -1175,13 +1175,15 @@ class SchedulerWeightUpdaterManager:
                         if queue is not None:
                             queue.release_memory_occupation()
                 self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+                # Record local pause BEFORE flush_cache() so a flush exception
+                # never misclassifies an already-unmapped KV allocator as active.
+                self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+                if hasattr(self, "_locally_resumed_tags"):
+                    self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
                 # Only flush when newly releasing KV across all ranks (never on
                 # single-rank re-pause after a partially-failed Wake!).
                 if GPU_MEMORY_TYPE_KV_CACHE in newly_released_tags:
                     self.flush_cache()
-                self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
-                if hasattr(self, "_locally_resumed_tags"):
-                    self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
             except BaseException as exc:
                 vmm_suspend_error = f"KV cache release failed: {exc}"
                 logger.exception("[weight_cache] KV cache release failed")
