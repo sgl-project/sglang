@@ -6,6 +6,7 @@ import os
 import tempfile
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from typing import Any, Awaitable, Callable
 
 from tqdm.auto import tqdm
@@ -207,14 +208,23 @@ def build_client_warmup_reqs(
     rewarm: bool = False,
     step_limit: int | None = None,
 ) -> list[Req]:
-    warmup_reqs = build_warmup_reqs(
-        server_args,
-        warmup_resolutions=server_args.warmup_resolutions,
-        warmup_input_path=warmup_input_path,
-        warmup_audio_path=warmup_audio_path,
-        return_warmup_result=True,
-        server_based_warmup=True,
-    )
+    def build_case(config: ServerArgs) -> list[Req]:
+        return build_warmup_reqs(
+            config,
+            warmup_resolutions=config.warmup_resolutions,
+            warmup_input_path=warmup_input_path,
+            warmup_audio_path=warmup_audio_path,
+            return_warmup_result=True,
+            server_based_warmup=True,
+        )
+
+    warmup_reqs = build_case(server_args)
+    for overrides in (
+        getattr(server_args, "bcg_extra_warmup_sampling_params", None) or ()
+    ):
+        case = copy(server_args)
+        case.warmup_sampling_params = overrides
+        warmup_reqs.extend(build_case(case))
     if warmup_reqs:
         # include real-path compile prewarms, whose is_warmup is deliberately false
         warmup_reqs[-1].extra["warmup_last"] = True
@@ -255,7 +265,6 @@ async def run_async_client_warmup(
     server_args: ServerArgs,
     forward: Callable[..., Awaitable[OutputBatch]],
     *,
-    fail_open: bool = False,
     rewarm: bool = False,
     step_limit: int | None = None,
     check_backend: Callable[[], None] | None = None,
@@ -264,8 +273,7 @@ async def run_async_client_warmup(
 
     `forward(req, replica=i)` must deliver to replica i: each replica compiles
     and allocates on its own GPUs, and each counts the same `warmup_total`.
-    `check_backend` must raise if serving is no longer possible; backend death
-    must not be suppressed by the synthetic probe's `fail_open` fallback.
+    `check_backend` must raise if serving is no longer possible.
     """
     try:
         warmup_input_path = None
@@ -297,11 +305,6 @@ async def run_async_client_warmup(
     except Exception:
         if check_backend is not None:
             check_backend()
-        if fail_open:
-            logger.warning(
-                "Synthetic server warmup failed; continuing startup", exc_info=True
-            )
-            return
         raise
 
 

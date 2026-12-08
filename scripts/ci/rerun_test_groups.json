@@ -274,5 +274,24 @@
     "registered/model_loading/test_weight_cache_daemon.py",
     "registered/unit/model_loader/test_weight_cache_protocol.py",
     "registered/unit/model_loader/test_weight_cache_vmm_fd.py"
+  ],
+  "vlm": [
+    "registered/vlm/",
+    "registered/unit/multimodal/",
+    "registered/e2e/multimodal/",
+    "registered/asr/test_serving_transcription_qwen3.py",
+    "registered/asr/test_serving_transcription_whisper.py",
+    "registered/e2e/models/test_inkling.py",
+    "registered/e2e/models/test_inkling_unified.py",
+    "registered/observability/test_encoder_server_metrics.py",
+    "registered/unit/models/test_pixtral_multi_image.py",
+    "registered/unit/models/test_unlimited_ocr_crop_transfer_cuda.py",
+    "registered/unit/session/test_uocr_doc_prefetch_cuda.py",
+    "registered/accuracy/models/test_vlms_mmmu_eval.py",
+    "registered/basic_perf/test_vlm_serving_fa3.py",
+    "registered/basic_perf/test_vlm_serving_flashinfer.py",
+    "registered/disaggregation/test_epd_disaggregation.py",
+    "registered/e2e/models/test_vlm_models.py",
+    "registered/perf/models/test_vlms_perf.py"
   ]
 }
