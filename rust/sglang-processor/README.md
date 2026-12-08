@@ -200,6 +200,83 @@ kernels, under the recorded Pillow version. `tests/mm_parity.rs` checks the
 expanded ids, offsets, grids, M-RoPE positions and feature bytes of every case,
 over the images in `tests/fixtures/mm_parity/images/`.
 
+
+### Experimental native audio validation
+
+Native gRPC `Generate.audio_data` and the Rust HTTP generate route accept a
+single 16 kHz mono PCM16 WAV up to 30 seconds on the opt-in Qwen3-ASR
+profile. Use a unified single-node server with TP, PP, and DP all set to 1.
+The native launch requires the supported Whisper extractor and tokenizer
+markers, with no `--mm-process-config` or processor override. Provide a prompt
+with exactly one audio start/pad/end span. The native profile does not fill in
+an empty transcription prompt or accept already-expanded pad spans.
+The shared Qwen3-ASR family in [`dynamo-multimodal` 0.2.27](https://docs.rs/crate/dynamo-multimodal/0.2.27)
+owns feature extraction, token expansion and positions. SGLang uses its
+`audio-decode` feature and the PCM16 WAV entry point. The accepted input
+formats stay the same even though the dependency builds other codecs.
+The worker hands the scheduler Python's padded `[1, 128, 3000]` f32 features
+and `[1, 3000]` attention mask, including for short clips.
+
+From `rust/`, run the processor and worker buffer tests on Linux CPU:
+
+```sh
+cargo test --locked -p sglang-processor --test qwen3_asr --test mm_parity
+cargo test --locked -p sglang-server --lib native_audio
+```
+
+For a serving check, use an installed SGLang GPU environment and run from the
+repository root. Download `Qwen/Qwen3-ASR-0.6B` at revision
+`5eb144179a02acc5e5ba31e748d22b0cf3e303b0` into a writable local `$MODEL_DIR`.
+This checkpoint ships the vocabulary and merges. Export the fast tokenizer
+beside them for the Rust tokenizer loader:
+
+```sh
+python - "$MODEL_DIR" <<'PY'
+from pathlib import Path
+import sys
+from transformers import AutoTokenizer
+
+model = Path(sys.argv[1])
+tokenizer = AutoTokenizer.from_pretrained(model, use_fast=True, local_files_only=True)
+tokenizer.backend_tokenizer.save(str(model / "tokenizer.json"))
+PY
+PYTHONPATH="$PWD/python" SGLANG_RUST_SERVER=1 SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO=1 \
+  python -m sglang.launch_server --host 127.0.0.1 --port 30000 \
+  --grpc-port 50051 --model-path "$MODEL_DIR"
+```
+
+In another shell, set `WAV` to a short speech sample that meets the input
+restrictions and send the same prompt and bytes used for the Python baseline:
+
+```sh
+python - "$WAV" <<'PY' | grpcurl -plaintext -import-path proto \
+  -proto sglang/api/v1/service.proto -d @ 127.0.0.1:50051 \
+  sglang.api.v1.SglangService/Generate
+import base64, json, pathlib, sys
+
+audio = base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode()
+prompt = "<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|><|im_end|>\n<|im_start|>assistant\n"
+print(json.dumps({
+    "text": {"one": prompt},
+    "audioData": {"item": {"source": "data:audio/wav;base64," + audio}},
+    "samplingParams": {"one": {"temperature": 0, "maxNewTokens": "64"}},
+    "returnPromptTokenIds": True,
+    "stream": False,
+}))
+PY
+```
+
+Record the terminal frame text, prompt IDs and generated IDs. Compare
+with Python `/generate` on the same checkpoint and GPU, using flat JSON
+(`text`, `audio_data`, and `sampling_params`). Also send one malformed WAV
+and one prompt missing the audio placeholder. Both must fail without output.
+Qualifying the numerical backend requires comparing features against the
+checkpoint's Python `WhisperFeatureExtractor`, in addition to the serving check.
+The [audio fixture](tests/fixtures/audio_parity/qwen3-asr-0.6b.audio.json)
+records the Qwen3-ASR log-mel rounding difference and eight-clip calibration.
+The test checks every float against both limits (max absolute error `1e-4`,
+RMS `2e-6`). Token IDs, feature shape, mask, positions and offsets stay exact.
+
 ## parser
 
 ```rust

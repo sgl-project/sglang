@@ -46,6 +46,9 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.srt.layers.quantization.batch_invariant_quant import (
+    use_flashinfer_bi_quantizers,
+)
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import (
@@ -64,6 +67,7 @@ from sglang.srt.utils import (
     round_up,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
 
 # Serialized MXFP4 scales use raw UE8M0 bytes. Keep fresh parameters valid for
@@ -90,21 +94,27 @@ def _prepare_flashinfer_mxfp8_activations(
 
         prepared = route_quant_handoff.take(x)
 
+    # The deterministic mode runs FlashInfer's batch-invariant kernel (fp32 too).
+    batch_invariant = use_flashinfer_bi_quantizers(x.device)
     if prepared is not None:
         prepared_packed_topk, x_quant, x_scale = prepared
         x_scale = x_scale.view(torch.float8_e4m3fn)
     # FlashInfer handles SM107 inputs unless K3 reaches this fallback with an
     # exact-width FP32 tensor, which its quantizer rejects. Use SGLang's compatible
     # MXFP8/UE8M0 quantizer for that case; padded inputs still need alignment.
-    elif x.shape[-1] != hidden_size or (
-        _is_sm107_supported() and x.dtype != torch.float32
+    elif (
+        x.shape[-1] != hidden_size
+        or (_is_sm107_supported() and x.dtype != torch.float32)
+        or batch_invariant
     ):
         from sglang.srt.layers.quantization.fp8_utils import (
             flashinfer_mxfp8_quantize,
         )
 
         prepared_packed_topk = None
-        x_quant, x_scale = flashinfer_mxfp8_quantize(x, False, alignment=hidden_size)
+        x_quant, x_scale = flashinfer_mxfp8_quantize(
+            x, False, alignment=hidden_size, batch_invariant=batch_invariant
+        )
         x_scale = x_scale.view(torch.float8_e4m3fn).reshape(*x.shape[:-1], -1)
     else:
         from sglang.kernels.ops.quantization.per_token_group_quant import (
@@ -205,7 +215,7 @@ _is_cpu = is_cpu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_sail = is_sail()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _aiter_k3_opt = _use_aiter and get_bool_env_var("SGLANG_AITER_K3_OPT")
 _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
