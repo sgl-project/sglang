@@ -174,9 +174,12 @@ pub enum ClosedConnection {
     /// Send the same request once more on a new connection. A second copy of a
     /// plain request costs at most duplicate work on the engine.
     Resend,
-    /// Fail the forward; the caller retries with a fresh request. A PD leg sent
-    /// twice as is registers a second receiver for its bootstrap room on the
-    /// decode, which crashes the decode scheduler once prefill's KV arrives.
+    /// Fail with `ApiError::UpstreamClosed`, not counted by the breaker: the
+    /// caller sends a fresh request to the same worker. A PD leg sent twice as
+    /// is registers a second receiver for its bootstrap room on the decode,
+    /// which crashes the decode scheduler once prefill's KV arrives.
+    Redispatch,
+    /// Fail like any other transport error.
     Fail,
 }
 
@@ -243,16 +246,18 @@ impl Proxy {
     ) -> reqwest::Result<reqwest::Response> {
         let retry = match (protocol, on_closed) {
             (WireProtocol::Http1, ClosedConnection::Resend) => req.try_clone(),
-            (WireProtocol::Http1, ClosedConnection::Fail) | (WireProtocol::H2c, _) => None,
+            (WireProtocol::Http1, ClosedConnection::Redispatch | ClosedConnection::Fail)
+            | (WireProtocol::H2c, _) => None,
         };
         let result = req.send().await;
         let Err(error) = &result else { return result };
         if protocol != WireProtocol::Http1 || !closed_before_response(error) {
             return result;
         }
-        let action = match &retry {
-            Some(_) => ClosedConnectionAction::Resent,
-            None => ClosedConnectionAction::Failed,
+        let action = match on_closed {
+            ClosedConnection::Resend => ClosedConnectionAction::Resent,
+            ClosedConnection::Redispatch => ClosedConnectionAction::Redispatched,
+            ClosedConnection::Fail => ClosedConnectionAction::Failed,
         };
         tracing::warn!(
             worker = %worker,
@@ -260,6 +265,7 @@ impl Proxy {
             "worker closed the connection before answering; {}",
             match action {
                 ClosedConnectionAction::Resent => "resending",
+                ClosedConnectionAction::Redispatched => "failing for a fresh dispatch",
                 ClosedConnectionAction::Failed => "failing the request",
             },
         );
@@ -298,6 +304,23 @@ impl Proxy {
     /// fans out across workers and so cannot use any one worker's protocol.
     pub fn admin_client(&self) -> &Client {
         &self.default_client
+    }
+
+    /// The error of a failed send. A connection closed before answering under
+    /// `Redispatch` is the caller's to resend afresh, so it does not count
+    /// against the breaker; every other failure does.
+    fn send_error(
+        worker: Url,
+        e: reqwest::Error,
+        path: &str,
+        on_closed: ClosedConnection,
+        breaker: &CircuitBreaker,
+    ) -> ApiError {
+        if on_closed == ClosedConnection::Redispatch && closed_before_response(&e) {
+            return ApiError::UpstreamClosed { worker };
+        }
+        breaker.record_failure();
+        Self::classify_reqwest_error_for(worker, e, path)
     }
 
     /// Classify a reqwest error into the right `ApiError` variant, given an
@@ -369,10 +392,7 @@ impl Proxy {
         let resp = self
             .send_handling_closed_connection(req, worker, protocol, on_closed)
             .await
-            .map_err(|e| {
-                breaker.record_failure();
-                Self::classify_reqwest_error_for(worker_url.clone(), e, path)
-            })?;
+            .map_err(|e| Self::send_error(worker_url.clone(), e, path, on_closed, breaker))?;
         let status = resp.status();
         // Defer breaker recording until after the body completes — a
         // worker that returns 2xx headers and then drops mid-body is
@@ -479,9 +499,9 @@ impl Proxy {
         {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
-                breaker.record_failure();
-                return Err(Self::classify_reqwest_error_for(worker_url, e, path));
+                return Err(Self::send_error(worker_url, e, path, on_closed, breaker));
             }
+
             Err(_) => {
                 breaker.record_failure();
                 return Err(ApiError::UpstreamTimeout { worker: worker_url });
@@ -1103,12 +1123,13 @@ mod tests {
         (url, accepted)
     }
 
-    /// A closed connection is resent once on the same worker unless the caller
-    /// forbids it, in which case the send fails as unreachable; a timeout is
-    /// never resent. Each closed connection is counted with what was done.
+    /// A closed connection is resent once on the same worker, fails without
+    /// touching the breaker for the caller to dispatch afresh, or fails like
+    /// any transport error; a timeout is never resent. Each closed connection
+    /// is counted with what was done.
     #[tokio::test]
-    async fn closed_connection_is_resent_once_unless_forbidden() {
-        use ClosedConnection::{Fail, Resend};
+    async fn closed_connection_is_resent_redispatched_or_failed() {
+        use ClosedConnection::{Fail, Redispatch, Resend};
         for (failing, failure, on_closed, status, connections) in [
             (1, Failure::Reset, Resend, StatusCode::OK, 2),
             (1, Failure::Close, Resend, StatusCode::OK, 2),
@@ -1120,6 +1141,9 @@ mod tests {
                 2,
             ),
             (1, Failure::Hang, Resend, StatusCode::GATEWAY_TIMEOUT, 1),
+            (1, Failure::Reset, Redispatch, StatusCode::BAD_GATEWAY, 1),
+            (1, Failure::Close, Redispatch, StatusCode::BAD_GATEWAY, 1),
+            (1, Failure::Hang, Redispatch, StatusCode::GATEWAY_TIMEOUT, 1),
             (1, Failure::Reset, Fail, StatusCode::BAD_GATEWAY, 1),
             (1, Failure::Close, Fail, StatusCode::BAD_GATEWAY, 1),
             (1, Failure::Hang, Fail, StatusCode::GATEWAY_TIMEOUT, 1),
@@ -1128,37 +1152,40 @@ mod tests {
             let proxy = Proxy::new(Duration::from_millis(500)).unwrap();
             let metrics = MetricsRegistry::new();
             proxy.attach_metrics(Arc::clone(&metrics));
+            // One failure opens the breaker, so its state says whether one was recorded.
+            let breaker = CircuitBreaker::with_config(CircuitBreakerConfig {
+                threshold: NonZeroU32::new(1).unwrap(),
+                cool_down: Duration::from_secs(60),
+            });
             let result = proxy
                 .forward_json_to(
                     &url,
                     WireProtocol::Http1,
                     on_closed,
-                    &CircuitBreaker::new(),
+                    &breaker,
                     "/generate",
                     &HeaderMap::new(),
                     Bytes::new(),
                     None,
                 )
                 .await;
+            let case = format!("{failure:?} {on_closed:?}");
+            let closed = matches!(result, Err(ApiError::UpstreamClosed { .. }));
             let got = result.map_or_else(|e| e.status_code(), |r| r.status());
             let conns = accepted.load(Ordering::SeqCst);
-            assert_eq!(
-                (got, conns),
-                (status, connections),
-                "{failure:?} {on_closed:?}"
-            );
+            assert_eq!((got, conns), (status, connections), "{case}");
+            let hung = matches!(failure, Failure::Hang);
+            assert_eq!(closed, on_closed == Redispatch && !hung, "{case}");
+            assert_eq!(breaker.would_allow(), got.is_success() || closed, "{case}");
             let action = match on_closed {
                 Resend => "resent",
+                Redispatch => "redispatched",
                 Fail => "failed",
             };
             let counted = format!(
                 "sgl_router_worker_closed_connections_total{{worker_url=\"{url}\",action=\"{action}\"}} 1"
             );
-            assert_eq!(
-                metrics.render().contains(&counted),
-                !matches!(failure, Failure::Hang),
-                "{failure:?} {on_closed:?}"
-            );
+            assert_eq!(metrics.render().contains(&counted), !hung, "{case}");
         }
     }
 }

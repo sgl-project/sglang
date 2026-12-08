@@ -560,7 +560,9 @@ struct ClosedConnectionKey {
 pub enum ClosedConnectionAction {
     /// Sent once more as is.
     Resent,
-    /// Failed, for the dispatch retry to send afresh.
+    /// Failed, for the dispatcher to send a fresh request.
+    Redispatched,
+    /// Failed like any other transport error.
     Failed,
 }
 
@@ -568,6 +570,7 @@ impl ClosedConnectionAction {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Resent => "resent",
+            Self::Redispatched => "redispatched",
             Self::Failed => "failed",
         }
     }
@@ -1175,7 +1178,8 @@ impl MetricsRegistry {
 
         // worker_closed_connections_total
         out.push_str(
-            "# HELP sgl_router_worker_closed_connections_total Requests whose HTTP/1.1 connection the worker closed before answering, resent as is or failed for the dispatch retry.\n",
+            "# HELP sgl_router_worker_closed_connections_total Requests whose HTTP/1.1 connection the worker closed before answering, by what the router did: resent as is, failed for a fresh dispatch, or failed.\n",
+
         );
         out.push_str("# TYPE sgl_router_worker_closed_connections_total counter\n");
         let guard = self.worker_closed_connections_total.lock();

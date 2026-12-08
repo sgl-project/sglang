@@ -291,14 +291,21 @@ registered: the last failure returns at once.
 Separately, a plain send whose pooled HTTP/1.1 connection the worker closed
 before answering (reset, broken pipe or EOF) is repeated once, immediately, on
 the same worker: an engine closing an idle connection never read the request. A
-PD leg is not: the engine may have taken the request in before its HTTP worker
-died, and a second copy with the same bootstrap room would register a second
-receiver on the decode, which crashes its scheduler once the KV arrives. Such a
-leg fails instead, and the retry above sends a new pair with a new room. Both
-cases log a warning and count in
+PD leg is never repeated as is: the engine may have taken the request in before
+its HTTP worker died, and a second copy with the same bootstrap room would
+register a second receiver on the decode, which crashes its scheduler once the
+KV arrives. Instead the pair is sent again at once, to the same workers, with a
+new bootstrap room and rid, and the closed copy is aborted; this costs no retry
+attempt and does not count against the circuit breaker. A second closed
+connection on that pair is an ordinary failure for the retries above. Once
+decode's 2xx has reached the client no pair can be re-sent, so a prefill
+connection closed after that fails the request as any prefill failure does;
+`--pd-stream-after-prefill` holds the response until prefill completes. Every
+closed connection logs a warning and counts in
 `sgl_router_worker_closed_connections_total{worker_url,action}` with `action`
-`resent` or `failed`. Idle connections leave the pool after 3 s, under SGLang's
-default 5 s keep-alive.
+`resent`, `redispatched` or `failed`. Idle connections leave the pool after 3 s,
+under SGLang's default 5 s keep-alive.
+
 
 ### Circuit breaker
 
