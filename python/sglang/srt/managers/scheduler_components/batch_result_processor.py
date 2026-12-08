@@ -241,7 +241,8 @@ class SchedulerBatchResultProcessor:
 
         Honors the caller's absolute start so the response covers
         `[start_len, seqlen - 1)`. The default start_len is 0, which returns
-        the full sequence.
+        the full sequence. A PD decode server starts at the prompt length
+        instead: prefill computed and returned the prompt rows.
 
         Logs a soft warning if the resulting tensor's row count differs from
         the expected `seqlen - 1 - start_len`, to catch silent regressions.
@@ -253,6 +254,10 @@ class SchedulerBatchResultProcessor:
         if capturer is None or not capturer.has_host_cache:
             return
         start_len = req.routed_experts_start_len
+        # Decode received the prompt KV by transfer and never ran those tokens, so
+        # its host cache holds zeros or another request's rows in the prompt slots.
+        if current_disaggregation_mode() == DisaggregationMode.DECODE:
+            start_len = max(start_len, len(req.origin_input_ids))
         seqlen = len(req.origin_input_ids) + len(req.output_ids_through_stop)
         req.routed_experts = capturer.get_topk(
             req_pool_idx=req.kv.req_pool_idx,
@@ -276,7 +281,7 @@ class SchedulerBatchResultProcessor:
                 seqlen,
                 req.seqlen,
                 req.cached_tokens,
-                req.routed_experts_start_len,
+                start_len,
             )
 
     def _maybe_collect_indexer_topk(self, req: Req):
@@ -580,6 +585,8 @@ class SchedulerBatchResultProcessor:
                                     req,
                                 )
                             )
+                    elif batch.forward_mode.is_mixed():
+                        self._mamba_mixed_decode_update(req, batch, i)
 
                     if discard_finish_reason is None:
                         self._maybe_collect_customized_info(i, req, logits_output)
@@ -1807,6 +1814,18 @@ class SchedulerBatchResultProcessor:
                 i,
                 known_boundary=not lazy and known_mamba_boundary is True,
             )
+        elif (
+            lazy
+            and not req.finished()
+            and self._mamba_checkpoint_holds_windows()
+            and self._mamba_check_track_boundary(req, batch, result, i)[0]
+        ):
+            # The boundary had no second slot (mamba_lazy_prealloc_at_boundary)
+            # and wrote no snapshot: drop the checkpoint it leaves more than an
+            # interval behind, so window retirement stops keeping its window.
+            kv_storage_of(
+                batch.req_to_token_pool, batch.token_to_kv_pool_allocator
+            ).advance(req, tracking=TrackingAdvance(boundary=None))
 
         if (
             get_disagg().disaggregation_decode_enable_offload_kvcache
@@ -1956,6 +1975,7 @@ class SchedulerBatchResultProcessor:
         if (
             req.kv.mamba_ping_pong_track_buffer is None
             or not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+            or req.bidir_prefix_len >= 0
         ):
             return
 
@@ -2015,8 +2035,10 @@ class SchedulerBatchResultProcessor:
         Running req with a confirmed crossing: the commit scattered the
         crossing state into the planned position; promote it to keep unless
         the plan already pointed at the keep slot (promoted by an earlier
-        overlapped confirmation). A -1 plan had no slot: the keep slot and
-        mamba_last_track_seqlen stay.
+        overlapped confirmation). A -1 plan had no slot: the keep slot stays,
+        and with windows the request drops its checkpoint
+        (mamba_last_track_seqlen), which the crossing leaves more than an
+        interval behind, so window retirement stops keeping the window behind it.
         Finishing req: donate the keep slot only if this step's scatter did
         not write it.
         """
@@ -2036,12 +2058,17 @@ class SchedulerBatchResultProcessor:
                 req.mamba_lazy_checkpoint = False
             return
 
-        if not crossed or planned_pos is None or planned_pos < 0:
+        if not crossed or planned_pos is None:
+            return
+        storage = kv_storage_of(
+            batch.req_to_token_pool, batch.token_to_kv_pool_allocator
+        )
+        if planned_pos < 0:
+            if self._mamba_checkpoint_holds_windows():
+                storage.advance(req, tracking=TrackingAdvance(boundary=None))
             return
         old_position = req.kv.mamba_next_track_idx
-        kv_storage_of(
-            batch.req_to_token_pool, batch.token_to_kv_pool_allocator
-        ).advance(
+        storage.advance(
             req,
             tracking=TrackingAdvance(
                 boundary=track_seqlen,
@@ -2066,6 +2093,33 @@ class SchedulerBatchResultProcessor:
             f"leads seq_len={token_seq_len} by more than one (req {req.rid}); "
             "overlap lookahead wider than assumed"
         )
+
+    def _mamba_checkpoint_holds_windows(self) -> bool:
+        """Whether a request's latest state checkpoint keeps window rows behind
+        it (`swa_retain_floor`). Only then is a checkpoint no snapshot backs
+        worth dropping: without windows the drop frees nothing and loses the
+        checkpoint a finish would publish."""
+        return bool(self.tree_cache.window_slots())
+
+    def _mamba_mixed_decode_update(
+        self, req: Req, batch: ScheduleBatch, i: int
+    ) -> None:
+        """A decode row of a mixed forward is not tracked
+        (`ScheduleBatch.mix_with_running`), so a track boundary it reaches
+        writes no snapshot: drop the checkpoint that boundary leaves more than
+        an interval behind, so window retirement stops keeping its window."""
+        if (
+            req.kv.mamba_ping_pong_track_buffer is None
+            or req.kv.mamba_last_track_seqlen is None
+            or not self._mamba_checkpoint_holds_windows()
+        ):
+            return
+        seq_len = batch.prefix_lens[i] + batch.extend_lens[i]
+        if seq_len % mamba_track_grid(self.tree_cache.page_size):
+            return
+        kv_storage_of(
+            batch.req_to_token_pool, batch.token_to_kv_pool_allocator
+        ).advance(req, tracking=TrackingAdvance(boundary=None))
 
     def _mamba_check_track_boundary(self, req, batch, result, i):
         """Check if this decode step crosses a mamba track interval boundary.
@@ -2131,6 +2185,13 @@ class NoDecodeTrackingResultProcessor(SchedulerBatchResultProcessor):
         i: int,
         known_boundary: bool = False,
     ) -> None:
+        pass
+
+    def _mamba_mixed_decode_update(
+        self, req: Req, batch: ScheduleBatch, i: int
+    ) -> None:
+        # Decode owes no snapshot at a boundary, so a mixed decode row keeps
+        # the prompt checkpoint as a decode-only step does.
         pass
 
 
