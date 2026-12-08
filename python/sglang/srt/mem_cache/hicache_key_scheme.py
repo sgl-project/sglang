@@ -236,6 +236,7 @@ def plan_unified_kv(
     is_final_stage: bool,
     head_group: int | None = None,
     layer_partition: int | None = None,
+    object_layout: str = PAGE_UNIFIED_OBJECT_LAYOUT,
 ) -> UnifiedKVPlan:
     """Derive the namespace and this rank's chunk plan from deployment facts.
 
@@ -267,6 +268,7 @@ def plan_unified_kv(
         total_kv_heads=total_kv_heads,
         head_group=resolved_head_group,
         layer_partition=layer_partition or 0,
+        object_layout=object_layout,
     )
 
     layer_coords, layer_ranges = _layer_chunks(

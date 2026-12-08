@@ -334,6 +334,18 @@ class TestNamespaceIdentity(CustomTestCase):
         )
         self.assertEqual(plan.suffixes, other.suffixes)
 
+    def test_page_unified_digest_is_pinned(self):
+        # Moving this digest strands every L3 object; only a _SCHEMA_VERSION bump may.
+        plan = _plan(
+            model_id="meta-llama/Llama-3.1-8B",
+            end_layer=32,
+            rank_replicated=True,
+            local_kv_heads=0,
+            attn_tp_rank=0,
+            attn_tp_size=1,
+        )
+        self.assertEqual(plan.suffixes[0], "ukv1-aaee23be3ff4c855_L0-32")
+
 
 if __name__ == "__main__":
     unittest.main()
