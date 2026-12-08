@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -221,19 +222,30 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.unlock(req.lock)
         cache.sanity_check()
 
-    def test_level2_finishes_when_running_requests_lock_every_int8_checkpoint(self):
-        """With the prompt-end checkpoint on, a request whose prompt-end checkpoint
-        holds the only int8 slot still finishes, and the tree keeps that
-        checkpoint."""
-        for extra_buffer in (False, True):
-            with self.subTest(extra_buffer=extra_buffer):
+    def test_finishes_when_its_checkpoint_holds_the_only_int8_slot(self):
+        """A request whose running checkpoint (the prompt end at level 2 with the
+        option, a chunk at level 3) holds the only int8 slot still finishes, and
+        the tree keeps that checkpoint. With the decode lock skipped that
+        checkpoint is evictable; an extra-buffer finish with no new snapshot
+        reuses it rather than evicting it to store the untracked buffer."""
+        for (level, prompt_end), extra_buffer, skip_decode_lock in itertools.product(
+            ((2, True), (3, False)), (False, True), (False, True)
+        ):
+            with (
+                self.subTest(
+                    level=level,
+                    extra_buffer=extra_buffer,
+                    skip_decode_lock=skip_decode_lock,
+                ),
+                envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.override(skip_decode_lock),
+            ):
                 cache, allocator, pool = _build(
-                    2,
+                    level,
                     page_size=1,
                     enable_mamba_extra_buffer=extra_buffer,
                     enable_int8_mamba_checkpoint=True,
                     int8_mamba_ckpt_size=1,
-                    enable_hybrid_cache_prompt_end_checkpoint=True,
+                    enable_hybrid_cache_prompt_end_checkpoint=prompt_end,
                 )
                 req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
                 cache.checkpoint(req, up_to=len(PROMPT))
@@ -244,6 +256,15 @@ class TestRequestEndCheckpoints(CustomTestCase):
                 self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
                 cache.unlock(req.lock)
                 cache.sanity_check()
+
+    def test_level2_default_defers_before_reading_lengths(self):
+        """With the prompt-end checkpoint off, an aggregated worker defers a
+        checkpoint off its branching point before it reads the request's prompt
+        or completed length."""
+        cache, _, _ = _build(2)
+        mamba = cache.components[ComponentType.MAMBA]
+        req = SimpleNamespace(mamba_branching_seqlen=None)
+        self.assertTrue(mamba._defers_checkpoint(req, len(PROMPT), len(PROMPT)))
 
     def test_level2_keeps_every_chunk_with_sliding_window(self):
         cache, allocator, pool = _build(

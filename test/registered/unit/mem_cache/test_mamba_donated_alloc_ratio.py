@@ -76,6 +76,8 @@ class _RatioCache:
         self.prefix_nodes = []
         self.alloc_evict_params = []
 
+    is_swa_enabled = False
+
     def window_slots(self):
         return ()
 
@@ -321,15 +323,22 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
         self.assertEqual(cache.alloc_evict_params, [KVDemand(state_slots=1)] * 2)
 
     def test_unfinished_checkpoint_skips_donation_when_all_states_locked(self):
-        for prompt_end, (extra_buffer, quantized) in itertools.product(
-            (False, True), ((True, False), (True, True), (False, False))
+        # Level 2 reaches donation with the prompt-end checkpoint on; level 3
+        # reaches it either way, and the level-2 option must not change it.
+        for (level, prompt_end), (extra_buffer, quantized) in itertools.product(
+            ((2, True), (3, False), (3, True)),
+            ((True, False), (True, True), (False, False)),
         ):
             with self.subTest(
-                prompt_end=prompt_end, extra_buffer=extra_buffer, quantized=quantized
+                level=level,
+                prompt_end=prompt_end,
+                extra_buffer=extra_buffer,
+                quantized=quantized,
             ):
                 component, cache, owned = _build_peak(
                     pool_size=2 * N, lock_prefixes=True
                 )
+                component.checkpoints_level = level
                 component.publishes_prompt_end = prompt_end
                 cache.enable_mamba_extra_buffer = extra_buffer
                 req = SimpleNamespace(
@@ -338,6 +347,8 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
                     ),
                     lock=None,
                     bidir_prefix_len=-1,
+                    mamba_branching_seqlen=None,
+                    origin_input_ids=list(range(8)),
                 )
                 params = InsertParams()
 
@@ -354,6 +365,10 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
                             mamba=SimpleNamespace(enable_mamba_extra_buffer_lazy=False)
                         ),
                     ),
+                    patch(
+                        "sglang.srt.mem_cache.unified_cache.components.mamba.get_disagg",
+                        return_value=SimpleNamespace(disaggregation_mode="null"),
+                    ),
                 ):
                     self.assertEqual(
                         component.prepare_for_caching_req(
@@ -363,10 +378,11 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
                     )
 
                 self.assertIsNone(params.mamba_value)
-                # With the prompt-end checkpoint on and a tracking slot, the
-                # request keeps its tracked state for a later checkpoint or its
-                # finish to publish; otherwise the checkpoint is dropped.
-                kept = prompt_end and extra_buffer
+                # At level 2 with the prompt-end checkpoint on and a tracking
+                # slot, the request keeps its tracked state for a later
+                # checkpoint or its finish to publish; otherwise the checkpoint
+                # is dropped, as at level 3 whatever the option.
+                kept = level == 2 and prompt_end and extra_buffer
                 self.assertEqual(params.mamba_checkpoint_deferred, kept)
                 self.assertEqual(params.mamba_checkpoint_dropped, not kept)
                 self.assertEqual(req.kv.mamba_last_track_seqlen, 8)

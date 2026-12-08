@@ -954,7 +954,11 @@ class MambaComponent(TreeComponent):
         # tracked length, so its finish can still publish the prompt end. A
         # checkpoint keeps window rows behind it, so a tree with window slots
         # drops it, and retirement measures from the request's frontier.
-        if self.publishes_prompt_end and not self.cache.window_slots():
+        if (
+            self.publishes_prompt_end
+            and self.checkpoints_level < 3
+            and not self.cache.window_slots()
+        ):
             insert_params.mamba_checkpoint_deferred = True
         else:
             insert_params.mamba_checkpoint_dropped = True
@@ -1017,17 +1021,16 @@ class MambaComponent(TreeComponent):
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
+        is_prefill_worker = get_disagg().disaggregation_mode == "prefill"
+        if not (is_prefill_worker or self.publishes_prompt_end):
+            return True
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
         prompt_len = len(req.origin_input_ids)
-        if get_disagg().disaggregation_mode == "prefill":
+        if is_prefill_worker:
             return completed_len < prompt_len
         # A conversation's next turn resumes at the prompt end; decode
         # checkpoints still wait for the finish.
-        return not (
-            self.publishes_prompt_end
-            and completed_len >= prompt_len
-            and checkpoint_len <= prompt_len
-        )
+        return completed_len < prompt_len or checkpoint_len > prompt_len
 
     # A state-only block-bidirectional prefill ends where its key ends,
     # so keeping its exact state spares later questions a recompute.
@@ -1111,6 +1114,14 @@ class MambaComponent(TreeComponent):
                 self._stash_host_checkpoint_source(insert_params, active_value)
                 return cache_len
             if self.quantizes_checkpoints:
+                if (
+                    self.cache.enable_mamba_extra_buffer
+                    and req.kv.mamba_last_track_seqlen is None
+                ):
+                    # No new snapshot: reuse the committed prefix's checkpoint.
+                    # Taking a slot for the untracked buffer could evict it.
+                    insert_params.allow_missing_mamba = True
+                    return cache_len
                 insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
                 if insert_params.mamba_value is None:
                     # Running requests lock every checkpoint; the tree keeps its own.
