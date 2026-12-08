@@ -874,6 +874,9 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """
         pass
 
+    def observe_prefill_tokens(self, num_tokens: int) -> None:
+        """Called once per prefill batch with its input tokens."""
+
     def take_events(self):
         return [] if self.kv_events is None else self.kv_events.take()
 

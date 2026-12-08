@@ -139,6 +139,8 @@ Runtime attachment requires the `page_unified` layout, the `unified` key scheme,
 --hicache-storage-prefetch-policy wait_complete
 # Timeout: Balance between completion and best-effort
 --hicache-storage-prefetch-policy timeout
+# Earliest-completion: Read or prefill each hit, whichever is estimated to finish first
+--hicache-storage-prefetch-policy earliest_completion
 ```
 
 ### Host Buffer Mode (`buffer_only`)
