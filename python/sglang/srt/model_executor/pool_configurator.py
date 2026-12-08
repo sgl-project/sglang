@@ -1273,17 +1273,27 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             dflash_draft_follows_swa=self._draft_follows_swa,
         )
 
-    def _request_slot_state_bytes(self, available_bytes: int) -> int:
+    def _request_slot_state_bytes(self, token_capacity: int) -> int:
         if self._request_slot_bytes == 0:
             return 0
-        token_capacity = int(available_bytes // self._cell_size)
         num_req_slots = self._resolve_max_num_reqs(token_capacity) + 1
         return num_req_slots * self._request_slot_bytes
+
+    def _budget_after_request_slots(self, available_bytes: int) -> float:
+        if self._request_slot_bytes == 0:
+            return available_bytes
+
+        def total_bytes(tokens: int) -> float:
+            return tokens * self._cell_size + self._request_slot_state_bytes(tokens)
+
+        max_tokens = int(available_bytes // self._cell_size)
+        tokens = bisect_right(range(max_tokens + 1), available_bytes, key=total_bytes)
+        return max(tokens - 1, 0) * self._cell_size
 
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
-        available_bytes -= self._request_slot_state_bytes(available_bytes)
+        available_bytes = self._budget_after_request_slots(available_bytes)
         if self._enable_unified_memory and self._full_layers_num > 0:
             max_total_num_tokens = self._max_unified_full_tokens(
                 available_bytes, page_size
@@ -1368,7 +1378,9 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
-        available_bytes -= self._request_slot_state_bytes(available_bytes)
+        available_bytes -= self._request_slot_state_bytes(
+            int(available_bytes // self._cell_size)
+        )
         # SWA pool sized tightly from the cap; the rest of the budget goes to full.
         swa_tokens = ceil_align(self._swa_cap, page_size)
         fixed_swa_bytes = swa_tokens * self._swa_cell_bytes()

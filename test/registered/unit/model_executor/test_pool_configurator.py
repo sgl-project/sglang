@@ -505,6 +505,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
 
     def test_step5_budget_leaves_room_for_request_slot_rings(self):
         from sglang.srt.configs.step5 import Step5Config
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
         mr = self._make_swa_runner(full_layers=4, swa_layers=12)
         mr.model_config.hf_config = Step5Config(
@@ -518,23 +519,32 @@ class TestHybridSWAConfigurator(CustomTestCase):
                 "topk": 512,
             }
         )
-        mr.resolve_max_num_reqs = lambda token_capacity: 64
-        available = 10_000_000
-        with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            config = create_memory_pool_configurator(mr).calculate_pool_sizes(
-                available, 1
-            )
-        full_tokens = config.full_max_total_num_tokens
-        index_keys = full_tokens * (256 // 8) * 4
-        rings = (64 + 1) * (2 * 8 * 256 * 2 + 8 * 8) * 4
-        self.assertGreater(full_tokens, 0)
-        self.assertLessEqual(
-            _actual_memory_used(mr, config) + index_keys + rings, available
+        mr.attn_dp_size = 1
+        mr._unified_sized = None
+        mr.resolve_max_num_reqs = lambda token_capacity: (
+            KVCacheConfigurator.resolve_max_num_reqs(mr, token_capacity)
         )
+        slot_bytes = (2 * 8 * 256 * 2 + 8 * 8) * 4
+
+        def used_bytes(config, full_tokens):
+            index_keys = full_tokens * (256 // 8) * 4
+            rings = (mr.resolve_max_num_reqs(full_tokens) + 1) * slot_bytes
+            return _actual_memory_used(mr, config) + index_keys + rings
+
+        for available in (10_000_000, 256 * 1024 * 1024):
+            with self.subTest(available=available):
+                with mock_cpu_env():
+                    from sglang.srt.model_executor.pool_configurator import (
+                        create_memory_pool_configurator,
+                    )
+
+                    cfg = create_memory_pool_configurator(mr)
+                    config = cfg.calculate_pool_sizes(available, 1)
+                full_tokens = config.full_max_total_num_tokens
+                self.assertGreater(full_tokens, 0)
+                used = used_bytes(config, full_tokens)
+                self.assertLessEqual(used, available)
+                self.assertGreater(used, available * 0.99)
 
     def test_draft_does_not_inherit_target_shared_byte_budget(self):
         """A separate draft pool must not allocate the target's byte envelope again."""
