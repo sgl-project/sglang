@@ -560,9 +560,11 @@ impl KvEventIndex {
             return;
         }
         // Seed the bigram flag alongside block_size from `speculative_algorithm`.
-        // It's only a guess: hybrid-SSM workers stay unigram under EAGLE/MTP,
-        // so the mode observed in the worker's events overrides it
-        // (`observe_hash_mode`).
+        // It's only a guess: hybrid-SSM workers stay unigram under EAGLE/MTP.
+        // When this router maintains its own tree, the mode observed in the
+        // worker's events overrides it (`observe_hash_mode`). In metadata-only
+        // mode (external indexer) no KV ranks are subscribed, so the pump sees
+        // no events and the guess stays in effect.
         self.block_size_oracle.set_bigram(cfg.is_bigram);
         let kv_dp_ranks = if self.maintain_tree {
             subscribable_ranks(cfg.port_base, cfg.dp_size)

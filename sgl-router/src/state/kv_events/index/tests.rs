@@ -425,7 +425,10 @@ async fn pump_learns_unigram_hashing_from_events_despite_eagle_guess() {
     let provider = RadixTreePrefixProvider::new(tree, oracle);
     assert_eq!(
         provider.rank_depths(&tokens, CacheNamespace::NONE, "http://w1"),
-        vec![(3, 3)]
+        crate::state::kv_events::prefix_provider::RankDepths {
+            depths: vec![(3, 3)],
+            preferred: None,
+        }
     );
 }
 
