@@ -74,7 +74,7 @@ export const AscendTable = ({ headers, children, minWidth = 600 }) => (
 );
 
 Use the selector below for **single-node, PD co-located** deployment: the same
-SGLang service handles prefill and decode. Select **A3** for the measured 8B and
+SGLang service handles prefill and decode. Select **A3** for the 0.6B, 8B, and
 30B-A3B recipes, or **A2** for 32B recipes and the unverified **v0.5.18** 235B-A22B recipe.
 Then select the model, quantization, and workload.
 
@@ -87,6 +87,9 @@ See the [Ascend hardware reference](/docs/hardware-platforms/ascend-npus/referen
   <tr><td>Qwen3-8B</td><td>W8A8</td><td>Low latency</td><td>A3 / 1</td><td>2</td><td>Measured</td></tr>
   <tr><td>Qwen3-8B</td><td>W8A8</td><td>High throughput</td><td>A3 / 1 allocated</td><td>1</td><td>Measured; GPQA retest 112/198 (56.57%)</td></tr>
   <tr><td>Qwen3-30B-A3B</td><td>W8A8</td><td>Low latency / high throughput</td><td>A3 / 1</td><td>2</td><td>Measured</td></tr>
+  <tr><td>Qwen3-0.6B</td><td>BF16</td><td>Balanced</td><td>A3 / 1 allocated</td><td>1</td><td>Based on the Ascend nightly GSM8K test; Cookbook validation pending</td></tr>
+  <tr><td>Qwen3-8B</td><td>BF16</td><td>Balanced</td><td>A3 / 1</td><td>2</td><td>Tutorial recipe; Cookbook validation pending</td></tr>
+  <tr><td>Qwen3-30B-A3B (Instruct-2507)</td><td>BF16</td><td>Balanced</td><td>A3 / 1</td><td>2</td><td>Tutorial recipe; Cookbook validation pending</td></tr>
   <tr><td>Qwen3-32B</td><td>BF16</td><td>Low latency</td><td>A2 / 4</td><td>4</td><td>Measured</td></tr>
   <tr><td>Qwen3-32B</td><td>W8A8</td><td>High throughput</td><td>A2 / 4</td><td>4</td><td>Measured</td></tr>
   <tr><td>Qwen3-235B-A22B</td><td>W8A8</td><td>High throughput</td><td>A2 / 8</td><td>8</td><td>Targets v0.5.18; no device validation on that version</td></tr>
