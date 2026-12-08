@@ -117,7 +117,12 @@ Agent 2
 
 class TestRocmArchFallback(CustomTestCase):
     @contextmanager
-    def _failed_device_query(self, rocminfo_results):
+    def _failed_device_query(self, rocminfo_results, gcn_arch_name=None):
+        """PyTorch raises for the device, or reports ``gcn_arch_name`` if given."""
+        if gcn_arch_name is None:
+            device_query = {"side_effect": RuntimeError("HIP context is unavailable")}
+        else:
+            device_query = {"return_value": SimpleNamespace(gcnArchName=gcn_arch_name)}
         # Fresh, private arch caches, so neither an earlier test's target nor this
         # test's synthetic one leaks across tests.
         with (
@@ -128,30 +133,41 @@ class TestRocmArchFallback(CustomTestCase):
             patch.object(toolchain, "is_hip_runtime", return_value=True),
             patch.object(toolchain, "is_sail_runtime", return_value=False),
             patch.object(arch, "is_hip_runtime", return_value=True),
-            patch.object(
-                torch.cuda,
-                "current_device",
-                side_effect=RuntimeError("HIP context is unavailable"),
-            ),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "get_device_properties", **device_query),
             patch.object(
                 common.subprocess, "check_output", side_effect=rocminfo_results
             ) as rocminfo,
         ):
             yield rocminfo
 
-    def test_retry_after_failed_probe_pairs_target_with_fp8_format(self):
-        """A HIP device-query failure must not compile for an unknown target, and a
-        failed probe must not leave E4M3 behind for gfx942, whose FP8 is FNUZ."""
-        timeout = subprocess.TimeoutExpired("rocminfo", 60)
+    def test_rocminfo_target_sets_offload_arch_and_fp8_format(self):
+        """A HIP device query that fails or names no target must not compile for
+        an unknown target, or leave E4M3 behind for gfx942, whose FP8 is FNUZ."""
+        for gcn_arch_name in (None, ""):
+            with (
+                self.subTest(gcn_arch_name=gcn_arch_name),
+                self._failed_device_query(
+                    [_ROCMINFO_MI300X], gcn_arch_name
+                ) as rocminfo,
+            ):
+                self.assertIn("-DHIP_FP8_TYPE_FNUZ=1", arch.get_default_target_flags())
+                # Spelled as PyTorch's gcnArchName, so both paths share one cache key.
+                self.assertEqual(
+                    toolchain.target_flags(), ["--offload-arch=gfx942:sramecc+:xnack-"]
+                )
+                self.assertEqual(rocminfo.call_count, 1)
+
+    def test_failed_probe_raises_without_rerunning_rocminfo(self):
+        """A failed probe sets no flags, and later builds raise at once instead of
+        each waiting for rocminfo to time out again."""
+        timeout = subprocess.TimeoutExpired("rocminfo", common._ROCMINFO_TIMEOUT_S)
         with self._failed_device_query([timeout, _ROCMINFO_MI300X]) as rocminfo:
             with self.assertRaisesRegex(RuntimeError, "rocminfo"):
                 arch.get_default_target_flags()
-            self.assertIn("-DHIP_FP8_TYPE_FNUZ=1", arch.get_default_target_flags())
-            # Spelled as PyTorch's gcnArchName, so both paths share one cache key.
-            self.assertEqual(
-                toolchain.target_flags(), ["--offload-arch=gfx942:sramecc+:xnack-"]
-            )
-            self.assertEqual(rocminfo.call_count, 2)
+            with self.assertRaisesRegex(RuntimeError, "rocminfo"):
+                toolchain.target_flags()
+            self.assertEqual(rocminfo.call_count, 1)
 
     def test_mixed_gpu_targets_are_rejected(self):
         """rocminfo cannot tell which GPU this process uses, so it must not pick one."""

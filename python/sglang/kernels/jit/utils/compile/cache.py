@@ -228,7 +228,7 @@ def _target_tag(arch: Optional[CompileArch] = None, with_device: bool = True) ->
     if is_hip_runtime():
         if not with_device:
             return "hip_host"
-        return toolchain.gpu_arch_name().split(":")[0] or "unknown"
+        return toolchain.gpu_arch_name().split(":")[0]
     arch = arch or get_compile_arch()
     prefix = "mp" if is_musa_runtime() else "sm"
     return f"{prefix}{arch.major}{arch.minor}{arch.suffix}"

@@ -59,35 +59,46 @@ def cache_once(fn: F) -> F:
     return wrapper  # type: ignore
 
 
-# parallel_compile can reach architecture detection from several worker threads.
-_ROCM_GCN_ARCH: str | None = None
+# The detected target, or the error detection raised. parallel_compile can reach
+# detection from several worker threads.
+_ROCM_GCN_ARCH: str | RuntimeError | None = None
 _ROCM_GCN_ARCH_LOCK = threading.Lock()
 
 
-# 0.26 s sequential, 1.8 s with 32 concurrent calls, measured on 8x MI350X;
-# only reached after the PyTorch query already failed.
-_ROCMINFO_TIMEOUT_S = 60
+# About 10x the slowest measured call: 0.26 s alone and 1.8 s with 32 concurrent
+# calls on 8x MI350X. It runs only after the PyTorch query fails, and at most
+# once per process.
+_ROCMINFO_TIMEOUT_S = 20
 
 
 def rocm_gcn_arch_name() -> str:
     """The local GPU's full target ID, e.g. ``gfx942:sramecc+:xnack-``.
 
-    Raises if it cannot be detected. Only a successful result is cached, so a
-    later build retries and every flag it emits comes from the same answer.
+    Detection runs once per process, and both the target and a failure are
+    cached. Every flag therefore comes from the same answer, and a hung
+    ``rocminfo`` delays only the first build; later builds raise at once.
     """
     global _ROCM_GCN_ARCH
-    if _ROCM_GCN_ARCH is not None:
-        return _ROCM_GCN_ARCH
-    with _ROCM_GCN_ARCH_LOCK:
-        if _ROCM_GCN_ARCH is None:
-            _ROCM_GCN_ARCH = _detect_rocm_gcn_arch_name()
-        return _ROCM_GCN_ARCH
+    if _ROCM_GCN_ARCH is None:
+        with _ROCM_GCN_ARCH_LOCK:
+            if _ROCM_GCN_ARCH is None:
+                try:
+                    _ROCM_GCN_ARCH = _detect_rocm_gcn_arch_name()
+                except RuntimeError as error:
+                    _ROCM_GCN_ARCH = error
+    if isinstance(_ROCM_GCN_ARCH, RuntimeError):
+        raise _ROCM_GCN_ARCH
+    return _ROCM_GCN_ARCH
 
 
 def _detect_rocm_gcn_arch_name() -> str:
     try:
         device = torch.cuda.current_device()
-        return str(torch.cuda.get_device_properties(device).gcnArchName)
+        name = str(torch.cuda.get_device_properties(device).gcnArchName)
+        # An empty or non-gfx name would become --offload-arch= with no target.
+        if not re.match(r"gfx[0-9a-zA-Z]+", name):
+            raise ValueError(f"gcnArchName is {name!r}")
+        return name
     except Exception as error:
         device_error = error
     try:
