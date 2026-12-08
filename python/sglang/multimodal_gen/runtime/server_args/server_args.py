@@ -510,6 +510,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # warmup and automatic residency planning. Execution remains bounded by
     # warmup_steps and the server warmup frame/area caps.
     warmup_sampling_params: dict[str, Any] | str | None = None
+    bcg_extra_warmup_sampling_params: list[dict[str, Any]] | None = None
 
     disable_autocast: bool | None = None
 
@@ -882,7 +883,13 @@ class ServerArgs(DisaggServerArgsMixin):
             )
         # ComfyUI requests carry the sampler's tensors, which a synthetic warmup
         # cannot build; the ComfyUI step stage captures on its first real step.
-        if not self.warmup_resolutions and not self.comfyui_mode:
+        # Pipelines that capture on repeated shapes at serve time need no
+        # warmup resolution.
+        if (
+            not self.warmup_resolutions
+            and not self.comfyui_mode
+            and not getattr(self.pipeline_config, "bcg_captures_on_repeat", False)
+        ):
             self._default_bcg_warmup_resolution()
 
     def _breakable_cuda_graph_default(self) -> bool:
@@ -1619,6 +1626,23 @@ class ServerArgs(DisaggServerArgsMixin):
 
         if self.warmup_mode is None:
             self.warmup_mode = "off"
+
+        if self.bcg_extra_warmup_sampling_params:
+            if not (
+                self.enable_breakable_cuda_graph
+                and self.warmup_mode == "server"
+                and self.warmup_resolutions
+            ):
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params requires server BCG warmup "
+                    "with --warmup-resolutions"
+                )
+            if not all(
+                isinstance(case, dict) for case in self.bcg_extra_warmup_sampling_params
+            ):
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params expects JSON objects"
+                )
 
     @staticmethod
     def _require_port(port: int, name: str) -> None:
@@ -2840,6 +2864,20 @@ class ServerArgs(DisaggServerArgsMixin):
                 '\'{"width":832,"height":480,"num_frames":9,'
                 '"num_inference_steps":4}\'. Warmup still applies its '
                 "bounded execution caps."
+            ),
+        )
+        parser.add_argument(
+            "--bcg-extra-warmup-sampling-params",
+            action="extend",
+            type=json.loads,
+            nargs="+",
+            default=ServerArgs.bcg_extra_warmup_sampling_params,
+            metavar="JSON",
+            help=(
+                "Additional independent sampling-parameter objects to warm at each "
+                "explicit --warmup-resolutions size after the primary BCG warmup. "
+                "Each starts from the model defaults, for example "
+                """'{"quality":"lossless","num_outputs_per_prompt":2}' '{"quality":"high"}'."""
             ),
         )
         # component residency and legacy offload controls
