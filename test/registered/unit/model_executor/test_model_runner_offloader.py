@@ -3,7 +3,7 @@
 import gc
 import unittest
 import weakref
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,6 +14,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.configs.model_execution import ModelExecutionConfig
 from sglang.srt.layers import offloader as offloader_module
 from sglang.srt.layers.offloader import BaseOffloader, NoopOffloader
 from sglang.srt.model_executor import model_runner as runner_module
@@ -21,6 +22,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     LoadedModel,
 )
+from sglang.srt.runtime_context import get_context, install_model_execution_configs
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -32,23 +34,21 @@ class _Model(torch.nn.Module):
 
 
 class _RecordingOffloader(BaseOffloader):
-    def __init__(self, events, transform, fail_init=False):
+    def __init__(self, events):
         self.events = events
-        self.transform = transform
-        self.fail_init = fail_init
 
     def post_init(self):
         self.events.append("post_init")
-        if self.fail_init:
-            raise RuntimeError("placement initialization failed")
 
     def post_load_model(self, model):
         self.events.append("post_load:" + model.name)
-        return self.transform(model)
+        replacement = _Model("replacement")
+        replacement.moe_skips_dp_pad_rows = False
+        return replacement
 
 
 class TestModelRunnerOffloader(CustomTestCase):
-    def _load(self, *, transform=None, draft=False, fail_init=False, noop=False):
+    def _load(self, *, draft=False, noop=False):
         events = []
         references = {}
         config = SimpleNamespace(
@@ -56,35 +56,23 @@ class TestModelRunnerOffloader(CustomTestCase):
             hf_config=SimpleNamespace(),
             get_quantization_config_log_str=lambda: "",
         )
-        offloader = (
-            NoopOffloader()
-            if noop
-            else _RecordingOffloader(
-                events, transform or (lambda model: _Model("replacement")), fail_init
-            )
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.server_args = self.enterContext(get_context().override_server_args())
+        runner.device = "cpu"
+        runner.gpu_id = 0
+        runner.model_config = config
+        runner.draft_load_format = None
+        runner.draft_model_idx = None
+        runner.load_group = None
+        runner.memory_saver_adapter = None
+        runner.is_draft_worker = draft
+        runner.spec_algorithm = None
+        runner.offloader = NoopOffloader() if noop else _RecordingOffloader(events)
+        runner.capture_tail_hooks = []
+        runner.remote_instance_weight_transporter = SimpleNamespace(
+            engine=None, session_id=None
         )
-        runner = SimpleNamespace(
-            device="cpu",
-            gpu_id=0,
-            server_args=object(),
-            model_config=config,
-            draft_load_format=None,
-            draft_model_idx=None,
-            load_group=object(),
-            memory_saver_adapter=object(),
-            is_draft_worker=draft,
-            spec_algorithm=None,
-            offloader=offloader,
-            capture_tail_hooks=[],
-            remote_instance_weight_transporter=SimpleNamespace(
-                engine=None, session_id=None
-            ),
-            _load_format_scope=lambda _: nullcontext(),
-        )
-        runner.maybe_precompile_model_kernels_after_loading = lambda: (
-            ModelRunner.maybe_precompile_model_kernels_after_loading(runner)
-        )
-        self.runner = runner
+        install_model_execution_configs({runner.model_role: ModelExecutionConfig()})
         self.events = events
         self.references = references
 
@@ -137,20 +125,8 @@ class TestModelRunnerOffloader(CustomTestCase):
             "load_model_with_memory_saver": load,
             "current_platform": SimpleNamespace(post_load_model=record("platform")),
             "get_parallel": lambda: SimpleNamespace(tp_rank=0, tp_size=1, pp_rank=0),
-            "get_model": lambda: SimpleNamespace(
-                weight_cache_mode="off", weight_cache_socket=None, kv_cache_dtype="auto"
-            ),
-            "get_exec": lambda: SimpleNamespace(
-                comm=SimpleNamespace(enable_layerwise_nvtx_marker=True),
-                moe=SimpleNamespace(
-                    elastic_ep_backend=None,
-                    is_ep_joiner=False,
-                    enable_paged_experts=False,
-                ),
-            ),
             "maybe_precompile_model_kernels_after_loading": record("precompile"),
             "install_monokernel_forward": install_monokernel,
-            "PytHooks": lambda: SimpleNamespace(register_hooks=record("hooks")),
             "load_kv_cache_scales": record("scales"),
             "resolve_sliding_window_size": sliding,
             "report_online_quantization": record("quantization"),
@@ -167,10 +143,10 @@ class TestModelRunnerOffloader(CustomTestCase):
                 patch.object(
                     offloader_module,
                     "_instance",
-                    _RecordingOffloader([], lambda model: model, fail_init=True),
+                    NoopOffloader(),
                 )
             )
-            ModelRunner.load_model(runner)
+            runner.load_model()
         return runner
 
     def test_replacement_precedes_every_post_load_consumer(self):
@@ -184,6 +160,7 @@ class TestModelRunnerOffloader(CustomTestCase):
             if ":" in event:
                 self.assertTrue(event.endswith(":replacement"), event)
         self.assertIs(self.references["monokernel"](), runner.model)
+        self.assertFalse(runner.moe_skips_dp_pad_rows)
 
     def test_discarded_model_is_released_before_memory_measurement(self):
         self._load()
@@ -198,38 +175,12 @@ class TestModelRunnerOffloader(CustomTestCase):
         self.assertEqual(self.events[-1], "barrier")
 
     def test_draft_skips_both_placement_hooks(self):
-        runner = self._load(draft=True, fail_init=True)
+        runner = self._load(draft=True)
         self.assertIs(runner.model, self.references["original"]())
+        self.assertTrue(runner.moe_skips_dp_pad_rows)
         self.assertNotIn("post_init", self.events)
         self.assertNotIn("post_load:original", self.events)
         self.assertIn("precompile:original", self.events)
-
-    def test_invalid_result_stops_before_downstream_consumers(self):
-        for invalid in (None, "not a module"):
-            with self.subTest(result=invalid):
-                with self.assertRaises(TypeError):
-                    self._load(transform=lambda _, invalid=invalid: invalid)
-                self.assertEqual(
-                    self.events,
-                    ["load", "platform:original", "post_init", "post_load:original"],
-                )
-                self.assertIs(self.runner.model, self.references["original"]())
-
-    def test_post_init_failure_stops_before_placement_and_followups(self):
-        with self.assertRaisesRegex(RuntimeError, "initialization failed"):
-            self._load(fail_init=True)
-        self.assertEqual(self.events, ["load", "platform:original", "post_init"])
-
-    def test_placement_failure_stops_before_followups(self):
-        def fail(_):
-            raise RuntimeError("placement failed")
-
-        with self.assertRaisesRegex(RuntimeError, "placement failed"):
-            self._load(transform=fail)
-        self.assertEqual(
-            self.events,
-            ["load", "platform:original", "post_init", "post_load:original"],
-        )
 
 
 if __name__ == "__main__":

@@ -5,6 +5,8 @@ import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -159,6 +161,32 @@ class TestOffloaderContract(CustomTestCase):
                 signature = inspect.signature(method)
                 self.assertEqual(tuple(signature.parameters), parameters)
                 signature.bind(*([None] * len(parameters)))
+
+    def test_placement_rejects_non_module_results(self):
+        provider = Mock(spec=offloader.BaseOffloader)
+        model = torch.nn.Module()
+        for invalid in (None, "not a module"):
+            with self.subTest(result=invalid):
+                provider.post_load_model.return_value = invalid
+                with self.assertRaisesRegex(TypeError, "must return a torch.nn.Module"):
+                    offloader.finalize_weight_placement(offloader=provider, model=model)
+
+    def test_post_init_failure_skips_post_load_model(self):
+        provider = Mock(spec=offloader.BaseOffloader)
+        provider.post_init.side_effect = RuntimeError("initialization failed")
+        with self.assertRaisesRegex(RuntimeError, "initialization failed"):
+            offloader.finalize_weight_placement(
+                offloader=provider, model=torch.nn.Module()
+            )
+        provider.post_load_model.assert_not_called()
+
+    def test_post_load_model_failure_propagates(self):
+        provider = Mock(spec=offloader.BaseOffloader)
+        provider.post_load_model.side_effect = RuntimeError("placement failed")
+        with self.assertRaisesRegex(RuntimeError, "placement failed"):
+            offloader.finalize_weight_placement(
+                offloader=provider, model=torch.nn.Module()
+            )
 
 
 class TestLiveOffloaderRestrictions(CustomTestCase):

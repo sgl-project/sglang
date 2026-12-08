@@ -1593,7 +1593,6 @@ class ModelRunner:
         self.loader = loaded.loader
         self.model = loaded.model
         current_platform.post_load_model(self.model)
-        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:
             self.remote_instance_weight_transporter.weight_info = (
@@ -1608,6 +1607,7 @@ class ModelRunner:
                 offloader=self.offloader, model=self.model
             )
 
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.maybe_precompile_model_kernels_after_loading()
         install_monokernel_forward(
             model=self.model,
