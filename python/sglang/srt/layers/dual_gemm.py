@@ -111,6 +111,8 @@ class DualGemm:
             and (current_arch().is_sm(10) or current_arch().is_sm(9, 0))
             and not get_exec().deterministic.enable_deterministic_inference
             and get_exec().deterministic.rl_on_policy_target is None
+            # --bf16-gemm-backend torch promises cuBLAS for every BF16 GEMM.
+            and get_exec().kernel.bf16_gemm_backend != "torch"
         )
 
     def _select_mode(
@@ -185,19 +187,15 @@ class DualGemm:
 
     def _select(self, x, gate_up_proj: "MergedColumnParallelLinear") -> Optional[str]:
         """The kernel this call takes ("prefill", "mode"), or None for the caller's path."""
+        if self.mode is None and not self._may_take_quack_prefill(x):
+            # Prefill-only layers (e.g. SM90): reject short batches before the checks below.
+            return None
         if hasattr(gate_up_proj, "base_layer") or (
             self.tp_size > 1 and get_forward().sp_active
         ):
             return None
         input_tensor = x[0] if isinstance(x, tuple) else x
-        if (
-            self.quack_prefill_min_tokens is not None
-            and not isinstance(x, tuple)
-            and x.dim() == 2
-            and x.shape[0] >= self.quack_prefill_min_tokens
-            and not torch.compiler.is_compiling()
-            and _is_prefill_forward()
-        ):
+        if self._may_take_quack_prefill(x) and _is_prefill_forward():
             from sglang.kernels.ops.gemm.quack_swiglu_gemm import (
                 quack_swiglu_gemm_supported,
             )
@@ -217,21 +215,35 @@ class DualGemm:
             return "mode" if ok else None
         return "mode" if 1 <= input_tensor.shape[0] <= self.max_tokens else None
 
+    def _may_take_quack_prefill(self, x) -> bool:
+        # is_compiling() first, so Dynamo never guards on the token count.
+        return (
+            self.quack_prefill_min_tokens is not None
+            and not torch.compiler.is_compiling()
+            and not isinstance(x, tuple)
+            and x.dim() == 2
+            and x.shape[0] >= self.quack_prefill_min_tokens
+        )
+
     def can_run(self, x, gate_up_proj: "MergedColumnParallelLinear") -> bool:
-        if self.mode is None and self.quack_prefill_min_tokens is None:
-            return False
+        if self.quack_prefill_min_tokens is None:
+            # No QuACK prefill path: the choice is always self.mode, nothing to hand over.
+            return self.mode is not None and self._select(x, gate_up_proj) is not None
         choice = self._select(x, gate_up_proj)
         # Held only until the __call__ that follows; a False keeps no reference to x.
         self._choice = (x, choice) if choice is not None else None
         return choice is not None
 
     def __call__(self, x, gate_up_proj: "MergedColumnParallelLinear"):
-        cached, self._choice = self._choice, None
-        choice = (
-            cached[1]
-            if cached is not None and cached[0] is x
-            else self._select(x, gate_up_proj)
-        )
+        if self.quack_prefill_min_tokens is None:
+            choice = "mode"
+        else:
+            cached, self._choice = self._choice, None
+            choice = (
+                cached[1]
+                if cached is not None and cached[0] is x
+                else self._select(x, gate_up_proj)
+            )
         if choice == "prefill":
             from sglang.kernels.ops.gemm import dual_gemm_swiglu_quack_prefill
 

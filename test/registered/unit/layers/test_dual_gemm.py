@@ -22,7 +22,8 @@ _INTERMEDIATE_SIZE = 2048
 _EXECUTION = SimpleNamespace(
     deterministic=SimpleNamespace(
         enable_deterministic_inference=False, rl_on_policy_target=None
-    )
+    ),
+    kernel=SimpleNamespace(bf16_gemm_backend="auto"),
 )
 
 
@@ -308,20 +309,58 @@ class TestDualGemm(CustomTestCase):
                 actual = mlp(x)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
-    def test_quack_prefill_off_for_deterministic_and_rl(self):
-        for deterministic in (
+    def test_quack_prefill_off_for_deterministic_rl_and_torch_backend(self):
+        off = _EXECUTION.deterministic
+        for execution in (
             SimpleNamespace(
-                enable_deterministic_inference=True, rl_on_policy_target=None
+                deterministic=SimpleNamespace(
+                    enable_deterministic_inference=True, rl_on_policy_target=None
+                ),
+                kernel=_EXECUTION.kernel,
             ),
             SimpleNamespace(
-                enable_deterministic_inference=False, rl_on_policy_target="fsdp"
+                deterministic=SimpleNamespace(
+                    enable_deterministic_inference=False, rl_on_policy_target="fsdp"
+                ),
+                kernel=_EXECUTION.kernel,
+            ),
+            # --bf16-gemm-backend torch promises cuBLAS.
+            SimpleNamespace(
+                deterministic=off, kernel=SimpleNamespace(bf16_gemm_backend="torch")
             ),
         ):
-            with self.subTest(deterministic=deterministic):
-                mlp, _ = _make_llama_mlp(
-                    execution=SimpleNamespace(deterministic=deterministic)
-                )
-            self.assertIsNone(mlp.dual_gemm.quack_prefill_min_tokens)
+            with self.subTest(execution=execution):
+                mlp, _ = _make_llama_mlp(execution=execution)
+                self.assertIsNone(mlp.dual_gemm.quack_prefill_min_tokens)
+
+    def test_prefill_only_short_batch_skips_lora_and_sp_checks(self):
+        """With no decode mode, a batch below the gate returns before reading SP state."""
+        mlp, generator = _make_llama_mlp()
+        mlp.dual_gemm.mode = (
+            None  # as on SM90, where only the QuACK prefill path exists
+        )
+        mlp.dual_gemm.tp_size = 2
+        x = torch.randn(
+            (1, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        with patch(
+            "sglang.srt.layers.dual_gemm.get_forward",
+            side_effect=AssertionError("SP state read for a short batch"),
+        ):
+            self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+
+    def test_fp8_decode_keeps_no_choice(self):
+        """Without a QuACK prefill path, can_run hands nothing over to __call__."""
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+
+        mlp, generator = _make_llama_mlp(Fp8Config())
+        self.assertIsNone(mlp.dual_gemm.quack_prefill_min_tokens)
+        x = torch.randn(
+            (16, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        with torch.inference_mode(), get_parallel().override(tp_group=object()):
+            self.assertTrue(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+        self.assertIsNone(mlp.dual_gemm._choice)
 
     def test_fp8_handoff_skips_down_quantization(self):
         from sglang.srt.layers.quantization.fp8 import Fp8Config
