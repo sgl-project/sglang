@@ -39,16 +39,6 @@ jobs:
     uses: ./.github/workflows/pr-gate.yml
     secrets: inherit
 
-  # On a PR that changes docker/rocm.Dockerfile, test on the images PR Test (AMD)
-  # builds from it (see _amd-pr-image.yml).
-  dockerfile-image:
-    needs: [call-gate]
-    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' && github.event_name == 'pull_request' }}
-    uses: ./.github/workflows/_amd-pr-image.yml
-    with:
-      ref: ${{ github.sha }}
-    secrets: inherit
-
   # The other jobs here are label-only. gemm-ar also runs without its label on a
   # change to the adapter or to the pinned MORI_COMMIT, which is what it guards
   # against: a mori whose gemm_ar signatures moved breaks the fused path
@@ -81,17 +71,15 @@ jobs:
   # added, or for everything when that label is `run-ci`; any other label
   # would rerun the GPU jobs.
   mori-gemm-ar:
-    needs: [call-gate, check-changes, dockerfile-image]
+    needs: [call-gate, check-changes]
     if: |
-      !cancelled() && needs.call-gate.result == 'success' && needs.dockerfile-image.result != 'failure' && needs.call-gate.outputs.opted-in != 'false' && (
+      !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' && (
         github.event_name == 'workflow_dispatch' ||
         github.event.label.name == 'run-mori-gemm-ar' ||
         ((github.event.action != 'labeled' || github.event.label.name == 'run-ci') && (
           needs.check-changes.outputs.gemm_ar == 'true' ||
           contains(github.event.pull_request.labels.*.name, 'run-mori-gemm-ar')))
       )
-    env:
-      AMD_CI_PR_IMAGE: ${{ needs.dockerfile-image.outputs.image }}
     runs-on: linux-mi35x-gpu-8
     timeout-minutes: 60
     steps:
@@ -135,16 +123,14 @@ jobs:
               registered/amd/test_mori_gemm_ar_collective.py
 
   mori-pd:
-    needs: [call-gate, dockerfile-image]
+    needs: [call-gate]
     if: |
-      !cancelled() && needs.call-gate.result == 'success' && needs.dockerfile-image.result != 'failure' && needs.call-gate.outputs.opted-in != 'false' && (
+      needs.call-gate.outputs.opted-in != 'false' && (
         github.event_name == 'workflow_dispatch' ||
         github.event.label.name == 'run-mori-pd' ||
         ((github.event.action != 'labeled' || github.event.label.name == 'run-ci') &&
           contains(github.event.pull_request.labels.*.name, 'run-mori-pd'))
       )
-    env:
-      AMD_CI_PR_IMAGE: ${{ needs.dockerfile-image.outputs.image }}
     runs-on: linux-mi35x-gpu-8.fabric
     timeout-minutes: 90
     steps:
@@ -184,16 +170,14 @@ jobs:
             python3 registered/amd/disaggregation/test_mori_transfer_engine_e2e.py
 
   mori-hicache:
-    needs: [call-gate, dockerfile-image]
+    needs: [call-gate]
     if: |
-      !cancelled() && needs.call-gate.result == 'success' && needs.dockerfile-image.result != 'failure' && needs.call-gate.outputs.opted-in != 'false' && (
+      needs.call-gate.outputs.opted-in != 'false' && (
         github.event_name == 'workflow_dispatch' ||
         github.event.label.name == 'run-mori-hicache' ||
         ((github.event.action != 'labeled' || github.event.label.name == 'run-ci') &&
           contains(github.event.pull_request.labels.*.name, 'run-mori-hicache'))
       )
-    env:
-      AMD_CI_PR_IMAGE: ${{ needs.dockerfile-image.outputs.image }}
     runs-on: linux-mi35x-gpu-8
     timeout-minutes: 120
     steps:

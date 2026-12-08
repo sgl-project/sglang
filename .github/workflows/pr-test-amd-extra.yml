@@ -129,28 +129,16 @@ jobs:
       require-label: run-ci-amd-extra
     secrets: inherit
 
-  # On a PR that changes docker/rocm.Dockerfile, test on the images PR Test (AMD)
-  # builds from it (see _amd-pr-image.yml).
-  dockerfile-image:
-    needs: [call-gate]
-    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' && github.event_name == 'pull_request' }}
-    uses: ./.github/workflows/_amd-pr-image.yml
-    with:
-      ref: ${{ github.sha }}
-    secrets: inherit
-
   # =============================================== extra-a (1-gpu-small) ===============================================
   # ~1.9h of tests in total; four shards keep each well under the step timeout.
   extra-a-test-1-gpu-small-amd:
     name: ${{ format('extra-a-test-1-gpu-small-amd ({0}, linux-{1}-1gpu-sglang, {2})', inputs.rocm_version || 'rocm10', inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [call-gate, dockerfile-image]
-    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.dockerfile-image.result != 'failure' && needs.call-gate.outputs.opted-in != 'false' }}
+    needs: [call-gate]
+    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
         part: [0, 1, 2, 3]
-    env:
-      AMD_CI_PR_IMAGE: ${{ needs.dockerfile-image.outputs.image }}
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -176,14 +164,12 @@ jobs:
   # three shards keep each well under the step timeout.
   extra-a-test-1-gpu-large-amd:
     name: ${{ format('extra-a-test-1-gpu-large-amd ({0}, linux-{1}-1gpu-sglang, {2})', inputs.rocm_version || 'rocm10', inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [call-gate, dockerfile-image]
-    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.dockerfile-image.result != 'failure' && needs.call-gate.outputs.opted-in != 'false' }}
+    needs: [call-gate]
+    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
         part: [0, 1, 2]
-    env:
-      AMD_CI_PR_IMAGE: ${{ needs.dockerfile-image.outputs.image }}
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -206,14 +192,12 @@ jobs:
   # AMD pool.
   extra-a-test-2-gpu-large-amd:
     name: ${{ format('extra-a-test-2-gpu-large-amd ({0}, linux-{1}-2gpu-sglang, {2})', inputs.rocm_version || 'rocm10', inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [call-gate, dockerfile-image]
-    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.dockerfile-image.result != 'failure' && needs.call-gate.outputs.opted-in != 'false' }}
+    needs: [call-gate]
+    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
         part: [0, 1]
-    env:
-      AMD_CI_PR_IMAGE: ${{ needs.dockerfile-image.outputs.image }}
     runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -236,10 +220,8 @@ jobs:
   # base-c-test-4-gpu-amd job in pr-test-amd.yml.
   extra-b-test-4-gpu-amd:
     name: ${{ format('extra-b-test-4-gpu-amd ({0}, linux-{1}-4gpu-sglang)', inputs.rocm_version || 'rocm10', inputs.runner_arch || 'mi300') }}
-    needs: [call-gate, dockerfile-image]
-    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.dockerfile-image.result != 'failure' && needs.call-gate.outputs.opted-in != 'false' }}
-    env:
-      AMD_CI_PR_IMAGE: ${{ needs.dockerfile-image.outputs.image }}
+    needs: [call-gate]
+    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
     runs-on: ${{ format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -270,7 +252,6 @@ jobs:
     needs:
       [
         call-gate,
-        dockerfile-image,
         extra-a-test-1-gpu-small-amd,
         extra-a-test-1-gpu-large-amd,
         extra-a-test-2-gpu-large-amd,
