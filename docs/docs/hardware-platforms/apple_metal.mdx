@@ -150,6 +150,32 @@ python -m sglang.launch_server \
   cached prefix back to one of the two, which costs about 3x attention time
   at long context; startup warns when the two disagree.
 
+### Where the decode step goes
+
+On this checkpoint a decode step is bandwidth-bound: 27 layers x 16 of 160
+top-16 experts plus the 8-bit `lm_head` read about 1.3 GB per token, which is
+~65 GB/s of effective traffic against the M4's 120 GB/s peak. That bounds how
+much any kernel change can win, so the remaining time sits in per-step overheads
+rather than in the matmuls:
+
+- A single-request decode step is the common case (interactive use), and it has
+  nothing to pad against, so the attention wrapper now hands the one gathered
+  KV tensor straight to SDPA instead of copying the whole context through
+  `mx.concatenate` first. The copy was O(context) per token; removing it is
+  worth ~1.5% at 512 tokens and ~5% at 8k, and the win grows with context.
+- The MoE router keeps its `float32` weight copy instead of re-running
+  `weight.astype(mx.float32)` in every layer of every step (~70 MB of extra
+  traffic per token across 27 layers on this shape).
+- Do not expect more from the existing fusion switches here. `SGLANG_MLX_FUSE_SWIGLU=1`
+  is neutral-to-negative on this model (it was measured neutral on
+  Qwen3-30B-A3B too), and `SGLANG_MLX_USE_CUSTOM_ROPE=1` is also neutral: with
+  2 KV heads the RoPE work it fuses is negligible next to its per-step pool
+  scatter. Both pay off on models with many KV heads, not on this one.
+- `SGLANG_MLX_QUANT_LM_HEAD_BITS=4` no longer buys anything measurable over 8
+  bits once the compute dtype is fp16 and the per-step overheads above are
+  gone (both land within run-to-run noise around 52 tok/s at 512 tokens), so
+  keep 8 bits for the accuracy headroom.
+
 ## Vendored model architectures
 
 mlx-lm builds every model by importing `mlx_lm.models.<model_type>`, so a
@@ -217,6 +243,35 @@ sglang serve \
 - Overlap scheduling and CUDA graphs are not available on MPS.
 
 On an M5 MacBook Pro with 16 GB of memory, one document decodes at about 70 tokens/s.
+
+## Prefix cache reuse
+
+The MLX backend keeps radix-tree prefix caching on by default with
+`page_size=1`, and a full-attention model like MiniCPM5 stores every layer's
+KV in the shared pool, so a repeated prefix is reused down to the token. On an
+M4 (32 GB) with 4096-token prompts:
+
+| Request | `cached_tokens` | TTFT |
+| --- | --- | --- |
+| 4096-token prompt, first time | 0 | 8.48 s |
+| same prompt again | 4095 | 0.27 s |
+| same prompt, third time | 4095 | 0.04 s |
+| same 4096-token prefix + 64 new | 4096 | 0.07 s |
+
+- One token is always recomputed: the runner needs logits for the last prompt
+  token, so it rewinds the cache by one and reruns it.
+- A hit is not free. The runner gathers the prefix from the pool, concatenates
+  it with the new chunk, and materializes the result into the request's
+  contiguous decode cache -- three passes over `prefix x layers x KV bytes`
+  (~113 MB at 4k tokens, ~0.9 GB per pass at 32k). That is still three orders
+  of magnitude cheaper than recomputing the prefix.
+- Decode KV reaches the pool only when the request is released, so a request
+  that is still generating shares the prefix it prefilled but not the tokens
+  it has since produced. Requests retracted by the scheduler are dropped
+  without a tree insert.
+- Sliding-window and auxiliary-state (mamba/DeltaNet) models are the cases
+  where hits get expensive: they keep no pool KV for those layers, so a radix
+  hit recomputes the whole prefix.
 
 ## Benchmarking with Requests
 
