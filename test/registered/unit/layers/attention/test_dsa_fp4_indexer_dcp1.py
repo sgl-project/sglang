@@ -987,7 +987,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
         with (
             published_topology(),
             get_parallel().override(attn_dcp_size=8),
-            get_memory().override(hicache_storage_key_scheme="legacy"),
+            get_memory().override(kv_storage_key_scheme="legacy"),
             patch("sglang.srt.layers.dcp.layout.dsa_shards_index_k", return_value=True),
             self.assertRaisesRegex(NotImplementedError, "indexer_scale"),
         ):

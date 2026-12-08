@@ -705,7 +705,7 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
-        key_scheme = get_memory().hicache_storage_key_scheme
+        key_scheme = get_memory().kv_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(
                 "The page_unified host layout requires unified storage keys "
@@ -1023,7 +1023,7 @@ class HiCacheController:
         unified_plan = unified_pool_plans = None
         if (
             isinstance(device, (DeepSeekV4TokenToKVPool, DSATokenToKVPool))
-            and get_memory().hicache_storage_key_scheme == "unified"
+            and get_memory().kv_storage_key_scheme == "unified"
         ):
             if attn_cp_size > 1 or dcp_size > 1:
                 raise NotImplementedError(
@@ -1083,7 +1083,7 @@ class HiCacheController:
     ) -> Optional[UnifiedKVPlan]:
         """Pair topology-free chunk coordinates with local page ranges."""
         memory = get_memory()
-        if memory.hicache_storage_key_scheme != "unified":
+        if memory.kv_storage_key_scheme != "unified":
             return None
         parallel = get_parallel()
         host_pool = self.storage_host_pool
@@ -1127,8 +1127,8 @@ class HiCacheController:
             start_layer=host_pool.start_layer,
             end_layer=host_pool.end_layer,
             is_final_stage=parallel.pp_rank == parallel.pp_size - 1,
-            head_group=memory.hicache_storage_head_partition,
-            layer_partition=memory.hicache_storage_layer_partition,
+            head_group=memory.kv_storage_head_partition,
+            layer_partition=memory.kv_storage_layer_partition,
         )
         logger.info(
             "HiCache unified L3 keys: namespace=%s chunks=%s",
