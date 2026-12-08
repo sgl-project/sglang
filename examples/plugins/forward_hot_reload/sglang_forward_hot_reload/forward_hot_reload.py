@@ -9,7 +9,10 @@ with ``functools.wraps(original_forward)``; callers inspect its signature.
 
 Every TP rank checks the same preconditions and agrees before any rank changes
 state, and a rank that cannot get back to a captured graph stops the engine
-instead of serving.
+instead of serving. A capture issues TP collectives, so a rank it fails on can
+leave a peer blocked on one it never joins: before the ranks compare how their
+captures went, each waits a bounded time for every rank to finish capturing,
+and a rank that stops waiting stops the engine.
 
 The loaded code runs inside the engine's processes, so a swap refuses what
 restoring the original callable cannot undo:
@@ -27,6 +30,7 @@ A recapture captures custom all-reduce through its init-time input buffer (see
 """
 
 import contextlib
+import datetime
 import functools
 import hashlib
 import importlib.util
@@ -48,6 +52,8 @@ from .process_state_guard import ProcessStateGuard
 ORIGINAL = "original"
 BUILD_TIMEOUT_ENV = "SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S"
 DEFAULT_BUILD_TIMEOUT_S = 60.0
+CAPTURE_EXIT_TIMEOUT_ENV = "SGLANG_FORWARD_HOT_RELOAD_CAPTURE_EXIT_TIMEOUT_S"
+DEFAULT_CAPTURE_EXIT_TIMEOUT_S = 300.0
 
 logger = logging.getLogger(__name__)
 
@@ -181,14 +187,21 @@ def _recapture(runner) -> None:
         runner.recapture_decode_cuda_graph()
 
 
-def _all_ranks(scheduler, check):
+def _all_ranks(scheduler, check, *, collective=False):
     """Run ``check`` on every TP rank; raise on every rank if one raised or the
-    ranks returned different values, so that no rank goes on alone."""
+    ranks returned different values, so that no rank goes on alone.
+
+    A ``collective`` check (a capture) issues TP collectives: if it raises on one
+    rank, a peer can block on a collective that rank never joins and never reach
+    the gather, so every rank first waits for every rank to finish ``check``.
+    """
     try:
         value, error = check(), None
     except Exception as exc:
         value, error = None, f"{type(exc).__name__}: {exc}"
     group = scheduler.tp_group.cpu_group
+    if collective:
+        _await_every_rank(group, error)
     reports = [None] * dist.get_world_size(group)
     dist.all_gather_object(reports, (value, error), group=group)
     if any(error for _, error in reports):
@@ -196,6 +209,25 @@ def _all_ranks(scheduler, check):
     if any(report != reports[0] for report in reports):
         raise RuntimeError(f"ranks disagree: {reports}")
     return value
+
+
+def _await_every_rank(group, error) -> None:
+    seconds = float(
+        os.environ.get(CAPTURE_EXIT_TIMEOUT_ENV, DEFAULT_CAPTURE_EXIT_TIMEOUT_S)
+    )
+    try:
+        dist.monitored_barrier(
+            group=group,
+            timeout=datetime.timedelta(seconds=seconds),
+            wait_all_ranks=True,
+        )
+    except Exception as exc:
+        # SystemExit escapes handle_rpc_request's handler: a rank that did not
+        # arrive is blocked in a collective, and only stopping the engine ends it.
+        raise SystemExit(
+            f"a TP rank did not finish capturing within {seconds:g} s "
+            f"(this rank: {error or 'finished'}): {exc}"
+        ) from exc
 
 
 def _every_rank(scheduler, value) -> list:
@@ -280,11 +312,11 @@ def _swap(scheduler, runner, slot, forward, name) -> float:
     slot.broken = True
     runner.model.forward = forward
     try:
-        _all_ranks(scheduler, recapture)
+        _all_ranks(scheduler, recapture, collective=True)
     except Exception as rejected:
         runner.model.forward = previous
         try:
-            _all_ranks(scheduler, recapture)
+            _all_ranks(scheduler, recapture, collective=True)
         except Exception as rollback:
             # SystemExit escapes handle_rpc_request's handler: a rank without a
             # captured graph for its forward must not return to generation.

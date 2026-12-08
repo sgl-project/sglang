@@ -82,12 +82,14 @@ class Runner:
         self.eager_runner = object()
         self.prefill_cuda_graph_runner = None
         self.fail_once = False
+        self.stall_s = 0
         self.recapture_decode_cuda_graph()
 
     def recapture_decode_cuda_graph(self):
         if self.fail_once:
             self.fail_once = False
             raise ValueError("capture rejected")
+        time.sleep(self.stall_s)
         with patch("torch.cuda.is_current_stream_capturing", return_value=True):
             self.model.forward(torch.tensor([[1.0]]))
         self.replay = self.model.forward
@@ -104,35 +106,69 @@ def engine():
     return runner, scheduler
 
 
-def rank_main(rank, root):
-    root = Path(root)
+def join(rank, root):
     dist.init_process_group(
         "gloo",
         init_method=(root / "rendezvous").as_uri(),
         rank=rank,
         world_size=2,
     )
+
+
+def enter_patches(stack, **environ):
+    """The patches every rank runs under."""
+    stack.enter_context(patch("torch.cuda.synchronize"))
+    # The stand-in runner marks its recapture as a capture.
+    stack.enter_context(patch("torch.cuda.is_available", return_value=True))
+    stack.enter_context(
+        patch("torch.cuda.is_current_stream_capturing", return_value=False)
+    )
+    stack.enter_context(
+        patch.dict(os.environ, {"SGLANG_FORWARD_HOT_RELOAD": "1", **environ})
+    )
+    stack.enter_context(
+        patch.object(
+            fhr,
+            "_parallel",
+            return_value=types.SimpleNamespace(attn_dp_size=1, pp_size=1),
+        )
+    )
+
+
+def stuck_rank_main(rank, root):
+    """Rank 0's capture fails while rank 1 is still capturing, as a rank blocked
+    on a collective that rank 0 never joins would be: neither rank waits on."""
+    root = Path(root)
+    join(rank, root)
+    case = unittest.TestCase()
+    try:
+        with contextlib.ExitStack() as stack:
+            enter_patches(stack, **{fhr.CAPTURE_EXIT_TIMEOUT_ENV: "1"})
+            runner, scheduler = engine()
+            runner.fail_once = rank == 0
+            runner.stall_s = 5 if rank == 1 else 0
+            path = root / "plain.py"
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            started = time.monotonic()
+            with case.assertRaisesRegex(
+                SystemExit, "did not finish capturing within 1 s"
+            ):
+                fhr.hot_reload_forward(scheduler, path=str(path), sha256=digest)
+            assert time.monotonic() - started < 4 + runner.stall_s
+            assert runner.forward_hot_reload_slot.broken
+    finally:
+        dist.destroy_process_group()
+
+
+def rank_main(rank, root):
+    root = Path(root)
+    join(rank, root)
     case = unittest.TestCase()
     x = torch.tensor([[2.0]])
     status = root / "status"
     try:
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch("torch.cuda.synchronize"))
-            # The stand-in runner marks its recapture as a capture.
-            stack.enter_context(patch("torch.cuda.is_available", return_value=True))
-            stack.enter_context(
-                patch("torch.cuda.is_current_stream_capturing", return_value=False)
-            )
-            stack.enter_context(
-                patch.dict(os.environ, {"SGLANG_FORWARD_HOT_RELOAD": "1"})
-            )
-            stack.enter_context(
-                patch.object(
-                    fhr,
-                    "_parallel",
-                    return_value=types.SimpleNamespace(attn_dp_size=1, pp_size=1),
-                )
-            )
+            enter_patches(stack)
 
             def load(scheduler, name, **kwargs):
                 path = root / f"{name}.py"
@@ -282,6 +318,11 @@ class TestForwardHotReload(unittest.TestCase):
                 (Path(d) / f"{name}.py").write_text(text)
             (Path(d) / "status").mkdir()
             mp.spawn(rank_main, args=(d,), nprocs=2)
+
+    def test_a_rank_left_capturing_stops_the_engine(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "plain.py").write_text(CANDIDATES["plain"])
+            mp.spawn(stuck_rank_main, args=(d,), nprocs=2)
 
     def test_recapture_captures_custom_allreduce_by_copy_in(self):
         events = []
