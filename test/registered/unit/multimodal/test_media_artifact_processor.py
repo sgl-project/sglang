@@ -439,10 +439,11 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertEqual(decoded, [b"shared"])
         self.assertEqual([first[0].feature, second[0].feature], [b"shared"] * 2)
 
-    def test_failed_request_keeps_a_running_decode_claimed(self):
-        """When one input fails, another input still decoding stays claimed until
-        its worker finishes, so a later request does not decode it again."""
+    def test_failed_request_drops_its_decodes_that_have_not_started(self):
+        """When one input fails, the request's decodes still queued never run."""
         processor = _Processor()
+        processor.io_executor.shutdown()
+        processor.io_executor = ThreadPoolExecutor(max_workers=2)
         slow_started = threading.Event()
         release = threading.Event()
         decode = processor.decode_media_snapshot
@@ -450,6 +451,41 @@ class TestMediaArtifactProcessor(CustomTestCase):
 
         def failing_or_slow_decode(snapshot, modality):
             decoded.append(snapshot.data)
+            if snapshot.data == b"bad":
+                slow_started.wait(timeout=10)
+                raise ValueError("bad image")
+            if snapshot.data == b"slow":
+                slow_started.set()
+            if snapshot.data != b"queued":
+                release.wait(timeout=10)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = failing_or_slow_decode
+
+        async def scenario():
+            with self.assertRaisesRegex(ValueError, "bad image"):
+                await processor.prepare_media_artifacts(
+                    [b"bad", b"slow", b"next", b"queued"]
+                )
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            release.set()
+            processor.close()
+
+        # With two workers, "next" may take the failed decode's worker first.
+        self.assertNotIn(b"queued", decoded)
+
+    def test_input_still_decoding_after_a_failure_serves_a_later_request(self):
+        """A later request for an input whose decode outlived its request's
+        failure computes the input itself instead of inheriting that failure."""
+        processor = _Processor()
+        slow_started = threading.Event()
+        release = threading.Event()
+        decode = processor.decode_media_snapshot
+
+        def failing_or_slow_decode(snapshot, modality):
             if snapshot.data == b"bad":
                 slow_started.wait(timeout=10)
                 raise ValueError("bad image")
@@ -471,18 +507,18 @@ class TestMediaArtifactProcessor(CustomTestCase):
                 return results
 
             processor.mm_preprocess_cache.lookup_or_claim_many = claim_and_report
-            second = asyncio.ensure_future(processor.prepare_media_artifacts([b"slow"]))
+            later = asyncio.ensure_future(processor.prepare_media_artifacts([b"slow"]))
             await asyncio.wait_for(looked_up.wait(), timeout=10)
             release.set()
-            await asyncio.gather(second, return_exceptions=True)
+            return await later
 
         try:
-            asyncio.run(scenario())
+            artifacts = asyncio.run(scenario())
         finally:
             release.set()
             processor.close()
 
-        self.assertEqual(sorted(decoded), [b"bad", b"slow"])
+        self.assertEqual([artifact.feature for artifact in artifacts], [b"slow"])
 
     def test_repeated_cold_input_is_decoded_once(self):
         """Repeats of one uncached input in a request share a single decode."""

@@ -24,7 +24,6 @@ media, a prompt-specific ``MultimodalDataItem``, or a ViT embedding-cache entry.
 from __future__ import annotations
 
 import asyncio
-import itertools
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
@@ -619,25 +618,10 @@ class MediaArtifactCacheMixin:
                 )
                 resolved_by_key[missed.key] = artifact
         except BaseException as error:
-            self._fail_unfinished_misses(misses_to_compute, decodes, error)
+            # Drop the decodes that have not started; a running one finishes unused.
+            for decode in decodes:
+                decode.cancel()
+            for missed in misses_to_compute:
+                if not missed.future.done():
+                    self.mm_preprocess_cache.fail_miss(missed, error)
             raise
-
-    def _fail_unfinished_misses(
-        self,
-        misses: Sequence[CacheMiss[str, MediaArtifact]],
-        decodes: Sequence[Future],
-        error: BaseException,
-    ) -> None:
-        # A queued decode is dropped. A running one keeps its key claimed until
-        # its worker finishes, so no other request decodes that input meanwhile.
-        for missed, decode in itertools.zip_longest(misses, decodes):
-            if missed.future.done():
-                continue
-            if decode is None or decode.cancel() or decode.done():
-                self.mm_preprocess_cache.fail_miss(missed, error)
-            else:
-                decode.add_done_callback(
-                    lambda _, missed=missed: self.mm_preprocess_cache.fail_miss(
-                        missed, error
-                    )
-                )
