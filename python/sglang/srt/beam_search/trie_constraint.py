@@ -35,7 +35,9 @@ def _integer_array(values, name: str) -> np.ndarray:
     return array
 
 
-def _validate_offsets(offsets: np.ndarray, count: int, end: int, name: str) -> None:
+def _normalize_offsets(
+    offsets: np.ndarray, count: int, end: int, name: str
+) -> np.ndarray:
     if (
         len(offsets) != count + 1
         or int(offsets[0]) != 0
@@ -43,6 +45,8 @@ def _validate_offsets(offsets: np.ndarray, count: int, end: int, name: str) -> N
         or np.any(offsets[1:] < offsets[:-1])
     ):
         raise ValueError(f"Invalid {name}")
+    # Validated offsets fit in NumPy indices, which repeat requires to be signed.
+    return offsets.astype(np.intp, copy=False)
 
 
 def _validate_grouped_order(
@@ -148,8 +152,12 @@ class BeamTrieConstraint:
             )
 
         size = config.codebook_size
-        _validate_offsets(a_offsets, len(a_keys), len(b_keys), "level1_offsets")
-        _validate_offsets(c_offsets, len(b_keys), len(c_values), "level2_offsets")
+        a_offsets = _normalize_offsets(
+            a_offsets, len(a_keys), len(b_keys), "level1_offsets"
+        )
+        c_offsets = _normalize_offsets(
+            c_offsets, len(b_keys), len(c_values), "level2_offsets"
+        )
         for values, name in (
             (a_keys, "root_token_ids"),
             (b_keys, "level1_token_ids"),

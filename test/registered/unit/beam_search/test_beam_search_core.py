@@ -7,11 +7,14 @@ a naive walk-in-order loop written here, not the implementation under test.
 
 import gc
 import random
+import tempfile
 import unittest
 import weakref
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+from safetensors.torch import save_file
 
 from sglang.srt.beam_search import (
     BeamGroup,
@@ -20,6 +23,8 @@ from sglang.srt.beam_search import (
     materialize_tokens,
     select_final_topk,
 )
+from sglang.srt.beam_search.trie_config import load_trie_output_head_config
+from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -79,6 +84,35 @@ def unpack(sel):
         )
     )
     return survivors, finished
+
+
+class TestBeamTrieOffsets(CustomTestCase):
+    def test_load_uint64_offsets(self):
+        """A catalog with unsigned CSR offsets should load with its original branches."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = str(Path(tmpdir) / "trie_output_head.safetensors")
+            save_file(
+                {
+                    "root_token_ids": torch.tensor([0, 1]),
+                    "level1_offsets": torch.tensor([0, 1, 2], dtype=torch.uint64),
+                    "level1_token_ids": torch.tensor([1, 0]),
+                    "level2_offsets": torch.tensor([0, 2, 3], dtype=torch.uint64),
+                    "level2_token_ids": torch.tensor([0, 1, 0]),
+                },
+                path,
+                metadata={
+                    "format_version": "1",
+                    "token_start": "10",
+                    "codebook_size": "2",
+                    "num_codebooks": "3",
+                },
+            )
+            trie = BeamTrieConstraint.load(load_trie_output_head_config(path), "cpu")
+
+        self.assertEqual(
+            trie.valid_child_mask(torch.tensor([[0, 1], [1, 0]]), depth=2).tolist(),
+            [[True, True], [True, False]],
+        )
 
 
 class TestJointSelectGolden(CustomTestCase):
