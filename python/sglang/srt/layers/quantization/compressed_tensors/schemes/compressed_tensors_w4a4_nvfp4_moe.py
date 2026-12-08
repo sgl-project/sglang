@@ -372,6 +372,12 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
                 swiglu_limit=swiglu_limit,
-                apply_routed_scaling_factor=False,
+                # The top-k weights already carry the routed scaling factor
+                # when the layer fuses it there; otherwise the runner must
+                # apply it. Hardcoding False dropped it entirely (2.5x/2.827x
+                # attenuation on every NVFP4 MoE layer).
+                apply_routed_scaling_factor=(
+                    not layer.should_fuse_routed_scaling_factor_in_topk
+                ),
             )
             return self.runner.run(dispatch_output, quant_info)

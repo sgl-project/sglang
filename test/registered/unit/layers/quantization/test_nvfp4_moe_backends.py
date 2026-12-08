@@ -6,6 +6,7 @@ reference. Single GPU, tp=ep=1.
 """
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -338,6 +339,97 @@ class TestNvFp4MoeBackends(CustomTestCase):
     def test_flashinfer_cutedsl_swiglu_limit(self):
         """The limit sits inside the GEMM1 outputs' spread (std ~0.3), so the clamp binds."""
         self._run_backend("flashinfer_cutedsl", swiglu_limit=0.1)
+
+    @staticmethod
+    def _capture_nvfp4_quant_info(backend: MoeRunnerBackend):
+        """Run CompressedTensorsW4A4Nvfp4MoE.apply_weights with a captured runner.
+
+        Returns the layer's top-k fusion flag and the quant payload the runner
+        would receive, i.e. exactly what the real forward path sees.
+        """
+        from sglang.srt.layers.moe.fused_moe_triton.layer import (
+            _fuses_routed_scaling_factor_in_topk,
+        )
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            CompressedTensorsW4A4Nvfp4MoE,
+        )
+
+        scheme = object.__new__(CompressedTensorsW4A4Nvfp4MoE)
+        scheme.use_flashinfer_trtllm = backend.is_flashinfer_trtllm()
+        scheme.moe_runner_config = SimpleNamespace(
+            apply_router_weight_on_input=False
+        )
+        fused_in_topk = _fuses_routed_scaling_factor_in_topk(scheme, backend)
+
+        z = torch.empty(0, dtype=torch.bfloat16)
+        layer = SimpleNamespace(
+            should_fuse_routed_scaling_factor_in_topk=fused_in_topk,
+            routing_method_type=0,
+            w13_weight=z,
+            w2_weight=z,
+            w13_weight_scale=z,
+            w2_weight_scale=z,
+            g1_alphas=z,
+            g2_alphas=z,
+            g1_scale_c=z,
+            w13_input_scale_quant=z,
+            w2_input_scale_quant=z,
+            _cutlass_swiglu_params=(None, None, None),
+            num_experts=E,
+            num_local_experts=E,
+            moe_ep_rank=0,
+            intermediate_size_per_partition=I,
+        )
+        captured = {}
+        scheme.runner = SimpleNamespace(
+            run=lambda dispatch_output, quant_info: captured.setdefault("q", quant_info)
+        )
+        scheme.apply_weights(layer, SimpleNamespace(hidden_states=z))
+        return fused_in_topk, captured["q"]
+
+    def test_compressed_tensors_nvfp4_routed_scaling_factor_exactly_once(self):
+        """routed_scaling_factor must be applied once, in the top-k or the runner.
+
+        flashinfer_cutlass does not fuse it into the top-k, so it must receive
+        apply_routed_scaling_factor=True; flashinfer_trtllm fuses it into the
+        top-k and owns no runner-side post-scale. A hardcoded False (or True on
+        a fused backend) silently gives 0x/2x attenuation.
+        """
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            _maybe_apply_routed_scaling_factor,
+        )
+
+        for backend, expect_fused_in_topk in (
+            (MoeRunnerBackend.FLASHINFER_CUTLASS, False),
+            (MoeRunnerBackend.FLASHINFER_TRTLLM, True),
+            (MoeRunnerBackend.CUTLASS, False),
+            (MoeRunnerBackend.TRITON, False),
+        ):
+            with self.subTest(backend=backend.value):
+                fused_in_topk, quant_info = self._capture_nvfp4_quant_info(backend)
+                self.assertIs(fused_in_topk, expect_fused_in_topk)
+                if backend.is_flashinfer_trtllm():
+                    # No post-scale hook on the TRT-LLM payload: no double-scale.
+                    self.assertFalse(
+                        hasattr(quant_info, "apply_routed_scaling_factor")
+                    )
+                    runner_scales = False
+                else:
+                    self.assertTrue(quant_info.apply_routed_scaling_factor)
+                    runner_scales = quant_info.apply_routed_scaling_factor
+                self.assertEqual(int(fused_in_topk) + int(runner_scales), 1)
+
+        fused_in_topk, quant_info = self._capture_nvfp4_quant_info(
+            MoeRunnerBackend.FLASHINFER_CUTLASS
+        )
+        self.assertFalse(fused_in_topk)
+        out = torch.ones(2, 2, dtype=torch.float32)
+        scaled = _maybe_apply_routed_scaling_factor(
+            out,
+            quant_info,
+            SimpleNamespace(routed_scaling_factor=2.5),
+        )
+        torch.testing.assert_close(scaled, torch.full_like(out, 2.5))
 
 
 if __name__ == "__main__":
