@@ -24,9 +24,10 @@ from sglang.srt.layers.hc_mix_flydsl import (
 )
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils.aiter import use_aiter
 
 _is_hip = is_hip()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_npu = is_npu()
 
 
