@@ -680,7 +680,13 @@ def qsa_sparse_fp8_decode_sm100(
         r2t = r2t.to(device=device).contiguous()
     total_slots = int(k_buffer.shape[0])
     max_seq_len = int(r2t.shape[1])
-    req_idx = row_req_pool_indices.to(device=device, dtype=torch.int32).contiguous()
+    req_idx = row_req_pool_indices
+    if (
+        req_idx.device != device
+        or req_idx.dtype not in (torch.int32, torch.int64)
+        or not req_idx.is_contiguous()
+    ):
+        req_idx = req_idx.to(device=device, dtype=torch.int32).contiguous()
     seq_lens = sequence_lengths.to(device=device, dtype=torch.int32).contiguous()
     indices_i32 = indices.to(device=device, dtype=torch.int32).contiguous()
 

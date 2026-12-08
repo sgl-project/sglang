@@ -89,7 +89,9 @@ class TestQSADecodeFP8Gating(CustomTestCase):
             with (
                 patch.object(mqa, "is_hip", return_value=False),
                 patch.object(mqa, "is_sm100_supported", return_value=True),
-                patch.object(mqa, "is_batch_invariant_mode_enabled", return_value=False),
+                patch.object(
+                    mqa, "is_batch_invariant_mode_enabled", return_value=False
+                ),
                 patch.object(mqa, "HAS_TILELANG", True),
                 patch.object(mqa, "triton_qsa_mqa_decode_uniform") as mock_triton,
                 patch.object(
@@ -909,6 +911,246 @@ class TestQSASparseFP8DecodeCuda(CustomTestCase):
             workspace=ws,
         )
         self.assertTrue(torch.equal(cg_out, eager_out))
+
+    def test_bounded_mqa_grid_zero_copy_q_and_int64_req_ids(self):
+        from types import SimpleNamespace
+
+        # 1) Bounded uniform MQA grid: 64 reqs x 65536 cols on 148 SMs -> 10 n-progs (640 CTAs), not 16,384.
+        with patch.object(
+            torch.cuda,
+            "get_device_properties",
+            return_value=SimpleNamespace(multi_processor_count=148),
+        ):
+            grid_n = mqa._uniform_decode_grid_n(64, 65536, torch.device("cuda"))
+        self.assertEqual(grid_n, 10)
+        self.assertLess(64 * grid_n, 1024)
+
+        # 2) Padded Q (4 valid heads in 8) with matching scoring dtype avoids copy in launch.
+        captured_mqa = {}
+
+        class _FakeGridKernel:
+            def __init__(self, on_launch):
+                self._on_launch = on_launch
+
+            def __getitem__(self, grid):
+                return lambda *args, **kwargs: self._on_launch(grid, args, kwargs)
+
+        def _record_mqa(grid, args, _kwargs):
+            captured_mqa["grid"] = grid
+            captured_mqa["q_in"] = args[0]
+            captured_mqa["stride_q_row"] = args[6]
+            captured_mqa["stride_q_head"] = args[7]
+
+        q_pad = torch.empty((16, 8, 64), dtype=torch.bfloat16)
+        k_cache = torch.empty((2, 64, 1, 64), dtype=torch.bfloat16)
+        pt = torch.zeros((16, 2), dtype=torch.int32)
+        lens = torch.full((16,), 64, dtype=torch.int32)
+        with (
+            patch.object(mqa, "_scoring_dtype", return_value=torch.bfloat16),
+            patch.object(
+                mqa, "_qsa_mqa_paged_uniform_kernel", _FakeGridKernel(_record_mqa)
+            ),
+        ):
+            mqa.triton_qsa_mqa_decode_uniform(
+                q_pad,
+                k_cache,
+                pt,
+                lens,
+                128,
+                rows_per_request=4,
+                num_query_heads=4,
+            )
+        self.assertEqual(captured_mqa["grid"], (4, 2))
+        self.assertEqual(captured_mqa["q_in"].data_ptr(), q_pad.data_ptr())
+        self.assertEqual(
+            (captured_mqa["stride_q_row"], captured_mqa["stride_q_head"]),
+            (q_pad.stride(0), q_pad.stride(1)),
+        )
+
+        # 3) Eager int64 row_req_pool_indices passes straight through both slot kernels without cast.
+        for is_blk in (True, False):
+            captured_req = {}
+
+            def _record_slot(_grid, args, _kwargs, blk=is_blk):
+                captured_req["req_idx"] = args[4] if blk else args[3]
+
+            q = torch.empty((4, 16, 256), dtype=torch.bfloat16)
+            k = torch.empty((16, 2, 256), dtype=torch.float8_e4m3fn)
+            r2t = torch.zeros((4, 16), dtype=torch.int32)
+            req_i64 = torch.arange(4, dtype=torch.int64)
+            idx = torch.zeros((4, 8), dtype=torch.int32)
+            seq_lens = torch.full((4,), 8, dtype=torch.int32)
+            pos = torch.full((4,), 7, dtype=torch.int32)
+            slot_attr = (
+                "_qsa_blocks_to_physical_slots_kernel"
+                if is_blk
+                else "_qsa_tokens_to_physical_slots_kernel"
+            )
+            with (
+                patch.object(
+                    fp8_decode,
+                    "_select_decode_config",
+                    return_value=(64, 1, 1, 4, 3, False),
+                ),
+                patch.object(fp8_decode, slot_attr, _FakeGridKernel(_record_slot)),
+                patch.object(
+                    fp8_decode,
+                    "_qsa_sparse_fp8_decode_kernel",
+                    _FakeGridKernel(lambda *_: None),
+                ),
+            ):
+                fp8_decode.qsa_sparse_fp8_decode_sm100(
+                    q,
+                    k,
+                    k,
+                    r2t,
+                    req_i64,
+                    idx,
+                    seq_lens,
+                    1.0,
+                    is_block_indices=is_blk,
+                    compress_ratio=4,
+                    token_topk=32,
+                    query_positions=pos if is_blk else None,
+                )
+            self.assertEqual(captured_req["req_idx"].dtype, torch.int64)
+            self.assertEqual(captured_req["req_idx"].data_ptr(), req_i64.data_ptr())
+
+    def test_backend_resolves_kv_views_and_fp8_once_and_respects_dp_trim(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_be
+
+        def _make_backend(fused_eligible: bool):
+            events = []
+            k_buf = torch.empty((16, 2, 256), dtype=torch.float8_e4m3fn)
+            v_buf = torch.empty((16, 2, 256), dtype=torch.float8_e4m3fn)
+
+            def _read(_layer_id):
+                events.append("read")
+                return SimpleNamespace(key=lambda: k_buf, value=lambda: v_buf)
+
+            def _store(*_args, **_kwargs):
+                events.append("store")
+
+            backend = qsa_be.QwenSparseAttnBackend.__new__(qsa_be.QwenSparseAttnBackend)
+            backend._fused_kv_pool_eligible = fused_eligible
+            backend.token_to_kv_pool = SimpleNamespace(
+                layer_router=SimpleNamespace(
+                    read=_read, layer=lambda _lid: SimpleNamespace(store=_store)
+                )
+            )
+            backend.qsa_profile = None
+            backend.compress_ratio = 4
+            backend.req_to_token_pool = SimpleNamespace(
+                req_to_token=torch.zeros((4, 16), dtype=torch.int32)
+            )
+            backend._fp8_decode_workspaces = {}
+            backend._fp8_graph_workspaces = {}
+            backend._cuda_graph_max_tokens = 128
+            backend.forward_metadata = SimpleNamespace(
+                row_req_pool_indices=torch.zeros(96, dtype=torch.int64),
+                sequence_lengths=torch.ones(96, dtype=torch.int32),
+                indexer_metadata=SimpleNamespace(
+                    prefill_tp_layout=None, decode_logical_positions=None
+                ),
+            )
+            return backend, events
+
+        layer = SimpleNamespace(layer_id=0, tp_q_head_num=16, head_dim=256, scaling=1.0)
+        q96 = torch.empty((96, 16 * 256), dtype=torch.bfloat16)
+        k96 = torch.empty((96, 2, 256), dtype=torch.bfloat16)
+        idx96 = torch.zeros((96, 8), dtype=torch.int32)
+        decode_fb = SimpleNamespace(
+            forward_mode=SimpleNamespace(
+                is_decode=lambda: True, is_target_verify=lambda: False
+            ),
+            out_cache_loc=torch.arange(96, dtype=torch.int32),
+            req_pool_indices=torch.zeros(96, dtype=torch.int64),
+        )
+
+        # 1) Eligible native pool: single layer_router.read + single is_qsa_fp8_decode_supported.
+        be, events = _make_backend(fused_eligible=True)
+        fp8_calls = []
+
+        def _fp8_ok(q_in, _kc, _vc):
+            fp8_calls.append(q_in.shape[0])
+            return q_in.shape[0] >= 96
+
+        with (
+            patch.object(qsa_be, "is_qsa_fp8_decode_supported", side_effect=_fp8_ok),
+            patch.object(
+                qsa_be,
+                "qsa_sparse_fp8_decode_sm100",
+                side_effect=lambda q_in, *a, **kw: torch.zeros_like(q_in),
+            ),
+        ):
+            out = be.forward_decode(
+                q96, k96, k96, layer, decode_fb, save_kv_cache=True, topk_indices=idx96
+            )
+        self.assertEqual(out.shape, (96, 16 * 256))
+        self.assertEqual(events, ["read", "store"])
+        self.assertEqual(fp8_calls, [96])
+
+        # 2) DP-padded speculative extend (96 padded, 92 valid) checks FP8 on 92 valid rows.
+        be_ext, events_ext = _make_backend(fused_eligible=True)
+        fp8_ext = []
+        ext_fb = SimpleNamespace(
+            forward_mode=SimpleNamespace(
+                is_decode=lambda: False,
+                is_target_verify=lambda: True,
+                is_draft_extend=lambda: False,
+                is_draft_extend_v2=lambda: False,
+            ),
+            spec_info=SimpleNamespace(draft_token_num=4),
+            out_cache_loc=torch.arange(96, dtype=torch.int32),
+            req_pool_indices=torch.zeros(24, dtype=torch.int64),
+        )
+
+        def _fake_paged(q_in, *_args, **kw):
+            self.assertIs(kw["fp8_decode_supported"], False)
+            self.assertIsNotNone(kw["kv_views"])
+            return torch.zeros((q_in.shape[0], 16 * 256), dtype=q_in.dtype)
+
+        with (
+            patch.object(
+                qsa_be,
+                "is_qsa_fp8_decode_supported",
+                side_effect=lambda q_in, _kc, _vc: (
+                    fp8_ext.append(q_in.shape[0]) or (q_in.shape[0] >= 96)
+                ),
+            ),
+            patch.object(be_ext, "_is_speculative_paged_mode", return_value=True),
+            patch.object(be_ext, "_try_fused_kv_attention", return_value=None),
+            patch.object(be_ext, "_forward_paged_attention", side_effect=_fake_paged),
+        ):
+            out_ext = be_ext.forward_extend(
+                q96,
+                k96,
+                k96,
+                layer,
+                ext_fb,
+                save_kv_cache=True,
+                topk_indices=idx96[:92],
+            )
+        self.assertEqual(out_ext.shape, (96, 16 * 256))
+        self.assertEqual(events_ext, ["read", "store"])
+        self.assertEqual(fp8_ext, [92])
+
+        # 3) Non-fused pool must store KV before reading layer_router views.
+        be_nf, events_nf = _make_backend(fused_eligible=False)
+        with (
+            patch.object(qsa_be, "is_qsa_fp8_decode_supported", return_value=True),
+            patch.object(
+                qsa_be,
+                "qsa_sparse_fp8_decode_sm100",
+                side_effect=lambda q_in, *a, **kw: torch.zeros_like(q_in),
+            ),
+        ):
+            be_nf.forward_decode(
+                q96, k96, k96, layer, decode_fb, save_kv_cache=True, topk_indices=idx96
+            )
+        self.assertEqual(events_nf, ["store", "read"])
 
 
 if __name__ == "__main__":
