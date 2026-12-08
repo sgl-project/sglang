@@ -117,13 +117,15 @@ class GBSAMetadata:
             [_GBSA_QUERY_BLOCK_SIZE, self.profile.compress_ratio],
             max_seqlen_q=self.max_query,
             max_seqlen_kv=self.pages.shape[1] * self.page_size,
-            **self.options
+            **self.options,
         )
 
     def refresh_graph(self, lengths):
         """Update lengths and the schedule at the addresses recorded in the graph."""
         self.options["seqused_kv"].copy_(lengths.clamp_min(_GBSA_MIN_KV_LENGTH))
-        counts = (lengths // self.profile.compress_ratio).clamp_max(self.profile.block_topk)
+        counts = (lengths // self.profile.compress_ratio).clamp_max(
+            self.profile.block_topk
+        )
         self.counts.copy_(counts)
         self.schedule.copy_(self.build())
 
@@ -143,7 +145,7 @@ class GBSAMetadata:
             metadata=self.schedule,
             block_table=self.pages,
             softmax_scale=scale,
-            **self.options
+            **self.options,
         )
         return out
 
@@ -218,14 +220,16 @@ class LightningIndexerMetadata:
         profile,
         *,
         query_rows=None,
-        short_blocks=None
+        short_blocks=None,
     ):
         """Allocate the page, length and mask buffers used to score this batch."""
         self.profile = profile
         self.cu_q = cu_q
         self.query_rows = query_rows
         self.short_blocks = short_blocks
-        self.ranks = torch.arange(profile.block_topk, device=pages.device, dtype=torch.int32)
+        self.ranks = torch.arange(
+            profile.block_topk, device=pages.device, dtype=torch.int32
+        )
         self.weights = torch.full(
             (visible.numel(), profile.n_heads),
             profile.head_dim**-0.5,
@@ -255,7 +259,9 @@ class LightningIndexerMetadata:
         # A graph padding row may have no complete block. Score one safe key
         # on page zero and discard its result using the real visibility below.
         ratio = self.profile.compress_ratio
-        self.pages.copy_(torch.where(lengths[:, None] >= ratio, pages, _PADDING_PAGE_ID))
+        self.pages.copy_(
+            torch.where(lengths[:, None] >= ratio, pages, _PADDING_PAGE_ID)
+        )
         self.blocks.copy_((lengths // ratio).clamp_min(_INDEXER_MIN_BLOCK_COUNT))
         self.residual.copy_(lengths % ratio)
         self.valid.copy_(self.ranks < (visible // ratio)[:, None])
@@ -266,7 +272,7 @@ class LightningIndexerMetadata:
                 self.profile.head_dim,
                 self.profile.block_topk,
                 batch_size=pages.size(0),
-                **self.options
+                **self.options,
             )
             if self.meta is None:
                 self.meta = meta
@@ -286,7 +292,7 @@ class LightningIndexerMetadata:
             self.profile.block_topk,
             block_table=self.pages,
             metadata=self.meta,
-            **self.options
+            **self.options,
         )
         blocks = torch.where(self.valid, blocks.squeeze(1), _INVALID_BLOCK_ID)
         if self.query_rows is not None:
@@ -360,7 +366,9 @@ def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
     selection = NPUQSAIndexerMetadata(indexer_metadata.is_cuda_graph, mode, spec_info)
     attention_plan = NPUQSAAttentionMetadata(page_size, visible)
     if use_per_query_page_table:
-        cu_q = torch.arange(visible.numel() + 1, device=visible.device, dtype=torch.int64)
+        cu_q = torch.arange(
+            visible.numel() + 1, device=visible.device, dtype=torch.int64
+        )
         attention_plan.per_query_gbsa_metadata = GBSAMetadata(
             pages,
             cu_q,
@@ -386,8 +394,12 @@ def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
     else:
         sizes = batch.extend_seq_lens_cpu
         ends = list(accumulate(sizes, initial=0))
-        selection.prepare_prefill(indexer_metadata, sizes, ends, pages, visible, profile)
-        attention_plan.prepare_prefill(indexer_metadata, sizes, ends, pages, heads, profile)
+        selection.prepare_prefill(
+            indexer_metadata, sizes, ends, pages, visible, profile
+        )
+        attention_plan.prepare_prefill(
+            indexer_metadata, sizes, ends, pages, heads, profile
+        )
     return selection, attention_plan
 
 
@@ -423,7 +435,9 @@ class NPUQSAIndexerMetadata:
                 scoring_rows.append(range(ends[i + 1] - count, ends[i + 1]))
         total = sum(scoring_sizes)
         if total < ends[-1]:
-            ranks = torch.arange(profile.block_topk, device=pages.device, dtype=torch.int32)
+            ranks = torch.arange(
+                profile.block_topk, device=pages.device, dtype=torch.int32
+            )
             self.short_blocks = torch.where(
                 ranks < (visible // profile.compress_ratio)[:, None],
                 ranks,
@@ -461,13 +475,16 @@ class NPUQSAIndexerMetadata:
         if self.indexer is not None:
             last = slice(self.width - 1, None, self.width)
             self.indexer.refresh(
-                indexer_metadata.graph_compressed_page_table[last], lengths[last], lengths
+                indexer_metadata.graph_compressed_page_table[last],
+                lengths[last],
+                lengths,
             )
 
     @staticmethod
     def store_ring(pool, layer_id, slots, keys, positions):
         """Keep token keys and positions until their four-token block is complete."""
         from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
+
         from sglang.srt.layers.attention.qsa.metadata import build_rope_position_matrix
 
         key_cache = pool.get_qsa_key_state_buffer(layer_id).unsqueeze(1)

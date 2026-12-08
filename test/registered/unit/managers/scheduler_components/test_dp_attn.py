@@ -20,7 +20,9 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs  # noqa: E402
-from sglang.srt.layers.dp_attention import ascend_allgather_row_sizes_for_batch  # noqa: E402
+from sglang.srt.layers.dp_attention import (  # noqa: E402
+    ascend_allgather_row_sizes_for_batch,
+)
 from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
 from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402

@@ -181,7 +181,10 @@ class AscendOpsDispatcher(BaseDispatcher):
         self._pad_buffers: dict[tuple, tuple] = {}
         self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         self._mc2_mask = None
-        if self.moe_ascend_ops_config.decode == "low_latency" and self._mc2_capacity > 0:
+        if (
+            self.moe_ascend_ops_config.decode == "low_latency"
+            and self._mc2_capacity > 0
+        ):
             # All decode graph sizes take a slice of the same true/false table.
             self._mc2_mask = (
                 torch.arange(2 * self._mc2_capacity, device="npu") < self._mc2_capacity
