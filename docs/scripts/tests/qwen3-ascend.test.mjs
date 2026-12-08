@@ -66,11 +66,11 @@ test('tensor parallel sizes count logical NPU devices rather than allocated A3 c
   assert.deepEqual(config.runModes, ['python']);
 });
 
-test('235B targets v0.5.18 without promoting historical measurements to verified results', () => {
+test('235B is verified at its b44e248 baseline while keeping historical measurements separate', () => {
   const partial = select('a2', '235b-a22b', 'w8a8', 'high-throughput');
-  assert.equal(cellVerifyStatus(partial, partial.match), 'unverified');
+  assert.equal(cellVerifyStatus(partial, partial.match), 'verified');
   assert.match(partial.warn, /v0\.5\.18/);
-  assert.match(partial.warn, /not.*validated on v0\.5\.18/);
+  assert.match(partial.warn, /b44e248 baseline/);
   const partialMeasurement = findBenchmark(benchmarks, partial.match);
   assert.ok(partialMeasurement);
   assert.equal(partialMeasurement.accuracy.gsm8k_200_pct, 96);
