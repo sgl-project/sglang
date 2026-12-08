@@ -87,7 +87,7 @@ def _make_beam_failure():
 
     req_to_token_pool = Mock()
     req_to_token_pool.req_to_token = torch.arange(12).reshape(3, 4)
-    allocator = Mock()
+    allocator = Mock(storage=None)
     coordinator = BeamCoordinator(
         model_config=Mock(
             hf_config=SimpleNamespace(),

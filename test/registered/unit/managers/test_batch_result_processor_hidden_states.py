@@ -473,6 +473,7 @@ class TestRowsStillInBatch(CustomTestCase):
                 )
                 result = SimpleNamespace(
                     copy_done=None,
+                    mm_embedding_errors=None,
                     auxiliary_host_output=None,
                     routed_experts_output=None,
                     indexer_topk_output=None,
