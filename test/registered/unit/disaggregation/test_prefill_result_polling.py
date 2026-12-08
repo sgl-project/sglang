@@ -1024,6 +1024,7 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 reqs=[req],
                 add_inflight_step=Mock(),
                 hicache_consumer_index=consumer_index,
+                mm_embedding_validation_indices=lambda: [],
                 pp_linker_load=False,
                 extend_num_tokens=32,
                 forward_mode=SimpleNamespace(

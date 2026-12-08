@@ -270,7 +270,7 @@ def test_short_mm_embedding_failure_cannot_enter_unfinished_radix_or_hicache():
 
 
 def test_failed_validation_while_parked_restores_pool_without_kv_send():
-    req = Mock()
+    req = Mock(owner_list=None)
     req.mm_embedding_validation_count = 1
     req.mm_embedding_abort_pending = False
     req.inflight_steps = 0
@@ -278,7 +278,6 @@ def test_failed_validation_while_parked_restores_pool_without_kv_send():
     req.to_finish = None
     req.time_stats = Mock()
 
-    req.owner_list = None
     req.finished_reason = None
     pool = SimpleNamespace(available=9, baseline=10)
     scheduler = _PrefillScheduler(

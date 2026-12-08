@@ -79,6 +79,7 @@ class TestPrefillEmbeddingResults(CustomTestCase):
         reqs = [
             FakeReq(
                 encoding_format=encoding_format,
+                mm_embedding_abort_pending=False,
                 discard_output_reason=discard_reason,
                 is_retracted=False,
                 embedding=None,
@@ -109,6 +110,7 @@ class TestPrefillEmbeddingResults(CustomTestCase):
         )
         result = SimpleNamespace(
             copy_done=None,
+            mm_embedding_errors=None,
             embeddings=torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
             pooled_hidden_states=torch.tensor([[7.0], [8.0], [9.0]]),
             can_run_cuda_graph=False,

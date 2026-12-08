@@ -225,10 +225,9 @@ class TestStashGatePreservesPrefix(CustomTestCase):
 
 class TestMMEmbeddingValidationGate(CustomTestCase):
     def _make_chunked_req(self):
-        req = Mock()
+        req = Mock(owner_list=None, pp_linker_verdict_pending=False)
         req.rid = "chunk-owner"
         req.mm_embedding_validation_count = 1
-        req.owner_list = None
         req.prefix_len = 0
         req.extend_end = 8
 

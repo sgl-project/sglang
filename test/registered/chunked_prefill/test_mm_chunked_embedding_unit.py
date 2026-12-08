@@ -20,7 +20,7 @@ import torch
 
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.mm_utils import embed_mm_inputs
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.utils import synchronize_mm_embedding_errors
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -694,7 +694,7 @@ def test_malformed_fresh_output_isolated_before_cache(bad_output, combined):
         input_ids[i * TOTAL_LEN + start : i * TOTAL_LEN + end + 1] = item.pad_value
     text_embedding = torch.nn.Embedding(4096, HIDDEN)
     result, info = embed_mm_inputs(
-        [SimpleNamespace(mm_items=[item]) for item in items],
+        [MultimodalInputs(mm_items=[item]) for item in items],
         [0, 0],
         [TOTAL_LEN, TOTAL_LEN],
         input_ids,

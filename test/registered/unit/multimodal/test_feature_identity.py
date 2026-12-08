@@ -1140,18 +1140,21 @@ class TestFeatureIdentity(CustomTestCase):
 
         with patch.object(mm_schedule, "embedding_cache", MultiModalStaticCache(4096)):
             for item in (a, b, a, b):
-                output = mm_schedule._get_chunked_embedding_by_item(
-                    encode, [item], 0, 1, torch.device("cpu")
-                )[0]
+                chunks, error = mm_schedule._get_chunked_embedding_by_item(
+                    encode, [item], 0, 1, torch.device("cpu"), embedding_dim=1
+                )
+                self.assertIsNone(error)
+                (output,) = chunks
                 self.assertTrue(torch.equal(output, item.feature.reshape(1, 1)))
         with patch.object(mm_schedule, "embedding_cache", MultiModalStaticCache(4096)):
             reqs = [
                 mm_schedule.PerImageRequestInfo(i, [item], [(0, 0)], 0, 1)
                 for i, item in enumerate((a, b, a))
             ]
-            result = mm_schedule._batch_encode_per_image_misses(
-                encode, reqs, torch.device("cpu")
+            result, errors = mm_schedule._batch_encode_per_image_misses(
+                encode, reqs, torch.device("cpu"), embedding_dim=1
             )
+            self.assertFalse(errors)
             self.assertTrue(
                 torch.equal(result[(b.cache_key, 1)], b.feature.reshape(1, 1))
             )

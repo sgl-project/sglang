@@ -93,6 +93,8 @@ def _make_cache_with_pools(page_size=1):
 class MockReq:
     """Minimal mock Req with fields needed by checkpoint / release_kv_cache."""
 
+    mm_embedding_validation_count = 0
+
     def __init__(
         self, fill_ids, req_pool_idx=0, cache_protected_len=0, last_node=None, lock=None
     ):
