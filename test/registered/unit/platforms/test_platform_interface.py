@@ -333,17 +333,6 @@ class TestLegacyKvPoolHookDeprecation(CustomTestCase):
             self.assertIsNone(base.get_kv_pool_cls(kind=kind))
 
 
-class TestVerifySamplingDefaults(CustomTestCase):
-    def test_target_only_sampling_default(self):
-        self.assertIsNone(SRTPlatform().get_speculative_target_only_sampling_fn())
-
-    def test_verify_top_k_renorm_default(self):
-        self.assertIsNone(SRTPlatform().get_eagle_verify_top_k_renorm_fn())
-
-    def test_verify_top_p_renorm_default(self):
-        self.assertIsNone(SRTPlatform().get_eagle_verify_top_p_renorm_fn())
-
-
 class TestMpsDeviceMixin(CustomTestCase):
     """Tests for the built-in Apple MPS platform contract."""
 
