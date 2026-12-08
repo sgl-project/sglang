@@ -11,10 +11,6 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
     AllGatherActivationWrapper,
     NPUSwigluWithLimit,
 )
-from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod  # noqa: F401
-from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
-    NPUUnquantMoEMethod,
-)
 from sglang.srt.layers.moe.moe_runner.ascend import AscendRunnerCore
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -94,6 +90,11 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
         self.assertTrue(torch.allclose(out, _ref_clipped_swiglu(raw, limit=7.0)))
 
     def test_ascend_runner_selects_clipped_swiglu_for_unquant_moe(self):
+        import sglang.srt.layers.quantization.unquant  # noqa: F401
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUUnquantMoEMethod,
+        )
+
         unquant_kernel = object.__new__(NPUUnquantMoEMethod)
         layer = SimpleNamespace(w2_kernel=unquant_kernel, w13_kernel=unquant_kernel)
 
