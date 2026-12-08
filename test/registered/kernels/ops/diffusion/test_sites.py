@@ -36,7 +36,7 @@ from sglang.kernels.ops.diffusion import (
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 register_cuda_ci(est_time=38, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 requires_cuda = pytest.mark.skipif(
@@ -257,6 +257,28 @@ class _GeluSite(nn.Module):
                 x, self.proj.weight, self.proj.bias
             )
         return F.gelu(self.proj(x), approximate="tanh")
+
+
+@pytest.mark.parametrize(
+    "gcn_arch, epilogue_is_slow",
+    [("gfx1250:sramecc+", True), ("gfx950:sramecc+:xnack-", False), ("gfx942", False)],
+)
+def test_linear_gelu_arch_gate_covers_hip_gfx12(gcn_arch, epilogue_is_slow):
+    """gfx12xx must stay off the epilogue; the other HIP arches must stay on it.
+
+    ``is_sm_at_least`` is NVIDIA-only -- it answers False on every HIP device --
+    so an arch gate written through it alone silently puts gfx1250 back on the
+    slow hipBLASLt GELU epilogue.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.kernels.arch._hip import HipArch
+
+    arch = HipArch()
+    arch.__dict__["props"] = SimpleNamespace(gcnArchName=gcn_arch)
+    with patch.object(linear_gelu, "current_arch", lambda: arch):
+        assert linear_gelu._vendor_gelu_epilogue_is_slow() is epilogue_is_slow
 
 
 @requires_cuda
