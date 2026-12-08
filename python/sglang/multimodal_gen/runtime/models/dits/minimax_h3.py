@@ -49,7 +49,10 @@ from sglang.kernels.ops.diffusion import (
     tensors_equal,
 )
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
-from sglang.kernels.ops.layernorm.norm import fused_inplace_qknorm
+from sglang.kernels.ops.layernorm.norm import (
+    can_use_fused_inplace_qknorm,
+    fused_inplace_qknorm,
+)
 from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
     can_use_mxfp8_swizzled,
 )
@@ -109,6 +112,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+    quant_sub_configs,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
@@ -597,7 +603,7 @@ def _apply_qk_norm(
         and q.stride(-2) == k.stride(-2) == head_dim
         and q_norm.eps == k_norm.eps
         and not torch.compiler.is_compiling()
-        and current_platform.is_cuda()
+        and can_use_fused_inplace_qknorm(head_dim, q.dtype)
     ):
         fused_inplace_qknorm(
             q,
@@ -1451,15 +1457,14 @@ class MiniMaxH3Attention(nn.Module):
         # Not apply_qk_norm_rope: Q/K are [tokens, heads, head_dim] and the norms
         # are torch nn.RMSNorm, so the fused kernel is called directly.
         self._use_fused_qknorm_rope = (
-            current_platform.is_cuda()
-            and can_use_fused_inplace_qknorm_rope(
-                arch.attention_head_dim,
-                rope_dim,
-                True,
-                _BF16_DTYPE,
-                cache_dtype=_BF16_DTYPE,
-                round_norm_before_rope=True,
-            )
+            current_platform.is_cuda() or current_platform.is_rocm()
+        ) and can_use_fused_inplace_qknorm_rope(
+            arch.attention_head_dim,
+            rope_dim,
+            True,
+            _BF16_DTYPE,
+            cache_dtype=_BF16_DTYPE,
+            round_norm_before_rope=True,
         )
         self.out_proj = RowParallelLinear(
             self.inner_dim,
@@ -2333,7 +2338,8 @@ class MiniMaxH3DiTBlock(nn.Module):
         """Whether the attention's gated residual (in place) and the fused
         norm2 modulation run as one kernel."""
         return (
-            not self.preserve_input_for_cache_dit
+            not current_platform.is_npu()
+            and not self.preserve_input_for_cache_dit
             and not _accepts_mxfp8_input(self.mlp.fc1)
             and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
             and self.norm2.weight is not None
@@ -2905,8 +2911,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             and quant_config is not None
             and not (
                 adaln_cache_path is None
-                and quant_config.get_name() in ("fp8", "mxfp8")
-                and not getattr(quant_config, "is_checkpoint_fp8_serialized", True)
+                and all(
+                    config.get_name() in ("fp8", "mxfp8")
+                    and not getattr(config, "is_checkpoint_fp8_serialized", True)
+                    for config in quant_sub_configs(quant_config)
+                )
             )
         ):
             raise ValueError(

@@ -381,6 +381,13 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
         )
         self.assertEqual(lane["with"]["caller_inputs"], "${{ toJson(inputs) }}")
         self.assertEqual(lane["with"]["nvidia_gb300"], "true")
+        # The upstream shared stage also supports filtered VLM lanes. The
+        # NVIDIA pilot must keep the native suite fallback and every file.
+        for field in ("gate", "suites", "test_group"):
+            self.assertNotIn(field, lane["with"])
+            self.assertEqual(
+                self.stage["on"]["workflow_call"]["inputs"][field]["default"], ""
+            )
         # Shared health checks use this exact caller name to isolate the pilot.
         self.assertEqual(lane["name"], "NVIDIA base-c-test-4-gpu-gb300")
 
@@ -437,8 +444,14 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
         )
         self.assertNotIn("continue-on-error", test_step)
         self.assertIn(
-            "run_suite.py --hw cuda --suite ${{ inputs.self_name }}", test_step["run"]
+            'run_suite.py --hw cuda --suite "$SUITES" "${only_files[@]}"',
+            test_step["run"],
         )
+        self.assertEqual(
+            test_step["env"]["SUITES"],
+            "${{ fromJson(inputs.partitions)[inputs.self_name].suites || inputs.self_name }}",
+        )
+        self.assertEqual(test_step["env"]["TEST_GROUP"], "${{ inputs.test_group }}")
         self.assertIn("--auto-partition-id", test_step["run"])
         self.assertIn("--auto-partition-size", test_step["run"])
         self.assertIn("$CONTINUE_ON_ERROR_FLAG", test_step["run"])
