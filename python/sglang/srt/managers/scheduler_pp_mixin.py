@@ -202,7 +202,7 @@ class SchedulerPPMixin:
                     self._pp_send_capacity_digest()
                 with torch.profiler.record_function("get_next_batch_to_run"):
                     batch = None
-                    if self.pause_state.may_launch():
+                    if self._pp_may_launch():
                         plan = self.get_next_batch_to_run(
                             running_batch=self.running_batch,
                             last_batch=self.last_batch,
@@ -267,6 +267,7 @@ class SchedulerPPMixin:
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
+                self._pp_finish_vmm_control()
 
                 self.pp_outputs = next_pp_outputs
                 if cur_batch:
@@ -339,7 +340,7 @@ class SchedulerPPMixin:
                 )
                 self._process_hicache_events()
                 batch = None
-                if self.pause_state.may_launch():
+                if self._pp_may_launch():
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
@@ -454,8 +455,8 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
 
-                # Paused: open no new queue consensus; every stage skips together.
-                may_launch = self.pause_state.may_launch()
+                # Paused or VMM-blocked: open no new queue consensus; every stage skips together.
+                may_launch = self._pp_may_launch()
                 retract_rids = prealloc_rids = transferred_rids = None
                 if may_launch:
                     # reaching consensus through PP ranks
@@ -684,6 +685,30 @@ class SchedulerPPMixin:
             (idle,) = self._pp_flush_vote([success], across_stages=True)
         if self.pp_group.is_first_rank:
             self.flush_wrapper.finish_pp_probe(bool(idle))
+
+    def _pp_may_launch(self: Scheduler) -> bool:
+        """True when a PP stage may admit & launch a forward micro-batch."""
+        if not self.pause_state.may_launch():
+            return False
+        wu = getattr(self, "weight_updater", None)
+        if wu is None:
+            return True
+        if wu.is_serving_blocked() or getattr(wu, "has_pending_pp_vmm_control", False):
+            return False
+        return True
+
+    def _pp_finish_vmm_control(self: Scheduler) -> None:
+        """Execute queued PP > 1 VMM control requests (hot-swap / Sleep / Wake)
+        atomically across ALL PP x TP x EP ranks on ``world_group.cpu_group``
+        after all request/tensor sends for the current micro-batch tick have
+        been issued."""
+        wu = getattr(self, "weight_updater", None)
+        if wu is None or not getattr(wu, "has_pending_pp_vmm_control", False):
+            return
+        if not self.pp_group.is_last_rank and self.send_req_work:
+            self._pp_commit_comm_work(self.send_req_work)
+            self.send_req_work = []
+        wu.execute_pending_pp_vmm_controls()
 
     def _pp_apply_war_barrier(self: Scheduler) -> None:
         """Order later schedule-stream writes after the launched forward's reads.

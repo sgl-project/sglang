@@ -150,12 +150,17 @@ class SchedulerWeightUpdaterManager:
     _vmm_hotswap_in_progress: bool = False
     _pending_dp_vmm_reqs: Deque[Tuple[str, Any]] = field(default_factory=deque)
     _dp_vmm_ready_to_execute: bool = False
+    _pending_pp_vmm_reqs: Deque[Tuple[str, Any]] = field(default_factory=deque)
     _locally_resumed_tags: Set[str] = field(default_factory=set)
     tp_cpu_group: Any = field(init=False)
 
     @property
     def has_pending_dp_vmm_control(self) -> bool:
         return bool(getattr(self, "_pending_dp_vmm_reqs", None))
+
+    @property
+    def has_pending_pp_vmm_control(self) -> bool:
+        return bool(getattr(self, "_pending_pp_vmm_reqs", None))
 
     @property
     def dp_vmm_ready_to_execute(self) -> bool:
@@ -169,6 +174,26 @@ class SchedulerWeightUpdaterManager:
             return False
         self._dp_vmm_ready_to_execute = False
         return True
+
+    def _use_world_group_for_vmm_control(self) -> bool:
+        """Under pipeline parallelism (pp_size > 1, global control broadcast,
+        standard event_loop_pp), VMM control requests defer until after
+        _pp_send_reqs_to_next_stage and run atomically across ALL PP x TP x EP
+        ranks on ``world_group.cpu_group``."""
+        from sglang.srt.distributed.communication_op import is_control_broadcast_local
+
+        try:
+            parallel = get_parallel()
+            if (
+                getattr(parallel, "pp_size", 1) <= 1
+                or getattr(parallel, "dwdp_size", 1) > 1
+                or is_control_broadcast_local()
+            ):
+                return False
+            world_group = parallel.world_group
+            return world_group is not None and world_group.world_size > 1
+        except (ValueError, RuntimeError):
+            return False
 
     def _use_full_tp_group_for_vmm_control(self) -> bool:
         """Under DP-attention local control broadcast, VMM control requests
@@ -189,6 +214,13 @@ class SchedulerWeightUpdaterManager:
             return False
 
     def _vmm_all_gather_object(self, obj: Any) -> List[Any]:
+        if self._use_world_group_for_vmm_control():
+            world_group = get_parallel().world_group
+            per_rank = [None] * world_group.world_size
+            torch.distributed.all_gather_object(
+                per_rank, obj, group=world_group.cpu_group
+            )
+            return per_rank
         if self._use_full_tp_group_for_vmm_control():
             tp_group = get_parallel().tp_group
             per_rank = [None] * tp_group.world_size
@@ -199,11 +231,30 @@ class SchedulerWeightUpdaterManager:
         return control_request_all_gather_object(obj)
 
     def _vmm_barrier(self) -> None:
+        if self._use_world_group_for_vmm_control():
+            world_group = get_parallel().world_group
+            torch.distributed.barrier(group=world_group.cpu_group)
+            return
         if self._use_full_tp_group_for_vmm_control():
             tp_group = get_parallel().tp_group
             torch.distributed.barrier(group=tp_group.cpu_group)
             return
         control_request_barrier()
+
+    def _should_defer_pp_vmm_control(self) -> bool:
+        """True when a VMM control request under PP > 1 must defer out of
+        ``process_input_requests`` until ``_pp_finish_vmm_control`` (after
+        ``_pp_send_reqs_to_next_stage``) so all PP stages execute together on
+        ``world_group.cpu_group``."""
+        if not self._use_world_group_for_vmm_control():
+            return False
+        scheduler = self.scheduler
+        if scheduler is None:
+            return False
+        return (
+            getattr(scheduler, "disaggregation_mode", DisaggregationMode.NULL)
+            == DisaggregationMode.NULL
+        )
 
     def _should_defer_dp_vmm_control(self) -> bool:
         """True when an incoming VMM control request under DP-attention local
@@ -276,10 +327,13 @@ class SchedulerWeightUpdaterManager:
         return (kind,)
 
     def _vote_dp_vmm_identity(self, kind: str, recv_req: Any) -> Optional[str]:
-        """When running under DP-attention local control broadcast, verify all
-        ranks across ``tp_group`` are executing the EXACT same control operation
+        """When running under cross-DP or cross-PP world consensus, verify all
+        participating ranks are executing the EXACT same control operation
         before any side effect or follow-up collective."""
-        if not self._use_full_tp_group_for_vmm_control():
+        if not (
+            self._use_full_tp_group_for_vmm_control()
+            or self._use_world_group_for_vmm_control()
+        ):
             return None
         ident = self._dp_vmm_req_identity(kind, recv_req)
         gathered_idents = self._vmm_all_gather_object(ident)
@@ -287,10 +341,37 @@ class SchedulerWeightUpdaterManager:
         if len(unique_idents) != 1:
             rendered = sorted(repr(x) for x in unique_idents)
             return (
-                "[weight_cache] DP-attention ranks disagreed on VMM control "
+                "[weight_cache] ranks disagreed on VMM control "
                 f"operation: {rendered}"
             )
         return None
+
+    def execute_pending_pp_vmm_controls(self) -> None:
+        """Run all queued PP > 1 VMM control requests at the post-send
+        ``_pp_finish_vmm_control`` safe point on ``world_group.cpu_group``,
+        fencing every stage before PP0 answers TokenizerManager."""
+        pending = getattr(self, "_pending_pp_vmm_reqs", None)
+        if not pending:
+            return
+        while pending:
+            kind, recv_req = pending.popleft()
+            if kind == "hotswap":
+                output = self._update_weights_from_cache_impl(recv_req)
+            elif kind == "release":
+                output = self._release_memory_occupation_impl(recv_req)
+            elif kind == "resume":
+                output = self._resume_memory_occupation_impl(recv_req)
+            else:
+                raise RuntimeError(f"unknown pending PP VMM control kind {kind!r}")
+            # Fence EVERY PP stage before PP0 replies HTTP 200 to TokenizerManager!
+            self._vmm_barrier()
+            scheduler = self.scheduler
+            if (
+                scheduler is not None
+                and output is not None
+                and scheduler.pp_group.is_first_rank
+            ):
+                scheduler.send_control_output(output, recv_req)
 
     def execute_pending_dp_vmm_control(self) -> None:
         """Run the head queued VMM control request after all attention-DP ranks
@@ -634,16 +715,33 @@ class SchedulerWeightUpdaterManager:
 
         try:
             parallel = get_parallel()
-            if getattr(parallel, "pp_size", 1) > 1:
-                return (
-                    "[weight_cache] VMM hot-swap / Sleep-Wake does not yet "
-                    "support pipeline parallelism (--pp-size > 1)."
-                )
             if getattr(parallel, "dwdp_size", 1) > 1:
                 return (
                     "[weight_cache] VMM hot-swap / Sleep-Wake does not yet "
                     "support DWDP (--dwdp-size > 1, which skips MLP sync all-gather)."
                 )
+            if getattr(parallel, "pp_size", 1) > 1:
+                if is_control_broadcast_local():
+                    return (
+                        "[weight_cache] VMM hot-swap / Sleep-Wake does not yet "
+                        "support combining --pp-size > 1 with DP-attention "
+                        "local control broadcast."
+                    )
+                scheduler = self.scheduler
+                if scheduler is None:
+                    return (
+                        "[weight_cache] VMM hot-swap / Sleep-Wake under "
+                        "--pp-size > 1 requires scheduler coordination."
+                    )
+                if (
+                    getattr(scheduler, "disaggregation_mode", DisaggregationMode.NULL)
+                    != DisaggregationMode.NULL
+                ):
+                    return (
+                        "[weight_cache] VMM hot-swap / Sleep-Wake under "
+                        "--pp-size > 1 is not yet supported in disaggregated "
+                        "prefill/decode event loops."
+                    )
         except (ValueError, RuntimeError):
             pass
         try:
@@ -920,6 +1018,9 @@ class SchedulerWeightUpdaterManager:
                 return ReleaseMemoryOccupationReqOutput(
                     success=False, message=topo_err
                 )
+            if self.has_pending_pp_vmm_control or self._should_defer_pp_vmm_control():
+                self._pending_pp_vmm_reqs.append(("release", recv_req))
+                return None
             if self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control():
                 self._pending_dp_vmm_reqs.append(("release", recv_req))
                 return None
@@ -1313,6 +1414,9 @@ class SchedulerWeightUpdaterManager:
             return UpdateWeightsFromCacheReqOutput(
                 success=False, message=topo_err, op_id=recv_req.op_id or ""
             )
+        if self.has_pending_pp_vmm_control or self._should_defer_pp_vmm_control():
+            self._pending_pp_vmm_reqs.append(("hotswap", recv_req))
+            return None
         if self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control():
             self._pending_dp_vmm_reqs.append(("hotswap", recv_req))
             return None
@@ -1403,6 +1507,9 @@ class SchedulerWeightUpdaterManager:
                 return ResumeMemoryOccupationReqOutput(
                     success=False, message=topo_err
                 )
+            if self.has_pending_pp_vmm_control or self._should_defer_pp_vmm_control():
+                self._pending_pp_vmm_reqs.append(("resume", recv_req))
+                return None
             if self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control():
                 self._pending_dp_vmm_reqs.append(("resume", recv_req))
                 return None

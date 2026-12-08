@@ -2358,16 +2358,20 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
         with self.assertRaises(HotswapIncompatibleError):
             diff_manifest_hotswap(dm0, dm2_reordered)
 
-    def test_pp_gt_1_and_dwdp_remain_gated_while_dp_attn_local_broadcast_is_admitted(
+    def test_pp_gt_1_and_dp_attn_local_broadcast_admitted_while_unsupported_combos_gated(
         self,
     ):
-        """Verifies _vmm_topology_rejection keeps pp_size > 1 and dwdp_size > 1
-        gated, while admitting DP-attention local control broadcast when a
-        scheduler is attached for cross-DP rendezvous."""
+        """Verifies _vmm_topology_rejection admits standard pp_size > 1 and
+        DP-attention local control broadcast, while gating DWDP and combining
+        pp_size > 1 with local control broadcast or disaggregated PD."""
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+
         mgr = SchedulerWeightUpdaterManager.__new__(SchedulerWeightUpdaterManager)
         mgr.scheduler = SimpleNamespace(
-            tree_cache=SimpleNamespace(linker=None, cache_controller=None)
+            disaggregation_mode=DisaggregationMode.NULL,
+            tree_cache=SimpleNamespace(linker=None, cache_controller=None),
         )
+        # Standard PP=2 with global control broadcast -> ADMITTED!
         with (
             mock.patch(
                 "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
@@ -2378,9 +2382,39 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
                 return_value=False,
             ),
         ):
-            pp_err = mgr._vmm_topology_rejection()
-            self.assertIsNotNone(pp_err)
-            self.assertIn("pipeline parallelism", pp_err)
+            self.assertIsNone(mgr._vmm_topology_rejection())
+
+        # Combining PP=2 + DP-attention local control broadcast -> REJECTED!
+        with (
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
+                return_value=SimpleNamespace(pp_size=2, dwdp_size=1, num_dp_ranks=2),
+            ),
+            mock.patch(
+                "sglang.srt.distributed.communication_op.is_control_broadcast_local",
+                return_value=True,
+            ),
+        ):
+            combo_err = mgr._vmm_topology_rejection()
+            self.assertIsNotNone(combo_err)
+            self.assertIn("--pp-size > 1", combo_err)
+
+        # PP=2 + disaggregated PD -> REJECTED!
+        mgr.scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        with (
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
+                return_value=SimpleNamespace(pp_size=2, dwdp_size=1, num_dp_ranks=1),
+            ),
+            mock.patch(
+                "sglang.srt.distributed.communication_op.is_control_broadcast_local",
+                return_value=False,
+            ),
+        ):
+            pd_err = mgr._vmm_topology_rejection()
+            self.assertIsNotNone(pd_err)
+            self.assertIn("disaggregated", pd_err)
+        mgr.scheduler.disaggregation_mode = DisaggregationMode.NULL
 
         with (
             mock.patch(
@@ -2408,6 +2442,107 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
             ),
         ):
             self.assertIsNone(mgr._vmm_topology_rejection())
+
+    def test_pp_world_atomic_vmm_control_and_serving_blocked(self):
+        """Verifies PP > 1 defers VMM control requests until _pp_finish_vmm_control,
+        blocks micro-batch launch via _pp_may_launch when suspended or pending,
+        votes/barriers across world_group.cpu_group, and replies only from PP0."""
+        from collections import deque
+
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+        from sglang.srt.managers.io_struct import (
+            UpdateWeightsFromCacheReqInput,
+            UpdateWeightsFromCacheReqOutput,
+        )
+        from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+
+        class _FakePPSched(SchedulerPPMixin):
+            def __init__(self, is_first: bool, is_last: bool):
+                self.disaggregation_mode = DisaggregationMode.NULL
+                self.pause_state = SimpleNamespace(may_launch=lambda: True, paused=False)
+                self.pp_group = SimpleNamespace(
+                    is_first_rank=is_first, is_last_rank=is_last
+                )
+                self.send_req_work = ["WORK_0"] if not is_last else []
+                self.committed = []
+                self.sent_outputs = []
+                self.weight_updater = None
+
+            def _pp_commit_comm_work(self, work):
+                self.committed.extend(work)
+
+            def send_control_output(self, output, recv_req):
+                self.sent_outputs.append((output, recv_req))
+
+        fake_parallel = SimpleNamespace(
+            pp_size=2,
+            dwdp_size=1,
+            num_dp_ranks=1,
+            world_group=SimpleNamespace(world_size=2, cpu_group="FAKE_WORLD_CPU_GROUP"),
+        )
+        req = UpdateWeightsFromCacheReqInput(op_id="pp-swap-1")
+        fake_out = UpdateWeightsFromCacheReqOutput(
+            success=True, message="Success", op_id="pp-swap-1"
+        )
+
+        for is_first, is_last in [(True, False), (False, True)]:
+            sched = _FakePPSched(is_first=is_first, is_last=is_last)
+            mgr = SchedulerWeightUpdaterManager.__new__(SchedulerWeightUpdaterManager)
+            mgr.scheduler = sched
+            mgr._vmm_weights_suspended = False
+            mgr._vmm_weights_corrupted = False
+            mgr._vmm_hotswap_in_progress = False
+            mgr._pending_dp_vmm_reqs = deque()
+            mgr._dp_vmm_ready_to_execute = False
+            mgr._pending_pp_vmm_reqs = deque()
+            mgr._locally_resumed_tags = set()
+            sched.weight_updater = mgr
+
+            self.assertTrue(sched._pp_may_launch())
+            mgr._vmm_weights_suspended = True
+            self.assertFalse(sched._pp_may_launch())
+            mgr._vmm_weights_suspended = False
+
+            barriers = []
+            with (
+                mock.patch(
+                    "sglang.srt.distributed.communication_op.is_control_broadcast_local",
+                    return_value=False,
+                ),
+                mock.patch(
+                    "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
+                    return_value=fake_parallel,
+                ),
+                mock.patch.object(
+                    SchedulerWeightUpdaterManager,
+                    "_update_weights_from_cache_impl",
+                    return_value=fake_out,
+                ) as mock_impl,
+                mock.patch(
+                    "torch.distributed.barrier",
+                    side_effect=lambda group=None: barriers.append(group),
+                ),
+            ):
+                # In process_input_requests: deferred, no premature reply!
+                self.assertIsNone(mgr.update_weights_from_cache(req))
+                self.assertTrue(mgr.has_pending_pp_vmm_control)
+                self.assertFalse(sched._pp_may_launch())
+                self.assertEqual(mock_impl.call_count, 0)
+
+                # At _pp_finish_vmm_control: commits send_req_work, executes, barriers on world_group!
+                sched._pp_finish_vmm_control()
+                self.assertFalse(mgr.has_pending_pp_vmm_control)
+                self.assertEqual(mock_impl.call_count, 1)
+                self.assertEqual(barriers, ["FAKE_WORLD_CPU_GROUP"])
+                if not is_last:
+                    self.assertEqual(sched.committed, ["WORK_0"])
+                    self.assertEqual(sched.send_req_work, [])
+                # Only PP0 replies to TokenizerManager!
+                if is_first:
+                    self.assertEqual(len(sched.sent_outputs), 1)
+                    self.assertIs(sched.sent_outputs[0][0], fake_out)
+                else:
+                    self.assertEqual(len(sched.sent_outputs), 0)
 
     def test_dp_attn_local_control_broadcast_rendezvous_and_full_tp_vote(self):
         """Verifies DPVmmControlVote column 13 in MLPSyncBatchInfo, deferred
