@@ -1936,6 +1936,26 @@ class TestKV4Compatibility(unittest.TestCase):
             handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_sm100_native_nvfp4_rejects_prefill_cp(self):
+        """Native NVFP4 trtllm_mha prefill has no CP path, so reject it at
+        startup rather than on the first prompt that CP shards."""
+        args = self._make_nvfp4_args(
+            tp_size=2, attn_cp_size=2, enable_prefill_cp=True, cp_strategy="zigzag"
+        )
+        with self.assertRaisesRegex(ValueError, "prefill context parallelism"):
+            handle_kv4_compatibility(args)
+        # The mixed recipe prefills through FlashInfer's FP8 workspace instead.
+        args = self._make_nvfp4_args(
+            tp_size=2,
+            attn_cp_size=2,
+            enable_prefill_cp=True,
+            cp_strategy="zigzag",
+            prefill_attention_backend="flashinfer",
+            decode_attention_backend="trtllm_mha",
+        )
+        handle_kv4_compatibility(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_nvfp4_rejects_unified_memory(self):
         args = self._make_nvfp4_args(enable_unified_memory=True)
         with self.assertRaisesRegex(ValueError, "enable-unified-memory"):

@@ -1116,21 +1116,30 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                     - self._draft_swa_full_layers_num
                 )
                 draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
+                # A draft with its own checkpoint allocates its own KV geometry;
+                # an EAGLE/MTP draft without one reuses the target's.
+                draft_model_config = (
+                    kvc.spec_aux_config.draft_model_config or model_config
+                )
                 if (
                     draft_kv_cache_dtype != kv_cache_dtype
                     and model_config.attention_arch != AttentionArch.MLA
+                    and draft_model_config.attention_arch != AttentionArch.MLA
                 ):
                     # e.g. --speculative-draft-kv-cache-dtype bf16 under an FP4
                     # target: the draft pool stores plain rows of its own dtype.
                     draft_kv_size = torch._utils._element_size(draft_kv_cache_dtype)
                     self._draft_full_per_token = (
-                        model_config.get_num_kv_heads(tp_size)
-                        * (model_config.head_dim + model_config.v_head_dim)
+                        draft_model_config.get_num_kv_heads(tp_size)
+                        * (draft_model_config.head_dim + draft_model_config.v_head_dim)
                         * draft_kv_size
                     )
                     self._draft_swa_per_token = (
-                        model_config.get_swa_num_kv_heads(tp_size)
-                        * (model_config.swa_head_dim + model_config.swa_v_head_dim)
+                        draft_model_config.get_swa_num_kv_heads(tp_size)
+                        * (
+                            draft_model_config.swa_head_dim
+                            + draft_model_config.swa_v_head_dim
+                        )
                         * draft_kv_size
                     )
 

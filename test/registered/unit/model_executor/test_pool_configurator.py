@@ -192,6 +192,7 @@ def _make_model_runner(
         eagle_draft_num_layers=None,
         eagle_draft_swa_num_layers=None,
         dflash_draft_num_layers=None,
+        draft_model_config=None,
     )
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
@@ -599,12 +600,14 @@ class TestHybridSWAConfigurator(CustomTestCase):
         has_native_fp4_access=True,
         per_layer_q_heads=None,
         draft_kv_cache_dtype=None,
+        draft_model_config=None,
         **layout,
     ):
         """Size an FP4 hybrid SWA pool (2 full + 3 sliding-window layers) for a
         100 MB budget, with a fake FP4 method that costs 3 bytes per element
         plus a 1000-byte-per-head workspace. ``draft_kv_cache_dtype`` adds a
-        one-full-layer EAGLE draft that resolves that KV dtype."""
+        one-full-layer EAGLE draft that resolves that KV dtype, with
+        ``draft_model_config`` as its own checkpoint config if given."""
         layout = {"num_kv_heads": 4, "head_dim": 64, **layout}
         mr = _make_model_runner(
             self,
@@ -624,6 +627,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
             mr.spec_algorithm.is_eagle.return_value = True
             mr.spec_algorithm.is_none.return_value = False
             mr.spec_aux_config.eagle_draft_num_layers = 1
+            mr.spec_aux_config.draft_model_config = draft_model_config
 
         method = MagicMock()
         method.compute_cell_size.side_effect = self._fp4_cell_size
@@ -708,6 +712,30 @@ class TestHybridSWAConfigurator(CustomTestCase):
         config = self._nvfp4_swa_pool_sizes(draft_kv_cache_dtype=torch.bfloat16)
 
         draft_full_per_token = 4 * (64 + 64) * 2
+        used = config.full_max_total_num_tokens * (
+            self._fp4_cell_size(4, 64, 2, 1) + draft_full_per_token
+        ) + config.swa_max_total_num_tokens * self._fp4_cell_size(4, 64, 3, 1)
+        self.assertLessEqual(used, 100_000_000)
+        self.assertGreater(used, 100_000_000 * 0.99)
+
+    def test_nvfp4_prices_draft_at_its_own_geometry(self):
+        """An EAGLE draft with its own checkpoint (8 KV heads of 128) under a
+        4-head FP4 target allocates its own rows, so the sizer charges those:
+        8 * (128 + 128) bytes at FP8, not the target's 4 * (64 + 64)."""
+        draft = SimpleNamespace(
+            attention_arch=AttentionArch.MHA,
+            head_dim=128,
+            v_head_dim=128,
+            swa_head_dim=128,
+            swa_v_head_dim=128,
+            get_num_kv_heads=lambda tp_size: 8,
+            get_swa_num_kv_heads=lambda tp_size: 8,
+        )
+        config = self._nvfp4_swa_pool_sizes(
+            draft_kv_cache_dtype=torch.float8_e4m3fn, draft_model_config=draft
+        )
+
+        draft_full_per_token = 8 * (128 + 128) * 1
         used = config.full_max_total_num_tokens * (
             self._fp4_cell_size(4, 64, 2, 1) + draft_full_per_token
         ) + config.swa_max_total_num_tokens * self._fp4_cell_size(4, 64, 3, 1)
