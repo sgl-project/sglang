@@ -12,6 +12,7 @@ import argparse
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 import torch.distributed as dist
 
@@ -101,7 +102,7 @@ def main():
                 with patch.dict(
                     os.environ, {"SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST": "0"}
                 ):
-                    impl.schedule = replace(
+                    impl.schedule = msgspec.structs.replace(
                         schedule, dense_compute_mode="cake"
                     )
                     reference = adapter.prepared_subblock_sage_attention_forward(
