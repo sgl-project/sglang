@@ -78,6 +78,14 @@ class TestBoundedLPMV2(CustomTestCase):
         self.assertFalse(self.p._bounded_next_selected)
         self.assertEqual(self.match.call_count, 1)
 
+    def test_fallback_stops_reading_when_the_window_is_full(self):
+        q = self.ordered(make_requests(200))
+        waiting = iter(q)
+        candidates = self.p.admission_candidates(waiting)
+        self.p.mark_admission_skipped(next(candidates))
+        self.assertEqual(list(candidates), q[1:128])
+        self.assertIs(next(waiting), q[128])
+
     def test_ready_member_precedes_next_batch_and_resets_skip_state(self):
         q = self.ordered(make_requests(130))
         candidates = self.p.admission_candidates(q)
