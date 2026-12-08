@@ -100,7 +100,7 @@ class MambaAttnBackendBase(AttentionBackend):
     # Whether full prefill CUDA graphs can capture the extend: it reads only
     # forward_metadata's mamba_cache_indices, query_start_loc and track fields, and
     # its launch grids depend only on the token count.
-    supports_full_cuda_graph_prefill: bool = False
+    supports_full_prefill_cuda_graph: bool = False
     # Forward metadata for full prefill CUDA graphs, created on the first capture
     # and refilled in place before every replay.
     full_cg_prefill_metadata: Optional[ForwardMetadata] = None
@@ -479,7 +479,7 @@ class MambaAttnBackendBase(AttentionBackend):
         the request axis to its fixed slot count with zero-length sentinel requests;
         the captured kernels read these buffers, refilled in place each replay."""
         if self.full_cg_prefill_metadata is None:
-            if not self.supports_full_cuda_graph_prefill:
+            if not self.supports_full_prefill_cuda_graph:
                 raise ValueError(
                     f"{type(self).__name__} cannot run its extend inside full "
                     "prefill CUDA graphs; use --cuda-graph-backend-prefill breakable"
