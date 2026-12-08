@@ -24,7 +24,7 @@ export const config = {
       learnMore: "#4-runtime-features",
       options: [
         { id: "resident", label: "Resident", flags: (s) => s.hw === "xeon" ? [] : ["--performance-mode speed"], recommended: true },
-        { id: "offload", label: "Layerwise offload", flags: ["--performance-mode memory", "--dit-layerwise-offload true"], disabled: (s) => s.hw === "xeon", disableReason: "Layerwise GPU offload does not apply on Intel Xeon CPUs.", soft: true, softReason: "This exact HTTP recipe is unverified." },
+        { id: "offload", label: "Layerwise offload", flags: ["--performance-mode memory", "--dit-layerwise-offload true"], disabled: (s) => s.hw === "xeon", disableReason: "Layerwise GPU offload does not apply on CPUs.", soft: true, softReason: "This exact HTTP recipe is unverified." },
       ],
     },
     {
@@ -32,7 +32,7 @@ export const config = {
       description: "Compile for repeated requests. Eager avoids compilation at startup and for new shapes.",
       learnMore: "#5-measured-tuning",
       options: [
-        { id: "compile", label: "Compiled", flags: ["--enable-torch-compile true"], disabled: (s) => s.hw === "xeon", disableReason: "Select Eager execution on Intel Xeon CPUs.", recommended: true },
+        { id: "compile", label: "Compiled", flags: ["--enable-torch-compile true"], disabled: (s) => s.hw === "xeon", disableReason: "", recommended: true },
         { id: "eager", label: "Eager", flags: [] },
       ],
     },
