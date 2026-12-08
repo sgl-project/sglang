@@ -150,7 +150,7 @@ python3 -m sglang.launch_server \
 > * The file can be in **TOML format** (other formats, JSON / YAML, are also supported).
 > * This is the preferred way to configure NIXL storage backends.
 
-The structure of the config file is described in further details in [Configuration File Spec](#Configuration-File-Specification).
+The structure of the config file is described in further details in [Configuration File Spec](#configuration-file-specification).
 
 
 #### 3. Using Command-line JSON String
