@@ -1014,7 +1014,8 @@ class Req(ReqDllmMixin):
             )
 
     def _extend_session_image_inputs(self, image_inputs):
-        """Append media while preserving the saved session and its position history."""
+        """Append media while preserving the saved session; the position table and
+        per-token modalities continue the context's instead of restarting."""
         self._session_mm_items.extend(image_inputs.mm_items)
         # Padding can change token values without changing their count.
         self.full_untruncated_fill_ids = array("q")
@@ -1045,6 +1046,14 @@ class Req(ReqDllmMixin):
             positions = torch.cat(
                 [prefix, text_positions, positions + next_position + text_len], dim=1
             )
+        modalities = image_inputs.token_modalities
+        if modalities is not None:
+            prefix_len = len(self.origin_input_ids) - len(modalities)
+            kept = []
+            if self.multimodal_inputs is not None:
+                kept = list(self.multimodal_inputs.token_modalities or [])[:prefix_len]
+            # The context's text, including a reply it carries, is modality 0.
+            modalities = kept + [0] * (prefix_len - len(kept)) + list(modalities)
 
         if self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
@@ -1052,7 +1061,12 @@ class Req(ReqDllmMixin):
             # Use the full table above, or let the scheduler compute missing positions.
             self.multimodal_inputs.mrope_positions = None
             self.multimodal_inputs.mrope_position_delta = None
+            if modalities is not None:
+                # Rebuilt above; merging in place would extend the parent's list.
+                self.multimodal_inputs.token_modalities = None
             self.multimodal_inputs.merge(image_inputs)
+        if modalities is not None:
+            self.multimodal_inputs.token_modalities = modalities
 
         self.multimodal_inputs.mrope_position_delta_repeated_cache = None
         self.multimodal_inputs.mrope_position_delta_device_cache = None

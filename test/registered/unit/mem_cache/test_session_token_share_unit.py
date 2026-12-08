@@ -157,6 +157,46 @@ class TestSessionTokenShare(CustomTestCase):
         self.assertFalse(third.media_prefix_identity.boundaries)
         self.assertEqual(len(third.multimodal_inputs.mm_items), 1)
 
+    def test_token_modalities_cover_the_session_context(self):
+        """Regression: a turn's image kept per-token modalities for its own
+        tokens only, so they were read at the context's positions and ran out
+        before the turn's end; the merge also extended the saved turn's list."""
+        image = Modality.IMAGE.value
+
+        def image_inputs(offset, modalities):
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE, offsets=[(offset, offset + 1)]
+            )
+            item.set_identity(bytes([offset]) * 32)
+            return MultimodalInputs(mm_items=[item], token_modalities=modalities)
+
+        for label, first_mm, history in (
+            (
+                "session with an image",
+                image_inputs(1, [0, image, image, 0]),
+                [0, image, image, 0],
+            ),
+            ("text-only session", None, [0] * 4),
+        ):
+            with self.subTest(label):
+                self.setUp()
+                first = self._create("first", [1, 2, 2, 3])
+                if first_mm is not None:
+                    first.extend_image_inputs(first_mm)
+                self._decode_and_finish(first, [4, 5])
+
+                # The context is 4 prompt and 2 reply tokens; the image follows.
+                second = self._create("second", [6, 7, 7])
+                second.extend_image_inputs(image_inputs(7, [0, image, image]))
+                self.assertEqual(
+                    second.multimodal_inputs.token_modalities,
+                    history + [0, 0] + [0, image, image],
+                )
+                self.session.abort_req()
+                third = self._create("third", [8])
+                if first_mm is not None:
+                    self.assertEqual(third.multimodal_inputs.token_modalities, history)
+
     def test_normal_multi_turn_share_and_carry(self):
         in1, out1 = list(range(100, 110)), [1, 2, 3]
         r1 = self._create("r1", in1)
