@@ -510,6 +510,10 @@ class MiniMaxM3MoE(nn.Module):
             hidden_size=config.hidden_size,
             weight_dtype=self.gate.weight.dtype,
         )
+        m3_router_cap = envs.SGLANG_MINIMAX_M3_TINY_ROUTER_MAX_TOKENS.get()
+        if m3_router_cap > 0 and self.tiny_router_gemm_max_tokens > 0:
+            # Above the generic cap cuBLAS splits K into a GEMM plus a reduce launch.
+            self.tiny_router_gemm_max_tokens = m3_router_cap
 
         self.layer_id = layer_id
         self.trtllm_decode_with_mega_moe = (
