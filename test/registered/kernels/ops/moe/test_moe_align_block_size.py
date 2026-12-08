@@ -449,7 +449,9 @@ def test_moe_align_inactive_prefix_count_graph(rows, num_experts, dtype):
     [
         (160, 192, 16, 192),
         (160, 192, 48, 256),  # More threads for padding the same inputs.
-        (255, 16, 8, None),  # The pair count equals the bucket count.
+        (128, 16, 16, None),  # Tiny pairwise sort with a short padding fill.
+        (128, 16, 32, 160),  # Same routes, longer fill favors the fused kernel.
+        (255, 16, 32, None),  # The pair count equals the bucket count.
         (256, 17, 8, 288),
         (1023, 1024, 128, 1024),
         (1024, 33, 8, None),  # Too many buckets.

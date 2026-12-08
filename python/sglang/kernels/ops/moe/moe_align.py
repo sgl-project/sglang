@@ -32,9 +32,15 @@ def select_single_cta_threads(
     required = max(num_assignments, num_buckets)
     if num_buckets < 1 or required > max_threads:
         return None
-    # The pairwise sort compares every pair of assignments and skips the bucket scan.
-    if pairwise_available and 0 < num_assignments * num_assignments <= num_buckets:
-        return None
+    if pairwise_available and num_assignments > 0:
+        # A tiny pairwise sort also beats scanning the buckets when its fill is short.
+        half_warp = warp // 2
+        short_sort = (
+            num_assignments <= half_warp
+            and sorted_ids_to_pad <= num_assignments * half_warp
+        )
+        if short_sort or num_assignments * num_assignments <= num_buckets:
+            return None
     # Recruit extra warps when each lane would otherwise fill more than a warp of IDs.
     fill_threads = (sorted_ids_to_pad + warp - 1) // warp
     warps = (max(required, fill_threads) + warp - 1) // warp
