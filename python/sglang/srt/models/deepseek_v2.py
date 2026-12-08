@@ -1077,6 +1077,11 @@ class DeepseekV2MoE(nn.Module):
             )
         ]
 
+    def mega_moe_buffer(self):
+        from sglang.srt.layers.moe.mega_moe import _mega_moe_buffer
+
+        return _mega_moe_buffer(self)
+
     def _can_dual_stream_graph(self, hidden_states: torch.Tensor) -> bool:
         return (
             _enable_pcg_dsv2_dual_stream
@@ -2192,6 +2197,9 @@ class DeepseekV2AttentionMLA(
     DeepseekMLAFusedRopeRocmForwardMixin,
     DeepseekMLACpuForwardMixin,
 ):
+    # ModelRunner gathers full-head Q weights for --dcp-replicate-q-proj.
+    supports_dcp_replicated_q_proj = True
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -3360,11 +3368,10 @@ class DeepseekV2Model(nn.Module):
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
 
-    def _dsa_forward_uses_topk(self) -> bool:
+    def _dsa_forward_uses_topk(self, forward_batch: ForwardBatch) -> bool:
         if not self.use_dsa:
             return False
-        backend = get_attn_backend()
-        backend = getattr(backend, "primary", backend)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         return not getattr(backend, "use_mha", False)
 
     def forward(
@@ -3376,7 +3383,7 @@ class DeepseekV2Model(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
         total_num_layers = self.end_layer - self.start_layer
-        dsa_forward_uses_topk = self._dsa_forward_uses_topk()
+        dsa_forward_uses_topk = self._dsa_forward_uses_topk(forward_batch)
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)

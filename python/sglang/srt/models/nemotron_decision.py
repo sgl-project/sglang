@@ -10,8 +10,8 @@ from sglang.srt.configs.nemotron_decision import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.ministral3 import Ministral3ForCausalLM, Ministral3Model
-from sglang.srt.models.utils import WeightsMapper
 
 
 def _expand_ranges(ranges, size, *, dtype, device):
