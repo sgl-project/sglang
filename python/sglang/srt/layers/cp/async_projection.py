@@ -7,19 +7,76 @@ reserves its symmetric workspace before capture, using the same feature switch.
 """
 
 import logging
+import os
+import socket
 
 import torch
 
 from sglang.srt.environ import envs
 
 _GRAPH_WORKSPACE_CAPACITY: dict[tuple[int, str], int] = {}
+_GROUP_CAPABILITY: dict[tuple[int, str], bool] = {}
+_MIN_LOCAL_TOKENS = 4096
 _CAPTURE_LOGGED = False
 logger = logging.getLogger(__name__)
 
 
-def prepare_kda_cp_async_graph(max_local_tokens: int, hidden_size: int, device):
+def _compatible_group(reports):
+    """Require the same CUDA ordinal namespace and peer access on every rank."""
+    devices = [r[2] for r in reports]
+    return (
+        all(r[4] for r in reports)
+        and len({r[0] for r in reports}) == 1
+        and len({r[1] for r in reports}) == 1
+        and len(set(devices)) == len(devices)
+        and all(set(devices).issubset(r[3]) for r in reports)
+    )
+
+
+def _group_supported(device, projection_eligible=True):
+    """Make one group-wide decision before any symmetric-memory rendezvous.
+
+    Keep this separate from the feature flag: unsupported groups still own
+    their input gather in the KDA forward, using the ordinary gather fallback.
+    """
+    from sglang.srt.runtime_context import get_parallel
+
+    group = get_parallel().attn_cp_group
+    key = (device, group.device_group.group_name)
+    if key in _GROUP_CAPABILITY:
+        return _GROUP_CAPABILITY[key]
+    if torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
+        return False
+    peers = {device}
+    try:
+        peers.update(
+            i
+            for i in range(torch.cuda.device_count())
+            if i != device and torch.cuda.can_device_access_peer(device, i)
+        )
+    except RuntimeError:
+        projection_eligible = False
+    report = (
+        socket.gethostname(),
+        os.environ.get("CUDA_VISIBLE_DEVICES"),
+        device,
+        peers,
+        projection_eligible and not envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get(),
+    )
+    reports = [None] * get_parallel().attn_cp_size
+    torch.distributed.all_gather_object(reports, report, group=group.cpu_group)
+    supported = _compatible_group(reports)
+    _GROUP_CAPABILITY[key] = supported
+    if not supported:
+        logger.info("KDA Async-TP: unsupported CP group; using ordinary input gather")
+    return supported
+
+
+def prepare_kda_cp_async_graph(
+    max_local_tokens: int, hidden_size: int, device, *, projection_eligible=True
+):
     """Reserve a fixed workspace outside capture; never grow a captured pool."""
-    if not kda_cp_async_tp_enabled():
+    if not kda_cp_async_tp_enabled() or max_local_tokens < _MIN_LOCAL_TOKENS:
         return
     from torch.distributed import _symmetric_memory as symm_mem
 
@@ -28,6 +85,8 @@ def prepare_kda_cp_async_graph(max_local_tokens: int, hidden_size: int, device):
     with torch.cuda.device(device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("KDA Async-TP workspace must be prepared before capture")
+        if not _group_supported(torch.cuda.current_device(), projection_eligible):
+            return
         group_name = get_parallel().attn_cp_group.device_group.group_name
         capacity = max_local_tokens * hidden_size * 2  # BF16 input shard
         symm_mem.get_symm_mem_workspace(group_name, min_size=capacity)
@@ -101,7 +160,7 @@ def try_kda_cp_async_projection(shard: torch.Tensor, weight: torch.Tensor):
         or weight.ndim != 2
         or weight.dtype != torch.bfloat16
         or weight.shape[1] != shard.shape[1]
-        or shard.shape[0] < 4096
+        or shard.shape[0] < _MIN_LOCAL_TOKENS
         or not shard.is_contiguous()
         or not weight.is_contiguous()
     ):
@@ -112,6 +171,8 @@ def try_kda_cp_async_projection(shard: torch.Tensor, weight: torch.Tensor):
     from sglang.srt.runtime_context import get_parallel
 
     group = get_parallel().attn_cp_group.device_group
+    if not _group_supported(shard.device.index):
+        return None
     if (
         torch.compiler.is_compiling()
         or torch.cuda.is_current_stream_capturing()

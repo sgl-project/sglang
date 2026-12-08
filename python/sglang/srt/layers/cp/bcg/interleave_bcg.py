@@ -11,7 +11,6 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
-from sglang.srt.layers.cp.async_projection import prepare_kda_cp_async_graph
 from sglang.srt.layers.cp.bcg.bcg import PrefillCPBCGInput
 from sglang.srt.layers.cp.interleave import run_indexer_with_kv_gather
 from sglang.srt.layers.cp.utils import cp_interleave_input_ids
@@ -74,11 +73,9 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
             (), dtype=torch.int32, device=runner.device
         )
         cp_size = get_parallel().attn_cp_size
-        prepare_kda_cp_async_graph(
-            (capacity + cp_size - 1) // cp_size,
-            runner.model_runner.model_config.hidden_size,
-            runner.device,
-        )
+        prepare = getattr(runner.model_runner.model, "prepare_kda_cp_async_graph", None)
+        if prepare is not None:
+            prepare((capacity + cp_size - 1) // cp_size, runner.device)
         return result
 
     def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):

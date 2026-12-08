@@ -30,6 +30,7 @@ from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.cp.async_projection import (
     kda_cp_async_tp_enabled,
+    prepare_kda_cp_async_graph,
     try_kda_cp_async_projection,
 )
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -605,6 +606,22 @@ class Glm5NextLinearAttention(nn.Module):
         self._kda_fused_decode_max_tokens = 0
         self._direct_weight_update_error = None
 
+    def kda_cp_async_projection_weight(self):
+        if not self.do_fuse_qkvbfg:
+            return None
+        projection = self.fused_qkvbfg_a_proj
+        weight = projection.weight
+        if (
+            projection.bias is not None
+            or not weight.is_cuda
+            or weight.dtype != torch.bfloat16
+            or weight.ndim != 2
+            or weight.shape[1] != self.hidden_size
+            or not weight.is_contiguous()
+        ):
+            return None
+        return weight
+
     def _prepare_fused_decode(self) -> None:
         """Static inputs of the fused KDA decode kernel, stashed on the attention
         layer for the KDA backend: per-segment transposed fp32 conv weights, dense
@@ -722,10 +739,9 @@ class Glm5NextLinearAttention(nn.Module):
         projected_states = None
         if kda_cp_async_tp_enabled() and is_interleave_extend(forward_batch):
             gathered_rows *= get_parallel().attn_cp_size
-            if self.do_fuse_qkvbfg:
-                projected_states = try_kda_cp_async_projection(
-                    hidden_states, self.fused_qkvbfg_a_proj.weight
-                )
+            weight = self.kda_cp_async_projection_weight()
+            if weight is not None:
+                projected_states = try_kda_cp_async_projection(hidden_states, weight)
             if projected_states is None:
                 hidden_states = attn_cp_interleave_gather(hidden_states)
         if projected_states is None:
@@ -1434,6 +1450,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
             )
         self.is_mrope_enabled = not self.encoder_only and "mrope_section" in (
             self.config.rope_scaling or {}
+        )
+
+    def prepare_kda_cp_async_graph(self, max_local_tokens, device):
+        # Only this model consumes the workspace. Shared CP BCG initialization
+        # must not reserve symmetric memory for Kimi or other architectures.
+        eligible = self.model is not None and any(
+            isinstance(module, Glm5NextLinearAttention)
+            and module.kda_cp_async_projection_weight() is not None
+            for module in self.model.modules()
+        )
+        prepare_kda_cp_async_graph(
+            max_local_tokens,
+            self.config.hidden_size,
+            device,
+            projection_eligible=eligible,
         )
 
     def get_input_embeddings(self) -> nn.Embedding:
