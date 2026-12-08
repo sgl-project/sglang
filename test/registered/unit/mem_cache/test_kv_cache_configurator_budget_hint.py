@@ -149,6 +149,24 @@ class TestBudgetHint(CustomTestCase):
         self.assertIsNone(SUGGESTION.search(msg))
         self.assertIn("--max-mamba-cache-size", msg)
 
+    def test_feasible_budget_above_0_999_does_not_report_impossible(self):
+        # minimum_mem_fraction_static = 1 - 0.05 / 100 = 0.9995 rounds up to
+        # 1.000 at 3 decimals, yet raising --mem-fraction-static above 0.9995
+        # still yields a positive KV budget.
+        with self.assertRaises(ValueError) as raised:
+            _profile_rest_memory(
+                0.99,
+                available=0.05,
+                pre=100.0,
+                mm_reservation=0.0,
+                draft_ring=0.0,
+                mamba_reservation=0.0,
+                slack_floor_mb=0.0,
+            )
+        msg = str(raised.exception)
+        self.assertIn("Raise --mem-fraction-static above 0.9995", msg)
+        self.assertNotIn("cannot fit this budget", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3544,11 +3544,8 @@ class KVCacheConfigurator:
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
-            suggested_mem_fraction_static = (
-                math.ceil(minimum_mem_fraction_static * 1000) / 1000
-            )
             if (
-                suggested_mem_fraction_static >= 1.0
+                minimum_mem_fraction_static >= 1.0
                 or available_gpu_memory - reserved_gb <= slack_floor_gb
             ):
                 raise ValueError(
@@ -3562,11 +3559,19 @@ class KVCacheConfigurator:
                     f"Raising --mem-fraction-static alone cannot fit this budget; "
                     f"reduce --max-mamba-cache-size or --max-running-requests."
                 )
+            suggested_mem_fraction_static = (
+                math.ceil(minimum_mem_fraction_static * 1000) / 1000
+            )
+            suggested_str = (
+                f"{suggested_mem_fraction_static:.3f}"
+                if suggested_mem_fraction_static < 1.0
+                else f"{minimum_mem_fraction_static:.4f}"
+            )
             raise ValueError(
                 f"Loaded weights leave no GPU memory for the KV cache under "
                 f"--mem-fraction-static={get_schedule().mem_fraction_static}. "
                 f"Raise --mem-fraction-static above "
-                f"{suggested_mem_fraction_static:.3f} "
+                f"{suggested_str} "
                 f"(minimum viable = 1 - (available - reserved)/pre = "
                 f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
                 f"reserved for multimodal allocations, Mamba state cache, and "
