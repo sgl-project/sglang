@@ -862,7 +862,7 @@ class TestSessionControlMrope(CustomTestCase):
         """A new image changes a streaming session's cache namespace. A turn
         publishes only under the namespace its session's prefix is in: its KV
         is that path's too, and a second path over it would own it twice. A
-        fork is keyed like its session, so it finds what the session published."""
+        fork is keyed like its session, so it finds what the session shared."""
         # Turns span several pages even at a page size of 64.
         images = self._images(size=448)
         more = "Describe it in detail. " * 30 + "<|im_end|>\n<|im_start|>assistant\n"
@@ -886,7 +886,7 @@ class TestSessionControlMrope(CustomTestCase):
                 )
                 turns.append(turn)
                 rid = turn["meta_info"]["id"]
-            # The second turn ran under the first image alone, so it published.
+            # The second turn ran under the first image alone, so it shared.
             fork = self.post(
                 "/generate",
                 text="<|im_end|>\n<|im_start|>user\n" + more,
@@ -898,7 +898,7 @@ class TestSessionControlMrope(CustomTestCase):
                 cache_salt=salt,
                 sampling_params=self.SAMPLING,
             )
-            # Without publish only the first prompt is in the tree.
+            # Without share_history only the first prompt is in the tree.
             self.assertGreater(
                 fork["meta_info"]["cached_tokens"],
                 turns[0]["meta_info"]["prompt_tokens"],

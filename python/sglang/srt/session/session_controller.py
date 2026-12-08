@@ -398,7 +398,7 @@ class Session:
         if (
             session_params.replace
             or session_params.drop_previous_output
-            or session_params.publish
+            or session_params.share_history
         ):
             # Its KV enters the prefix cache like any sessionless request's.
             return "A fork takes only a session's id, rid and offset.", 0

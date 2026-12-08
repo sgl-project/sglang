@@ -558,14 +558,14 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
     """A request with a negative `SessionParams.offset` forks a streaming session:
     it sends only its own tokens and reads the history before them from the
     session. It must answer as the same context sent in full: exactly, or with
-    `publish` within `PUBLISHED_LOGPROB_ATOL`."""
+    `share_history` within `SHARED_LOGPROB_ATOL`."""
 
     def test_fork_answers_as_the_same_context_sent_in_full(self):
-        for publish in (False, True):
-            with self.subTest(publish=publish):
-                self._check_forks(publish)
+        for share_history in (False, True):
+            with self.subTest(share_history=share_history):
+                self._check_forks(share_history)
 
-    def _check_forks(self, publish: bool) -> None:
+    def _check_forks(self, share_history: bool) -> None:
         requests.post(self.base_url + "/flush_cache")
         session_id = self._open_streaming_session()
         suffix = self.tokenizer.encode(" Now answer the question:")
@@ -582,10 +582,10 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
         turns: list = []  # (rid, context length through the turn, output length)
         forks: list = []  # (label, the context the fork stands for, its answer)
         with ThreadPoolExecutor(max_workers=1) as executor:
-            for turn in range(self.publish_turns):
+            for turn in range(self.shared_turns):
                 params = {"id": session_id, "rid": turns[-1][0] if turns else None}
-                if publish:
-                    params["publish"] = True
+                if share_history:
+                    params["share_history"] = True
                 turn_ids = self._turn_ids(turn)
                 # While this turn runs, fork the turn before it.
                 racing = None
@@ -641,16 +641,16 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
                 full_context, extra_key=f"from-scratch-{i}"
             ).json()
             self.assertEqual(in_full["meta_info"]["cached_tokens"], 0, label)
-            # With publish the fork reads published KV of decoded tokens.
-            atol = self.PUBLISHED_LOGPROB_ATOL if publish else 0.0
+            # With share_history the fork reads shared KV of decoded tokens.
+            atol = self.SHARED_LOGPROB_ATOL if share_history else 0.0
             self._assert_same_answer(label, in_full, answer, atol=atol)
 
-        if publish:
-            # The last turn's fork starts from KV the session published.
+        if share_history:
+            # The last turn's fork starts from KV the session shared.
             (last,) = [
                 answer
                 for label, _, answer in forks
-                if label == f"turn {self.publish_turns - 1} minus 1 tokens"
+                if label == f"turn {self.shared_turns - 1} minus 1 tokens"
             ]
             self.assertGreater(
                 last["meta_info"]["cached_tokens"], turns[1][1], last["meta_info"]

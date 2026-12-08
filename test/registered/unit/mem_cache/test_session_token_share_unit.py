@@ -597,7 +597,7 @@ class TestSessionFork(CustomTestCase):
             self.assertIsNone(self._fork([99], at="r1", offset=-2).to_finish)
             self.assertIsNotNone(self._fork([99], at="r1", offset=-3).to_finish)
             # What only a turn takes.
-            for param in ("replace", "drop_previous_output", "publish"):
+            for param in ("replace", "drop_previous_output", "share_history"):
                 recv = _recv("fork", [99], offset=-1)
                 setattr(recv.session_params, param, True)
                 fork = self.session.create_req(recv, tokenizer=None, vocab_size=VOCAB)
