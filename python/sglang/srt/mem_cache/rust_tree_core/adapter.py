@@ -1045,6 +1045,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 mamba_value=params.mamba_value,
                 mamba_host_value=params.mamba_host_value,
                 allow_missing_mamba=params.allow_missing_mamba,
+                refresh_existing_mamba=params.refresh_existing_mamba,
                 prev_prefix_len=params.prev_prefix_len,
                 swa_evicted_seqlen=params.get_evicted_seqlen(self.slot_id(TREE_WINDOW)),
                 swa_branching_seqlen=params.swa_branching_seqlen,

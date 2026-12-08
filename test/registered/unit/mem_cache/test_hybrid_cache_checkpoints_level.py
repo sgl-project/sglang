@@ -48,6 +48,7 @@ def _build(
     components=(ComponentType.FULL, ComponentType.MAMBA),
     page_size=4,
     enable_mamba_extra_buffer=True,
+    tree_core_backend=None,
     **kwargs,
 ):
     cfg = CacheConfig(
@@ -64,27 +65,29 @@ def _build(
         "sglang.test.kits.unified_radix_cache.fixtures.get_device",
         return_value="cpu",
     ):
-        return build_fixture(cfg, mamba_cache_chunk_size=4)
+        return build_fixture(
+            cfg, mamba_cache_chunk_size=4, tree_core_backend=tree_core_backend
+        )
 
 
-def _running_req(cache, allocator, pool, up_to):
+def _running_req(cache, allocator, pool, up_to, prompt=PROMPT, rid="running"):
     req = Req(
-        rid="running",
+        rid=rid,
         origin_input_text="",
-        origin_input_ids=array("q", PROMPT),
+        origin_input_ids=array("q", prompt),
         sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
     )
     acquire_rows(pool, pool.state, [req])
     req.output_ids = array("q")
     req.refresh_fill_ids()
-    req.kv.kv_committed_len = len(PROMPT)
-    req.kv.kv_allocated_len = len(PROMPT)
+    req.kv.kv_committed_len = len(prompt)
+    req.kv.kv_allocated_len = len(prompt)
     req.kv.cache_protected_len = 0
     if cache.enable_mamba_extra_buffer:
         req.kv.mamba_last_track_seqlen = up_to
     pool.write(
-        (req.kv.req_pool_idx, slice(0, len(PROMPT))),
-        allocator.alloc(len(PROMPT)),
+        (req.kv.req_pool_idx, slice(0, len(prompt))),
+        allocator.alloc(len(prompt)),
     )
     req.last_node = cache.root_node_handle()
     req.lock = None
@@ -255,6 +258,50 @@ class TestRequestEndCheckpoints(CustomTestCase):
                 cache.checkpoint(req, up_to=len(PROMPT))
                 self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
                 cache.unlock(req.lock)
+                cache.sanity_check()
+
+    def test_finish_reusing_its_int8_checkpoint_refreshes_it(self):
+        """A finish with no new snapshot reuses its int8 checkpoint and refreshes
+        it, as an insert of that state would, so a full pool next evicts the
+        checkpoint of a request that finished before it."""
+        prompts = {
+            rid: [base + i for i in range(1, 9)]
+            for rid, base in (("a", 0), ("b", 100), ("c", 200), ("d", 300))
+        }
+        for backend in ("python", "rust"):
+            with self.subTest(backend=backend):
+                cache, allocator, pool = _build(
+                    3,
+                    page_size=1,
+                    tree_core_backend=backend,
+                    enable_int8_mamba_checkpoint=True,
+                    int8_mamba_ckpt_size=3,
+                )
+                reqs = {}
+
+                def publish(rid):
+                    req = _running_req(
+                        cache, allocator, pool, up_to=4, prompt=prompts[rid], rid=rid
+                    )
+                    cache.checkpoint(req, up_to=4)
+                    reqs[rid] = req
+
+                def finish(rid):
+                    req = reqs[rid]
+                    req.finished_reason = FINISH_LENGTH(length=0)
+                    cache.checkpoint(req, up_to=len(prompts[rid]))
+                    cache.unlock(req.lock)
+
+                publish("a")
+                publish("b")
+                finish("b")
+                finish("a")
+                publish("c")
+                publish("d")
+                self.assertEqual(_cached_len(cache, prompts["a"]), 4)
+                self.assertEqual(_cached_len(cache, prompts["b"]), 0)
+                for rid in ("c", "d"):
+                    cache.unlock(reqs[rid].lock)
                 cache.sanity_check()
 
     def test_level2_default_defers_before_reading_lengths(self):

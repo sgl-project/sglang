@@ -290,6 +290,18 @@ impl MambaComponent {
         }
     }
 
+    /// Refresh a device state an insert reuses.
+    fn refresh_device_state_<K: ChildKeyType>(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+    ) {
+        tree_core.device_lru_list_mut(MAMBA).reset_node_mru(node_id);
+        let tick = tree_core.arena.get_and_bump_access_counter();
+        tree_core.arena.node_mut(node_id).last_access_counter = tick;
+        self.cost_mark_used_(tree_core, node_id);
+    }
+
     /// Defer the path-cap eviction so it runs after the insert's BackupKV.
     fn emit_excess_path_states_eviction_(
         &self,
@@ -432,6 +444,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         );
         if params.mamba_value.is_none() && params.mamba_host_value.is_none() {
             if params.allow_missing_mamba {
+                if params.refresh_existing_mamba && tree_core.arena.has_device_value(node_id, MAMBA)
+                {
+                    self.refresh_device_state_(tree_core, node_id);
+                }
                 result.mamba_exist = true;
                 return;
             }
@@ -465,10 +481,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
             return;
         }
-        tree_core.device_lru_list_mut(MAMBA).reset_node_mru(node_id);
-        let tick = tree_core.arena.get_and_bump_access_counter();
-        tree_core.arena.node_mut(node_id).last_access_counter = tick;
-        self.cost_mark_used_(tree_core, node_id);
+        self.refresh_device_state_(tree_core, node_id);
         result.mamba_exist = true;
     }
 

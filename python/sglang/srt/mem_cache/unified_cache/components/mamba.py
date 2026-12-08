@@ -404,6 +404,11 @@ class MambaComponent(TreeComponent):
             self._commit_host_only_checkpoint(node, params, result, cache_actions)
             return
         if params.mamba_value is None and params.allow_missing_mamba:
+            if (
+                params.refresh_existing_mamba
+                and node.component_data[self.component_type].value is not None
+            ):
+                self._refresh_device_state(node)
             result.mamba_exist = True
             return
         assert params.mamba_value is not None
@@ -425,10 +430,13 @@ class MambaComponent(TreeComponent):
             self._cost_forget_gains(node)
             self._emit_excess_path_states_eviction(node, cache_actions)
             return
+        self._refresh_device_state(node)
+        result.mamba_exist = True
+
+    def _refresh_device_state(self, node: UnifiedTreeNode) -> None:
         self.tree_core.lru_lists[self.component_type].reset_node_mru(node)
         node.last_access_time = get_and_increase_time_counter()
         self._cost_mark_used(node)
-        result.mamba_exist = True
 
     def _emit_excess_path_states_eviction(
         self,
@@ -1121,6 +1129,7 @@ class MambaComponent(TreeComponent):
                     # No new snapshot: reuse the committed prefix's checkpoint.
                     # Taking a slot for the untracked buffer could evict it.
                     insert_params.allow_missing_mamba = True
+                    insert_params.refresh_existing_mamba = True
                     return cache_len
                 insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
                 if insert_params.mamba_value is None:

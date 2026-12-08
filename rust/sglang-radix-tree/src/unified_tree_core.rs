@@ -203,6 +203,9 @@ pub struct InsertParams<'k, K: ChildKeyType> {
     pub mamba_host_value: Option<Tensor>,
     /// Both mamba values stay empty and the leaf already holds the checkpoint.
     pub allow_missing_mamba: bool,
+    /// With `allow_missing_mamba`: the request reuses the leaf's device
+    /// checkpoint, so the insert refreshes it as an insert of that state would.
+    pub refresh_existing_mamba: bool,
     /// The inserting request already inserted [0, here); only the nodes past it
     /// count a hit (and get threshold-checked), so a request counts each node once.
     pub inserted_len: usize,
@@ -221,6 +224,7 @@ pub struct InsertCommitParams<'a> {
     pub mamba_value: Option<&'a Tensor>,
     pub mamba_host_value: Option<&'a Tensor>,
     pub allow_missing_mamba: bool,
+    pub refresh_existing_mamba: bool,
 }
 
 /// Result of an insert.
@@ -318,6 +322,7 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
     mamba_value: Option<Tensor>,
     mamba_host_value: Option<Tensor>,
     allow_missing_mamba: bool,
+    refresh_existing_mamba: bool,
     inserted_len: usize,
     priority: i64,
     track_adopted_ranges: bool,
@@ -2024,6 +2029,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             mamba_value: params.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: params.mamba_host_value.as_ref().map(Tensor::shallow_clone),
             allow_missing_mamba: params.allow_missing_mamba,
+            refresh_existing_mamba: params.refresh_existing_mamba,
             inserted_len: params.inserted_len,
             priority: params.priority,
             track_adopted_ranges: params.track_adopted_ranges,
@@ -2201,6 +2207,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
             allow_missing_mamba: state.allow_missing_mamba,
+            refresh_existing_mamba: state.refresh_existing_mamba,
             inserted_len: state.inserted_len,
             priority: state.priority,
             track_adopted_ranges: state.track_adopted_ranges,
@@ -2259,6 +2266,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
             allow_missing_mamba: state.allow_missing_mamba,
+            refresh_existing_mamba: state.refresh_existing_mamba,
             inserted_len: state.inserted_len,
             priority: state.priority,
             track_adopted_ranges: state.track_adopted_ranges,
@@ -2397,6 +2405,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             mamba_value: state.mamba_value.as_ref(),
             mamba_host_value: state.mamba_host_value.as_ref(),
             allow_missing_mamba: state.allow_missing_mamba,
+            refresh_existing_mamba: state.refresh_existing_mamba,
         };
         for i in 0..self.components.len() {
             let component = Arc::clone(&self.components[i]);

@@ -68,6 +68,7 @@ fn insert_params_mamba<'k>(
         mamba_value: mamba_slot.map(|slot| Tensor::from_slice(&[slot])),
         mamba_host_value: None,
         allow_missing_mamba: false,
+        refresh_existing_mamba: false,
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
         swa_branching_seqlen: None,
@@ -631,6 +632,7 @@ fn tombstone_refill_moves_the_node_from_host_to_device_lru() {
             mamba_value: Some(&mamba_value),
             mamba_host_value: None,
             allow_missing_mamba: false,
+            refresh_existing_mamba: false,
         },
         &mut result,
         &mut Vec::new(),
@@ -679,6 +681,29 @@ fn missing_mamba_insert_keeps_the_existing_checkpoint_when_allowed() {
             .expect("host checkpoint")
             .equal(&Tensor::from_slice(&[42i64]))
     );
+}
+
+#[test]
+fn missing_mamba_insert_refreshes_a_reused_device_checkpoint_only_when_asked() {
+    for refresh in [false, true] {
+        let mut tc = mamba_core(/* page_size = */ 1);
+        let (first, second) = (vec![1, 2], vec![3, 4]);
+        tc.insert(&insert_params_mamba(&first, &[10, 11], Some(7)));
+        tc.insert(&insert_params_mamba(&second, &[12, 13], Some(8)));
+
+        let mut reuse = insert_params_mamba(&first, &[10, 11], None);
+        reuse.allow_missing_mamba = true;
+        reuse.refresh_existing_mamba = refresh;
+        let result = tc.insert(&reuse);
+        assert!(result.mamba_exist);
+        let leaf = tc
+            .arena
+            .resolve(result.last_device_node_id.expect("inserted leaf"))
+            .expect("live leaf");
+        let order = lru_order(tc.device_lru_list(MAMBA));
+        assert_eq!(order.len(), 2);
+        assert_eq!(order[0] == leaf, refresh);
+    }
 }
 
 #[test]
