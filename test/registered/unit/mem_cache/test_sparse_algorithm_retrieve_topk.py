@@ -1,6 +1,6 @@
+import unittest
 from collections import Counter
 from types import SimpleNamespace
-import unittest
 
 import torch
 from torch.overrides import TorchFunctionMode
@@ -129,9 +129,9 @@ class TestSparseAlgorithmRetrieveTopK(CustomTestCase):
             )
         )
         req_to_token_pool = SimpleNamespace(
-            req_to_token=torch.arange(total_tokens, dtype=torch.int32, device=device).view(
-                bs, max_seq_len
-            )
+            req_to_token=torch.arange(
+                total_tokens, dtype=torch.int32, device=device
+            ).view(bs, max_seq_len)
         )
         states = SimpleNamespace()
         algo.initialize_representation_pool(
