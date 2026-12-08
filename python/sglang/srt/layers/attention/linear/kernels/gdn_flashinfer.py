@@ -2,8 +2,9 @@
 
 Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
 
-SM90 (Hopper): full support — decode, prefill, MTP.  State dtype: fp32.
-SM100 (Blackwell): full support — decode, prefill, MTP.
+SM90 (Hopper) and SM100 (Blackwell): decode, prefill, and MTP verify. Decode
+reads and writes the pool in place on both; SM90 prefill runs on a float32
+copy of the state.
 
 Requires flashinfer >= 0.6.14.
 """
@@ -273,10 +274,10 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             raise RuntimeError("FlashInfer GDN decode kernel is unavailable.")
 
         sm_major = torch.cuda.get_device_capability()[0]
-        self.use_state_pool = sm_major >= 10
-        # The SM120 chunked-prefill kernel only accepts float32 initial
-        # states; SM100 accepts the state-pool dtype directly.
-        self._prefill_needs_fp32_state = sm_major >= 12
+        # SM90 and SM120 run chunked prefill on a float32 copy of the state (the
+        # SM120 kernel only accepts float32); SM100 uses the pool dtype directly.
+        self._prefill_needs_fp32_state = sm_major < 10 or sm_major >= 12
+        self._verify_needs_exact_batch_workspace = sm_major >= 10
         self.supports_target_verify = flashinfer_gdn_verify_supported(
             torch.cuda.get_device_capability()
         )
@@ -299,7 +300,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         if self._mtp_fn is None:
             raise RuntimeError("FlashInfer GDN MTP (verify) kernel is unavailable.")
 
-        if self.use_state_pool and mtp_bf16_fn is not None:
+        if sm_major >= 10 and mtp_bf16_fn is not None:
             # Adapt bf16 kernel to fp32 kernel interface so target_verify needs no branching.
             def _mtp_bf16_adapted(
                 q,
@@ -623,7 +624,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         return core_attn_out, None, h
 
     def _prefill_state_dtype(self, pool_state_dtype: torch.dtype) -> torch.dtype:
-        if not self.use_state_pool or self._prefill_needs_fp32_state:
+        if self._prefill_needs_fp32_state:
             return torch.float32
         return pool_state_dtype
 
@@ -825,7 +826,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         intermediate_states_buffer_mtp = intermediate_states_buffer
         copy_verify_intermediate_back = False
         if intermediate_states_buffer is not None and (
-            self.use_state_pool or stable_rows
+            self._verify_needs_exact_batch_workspace or stable_rows
         ):
             # FlashInfer writes positional rows; isolate them in exact-B scratch.
             (

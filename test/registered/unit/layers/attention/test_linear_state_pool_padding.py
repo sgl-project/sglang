@@ -14,8 +14,7 @@ register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 def _kernel():
     kernel = FlashInferGDNKernel.__new__(FlashInferGDNKernel)
-    kernel.use_state_pool = False
-    kernel._prefill_needs_fp32_state = False
+    kernel._prefill_needs_fp32_state = True
     kernel._aligned_input_buffers = {}
     kernel._aligned_parameter_cache = {}
     kernel._alignment_fallback_warned = False
@@ -66,10 +65,10 @@ class TestLinearStatePoolPadding(CustomTestCase):
 
     def test_flashinfer_prefill_uses_the_same_sink_for_every_architecture(self):
         """Empty prefill lanes neither gather reserved-tail state nor scatter into it."""
-        for state_pool in (False, True):
-            with self.subTest(state_pool=state_pool):
+        for needs_fp32_state in (True, False):
+            with self.subTest(needs_fp32_state=needs_fp32_state):
                 kernel = _kernel()
-                kernel.use_state_pool = state_pool
+                kernel._prefill_needs_fp32_state = needs_fp32_state
                 states = _states()
                 captured = {}
 

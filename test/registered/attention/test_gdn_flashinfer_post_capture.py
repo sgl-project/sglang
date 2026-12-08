@@ -48,7 +48,6 @@ class TestFlashInferPostCaptureState(CustomTestCase):
         identity = (states.data_ptr(), tuple(states.shape), tuple(states.stride()))
         self.assertNotEqual(states.stride(0), states[0].numel())
         kernel = FlashInferGDNKernel()
-        self.assertFalse(kernel.use_state_pool)
         torch.manual_seed(42)
         q = torch.randn((1, 3, 1, 128), dtype=torch.bfloat16, device="cuda")
         k = torch.randn_like(q)
