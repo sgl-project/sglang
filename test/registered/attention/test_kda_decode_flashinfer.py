@@ -221,8 +221,8 @@ def test_kda_target_verify_flashinfer_matches_triton(batch_size, num_spec):
 
 @pytest.mark.parametrize("batch_size,num_spec", [(1, 7), (8, 3)])
 def test_kda_target_verify_flashinfer_strided_qkv(batch_size, num_spec):
-    """q/k/v reach target_verify as views into the packed qkv projection, so
-    their token stride spans all three; the output must match contiguous q/k/v."""
+    """Strided q/k/v views of a packed qkv projection must verify exactly like
+    contiguous q/k/v."""
     torch.manual_seed(2000 + batch_size + num_spec)
     d = _make_verify_inputs(batch_size, 1 + num_spec)
     qk, vd = H * K, HV * V

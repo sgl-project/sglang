@@ -280,8 +280,8 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
 
         # Packed [1, N*T, ...] inputs, cu_seqlens = query_start_loc (draft stride).
         # recurrent_kda is bf16-only (see decode), so cast every input to bf16.
-        # q/k/v arrive as views into the packed qkv projection, whose token
-        # stride spans all three, and this kernel path reads them as contiguous.
+        # q/k/v are strided views of the packed qkv projection; the kernel
+        # reads them as contiguous
         q_fi = (
             q.reshape(1, seq_len, num_heads, head_k_dim).to(torch.bfloat16).contiguous()
         )
