@@ -460,7 +460,6 @@ class DSAInterleaveCPIndexerOverlap:
             DeepseekSparseAttnBackend,
             uses_raw_fp8_dsa_kv_layout,
         )
-        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.utils import is_cuda
 
@@ -473,9 +472,7 @@ class DSAInterleaveCPIndexerOverlap:
             return False
         if not attention._fuse_rope_for_trtllm_mla(self.forward_batch):
             return True
-        backend = get_attn_backend()
-        if isinstance(backend, TboAttnBackend):
-            backend = backend.primary
+        backend = get_attn_backend().resolve(self.forward_batch.forward_mode)
         return (
             isinstance(backend, DeepseekSparseAttnBackend)
             and uses_raw_fp8_dsa_kv_layout(backend.dsa_prefill_impl)

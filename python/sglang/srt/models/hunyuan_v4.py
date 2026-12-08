@@ -830,8 +830,7 @@ class HYV4Attention(DeepseekV2AttentionMLA):
         )
 
     def dispatch_attn_forward_method(self, forward_batch):
-        backend = get_attn_backend()
-        backend = getattr(backend, "primary", backend)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         if hasattr(backend, "use_mha") and backend.use_mha is not False:
             backend.use_mha = False
         method = super().dispatch_attn_forward_method(forward_batch)
@@ -1144,6 +1143,9 @@ class HYV4ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         return "HYV4 applies the SwiGLU limit only to routed experts."
+
+    def dfly_language_model(self) -> "HYV4ForCausalLM":
+        return self
 
     def __init__(self, config, quant_config=None, prefix="", *, use_mrope=False):
         super().__init__()

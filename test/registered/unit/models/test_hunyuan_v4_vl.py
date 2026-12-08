@@ -3856,6 +3856,7 @@ _DSA_BACKEND_STUB = SimpleNamespace(
     prefill_attention_backend_str="dsa",
     decode_attention_backend_str="dsa",
 )
+_DSA_BACKEND_STUB.resolve = lambda _mode: _DSA_BACKEND_STUB
 
 
 def _stub_dfly_producer_model(monkeypatch):
@@ -5220,6 +5221,7 @@ def test_dfly_target_prefill_runs_the_sparse_mla_path(single_rank, monkeypatch):
         prefill_attention_backend_str="dsa",
         decode_attention_backend_str="dsa",
     )
+    backend.resolve = lambda _mode: backend
     batch = SimpleNamespace(
         forward_mode=ForwardMode.EXTEND,
         seq_lens_cpu=torch.tensor([5, 3]),

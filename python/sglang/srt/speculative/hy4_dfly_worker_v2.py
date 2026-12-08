@@ -16,7 +16,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 from contextlib import contextmanager
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
@@ -44,9 +44,6 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
-from sglang.srt.models.hunyuan_v4 import HYV4ForCausalLM
-from sglang.srt.models.hunyuan_v4_dfly import HYV4ForCausalLMDFly
-from sglang.srt.models.hunyuan_v4_vl import HYV4VLForConditionalGeneration
 from sglang.srt.runtime_context import attention_backends, get_exec, get_spec
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -80,15 +77,18 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.utils import async_h2d_stack
 
+if TYPE_CHECKING:
+    from sglang.srt.models.hunyuan_v4 import HYV4ForCausalLM
+    from sglang.srt.models.hunyuan_v4_dfly import HYV4ForCausalLMDFly
+
 logger = logging.getLogger(__name__)
 
 
 def _hyv4_language_model(model) -> HYV4ForCausalLM:
-    if isinstance(model, HYV4VLForConditionalGeneration):
-        return model.language_model
-    if not isinstance(model, HYV4ForCausalLM):
+    get_lm = getattr(model, "dfly_language_model", None)
+    if get_lm is None:
         raise ValueError(f"DFLY drafts for HYV4 targets only, got {type(model)}")
-    return model
+    return get_lm()
 
 
 def _attach_topk_capture(
@@ -515,7 +515,7 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
         self._draft_worker = bundle.draft_worker
         self.draft_model_runner = bundle.draft_model_runner
         self.draft_model = bundle.draft_model
-        if not isinstance(self.draft_model, HYV4ForCausalLMDFly):
+        if not getattr(self.draft_model, "is_hyv4_dfly_draft", False):
             raise ValueError(
                 f"DFLY needs the HYV4ForCausalLMDFly draft, got {type(self.draft_model)}"
             )

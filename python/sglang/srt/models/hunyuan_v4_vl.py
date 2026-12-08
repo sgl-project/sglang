@@ -40,13 +40,13 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.hunyuan_v4 import (
     HYV4_PACKED_MODULES_MAPPING,
     HYV4ForCausalLM,
     hyv4_mrope_rows_are_equal,
 )
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -431,6 +431,9 @@ class HYV4VLForConditionalGeneration(nn.Module):
         return HYV4ForCausalLM.shared_experts_fusion_disable_reason(
             hf_config.text_config, quant_config
         )
+
+    def dfly_language_model(self) -> HYV4ForCausalLM:
+        return self.language_model
 
     def __init__(
         self,

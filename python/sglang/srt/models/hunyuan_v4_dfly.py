@@ -529,6 +529,7 @@ class HYV4DFlyModel(nn.Module):
 
 class HYV4ForCausalLMDFly(nn.Module, DeepseekV2WeightLoaderMixin):
     packed_modules_mapping = HYV4_PACKED_MODULES_MAPPING
+    is_hyv4_dfly_draft = True
 
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__()
