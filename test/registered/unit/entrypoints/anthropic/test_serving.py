@@ -1473,6 +1473,47 @@ class TestAnthropicServing(unittest.TestCase):
         # strict role-alternation chat templates (qwen, llama, mistral).
         self.assertEqual(roles, ["user", "assistant", "user"])
 
+    def test_final_assistant_turn_is_a_prefill_the_response_continues(self):
+        """Bug regression: a final assistant turn (Anthropic prefill) was rendered
+        as a finished message, so the model started a new reply instead of
+        continuing the prefill text."""
+        user = {"role": "user", "content": "Count to five."}
+        tool_use = {
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "lookup",
+            "input": {},
+        }
+        cases = {
+            "string prefill": ([user, {"role": "assistant", "content": "1, 2,"}], True),
+            "text block prefill": (
+                [
+                    user,
+                    {"role": "assistant", "content": [{"type": "text", "text": "{"}]},
+                ],
+                True,
+            ),
+            "ends with user": ([user], False),
+            "empty assistant text": (
+                [
+                    user,
+                    {"role": "assistant", "content": [{"type": "text", "text": ""}]},
+                ],
+                False,
+            ),
+            "ends with tool_use": (
+                [user, {"role": "assistant", "content": [tool_use]}],
+                False,
+            ),
+        }
+        for name, (messages, continues) in cases.items():
+            with self.subTest(name):
+                request = self._anthropic_request(stream=False, messages=messages)
+                chat_request = self._serving()._convert_to_chat_completion_request(
+                    request
+                )
+                self.assertIs(chat_request.continue_final_message, continues)
+
     def test_in_messages_system_merged_when_template_requires_first(self):
         """When the chat template rejects mid-conversation ``role: "system"``
         (e.g. Qwen's system-first guard), the converter folds the inline
