@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     MambaAttnBackendBase,
@@ -99,6 +100,47 @@ class TestTrackMambaStateDtype(CustomTestCase):
             torch.float16, h_track_buf, dst_slots=[], batch_rows=[]
         )
         self.assertTrue(torch.all(ssm_states == 0))
+
+
+class _BoundOperandDtypeRecorder(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.operand_dtypes = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.overloadpacket in (torch.ops.aten.minimum, torch.ops.aten.clamp):
+            self.operand_dtypes.append(
+                {a.dtype for a in args if isinstance(a, torch.Tensor)}
+            )
+        return func(*args, **(kwargs or {}))
+
+
+class TestTrackConvIndices(CustomTestCase):
+    def test_bounds_without_mixing_index_dtypes(self):
+        """The aligned lengths are int64 and query_start_loc is int32. A mixed
+        integer minimum can fall back to CPU on accelerators that require
+        matching input dtypes, so the positions are bounded to [0, num_tokens)
+        by an op that takes one tensor dtype.
+        """
+        backend = SimpleNamespace(conv_states_shape=(8, 16, 3), device="cpu")
+        forward_batch = SimpleNamespace(
+            mamba_track_aligned_lens=lambda: torch.tensor(
+                [0, 64, 128, 90], dtype=torch.int64
+            ),
+            mamba_track_mask=torch.tensor([True, False, True, True]),
+        )
+        query_start_loc = torch.tensor([0, 70, 90, 220, 300], dtype=torch.int32)
+        recorder = _BoundOperandDtypeRecorder()
+        with recorder:
+            indices = MambaAttnBackendBase._init_track_conv_indices(
+                backend, query_start_loc, 300, forward_batch
+            )
+        self.assertTrue(recorder.operand_dtypes)
+        self.assertTrue(all(len(d) == 1 for d in recorder.operand_dtypes))
+        # Below 0 and past the last token clamp to the ends.
+        self.assertEqual(
+            indices.tolist(), [[0, 0, 0], [215, 216, 217], [299, 299, 299]]
+        )
 
 
 class TestTrackConvStateDtype(CustomTestCase):
