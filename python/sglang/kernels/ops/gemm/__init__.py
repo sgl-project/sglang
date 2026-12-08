@@ -656,6 +656,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.sm120_fp8_block128_gemv",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.sm120_fp8_block128_gemv:sm120_fp8_block128_gemv",
+        capabilities=_SM120,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.nvfp4_moe_mtp_mma",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.sm120_nvfp4_moe:nvfp4_moe_mtp_mma",
