@@ -153,6 +153,14 @@ def _mapped(inode: int) -> bool:
         )
 
 
+def _after_the_cool_down():
+    return patch.object(
+        shared_feature.time,
+        "monotonic",
+        return_value=time.monotonic() + shared_feature._PROBE_RETRY_S,
+    )
+
+
 def _receive(pointer: ShmPointerMMData) -> torch.Tensor:
     """What a scheduler rank does with a dispatched pointer."""
     return pickle.loads(pickle.dumps(pointer)).materialize()
@@ -671,17 +679,6 @@ class TestSharedFeatureTransport(CustomTestCase):
             with self.subTest(name), patch.object(shared_feature, attribute, value):
                 self.assertEqual(_hit_burst([feature]), 0)
 
-    def test_a_hit_is_sent_as_a_miss_when_the_size_of_dev_shm_is_unknown(self):
-        """A sandbox may allow linking but deny statfs. Cache hits must then be
-        sent as misses are, without failing or retrying the lookup per hit."""
-        share_feature(torch.zeros(16))
-        shared_feature._share_limit.cache_clear()
-        self.addCleanup(shared_feature._share_limit.cache_clear)
-        denied = OSError(errno.EPERM, "Operation not permitted")
-        with patch.object(shared_feature.os, "statvfs", side_effect=denied) as statvfs:
-            self.assertEqual(_hit_burst([torch.zeros(16), torch.ones(16)]), 0)
-        statvfs.assert_called_once()
-
     def test_a_feature_dropped_on_the_event_loop_is_removed_off_it(self):
         """A miss's eviction drops cached features on the event loop, and removing
         a kept file and unmapping it free its pages, which takes up to milliseconds.
@@ -801,6 +798,39 @@ class TestSharedFeatureTransport(CustomTestCase):
                 transport.prepare_cached_feature_sharing(transport_mode=processor_mode)
                 self.assertEqual(transport.shares_cached_features, expected)
                 self.assertEqual(prepare.called, expected)
+
+
+class TestShmSize(CustomTestCase):
+    def setUp(self):
+        share_feature(torch.zeros(16))
+        state = (shared_feature._shm_size, shared_feature._statfs_again_at)
+        self.addCleanup(self._restore, state)
+        shared_feature._shm_size = None
+        shared_feature._statfs_again_at = 0.0
+
+    @staticmethod
+    def _restore(state):
+        shared_feature._shm_size, shared_feature._statfs_again_at = state
+
+    def test_a_hit_is_sent_as_a_miss_when_statfs_is_denied(self):
+        """A sandbox may allow linking but deny statfs. Cache hits must then be
+        sent as misses are, without failing or retrying the lookup per hit."""
+        denied = OSError(errno.EPERM, "Operation not permitted")
+        with patch.object(shared_feature.os, "statvfs", side_effect=denied) as statvfs:
+            self.assertEqual(_hit_burst([torch.zeros(16), torch.ones(16)]), 0)
+            with _after_the_cool_down():
+                self.assertEqual(_hit_burst([torch.zeros(16)]), 0)
+        statvfs.assert_called_once()
+
+    def test_sharing_resumes_after_a_transient_statfs_failure(self):
+        """statfs can fail just once, for instance with ENOMEM under memory pressure.
+        Hits are then sent as misses only until the cool-down ends."""
+        failure = OSError(errno.ENOMEM, "Cannot allocate memory")
+        with patch.object(shared_feature.os, "statvfs", side_effect=failure):
+            self.assertIsNone(share_feature(torch.zeros(16)))
+        self.assertIsNone(share_feature(torch.zeros(16)))
+        with _after_the_cool_down():
+            self.assertIsNotNone(share_feature(torch.zeros(16)))
 
 
 class TestLinkingProbe(CustomTestCase):

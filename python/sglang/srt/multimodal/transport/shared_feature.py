@@ -103,7 +103,7 @@ def share_on_dispatch(
 
 
 def _could_share(nbytes: int) -> bool:
-    # Checks that a later hit cannot change, apart from a transient probe failure.
+    # Checks that a later hit cannot change, apart from a transient probe or statfs failure.
     return _linking_works() and nbytes <= _share_limit(_processes)
 
 
@@ -336,17 +336,36 @@ def _whole_pages(nbytes: int) -> int:
     return -(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE
 
 
-@functools.cache
 def _share_limit(processes: int) -> int:
-    try:
-        stats = os.statvfs(_SHM_DIR)
-    except OSError:
-        # A sandbox may deny statfs; then nothing is kept and hits copy as on main.
-        return 0
+    """This process's share of /dev/shm in bytes; 0 while its size is unknown."""
+    size = _shm_size if _shm_size is not None else _read_shm_size()
     # Arbitrary: leave half of /dev/shm for per-request segments and other users such as NCCL.
-    allowance = stats.f_blocks * stats.f_frsize // 2 // processes
+    allowance = size // 2 // processes
     # tmpfs charges whole pages; a partial page cannot fund another feature
     return allowance - allowance % mmap.PAGESIZE
+
+
+def _read_shm_size() -> int:
+    global _shm_size, _statfs_again_at
+    now = time.monotonic()
+    if now < _statfs_again_at:
+        return 0
+    try:
+        stats = os.statvfs(_SHM_DIR)
+    except OSError as error:
+        # A sandbox may deny statfs for good; then hits copy as on main.
+        if error.errno in _TRANSIENT_ERRNOS:
+            _statfs_again_at = now + _PROBE_RETRY_S
+        else:
+            _shm_size = 0
+        print_warning_once(
+            f"Cannot read the size of /dev/shm ({error.strerror}); cached multimodal "
+            "features stay in process memory meanwhile, and their hits copy them "
+            "per request."
+        )
+        return 0
+    _shm_size = stats.f_blocks * stats.f_frsize
+    return _shm_size
 
 
 @functools.cache
@@ -430,9 +449,12 @@ def _remove_file(name: str, nbytes: int) -> None:
 # The probe's answer once it succeeds or fails for good.
 _linking: Optional[bool] = None
 _probe_again_at = 0.0
-# Arbitrary: how long to wait before probing again after a transient failure.
+# The size of /dev/shm once statfs answers; 0 once it fails for good.
+_shm_size: Optional[int] = None
+_statfs_again_at = 0.0
+# Arbitrary: how long to wait before probing or calling statfs again after a transient failure.
 _PROBE_RETRY_S = 30.0
-# The probe failed for lack of descriptors, inodes, space or memory just then.
+# Failed for lack of descriptors, inodes, space or memory, or on an I/O error, just then.
 _TRANSIENT_ERRNOS = frozenset(
     {
         errno.EMFILE,
@@ -442,6 +464,7 @@ _TRANSIENT_ERRNOS = frozenset(
         errno.ENOMEM,
         errno.EAGAIN,
         errno.EINTR,
+        errno.EIO,
     }
 )
 
