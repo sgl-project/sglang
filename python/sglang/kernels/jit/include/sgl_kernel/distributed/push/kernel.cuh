@@ -45,6 +45,7 @@ template <
     uint32_t kClusterSize,
     bool kUsePDL,
     bool kTriggerAfterPush,
+    bool kTriggerAfterReduce,
     bool kMulticast,
     uint32_t kOccupancy,
     Prologue PrologueT,
@@ -77,9 +78,11 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
   const auto poll = PollPort<bf16_t, kWorldSize>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
   const auto x = poll.wait_reduce(vid);
 
+  // the sum is in registers: the dependent grid may start up while the epilogue runs
+  if constexpr (kTriggerAfterReduce) PDLTriggerSecondary<kUsePDL>();
   epilogue.store(x, smem);
 
-  if constexpr (!kTriggerAfterPush) PDLTriggerSecondary<kUsePDL>();
+  if constexpr (!kTriggerAfterPush && !kTriggerAfterReduce) PDLTriggerSecondary<kUsePDL>();
 
   // restore the empty markers; every thread has read the epoch before the CTA counts itself in
   poll.reset(vid);
@@ -87,14 +90,16 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
   epoch.commit(blockIdx.x * kClusterSize + blockIdx.y, gridDim.x * kClusterSize);
 }
 
-// The 2-shot kernel: grid and parameters as the 1-shot kernel's, the dependent grid released after the epilogue.
-// Its rows exceed one wave, so it keeps the default launch bounds.
+// The 2-shot kernel: grid and parameters as the 1-shot kernel's, the dependent grid released after the epilogue, or
+// with `kTriggerAfterReduce` once the row's sum is in registers. Its rows exceed one wave, so it keeps the default
+// launch bounds.
 template <
     uint32_t kWorldSize,
     uint32_t kHiddenSize,
     uint32_t kClusterSize,
     bool kUsePDL,
     bool kTriggerAfterPush,
+    bool kTriggerAfterReduce,
     bool kMulticast,
     uint32_t kOccupancy,
     Prologue PrologueT,
@@ -133,8 +138,9 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
     x = poll.wait(owner, vid);
   }
 
+  if constexpr (kTriggerAfterReduce) PDLTriggerSecondary<kUsePDL>();
   epilogue.store(x, smem);
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (!kTriggerAfterReduce) PDLTriggerSecondary<kUsePDL>();
 
   // restore the empty markers; every thread has read the epoch before the CTA counts itself in
   if (is_owner) {

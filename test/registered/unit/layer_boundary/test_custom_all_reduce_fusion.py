@@ -171,5 +171,89 @@ def test_final_norm_capture_owns_the_updated_residual(provider):
     torch.testing.assert_close(captures[0], torch.full_like(updated, 3))
 
 
+# The early release moves only when the finalize kernel releases its PDL dependents. It is the model's promise
+# about the attention's first launch, so it must not reach the final norm, whose dependents nobody vouched for.
+
+
+@pytest.mark.parametrize("early_release", [False, True])
+def test_early_release_reaches_only_the_attention_input_finalize(
+    provider, early_release
+):
+    p = provider
+    fusion = custom.CustomAllReduceFusion(
+        hidden_size=8, defers_finalize=True, finalize_early_release=early_release
+    )
+    residual = torch.zeros(2, 8, dtype=torch.bfloat16)
+    finalize_add_norm = fusion.attn_input_fusions(p.plan)[0]
+    assert finalize_add_norm(_handoff(), residual, p.batch, None) is not None
+    assert p.finalize.call_args.kwargs["early_release"] is early_release
+
+    fusion.final_norm_eps = p.plan.norm.variance_epsilon
+    fusion.finalize(_handoff(), residual, p.plan.norm.gemma_weight)
+    assert p.finalize.call_args.kwargs["early_release"] is False
+
+
+def test_early_release_defaults_off(provider):
+    p = provider
+    assert p.fusion.finalize_early_release is False
+    residual = torch.zeros(2, 8, dtype=torch.bfloat16)
+    p.fusion.attn_input_fusions(p.plan)[0](_handoff(), residual, p.batch, None)
+    assert p.finalize.call_args.kwargs["early_release"] is False
+
+
+@pytest.mark.parametrize("early_release", [None, False, True])
+def test_early_release_selects_the_kernel_instance(monkeypatch, early_release):
+    """The custom op takes the flag (default off) and the thin op compiles it into the kernel right after
+    ``two_shot``, where the host entry's template expects it."""
+    import inspect
+
+    from sglang.kernels.ops.communication.fused_all_reduce import push
+    from sglang.srt.layers.communication import ar_fusion
+
+    # The op is registered for CUDA tensors only: check its schema and the fake's signature, then run its body.
+    op = ar_fusion.moe_finalize_all_reduce_residual_norm.__wrapped__
+    schema = str(
+        torch.ops.sglang.push_moe_finalize_all_reduce_residual_norm.default._schema
+    )
+    assert "bool early_release=False" in schema, schema
+    assert list(inspect.signature(ar_fusion._moe_residual_norm_fake).parameters) == (
+        list(inspect.signature(op).parameters)
+    )
+
+    comm = SimpleNamespace(world_size=4)
+    module = Mock()
+    load = Mock(return_value=module)
+    monkeypatch.setattr(push, "_module", load)
+    monkeypatch.setattr(ar_fusion._COMMS, "get", lambda world_size: comm)
+    rows, hidden, top_k = 2, 6144, 4
+    residual = torch.zeros(rows, hidden, dtype=torch.bfloat16)
+    weights = torch.ones(rows, top_k)
+    kwargs = {} if early_release is None else {"early_release": early_release}
+    out, residual_out = op(
+        world_size=4,
+        gemm2_out=torch.zeros(rows * top_k, hidden, dtype=torch.bfloat16),
+        expanded_idx_to_permuted_idx=torch.arange(rows * top_k, dtype=torch.int32),
+        expert_weights=weights,
+        shared_output=None,
+        residual=residual,
+        norm_weight=torch.ones(hidden, dtype=torch.bfloat16),
+        eps=1e-6,
+        **kwargs,
+    )
+    assert out.shape == residual_out.shape == residual.shape
+    assert load.call_args.args == (
+        "residual_rms_norm",
+        "moe_finalize_all_reduce_residual_norm",
+        4,
+        hidden,
+        ar_fusion.get_cluster_size(hidden),
+        False,  # two_shot: 2 rows
+        bool(early_release),
+        top_k,
+        weights.dtype,
+    )
+    module.run.assert_called_once()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

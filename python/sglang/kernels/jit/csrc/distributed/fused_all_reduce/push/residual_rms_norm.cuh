@@ -28,13 +28,15 @@ void all_reduce_residual_norm(
   Launcher::template launch<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
 }
 
-// The partial is the MoE finalize (+ `shared_output` when given).
+// The partial is the MoE finalize (+ `shared_output` when given). `kEarlyRelease`: the dependent grid is released
+// once the cross-rank sum is in registers, before the residual add and the norm (`TRIGGER_AFTER_REDUCE`).
 template <
     uint32_t kWorldSize,
     uint32_t kHiddenSize,
     uint32_t kClusterSize,
     bool kUsePDL,
     bool kTwoShot,
+    bool kEarlyRelease,
     uint32_t kTopK,
     typename WeightT>
 void moe_finalize_all_reduce_residual_norm(
@@ -52,7 +54,8 @@ void moe_finalize_all_reduce_residual_norm(
   using Epi = ResidualRMSNorm<kHiddenSize>;
   CallShape shape;
   const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps);
-  launch_finalize<Launcher, ONE_WAVE, kHiddenSize, kTopK, WeightT, Epi>(
+  constexpr uint32_t kFlags = ONE_WAVE | (kEarlyRelease ? TRIGGER_AFTER_REDUCE : EMPTY_FLAG);
+  launch_finalize<Launcher, kFlags, kHiddenSize, kTopK, WeightT, Epi>(
       comm, shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, epi);
 }
 

@@ -49,7 +49,10 @@ class CustomAllReduceFusion:
     ``final_norm_eps``: set by install_terminal_finalize when the model's final
     norm takes a handoff, so the last layer may defer too.
     ``attn_input_mxfp8``: the attention input it reads is handed over as
-    Mxfp8SwizzledInput instead of bf16."""
+    Mxfp8SwizzledInput instead of bf16.
+    ``finalize_early_release``: at an attention input, the finalize kernel
+    releases its PDL dependents before its residual add and norm. The model
+    promises that the attention's first launch waits before it reads the norm."""
 
     def __init__(
         self,
@@ -57,10 +60,12 @@ class CustomAllReduceFusion:
         hidden_size: int,
         defers_finalize: bool,
         attn_input_mxfp8: bool = False,
+        finalize_early_release: bool = False,
     ) -> None:
         self.hidden_size = int(hidden_size)
         self.defers_finalize = defers_finalize
         self.attn_input_mxfp8 = attn_input_mxfp8
+        self.finalize_early_release = finalize_early_release
         self.final_norm_eps: Optional[float] = None
 
     def attn_input_fusions(self, plan) -> tuple:
@@ -132,7 +137,13 @@ class CustomAllReduceFusion:
                     eps=plan.norm.variance_epsilon,
                 )
             )
-        return self._run_finalize(owed, residual, gamma, plan.norm.variance_epsilon)
+        return self._run_finalize(
+            owed,
+            residual,
+            gamma,
+            plan.norm.variance_epsilon,
+            early_release=self.finalize_early_release,
+        )
 
     def _all_reduce_add_norm(
         self, plan, owed, residual, forward_batch, post_residual_addition
@@ -193,12 +204,13 @@ class CustomAllReduceFusion:
             shared_output=handoff.gated_shared_output,
         )
 
-    def _run_finalize(self, handoff, residual, gamma, eps):
+    def _run_finalize(self, handoff, residual, gamma, eps, early_release=False):
         return ar_fusion.moe_finalize_all_reduce_residual_norm(
             **self._finalize_args(handoff),
             residual=residual,
             norm_weight=gamma,
             eps=eps,
+            early_release=early_release,
         )
 
     def _eligible(self, plan, forward_batch: ForwardBatch, m: int) -> bool:

@@ -1817,6 +1817,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 defers_finalize=self.is_layer_sparse
                 and self.mlp.supports_deferred_finalize,
                 attn_input_mxfp8=self.attn_input_quant_format == MXFP8_SWIZZLED,
+                finalize_early_release=envs.SGLANG_MINIMAX_M3_FINALIZE_EARLY_RELEASE.get(),
             )
         attn, ffn = self.stage_facts(config, layer_id)
         if self._norm_quant is not None:

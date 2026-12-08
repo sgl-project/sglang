@@ -192,6 +192,69 @@ def test_moe_finalize_all_reduce_residual_norm(rows, weight_dtype, shared):
     _check(out, _residual_norm_ref(_all_reduce(partial), residual, gamma))
 
 
+# Decode-sized batches (one request verifies 8 rows) and rows on both sides of the 2-shot threshold; the forced
+# cases run the other kernel at a small and a large batch.
+@pytest.mark.parametrize(
+    "rows,two_shot",
+    [(r, r >= TWO_SHOT_MIN_ROWS) for r in (1, 8, 16, 43, 44, 256)]
+    + [(8, True), (64, False)],
+)
+def test_moe_finalize_all_reduce_residual_norm_early_release(rows, two_shot):
+    """``early_release`` moves only the instant the PDL dependents are released: the outputs, and those of a dependent
+    that waits before it reads them, are the same bits as without it, on every rank."""
+    _, comm = _init()
+    top_k = 4
+    gemm2 = _rand(rows * top_k, 6144, scale=0.1)
+    idx, weights = _routing(rows, top_k, torch.float32)
+    shared = _rand(rows, 6144)
+    residual, gamma = _rand(rows, 6144, same=True), _gamma(6144)
+
+    def chain(early_release):
+        out, res = fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
+            comm.obj,
+            gemm2,
+            idx,
+            weights,
+            shared,
+            residual,
+            gamma,
+            EPS,
+            cluster_size=CLUSTER[6144],
+            two_shot=two_shot,
+            early_release=early_release,
+            residual_out=torch.empty_like(residual),
+        )
+        # the dependent: launched right behind, it waits for the finalize kernel, then reads both of its outputs
+        after = fused_all_reduce.push.all_reduce_residual_norm(
+            comm.obj,
+            out,
+            res,
+            gamma,
+            EPS,
+            cluster_size=CLUSTER[6144],
+            two_shot=two_shot,
+            residual_out=torch.empty_like(residual),
+        )
+        return (out, res, *after)
+
+    ref = chain(False)
+    torch.cuda.synchronize()
+    partial = (
+        _finalize(gemm2, idx, weights, top_k).float() + shared.float()
+    ).bfloat16()
+    _check(ref[:2], _residual_norm_ref(_all_reduce(partial), residual, gamma))
+    names = ("out", "residual_out", "dependent out", "dependent residual_out")
+    for _ in range(50):
+        got = chain(True)
+        torch.cuda.synchronize()
+        for name, a, b in zip(names, got, ref):
+            assert torch.equal(a, b), f"{name} changed with early_release"
+    for t in got:
+        raw = t.view(torch.uint8)
+        for i, other in enumerate(_gather(raw)):
+            assert torch.equal(other, raw), f"rank {i} differs"
+
+
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
 def test_moe_finalize_shared_gate_all_reduce(weight_dtype):
     _, comm = _init()

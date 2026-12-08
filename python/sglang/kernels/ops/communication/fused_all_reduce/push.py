@@ -106,11 +106,16 @@ def moe_finalize_all_reduce_residual_norm(
     *,
     cluster_size: int,
     two_shot: bool,
+    early_release: bool = False,
     residual_out: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The deferred MoE finalize, plus ``shared_output`` when given, as this rank's partial, then the residual +
     RMSNorm epilogue of :func:`all_reduce_residual_norm`; top-k from ``expert_weights [T, K]``.
 
+    :param early_release: release the kernel's PDL dependents once the cross-rank sum is in registers, before the
+        residual add and the norm, so the next kernel's start-up overlaps them. The outputs are the same bits. Valid
+        only when every kernel launched behind this one with PDL waits (``griddepcontrol.wait``) before it reads
+        ``out`` or ``residual_out``.
     :returns: ``(out, residual_out)``; ``residual_out`` defaults to ``residual`` (updated in place).
     """
     out = torch.empty_like(residual)
@@ -124,6 +129,7 @@ def moe_finalize_all_reduce_residual_norm(
         residual.shape[1],
         cluster_size,
         two_shot,
+        early_release,
         expert_weights.shape[1],
         expert_weights.dtype,
     ).run(

@@ -2638,6 +2638,10 @@ class Envs:
     # MiniMax-M3 MXFP8 MoE experimental fusion toggles (default off; A/B only).
     SGLANG_MINIMAX_M3_FUSED_SWIGLU_MXFP8 = EnvBool(False)
     SGLANG_MINIMAX_M3_FUSED_MOE_COMBINE = EnvBool(False)
+    # TP decode: the fused MoE finalize + all-reduce + residual add + norm at a
+    # layer boundary releases its PDL dependents once the cross-rank sum is done,
+    # so the attention's first launch starts up while the norm runs. Same bits.
+    SGLANG_MINIMAX_M3_FINALIZE_EARLY_RELEASE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables

@@ -89,6 +89,7 @@ def _moe_residual_norm_fake(
     residual,
     norm_weight,
     eps,
+    early_release=False,
 ):
     return torch.empty_like(residual), torch.empty_like(residual)
 
@@ -130,9 +131,12 @@ def moe_finalize_all_reduce_residual_norm(
     residual: torch.Tensor,
     norm_weight: torch.Tensor,
     eps: float,
+    early_release: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`all_reduce_residual_norm` of the deferred MoE finalize, plus
-    ``shared_output`` when given."""
+    ``shared_output`` when given. ``early_release``: the kernel releases its
+    PDL dependents before its residual add and norm (same bits); the caller
+    promises that the next launch waits before it reads either output."""
     num_tokens, hidden_size = residual.shape
     return fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
         _COMMS.get(world_size),
@@ -145,6 +149,7 @@ def moe_finalize_all_reduce_residual_norm(
         eps,
         cluster_size=get_cluster_size(hidden_size),
         two_shot=_two_shot(world_size, num_tokens),
+        early_release=early_release,
         residual_out=torch.empty_like(residual),
     )
 
