@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import itertools
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -35,6 +37,7 @@ _GRANULE = 2 << 20
 _GROUP_STATE_ATTR = "_dcp_ll_comm_hip_state"
 _GROUP_DESTROY_HOOKED_ATTR = "_dcp_ll_comm_hip_destroy_hooked"
 _CREATION_SEQ = itertools.count(1)
+_ACTIVE_REPLAY_COMM: dict[int, DcpLLComm] = {}
 
 
 class _IpcAlloc:
@@ -299,6 +302,50 @@ def _install_destroy_hook(cp_group: GroupCoordinator) -> None:
     cp_group.__dict__[_GROUP_DESTROY_HOOKED_ATTR] = True
 
 
+def _get_capture_stream(device: torch.device) -> Optional[torch.cuda.Stream]:
+    """Return the global CUDA/HIP graph capture stream for ``device``."""
+    from sglang.srt.model_executor.runner_utils.pool import (
+        get_or_create_global_graph_capture_stream,
+    )
+
+    with torch.cuda.device(device):
+        return get_or_create_global_graph_capture_stream()
+
+
+def _local_a2a_stream_eligible(
+    device: torch.device, stream: Optional[torch.cuda.Stream] = None
+) -> bool:
+    """Return True iff ``stream`` (default: current stream) can co-reside NUM_BLOCKS CTAs."""
+    if os.environ.get("HSA_CU_MASK"):
+        return False
+    try:
+        with torch.cuda.device(device):
+            cus = torch.cuda.get_device_properties(device).multi_processor_count
+            if cus < NUM_BLOCKS:
+                return False
+            mask_words = (cus + 31) // 32
+            if mask_words > 32:
+                return False
+            lib = _hip_runtime()
+            target_stream = (
+                stream if stream is not None else torch.cuda.current_stream(device)
+            )
+            stream_ptr = ctypes.c_void_p(target_stream.cuda_stream)
+            cu_mask = (ctypes.c_uint32 * mask_words)()
+            if lib.hipExtStreamGetCUMask(stream_ptr, mask_words, cu_mask) != 0:
+                return False
+            active_cus = 0
+            for w in range(mask_words):
+                word = int(cu_mask[w])
+                rem = cus - w * 32
+                if rem < 32:
+                    word &= (1 << rem) - 1
+                active_cus += word.bit_count()
+            return active_cus >= NUM_BLOCKS
+    except Exception:
+        return False
+
+
 def _local_preflight(device: torch.device) -> bool:
     """Run all non-collective rank-local checks inside the target device context."""
     try:
@@ -389,11 +436,39 @@ def init_dcp_ll_comm_hip(
         logger.warning("DCP HIP CustomAllreduce init failed: %s", exc)
         ctor_err = exc
 
-    all_ready: list[bool] = [False] * cp_group.world_size
+    pinned_stream: Optional[torch.cuda.Stream] = None
+    validated_streams: frozenset[int] = frozenset()
+    local_a2a_ok = False
+    if comm is not None and ctor_err is None:
+        try:
+            with torch.cuda.device(device):
+                init_stream = torch.cuda.current_stream(device)
+                # Non-default stream so fallback pinning is legal during HIP graph capture.
+                pinned_stream = torch.cuda.Stream(device=device)
+            cap_stream = _get_capture_stream(device)
+            init_ok = _local_a2a_stream_eligible(device, init_stream)
+            cap_ok = cap_stream is not None and _local_a2a_stream_eligible(
+                device, cap_stream
+            )
+            pin_ok = _local_a2a_stream_eligible(device, pinned_stream)
+            local_a2a_ok = init_ok and cap_ok and pin_ok
+            if local_a2a_ok and cap_stream is not None:
+                validated_streams = frozenset(
+                    {
+                        init_stream.cuda_stream,
+                        cap_stream.cuda_stream,
+                        pinned_stream.cuda_stream,
+                    }
+                )
+        except Exception:
+            local_a2a_ok = False
+    all_ready: list[tuple[bool, bool]] = [(False, False)] * cp_group.world_size
     dist.all_gather_object(
-        all_ready, comm is not None and ctor_err is None, group=cpu_group
+        all_ready,
+        (comm is not None and ctor_err is None, local_a2a_ok),
+        group=cpu_group,
     )
-    if not all(all_ready):
+    if not all(ok for ok, _ in all_ready):
         _cleanup_ipc_alloc(
             alloc,
             cpu_group=cpu_group,
@@ -411,10 +486,18 @@ def init_dcp_ll_comm_hip(
     cid = gathered_ids[0]
 
     assert comm is not None
+    a2a_enabled = all(a2a_ok for _, a2a_ok in all_ready)
+    comm = comm._replace(
+        a2a_enabled=a2a_enabled,
+        a2a_stream=pinned_stream if a2a_enabled else None,
+        a2a_validated_streams=validated_streams if a2a_enabled else frozenset(),
+    )
     # Record active ownership BEFORE releasing pending ownership so ownership is never dropped.
     state.by_dev[dev_idx] = _OwnedDcpComm(cid, comm, alloc)
     state.order.append(dev_idx)
     state.active_dev = dev_idx
+    if comm.a2a_enabled and comm.a2a_stream is not None:
+        _ACTIVE_REPLAY_COMM[dev_idx] = comm
     state.pending.remove(alloc)
     return comm
 
@@ -454,6 +537,8 @@ def destroy_all_dcp_ll_comms_hip(cp_group: GroupCoordinator) -> None:
             state.by_dev.pop(dev_idx, None)
             continue
         entry.tearing_down = True
+        if _ACTIVE_REPLAY_COMM.get(dev_idx) is entry.comm:
+            _ACTIVE_REPLAY_COMM.pop(dev_idx, None)
         try:
             _cleanup_ipc_alloc(
                 entry.alloc,
@@ -516,3 +601,27 @@ def dcp_a2a_lse_reduce_or_fallback_hip(
         is_lse_base_on_e=is_lse_base_on_e,
         comm_backend=comm_backend,
     )
+
+
+@contextlib.contextmanager
+def dcp_a2a_replay_stream_scope_hip():
+    """Pin HIP graph replay to the validated a2a_stream if caller uses an unvalidated stream."""
+    if not _ACTIVE_REPLAY_COMM:
+        yield
+        return
+    dev_idx = torch.cuda.current_device()
+    comm = _ACTIVE_REPLAY_COMM.get(dev_idx)
+    if comm is None or not comm.a2a_enabled or comm.a2a_stream is None:
+        yield
+        return
+    caller = torch.cuda.current_stream(dev_idx)
+    if caller.cuda_stream in comm.a2a_validated_streams:
+        yield
+        return
+    pinned = comm.a2a_stream
+    pinned.wait_stream(caller)
+    try:
+        with torch.cuda.stream(pinned):
+            yield
+    finally:
+        caller.wait_stream(pinned)

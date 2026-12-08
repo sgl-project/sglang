@@ -102,7 +102,7 @@ def _run(
         comm = init_dcp_ll_comm_hip(group, device)
         assert comm is not None
         # The top-k signal communicator's input pool is too small to stage the score rows.
-        ag = CustomAllreduce(group.cpu_group, device, max_size=16 << 20)
+        ag = CustomAllreduce(group.cpu_group, device, max_size=64 << 20)
         assert not ag.disabled
         flush = torch.empty(FLUSH_BYTES, dtype=torch.uint8, device=device)
         for rows in row_counts:
@@ -215,7 +215,7 @@ def _run(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rows", default="6,12,18,30,42,64,84,96,128")
+    parser.add_argument("--rows", default="6,12,18,30,42,64,84,96,128,129,288,384")
     parser.add_argument("--context", type=int, default=43520)
     parser.add_argument("--replays", type=int, default=REPLAYS)
     parser.add_argument("--score-step", type=float, default=0.0)

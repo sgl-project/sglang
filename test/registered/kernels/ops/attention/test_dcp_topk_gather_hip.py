@@ -56,11 +56,10 @@ def _batches(gen: torch.Generator) -> list[tuple[list[int], str, Optional[bool]]
         (random_lens, "ties", True),  # threshold ties are cut in thread order
         # one rank holds every winner, so its withheld keys reach the threshold
         (long_lens, "skewed", True),
-        (
-            [3000 + 37 * i for i in range(128)],
-            "distinct",
-            None,
-        ),  # every block the buffer holds
+        ([3000 + 37 * i for i in range(128)], "distinct", None),
+        ([3000 + 37 * i for i in range(129)], "distinct", None),
+        ([3000 + 29 * i for i in range(288)], "ties", True),
+        ([3000 + 19 * i for i in range(384)], "distinct", None),
         # one rank's withheld keys share the threshold's coarse bin with the last winners
         ([WORLD_SIZE * _DIVERGENT_PER_RANK], "divergent", True),
     ]
@@ -276,6 +275,124 @@ class TestDcpTopkGatherHip(CustomTestCase):
             self.fail("dcp_topk_gather_hip test timed out")
         for rank, process in enumerate(processes):
             self.assertEqual(process.exitcode, 0, f"rank {rank} failed")
+
+    @unittest.skipUnless(
+        is_gfx95_supported() and torch.cuda.device_count() >= WORLD_SIZE,
+        "needs eight gfx950 GPUs",
+    )
+    def test_cu_masked_stream_fail_closed(self):
+        import os
+
+        configs = [
+            ({"ROC_GLOBAL_CU_MASK": "ffffffffffffffff"}, ("HSA_CU_MASK",), True),
+            ({"HSA_CU_MASK": "0-7:0-7"}, ("ROC_GLOBAL_CU_MASK",), False),
+        ]
+        for set_env, clear_env, use_stream_mask in configs:
+            port = _get_open_port()
+            saved = {k: os.environ.get(k) for k in (*set_env.keys(), *clear_env)}
+            for k in clear_env:
+                os.environ.pop(k, None)
+            os.environ.update(set_env)
+            context = multiprocessing.get_context("spawn")
+            processes = [
+                context.Process(
+                    target=_run_cu_masked, args=(rank, port, use_stream_mask)
+                )
+                for rank in range(WORLD_SIZE)
+            ]
+            try:
+                for process in processes:
+                    process.start()
+                deadline = time.monotonic() + 180
+                for process in processes:
+                    process.join(max(0, deadline - time.monotonic()))
+                if any(process.is_alive() for process in processes):
+                    for process in processes:
+                        if process.is_alive():
+                            process.terminate()
+                            process.join()
+                    self.fail(f"CU-masked test timed out for {set_env}")
+                for rank, process in enumerate(processes):
+                    self.assertEqual(
+                        process.exitcode, 0, f"rank {rank} failed for {set_env}"
+                    )
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+
+def _run_cu_masked(rank: int, port: int, use_stream_mask: bool) -> None:
+    import ctypes
+
+    from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
+        TOPK,
+        _gather_module,
+    )
+    from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
+        _hip_runtime,
+        destroy_all_dcp_ll_comms_hip,
+        init_dcp_ll_comm_hip,
+    )
+
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=WORLD_SIZE,
+    )
+    group = _Group(rank)
+    hip = _hip_runtime()
+    stream_ptr = ctypes.c_void_p()
+    try:
+        comm = init_dcp_ll_comm_hip(group, device)
+        assert comm is not None
+        gen = torch.Generator().manual_seed(2026)
+        lengths = [3000 + 37 * i for i in range(24)]
+        lens_cpu = torch.tensor(lengths, dtype=torch.int32)
+        pages = -(-max(lengths) // SPAN)
+        table = (
+            torch.randperm(len(lengths) * pages, generator=gen)
+            .view(len(lengths), pages)
+            .to(torch.int32)
+            .to(device)
+        )
+        scores = [_scores(n, "distinct", gen) for n in lengths]
+        all_logits = [
+            _rank_logits(scores, lens_cpu, r, device) for r in range(WORLD_SIZE)
+        ]
+        lens = lens_cpu.to(device)
+        want, want_len = _reference(all_logits, lens, table, rank)
+        logits, local = all_logits[rank]
+        probe_scores = torch.empty(
+            (len(lengths), TOPK), dtype=torch.float32, device=device
+        )
+        torch.cuda.synchronize()
+        if use_stream_mask:
+            mask = (ctypes.c_uint32 * 1)(0xFF)
+            rc = hip.hipExtStreamCreateWithCUMask(ctypes.byref(stream_ptr), 1, mask)
+            assert rc == 0, f"hipExtStreamCreateWithCUMask failed: {rc}"
+            run_stream = torch.cuda.ExternalStream(stream_ptr.value, device=device)
+            with torch.cuda.stream(run_stream):
+                assert _gather_module().grid_size(probe_scores) == 1
+                out, out_len = _fused(logits, local, lens, table, rank, comm)
+            run_stream.synchronize()
+        else:
+            assert _gather_module().grid_size(probe_scores) == 1
+            out, out_len = _fused(logits, local, lens, table, rank, comm)
+            torch.cuda.synchronize()
+        assert torch.equal(out_len, want_len), f"rank {rank} cu-masked len mismatch"
+        assert torch.equal(out, want), f"rank {rank} cu-masked out mismatch"
+        dist.barrier()
+    finally:
+        destroy_all_dcp_ll_comms_hip(group)
+        if stream_ptr.value:
+            hip.hipStreamDestroy(stream_ptr)
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

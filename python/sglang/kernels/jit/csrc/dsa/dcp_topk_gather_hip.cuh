@@ -32,6 +32,7 @@
 
 #include "dcp_topk_hip.cuh"
 #include <cstdint>
+#include <cstdlib>
 #include <custom_all_reduce.cuh>
 
 namespace sglang {
@@ -41,7 +42,7 @@ namespace dcp_topk_gather_hip_detail {
 using namespace dcp_topk_hip_detail;
 
 inline constexpr int kWorld = 8;
-inline constexpr int kMaxRows = 128;
+inline constexpr int kMaxRows = 384;
 inline constexpr int kPerRank = kTopK / kThreads;
 // Measured margin, not a bound: a rank wins about 256 of its candidates, so a cut at 384 or more
 // keys leaves the withheld ones well below the threshold bin.
@@ -87,6 +88,7 @@ struct Params {
   uint32_t* flags[kWorld];        // uncached IPC: [kMaxRows][kWorld] flags after the a2a flags
   // Rank-local: kMaxRows row epochs followed by the cumulative full-row pull count.
   int32_t* __restrict__ state;
+  int32_t rows;
   int32_t rank;
   int32_t span;
 };
@@ -427,43 +429,93 @@ select_full(const Params& p, int row, int64_t off, int len, const float* own, Sm
 __global__ __launch_bounds__(kThreads) void dcp_topk_gather_kernel(const Params p) {
   __shared__ Smem sm;
   const int tid = threadIdx.x;
-  const int row = blockIdx.x;
-  const uint32_t flag = next_flag(p.state[row]);
-  const int64_t off = static_cast<int64_t>(flag & 1u) * kHalfWords + static_cast<int64_t>(row) * kRowWords;
-  const float* own = p.scores + static_cast<int64_t>(row) * kTopK;
-  const int len = p.global_lens[row];
-  const int n_own = rank_count(len, p.rank);
+  for (int row = static_cast<int>(blockIdx.x); row < p.rows; row += static_cast<int>(gridDim.x)) {
+    const uint32_t flag = next_flag(p.state[row]);
+    const int64_t off = static_cast<int64_t>(flag & 1u) * kHalfWords + static_cast<int64_t>(row) * kRowWords;
+    const float* own = p.scores + static_cast<int64_t>(row) * kTopK;
+    const int len = p.global_lens[row];
+    const int n_own = rank_count(len, p.rank);
 
-  OwnKeys own_keys;
-  own_keys.valid = 0;
+    OwnKeys own_keys;
+    own_keys.valid = 0;
 #pragma unroll
-  for (int i = 0; i < kPerRank; ++i) {
-    const int e = i * kThreads + tid;
-    own_keys.key[i] = 0;
-    if (e < n_own) {
-      own_keys.key[i] = ordered_key(own[e]);
-      own_keys.valid |= 1u << i;
+    for (int i = 0; i < kPerRank; ++i) {
+      const int e = i * kThreads + tid;
+      own_keys.key[i] = 0;
+      if (e < n_own) {
+        own_keys.key[i] = ordered_key(own[e]);
+        own_keys.valid |= 1u << i;
+      }
     }
-  }
-  publish_row(p, own_keys, n_own, own, p.data[p.rank] + off, sm);
-  exchange_barrier(p, row, flag);
+    publish_row(p, own_keys, n_own, own, p.data[p.rank] + off, sm);
+    exchange_barrier(p, row, flag);
 
-  const CutOutcome cut = select_cut(p, row, off, len, own_keys, sm);
-  if (cut.result != CutResult::kDone) {
-    if (tid == 0) atomicAdd(&p.state[kMaxRows], 1);
-    lds_barrier();
-    if (cut.result == CutResult::kFullKnownThreshold) {
-      select_full<true>(p, row, off, len, own, sm, cut.t);
-    } else {
-      select_full<false>(p, row, off, len, own, sm, cut.t);
+    const CutOutcome cut = select_cut(p, row, off, len, own_keys, sm);
+    if (cut.result != CutResult::kDone) {
+      if (tid == 0) atomicAdd(&p.state[kMaxRows], 1);
+      lds_barrier();
+      if (cut.result == CutResult::kFullKnownThreshold) {
+        select_full<true>(p, row, off, len, own, sm, cut.t);
+      } else {
+        select_full<false>(p, row, off, len, own, sm, cut.t);
+      }
     }
+    if (tid == 0) p.state[row] = static_cast<int32_t>(flag);
+    if (row + static_cast<int>(gridDim.x) < p.rows) __syncthreads();
   }
-  if (tid == 0) p.state[row] = static_cast<int32_t>(flag);
 }
 
 }  // namespace dcp_topk_gather_hip_detail
 
 struct DcpTopkGatherHip {
+  static uint32_t resolve_grid(const int64_t n_rows, const DLDevice dev) {
+    using namespace dcp_topk_gather_hip_detail;
+    static int cu_count[64] = {};
+    static int max_occ[64] = {};
+    CHECK_HOST(dev.device_id >= 0 && dev.device_id < 64) << "device id " << dev.device_id;
+    int& cus = cu_count[dev.device_id];
+    int& occ = max_occ[dev.device_id];
+    if (cus == 0) {
+      CHECK_HOST(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev.device_id) == hipSuccess)
+          << "hipDeviceGetAttribute failed";
+      CHECK_HOST(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dcp_topk_gather_kernel, kThreads, 0) == hipSuccess)
+          << "hipOccupancyMaxActiveBlocksPerMultiprocessor failed";
+    }
+    CHECK_HOST(cus >= 1 && occ >= 1) << "kernel cannot reside on device: cus=" << cus << " occ=" << occ;
+    int active_cus = 1;
+    const char* hsa_mask = std::getenv("HSA_CU_MASK");
+    const bool has_hsa_mask = (hsa_mask != nullptr && hsa_mask[0] != '\0');
+    if (!has_hsa_mask) {
+      const auto stream = static_cast<hipStream_t>(::TVMFFIEnvGetStream(dev.device_type, dev.device_id));
+      const uint32_t mask_words = static_cast<uint32_t>((cus + 31) / 32);
+      if (mask_words <= 32) {
+        uint32_t cu_mask[32] = {};
+        if (hipExtStreamGetCUMask(stream, mask_words, cu_mask) == hipSuccess) {
+          int masked_cus = 0;
+          for (uint32_t w = 0; w < mask_words; ++w) {
+            uint32_t word = cu_mask[w];
+            const int rem = cus - static_cast<int>(w * 32);
+            if (rem < 32) word &= (1u << rem) - 1u;
+            masked_cus += __builtin_popcount(word);
+          }
+          if (masked_cus > 0) active_cus = masked_cus < cus ? masked_cus : cus;
+        }
+      }
+    }
+    const int64_t max_resident = static_cast<int64_t>(active_cus);
+    return static_cast<uint32_t>(n_rows < max_resident ? n_rows : max_resident);
+  }
+
+  static int64_t grid_size(const tvm::ffi::TensorView scores) {
+    using namespace host;
+    using namespace dcp_topk_gather_hip_detail;
+    auto rows = SymbolicSize{"rows"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA, kDLROCM>();
+    TensorMatcher({rows, kTopK}).with_dtype<float>().with_device(device).verify(scores);
+    return static_cast<int64_t>(resolve_grid(rows.unwrap(), device.unwrap()));
+  }
+
   static void
   run(const tvm::ffi::TensorView scores,
       const tvm::ffi::TensorView positions,
@@ -521,15 +573,7 @@ struct DcpTopkGatherHip {
     // dcp_a2a_hip.py sizes the region; a layout change here must resize it there
     CHECK_HOST(data_bytes == 2 * kHalfWords * static_cast<int64_t>(sizeof(uint32_t)))
         << "top-k IPC region is " << data_bytes << " bytes, the kernel needs " << 2 * kHalfWords * 4;
-    static int cu_count[64] = {};
-    CHECK_HOST(dev.device_id >= 0 && dev.device_id < 64) << "device id " << dev.device_id;
-    int& cus = cu_count[dev.device_id];
-    if (cus == 0) {
-      CHECK_HOST(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev.device_id) == hipSuccess)
-          << "hipDeviceGetAttribute failed";
-    }
-    CHECK_HOST(cus >= n_rows) << "DCP top-k gather needs every row's block resident at once: " << n_rows << " rows on "
-                              << cus << " CUs";
+    const uint32_t grid = resolve_grid(n_rows, dev);
 
     auto* communicator = reinterpret_cast<aiter::CustomAllreduce*>(comm);
     CHECK_HOST(communicator->world_size_ == kWorld) << "DCP top-k gather requires world_size == 8";
@@ -546,6 +590,7 @@ struct DcpTopkGatherHip {
         .data = {},
         .flags = {},
         .state = static_cast<int32_t*>(state.data_ptr()),
+        .rows = static_cast<int32_t>(n_rows),
         .rank = communicator->rank_,
         .span = static_cast<int32_t>(span),
     };
@@ -554,7 +599,7 @@ struct DcpTopkGatherHip {
       params.flags[i] =
           reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(communicator->sg_.signals[i]) + sizeof(aiter::Signal));
     }
-    LaunchKernel(static_cast<uint32_t>(n_rows), kThreads, dev)(dcp_topk_gather_kernel, params);
+    LaunchKernel(grid, kThreads, dev)(dcp_topk_gather_kernel, params);
   }
 };
 

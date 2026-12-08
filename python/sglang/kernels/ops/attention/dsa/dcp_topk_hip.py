@@ -35,8 +35,8 @@ _LOCAL_PER_THREAD = 16
 # A row needing fewer chunks stays in one block: below 3 chunks the merge costs more than
 # the shorter re-reads save on MI355X.
 _LOCAL_MIN_CHUNKS = 3
-# On MI355X the gather wins through the IPC row limit when the baseline includes score exchange.
-GATHER_MAX_ROWS = 128
+# Matches TOPK_MAX_ROWS in dcp_a2a_hip.py (384 covers c48 48x6 and 48x8 verify batches).
+GATHER_MAX_ROWS = 384
 
 
 @cache_once
@@ -79,7 +79,10 @@ def _gather_module() -> Module:
     return load_jit(
         "dcp_topk_gather_hip",
         cuda_files=["dsa/dcp_topk_gather_hip.cuh"],
-        cuda_wrappers=[("run", "DcpTopkGatherHip::run")],
+        cuda_wrappers=[
+            ("run", "DcpTopkGatherHip::run"),
+            ("grid_size", "DcpTopkGatherHip::grid_size"),
+        ],
         extra_include_paths=[f"{AITER_CSRC_DIR}/include"],
     )
 

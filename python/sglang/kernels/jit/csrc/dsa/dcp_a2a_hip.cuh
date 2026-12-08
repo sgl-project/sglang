@@ -23,6 +23,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <custom_all_reduce.cuh>
 
 #ifndef USE_ROCM
@@ -37,7 +38,7 @@ inline constexpr int kWave = 64;
 inline constexpr int kThreads = 512;
 inline constexpr int kWaves = kThreads / kWave;  // 8 waves per CTA
 inline constexpr int kBlocks = 64;
-inline constexpr int kMaxSlots = 1024;
+inline constexpr int kMaxSlots = 4608;
 inline constexpr int kMaxD = 512;
 // Local layout in data[src_rank]: [2 epochs][kWorld dst_ranks][kMaxSlots][kMaxVecsPerSlot]
 inline constexpr int kMaxVecsPerSlot = kMaxD / 8 + 1;  // 65 uint4 = 1040 B
@@ -278,6 +279,25 @@ struct DcpA2aLseKernel {
         hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, dev.device_id) == hipSuccess &&
             cu_count >= kBlocks,
         "DCP IPC a2a requires at least kBlocks CUs for co-residency");
+    const char* hsa_mask = std::getenv("HSA_CU_MASK");
+    RuntimeCheck(
+        hsa_mask == nullptr || hsa_mask[0] == '\0',
+        "DCP IPC a2a requires unmasked HSA_CU_MASK for 64-block co-residency");
+    const auto stream = static_cast<hipStream_t>(::TVMFFIEnvGetStream(dev.device_type, dev.device_id));
+    const uint32_t mask_words = static_cast<uint32_t>((cu_count + 31) / 32);
+    int active_cus = 0;
+    if (mask_words <= 32) {
+      uint32_t cu_mask[32] = {};
+      if (hipExtStreamGetCUMask(stream, mask_words, cu_mask) == hipSuccess) {
+        for (uint32_t w = 0; w < mask_words; ++w) {
+          uint32_t word = cu_mask[w];
+          const int rem = cu_count - static_cast<int>(w * 32);
+          if (rem < 32) word &= (1u << rem) - 1u;
+          active_cus += __builtin_popcount(word);
+        }
+      }
+    }
+    RuntimeCheck(active_cus >= kBlocks, "DCP IPC a2a requires at least kBlocks active CUs on the launch stream");
 
     auto* communicator = reinterpret_cast<aiter::CustomAllreduce*>(comm);
     RuntimeCheck(communicator->world_size_ == kWorld, "DCP IPC a2a requires world_size == 8");
