@@ -2133,6 +2133,8 @@ class AiterAttnBackend(AttentionBackend):
         # preserve already prepared Q and speculative/diffusion modes.
         if (
             self._fp8_prefill_q_enabled
+            # Single-sequence chunks retain Q to avoid long-context slowdown.
+            and bs > 1
             and q_descale is None
             and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         ):

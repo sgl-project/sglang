@@ -98,6 +98,29 @@ def run(case, sinks=None):
     )
 
 
+def test_single_sequence_prefix_chunk_preserves_original_q(case):
+    """Opting in must not quantize a single sequence's cached-prefix chunk."""
+    backend, _, batch, q, _, quant, attention = case
+    configure(backend, enabled=True)
+    batch.batch_size = 1
+    batch.seq_lens = torch.tensor([32], dtype=torch.int32)
+    backend.forward_metadata.kv_indices = backend.forward_metadata.kv_indices[:1]
+    backend.forward_metadata.qo_indptr = torch.tensor(
+        [0, q.shape[0]], dtype=torch.int32
+    )
+    backend.forward_metadata.max_q_len = q.shape[0]
+    output = run(case)
+    quant.assert_not_called()
+    observed = attention.call_args.kwargs
+    assert observed["q"].dtype == torch.bfloat16
+    assert observed["q"].data_ptr() == q.data_ptr()
+    assert observed["q_descale"] is None
+    assert observed["k_descale"] is backend.k_scale
+    assert observed["v_descale"] is backend.v_scale
+    assert observed["cu_seqlens_q"] is backend.forward_metadata.qo_indptr
+    assert output.data_ptr() == batch._attn_output.data_ptr()
+
+
 @pytest.mark.parametrize(
     "enabled,fp8_kv,window,layout",
     [
