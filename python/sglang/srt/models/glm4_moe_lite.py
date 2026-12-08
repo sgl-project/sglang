@@ -90,6 +90,7 @@ from sglang.srt.models.deepseek_common.utils import (
     quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
+from sglang.srt.models.glm_nextn_utils import glm_nextn_layer_prefix
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import BumpAllocator, LazyValue, is_npu
 
@@ -867,18 +868,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         is_nextn=False,
         params_dict=None,
     ):
-        if is_nextn:
-            if hasattr(self.config, "num_nextn_predict_layers"):
-                num_nextn_layers = self.config.num_nextn_predict_layers
-                assert num_nextn_layers == 1, "Only 1 nextn layer is supported"
-                # compatible with old design
-                nextn_layer_id = (
-                    0
-                    if self.config.num_hidden_layers == 1
-                    else self.config.num_hidden_layers
-                )
-            else:
-                raise ValueError("num_nextn_predict_layers is not in the config")
+        nextn_layer_prefix = glm_nextn_layer_prefix(self.config) if is_nextn else None
 
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -925,7 +915,6 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         cached_a_proj = {} if fuse_qkv_a_proj else None
 
         if is_nextn:
-            nextn_layer_prefix = f"model.layers.{nextn_layer_id}"
             nextn_spec_weight_names = [
                 "shared_head.norm",
                 "eh_proj",
@@ -933,7 +922,6 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                 "hnorm",
             ]
         else:
-            nextn_layer_prefix = None
             nextn_spec_weight_names = []
 
         if params_dict is None:
@@ -951,7 +939,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                         ):
                             continue
             else:
-                if nextn_layer_prefix and not name.startswith(nextn_layer_prefix):
+                if nextn_layer_prefix and not name.startswith(nextn_layer_prefix + "."):
                     continue
 
                 if nextn_layer_prefix is not None:  # mtp

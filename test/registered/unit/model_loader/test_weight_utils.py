@@ -48,11 +48,16 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_deepseek_nextn_checkpoint_prefix(self):
-        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+    def test_glm_nextn_checkpoint_prefix(self):
         from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLMNextN
+        from sglang.srt.models.glm4_moe_lite_nextn import Glm4MoeLiteForCausalLMNextN
+        from sglang.srt.models.glm4_moe_nextn import Glm4MoeForCausalLMNextN
 
-        for cls in (DeepseekV3ForCausalLMNextN, GlmMoeDsaForCausalLMNextN):
+        for cls in (
+            GlmMoeDsaForCausalLMNextN,
+            Glm4MoeForCausalLMNextN,
+            Glm4MoeLiteForCausalLMNextN,
+        ):
             for layers, prefix in ((1, "model.layers.0."), (78, "model.layers.78.")):
                 with self.subTest(model=cls.__name__, layers=layers):
                     model = cls.__new__(cls)
@@ -61,15 +66,21 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                     )
                     self.assertEqual(model.required_weight_prefix, prefix)
 
-    def test_multimodal_glm_nextn_does_not_opt_in_to_one_prefix(self):
+    def test_other_nextn_models_do_not_opt_in_to_one_prefix(self):
+        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
         from sglang.srt.models.glm5_next_nextn import (
             Glm5NextForConditionalGenerationNextN,
         )
+        from sglang.srt.models.glm_ocr_nextn import GlmOcrForConditionalGenerationNextN
 
-        model = Glm5NextForConditionalGenerationNextN.__new__(
-            Glm5NextForConditionalGenerationNextN
-        )
-        self.assertIsNone(model.required_weight_prefix)
+        for cls in (
+            DeepseekV3ForCausalLMNextN,
+            Glm5NextForConditionalGenerationNextN,
+            GlmOcrForConditionalGenerationNextN,
+        ):
+            with self.subTest(model=cls.__name__):
+                model = cls.__new__(cls)
+                self.assertIsNone(getattr(model, "required_weight_prefix", None))
 
     def test_indexed_shard_selection_preserves_order(self):
         _write_index(

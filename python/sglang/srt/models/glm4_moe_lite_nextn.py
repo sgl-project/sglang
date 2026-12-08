@@ -39,6 +39,7 @@ from sglang.srt.models.glm4_moe_lite import (
     Glm4MoeLiteDecoderLayer,
     Glm4MoeLiteForCausalLM,
 )
+from sglang.srt.models.glm_nextn_utils import GlmNextNWeightPrefixMixin
 from sglang.srt.models.utils import npu_draft_quant_config
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
@@ -135,7 +136,7 @@ class Glm4MoeLiteModelNextN(nn.Module):
         return hidden_states
 
 
-class Glm4MoeLiteForCausalLMNextN(Glm4MoeLiteForCausalLM):
+class Glm4MoeLiteForCausalLMNextN(GlmNextNWeightPrefixMixin, Glm4MoeLiteForCausalLM):
     # The draft checkpoint reports the NextN architecture name.
     fused_shared_experts_architecture = "Glm4MoeLiteForCausalLMNextN"
 
