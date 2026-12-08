@@ -34,7 +34,10 @@ class _ThreadStartFails:
         pass
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.version.cuda is not None,
+    "staging runs on NVIDIA builds only",
+)
 class TestCopyToHost(CustomTestCase):
     def setUp(self):
         # Three copy threads split a 1 KiB chunk at offsets that are not aligned.
@@ -153,12 +156,17 @@ class TestCopyToHost(CustomTestCase):
 
         gpu = torch.randn(1024).cuda()
         with patch.object(torch, "empty", side_effect=pinned_allocation_fails):
-            with self.subTest("pinned allocation fails"):
+            with (
+                self.subTest("pinned allocation fails"),
+                patch.object(host_copy, "is_pin_memory_available", return_value=True),
+            ):
                 self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
                 self.assertIsNone(host_copy._staging.buffer)
                 # A failed pin is not paid again by the next copies.
                 self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
                 self.assertEqual(len(pin_attempts), 1)
+            # Without this the failed pin's cooldown alone would skip pinning below.
+            self._reset()
             pin_attempts.clear()
             with (
                 self.subTest("pinning disabled"),
