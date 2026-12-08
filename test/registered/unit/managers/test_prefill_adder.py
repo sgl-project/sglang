@@ -1701,7 +1701,9 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(admitted, expected)
                 req = self._req_after_cached_prefix("a")
 
-                adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
 
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual(budget.window_offsets["swa"], admitted)
