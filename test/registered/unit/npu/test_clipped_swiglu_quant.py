@@ -51,7 +51,10 @@ class TestClippedSwigluQuant(unittest.TestCase):
                         quantized[~valid], torch.zeros_like(quantized[~valid])
                     )
                     torch.testing.assert_close(
-                        scale[~valid], torch.full_like(scale[~valid], 1e-30), rtol=0, atol=0
+                        scale[~valid],
+                        torch.full_like(scale[~valid], 1e-30),
+                        rtol=0,
+                        atol=0,
                     )
 
 
