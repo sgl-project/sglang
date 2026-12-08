@@ -1062,5 +1062,46 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
 
 
+class TestStep5Overrides(CustomTestCase):
+    def _overrides(self, **options):
+        from sglang.srt.arg_groups.model_overrides.step5 import _step5_overrides
+
+        args = SimpleNamespace(
+            **{
+                "kv_cache_dtype": "auto",
+                "speculative_algorithm": None,
+                "enable_hierarchical_cache": False,
+                "disaggregation_mode": "null",
+                "pp_size": 1,
+                "attn_dp_size": 1,
+                "moe_a2a_backend": "none",
+                "enable_eplb": False,
+                "page_size": None,
+                "boundary_reduction": "auto",
+                "attention_backend": None,
+                "prefill_attention_backend": None,
+                "decode_attention_backend": None,
+                "moe_runner_backend": "auto",
+                **options,
+            }
+        )
+        with override_platform(is_cuda=True, device_sm=100, is_sm100=True):
+            return _step5_overrides(args, None)
+
+    def test_triton_on_both_phase_flags_is_accepted(self):
+        overrides = self._overrides(
+            prefill_attention_backend="triton", decode_attention_backend="triton"
+        )
+        self.assertEqual(overrides["attention_backend"], "triton")
+
+    def test_non_triton_phase_backend_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "triton"):
+            self._overrides(attention_backend="triton", decode_attention_backend="fa4")
+
+    def test_eplb_is_rejected_at_startup(self):
+        with self.assertRaisesRegex(ValueError, "--enable-eplb"):
+            self._overrides(enable_eplb=True)
+
+
 if __name__ == "__main__":
     unittest.main()

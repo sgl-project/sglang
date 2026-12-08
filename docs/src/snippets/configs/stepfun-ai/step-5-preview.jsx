@@ -109,6 +109,8 @@ export const config = {
     h200: "lmsysorg/sglang:step-5-preview",
   },
 
+  runModes: ["docker"],
+
   github: {
     cookbookModel: "stepfun-ai/Step-5-Preview",
   },

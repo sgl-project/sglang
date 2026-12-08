@@ -495,7 +495,7 @@ class Step5Attention(nn.Module):
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.contiguous().view(-1, self.num_kv_heads, self.head_dim)
-        if is_in_breakable_cuda_graph():
+        if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
             output = q.new_empty((q.shape[0], self.num_heads * self.head_dim))
             self._eager_attention(
                 q=q,
@@ -848,9 +848,6 @@ class Step5ForCausalLM(nn.Module):
             else:
                 param.weight_loader(param, weight, shard)
             loaded_params.add(target)
-        missing = params_dict.keys() - loaded_params
-        if missing:
-            raise ValueError(f"Step5 weights not loaded: {sorted(missing)[:16]}")
         return loaded_params
 
 

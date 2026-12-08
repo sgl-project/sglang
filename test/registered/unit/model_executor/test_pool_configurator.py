@@ -307,6 +307,39 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(used, available)
         self.assertGreater(used, available * 0.99)
 
+    def test_step5_budget_leaves_room_for_request_slot_rings(self):
+        from sglang.srt.configs.step5 import Step5Config
+
+        mr = self._make_swa_runner(full_layers=4, swa_layers=12)
+        mr.model_config.hf_config = Step5Config(
+            sparse_config={
+                "proxy_dim": 256,
+                "sparse_indexer_num_heads": 16,
+                "sparse_indexer_rope_dim": 32,
+                "sparse_indexer_num_k_heads": 1,
+                "num_provider_groups": 4,
+                "region_block_size": 8,
+                "topk": 512,
+            }
+        )
+        mr.resolve_max_num_reqs = lambda token_capacity: 64
+        available = 10_000_000
+        with mock_cpu_env():
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            config = create_memory_pool_configurator(mr).calculate_pool_sizes(
+                available, 1
+            )
+        full_tokens = config.full_max_total_num_tokens
+        index_keys = full_tokens * (256 // 8) * 4
+        rings = (64 + 1) * (2 * 8 * 256 * 2 + 8 * 8) * 4
+        self.assertGreater(full_tokens, 0)
+        self.assertLessEqual(
+            _actual_memory_used(mr, config) + index_keys + rings, available
+        )
+
     def test_draft_does_not_inherit_target_shared_byte_budget(self):
         """A separate draft pool must not allocate the target's byte envelope again."""
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator

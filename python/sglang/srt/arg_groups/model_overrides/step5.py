@@ -2,11 +2,7 @@
 
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import (
-    _register_for,
-    is_attention_backend_not_set,
-    resolving_view,
-)
+from sglang.srt.arg_groups.model_override_base import _register_for, resolving_view
 from sglang.srt.runtime_context import get_platform
 
 
@@ -25,12 +21,19 @@ def _validate_features(cfg: Any, *, page_size: int) -> None:
         raise ValueError("Step5 does not support attention data parallelism yet")
     if cfg.moe_a2a_backend != "none":
         raise ValueError("Step5 supports only --moe-a2a-backend none")
+    if cfg.enable_eplb:
+        raise ValueError("Step5 does not support --enable-eplb yet")
     if cfg.page_size not in (None, page_size):
         raise ValueError(f"Step5 requires --page-size {page_size}")
     if cfg.boundary_reduction not in ("auto", "ar"):
         raise ValueError("Step5 supports only --boundary-reduction ar")
-    if not is_attention_backend_not_set(cfg) and cfg.attention_backend != "triton":
-        raise ValueError("Step5 supports only --attention-backend triton")
+    requested = (
+        cfg.attention_backend,
+        cfg.prefill_attention_backend,
+        cfg.decode_attention_backend,
+    )
+    if any(backend not in (None, "triton") for backend in requested):
+        raise ValueError("Step5 supports only the triton attention backend")
 
 
 def _moe_runner_backend(cfg: Any) -> str:

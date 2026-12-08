@@ -37,7 +37,11 @@ from sglang.srt.configs.model_config import (
     uses_compressed_kv_attention,
     uses_minimax_m3_packed_nvfp4_kv,
 )
-from sglang.srt.configs.step5 import Step5Config, parse_step5_attention_profile
+from sglang.srt.configs.step5 import (
+    Step5AttentionProfile,
+    Step5Config,
+    parse_step5_attention_profile,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.allocation_sizing import get_max_decode_ahead
@@ -233,12 +237,27 @@ def _get_dsa_cache_layer_ids(kvc: KVCacheConfigurator, num_layers: int) -> list[
     return layer_ids
 
 
-def _step5_index_key_bytes_per_token(model_config: ModelConfig) -> int:
+def _step5_profile(model_config: ModelConfig) -> Step5AttentionProfile | None:
     text_config = model_config.hf_config.get_text_config()
     if not isinstance(text_config, Step5Config):
+        return None
+    return parse_step5_attention_profile(text_config)
+
+
+def _step5_index_key_bytes_per_token(model_config: ModelConfig) -> int:
+    profile = _step5_profile(model_config)
+    if profile is None:
         return 0
-    profile = parse_step5_attention_profile(text_config)
     return profile.index_head_dim // profile.region_size
+
+
+def _step5_request_slot_bytes_per_layer(model_config: ModelConfig) -> int:
+    profile = _step5_profile(model_config)
+    if profile is None:
+        return 0
+    ring_bytes = profile.region_size * profile.index_head_dim * torch.bfloat16.itemsize
+    tag_bytes = profile.region_size * torch.int64.itemsize
+    return 2 * ring_bytes + tag_bytes
 
 
 def _get_dsv4_compress_state_dtype_sizes() -> tuple[int, int]:
@@ -877,6 +896,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         self._full_layers_num = len(kvc.layer_info.full_attention_layer_ids)
         self._swa_layers_num = len(kvc.layer_info.swa_attention_layer_ids)
+        self._request_slot_bytes = (
+            _step5_request_slot_bytes_per_layer(model_config) * self._full_layers_num
+        )
+        self._resolve_max_num_reqs = kvc.resolve_max_num_reqs
         assert self._swa_layers_num > 0, (
             "Hybrid SWA model must have at least one SWA layer"
         )
@@ -1153,9 +1176,17 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             dflash_draft_follows_swa=self._draft_follows_swa,
         )
 
+    def _request_slot_state_bytes(self, available_bytes: int) -> int:
+        if self._request_slot_bytes == 0:
+            return 0
+        token_capacity = int(available_bytes // self._cell_size)
+        num_req_slots = self._resolve_max_num_reqs(token_capacity) + 1
+        return num_req_slots * self._request_slot_bytes
+
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
+        available_bytes -= self._request_slot_state_bytes(available_bytes)
         if self._enable_unified_memory and self._full_layers_num > 0:
             max_total_num_tokens = self._max_unified_full_tokens(
                 available_bytes, page_size
@@ -1240,6 +1271,7 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
+        available_bytes -= self._request_slot_state_bytes(available_bytes)
         # SWA pool sized tightly from the cap; the rest of the budget goes to full.
         swa_tokens = ceil_align(self._swa_cap, page_size)
         fixed_swa_bytes = swa_tokens * self._swa_cell_bytes()

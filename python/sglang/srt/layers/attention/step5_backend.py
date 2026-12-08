@@ -18,6 +18,7 @@ from sglang.srt.configs.step5 import (
     Step5AttentionProfile,
     parse_step5_attention_profile,
 )
+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -364,30 +365,31 @@ def _allocate_indexer_states(
         1,
         index_head_dim,
     )
-    compressed_index_keys = torch.empty(
-        (
-            num_layers,
-            num_pages,
-            kv_pool.page_size // region_size,
-            1,
-            index_head_dim,
-        ),
-        dtype=torch.uint8,
-        device=device,
-    )
-    # Pending index keys and compression logits for non-online R8,
-    # indexed by layer, request slot and absolute-position residue.
-    index_key_ring = torch.empty(ring_shape, dtype=torch.bfloat16, device=device)
-    # Z contains per-channel compression logits, not block_idx scores.
-    compression_logits_ring = torch.empty(
-        ring_shape, dtype=torch.bfloat16, device=device
-    )
-    index_positions = torch.full(
-        (num_layers, num_req_slots, region_size),
-        -1,
-        dtype=torch.int64,
-        device=device,
-    )
+    with full_pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+        compressed_index_keys = torch.empty(
+            (
+                num_layers,
+                num_pages,
+                kv_pool.page_size // region_size,
+                1,
+                index_head_dim,
+            ),
+            dtype=torch.uint8,
+            device=device,
+        )
+        # Pending index keys and compression logits for non-online R8,
+        # indexed by layer, request slot and absolute-position residue.
+        index_key_ring = torch.empty(ring_shape, dtype=torch.bfloat16, device=device)
+        # Z contains per-channel compression logits, not block_idx scores.
+        compression_logits_ring = torch.empty(
+            ring_shape, dtype=torch.bfloat16, device=device
+        )
+        index_positions = torch.full(
+            (num_layers, num_req_slots, region_size),
+            -1,
+            dtype=torch.int64,
+            device=device,
+        )
     return {
         layer_id: Step5LayerIndexerState(
             compressed_index_keys=compressed_index_keys[index],
