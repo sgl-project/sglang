@@ -60,7 +60,6 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
-    is_fp8_fnuz,
     saturate_to_fp8_range,
 )
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
@@ -129,7 +128,6 @@ _is_xpu = is_xpu()
 _cpu_has_amx_support = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
-_is_fp8_fnuz = is_fp8_fnuz()
 # `SGLANG_AITER_KV_CACHE_LAYOUT` is only meaningful on the ROCm AITER backend
 # (HIP + --enable-aiter / SGLANG_USE_AITER=1). On any other platform / backend
 # the SHUFFLE 5D pool layout has no consumer kernels, so the env var is
