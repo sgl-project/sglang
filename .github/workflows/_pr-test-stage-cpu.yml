@@ -13,7 +13,7 @@ on:
         type: string
         required: true
       check_changes:
-        description: 'toJson(needs.check-changes.outputs). Read via fromJson(...).main_package / processor / server_args_docs / continue_on_error / partition_model_sha.'
+        description: 'toJson(needs.check-changes.outputs). Read via fromJson(...).main_package / processor / server_args_docs / vlm / continue_on_error / partition_model_sha.'
         type: string
         required: true
       caller_inputs:
@@ -38,6 +38,8 @@ on:
 # CUDA-only entries it also sets, which have no consumer on a hosted CPU runner.
 env:
   SGLANG_IS_IN_CI: true
+  # Matches /rerun-test, which runs CPU tests with invariant checks on.
+  SGLANG_ENABLE_ASYNC_ASSERT: true
   SKIP_PR_TEST_HEALTH_CHECK: ${{ (fromJson(inputs.caller_inputs).skip_pr_test_health_check || fromJson(inputs.caller_inputs).test_parallel_dispatch || fromJson(inputs.caller_inputs).run_all_tests) && 'true' || 'false' }}
   PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
   USE_VENV: false
@@ -49,7 +51,7 @@ jobs:
     # emits a skipped entry for wait-for-jobs to match. The schedule /
     # parallel-dispatch / !failure() half stays on the caller, where the
     # `needs` context it guards actually lives.
-    if: fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).processor == 'true' || fromJson(inputs.check_changes).server_args_docs == 'true'
+    if: fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).processor == 'true' || fromJson(inputs.check_changes).server_args_docs == 'true' || fromJson(inputs.check_changes).vlm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
