@@ -454,6 +454,20 @@ The ModelOpt FP8 path needs sm89+. On Ampere GPUs (A100, A6000, RTX 30xx), `int8
 - Use all four components. Quantizing `action_expert` alone measured lower on LIBERO-10 (−1.6 pp) and saves little time.
 - INT8 changes action numerics. Validate closed-loop success on your own checkpoint before deploying.
 
+### 6.7 FP8 Projections on sm89+
+
+On Ada, Hopper and Blackwell GPUs, `fp8_components` applies the same online W8A8 contract with FP8 (E4M3) instead of INT8. The INT8 GEMM has no sm120 kernel, so this is the option for RTX 5090 and RTX PRO 6000 workstations. Quantize the prefix only:
+
+```json File
+{
+  "fp8_components": ["paligemma", "vision", "projector"]
+}
+```
+
+- Weights use per-output-channel scales computed at load, and activations are quantized per token at runtime. No calibration data or new checkpoint is needed. It cannot be combined with `int8_components` or a ModelOpt FP8 checkpoint.
+- On one RTX 5090 with `lerobot/pi05_libero_base`, the prefix pass dropped from 25.3 ms to 18.6 ms. Adding `action_expert` made the denoise slower (31.6 ms to 44.7 ms), because its small matrices do not amortize the activation quantization.
+- FP8 changes action numerics: on 32 LIBERO frames with fixed noise, actions differed from BF16 by 0.0023 on average (0.051 at most). Validate closed-loop success on your own checkpoint before deploying.
+
 ## 7. OpenPI Comparison Benchmark
 
 Use `bench_pi05_openpi.py` when you need a side-by-side latency and action-difference report against the OpenPI policy implementation. Start the SGLang Pi0.5 server first for HTTP or websocket modes, then run the benchmark from the SGLang repository root:
