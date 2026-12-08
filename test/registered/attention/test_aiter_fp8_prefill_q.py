@@ -1,9 +1,11 @@
 """Static-Q prefill wiring, independent FP32 accuracy bounds and graph replay.
 
-The precision fixtures bound max output error by 8% of calibrated max |V| plus
-0.005 for BF16 output rounding. Saturation fixtures use small K descales to keep
-score perturbations bounded; this is a controlled numerical envelope, not a
-model accuracy guarantee. The FP32 reference reads the original BF16 Q directly.
+Boundary fixtures bound max output error by 2% of calibrated max |V| plus 0.005
+for BF16 output rounding; saturation fixtures allow 4% and use small K descales
+to keep score perturbations bounded. Both reject a sign-flipped-Q reference.
+Small Q explicitly flushes to zero and checks the bounded impact of flat scores;
+it is not discriminating precision evidence. This controlled numerical envelope
+is not a model accuracy guarantee. The FP32 reference reads original BF16 Q.
 """
 
 import sys
@@ -45,6 +47,8 @@ def _case(
     backend.q_scale = torch.ones(1, device=device)
     backend.k_scale = torch.tensor([0.2], device=device)
     backend.v_scale = torch.tensor([0.3], device=device)
+    # Reuse a fixed page table through Muse's metadata shortcut for kernel
+    # numerics; this fixture does not exercise generic page-table construction.
     backend.muse_reuse_extend_metadata = True
     backend.muse_extend_gluon = False
     block_table = torch.arange(8, device=device, dtype=torch.int32).view(2, 4)
@@ -204,18 +208,35 @@ def _precision_input(case, profile):
         # error envelope instead of asserting universal saturation accuracy.
         backend.k_scale.fill_(0.002)
     elif profile == "small":
-        shaped.copy_(torch.randn_like(shaped) * 0.0005)
+        # Below the round-to-zero threshold for both e4m3fn and e4m3fnuz.
+        shaped.uniform_(-0.00025, 0.00025)
     else:
         raise AssertionError(profile)
 
 
-def _assert_precision(case, actual, lengths):
+def _assert_precision(case, actual, lengths, profile):
     reference = _fp32_reference(case, lengths)
     backend, _, _, _, _, v, _ = case
     value_bound = (v.float() * backend.v_scale).abs().amax()
+    fraction = 0.04 if profile == "saturation" else 0.02
+    tolerance = fraction * value_bound + 0.005
     error = (actual.float() - reference).abs().amax()
     assert torch.isfinite(actual).all()
-    assert error <= 0.08 * value_bound + 0.005, (error, value_bound)
+    assert error <= tolerance, (profile, error, tolerance)
+    if profile != "small":
+        # A wrong Q sign must fail the same bound, proving fixture sensitivity.
+        negated_case = (*case[:3], -case[3], *case[4:])
+        wrong_reference = _fp32_reference(negated_case, lengths)
+        wrong_error = (wrong_reference - reference).abs().amax()
+        assert wrong_error > tolerance, (profile, wrong_error, tolerance)
+
+
+def _assert_small_q_flushes_to_zero(case):
+    """Small-Q coverage checks flat-score impact, not distinguishable Q precision."""
+    backend, _, _, q, *_ = case
+    prepared_q, _ = backend._quantize_q_fp8(q)
+    assert torch.count_nonzero(q) > 0
+    assert torch.count_nonzero(prepared_q.float()) == 0
 
 
 @pytest.mark.parametrize(
@@ -224,7 +245,6 @@ def _assert_precision(case, actual, lengths):
         (64, 0.0, -1, ForwardMode.EXTEND, "boundary"),
         (512, 2.0, -1, ForwardMode.MIXED, "boundary"),
         (64, 2.0, 33, ForwardMode.EXTEND, "saturation"),
-        (512, 2.0, 33, ForwardMode.MIXED, "small"),
     ],
 )
 def test_static_q_bounded_against_original_q_fp32(
@@ -237,7 +257,22 @@ def test_static_q_bounded_against_original_q_fp32(
     actual = _run(case)
     assert actual.data_ptr() == case[2]._attn_output.data_ptr()
     assert torch.equal(case[-1].view(torch.int16), before.view(torch.int16))
-    _assert_precision(case, actual, lengths)
+    _assert_precision(case, actual, lengths, profile)
+
+
+def test_static_small_q_flush_to_zero_has_bounded_flat_score_impact(
+    hip_device, monkeypatch
+):
+    """Subnormal Q flushes to zero; bound its impact without claiming discrimination."""
+    lengths = (2, 3)
+    case = _case(monkeypatch, True, 33, lengths, 512, 2.0, ForwardMode.MIXED)
+    _precision_input(case, "small")
+    before = case[-1].clone()
+    _assert_small_q_flushes_to_zero(case)
+    actual = _run(case)
+    assert actual.data_ptr() == case[2]._attn_output.data_ptr()
+    assert torch.equal(case[-1].view(torch.int16), before.view(torch.int16))
+    _assert_precision(case, actual, lengths, "small")
 
 
 def test_static_q_graph_replays_changed_q_and_ragged_lengths(hip_device, monkeypatch):
@@ -260,6 +295,8 @@ def test_static_q_graph_replays_changed_q_and_ragged_lengths(hip_device, monkeyp
         ((2, 3), "saturation"),
     ):
         _precision_input(case, profile)
+        if profile == "small":
+            _assert_small_q_flushes_to_zero(case)
         backend.forward_metadata.qo_indptr.copy_(
             torch.tensor([0, lengths[0], 5], device="cuda", dtype=torch.int32)
         )
@@ -271,7 +308,7 @@ def test_static_q_graph_replays_changed_q_and_ragged_lengths(hip_device, monkeyp
         before = q.clone()
         graph.replay()
         torch.testing.assert_close(q, before, rtol=0, atol=0)
-        _assert_precision(case, captured, lengths)
+        _assert_precision(case, captured, lengths, profile)
 
 
 if __name__ == "__main__":
