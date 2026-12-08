@@ -2732,6 +2732,25 @@ class ActiveRanksOutput(BaseReq, kw_only=True):
     status: List[bool]
 
 
+class DecodeRankBindReq(BaseReq, kw_only=True):
+    """Decode DP rank -> DP controller: this request's prefill is complete;
+    which rank decodes it? (SGLANG_DISAGG_DECODE_LATE_RANK_BIND)"""
+
+    home_rank: int
+    prefill_dp_rank: Optional[int] = None
+
+
+class DecodeRankBindOutput(BaseReq, kw_only=True):
+    """DP controller -> decode DP rank: the answer to a DecodeRankBindReq.
+
+    The arrival rank gets ``target_rank`` (itself: allocate and receive; another
+    rank: drop the request silently). The target of a move gets the same message
+    with ``moved_in`` set, right before the request itself."""
+
+    target_rank: int
+    moved_in: bool = False
+
+
 class ElasticScaleUpdateReq(BaseReq, kw_only=True):
     """Report scale completion in physical EP and logical DP-slot units."""
 

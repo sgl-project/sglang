@@ -898,6 +898,18 @@ class Envs:
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
+    # Disaggregated decode with several DP ranks and the prefill_complete
+    # allocation policy: choose a request's decode rank when its prefill is
+    # complete (least bound requests) instead of when the request arrives. The
+    # rank the request arrived on only waits for the prefill; the DP controller
+    # then keeps the request there or re-sends it to another rank.
+    SGLANG_DISAGG_DECODE_LATE_RANK_BIND = EnvBool(False)
+    # Keep the arrival rank when it holds at most this many requests more than
+    # the least loaded rank.
+    SGLANG_DISAGG_DECODE_LATE_RANK_BIND_STAY_SLACK = EnvInt(0)
+    # A request the router pinned to a rank (routed_dp_rank) leaves that rank
+    # only when the rank already holds this many requests.
+    SGLANG_DISAGG_DECODE_LATE_RANK_BIND_PIN_CAP = EnvInt(16)
     # Seconds a unified-memory page move waits for network transfers before it
     # fails; unset: past the bootstrap, waiting and deferred-release timeouts.
     SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT = EnvFloat(None)

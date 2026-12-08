@@ -126,6 +126,16 @@ class Bootstrap(_Message):
     required_dst_info_num: int
 
 
+class BootstrapRebind(_Message):
+    """Decode rank -> prefill rank under deferred decode allocation: this rank
+    takes the room over from the decode rank that waited for the prefill (late
+    decode-rank binding). Readiness and the room's later status go here."""
+
+    room: int
+    host: str
+    port: int
+
+
 class ChunkReady(_Message):
     """Prefill rank -> decode rank: a staging chunk's RDMA write completed."""
 

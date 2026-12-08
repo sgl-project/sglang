@@ -49,12 +49,17 @@ from sglang.srt.disaggregation.common.header import (
     has_wire_header,
     peek_msg_type,
 )
-from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_TAG,
+    BOOTSTRAP_REBIND_TAG,
+    BOOTSTRAP_TAG,
+)
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
     AckTarget,
     Bootstrap,
+    BootstrapRebind,
     ChunkReady,
     Inbound,
     KvStatus,
@@ -1130,7 +1135,7 @@ class CommonKVManager(BaseKVManager):
             return False
         if has_wire_header(msg[0]):
             return self._handle_versioned_bootstrap_message(msg)
-        if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG):
+        if msg[0] not in (BOOTSTRAP_TAG, BOOTSTRAP_REBIND_TAG, ABORT_TAG):
             return False
         try:
             room = int(msg[1])
@@ -1145,11 +1150,19 @@ class CommonKVManager(BaseKVManager):
                 room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
             )
             return True
+        if msg[0] == BOOTSTRAP_REBIND_TAG:
+            self.note_peer_wire_version(endpoint[0], endpoint[1], LEGACY_WIRE)
+            self._rebind_bootstrap_room(room, endpoint)
+            return True
         self._fail_bootstrap_room(room)
         return False
 
     def _handle_versioned_bootstrap_message(self, msg: List[bytes]) -> bool:
-        if peek_msg_type(msg[0]) not in (MsgType.BOOTSTRAP, MsgType.ABORT):
+        if peek_msg_type(msg[0]) not in (
+            MsgType.BOOTSTRAP,
+            MsgType.BOOTSTRAP_REBIND,
+            MsgType.ABORT,
+        ):
             return False
         inbound = self.decode_versioned(msg)
         if inbound is None:
@@ -1166,9 +1179,18 @@ class CommonKVManager(BaseKVManager):
                 ),
             )
             return True
+        if isinstance(body, BootstrapRebind):
+            self.note_peer_wire_version(body.host, body.port, inbound.version)
+            self._rebind_bootstrap_room(body.room, (body.host, body.port))
+            return True
         if isinstance(body, AbortNotification):
             self._fail_bootstrap_room(body.room)
         return False
+
+    def _rebind_bootstrap_room(self, room: int, endpoint: Tuple[str, int]) -> None:
+        # Late decode-rank binding: another decode rank takes the room over
+        # after readiness; later status goes to it.
+        self._notify_bootstrap(room, self.deferred_bootstrap.rebind(room, endpoint))
 
     def _fail_bootstrap_room(self, room: int) -> None:
         # Retain cancellation even if it beats source creation. Let the backend
@@ -3174,6 +3196,9 @@ class CommonKVReceiver(BaseKVReceiver):
         self.init_time: Optional[float] = None
         self._prefill_wait_start: Optional[float] = None
         self.abort_notified: bool = False
+        # Late decode-rank binding: this rank takes over a room whose prefill
+        # is already complete, so init() sends REBIND instead of BOOTSTRAP.
+        self.rebind: bool = False
         self._abort_generation: Optional[int] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
         self._owns_bootstrap_room = not (
@@ -3259,7 +3284,13 @@ class CommonKVReceiver(BaseKVReceiver):
                 with lock:
                     sock.send_multipart(
                         self.encode_to_prefill(
-                            Bootstrap(
+                            BootstrapRebind(
+                                room=self.bootstrap_room,
+                                host=self.kv_mgr.local_ip,
+                                port=self.kv_mgr.rank_port,
+                            )
+                            if self.rebind
+                            else Bootstrap(
                                 room=self.bootstrap_room,
                                 host=self.kv_mgr.local_ip,
                                 port=self.kv_mgr.rank_port,
@@ -3640,6 +3671,19 @@ class CommonKVReceiver(BaseKVReceiver):
         )
         if self.kv_mgr.defer_decode_allocation:
             self._owns_bootstrap_room = False
+
+    def detach(self) -> None:
+        """Drop the room on this rank without telling prefill (late decode-rank
+        binding): the request moves to another rank, which rebinds the room.
+        Nothing was published from here, so there is nothing to abort."""
+        with self._lifecycle_lock:
+            if not self._owns_bootstrap_room:
+                return
+            self.abort_notified = True
+            self.conclude_state = KVPoll.Failed
+            self._clear()
+            with self.kv_mgr.failure_lock:
+                self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
