@@ -5690,15 +5690,13 @@ class DeepseekSparseAttnBackend(
     def get_indexer_metadata(
         self, layer_id: int, forward_batch: ForwardBatch
     ) -> DSAIndexerMetadata:
+        hisparse_needs_raw_topk = self.hisparse_coordinator is not None and (
+            forward_batch.forward_mode.is_decode_or_idle()
+            or forward_batch.forward_mode.is_target_verify()
+        )
         force_unfused = (
             not self.use_fused_topk
-            or (
-                self.hisparse_coordinator is not None
-                and (
-                    forward_batch.forward_mode.is_decode_or_idle()
-                    or forward_batch.forward_mode.is_target_verify()
-                )
-            )
+            or hisparse_needs_raw_topk
             # The gathered prefix is addressed by position, not by slot.
             or self.forward_metadata.dcp_gathered_prefill
         )
@@ -5713,6 +5711,13 @@ class DeepseekSparseAttnBackend(
             paged_mqa_ctx_lens_2d=self.forward_metadata.paged_mqa_ctx_lens_2d,
             force_unfused_topk=force_unfused,
             packed_extend_topk=self.dsa_packed_extend_topk,
+            use_hisparse_raw_topk_v2=(
+                hisparse_needs_raw_topk
+                and self.use_fused_topk
+                and not self.forward_metadata.dcp_gathered_prefill
+                and _is_cuda
+                and envs.SGLANG_OPT_HISPARSE_RAW_TOPK_V2.get()
+            ),
             dcp_size=1 if self.dsa_shards_index_k else self.attn_dcp_size,
         )
 
