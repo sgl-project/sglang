@@ -20,28 +20,32 @@ if TYPE_CHECKING:
 QUACK_SWIGLU = "quack_swiglu"
 
 
-def _is_prefill_forward() -> bool:
-    """Whether the running forward is a prefill (extend) batch.
+# SM100 / SM90: smallest token count that takes the QuACK prefill path. Below it,
+# QuACK's default config loses to the decode dual GEMM / cuBLAS, and E2E TTFT
+# was neutral at 512-1024 tokens (Qwen3-8B, B200).
+QUACK_PREFILL_MIN_TOKENS = 2048
 
-    The token gate alone would let a decode batch above
-    ``SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS`` take the QuACK prefill path. The
-    prefill graph runner publishes its batch around capture and replay, and
-    ModelRunner publishes every forward's batch. Decode CUDA-graph capture
-    publishes neither, so it records the non-QuACK path. Decode, target-verify,
-    idle and an unpublished batch return False. Python-only: nothing is captured.
+
+def _is_prefill_forward() -> bool:
+    """Whether the running forward is an EXTEND or MIXED batch.
+
+    The token gate alone would let a decode, target-verify or diffusion
+    (DLLM_EXTEND) batch above ``QUACK_PREFILL_MIN_TOKENS`` take the QuACK
+    prefill path. The prefill graph runner publishes its batch around capture
+    and replay, and ModelRunner publishes every forward's batch. Decode
+    CUDA-graph capture publishes neither, so it records the non-QuACK path.
+    Python-only: nothing is captured.
     """
+    from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.model_executor.runner_utils.forward_batch import (
-        get_forward_batch,
+        peek_forward_batch,
     )
 
-    try:
-        forward_batch = get_forward_batch()
-    except RuntimeError:
-        forward_batch = get_forward().forward_batch
-    if forward_batch is None:
-        return False
-    mode = forward_batch.forward_mode
-    return mode.is_extend() and not mode.is_target_verify()
+    forward_batch = peek_forward_batch() or get_forward().forward_batch
+    return forward_batch is not None and forward_batch.forward_mode in (
+        ForwardMode.EXTEND,
+        ForwardMode.MIXED,
+    )
 
 
 class DualGemm:
@@ -56,23 +60,29 @@ class DualGemm:
         self.down_proj = down_proj
         self.tp_size = get_parallel().tp_size
         self.max_tokens = 0
-        # None turns DualGemm off.
+        # None turns the small-batch dual GEMM off.
         self.mode: Optional[Union[DualGemmQuantMode, str]] = (
             QUACK_SWIGLU
             if self._use_quack_swiglu_gemm(gate_up_proj)
             else self._select_mode(gate_up_proj, hidden_size)
         )
-        # SM100/SM90: quack takes prefill-sized batches only; smaller ones keep self.mode.
+        # SM100 / SM90: QuACK takes prefill-sized EXTEND / MIXED batches; the rest keep
+        # self.mode. None turns it off.
         self.quack_prefill_min_tokens: Optional[int] = (
-            envs.SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS.get()
-            if self._use_quack_swiglu_gemm(gate_up_proj, prefill=True)
+            QUACK_PREFILL_MIN_TOKENS
+            if self._quack_prefill_eligible(gate_up_proj)
             else None
         )
+        # (input, kernel) picked by the last can_run, for the __call__ that follows it.
+        self._choice: Optional[tuple] = None
+
+    def disable(self) -> None:
+        """Turn every path off, for MLPs whose gate_up layout or activation differs."""
+        self.mode = None
+        self.quack_prefill_min_tokens = None
 
     @staticmethod
-    def _use_quack_swiglu_gemm(
-        gate_up_proj: "MergedColumnParallelLinear", prefill: bool = False
-    ) -> bool:
+    def _use_quack_swiglu_gemm(gate_up_proj: "MergedColumnParallelLinear") -> bool:
         if not is_cuda():
             return False
 
@@ -81,15 +91,25 @@ class DualGemm:
         return (
             isinstance(gate_up_proj.quant_method, UnquantizedLinearMethod)
             and envs.SGLANG_USE_QUACK_SWIGLU_GEMM.get()
-            and (
-                (current_arch().is_sm(10) or current_arch().is_sm(9, 0))
-                if prefill
-                else current_arch().is_sm(12, 0)
-            )
-            and (not prefill or gate_up_proj.params_dtype == torch.bfloat16)
+            and current_arch().is_sm(12, 0)
             # Batch invariance overrides aten::mm, which the fused GEMM never calls.
             and not get_exec().deterministic.enable_deterministic_inference
             # On-policy RL must match the trainer's unfused bf16 SwiGLU bit for bit.
+            and get_exec().deterministic.rl_on_policy_target is None
+        )
+
+    @staticmethod
+    def _quack_prefill_eligible(gate_up_proj: "MergedColumnParallelLinear") -> bool:
+        if not is_cuda():
+            return False
+
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        return (
+            isinstance(gate_up_proj.quant_method, UnquantizedLinearMethod)
+            and gate_up_proj.params_dtype == torch.bfloat16
+            and (current_arch().is_sm(10) or current_arch().is_sm(9, 0))
+            and not get_exec().deterministic.enable_deterministic_inference
             and get_exec().deterministic.rl_on_policy_target is None
         )
 
@@ -163,43 +183,56 @@ class DualGemm:
             return mode
         return None
 
-    def _quack_prefill_applies(self, x, gate_up_proj) -> bool:
-        if self.quack_prefill_min_tokens is None or isinstance(x, tuple):
-            return False
-        if x.dim() != 2 or x.shape[0] < self.quack_prefill_min_tokens:
-            return False
-        from sglang.kernels.ops.gemm.quack_swiglu_gemm import (
-            quack_swiglu_gemm_supported,
-        )
-
-        return (
-            not torch.compiler.is_compiling()
-            and _is_prefill_forward()
-            and quack_swiglu_gemm_supported(x, gate_up_proj.weight)
-        )
-
-    def can_run(self, x, gate_up_proj: "MergedColumnParallelLinear") -> bool:
-        input_tensor = x[0] if isinstance(x, tuple) else x
+    def _select(self, x, gate_up_proj: "MergedColumnParallelLinear") -> Optional[str]:
+        """The kernel this call takes ("prefill", "mode"), or None for the caller's path."""
         if hasattr(gate_up_proj, "base_layer") or (
             self.tp_size > 1 and get_forward().sp_active
         ):
-            return False
-        if self._quack_prefill_applies(input_tensor, gate_up_proj):
-            return True
+            return None
+        input_tensor = x[0] if isinstance(x, tuple) else x
+        if (
+            self.quack_prefill_min_tokens is not None
+            and not isinstance(x, tuple)
+            and x.dim() == 2
+            and x.shape[0] >= self.quack_prefill_min_tokens
+            and not torch.compiler.is_compiling()
+            and _is_prefill_forward()
+        ):
+            from sglang.kernels.ops.gemm.quack_swiglu_gemm import (
+                quack_swiglu_gemm_supported,
+            )
+
+            if quack_swiglu_gemm_supported(x, gate_up_proj.weight):
+                return "prefill"
         if self.mode is None:
-            return False
+            return None
         if self.mode == QUACK_SWIGLU:
             from sglang.kernels.ops.gemm.quack_swiglu_gemm import (
                 quack_swiglu_gemm_supported,
             )
 
-            return not torch.compiler.is_compiling() and quack_swiglu_gemm_supported(
+            ok = not torch.compiler.is_compiling() and quack_swiglu_gemm_supported(
                 input_tensor, gate_up_proj.weight
             )
-        return 1 <= input_tensor.shape[0] <= self.max_tokens
+            return "mode" if ok else None
+        return "mode" if 1 <= input_tensor.shape[0] <= self.max_tokens else None
+
+    def can_run(self, x, gate_up_proj: "MergedColumnParallelLinear") -> bool:
+        if self.mode is None and self.quack_prefill_min_tokens is None:
+            return False
+        choice = self._select(x, gate_up_proj)
+        # Held only until the __call__ that follows; a False keeps no reference to x.
+        self._choice = (x, choice) if choice is not None else None
+        return choice is not None
 
     def __call__(self, x, gate_up_proj: "MergedColumnParallelLinear"):
-        if self._quack_prefill_applies(x, gate_up_proj):
+        cached, self._choice = self._choice, None
+        choice = (
+            cached[1]
+            if cached is not None and cached[0] is x
+            else self._select(x, gate_up_proj)
+        )
+        if choice == "prefill":
             from sglang.kernels.ops.gemm import dual_gemm_swiglu_quack_prefill
 
             return dual_gemm_swiglu_quack_prefill(x, gate_up_proj.weight)
