@@ -1436,9 +1436,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if getattr(self.model_runner.model, "mtp_prefix_graph_preconditioned", False):
             forward_batch.mtp_prefix_scheduler_ready = True
             forward_batch.mtp_prefix_preconditioned = True
-            if not hasattr(attn_backend, "mtp_anchor_fa3"):
+            if not hasattr(attn_backend, "mtp_anchor_fa3") and not hasattr(
+                attn_backend, "mtp_anchor_ascend"
+            ):
                 raise RuntimeError(
-                    "DMTP draft capture requires its anchor-relative FA3 adapter"
+                    "DMTP draft capture requires its anchor-relative attention adapter"
                 )
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,

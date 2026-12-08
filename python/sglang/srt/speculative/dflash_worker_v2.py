@@ -808,6 +808,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "device graph capture.",
                     type(current_platform).__name__,
                 )
+            if (
+                os.getenv("SGLANG_DMTP_ASCEND_TARGET_GRAPH", "0") == "1"
+                and os.getenv("SGLANG_DMTP_ASCEND_DRAFT_GRAPH", "0") != "1"
+            ):
+                capture_decode_cuda_graph = False
+                logger.info("DMTP graph prototype: target verify graph, DFlash draft eager")
             if target_dp_enabled and capture_decode_cuda_graph:
                 # Keep the eager-draft policy for idle/unequal DP batches.
                 # The narrowed draft scope hides the target's DP flag.
@@ -2674,6 +2680,39 @@ class DFlashWorkerV2(BaseSpecWorker):
         grammar_barrier=None,
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
+        if getattr(self, "_dmtp_controller", None) is None:
+            return self._forward_batch_generation_impl(
+                batch, on_publish, grammar_barrier, pp_proxy_tensors
+            )
+        self._install_graph_experiment()
+        mode = self._graph_experiment_mode()
+        if self.__dict__.get("_graph_experiment_installed", False):
+            batch.can_run_decode_cuda_graph = bool(self._graph_enabled_parts)
+        directory = os.getenv("DMTP_PHASE_EVENTS_DIR")
+        if not directory:
+            return self._forward_batch_generation_impl(
+                batch, on_publish, grammar_barrier, pp_proxy_tensors
+            )
+        from sglang.srt.speculative.dmtp_worker import GraphPhaseProfiler
+
+        profiler = getattr(self, "_graph_phase_profiler", None)
+        if profiler is None:
+            profiler = self._graph_phase_profiler = GraphPhaseProfiler(self, directory)
+        profiler.start_round(mode, batch.forward_mode.name, len(batch.seq_lens))
+        try:
+            return self._forward_batch_generation_impl(
+                batch, on_publish, grammar_barrier, pp_proxy_tensors
+            )
+        finally:
+            profiler.finish_round()
+
+    def _forward_batch_generation_impl(
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        grammar_barrier=None,
+        pp_proxy_tensors=None,
+    ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
@@ -3082,6 +3121,18 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
 
+        if (
+            dmtp is not None
+            and draft_out.can_run_graph
+            and os.getenv("SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK", "0") == "1"
+        ):
+            checked = getattr(self, "_draft_forward_parity_checked", None)
+            if checked is None:
+                checked = self._draft_forward_parity_checked = set()
+            if bs not in checked:
+                checked.add(bs)
+                self._check_draft_forward_parity(forward_batch, bs, draft_logits_output)
+
         if dmtp is not None:
             draft_hidden = draft_logits_output.hidden_states
             if draft_hidden is None:
@@ -3100,7 +3151,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     bool(draft_out.can_run_graph),
                 )
                 if (
-                    graph is not None
+                    self.graph_part_enabled("draft")
                     and batch.can_run_decode_cuda_graph
                     and not draft_out.can_run_graph
                 ):
@@ -3272,7 +3323,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
-        verify_forward_batch, _ = verify_input.prepare_for_verify(
+        verify_forward_batch, target_graph_eligible = verify_input.prepare_for_verify(
             batch,
             self.target_worker,
             defer_metadata_init=get_parallel().attn_dp_enabled,
@@ -3313,8 +3364,26 @@ class DFlashWorkerV2(BaseSpecWorker):
                     None if _is_npu or get_parallel().attn_dp_enabled else True
                 ),
             )
-        logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        if dmtp is not None and os.getenv("SGLANG_DMTP_ASCEND_TARGET_GRAPH", "0") == "1":
+            checked = getattr(dmtp, "_target_graph_checked_batches", None)
+            if checked is None:
+                checked = dmtp._target_graph_checked_batches = set()
+            outcome = (bs, bool(target_graph_eligible), bool(can_run_cuda_graph))
+            if outcome not in checked:
+                runner = self.target_worker.model_runner.decode_cuda_graph_runner
+                requested = bool(target_graph_eligible)
+                logger.info(
+                    "DMTP_TARGET_GRAPH_FIRST_PASS B=%d captured=%s requested=%s replay=%s",
+                    bs,
+                    getattr(runner, "capture_bs", None),
+                    requested,
+                    bool(can_run_cuda_graph),
+                )
+                if requested and not can_run_cuda_graph:
+                    raise RuntimeError("DMTP target verify unexpectedly fell back to eager")
+                checked.add(outcome)
+        logits_output = target_out.logits_output
         target_predict = None
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(

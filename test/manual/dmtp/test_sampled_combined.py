@@ -216,10 +216,11 @@ class CombinedTest(unittest.TestCase):
             for n in ast.parse(path.read_text()).body
             if isinstance(n, ast.ClassDef) and n.name == "DFlashWorkerV2"
         )
-        method = next(
-            n
-            for n in cls.body
-            if isinstance(n, ast.FunctionDef) and n.name == "forward_batch_generation"
+        methods = {
+            n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)
+        }
+        method = methods.get(
+            "_forward_batch_generation_impl", methods["forward_batch_generation"]
         )
         index = next(
             i

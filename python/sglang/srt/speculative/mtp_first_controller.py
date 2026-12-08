@@ -1,5 +1,6 @@
 """Tensor-parallel synchronous batched MTP-first controller with per-request state."""
 
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 import json
@@ -67,8 +68,9 @@ class MTPFirstController:
         self.draft_slots = 8
         self.window = worker.draft_model.config.dflash_config['swa_window_size']
         self.worker = worker
+        self.ascend_backend = args.speculative_draft_attention_backend == "ascend"
         self.ascend_sequential = (
-            args.speculative_draft_attention_backend == "ascend"
+            self.ascend_backend
             and os.getenv("SGLANG_DFLASH_SEQUENTIAL_VERIFY", "0") == "1"
         )
         self.native_replay_chunk_size = 256
@@ -116,7 +118,10 @@ class MTPFirstController:
         from sglang.srt.speculative.dmtp_selector_graph import DMTPSelectorGraphs
 
         runner = self.worker.draft_model_runner.decode_cuda_graph_runner
-        enabled = getattr(runner, "captured_req_width", None) is not None
+        enabled = (
+            getattr(runner, "captured_req_width", None) is not None
+            and os.getenv("SGLANG_DMTP_ASCEND_DRAFT_GRAPH", "0") != "1"
+        )
         self.t1_selector = DMTPSelectorGraphs(self, t1=True, enable_graph=enabled)
         self.tail_selector = DMTPSelectorGraphs(self, t1=False, enable_graph=enabled)
         self.conditioner_graphs = None
@@ -240,6 +245,50 @@ class MTPFirstController:
         cache = getattr(self, 'target_hidden_cache', None)
         if cache is not None:
             cache.index_copy_(0, batch.out_cache_loc.long(), final)
+        if getattr(self, "ascend_backend", False) or getattr(
+            self, "ascend_sequential", False
+        ):
+            complete = [
+                prefix + n == len(req.full_untruncated_fill_ids)
+                if hasattr(req, "full_untruncated_fill_ids")
+                else True
+                for req, prefix, n in zip(batch.reqs, prefixes, lengths)
+            ]
+            if not all(complete):
+                if cache is None:
+                    raise ValueError(
+                        "Chunked Ascend DMTP prefill requires target normalized-hidden cache"
+                    )
+                ready = [i for i, is_complete in enumerate(complete) if is_complete]
+                if not ready:
+                    self.final_hidden = None
+                    return
+                rows = torch.cat(
+                    [
+                        torch.arange(
+                            sum(lengths[:i]),
+                            sum(lengths[: i + 1]),
+                            device=final.device,
+                        )
+                        for i in ready
+                    ]
+                )
+                requests = torch.tensor(ready, device=anchor.device)
+                batch = copy(batch)
+                batch.reqs = [batch.reqs[i] for i in ready]
+                batch.req_pool_indices = batch.req_pool_indices.index_select(
+                    0, requests
+                )
+                batch.input_ids = batch.input_ids.index_select(0, rows)
+                batch.out_cache_loc = batch.out_cache_loc.index_select(0, rows)
+                batch.extend_lens = [lengths[i] for i in ready]
+                batch.prefix_lens = [prefixes[i] for i in ready]
+                final = final.index_select(0, rows)
+                anchor = anchor.index_select(0, requests)
+                if self.trace_dir:
+                    features = features.index_select(0, rows)
+                lengths = [lengths[i] for i in ready]
+                prefixes = [prefixes[i] for i in ready]
         anchors = anchor.flatten()
         tokens, hidden_rows, slots, native_prefixes, native_lengths, start = [], [], [], [], [], 0
         for i, (n, prefix) in enumerate(zip(lengths, prefixes)):
@@ -282,7 +331,11 @@ class MTPFirstController:
                 native_prefixes.append(0)
                 native_lengths.append(n)
             start += n
-        if getattr(self, "ascend_sequential", False) and any(prefixes):
+        bounded_replay = (
+            getattr(self, "ascend_backend", False)
+            or getattr(self, "ascend_sequential", False)
+        ) and (any(prefixes) or max(native_lengths) > self.native_replay_chunk_size)
+        if bounded_replay:
             hidden = self._append_prefix_replay_chunks(
                 torch.cat(tokens),
                 torch.cat(hidden_rows),
