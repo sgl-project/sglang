@@ -1,5 +1,6 @@
 import re
 from dataclasses import replace
+from functools import partial
 from types import MappingProxyType
 
 import torch
@@ -20,6 +21,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     preprocess_video_sync,
     qwen3_vl_video_pixel_limits,
 )
+from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
     TokenSpaceProcessStrategy,
 )
@@ -194,9 +196,24 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
             Modality.AUDIO: audio_kwargs,
         }
 
+    def _run_processor(self, call, call_kwargs, what):
+        """Run one HF processor call, retrying it with `device="cpu"` after a
+        GPU OOM. The processor moves its inputs to the `device` kwarg itself,
+        so both attempts share the same tensors."""
+        return retry_on_cpu_after_gpu_oom(
+            lambda: dict(call(**call_kwargs)),
+            lambda: dict(call(**{**call_kwargs, "device": "cpu"})),
+            device=call_kwargs.get("device")
+            if self.retry_on_cpu_after_gpu_oom
+            else None,
+            what=what,
+        )
+
     def process_image(self, image, processor, preprocess_kwargs, **kwargs):
-        return dict(
-            processor.image_processor([image], **{**kwargs, **preprocess_kwargs})
+        return self._run_processor(
+            partial(processor.image_processor, [image]),
+            {**kwargs, **preprocess_kwargs},
+            what="Qwen-VL image processing",
         )
 
     # Adapted from the video steps of sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor._process_mm_data_uncached;
@@ -276,12 +293,14 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                 }
             )
         processor_kwargs["return_metadata"] = True
-        output = dict(
-            processor.video_processor(
+        output = self._run_processor(
+            partial(
+                processor.video_processor,
                 [frames],
                 video_metadata=None if metadata is None else [metadata],
-                **processor_kwargs,
-            )
+            ),
+            processor_kwargs,
+            what="Qwen-VL video processing",
         )
         if self.model_type == "qwen2_5_vl":
             # From the sampled fps, as qwen-vl-utils computes it; float32 like HF.
@@ -373,8 +392,10 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         processor_kwargs.update(
             do_sample_frames=False, do_resize=False, return_metadata=True
         )
-        return dict(
-            video_processor([frames], video_metadata=[metadata], **processor_kwargs)
+        return self._run_processor(
+            partial(video_processor, [frames], video_metadata=[metadata]),
+            processor_kwargs,
+            what="Qwen3-VL video processing",
         )
 
     def process_audio(self, audio, processor, preprocess_kwargs, **kwargs):
