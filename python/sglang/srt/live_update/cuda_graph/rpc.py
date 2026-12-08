@@ -1,0 +1,206 @@
+"""Development entry: run GraphStep operations on every rank through ``Engine.collective_rpc``.
+
+Until the ``/live_update`` route and ``RankUpdater`` land (Parts 1.6 and 3.2), this stands in for them. Each call
+is one commit on an idle engine, and switching a Python call site stands in for ``KernelAdapter.activate``:
+
+    engine.collective_rpc(
+        "live_update_cuda_graph", op="swap",
+        old="sglang.kernels.ops.activation.activation:silu_and_mul",
+        new="sglang.kernels.ops.activation.activation:gelu_tanh_and_mul",
+        call_site="sglang.srt.layers.activation:silu_and_mul",
+        shapes=[[8, 6144], [256, 6144]], pdl_safe=True, out="/tmp/swap.json")
+
+Ops: inventory, plan, swap, edit, compact, undo, bench. The KV cache is flushed after every op that changes what
+the graphs compute, as the Model Forward level does.
+"""
+
+from __future__ import annotations
+
+import functools
+import importlib
+import json
+import statistics
+from typing import Callable, Optional
+
+import msgspec
+import torch
+
+from sglang.srt.live_update.cuda_graph import registry
+from sglang.srt.live_update.cuda_graph.probe import probe, swap_from_probes
+from sglang.srt.live_update.cuda_graph.rank import GraphStep
+from sglang.srt.live_update.cuda_graph.spec import (
+    EditKind,
+    LaunchOverride,
+    TopologyEdit,
+)
+from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
+from sglang.srt.live_update.recorder import Stage
+
+_STEP: Optional[GraphStep] = None
+_SITES: list = []  # one per receipt on the step: (module, attr, previous callable) or None
+
+
+def _resolve(symbol: str):
+    module, attr = symbol.split(":")
+    return importlib.import_module(module), attr
+
+
+def _calls(symbol: str, p: dict) -> list[Callable[[], object]]:
+    """Calls of an (input, out) op at each shape in ``p["shapes"]``: input [rows, 2h], out [rows, h]."""
+    module, attr = _resolve(symbol)
+    fn, dtype = getattr(module, attr), getattr(torch, p.get("dtype", "bfloat16"))
+    calls = []
+    for rows, cols in p.get("shapes", [[8, 6144]]):
+        x = torch.randn(rows, cols, device="cuda", dtype=dtype)
+        calls.append(
+            functools.partial(
+                fn, x, torch.empty(rows, cols // 2, device="cuda", dtype=dtype)
+            )
+        )
+    return calls
+
+
+def _kernel_plan(p: dict) -> Plan:
+    """The live-update plan of an edit that changes only a kernel source."""
+    return Plan(
+        level=Level.MODEL_FORWARD,
+        rerun=(Stage.GRAPHS,),
+        kernel_paths=(p.get("source", "jit_kernel/csrc/elementwise/activation.cuh"),),
+    )
+
+
+def _commit(step: GraphStep, gp, site: Optional[tuple[str, str]] = None) -> dict:
+    out = dict(plan=msgspec.to_builtins(gp), applied=False)
+    if gp.release_graphs:
+        return out  # the prototype stops here; RankUpdater would release and recapture
+    receipt = step.rebuild()
+    if site and site[0]:
+        module, attr = _resolve(site[0])
+        new_module, new_attr = _resolve(site[1])
+        _SITES.append((module, attr, getattr(module, attr)))
+        setattr(module, attr, getattr(new_module, new_attr))
+    else:
+        _SITES.append(None)
+    return dict(out, applied=True, receipt=receipt.summary())
+
+
+def _swap(step: GraphStep, p: dict) -> dict:
+    launch = LaunchOverride(block=tuple(p["block"])) if p.get("block") else None
+    swap = swap_from_probes(
+        _calls(p["old"], p),
+        _calls(p["new"], p),
+        launch=launch,
+        pdl_safe=p.get("pdl_safe", False),
+    )
+    gp = step.decide(
+        plan=_kernel_plan(p), swaps=[swap], compact=p.get("compact", False)
+    )
+    return _commit(step, gp, site=(p.get("call_site"), p["new"]))
+
+
+def _edit(step: GraphStep, p: dict) -> dict:
+    (ref, _), *_ = probe(_calls(p["kernel_of"], p)[0])
+    gp = step.decide(
+        plan=_kernel_plan(p),
+        swaps=[],
+        edits=[TopologyEdit(kind=EditKind(p["kind"]), kernel=ref)],
+    )
+    return _commit(step, gp)
+
+
+def _plan(step: GraphStep, p: dict) -> dict:
+    """Decision only, for a Python edit of ``function`` that ran in ``stages``."""
+    fn = FunctionPlan(
+        function=p["function"],
+        level=Level.MODEL_FORWARD,
+        stages={Stage(s): () for s in p["stages"]},
+    )
+    gp = step.decide(
+        plan=Plan(level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,), functions=(fn,))
+    )
+    return dict(plan=msgspec.to_builtins(gp))
+
+
+def _compact(step: GraphStep, p: dict) -> dict:
+    receipt = step.compact()
+    _SITES.append(None)
+    return dict(receipt=receipt.summary())
+
+
+def _undo(step: GraphStep, p: dict) -> dict:
+    receipt = step.undo()
+    site = _SITES.pop()
+    if site:
+        setattr(*site)
+    return dict(undone=receipt.summary())
+
+
+def _inventory(step: GraphStep, p: dict) -> dict:
+    names = [probe(_calls(sym, p)[0])[0][0].name for sym in p.get("ops", [])]
+    return msgspec.to_builtins(step.updater.registry.inventory(names))
+
+
+def _bench(step: GraphStep, p: dict) -> dict:
+    """Median replay time of the first ``graphs`` registered graphs tagged ``tag``, in microseconds."""
+    entries = [
+        e for e in step.updater.registry.entries() if e.tag == p.get("tag", "decode")
+    ]
+    times = []
+    for e in entries[: p.get("graphs", 8)]:
+        g = e.graph()
+        for _ in range(3):
+            g.replay()
+        start, end = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
+        samples = []
+        for _ in range(p.get("repeats", 5)):
+            start.record()
+            for _ in range(p.get("iters", 50)):
+                g.replay()
+            end.record()
+            end.synchronize()
+            samples.append(start.elapsed_time(end) * 1e3 / p.get("iters", 50))
+        times.append(round(statistics.median(samples), 2))
+    return dict(
+        tag=p.get("tag", "decode"),
+        us=times,
+        installed=sum(1 for e in entries if e.installed),
+    )
+
+
+_OPS = dict(
+    inventory=_inventory,
+    plan=_plan,
+    swap=_swap,
+    edit=_edit,
+    compact=_compact,
+    undo=_undo,
+    bench=_bench,
+)
+_READ_ONLY = ("inventory", "plan")
+
+
+def handle(
+    params: dict,
+    *,
+    flush_cache: Optional[Callable[[], bool]] = None,
+    is_idle: Optional[Callable[[], bool]] = None,
+) -> dict:
+    global _STEP
+    if not registry.enabled():
+        raise RuntimeError(
+            "set SGLANG_LIVE_UPDATE_CUDA_GRAPH=1 before the engine starts"
+        )
+    if is_idle is not None and not is_idle():
+        raise RuntimeError("the engine is not idle")
+    _STEP = _STEP or GraphStep()
+    result = _OPS[params["op"]](_STEP, params)
+    if params["op"] not in _READ_ONLY and flush_cache is not None:
+        flush_cache()
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    if params.get("out") and rank == 0:
+        with open(params["out"], "w") as f:
+            json.dump(result, f, indent=1)
+    return result

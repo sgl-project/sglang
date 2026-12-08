@@ -1,0 +1,120 @@
+"""Decide what the captured graphs need after a commit, from the edit's plan and what the graphs launch.
+
+The rule reads three inputs and changes nothing:
+
+- the live-update ``Plan``: its level, the stages each changed function ran in, and the kernel sources it changes;
+- the ``KernelSwap`` list a kernel adapter derives from the builds it switches, or None when it cannot;
+- the ``GraphInventory`` of the rank: how many nodes of each swapped kernel the registered graphs hold.
+
+Each rule names an action, and the plan takes the heaviest one. A Python function that ran while graphs were
+captured baked its control flow and launch arguments into them, so only a recapture reproduces a cold start. A
+kernel build that keeps its arguments changes only the function a node launches, and the graphs can be patched.
+"""
+
+from __future__ import annotations
+
+from typing import Optional, Sequence
+
+from sglang.srt.live_update.cuda_graph.spec import (
+    ORDER,
+    EditKind,
+    GraphAction,
+    GraphInventory,
+    GraphPlan,
+    KernelSwap,
+    TopologyEdit,
+)
+from sglang.srt.live_update.plan import Level, Plan
+from sglang.srt.live_update.recorder import Stage
+
+
+def plan_graph_update(
+    *,
+    plan: Plan,
+    inventory: GraphInventory,
+    swaps: Optional[Sequence[KernelSwap]] = None,
+    edits: Sequence[TopologyEdit] = (),
+    compact: bool = False,
+) -> GraphPlan:
+    """The graph action for ``plan`` on one rank; the commit runs it on every rank in the same step."""
+    if plan.level is not Level.MODEL_FORWARD:
+        # Runtime and swap-only edits never ran under a captured forward; restarts never reach the ranks.
+        return GraphPlan(
+            action=GraphAction.KEEP, reasons=(f"level {plan.level.value}",)
+        )
+
+    votes: list[tuple[GraphAction, str]] = []
+    if Stage.BACKENDS in plan.rerun:
+        votes.append(
+            (
+                GraphAction.RECAPTURE,
+                "attention backends are rebuilt; graphs read the old backends' buffers",
+            )
+        )
+    for fn in plan.functions:
+        if Stage.GRAPHS in fn.stages:
+            votes.append(
+                (GraphAction.RECAPTURE, f"{fn.function} ran while graphs were captured")
+            )
+
+    kept_swaps: list[KernelSwap] = []
+    kept_edits = list(edits)
+    if plan.kernel_paths:
+        if swaps is None:
+            votes.append(
+                (
+                    GraphAction.RECAPTURE,
+                    "the kernel adapter cannot map its builds to kernel functions",
+                )
+            )
+        for swap in swaps or ():
+            n = inventory.kernel_nodes.get(swap.old.name, 0)
+            if n == 0:
+                votes.append((GraphAction.KEEP, f"no graph launches {swap.old.name}"))
+                continue
+            if swap.launch is None and not swap.launcher_unchanged:
+                votes.append(
+                    (
+                        GraphAction.RECAPTURE,
+                        f"{swap.new.name}: its host launcher may pick another launch configuration",
+                    )
+                )
+                continue
+            kept_swaps.append(swap)
+            if not swap.pdl_safe and inventory.pdl_in_edges.get(swap.old.name, 0):
+                # The new kernel may read its input before the producer finishes: make the edges full ones.
+                kept_edits.append(
+                    TopologyEdit(kind=EditKind.SERIALIZE_INPUTS, kernel=swap.new)
+                )
+                votes.append(
+                    (
+                        GraphAction.REINSTANTIATE,
+                        f"{swap.new.name} is not PDL-safe; {inventory.pdl_in_edges[swap.old.name]} "
+                        "programmatic in-edges become full dependencies",
+                    )
+                )
+            else:
+                votes.append(
+                    (
+                        GraphAction.PATCH,
+                        f"{n} nodes of {swap.old.name} -> {swap.new.name}",
+                    )
+                )
+    if edits:
+        votes.append((GraphAction.REINSTANTIATE, f"{len(edits)} topology edits"))
+    if (kept_swaps or kept_edits) and inventory.unpatchable:
+        votes += [(GraphAction.RECAPTURE, r) for r in inventory.unpatchable]
+    if not votes:
+        votes.append((GraphAction.KEEP, "no changed code ran in a captured graph"))
+
+    action = max((a for a, _ in votes), key=ORDER.index)
+    reasons = tuple(r for a, r in votes if a is action)
+    if action in (GraphAction.KEEP, GraphAction.RECAPTURE):
+        return GraphPlan(action=action, reasons=reasons)
+    return GraphPlan(
+        action=action,
+        reasons=reasons,
+        swaps=tuple(kept_swaps),
+        edits=tuple(kept_edits),
+        compact=compact and action is GraphAction.PATCH,
+    )

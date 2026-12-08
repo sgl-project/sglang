@@ -1,0 +1,222 @@
+"""GPU checks of live_update.cuda_graph on small graphs: patch, launch override, reinstantiate, compact, undo.
+
+SGLANG_LIVE_UPDATE_CUDA_GRAPH=1 python test/manual/live_update/test_cuda_graph_updater.py
+"""
+
+import os
+import unittest
+
+os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
+
+import torch  # noqa: E402
+
+from sglang.kernels.ops.activation.activation import (  # noqa: E402
+    gelu_tanh_and_mul,
+    silu_and_mul,
+)
+from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
+from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
+    probe,
+    swap_from_probes,
+)
+from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
+from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
+    EditKind,
+    GraphAction,
+    GraphUpdateRefused,
+    KernelSwap,
+    LaunchOverride,
+    TopologyEdit,
+)
+from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater  # noqa: E402
+from sglang.srt.live_update.plan import Level, Plan  # noqa: E402
+from sglang.srt.live_update.recorder import Stage  # noqa: E402
+
+H, ROWS, K = 3072, 64, 1024
+PLAN = Plan(
+    level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,), kernel_paths=("activation.cuh",)
+)
+
+
+def _calls(fn, shapes=((8, 2 * H), (256, 2 * H))):
+    out = []
+    for rows, cols in shapes:
+        x = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
+        o = torch.empty(rows, cols // 2, device="cuda", dtype=torch.bfloat16)
+        out.append(lambda x=x, o=o: fn(x, o))
+    return out
+
+
+def _replay_us(g, iters=200):
+    for _ in range(5):
+        g.replay()
+    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    s.record()
+    for _ in range(iters):
+        g.replay()
+    e.record()
+    e.synchronize()
+    return s.elapsed_time(e) * 1e3 / iters
+
+
+class TestCudaGraphUpdater(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.manual_seed(0)
+        cls.reg, cls.upd = get_registry(), CudaGraphUpdater()
+        cls.x = torch.randn(ROWS, K, device="cuda", dtype=torch.bfloat16)
+        cls.w = torch.randn(K, 2 * H, device="cuda", dtype=torch.bfloat16) / 32
+        cls.out = torch.empty(ROWS, H, device="cuda", dtype=torch.bfloat16)
+        cls.h = torch.empty(ROWS, 2 * H, device="cuda", dtype=torch.bfloat16)
+
+        def forward():
+            torch.matmul(
+                cls.x, cls.w, out=cls.h
+            )  # the GEMM feeds the activation through a PDL edge
+            silu_and_mul(cls.h, cls.out)
+
+        forward()
+        torch.cuda.synchronize()
+        cls.g = torch.cuda.CUDAGraph()
+        with cls.reg.scope("decode"), torch.cuda.graph(cls.g):
+            forward()
+        cls.base = cls._run(cls)
+        cls.gelu_ref = gelu_tanh_and_mul(cls.h.clone())
+        cls.silu = swap_from_probes(
+            _calls(silu_and_mul), _calls(silu_and_mul), pdl_safe=True
+        )
+        cls.gelu = swap_from_probes(
+            _calls(silu_and_mul), _calls(gelu_tanh_and_mul), pdl_safe=True
+        )
+
+    def _run(self):
+        self.out.zero_()
+        self.g.replay()
+        torch.cuda.synchronize()
+        return self.out.clone()
+
+    def _entry(self):
+        return next(e for e in self.reg.entries() if e.graph() is self.g)
+
+    def test_patch_swaps_kernel_and_undo_restores(self):
+        self.assertTrue(self.gelu.launcher_unchanged)
+        gp = self.upd.plan(plan=PLAN, swaps=[self.gelu])
+        self.assertIs(gp.action, GraphAction.PATCH, gp.reasons)
+        receipt = self.upd.apply(gp)
+        try:
+            self.assertEqual(
+                (receipt.graphs, receipt.nodes, receipt.installed), (1, 1, 0)
+            )
+            self.assertTrue(torch.equal(self._run(), self.gelu_ref))
+        finally:
+            self.upd.undo(receipt)
+        self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_launch_override_keeps_output(self):
+        for block in ((128, 1, 1), (512, 1, 1)):
+            swap = KernelSwap(
+                old=self.silu.old,
+                new=self.silu.new,
+                launch=LaunchOverride(block=block),
+                pdl_safe=True,
+            )
+            receipt = self.upd.apply(self.upd.plan(plan=PLAN, swaps=[swap]))
+            try:
+                launch = [
+                    k.launch
+                    for k in driver.kernel_nodes(self._entry().template)
+                    if k.name == self.silu.old.name
+                ]
+                self.assertEqual(launch[0].block, block)
+                print(f"block {block}: grid {launch[0].grid}")
+                self.assertTrue(torch.equal(self._run(), self.base))
+            finally:
+                self.upd.undo(receipt)
+
+    def test_pdl_unsafe_swap_reinstantiates_with_full_edges(self):
+        swap = KernelSwap(
+            old=self.gelu.old,
+            new=self.gelu.new,
+            launcher_unchanged=True,
+            pdl_safe=False,
+        )
+        gp = self.upd.plan(plan=PLAN, swaps=[swap])
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+        receipt = self.upd.apply(gp)
+        try:
+            e = self._entry()
+            self.assertEqual(receipt.installed, 1)
+            gelu_nodes = {
+                int(k.node)
+                for k in driver.kernel_nodes(e.template)
+                if k.name == self.gelu.new.name
+            }
+            prog = [
+                d
+                for _, t, d in driver.edges(e.template)
+                if int(t) in gelu_nodes and driver.is_programmatic(d)
+            ]
+            self.assertEqual(prog, [])
+            self.assertTrue(torch.equal(self._run(), self.gelu_ref))
+        finally:
+            self.upd.undo(receipt)
+        self.assertEqual(self._entry().installed, 0)
+        self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_duplicate_node_reinstantiates_and_keeps_output(self):
+        n0 = len(driver.nodes(self._entry().template))
+        gp = self.upd.plan(
+            plan=PLAN,
+            swaps=[],
+            edits=[TopologyEdit(kind=EditKind.DUPLICATE, kernel=self.silu.old)],
+        )
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+        receipt = self.upd.apply(gp)
+        try:
+            self.assertEqual(len(driver.nodes(self._entry().template)), n0 + 1)
+            self.assertTrue(torch.equal(self._run(), self.base))
+        finally:
+            self.upd.undo(receipt)
+        self.assertEqual(len(driver.nodes(self._entry().template)), n0)
+
+    def test_refused_swap_leaves_graph_unchanged(self):
+        t = torch.randn(4096, device="cuda", dtype=torch.bfloat16)
+        ((relu, _),) = probe(lambda: torch.relu(t))
+        swap = KernelSwap(
+            old=self.silu.old, new=relu, launcher_unchanged=True, pdl_safe=True
+        )
+        with self.assertRaises(GraphUpdateRefused):
+            self.upd.apply(self.upd.plan(plan=PLAN, swaps=[swap]))
+        self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_compaction_removes_in_place_update_cost(self):
+        a = torch.randn(1, 2 * 128, device="cuda", dtype=torch.bfloat16)
+        b = torch.empty(1, 128, device="cuda", dtype=torch.bfloat16)
+        chain = torch.cuda.CUDAGraph()
+        silu_and_mul(a, b)
+        with self.reg.scope("chain"), torch.cuda.graph(chain):
+            for _ in range(1000):
+                silu_and_mul(a, b)
+        base_us = _replay_us(chain)
+        receipt = self.upd.apply(self.upd.plan(plan=PLAN, swaps=[self.gelu]))
+        try:
+            patched_us = _replay_us(chain)
+            compacted = self.upd.compact()
+            try:
+                compact_us = _replay_us(chain)
+                self.assertEqual(self._entry().installed, self._entry().exec())
+                self.assertTrue(torch.equal(self._run(), self.gelu_ref))
+                print(
+                    f"1000-kernel chain replay: captured {base_us:.1f} us, patched in place {patched_us:.1f} us, "
+                    f"compacted {compact_us:.1f} us ({compacted.installed} graphs installed)"
+                )
+                self.assertLess(compact_us, patched_us)
+            finally:
+                self.upd.undo(compacted)
+        finally:
+            self.upd.undo(receipt)
+        self.assertTrue(torch.equal(self._run(), self.base))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
