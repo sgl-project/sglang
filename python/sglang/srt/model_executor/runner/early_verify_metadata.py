@@ -28,7 +28,7 @@ Contract:
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import msgspec
 import torch
@@ -78,6 +78,7 @@ class EarlyVerifyMetadata:
         registry: CudaGraphBufferRegistry,
         sources: VerifyInputSources,
         after: torch.cuda.Event,
+        extra_write: Optional[Callable[[], None]] = None,
     ) -> None:
         self.discard()
         self._stream.wait_event(after)
@@ -85,6 +86,8 @@ class EarlyVerifyMetadata:
         with torch.cuda.stream(self._stream):
             registry.copy_slots(slot_sources)
             glue.replay(key)
+            if extra_write is not None:
+                extra_write()
             self._done.record()
         for src in slot_sources.values():
             src.record_stream(self._stream)

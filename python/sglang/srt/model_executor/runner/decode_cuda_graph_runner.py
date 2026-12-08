@@ -301,6 +301,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     logits_graph_variants: tuple = (None,)
     _verify_logits_processor: Optional[LogitsProcessor] = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
+    _metadata_glue: Optional[MetadataGlueGraph] = None
     _draft_metadata_glue = False
     _target_metadata_glue = False
     _padded_glue = False
@@ -2069,6 +2070,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         positions: torch.Tensor,
         max_seq_len: Optional[int],
         after: torch.cuda.Event,
+        extra_write: Optional[Callable[[], None]] = None,
     ) -> bool:
         """After the draft launch, stage the verify inputs and glue replay on a side
         stream waiting on ``after``; False when this batch cannot be staged."""
@@ -2100,8 +2102,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 seq_lens=seq_lens,
             ),
             after=after,
+            extra_write=extra_write,
         )
         return True
+
+    def discard_early_verify_metadata(self) -> None:
+        if self._early_verify_metadata is not None:
+            self._early_verify_metadata.discard()
 
     def _take_early_verify_metadata(
         self, forward_batch: ForwardBatch, *, raw_bs: int, bs: int, is_ragged: bool, key

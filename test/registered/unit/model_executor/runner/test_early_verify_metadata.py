@@ -107,5 +107,88 @@ def test_side_stream_work_is_visible_after_take():
 # The DSv4 backend side: the captured early metadata is written in place.
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_stage_extra_write_runs_on_side_stream_before_take():
+    device = torch.device("cuda")
+    registry = _registry(device)
+    early = EarlyVerifyMetadata(device=device, log_every=1000)
+    sources = _sources(20, device=device)
+    side_buf = torch.zeros(2, device=device, dtype=torch.int32)
+    order = []
+    streams = []
+    orig_copy_slots = registry.copy_slots
+
+    def tracking_copy_slots(slot_sources):
+        order.append("copy_slots")
+        streams.append(torch.cuda.current_stream().cuda_stream)
+        return orig_copy_slots(slot_sources)
+
+    registry.copy_slots = tracking_copy_slots
+
+    class Glue:
+        def replay(self, key):
+            order.append("glue.replay")
+            streams.append(torch.cuda.current_stream().cuda_stream)
+
+    def extra_write():
+        order.append("extra_write")
+        streams.append(torch.cuda.current_stream().cuda_stream)
+        side_buf.copy_(torch.tensor([11, 22], device=device, dtype=torch.int32))
+
+    head = torch.cuda.Event()
+    head.record()
+    early.stage(
+        glue=Glue(),
+        key=KEY,
+        registry=registry,
+        sources=VerifyInputSources(**sources),
+        after=head,
+        extra_write=extra_write,
+    )
+    assert order == ["copy_slots", "glue.replay", "extra_write"]
+    assert streams == [early._stream.cuda_stream] * 3
+    assert early.take(key=KEY, forward_batch=SimpleNamespace(**sources))
+    assert side_buf.tolist() == [11, 22]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_discard_early_verify_metadata_orders_side_stream_work():
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
+
+    device = torch.device("cuda")
+    runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+    runner._early_verify_metadata = None
+    runner.discard_early_verify_metadata()
+
+    early = EarlyVerifyMetadata(device=device, log_every=1000)
+    runner._early_verify_metadata = early
+    registry = _registry(device)
+    sources = _sources(30, device=device)
+    side_buf = torch.zeros(2, device=device, dtype=torch.int32)
+
+    class Glue:
+        def replay(self, key):
+            pass
+
+    def extra_write():
+        side_buf.copy_(torch.tensor([33, 44], device=device, dtype=torch.int32))
+
+    head = torch.cuda.Event()
+    head.record()
+    early.stage(
+        glue=Glue(),
+        key=KEY,
+        registry=registry,
+        sources=VerifyInputSources(**sources),
+        after=head,
+        extra_write=extra_write,
+    )
+    runner.discard_early_verify_metadata()
+    assert side_buf.tolist() == [33, 44]
+    assert not early.take(key=KEY, forward_batch=SimpleNamespace(**sources))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

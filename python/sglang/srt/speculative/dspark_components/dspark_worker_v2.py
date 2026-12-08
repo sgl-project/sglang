@@ -170,6 +170,8 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     _sampling_accept_graph = None
     _rejection_noise = None
+    _sim_step_raw = None
+    _sim_seed_buf = None
     _sim_draw_ahead = False
     num_sim_draws_ahead = 0
     _prepare_inputs_once = False
@@ -417,12 +419,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_pos_offsets=self._block_pos_offsets,
         )
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
-        # The step's simulated correct-draft count, read by the eager and graph accepts.
-        self._simulated_num_correct_drafts = (
-            torch.zeros((1,), dtype=torch.int64, device=self.device)
-            if self._simulate_acc_len > 0
-            else None
-        )
+        # The step's simulated correct-draft count and bonus seed packed contiguously
+        # so a single async H2D copy updates both.
+        if self._simulate_acc_len > 0:
+            self._sim_step_raw: Optional[torch.Tensor] = torch.zeros(
+                (4,), dtype=torch.int32, device=self.device
+            )
+            self._simulated_num_correct_drafts: Optional[torch.Tensor] = (
+                self._sim_step_raw[:2].view(torch.int64)
+            )
+            self._sim_seed_buf: Optional[torch.Tensor] = self._sim_step_raw[2:3]
+        else:
+            self._sim_step_raw = None
+            self._simulated_num_correct_drafts = None
+            self._sim_seed_buf = None
         # The simulated acceptance draw (and sim bonus seed) before the draft launch,
         # where the host waits on the previous verify anyway; off with real acceptance.
         self._sim_draw_ahead = sim_draw_ahead_enabled(
@@ -519,6 +529,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 device=self.device,
                 tp_sync=self._tp_sync,
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+                sim_seed_buf=self._sim_seed_buf,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 fused_accept_tail=envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get(),
                 accept_tail_min_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS.get(),
@@ -595,6 +606,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             verify_epilogue=self._verify_epilogue,
             simulate_acc_len=self._simulate_acc_len,
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            sim_step_raw=self._sim_step_raw,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
         )
@@ -1015,14 +1027,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
     def _stage_target_verify_metadata(
-        self, *, batch: ScheduleBatch, verify_window, seq_lens_cpu
-    ) -> None:
+        self,
+        *,
+        batch: ScheduleBatch,
+        verify_window,
+        seq_lens_cpu,
+        extra_write=None,
+    ) -> bool:
         """Right after the draft graph's launch; the sources are the tensors the verify
         batch uses, and the side stream waits only for the head (_verify_inputs_ready)."""
         target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
         if target_runner is None:
-            return
-        target_runner.stage_verify_metadata_early(
+            return False
+        return target_runner.stage_verify_metadata_early(
             seq_lens=batch.seq_lens,
             req_pool_indices=batch.req_pool_indices,
             out_cache_loc=verify_window.verify_cache_loc,
@@ -1033,6 +1050,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             after=self._verify_inputs_ready,
+            extra_write=extra_write,
         )
 
     def _forward_decode(
@@ -1135,9 +1153,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     bs, vocab_size=sampling_info.vocab_size, device=device
                 )
         if self._sim_draw_ahead:
-            self._begin_simulated_step_ahead(
-                bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
-            )
+            self._begin_simulated_step_ahead()
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
                 batch=batch,
@@ -1149,11 +1165,31 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
+        sim_written = False
         if self._verify_inputs_ready is not None:
-            self._stage_target_verify_metadata(
-                batch=batch,
-                verify_window=verify_window,
-                seq_lens_cpu=window_seq_lens_cpu,
+            extra_write = (
+                (
+                    lambda: self._write_simulated_step(
+                        bs=bs,
+                        simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                        record_temp_stream=True,
+                    )
+                )
+                if self._sim_draw_ahead
+                else None
+            )
+            sim_written = (
+                self._stage_target_verify_metadata(
+                    batch=batch,
+                    verify_window=verify_window,
+                    seq_lens_cpu=window_seq_lens_cpu,
+                    extra_write=extra_write,
+                )
+                and self._sim_draw_ahead
+            )
+        if self._sim_draw_ahead and not sim_written:
+            self._write_simulated_step(
+                bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
             )
         draft_block_ids = proposal.draft_block_ids
         draft_block = proposal.draft_block
@@ -1251,6 +1287,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                     verify_ids_2d=verify_ids_2d,
                     verify_window=verify_window,
                 )
+                if (
+                    not target_verify.can_run_cuda_graph
+                    and self._verify_inputs_ready is not None
+                ):
+                    target_runner = (
+                        self.target_worker.model_runner.decode_cuda_graph_runner
+                    )
+                    if target_runner is not None:
+                        target_runner.discard_early_verify_metadata()
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
@@ -1467,26 +1512,39 @@ class DSparkWorkerV2(BaseSpecWorker):
             logger.info("Seq lens and bonus relayed by the verify graph (first step).")
         return relay
 
-    def _begin_simulated_step_ahead(self, *, bs: int, simulate_bonus_sampling_info):
-        """Issued before the draft launch (neither write depends on it); a step that
-        turns out not fold-eligible ignores the sim bonus buffers."""
-        executor = self._verify_executor
-        executor.begin_simulated_step()
-        epilogue = executor.verify_epilogue
-        if epilogue is not None and epilogue.simulate_fold:
-            epilogue.begin_sim_bonus(
-                bs,
-                (
-                    None
-                    if simulate_bonus_sampling_info is None
-                    else simulate_bonus_sampling_info.temperatures[:bs]
-                ),
-            )
+    def _begin_simulated_step_ahead(self) -> None:
+        """Draw the simulated acceptance length and bonus seed on the host before
+        the draft launch; device writes are deferred to _write_simulated_step."""
+        self._verify_executor.begin_simulated_step(defer_device_writes=True)
         self.num_sim_draws_ahead += 1
         if self.num_sim_draws_ahead == 1:
             logger.info(
                 "Simulated acceptance drawn ahead of the draft launch (first step)."
             )
+
+    def _write_simulated_step(
+        self,
+        *,
+        bs: int,
+        simulate_bonus_sampling_info,
+        record_temp_stream: bool = False,
+    ) -> None:
+        """Write the drawn correct length, bonus seed, and (simulate fold) sim bonus
+        buffers; a step that turns out not fold-eligible ignores the latter."""
+        executor = self._verify_executor
+        executor.write_simulated_step()
+        epilogue = executor.verify_epilogue
+        if epilogue is not None and epilogue.simulate_fold:
+            temps = (
+                None
+                if simulate_bonus_sampling_info is None
+                else simulate_bonus_sampling_info.temperatures[:bs]
+            )
+            wrote = epilogue.begin_sim_bonus(bs, temps)
+            if wrote and record_temp_stream and temps is not None:
+                simulate_bonus_sampling_info.temperatures.record_stream(
+                    torch.cuda.current_stream()
+                )
 
     def _block_accept_lens(self, *, accept, folded_accept: bool, bs: int):
         in_graph = (

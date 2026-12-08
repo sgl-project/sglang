@@ -112,6 +112,58 @@ def _async_d2h_rows(rows: List[Any]) -> List[Any]:
     return [next(host_rows) if torch.is_tensor(row) else row for row in rows]
 
 
+class PinnedSmallD2HRing:
+    """Reusable ring of pinned host buffers for small per-step async D2H copies."""
+
+    _RING_SIZE = 8
+    _MAX_NUMEL = 4096
+
+    def __init__(self) -> None:
+        self._step_idx = 0
+        self._slots: dict[tuple[str, torch.dtype], list[torch.Tensor]] = {}
+        self._pin_available: dict[str, bool] = {}
+
+    def next_slot(self) -> int:
+        idx = self._step_idx
+        self._step_idx = (idx + 1) & (self._RING_SIZE - 1)
+        return idx
+
+    def copy(
+        self,
+        slot_idx: int,
+        name: str,
+        tensor: torch.Tensor,
+        stream,
+    ) -> torch.Tensor:
+        dev_type = tensor.device.type
+        if dev_type == "cpu":
+            return tensor
+        pin_ok = self._pin_available.get(dev_type)
+        if pin_ok is None:
+            pin_ok = is_pin_memory_available(tensor.device)
+            self._pin_available[dev_type] = pin_ok
+        numel = tensor.numel()
+        if numel > self._MAX_NUMEL or not tensor.is_contiguous() or not pin_ok:
+            return _async_d2h(tensor)
+        key = (name, tensor.dtype)
+        ring = self._slots.get(key)
+        if ring is None:
+            cap = max(numel, 64)
+            ring = [
+                torch.empty((cap,), dtype=tensor.dtype, pin_memory=True)
+                for _ in range(self._RING_SIZE)
+            ]
+            self._slots[key] = ring
+        buf = ring[slot_idx]
+        if buf.numel() < numel:
+            buf = torch.empty((numel,), dtype=tensor.dtype, pin_memory=True)
+            ring[slot_idx] = buf
+        host = buf[:numel].view(tensor.shape)
+        host.copy_(tensor, non_blocking=True)
+        tensor.record_stream(stream)
+        return host
+
+
 @dataclasses.dataclass
 class GenerationBatchResult:
     logits_output: Optional[LogitsProcessorOutput] = None
@@ -239,7 +291,13 @@ class GenerationBatchResult:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 
     @torch.profiler.record_function("copy_result_to_cpu")
-    def copy_to_cpu(self, return_logprob: bool, return_hidden_states: bool = True):
+    def copy_to_cpu(
+        self,
+        return_logprob: bool,
+        return_hidden_states: bool = True,
+        pinned_ring: Optional[PinnedSmallD2HRing] = None,
+        copy_stream=None,
+    ):
         """Copy tensors to CPU in overlap scheduling.
         Only the tensors which are needed for processing results are copied,
         e.g., next_token_ids, logits outputs
@@ -267,16 +325,34 @@ class GenerationBatchResult:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
-        self.next_token_ids = _async_d2h(self.next_token_ids)
+        if pinned_ring is not None and copy_stream is not None:
+            slot_idx = pinned_ring.next_slot()
+            self.next_token_ids = pinned_ring.copy(
+                slot_idx, "next_token_ids", self.next_token_ids, copy_stream
+            )
+            if self.accept_lens is not None:
+                self.accept_lens = pinned_ring.copy(
+                    slot_idx, "accept_lens", self.accept_lens, copy_stream
+                )
+            if self.block_accept_lens is not None:
+                self.block_accept_lens = pinned_ring.copy(
+                    slot_idx, "block_accept_lens", self.block_accept_lens, copy_stream
+                )
+            if self.cap_lens is not None:
+                self.cap_lens = pinned_ring.copy(
+                    slot_idx, "cap_lens", self.cap_lens, copy_stream
+                )
+        else:
+            self.next_token_ids = _async_d2h(self.next_token_ids)
 
-        if self.accept_lens is not None:
-            self.accept_lens = _async_d2h(self.accept_lens)
+            if self.accept_lens is not None:
+                self.accept_lens = _async_d2h(self.accept_lens)
 
-        if self.block_accept_lens is not None:
-            self.block_accept_lens = _async_d2h(self.block_accept_lens)
+            if self.block_accept_lens is not None:
+                self.block_accept_lens = _async_d2h(self.block_accept_lens)
 
-        if self.cap_lens is not None:
-            self.cap_lens = _async_d2h(self.cap_lens)
+            if self.cap_lens is not None:
+                self.cap_lens = _async_d2h(self.cap_lens)
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so
