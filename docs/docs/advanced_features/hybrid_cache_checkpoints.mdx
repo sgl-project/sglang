@@ -32,8 +32,12 @@ Models with both sliding-window and linear-attention layers keep checkpointing e
 - **What it costs.**
   - The request's lock moves from the checkpoint it resumed from to its prompt-end checkpoint. At the default cap of one state per path, the request's finish can then prune the checkpoint it resumed from, together with its host copy under HiCache. A later request that branches at that point recomputes up to it once.
   - Traffic without reuse, such as single-turn requests, still publishes one checkpoint per request and gains nothing from it.
-- **Measured.** Qwen3.6-35B-A3B-FP8 on one B300, closed-loop multi-turn image chat with thinking disabled, at 16 / 48 / 96 sessions: prefix hit rate 0.43 -> 0.63 / 0.38 -> 0.61 / 0.36 -> 0.57, output throughput +12% / +5% / +7%, end-to-end latency p50 -9% / -6% / -4%. TTFT p50 went up at 48 and 96 sessions (5.5 -> 11.3 s, 29.8 -> 33.0 s): the multimodal front end limited throughput there, so the GPU time saved turned into waiting before the scheduler. With one session at a time, TTFT p50 went down (780 -> 677 ms).
-- **When to turn it on.** Multi-turn chat and agent traffic on a worker that is not a PD prefill worker, where each turn resends the conversation. Leave it off for single-turn traffic and for traffic whose siblings branch from a shared prefix after another branch has finished. Measure TTFT on your load before turning it on.
+- **Measured.** Qwen3.6-35B-A3B-FP8 on one B300, closed-loop multi-turn image chat with thinking disabled, mean of two runs with the GPUs swapped between them. The prefix hit rate went from 0.43-0.46 to 0.63-0.65, and 30-39% fewer tokens were prefilled.
+  - At 16 sessions: output throughput +11%, end-to-end latency p50 -6%, TTFT p50 1.70 -> 2.16 s.
+  - At 48 and 96 sessions the multimodal front end limited throughput. Throughput (+0.2%, -3.0%) and end-to-end latency p50 (+3.0%, +3.9%) stayed within run-to-run noise, and TTFT p50 went up (11.2 -> 15.8 s, 37.5 -> 43.3 s): the GPU time saved turned into waiting before the scheduler.
+  - Single-turn image requests at 64 concurrent: throughput and end-to-end latency within run-to-run noise.
+  - With one session at a time, where nothing queues, TTFT p50 went down (780 -> 677 ms).
+- **When to turn it on.** Multi-turn chat and agent traffic that resends the conversation, on a worker that is not a PD prefill worker, when prefill on the GPU limits throughput. Leave it off for single-turn traffic, for traffic whose siblings branch from a shared prefix after another branch has finished, and where the front end limits throughput and TTFT matters. Measure TTFT and end-to-end latency on your load before turning it on.
 
 ## Measured
 
