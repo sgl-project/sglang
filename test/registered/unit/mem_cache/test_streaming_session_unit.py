@@ -169,21 +169,6 @@ def test_a_turn_shares_only_under_its_sessions_tree_namespace():
         assert tree_cache.session.checkpoints_into_tree(turn) is publishes, salt
 
 
-def test_a_sharing_turn_drops_a_state_tracked_past_its_prefix():
-    """Spec decoding can track a state past where the last turn was trimmed;
-    the tokens under it change with the next turn, so it must not be shared."""
-    for share_history, kept in ((False, 10), (True, None)):
-        tree_cache = _single_row_cache()
-        slot = _finished_turn(
-            tree_cache, _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
-        )
-        slot.kv.mamba_last_track_seqlen = 10
-        turn = _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
-        turn.shares_history = share_history
-        tree_cache.match_prefix(SimpleNamespace(req=turn, key=list(range(5))))
-        assert turn.kv.mamba_last_track_seqlen == kept, share_history
-
-
 def test_preabort_detaches_session_and_preserves_slot():
     """A request aborted before its match is detached from the session; the
     slot stays intact."""

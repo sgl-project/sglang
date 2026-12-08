@@ -188,10 +188,6 @@ class StreamingSession:
             req.kv.truncate_committed(prefix_len)
 
         self._free_tail(req.kv, prefix_len)
-        if req.shares_history and (req.kv.mamba_last_track_seqlen or 0) > prefix_len:
-            # A state tracked past the prefix (a decode overshoot the last turn
-            # trimmed) is not over this turn's tokens: never share it.
-            req.kv.mamba_last_track_seqlen = None
 
         return MatchResult(
             device_prefix_len=prefix_len,
