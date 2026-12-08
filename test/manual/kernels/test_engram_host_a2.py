@@ -1,4 +1,4 @@
-"""ModelSlim INT8 Engram host-shard loading and graph replay on Ascend A2/A3."""
+"""ModelSlim INT8 Engram host-shard loading and graph replay on Ascend A2."""
 
 import os
 import unittest
@@ -18,10 +18,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.test.ascend.test_npu_rl_utils import RL_SERVER_ENV
-from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
-
-register_npu_ci(est_time=30, suite="extra-b-test-1-npu-a3")
 
 
 class _LookupLayer(torch.nn.Module):
@@ -67,6 +64,12 @@ def _check_lookup_after_resume(_rank):
         table.close()
 
 
+@unittest.skipUnless(
+    hasattr(torch, "npu")
+    and torch.npu.is_available()
+    and 220 <= torch.npu.get_soc_version() < 230,
+    "requires Ascend A2",
+)
 class TestEngramHostNPU(CustomTestCase):
     def test_lookup_after_weight_resume(self):
         saver = TorchMemorySaverAdapter.create(enable=True)
@@ -134,7 +137,7 @@ class TestEngramHostNPU(CustomTestCase):
         # The model slices one Engram layer out of the token/hash-layer tensor.
         ids = torch.empty(2, 2, 4, dtype=torch.int64, device="npu")[:, 1]
         ids.copy_(cpu_ids)
-        inputs = EngramConfig.from_dict({"placement": "cpu"})
+        inputs = EngramConfig.from_dict({"placement": "cpu", "host_uva": True})
         with get_context().override_server_args(
             engram_config=inputs, tp_size=2, cpu_offload_gb=1
         ):

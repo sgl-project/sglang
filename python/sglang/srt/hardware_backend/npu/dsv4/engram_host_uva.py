@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Host registration and chunked addresses adapted from vllm-ascend Engram.
-"""ModelSlim INT8/E8M0 Engram shards mapped into an Ascend A2/A3 NPU."""
+"""ModelSlim INT8/E8M0 Engram shards mapped into an Ascend A2 NPU."""
 
 import ctypes
 import weakref
 
 import torch
 
-from sglang.kernels.ops.embeddings.engram_gather_npu import engram_gather_host_int8
+from sglang.kernels.ops.embeddings.engram_gather_host_int8 import (
+    engram_gather_host_int8,
+)
 
 _ACL_HOST_REG_MAPPED = 0x2
 _HOST_ALIGNMENT = 64 * 1024
@@ -39,8 +41,6 @@ class _HostAllocation:
         self.lib.aclrtHostUnregister.argtypes = (ctypes.c_void_p,)
 
     def allocate(self, nbytes):
-        # CANN supplies page-locked memory even on hosts with older kernels.
-        # Align the payload to 64 KiB for A3 device reads. Free the original pointer.
         pointer = ctypes.c_void_p()
         rc = self.lib.aclrtMallocHost(
             ctypes.byref(pointer), nbytes + _HOST_ALIGNMENT - 1
@@ -53,8 +53,7 @@ class _HostAllocation:
         except BaseException:
             self.lib.aclrtFreeHost(pointer)
             raise
-        # CPU Parameter views can outlive the mapping owner. The last tensor
-        # backed by this storage releases the allocation.
+        # CPU Parameter views can outlive the mapping owner.
         release = weakref.finalize(storage, self._free, pointer)
         release.atexit = False
         return torch.frombuffer(storage, dtype=torch.uint8)
@@ -114,16 +113,13 @@ class NpuHostInt8Engram(torch.nn.Module):
         super().__init__()
         if width < 32 or width & (width - 1) or width > _REGISTER_BYTES:
             raise ValueError(f"Unsupported NPU Engram row width: {width}")
-        self.width = width
-        self.rows = rows
         self.chunk_rows = max(1, (64 * 1024**2) // width)
         self._closed = False
         device = torch.device("npu", torch.npu.current_device())
         self._allocation = _HostAllocation(device)
         weight_bytes = rows * width
         scale_width = width // 32
-        # Each table starts a fresh registration, including the scale table
-        # when the last weight chunk ends partway through a host page.
+        # The scale table needs its own page-aligned registration.
         scale_offset = (weight_bytes + _HOST_ALIGNMENT - 1) & -_HOST_ALIGNMENT
         scale_bytes = rows * scale_width
         with torch.device("cpu"):
@@ -133,8 +129,7 @@ class NpuHostInt8Engram(torch.nn.Module):
             rows, scale_width
         )
         try:
-            # Memory saver restores named buffers in place. Mapped addresses are
-            # local to this process and must stay out of checkpoints.
+            # Memory saver restores these process-local addresses in place.
             self.register_buffer(
                 "weight_bases",
                 self._allocation.map_table(self.weight, self.chunk_rows),
@@ -160,8 +155,7 @@ class NpuHostInt8Engram(torch.nn.Module):
             self.scale_bases,
             indices,
             row_start,
-            self.rows,
-            self.width,
+            *self.weight.shape,
             self.chunk_rows,
         )
 

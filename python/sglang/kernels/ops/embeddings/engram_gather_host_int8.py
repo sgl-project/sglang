@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Gather ModelSlim INT8 rows from a mapped Engram shard on Ascend A2/A3."""
+"""Gather ModelSlim INT8 rows from a mapped Engram shard on Ascend A2."""
 
 import torch
 import triton

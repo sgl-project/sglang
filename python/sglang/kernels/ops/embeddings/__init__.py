@@ -31,7 +31,10 @@ register_kernel(
     KernelSpec(
         op="embeddings.engram_gather_host_int8",
         backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.embeddings.engram_gather_npu:engram_gather_host_int8",
+        target=(
+            "sglang.kernels.ops.embeddings.engram_gather_host_int8:"
+            "engram_gather_host_int8"
+        ),
         capabilities=frozenset({CapabilityRequirement.NPU}),
     )
 )
