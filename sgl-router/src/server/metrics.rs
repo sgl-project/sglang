@@ -1179,7 +1179,6 @@ impl MetricsRegistry {
         // worker_closed_connections_total
         out.push_str(
             "# HELP sgl_router_worker_closed_connections_total Requests whose HTTP/1.1 connection the worker closed before answering, by what the router did: resent as is, failed for a fresh dispatch, or failed.\n",
-
         );
         out.push_str("# TYPE sgl_router_worker_closed_connections_total counter\n");
         let guard = self.worker_closed_connections_total.lock();

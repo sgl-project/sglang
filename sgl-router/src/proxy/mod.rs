@@ -501,7 +501,6 @@ impl Proxy {
             Ok(Err(e)) => {
                 return Err(Self::send_error(worker_url, e, path, on_closed, breaker));
             }
-
             Err(_) => {
                 breaker.record_failure();
                 return Err(ApiError::UpstreamTimeout { worker: worker_url });
