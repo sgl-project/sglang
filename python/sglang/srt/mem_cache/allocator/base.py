@@ -225,7 +225,8 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         """Whether a decode-node preallocation is admitted (``admission``,
         with its decode reservation) and its rows (``take``) can be taken
         now. The budgets credit what ``evictable`` could free, so the take is
-        reclaimed before admitting; a shortfall leaves nothing changed."""
+        reclaimed before admitting; on a shortfall the request takes nothing,
+        though the reclaim may already have evicted some cache."""
         if not self.prealloc_fits(
             admission,
             evictable=evictable,
@@ -247,21 +248,22 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         return conservative_num_tokens
 
     def reclaim_for_prealloc(self, tree_cache, demand: KVDemand) -> Optional[str]:
-        """Free room for a decode-node preallocation; None means it is ready.
+        """Free room on the full-attention side for a decode-node
+        preallocation; None means it is ready.
 
         Returns a description of the shortfall when it cannot be met.
         """
         from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
         full_tokens = demand.checked(self.window_pool_names()).full_tokens
-        available = self.available_size()
+        available = self.owner_available_size()
         if (
             available < full_tokens
             and tree_cache is not None
             and tree_cache.supports_prefix_sharing()
         ):
             tree_cache.evict_for_alloc(KVDemand(full_tokens=full_tokens))
-            available = self.available_size()
+            available = self.owner_available_size()
         if available < full_tokens:
             return (
                 f"KV eviction insufficient: needed={full_tokens}, available={available}"

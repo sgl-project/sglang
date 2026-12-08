@@ -451,6 +451,61 @@ class TestDeferredDestinationPublish(CustomTestCase):
         receiver.abort.assert_called_once()
         self.assertTrue(receiver.clear_called)
 
+    def test_swa_prealloc_reclaims_the_full_side_too(self):
+        """A decode radix cache credits evictable full-attention pages to an SWA
+        admission too; reclaim must free them, not only the sliding window."""
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        full_layers = [0, 4]
+        kv_pool = SWAKVPool(
+            size=64,
+            size_swa=32,
+            page_size=1,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=8,
+            swa_attention_layer_ids=[i for i in range(8) if i not in full_layers],
+            full_attention_layer_ids=full_layers,
+            device="cpu",
+        )
+        for full_tokens_freed, ready in ((16, True), (0, False)):
+            with self.subTest(full_tokens_freed=full_tokens_freed):
+                allocator = SWATokenToKVPoolAllocator(
+                    size=64,
+                    size_swa=32,
+                    page_size=1,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    kvcache=kv_pool,
+                    need_sort=False,
+                )
+                # 16 full-attention tokens free, the window side untouched.
+                cached = allocator.full_attn_allocator.alloc(48)
+                tree_cache = MagicMock()
+                tree_cache.supports_prefix_sharing.return_value = True
+                tree_cache.evict_for_alloc.side_effect = lambda demand: (
+                    allocator.full_attn_allocator.free(cached[:full_tokens_freed])
+                    if demand.full_tokens
+                    else None
+                )
+                demand = KVDemand(
+                    full_tokens=32,
+                    window_tokens=dict.fromkeys(allocator.window_pool_names(), 16),
+                )
+
+                shortfall = allocator.reclaim_for_prealloc(tree_cache, demand)
+
+                tree_cache.evict_for_alloc.assert_called_once()
+                self.assertEqual(
+                    tree_cache.evict_for_alloc.call_args.args[0].full_tokens, 32
+                )
+                if ready:
+                    self.assertIsNone(shortfall)
+                else:
+                    self.assertIn("needed=32", shortfall)
+
     def test_resume_reclaims_evictable_pages_before_taking_a_slot(self):
         """A separate-pool budget credits evictable radix pages; resume must
         free them before _pre_alloc, and keep the request queued if it cannot."""

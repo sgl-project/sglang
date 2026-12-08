@@ -3173,8 +3173,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             swa_pages_charged or counts_from_zero
         ):
             # Admission includes evictable pages; allocation needs free pages.
-            # Separate-pool resumes skip the caller's unified-only reclaim. A
-            # shared memory reclaims the take's whole demand here.
+            # Every admission path has reclaimed what it credited; this re-check
+            # logs a shortfall that appeared since, e.g. state taken from a shared memory.
             reclaim_error = self._reclaim_prealloc_capacity(
                 self._prealloc_demand(
                     req,
