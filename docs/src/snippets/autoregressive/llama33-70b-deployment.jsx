@@ -36,7 +36,7 @@ export const Llama33Deployment = () => {
       ...options.quantization,
       items: options.quantization.items.map(item => ({
         ...item,
-        disabled: values.hardware === 'xeon' && item.id === 'fp8'
+        disabled: (values.hardware === 'xeon' || values.hardware === 'arc_b') && item.id === 'fp8'
       }))
     }
   });
@@ -72,7 +72,7 @@ export const Llama33Deployment = () => {
   const handleRadioChange = (optionName, value) => {
     setValues(prev => {
       const next = { ...prev, [optionName]: value };
-      if (optionName === 'hardware' && value === 'xeon') {
+      if (next.hardware === 'xeon' || next.hardware === 'arc_b') {
         next.quantization = 'bf16';
       }
       return next;
@@ -81,7 +81,8 @@ export const Llama33Deployment = () => {
 
   // Generate command
   const generateCommand = () => {
-    const { hardware, quantization, toolcall } = values;
+    const { hardware, toolcall } = values;
+    const quantization = hardware === 'xeon' || hardware === 'arc_b' ? 'bf16' : values.quantization;
 
     // Select model based on quantization
     const modelPath = quantization === 'fp8' && hardware !== 'xeon'

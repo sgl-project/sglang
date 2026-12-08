@@ -59,6 +59,20 @@ export const Llama31Deployment = () => {
     }
   };
 
+  const normalizeSelection = (selection) => {
+    const next = { ...selection };
+    if (next.hardware === 'xeon' || next.hardware === 'arc_b') {
+      next.quantization = 'bf16';
+      next.optimization = 'basic';
+    }
+    if (next.hardware === 'xeon') next.modelsize = '8b';
+    if (next.hardware === 'arc_b') {
+      if (next.modelsize === '405b') next.modelsize = '70b';
+      if (next.modelsize === '8b') next.category = 'instruct';
+    }
+    return next;
+  };
+
   const getDisplayOptions = (values) => {
     const isArcB = values.hardware === 'arc_b';
     const displayOptions = {
@@ -74,15 +88,14 @@ export const Llama31Deployment = () => {
         ...options.category,
         items: options.category.items.map(item => ({
           ...item,
-          disabled: isArcB && item.id !== 'instruct' && (values.modelsize !== '70b' || values.quantization === 'fp8')
+          disabled: isArcB && item.id !== 'instruct' && values.modelsize !== '70b'
         }))
       },
       quantization: {
         ...options.quantization,
         items: options.quantization.items.map(item => ({
           ...item,
-          disabled: (values.hardware === 'xeon' && item.id === 'fp8') ||
-            (isArcB && item.id === 'fp8' && (values.modelsize !== '70b' || values.category !== 'instruct'))
+          disabled: (values.hardware === 'xeon' || isArcB) && item.id === 'fp8'
         }))
       },
       optimization: {
@@ -125,40 +138,12 @@ export const Llama31Deployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues(prev => {
-      const next = { ...prev, [optionName]: value };
-      if (optionName === 'hardware' && value === 'xeon') {
-        next.modelsize = '8b';
-        next.quantization = 'bf16';
-        next.optimization = 'basic';
-      }
-      if (optionName === 'hardware' && value === 'arc_b') {
-        if (next.modelsize === '405b') next.modelsize = '70b';
-        if (next.modelsize === '8b') {
-          next.category = 'instruct';
-          next.quantization = 'bf16';
-        } else if (next.category === 'base') {
-          next.quantization = 'bf16';
-        }
-        next.optimization = 'basic';
-      }
-      if (next.hardware === 'arc_b') {
-        if (optionName === 'modelsize' && value === '8b') {
-          next.category = 'instruct';
-          next.quantization = 'bf16';
-        } else if (optionName === 'category' && value === 'base') {
-          next.quantization = 'bf16';
-        } else if (optionName === 'quantization' && value === 'fp8') {
-          next.category = 'instruct';
-        }
-      }
-      return next;
-    });
+    setValues(prev => normalizeSelection({ ...prev, [optionName]: value }));
   };
 
   // Generate command
   const generateCommand = () => {
-    const { hardware, optimization, modelsize, category, toolcall, quantization } = values;
+    const { hardware, optimization, modelsize, category, toolcall, quantization } = normalizeSelection(values);
 
     const isAMD = hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi355x';
 
@@ -180,8 +165,8 @@ export const Llama31Deployment = () => {
       if (effectiveModelSize === '405b') {
         // Meta official FP8 for 405B
         modelPath = `meta-llama/Llama-3.1-${sizeToken}${categorySuffix}-FP8`;
-      } else if (isAMD || (hardware === 'arc_b' && effectiveModelSize === '70b')) {
-        // AMD FP8-KV variants for 70B/8B on AMD GPUs and 70B on BMG
+      } else if (isAMD) {
+        // AMD FP8-KV variants for 70B/8B on AMD GPUs
         modelPath = `amd/Llama-3.1-${sizeToken}${categorySuffix}-FP8-KV`;
       } else {
         modelPath = `meta-llama/Llama-3.1-${sizeToken}${categorySuffix}`;
