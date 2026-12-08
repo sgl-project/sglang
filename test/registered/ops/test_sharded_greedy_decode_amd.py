@@ -255,6 +255,9 @@ def _worker(rank, world, rendezvous):
 
                 # One rank installs an inactive observer. Startup MIN selects full
                 # logits for both ranks, including when that observer later activates.
+                model, processor, produce = _producer(
+                    GptOssForCausalLM, local, vocab, cap, group
+                )
                 observer = (
                     Mock(is_active=Mock(return_value=False)) if rank == 1 else None
                 )

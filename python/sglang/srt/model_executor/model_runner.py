@@ -786,9 +786,11 @@ class ModelRunner:
         )
 
     def init_sharded_greedy_configuration(self):
+        """Initialize startup eligibility and observer-registration state."""
         self._sharded_greedy_configuration = ShardedGreedyConfiguration()
 
     def freeze_sharded_greedy_configuration(self):
+        """Freeze plugin/observer configuration before deferral and graph capture."""
         self.sampling_pipeline = self._sharded_greedy_configuration.freeze(
             model=self.model,
             sampling_pipeline=self.sampling_pipeline,

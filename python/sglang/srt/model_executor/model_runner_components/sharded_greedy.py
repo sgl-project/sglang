@@ -29,6 +29,7 @@ class ShardedGreedyConfiguration:
     def freeze(
         self,
         *,
+        # The capability initializer needs model.modules() to bind its processors.
         model: Module,
         sampling_pipeline: Optional[SamplingPipeline],
         sampling_observer,

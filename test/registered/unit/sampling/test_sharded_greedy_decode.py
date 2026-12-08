@@ -400,11 +400,6 @@ def _tp_worker(rank, world, rendezvous, veto_kind="observer"):
             def all_gather_into_tensor(self, output, local):
                 dist.all_gather_into_tensor(output, local)
 
-        processor = _processor()
-        processor.final_logit_softcapping = None
-        processor._logits_gatherer = lambda local: torch.cat(
-            _all_gather(local, world), dim=-1
-        )
         with (
             patch.object(
                 logits_processor,
@@ -428,6 +423,11 @@ def _tp_worker(rank, world, rendezvous, veto_kind="observer"):
             envs.SGLANG_ENABLE_ASYNC_ASSERT.override(False),
         ):
             for veto_rank in (None, 0, world - 1, None):
+                processor = _processor()
+                processor.defer_decode_gather = False
+                processor._logits_gatherer = lambda local: torch.cat(
+                    _all_gather(local, world), dim=-1
+                )
                 pipeline, _, batch, _ = _case()
                 width = 8 // world
                 full = torch.arange(8, dtype=torch.float32).view(1, 8)
@@ -463,6 +463,7 @@ def _tp_worker(rank, world, rendezvous, veto_kind="observer"):
                         )
                         assert agreement.call_count == 1
                     assert allowed == (veto_rank is None)
+                    assert processor.defer_decode_gather == allowed
                     pipeline = SamplingPipeline(
                         sampler=pipeline.sampler,
                         watermark=None,

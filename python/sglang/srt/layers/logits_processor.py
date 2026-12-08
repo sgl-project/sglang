@@ -150,7 +150,10 @@ def configure_deferred_decode_logits(model: nn.Module, *, enabled: bool = True) 
 
 def initialize_deferred_decode_logits(model: nn.Module, *, local_allowed: bool) -> bool:
     """Agree once before graph capture; only broadcast batch facts vary per step."""
-    allowed = configure_deferred_decode_logits(model, enabled=local_allowed)
+    locally_enabled = (
+        configure_deferred_decode_logits(model) if local_allowed else False
+    )
+    allowed = locally_enabled
     parallel = get_parallel()
     # Run on every HIP TP rank even if its local option/model is ineligible.
     # A local option or installed plugin must never select a different collective.
@@ -162,7 +165,8 @@ def initialize_deferred_decode_logits(model: nn.Module, *, local_allowed: bool) 
             group=parallel.tp_group.cpu_group,
         )
         allowed = bool(agreement.item())
-    configure_deferred_decode_logits(model, enabled=allowed)
+    if locally_enabled and not allowed:
+        configure_deferred_decode_logits(model, enabled=False)
     return allowed
 
 

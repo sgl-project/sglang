@@ -3,7 +3,7 @@
 import sys
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -68,6 +68,30 @@ def _runner(monkeypatch, capable=True):
     )
     monkeypatch.setattr(Sampler, "supports_torch_greedy_argmax", lambda _: True)
     return runner, processor
+
+
+def test_flag_off_startup_skips_model_scan_but_keeps_tp_agreement(monkeypatch):
+    """Disabled startup must not inspect the model but must join every TP rank."""
+    runner, processor = _runner(monkeypatch)
+    runner.model.modules = Mock(side_effect=AssertionError("disabled model scan"))
+    group = object()
+    monkeypatch.setattr(logits_processor, "is_hip", lambda: True)
+    monkeypatch.setattr(
+        logits_processor,
+        "get_parallel",
+        lambda: SimpleNamespace(tp_size=2, tp_group=SimpleNamespace(cpu_group=group)),
+    )
+    with (
+        envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(False),
+        patch.object(torch.distributed, "all_reduce") as agreement,
+    ):
+        runner.freeze_sharded_greedy_configuration()
+    assert not processor.defer_decode_gather
+    assert not runner.sampling_pipeline.sharded_greedy_allowed
+    agreement.assert_called_once()
+    assert agreement.call_args.args[0].item() == 0
+    assert agreement.call_args.kwargs["group"] is group
+    assert agreement.call_args.kwargs["op"] == torch.distributed.ReduceOp.MIN
 
 
 @pytest.mark.parametrize("kind", ["forward_observer", "sampling_observer"])
