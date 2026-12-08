@@ -1288,8 +1288,8 @@ class WeightCacheDaemon:
         template_manifest = ctx.get("template_manifest")
         target_tag = ctx.get("tag")
         pinned = (
-            self.allocation_pool.pinned_layout(target_tag)
-            if (self.allocation_pool is not None and target_tag is not None)
+            self.registry.pinned_layout(target_tag)
+            if (self.registry is not None and target_tag is not None)
             else None
         )
         if template_manifest is None or pinned is None or not template_manifest.load_diff:
