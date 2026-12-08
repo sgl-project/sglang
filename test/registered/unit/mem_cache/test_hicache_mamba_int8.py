@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -313,6 +314,88 @@ class TestHiCacheMambaInt8(CustomTestCase):
         self.addCleanup(host_pool.destroy)
         self.assertTrue(host_pool._use_int8_temporal)
         self.assertEqual(host_pool.temporal_quant, "int8")
+
+    def test_mamba1_dv1_skips_non_shrinking_int8_storage(self):
+        """Shapes with d_v=1 expand under per-(H, d_k) scales and stay raw."""
+        info = _make_mamba_buffers(
+            num_layers=2,
+            num_slots=4,
+            H=64,
+            d_v=1,
+            d_k=16,
+            conv_shape=(3, 64),
+            temporal_dtype=torch.float32,
+            device="cuda",
+        )
+        self.assertEqual(MambaPoolHost.int8_host_size_ratio(info), 1.0)
+        host_pool = MambaPoolHost(
+            info,
+            host_to_device_ratio=2.0,
+            host_size=0,
+            device_capacity=4,
+            layout="page_first",
+            temporal_quant="int8",
+        )
+        self.addCleanup(host_pool.destroy)
+        self.assertFalse(host_pool._use_int8_temporal)
+        self.assertIsNone(host_pool.temporal_quant)
+
+    def test_chunked_int8_backup_matches_single_pass_across_slots(self):
+        """Chunking _backup_temporal_int8 bounds peak gather VRAM with exact parity."""
+        from sglang.srt.mem_cache.pool_host import mamba as mamba_mod
+
+        info = _make_mamba_buffers(
+            num_layers=3,
+            num_slots=8,
+            H=8,
+            d_v=32,
+            d_k=32,
+            temporal_dtype=torch.float32,
+            device="cuda",
+        )
+        torch.manual_seed(19)
+        info.temporal.normal_(0.0, 2.0)
+        info.conv[0].normal_(0.0, 1.0)
+
+        host_pool = MambaPoolHost(
+            info,
+            host_to_device_ratio=2.0,
+            host_size=0,
+            device_capacity=8,
+            layout="page_first",
+            temporal_quant="int8",
+        )
+        self.addCleanup(host_pool.destroy)
+
+        slots = torch.tensor([1, 2, 4, 5, 7], dtype=torch.int64, device="cuda")
+        host_slots = torch.tensor([0, 1, 2, 3, 4], dtype=torch.int64, device="cuda")
+        # Force 1-slot chunks to exercise multi-chunk loop + device packed_ptrs.
+        with mock.patch.object(mamba_mod, "_INT8_BACKUP_CHUNK_BYTES", 1):
+            host_pool.backup_from_device_all_layer(
+                None, host_slots, slots, io_backend="kernel"
+            )
+        torch.cuda.synchronize()
+
+        expected_q, expected_s = Int8CheckpointStore.quantize(
+            info.temporal.index_select(1, slots)
+        )
+        expected_deq = Int8CheckpointStore.dequantize(
+            expected_q, expected_s, torch.float32
+        )
+
+        dst_slots = torch.tensor([0, 3, 6, 1, 2], dtype=torch.int64, device="cuda")
+        for lid in range(3):
+            info.temporal[lid].zero_()
+            host_pool.load_to_device_per_layer(
+                None, host_slots, dst_slots, lid, io_backend="kernel"
+            )
+            torch.cuda.synchronize()
+            torch.testing.assert_close(
+                info.temporal[lid].index_select(0, dst_slots),
+                expected_deq[lid],
+                atol=0.0,
+                rtol=0.0,
+            )
 
 
 if __name__ == "__main__":

@@ -1,15 +1,11 @@
-"""Fused Triton pack/unpack kernels for HiCache int8 Mamba/GDN temporal states.
-
-Reduces 30-layer FP32 GDN state quantize/dequantize from ~3.6 ms / 1.7 ms
-(eager multi-pass PyTorch) to ~0.73 ms / 0.43 ms (~185 GB/s on GB10) while
-matching `Int8CheckpointStore` bit-for-bit.
-"""
+"""Fused Triton pack/unpack kernels for HiCache int8 Mamba/GDN temporal states."""
 
 from __future__ import annotations
 
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -47,7 +43,7 @@ def _quant_pack_int8_kernel(
         scale_rounded = scale_f32.to(tl.bfloat16).to(tl.float32)
 
     q = tl.clamp(
-        tl.extra.cuda.libdevice.rint(tl.div_rn(x, scale_rounded[None, :])),
+        libdevice.rint(tl.div_rn(x, scale_rounded[None, :])),
         -127.0,
         127.0,
     ).to(tl.int8)
@@ -145,7 +141,7 @@ def triton_quant_pack_int8(
     packed_layer_bytes: int,
     scale_offset: int,
 ) -> None:
-    """Quantize contiguous `[L, N, H, d_v, d_k]` -> packed `[L, N, packed_layer_bytes]` uint8."""
+    """Quantize contiguous `[L, N, H, d_v, d_k]` into packed `[L, N, packed_layer_bytes]` uint8."""
     src_c = src.contiguous()
     n_groups = src_c.shape[0] * src_c.shape[1] * H
     block_k = 32 if d_k >= 32 else 16
@@ -173,7 +169,7 @@ def triton_dequant_unpack_int8(
     packed_layer_bytes: int,
     scale_offset: int,
 ) -> None:
-    """Dequantize packed `[N, packed_layer_bytes]` uint8 -> `[N, H, d_v, d_k]`."""
+    """Dequantize packed `[N, packed_layer_bytes]` uint8 into `[N, H, d_v, d_k]`."""
     n_groups = packed.shape[0] * H
     block_k = 32 if d_k >= 32 else 16
     grid = (n_groups, triton.cdiv(d_k, block_k))

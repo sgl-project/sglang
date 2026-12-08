@@ -57,6 +57,8 @@ logger = logging.getLogger(__name__)
 # Caps the XPU slot-stacking buffer at ~1% of a 24 GB Arc Pro B60, inside the
 # device headroom mem-fraction-static leaves; arbitrary, not measured.
 _XPU_STACK_CHUNK_BYTES = 256 << 20
+# Caps the temporary uncompressed gather buffer during int8 temporal D2H backup.
+_INT8_BACKUP_CHUNK_BYTES = 64 << 20
 
 
 class MambaPoolHost(HostKVCache):
@@ -129,6 +131,8 @@ class MambaPoolHost(HostKVCache):
         _, _, _, packed_temporal = cls.packed_int8_temporal_layout(
             temporal_shape, buffer_info.temporal.dtype
         )
+        if packed_temporal >= raw_temporal:
+            return 1.0
         int8_total = (conv_bytes + packed_temporal) * num_layers + side_bytes
         return int8_total / raw_total
 
@@ -208,23 +212,38 @@ class MambaPoolHost(HostKVCache):
                 f"Unsupported MambaPoolHost temporal_quant: {temporal_quant!r}"
             )
         self.temporal_quant = temporal_quant
-        self._use_int8_temporal = (
-            temporal_quant == "int8" and self.temporal_state_elem_size > 0
-        )
-        if self._use_int8_temporal:
+        self._use_int8_temporal = False
+        self._qdata_bytes = 0
+        self._scale_offset = 0
+        self._scale_bytes = 0
+        self._packed_temporal_layer_bytes = 0
+        if temporal_quant == "int8" and self.temporal_state_elem_size > 0:
+            raw_temporal_bytes = (
+                self.temporal_state_elem_size * self.temporal_dtype.itemsize
+            )
             (
-                self._qdata_bytes,
-                self._scale_offset,
-                self._scale_bytes,
-                self._packed_temporal_layer_bytes,
+                qdata_bytes,
+                scale_offset,
+                scale_bytes,
+                packed_temporal_bytes,
             ) = self.packed_int8_temporal_layout(
                 self.temporal_state_shape, self.temporal_dtype
             )
-        else:
-            self._qdata_bytes = 0
-            self._scale_offset = 0
-            self._scale_bytes = 0
-            self._packed_temporal_layer_bytes = 0
+            if packed_temporal_bytes < raw_temporal_bytes:
+                self._use_int8_temporal = True
+                self._qdata_bytes = qdata_bytes
+                self._scale_offset = scale_offset
+                self._scale_bytes = scale_bytes
+                self._packed_temporal_layer_bytes = packed_temporal_bytes
+            else:
+                logger.info(
+                    "Skipping int8 temporal storage for shape %s (%s): packed %d B >= raw %d B.",
+                    tuple(self.temporal_state_shape),
+                    self.temporal_dtype,
+                    packed_temporal_bytes,
+                    raw_temporal_bytes,
+                )
+                self.temporal_quant = None
         # Registered side states share the checkpoint slot with conv/temporal,
         # so a host round trip that skips them leaves the previous occupant's rows.
         self.slot_state_device_tensors = [
@@ -812,7 +831,7 @@ class MambaPoolHost(HostKVCache):
             io_backend=io_backend,
         )
         H, d_v, d_k = self.temporal_state_shape
-        from sglang.srt.mem_cache.pool_host._mamba_int8_triton import (
+        from sglang.kernels.ops.mamba.mamba_int8_hicache import (
             can_use_triton_mamba_int8,
             triton_dequant_unpack_int8,
         )
@@ -863,65 +882,82 @@ class MambaPoolHost(HostKVCache):
         dev_idx = device_indices.to(
             device=self._buffer_device, dtype=torch.long, non_blocking=True
         )
-        if isinstance(temporal_layers, torch.Tensor):
-            gathered = temporal_layers.index_select(1, dev_idx)
-        else:
-            gathered = torch.stack(
-                [layer.index_select(0, dev_idx) for layer in temporal_layers]
-            )
         num_layers = self.num_mamba_layers
         H, d_v, d_k = self.temporal_state_shape
-        packed = torch.empty(
-            (num_layers, num_slots, self._temporal_layer_bytes),
-            dtype=torch.uint8,
-            device=gathered.device,
+        raw_slot_bytes = (
+            num_layers * self.temporal_state_elem_size * self.temporal_dtype.itemsize
         )
-        from sglang.srt.mem_cache.pool_host._mamba_int8_triton import (
+        chunk_slots = max(1, _INT8_BACKUP_CHUNK_BYTES // max(1, raw_slot_bytes))
+
+        from sglang.kernels.ops.mamba.mamba_int8_hicache import (
             can_use_triton_mamba_int8,
             triton_quant_pack_int8,
         )
 
-        if can_use_triton_mamba_int8(gathered.device, self.temporal_dtype, d_v):
-            triton_quant_pack_int8(
-                gathered,
-                packed,
-                H=H,
-                d_v=d_v,
-                d_k=d_k,
-                packed_layer_bytes=self._temporal_layer_bytes,
-                scale_offset=self._scale_offset,
-            )
-        else:
-            q, scale = Int8CheckpointStore.quantize(gathered)
-            packed[:, :, : self._qdata_bytes] = (
-                q.contiguous()
-                .view(torch.uint8)
-                .reshape(num_layers, num_slots, self._qdata_bytes)
-            )
-            packed[
-                :, :, self._scale_offset : self._scale_offset + self._scale_bytes
-            ] = (
-                scale.contiguous()
-                .view(torch.uint8)
-                .reshape(num_layers, num_slots, self._scale_bytes)
-            )
-        packed_ptrs = torch.tensor(
-            [packed[i].data_ptr() for i in range(num_layers)],
-            dtype=torch.uint64,
-            device=packed.device,
+        use_triton = can_use_triton_mamba_int8(
+            self._buffer_device, self.temporal_dtype, d_v
         )
-        idx_dev = "cpu" if io_backend == "direct" else packed.device
-        self._copy_tensor_all_layers_lf_pf(
-            src_layers=packed,
-            dst=self.temporal_buffer,
-            src_indices=torch.arange(num_slots, device=idx_dev, dtype=torch.int64),
-            dst_indices=host_indices,
-            num_layers=num_layers,
-            io_backend=io_backend,
-            staging=self.temporal_staging_buffer,
-            can_use_jit=self._temporal_can_use_jit,
-            src_ptrs=packed_ptrs,
-        )
+        for start in range(0, num_slots, chunk_slots):
+            end = min(start + chunk_slots, num_slots)
+            n = end - start
+            c_dev_idx = dev_idx[start:end]
+            if isinstance(temporal_layers, torch.Tensor):
+                gathered = temporal_layers.index_select(1, c_dev_idx)
+            else:
+                gathered = torch.stack(
+                    [layer.index_select(0, c_dev_idx) for layer in temporal_layers]
+                )
+            packed = torch.empty(
+                (num_layers, n, self._temporal_layer_bytes),
+                dtype=torch.uint8,
+                device=gathered.device,
+            )
+            if use_triton:
+                triton_quant_pack_int8(
+                    gathered,
+                    packed,
+                    H=H,
+                    d_v=d_v,
+                    d_k=d_k,
+                    packed_layer_bytes=self._temporal_layer_bytes,
+                    scale_offset=self._scale_offset,
+                )
+            else:
+                q, scale = Int8CheckpointStore.quantize(gathered)
+                packed[:, :, : self._qdata_bytes] = (
+                    q.contiguous()
+                    .view(torch.uint8)
+                    .reshape(num_layers, n, self._qdata_bytes)
+                )
+                packed[
+                    :, :, self._scale_offset : self._scale_offset + self._scale_bytes
+                ] = (
+                    scale.contiguous()
+                    .view(torch.uint8)
+                    .reshape(num_layers, n, self._scale_bytes)
+                )
+            # Compute layer base pointers on device to avoid pageable H2D sync.
+            packed_ptrs = (
+                (
+                    torch.arange(num_layers, device=packed.device, dtype=torch.int64)
+                    * packed.stride(0)
+                    + packed.data_ptr()
+                ).view(torch.uint64)
+                if io_backend == "kernel"
+                else None
+            )
+            idx_dev = "cpu" if io_backend == "direct" else packed.device
+            self._copy_tensor_all_layers_lf_pf(
+                src_layers=packed,
+                dst=self.temporal_buffer,
+                src_indices=torch.arange(n, device=idx_dev, dtype=torch.int64),
+                dst_indices=host_indices[start:end],
+                num_layers=num_layers,
+                io_backend=io_backend,
+                staging=self.temporal_staging_buffer,
+                can_use_jit=self._temporal_can_use_jit,
+                src_ptrs=packed_ptrs,
+            )
 
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend="kernel"
