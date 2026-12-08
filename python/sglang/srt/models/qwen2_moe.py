@@ -241,13 +241,16 @@ class Qwen2MoeMLP(nn.Module):
         allow_mixed_precision: bool = False,
     ) -> None:
         super().__init__()
+        gate_up_prefix = add_prefix("gate_up_proj", prefix)
         gate_prefix = add_prefix("gate_proj", prefix)
         up_prefix = add_prefix("up_proj", prefix)
         split_gate_up = (
             allow_mixed_precision
             and quant_config is not None
             and quant_config.get_name() == "modelslim"
-            and quant_config.should_split_merged_linear([gate_prefix, up_prefix])
+            and quant_config.should_split_merged_linear(
+                gate_up_prefix, [gate_prefix, up_prefix]
+            )
         )
         if split_gate_up:
             self.gate_up_proj = None
@@ -273,7 +276,7 @@ class Qwen2MoeMLP(nn.Module):
                 [intermediate_size] * 2,
                 bias=False,
                 quant_config=quant_config,
-                prefix=add_prefix("gate_up_proj", prefix),
+                prefix=gate_up_prefix,
                 parallel_group=parallel_group,
             )
         self.down_proj = RowParallelLinear(

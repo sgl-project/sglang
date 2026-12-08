@@ -12,12 +12,15 @@ from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
 )
+from sglang.srt.lora.lora_config import get_normalized_target_modules
+from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.models.qwen2_moe import Qwen2MoeMLP
 from sglang.srt.models.qwen3_5 import (
     Qwen3_5ForCausalLM,
     Qwen3_5ForConditionalGeneration,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -35,8 +38,9 @@ def make_config(gate="FLOAT", up="W4A8_MXFP"):
     )
 
 
-class TestModelSlimMixedGateUp(unittest.TestCase):
+class TestModelSlimMixedGateUp(CustomTestCase):
     def setUp(self):
+        super().setUp()
         self.old_dtype = torch.get_default_dtype()
         torch.set_default_dtype(torch.bfloat16)
         self.group_patch = patch.object(
@@ -59,6 +63,7 @@ class TestModelSlimMixedGateUp(unittest.TestCase):
         )
 
     def test_config_requires_complete_different_precision_entries(self):
+        merged_prefix = f"{PREFIX}.gate_up_proj"
         prefixes = [f"{PREFIX}.gate_proj", f"{PREFIX}.up_proj"]
         for gate, up, split in (
             ("FLOAT", "W4A8_MXFP", True),
@@ -68,15 +73,46 @@ class TestModelSlimMixedGateUp(unittest.TestCase):
         ):
             with self.subTest(gate=gate, up=up):
                 self.assertEqual(
-                    make_config(gate, up).should_split_merged_linear(prefixes), split
+                    make_config(gate, up).should_split_merged_linear(
+                        merged_prefix, prefixes
+                    ),
+                    split,
                 )
         config = make_config()
         del config.quant_description[f"{PREFIX}.up_proj.weight"]
-        self.assertFalse(config.should_split_merged_linear(prefixes))
+        self.assertFalse(config.should_split_merged_linear(merged_prefix, prefixes))
         with self.assertRaisesRegex(
             ValueError, "Missing ModelSlim quantization descriptions"
         ):
             self.make_mlp(config)
+
+    def test_config_rejects_mixed_packed_and_split_metadata(self):
+        merged_prefix = f"{PREFIX}.gate_up_proj"
+        prefixes = [f"{PREFIX}.gate_proj", f"{PREFIX}.up_proj"]
+        for packed_key in (
+            f"{PREFIX}.gate_up_proj.weight",
+            "model.layers.0.mlp.gate_up_proj.weight",
+        ):
+            with self.subTest(packed_key=packed_key):
+                config = make_config("FLOAT", "W4A8_MXFP")
+                config.quant_description[packed_key] = "W4A8_MXFP"
+                with self.assertRaisesRegex(ValueError, "Ambiguous ModelSlim layout"):
+                    config.should_split_merged_linear(merged_prefix, prefixes)
+                with self.assertRaisesRegex(ValueError, "Ambiguous ModelSlim layout"):
+                    self.make_mlp(config)
+
+        packed_only = ModelSlimConfig(
+            {
+                f"{PREFIX}.gate_up_proj.weight": "W4A8_MXFP",
+                f"{PREFIX}.down_proj.weight": "W4A8_MXFP",
+                "packed_modules_mapping": {"gate_up_proj": ["gate_proj", "up_proj"]},
+            }
+        )
+        self.assertFalse(
+            packed_only.should_split_merged_linear(merged_prefix, prefixes)
+        )
+        mlp = self.make_mlp(packed_only)
+        self.assertIsInstance(mlp.gate_up_proj, linear.MergedColumnParallelLinear)
 
     def test_split_preserves_weight_formats_and_default_fused_guard(self):
         for gate, up in (("FLOAT", "W4A8_MXFP"), ("W4A8_MXFP", "FLOAT")):
@@ -257,6 +293,45 @@ class TestModelSlimMixedGateUp(unittest.TestCase):
                 self.assertEqual(loaded, expected_names)
                 for name in expected_names:
                     torch.testing.assert_close(params[name], expected_values[name])
+
+    def test_lora_rejects_gate_up_targets_on_split_mlp(self):
+        for model_class in (Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration):
+            for raw_targets in (["gate_proj"], ["up_proj"], ["gate_up_proj"]):
+                with self.subTest(model=model_class.__name__, targets=raw_targets):
+                    model = model_class.__new__(model_class)
+                    nn.Module.__init__(model)
+                    model.model = nn.Module()
+                    model.model.layers = nn.ModuleList([nn.Module()])
+                    model.model.layers[0].mlp = self.make_mlp(make_config())
+
+                    manager = LoRAManager.__new__(LoRAManager)
+                    manager.base_model = model
+                    manager.base_hf_config = SimpleNamespace(num_hidden_layers=1)
+                    manager.target_modules = get_normalized_target_modules(raw_targets)
+
+                    with self.assertRaisesRegex(
+                        ValueError, "LoRA targeting gate_up_proj is not supported"
+                    ):
+                        manager.init_lora_modules()
+
+            with self.subTest(model=model_class.__name__, targets=["down_proj"]):
+                model = model_class.__new__(model_class)
+                nn.Module.__init__(model)
+                model.model = nn.Module()
+                model.model.layers = nn.ModuleList([nn.Module()])
+                model.model.layers[0].mlp = self.make_mlp(make_config())
+
+                manager = LoRAManager.__new__(LoRAManager)
+                manager.base_model = model
+                manager.base_hf_config = SimpleNamespace(num_hidden_layers=1)
+                manager.target_modules = get_normalized_target_modules(["down_proj"])
+                with patch.object(
+                    manager, "set_lora_module", side_effect=lambda name, mod: mod
+                ) as wrap:
+                    manager.init_lora_modules()
+                wrap.assert_called_once_with(
+                    "model.layers.0.mlp.down_proj", model.model.layers[0].mlp.down_proj
+                )
 
 
 if __name__ == "__main__":

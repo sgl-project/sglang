@@ -962,16 +962,43 @@ class ModelSlimConfig(QuantizationConfig):
 
         return w13_scheme, w2_scheme
 
-    def should_split_merged_linear(self, prefixes: list[str]) -> bool:
+    def should_split_merged_linear(
+        self, merged_prefix: str, prefixes: list[str]
+    ) -> bool:
         """Keep explicitly heterogeneous checkpoint projections separate.
 
         A missing entry is not evidence of mixed precision: leave it to the
         existing fused-layer checks rather than silently treating it as FLOAT.
+        Reject mixed packed and split descriptions explicitly so callers cannot
+        bypass the fused-layer layout validation.
         """
+        direct = self._resolve_quant_prefix(merged_prefix)
+        whole_quant_prefix = (
+            direct if direct + ".weight" in self.quant_description else None
+        )
+        if whole_quant_prefix is None:
+            whole_quant_prefix = self._resolve_legacy_vision_quant_prefix(merged_prefix)
+
+        components = [self._resolve_quant_prefix(prefix) for prefix in prefixes]
         schemes = [
-            self.quant_description.get(self._resolve_quant_prefix(prefix) + ".weight")
-            for prefix in prefixes
+            self.quant_description.get(component + ".weight")
+            for component in components
         ]
+        present_components = [
+            component + ".weight"
+            for component, scheme in zip(components, schemes)
+            if scheme is not None
+        ]
+        if (
+            whole_quant_prefix is not None
+            and present_components
+            and components != [whole_quant_prefix]
+        ):
+            raise ValueError(
+                f"Ambiguous ModelSlim layout for {merged_prefix}: whole tensor "
+                f"{whole_quant_prefix}.weight and component tensors "
+                f"{present_components} are both described"
+            )
         return all(scheme is not None for scheme in schemes) and len(set(schemes)) > 1
 
     def _is_moe_layer_skipped(self, prefix: str) -> bool:
