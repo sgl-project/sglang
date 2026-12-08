@@ -9,6 +9,7 @@ register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 register_cpu_ci(est_time=5, suite="extra-test-cpu-intel")
 
 import asyncio
+import fcntl
 import json
 import os
 import shutil
@@ -267,6 +268,62 @@ class TestFileRequestMetricsExporter(unittest.TestCase):
         self.assertIn("request_parameters", record)
         self.assertAlmostEqual(record["latency"], 1.5)
         exporter.close()
+
+    def test_unserializable_record_does_not_corrupt_next_record(self):
+        exporter = self._make_exporter()
+        self.addCleanup(exporter.close)
+
+        async def write_records():
+            with self.assertLogs(FileRequestMetricsExporter.__module__, level="ERROR"):
+                await exporter.write_record(
+                    _GenerateReqInput(rid="invalid"),
+                    {"meta_info": {"id": "invalid", "bad_value": object()}},
+                )
+            await exporter.write_record(
+                _GenerateReqInput(rid="valid"), {"meta_info": {"id": "valid"}}
+            )
+
+        asyncio.run(write_records())
+
+        with open(exporter._current_file_handler.name, encoding="utf-8") as log:
+            self.assertEqual([json.loads(line)["id"] for line in log], ["valid"])
+
+    def test_write_record_holds_file_lock_through_flush_error(self):
+        exporter = self._make_exporter()
+        path = os.path.join(self.tmp_dir, "metrics.log")
+        module = FileRequestMetricsExporter.__module__
+
+        with (
+            open(path, "a", encoding="utf-8") as handler,
+            open(path, "a", encoding="utf-8") as contender,
+        ):
+            write = handler.write
+
+            def check_lock():
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def write_with_lock(record):
+                check_lock()
+                return write(record)
+
+            def fail_flush():
+                check_lock()
+                raise OSError("flush failed")
+
+            with (
+                patch(f"{module}.open", return_value=handler, create=True),
+                patch.object(handler, "write", side_effect=write_with_lock) as writer,
+                patch.object(handler, "flush", side_effect=fail_flush),
+                self.assertLogs(module, level="ERROR") as logs,
+            ):
+                asyncio.run(exporter.write_record(_GenerateReqInput(rid="req-1"), {}))
+
+            writer.assert_called_once()
+            self.assertIn(
+                "Failed to write perf metrics to file: flush failed", logs.output[0]
+            )
+            fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_write_record_skips_health_check(self):
         exporter = self._make_exporter()
