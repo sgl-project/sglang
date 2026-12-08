@@ -136,6 +136,20 @@ class _CpuGroup:
         output.view(len(rows), -1).copy_(torch.stack(rows))
 
 
+_IDLE_BATCH = SimpleNamespace(
+    forward_mode=SimpleNamespace(is_extend=lambda: False),
+    is_extend_in_batch=True,
+)
+
+
+class _PrefillBatch:
+    forward_mode = SimpleNamespace(is_extend=lambda: True)
+    is_extend_in_batch = True
+
+    def batch_size(self):
+        return 1
+
+
 class _DecodingBatch:
     def __init__(self, num_reqs: int):
         self.reqs = [SimpleNamespace(finished=False) for _ in range(num_reqs)]
@@ -154,10 +168,14 @@ class _DecodingBatch:
         pass
 
 
-def _make_dp_rank(group, *, min_bs, delayer, waiting=0) -> Scheduler:
+def _make_dp_rank(
+    group, *, min_bs, delayer, waiting=0, lockstep=False, prefill_batch=None
+) -> Scheduler:
     """A DP-attention rank whose prefill planning only talks to the delayer:
-    with `waiting` requests it asks to prefill and admits when allowed."""
+    with `waiting` requests it asks to prefill and admits when allowed. A rank
+    given a `prefill_batch` admits it every round."""
     s = _make_scheduler(interval=2, min_bs=min_bs, require_mlp_sync=True)
+    s.dp_phase_lockstep = lockstep
     s.scheduler_stage_metrics = None
     s.process_pending_chunked_abort = Mock()
     s._process_hicache_events = Mock()
@@ -177,6 +195,8 @@ def _make_dp_rank(group, *, min_bs, delayer, waiting=0) -> Scheduler:
     s.admitted = []
 
     def plan_prefill(prefill_delayer_single_pass, running_batch):
+        if prefill_batch is not None:
+            return prefill_batch, running_batch
         if not waiting:
             return None, running_batch
         if prefill_delayer_single_pass is None or (
@@ -192,8 +212,11 @@ def _make_dp_rank(group, *, min_bs, delayer, waiting=0) -> Scheduler:
         return None, running_batch
 
     def mlp_sync(batch, need_sync=None):
-        group.collective("mlp_sync", None)
-        return batch
+        if need_sync is False:
+            return batch
+        # As the real gather: a rank without a batch idles when a peer has one.
+        rows = group.collective("mlp_sync", batch is not None)
+        return _IDLE_BATCH if batch is None and any(rows) else batch
 
     s._get_new_batch_prefill_raw = Mock(side_effect=plan_prefill)
     s.update_running_batch = lambda batch: batch
@@ -284,6 +307,41 @@ class TestPrefillDecodeIntervalMinBsCollectives(CustomTestCase):
         ranks[0]._get_new_batch_prefill_raw.assert_not_called()
         ranks[1]._get_new_batch_prefill_raw.assert_called_once()
         self.assertEqual(self.group.log, [["mlp_sync"], ["mlp_sync"]])
+
+    def test_lockstep_ranks_enter_the_same_collectives(self):
+        """A rank that skips the decode gather after a prefill gather must not
+        leave a decoding peer alone in it: the peer idles in the same pass."""
+        prefill = _PrefillBatch()
+        for peer_prefills in (True, False):
+            with self.subTest(peer_prefills=peer_prefills):
+                group = _CpuGroup(world_size=2)
+                ranks = [
+                    _make_dp_rank(
+                        group,
+                        min_bs=0,
+                        delayer=None,
+                        lockstep=True,
+                        prefill_batch=prefill if peer_prefills else None,
+                    ),
+                    _make_dp_rank(group, min_bs=0, delayer=None, lockstep=True),
+                ]
+                plans = [None, None]
+
+                def step(rank, s):
+                    plans[rank] = s.get_next_batch_to_run(_DecodingBatch(3), None)
+
+                errors = group.run(
+                    [lambda r=r, s=s: step(r, s) for r, s in enumerate(ranks)]
+                )
+                self.assertEqual(errors, [None, None])
+                gathers = ["mlp_sync"] if peer_prefills else ["mlp_sync"] * 2
+                self.assertEqual(group.log, [gathers, gathers])
+                if peer_prefills:
+                    self.assertIs(plans[0].batch_to_run, prefill)
+                    self.assertIs(plans[1].batch_to_run, _IDLE_BATCH)
+                else:
+                    for plan in plans:
+                        self.assertIsInstance(plan.batch_to_run, _DecodingBatch)
 
 
 if __name__ == "__main__":

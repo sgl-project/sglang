@@ -182,7 +182,6 @@ class TestDPPhaseLockstep(CustomTestCase):
                         s.get_new_batch_prefill.return_value = SimpleNamespace(
                             batch_to_run=prefill,
                             running_batch=s.running_batch,
-                            delayer_phase_prefill=True,
                         )
 
                         def sync(batch, need_sync=True):

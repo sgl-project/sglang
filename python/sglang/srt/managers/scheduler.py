@@ -1741,14 +1741,16 @@ class Scheduler(
 
         self.dp_phase_lockstep = (
             get_schedule().enable_dp_phase_lockstep
+            and self.require_mlp_sync
             and self.prefill_delayer is not None
             and self.spec_algorithm.is_none()
             and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
         )
         if get_schedule().enable_dp_phase_lockstep and not self.dp_phase_lockstep:
             logger.info(
-                "--enable-dp-phase-lockstep is inert: it requires the prefill "
-                "delayer, no speculative decoding, and the scheduler all-gather."
+                "--enable-dp-phase-lockstep is inert: it requires DP attention, "
+                "the prefill delayer, no speculative decoding, and the scheduler "
+                "all-gather."
             )
 
         # NOTE: preemption is enabled by default for priority scheduling.

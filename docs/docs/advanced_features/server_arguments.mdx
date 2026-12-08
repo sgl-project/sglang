@@ -653,7 +653,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-dp-phase-lockstep`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep DP-attention ranks in the same phase (extend or decode) so mixed passes do not prevent CUDA graph replay. Requires the prefill delayer, speculative decoding disabled, and scheduler all-gather enabled. Adds a prefill synchronization before decode.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep DP-attention ranks in the same phase (extend or decode) so mixed passes do not prevent CUDA graph replay. Requires the prefill delayer, speculative decoding disabled, and scheduler all-gather enabled. Adds a prefill synchronization before decode. A rank idles instead of decoding while any peer prefills, including a rank deferring prefill under `--prefill-decode-interval-min-bs`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>

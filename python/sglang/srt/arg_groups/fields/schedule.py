@@ -319,7 +319,10 @@ class Schedule(msgspec.Struct):
         (
             "Keep all DP-attention ranks in the same phase (extend or decode) "
             "each pass so mixed passes stop vetoing cuda graphs. Requires the "
-            "prefill delayer; adds a prefill synchronization before decode."
+            "prefill delayer, no speculative decoding, and the scheduler "
+            "all-gather; adds a prefill synchronization before decode. A rank "
+            "idles instead of decoding while any peer prefills, including a "
+            "rank deferring prefill under --prefill-decode-interval-min-bs."
         ),
     ] = False
     prefill_delayer_max_delay_ms: A[
