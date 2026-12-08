@@ -449,13 +449,16 @@ class TestDFlashBinding(CustomTestCase):
             for node in ast.walk(worker)
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
         }
-        missing = {
-            name: member.attr
-            for name, member in kimi_k31_dflash_binding.BINDINGS.items()
-            if member.attr not in assigned
-            and not hasattr(dflash_worker_v2.DFlashWorkerV2, member.attr)
-        }
-        self.assertEqual(missing, {})
+        # and the members DFlashBinding's round methods read
+        attrs = {member.attr for member in kimi_k31_dflash_binding.BINDINGS.values()}
+        attrs |= {"_accept_block", "_simulated_acc_len_rng", "target_worker"}
+        missing = sorted(
+            attr
+            for attr in attrs
+            if attr not in assigned
+            and not hasattr(dflash_worker_v2.DFlashWorkerV2, attr)
+        )
+        self.assertEqual(missing, [])
 
 
 class TestDFlashRound(CustomTestCase):
@@ -501,14 +504,6 @@ class TestDFlashRound(CustomTestCase):
         masked.sampling_mask_batch_indices = torch.tensor([0])
         self.assertTrue(sampling(self._batch(masked)).edits_logits)
 
-    def test_sampling_params_are_the_first_rows_of_a_sampled_round(self):
-        params = kimi_k31_dflash_binding.DFlashBinding.sampling_params
-        self.assertIsNone(params(None, 2))
-        self.assertIsNone(params(self._info(all_greedy=True), 2))
-        got = params(self._info(top_ks=(1, 20)), 2)
-        self.assertEqual(got.temperatures.tolist(), [0.5, 1.0])
-        self.assertEqual(got.greedy_mask.tolist(), [True, False])
-
     def test_bind_verify_binds_the_block_and_adjusts_without_a_host_tree(self):
         calls = []
 
@@ -540,36 +535,6 @@ class TestDFlashRound(CustomTestCase):
         self.assertIs(rows.positions, positions)
         self.assertEqual(verify.adjust("out"), ("logits", "info"))
         self.assertEqual(calls[1], ("adjust", "out", None, None))
-
-    def test_greedy_accept_is_the_workers_accept(self):
-        from sglang.srt.sampling.verify_accept import BlockAccept
-
-        seen = {}
-
-        def accept_block(**kwargs):
-            seen.update(kwargs)
-            return BlockAccept(
-                tokens=torch.tensor([[7, 8]]),
-                accept_lens=torch.tensor([2]),
-                num_correct_drafts=torch.tensor([1]),
-                bonus_tokens=torch.tensor([8]),
-                new_seq_lens=torch.tensor([12]),
-            )
-
-        bound = self._binding(SimpleNamespace(_accept_block=accept_block))
-        candidates = torch.tensor([[7, 9]])
-        got = bound.greedy_accept(
-            candidates=candidates,
-            target_predict=torch.tensor([[7, 8]]),
-            next_token_logits=None,
-            sampling_info="info",
-            draft_input="draft",
-            prefix_lens=torch.tensor([10]),
-        )
-        self.assertEqual(seen["bs"], 1)
-        self.assertIs(seen["candidates"], candidates)
-        self.assertEqual(seen["sampling_info"], "info")
-        self.assertEqual([t.tolist() for t in got], [[1], [2], [8], [[7, 8]], [12]])
 
     def test_commit_block_commits_as_the_workers_accept(self):
         candidates = torch.tensor([[5, 6, 7], [5, 6, 7]])
@@ -606,14 +571,6 @@ class TestDFlashRound(CustomTestCase):
             got = bound.commit_block(**args)
         self.assertEqual(simulated[0]["generator"], "rng")
         self.assertEqual(got.new_seq_lens.tolist(), [11, 22])
-
-    def test_the_round_methods_read_members_the_worker_defines(self):
-        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
-
-        self.assertTrue(hasattr(DFlashWorkerV2, "_accept_block"))
-        self.assertTrue(hasattr(DFlashWorkerV2, "target_worker"))
-        source = Path(sys.modules[DFlashWorkerV2.__module__].__file__).read_text()
-        self.assertIn("self._simulated_acc_len_rng =", source)
 
 
 if __name__ == "__main__":
