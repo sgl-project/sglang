@@ -25,6 +25,7 @@ from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 import msgspec
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     from_cp_sharded,
@@ -38,9 +39,11 @@ from sglang.srt.mem_cache.capacity import reclaim_for_load_back
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
+    RunningWindowPricing,
     chunk_granule,
     demand_inputs,
     largest_fitting_chunk,
+    running_window_pricing,
     window_retirement,
 )
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
@@ -712,6 +715,7 @@ class ChainPrefillBudget(PrefillBudget):
                 host_hit_lengths=host_hit_lengths,
                 extra_tokens=extra_tokens,
                 held_window_tokens=held_window_tokens,
+                shares_prefixes=self.retirement.shares_prefixes,
             ).demand()
             demand = msgspec.structs.replace(
                 demand, window_tokens=MappingProxyType(demand.window_tokens)
@@ -1262,21 +1266,32 @@ class ChainPrefillBudget(PrefillBudget):
         this pass's forward rows are unchanged."""
         if not self.windows:
             return
+        pricing = self.running_window_pricing()
+        clip = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+        # With mixed chunked prefill, `__init__` already counts the row this
+        # request decodes in this pass (`num_mixed_decode_tokens`), and the
+        # growth counts it again: one row per mixed decode in each window.
+        # Accepted, as the token sub-pool counts it twice alike: `total_offset`
+        # takes both the mixed decode tokens and each running request's
+        # estimated decode.
         for req, new_tokens in zip(reqs, max_new_tokens):
-            growth = self.request_demand(
-                0,
-                new_tokens,
-                purpose=DemandPurpose.RUNNING,
-                held_window_tokens=self._retiring_window_rows(req),
+            pricing.add_window_tokens(
+                self.window_offsets,
+                min(new_tokens, clip),
+                self._retiring_window_rows(req),
             )
-            # With mixed chunked prefill, `__init__` already counts the row this
-            # request decodes in this pass (`num_mixed_decode_tokens`), and the
-            # growth counts it again: one row per mixed decode in each window.
-            # Accepted, as the token sub-pool counts it twice alike: `total_offset`
-            # takes both the mixed decode tokens and each running request's
-            # estimated decode.
-            for name, tokens in growth.window_tokens.items():
-                self.window_offsets[name] += tokens
+
+    def running_window_pricing(self) -> RunningWindowPricing:
+        """The window bound of a running request in this pool
+        (`DemandPurpose.RUNNING`), with its request-independent terms."""
+        return running_window_pricing(
+            self.windows,
+            page_size=self.page_size,
+            eviction_interval=self.retirement.eviction_interval,
+            checkpoint_interval=self.checkpoint_interval,
+            decode_retire_lag=self.retirement.decode_retire_lag,
+            shares_prefixes=self.retirement.shares_prefixes,
+        )
 
     def _retiring_window_rows(self, req) -> Dict[str, int]:
         """The rows running request ``req`` holds in each window that its
