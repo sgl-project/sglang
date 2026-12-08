@@ -25,7 +25,7 @@ from sglang.test.test_utils import (
     DEFAULT_TARGET_MODEL_EAGLE3,
 )
 
-register_cuda_ci(est_time=448, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=478, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=691, suite="extra-a-test-1-gpu-large-amd")
 
 
@@ -38,9 +38,9 @@ class TestStreamingSession(StreamingSessionServerBase, StreamingSessionKitMixin)
 @unittest.skipIf(
     is_hip(), "Deterministic triton with the radix cache is not verified on ROCm."
 )
-class TestStreamingSessionKvPublish(StreamingSessionServerBase, SessionForkKitMixin):
-    """SessionParams.publish and session forks on a deterministic server; turns
-    end off the page grid."""
+class TestStreamingSessionShareHistory(StreamingSessionServerBase, SessionForkKitMixin):
+    """SessionParams.share_history and session forks on a deterministic server;
+    turns end off the page grid."""
 
     extra_args = [
         "--enable-deterministic-inference",

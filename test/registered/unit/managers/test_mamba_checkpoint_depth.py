@@ -39,7 +39,7 @@ from sglang.srt.server_args import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 CHUNK = 64
 
@@ -51,7 +51,7 @@ def _prepare_extend(
     extend_len: int,
     dcp_enabled: bool = False,
     next_idx: int = 0,
-    publish_session_kv: bool = False,
+    share_history: bool = False,
 ) -> tuple[_MambaRadixCacheV2TrackEntry, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
     server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
@@ -72,7 +72,7 @@ def _prepare_extend(
     req.extend_end = prefix_len + extend_len
     req.kv.mamba_next_track_idx = next_idx
     req.mamba_branching_seqlen = None
-    req.publish_session_kv = publish_session_kv
+    req.shares_history = share_history
 
     batch = ScheduleBatch(reqs=[req])
     batch.token_to_kv_pool_allocator = SimpleNamespace(storage=None)
@@ -324,8 +324,8 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
             prefix_len += trunc_len
 
 
-class TestStreamingTurnPublishesOnThePageGrid(unittest.TestCase):
-    """A streaming turn that publishes its session's KV (SessionParams.publish)
+class TestStreamingTurnSharesOnThePageGrid(unittest.TestCase):
+    """A streaming turn that publishes its session's KV (SessionParams.share_history)
     starts where the last turn ended, off the page grid. A checkpoint counted
     from its prefix would name no radix page, so it saves the state at exactly
     the last page boundary the extend crosses."""
@@ -333,7 +333,7 @@ class TestStreamingTurnPublishesOnThePageGrid(unittest.TestCase):
     def test_a_turn_off_the_grid_tracks_the_last_page_boundary_exactly(self):
         # Tokens 300..879 on a 256-token page: the boundary is 768.
         entry, req = _prepare_extend(
-            tree_page=256, prefix_len=300, extend_len=579, publish_session_kv=True
+            tree_page=256, prefix_len=300, extend_len=579, share_history=True
         )
         self.assertTrue(entry.track_mask)
         self.assertEqual(entry.track_seqlen, exact_track_seqlen(768))
@@ -351,18 +351,18 @@ class TestStreamingTurnPublishesOnThePageGrid(unittest.TestCase):
                         tree_page=256,
                         prefix_len=prefix_len,
                         extend_len=extend_len,
-                        publish_session_kv=True,
+                        share_history=True,
                     )
                 )
 
-    def test_a_turn_on_the_grid_or_a_turn_that_does_not_publish_is_unchanged(self):
-        for prefix_len, publish in ((512, True), (300, False)):
-            with self.subTest(prefix_len=prefix_len, publish=publish):
+    def test_a_turn_on_the_grid_or_a_turn_that_does_not_share_is_unchanged(self):
+        for prefix_len, share_history in ((512, True), (300, False)):
+            with self.subTest(prefix_len=prefix_len, share_history=share_history):
                 entry, _ = _prepare_extend(
                     tree_page=256,
                     prefix_len=prefix_len,
                     extend_len=579,
-                    publish_session_kv=publish,
+                    share_history=share_history,
                 )
                 self.assertGreaterEqual(entry.track_seqlen, -1)
 

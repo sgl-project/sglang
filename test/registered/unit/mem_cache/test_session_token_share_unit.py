@@ -6,7 +6,7 @@
   turn that aborted before finishing (mid-turn and first-turn aborts);
 - max_new_tokens overshoot falls back to a fill_ids rebuild instead of
   carrying an inconsistent array;
-- which turns of a streaming session publish its KV (`SessionParams.publish`);
+- which turns of a streaming session share its history (`SessionParams.share_history`);
 - what a fork of a streaming session reads (a negative `SessionParams.offset`).
 
 And for non-streaming sessions, that a close (explicit or by the timeout
@@ -16,7 +16,7 @@ launched step still carries.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from array import array
@@ -43,7 +43,9 @@ from sglang.test.test_utils import CustomTestCase
 VOCAB = 1 << 20
 
 
-def _recv(rid, input_ids, max_new_tokens=8, parent=None, publish=None, offset=None):
+def _recv(
+    rid, input_ids, max_new_tokens=8, parent=None, share_history=None, offset=None
+):
     return SimpleNamespace(
         rid=rid,
         input_ids=array("q", input_ids),
@@ -54,7 +56,7 @@ def _recv(rid, input_ids, max_new_tokens=8, parent=None, publish=None, offset=No
             offset=offset,
             replace=False,
             drop_previous_output=False,
-            publish=publish,
+            share_history=share_history,
         ),
         sampling_params=SamplingParams(max_new_tokens=max_new_tokens),
         lora_id=None,
@@ -346,12 +348,12 @@ class TestSessionTeardown(CustomTestCase):
         self.assertIsNone(item.feature)
 
 
-class TestSessionKvPublish(CustomTestCase):
-    def _turns(self, session, publish, count):
+class TestSessionShareHistory(CustomTestCase):
+    def _turns(self, session, share_history, count):
         reqs = []
         for k in range(count):
             req = session.create_req(
-                _recv(f"r{k}", [10 + k], publish=publish),
+                _recv(f"r{k}", [10 + k], share_history=share_history),
                 tokenizer=None,
                 vocab_size=VOCAB,
             )
@@ -361,16 +363,18 @@ class TestSessionKvPublish(CustomTestCase):
                 session.finish_req(req)
         return reqs
 
-    def test_every_turn_publishes_only_when_asked(self):
-        for publish in (None, False, True):
+    def test_every_turn_shares_only_when_asked(self):
+        for share_history in (None, False, True):
             session = Session(
                 capacity_of_str_len=0,
                 session_id="s",
                 streaming=True,
-                kv_publish_supported=True,
+                share_history_supported=True,
             )
-            reqs = self._turns(session, publish=publish, count=3)
-            self.assertEqual([r.publish_session_kv for r in reqs], [bool(publish)] * 3)
+            reqs = self._turns(session, share_history=share_history, count=3)
+            self.assertEqual(
+                [r.shares_history for r in reqs], [bool(share_history)] * 3
+            )
 
     def test_rejected_where_it_cannot_work(self):
         for streaming, supported in [(False, True), (True, False)]:
@@ -378,13 +382,13 @@ class TestSessionKvPublish(CustomTestCase):
                 capacity_of_str_len=0,
                 session_id="s",
                 streaming=streaming,
-                kv_publish_supported=supported,
+                share_history_supported=supported,
             )
             # Aborting a request logs on rank 0 only.
             with get_parallel().override(tp_rank=0):
-                (req,) = self._turns(session, publish=True, count=1)
+                (req,) = self._turns(session, share_history=True, count=1)
             self.assertIsNotNone(req.to_finish, (streaming, supported))
-            self.assertFalse(req.publish_session_kv)
+            self.assertFalse(req.shares_history)
 
 
 class TestSessionFork(CustomTestCase):
