@@ -1,6 +1,7 @@
 """Qwen4Detector: the calls and text a client receives, non-streaming and at
 every way of chunking the same output."""
 
+import argparse
 import gc
 import json
 import sys
@@ -1704,4 +1705,12 @@ def test_auto_tool_choice_without_strict_tools_installs_no_grammar():
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("tests", nargs="*")
+    parser.add_argument("-f", "--failfast", action="store_true")
+    options = parser.parse_args()
+    targets = [f"{__file__}::{name.replace('.', '::')}" for name in options.tests]
+    pytest_args = targets or [__file__]
+    if options.failfast:
+        pytest_args.append("-x")
+    sys.exit(pytest.main(pytest_args))
