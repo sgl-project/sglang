@@ -489,11 +489,10 @@ jobs:
       accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
 
-  # Disabled in the temporary PR rerun pipeline (the GLM-5.3-Flash cases are not
-  # exercised here).
+  # Runs the two GLM-5.3-Flash 1P1D 16P multi-node cases (perf + accuracy).
   nightly-poc-multi-node-specified-tests:
     name: multi-node-poc-specified-tests
-    if: false
+    if: true
     needs: [set-image-config, sgl-router-build-aarch64]
     strategy:
       fail-fast: false
