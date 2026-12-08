@@ -34,7 +34,7 @@
 // config.playgroundExclusiveGroups declares {axes, when, note} groups whose
 // Enable controls turn each other off for matching selections.
 //   pdDisagg     — role + transfer backend + IB device + optional router
-//   hicache     — enable + backend + write policy
+//   hicache     — enable + backend + write policy, gated by excludesPdModes
 //   hisparse    — enable + host ratio (decode-only)
 //   flagSelects — generic: a config-declared LIST of single-selects, each with
 //                 its own title + strip-prefixes + options (no per-feature code)
@@ -1432,11 +1432,13 @@ export const Playground = ({ config }) => {
 
       apply: ({ flags, env, value, fc, sel, h, derived }) => {
         if (fc.excludesHw && sel && fc.excludesHw.includes(sel.hw)) return { flags, env };
+        const excludedRole = fc.excludesPdModes?.includes(
+          sel?.pdMode || h.findFlagArg(flags, "--disaggregation-mode") || "off");
         // When the Deploy panel owns enablement (`showWhen`), the base already
         // carries a complete, verified hicache recipe. Rebuilding it from this
         // axis's own defaults would silently swap ratio/layout/io-backend, so
         // only the two knobs this card actually exposes are touched.
-        if (typeof fc.showWhen === "function") {
+        if (!excludedRole && typeof fc.showWhen === "function") {
           const set = (name, val) => {
             flags = h.stripFlagsByFirstToken(flags, [name]);
             if (val) flags = h.insertBeforeTail(flags, [`${name} ${val}`]);
@@ -1451,7 +1453,7 @@ export const Playground = ({ config }) => {
         const hasOverride = value.enable !== null
           || value.backend !== null
           || (value.writePolicy && value.writePolicy !== "auto");
-        if (!hasOverride) return { flags, env };
+        if (!excludedRole && !hasOverride) return { flags, env };
 
         const backendOptions = fc.backends || [];
         const ownedHeads = [
@@ -1465,6 +1467,7 @@ export const Playground = ({ config }) => {
         ].map((e) => e.split("=")[0]);
         flags = h.stripFlagsByFirstToken(flags, ownedHeads);
         if (ownedEnvKeys.length) env = h.stripEnvByPrefix(env, ownedEnvKeys);
+        if (excludedRole) return { flags, env };
 
         const enabled = value.enable !== null
           ? value.enable : !!(derived && derived.enable);
@@ -1535,6 +1538,7 @@ export const Playground = ({ config }) => {
 
       render: ({ axisId, value, setValue, fc, base, s, renderChip, renderSelect, derived }) => {
         if (fc.excludesHw && fc.excludesHw.includes(base.hw)) return null;
+        if (fc.excludesPdModes?.includes(base.pdMode)) return null;
         const setSlot = (k, v) => setValue({ ...value, [k]: v });
         const hasBackends = (fc.backends || []).length > 0;
         const hasPolicies = (fc.writePolicies || []).length > 0;

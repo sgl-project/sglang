@@ -164,6 +164,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
     // validated on ROCm for this model yet.
     hicache: {
       excludesHw: ["mi355x"],
+      excludesPdModes: ["decode"],
       writePolicies: [
         { id: "auto",                    label: "Auto" },
         { id: "write_through",           label: "Write-through" },

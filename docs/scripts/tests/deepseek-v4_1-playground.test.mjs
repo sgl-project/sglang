@@ -155,3 +155,68 @@ test("A5 Cookbook exposes only Python mode and has no A5 Docker recipe", () => {
   assert.equal(config.dockerRunCommand, undefined);
   assert.equal(config.dockerMounts, undefined);
 });
+
+const helpersStart = playgroundSource.indexOf("  const matchConstraint =");
+const helpersEnd = playgroundSource.indexOf("  // -------- Prefill-CP flag family", helpersStart);
+const hicacheStart = playgroundSource.indexOf("    hicache: {");
+const hicacheApplyStart = playgroundSource.indexOf("      apply: ", hicacheStart);
+const hicacheApplyEnd = playgroundSource.indexOf("\n      render: ", hicacheApplyStart);
+assert.ok(helpersStart >= 0 && helpersEnd > helpersStart);
+assert.ok(hicacheStart >= 0 && hicacheApplyStart > hicacheStart && hicacheApplyEnd > hicacheApplyStart);
+const hicacheApply = playgroundSource
+  .slice(hicacheApplyStart + "      apply: ".length, hicacheApplyEnd)
+  .trim()
+  .replace(/,$/, "");
+const { applyHiCache, h } = new Function(
+  `${playgroundSource.slice(helpersStart, helpersEnd)}
+return { applyHiCache: (${hicacheApply}), h: helpers };`,
+)();
+const hicacheConfig = config.playgroundFeatures.hicache;
+
+function applyHiCacheForRole(cell, pdMode, enabled, baseFlags = cell.flags, fc = hicacheConfig) {
+  const flags = h.stripFlagsByFirstToken(baseFlags, ["--disaggregation-mode"]);
+  return applyHiCache({
+    flags: pdMode === "off" ? flags : h.insertBeforeTail(flags, [`--disaggregation-mode ${pdMode}`]),
+    env: cell.env || [],
+    value: { enable: enabled, backend: null, writePolicy: "auto" },
+    fc,
+    sel: { ...cell.match, pdMode },
+    h,
+  }).flags;
+}
+
+const h200Recipe = (variant) => config.cells.find(({ match }) =>
+  match.hw === "h200" && match.variant === variant
+  && match.quant === "fp4" && match.strategy === "high-throughput" && match.nodes === "single"
+);
+
+test("DeepSeek-V4.1 Flash and 1017 decode commands omit HiCache even when enabled", () => {
+  for (const variant of ["flash", "flash-1017"]) {
+    const recipe = h200Recipe(variant);
+    assert.ok(recipe, `Missing H200 recipe for ${variant}`);
+    const flags = applyHiCacheForRole(recipe, "decode", true);
+    assert.equal(h.findFlagArg(flags, "--disaggregation-mode"), "decode");
+    assert.doesNotMatch(flags.join("\n"),
+      /--enable-hierarchical-cache|--hicache-|--disaggregation-decode-enable-radix-cache/);
+  }
+});
+
+test("DeepSeek-V4.1 keeps HiCache on aggregated and prefill and strips inherited flags on decode", () => {
+  const recipe = h200Recipe("flash-1017");
+  const aggregated = applyHiCacheForRole(recipe, "off", true);
+  const prefill = applyHiCacheForRole(recipe, "prefill", true);
+  for (const flags of [aggregated, prefill]) {
+    assert.ok(h.hasFlag(flags, "--enable-hierarchical-cache"));
+    assert.equal(h.findFlagArg(flags, "--hicache-ratio"), "2");
+  }
+  const decode = applyHiCacheForRole(recipe, "decode", null, prefill);
+  assert.doesNotMatch(decode.join("\n"), /--enable-hierarchical-cache|--hicache-/);
+});
+
+test("HiCache configs without a role exclusion can still emit decode radix flags", () => {
+  const recipe = h200Recipe("flash-1017");
+  const { excludesPdModes, ...unrestrictedConfig } = hicacheConfig;
+  const flags = applyHiCacheForRole(recipe, "decode", true, recipe.flags, unrestrictedConfig);
+  assert.ok(h.hasFlag(flags, "--enable-hierarchical-cache"));
+  assert.ok(h.hasFlag(flags, "--disaggregation-decode-enable-radix-cache"));
+});
