@@ -58,7 +58,11 @@ _COLUMN_TAIL_MAX_TOKENS_K31 = 384
 # From this many tokens each rank computes its 1/TP routed up_proj columns into the
 # shared-expert all-reduce.
 _UP_PROJ_COLUMN_SPLIT_MIN_TOKENS = 2048
-_ROW_SHARDED_TAIL_MIN_TOKENS = 4096
+_ROW_SHARDED_TAIL_MIN_TOKENS = 1024
+# From this many per-rank rows (>= 24576 total tokens at TP8) pipeline the A8W4
+# routed MoE and latent reduce-scatter across two rank-major chunks on eager batches.
+# Below ~24k tokens, 2-chunk doubles expert weight loads and padding (+28..36 ms) > RS saved.
+_TWO_CHUNK_MOE_MIN_ROWS = 3072
 # from here sglang's A8W4 GEMMs beat AITER's fused_moe (MI350X)
 _A8W4_MOE_MIN_TOKENS = 2048
 
@@ -400,7 +404,7 @@ class KimiK3MoEHip:
     def _build_row_sharded_front(self) -> None:
         """Post-load on gfx950: turn on shard_front, which runs the MoE front (router
         top-k, latent down-proj) on this rank's rows on top of the row-sharded tail,
-        the shared experts TP-sharded on the all-gathered normed input
+        the shared experts TP-sharded (or replicated for prefill) on the normed input
         (SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT)."""
         moe = self.moe
         if not (
@@ -418,10 +422,10 @@ class KimiK3MoEHip:
         """The row-sharded batch's front on this rank's padded rows of the
         normed FFN input: router top-k and latent from the merged front weight.
         Gathers the routed experts' MXFP8 input (rows quantize the same as after
-        a gather) and the top-k, and the normed input for the TP-sharded shared
-        experts (on the side stream under the front GEMM); forward() then runs the
-        experts and the tail. False leaves the batch to the regular path."""
+        a gather) and the top-k while hiding the gather under the TP-sharded
+        shared experts. False leaves the batch to the regular path."""
         from sglang.kernels.ops.moe.k3_a8w4_gfx950 import quant_mxfp8
+        from sglang.kernels.ops.moe.k3_prefill_pack_hip import pack_mxfp8_topk
         from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
 
         moe = self.moe
@@ -436,33 +440,30 @@ class KimiK3MoEHip:
             return False
         tp_group = get_parallel().tp_group
         side_stream = _eager_side_stream()
+        rows = normed.shape[0]
         # the TP-sharded shared experts read every row; gathered under the front GEMM
-        normed_all = normed.new_empty(moe.tp_size * normed.shape[0], normed.shape[1])
+        normed_all = normed.new_empty(moe.tp_size * rows, normed.shape[1])
+        normed_c = normed.contiguous()
         _run_on_side_stream(
             side_stream,
-            lambda: tp_group.all_gather_into_tensor(normed_all, normed.contiguous()),
+            lambda: tp_group.all_gather_into_tensor(normed_all, normed_c),
         )
+        normed_ready: Optional[torch.cuda.Event] = None
+        if side_stream is not None:
+            normed_ready = torch.cuda.Event()
+            normed_ready.record(side_stream)
         fused = _k3_bf16_gemm(
             normed, moe._front_w[moe._front_sizes[0] :], out_dtype=torch.float32
         )
         router_logits, routed_input = torch.split(fused, moe._front_sizes[1:], dim=-1)
         topk_output = moe.topk(normed, router_logits)
         top_k = topk_output.topk_ids.shape[1]
-        # ids ride bit-cast beside the weights
-        topk = torch.cat(
-            [
-                topk_output.topk_ids.to(torch.int32).view(torch.float32),
-                topk_output.topk_weights.to(torch.float32),
-            ],
-            dim=-1,
-        )
         a, a_scale = quant_mxfp8(routed_input.to(normed.dtype))
-        # one gather for the routed input, its scales and the top-k; bytes travel
-        # as bf16 pairs
-        topk_bytes = topk.view(torch.uint8)
-        widths = (a.shape[1], a_scale.shape[1], topk_bytes.shape[1])
-        packed = torch.cat([a, a_scale, topk_bytes], dim=-1)
-        packed_all = packed.new_empty(moe.tp_size * packed.shape[0], packed.shape[1])
+        h_lat, h_scale = a.shape[1], a_scale.shape[1]
+        packed = pack_mxfp8_topk(
+            a, a_scale, topk_output.topk_ids, topk_output.topk_weights
+        )
+        packed_all = packed.new_empty(moe.tp_size * rows, packed.shape[1])
         # behind the normed gather on the side stream
         _run_on_side_stream(
             side_stream,
@@ -470,34 +471,66 @@ class KimiK3MoEHip:
                 packed_all.view(torch.bfloat16), packed.view(torch.bfloat16)
             ),
         )
+
+        packed_ready: Optional[torch.cuda.Event] = None
         if side_stream is not None:
-            torch.cuda.current_stream().wait_stream(side_stream)
-        a_all, scale_all, topk_all = packed_all[:num_tokens].split(widths, dim=-1)
-        topk_all = topk_all.contiguous().view(torch.float32)
+            packed_ready = torch.cuda.Event()
+            packed_ready.record(side_stream)
+
+        # Defer waiting on packed_all until forward_row_front so TP-sharded
+        # shared experts run while packed_all gathers. Keep normed_c & packed
+        # referenced until main waits on their events instead of record_stream(),
+        # which pins GBs across layers in ROCm's allocator.
         self.row_front_out = (
-            (a_all.contiguous(), scale_all.contiguous()),
-            topk_all[:, :top_k].contiguous().view(torch.int32),
-            topk_all[:, top_k:].contiguous(),
+            packed,
+            packed_all,
+            packed_ready,
             normed,
+            normed_c,
             normed_all,
+            normed_ready,
+            num_tokens,
+            h_lat,
+            h_scale,
+            top_k,
         )
         return True
 
     def forward_row_front(self, prefix_sum: torch.Tensor) -> torch.Tensor:
         """The routed experts on what shard_front gathered and the latent
-        reduce-scatter (on the side stream in eager batches), then the row-sharded
-        tail. The shared experts run TP-sharded on every gathered row first, their
-        reduce-scatter on the side stream under the routed experts."""
-        from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
+        reduce-scatter (pipelined in 2 chunks on large eager batches), then the
+        row-sharded tail."""
+        from sglang.kernels.ops.moe.k3_prefill_pack_hip import (
+            unpack_mxfp8_topk_1chunk,
+            unpack_mxfp8_topk_2chunk,
+        )
+        from sglang.srt.models.kimi_k3 import _add3, _k3_bf16_gemm
 
         moe = self.moe
-        a_mx, topk_ids, topk_weights, normed, normed_all = self.row_front_out
+        (
+            _packed_keepalive,
+            packed_all,
+            packed_ready,
+            normed,
+            _normed_c_keepalive,
+            normed_all,
+            normed_ready,
+            num_tokens,
+            h_lat,
+            h_scale,
+            top_k,
+        ) = self.row_front_out
         self.row_front_out = None
-        num_tokens = a_mx[0].shape[0]
-        rows = normed.shape[0]
+        rows, hidden_size = normed.shape
         tp_group = get_parallel().tp_group
         side_stream = _eager_side_stream()
-        # fp32 gate_up into the SiTU, as the fused front feeds it
+        main = torch.cuda.current_stream(normed.device)
+
+        # Wait only for normed_all, run shared experts under packed_all's gather,
+        # then enqueue RS(shared) before waiting for packed_all.
+        if normed_ready is not None:
+            main.wait_event(normed_ready)
+        del _normed_c_keepalive
         gate_up = _k3_bf16_gemm(
             normed_all,
             moe.shared_experts.gate_up_proj.weight,
@@ -507,24 +540,108 @@ class KimiK3MoEHip:
             moe.shared_experts.act_fn(gate_up),
             moe.shared_experts.down_proj.weight,
         )
-        shared = shared_rows.new_empty(rows, shared_rows.shape[1])
+        del gate_up, normed_all
+        shared = shared_rows.new_empty(rows, hidden_size)
         _run_on_side_stream(
-            side_stream, lambda: tp_group.reduce_scatter_tensor(shared, shared_rows)
+            side_stream,
+            lambda: tp_group.reduce_scatter_tensor(shared, shared_rows),
         )
-        latent_rows = normed.new_empty(rows * moe.tp_size, moe.moe_hidden_size)
-        # bf16 rows of the latent's shape; the experts read a_mx instead
-        latent_shape = normed.new_empty(1, 1).expand(num_tokens, moe.moe_hidden_size)
-        self._run_a8w4(
-            latent_shape, topk_ids, topk_weights, latent_rows[:num_tokens], a_mx=a_mx
+
+        if packed_ready is not None:
+            main.wait_event(packed_ready)
+        del _packed_keepalive
+
+        use_2chunk = side_stream is not None and rows >= _TWO_CHUNK_MOE_MIN_ROWS
+        if not use_2chunk:
+            a_mx, topk_ids, topk_weights = unpack_mxfp8_topk_1chunk(
+                packed_all, num_tokens, h_lat, h_scale, top_k
+            )
+            del packed_all
+            latent_rows = normed.new_empty(rows * moe.tp_size, moe.moe_hidden_size)
+            latent_shape = normed.new_empty(1, 1).expand(
+                num_tokens, moe.moe_hidden_size
+            )
+            self._run_a8w4(
+                latent_shape,
+                topk_ids,
+                topk_weights,
+                latent_rows[:num_tokens],
+                a_mx=a_mx,
+            )
+            if latent_rows.shape[0] > num_tokens:
+                latent_rows[num_tokens:].zero_()
+            latent = latent_rows.new_empty(rows, moe.moe_hidden_size)
+            _run_on_side_stream(
+                side_stream,
+                lambda: tp_group.reduce_scatter_tensor(latent, latent_rows),
+            )
+            if side_stream is not None:
+                main.wait_stream(side_stream)
+            del latent_rows, shared_rows
+            return self._row_tail(latent, shared, num_tokens, prefix_sum)
+
+        # 2-chunk rank-major pipeline (eager, rows >= _TWO_CHUNK_MOE_MIN_ROWS)
+        chunk_a, chunk_b, rows_a, rows_b = unpack_mxfp8_topk_2chunk(
+            packed_all, num_tokens, moe.tp_size, rows, h_lat, h_scale, top_k
         )
-        latent_rows[num_tokens:].zero_()
-        latent = latent_rows.new_empty(rows, moe.moe_hidden_size)
+        del packed_all
+        (a_mx_a, ids_a, w_a) = chunk_a
+        (a_mx_b, ids_b, w_b) = chunk_b
+
+        latent = normed.new_empty(rows, moe.moe_hidden_size)
+        n_a = moe.tp_size * rows_a
+        n_b = moe.tp_size * rows_b
+        latent_rows_a = normed.new_empty(n_a, moe.moe_hidden_size)
+        shape_a = normed.new_empty(1, 1).expand(n_a, moe.moe_hidden_size)
+        self._run_a8w4(shape_a, ids_a, w_a, latent_rows_a, a_mx=a_mx_a)
         _run_on_side_stream(
-            side_stream, lambda: tp_group.reduce_scatter_tensor(latent, latent_rows)
+            side_stream,
+            lambda: tp_group.reduce_scatter_tensor(latent[:rows_a], latent_rows_a),
         )
+        ev_a = None
         if side_stream is not None:
-            torch.cuda.current_stream().wait_stream(side_stream)
-        return self._row_tail(latent, shared, num_tokens, prefix_sum)
+            ev_a = torch.cuda.Event()
+            ev_a.record(side_stream)
+
+        # Chunk B's A8W4 overlaps chunk A's latent reduce-scatter on side_stream.
+        latent_rows_b = normed.new_empty(n_b, moe.moe_hidden_size)
+        shape_b = normed.new_empty(1, 1).expand(n_b, moe.moe_hidden_size)
+        self._run_a8w4(shape_b, ids_b, w_b, latent_rows_b, a_mx=a_mx_b)
+        _run_on_side_stream(
+            side_stream,
+            lambda: tp_group.reduce_scatter_tensor(latent[rows_a:], latent_rows_b),
+        )
+
+        tp_rank = get_parallel().tp_rank
+        start = tp_rank * rows
+        if prefix_sum.shape[0] == num_tokens:
+            prefix = prefix_sum[start : min(start + rows, num_tokens)]
+        else:
+            assert prefix_sum.shape[0] == rows
+            prefix = prefix_sum
+        if prefix.shape[0] < rows:
+            prefix = torch.cat(
+                [prefix, prefix.new_zeros(rows - prefix.shape[0], hidden_size)]
+            )
+
+        # Wait only for chunk A (+ shared if non-replicated) and overlap tail A
+        # with chunk B's latent reduce-scatter.
+        if ev_a is not None:
+            main.wait_event(ev_a)
+        stream_rows = shared.new_empty(rows, hidden_size)
+        out_a, _ = moe.routed_expert_up_proj(moe._latent_norm(latent[:rows_a]))
+        stream_rows[:rows_a] = _add3(out_a, shared[:rows_a], prefix[:rows_a])
+
+        if side_stream is not None:
+            main.wait_stream(side_stream)
+        out_b, _ = moe.routed_expert_up_proj(moe._latent_norm(latent[rows_a:]))
+        stream_rows[rows_a:] = _add3(out_b, shared[rows_a:], prefix[rows_a:])
+
+        if self.row_stream:
+            return stream_rows[: row_shard(num_tokens, moe.tp_size, tp_rank)[1]]
+        stream = stream_rows.new_empty(rows * moe.tp_size, hidden_size)
+        tp_group.all_gather_into_tensor(stream, stream_rows)
+        return stream[:num_tokens]
 
     def _column_tail_and_next_read(
         self,
@@ -731,20 +848,32 @@ def pad_o_proj_rows(
 def row_shard_bank_hooks_hip(layer) -> dict:
     """gfx950: a KimiK3DecoderLayer's row-sharded FFN read (ffn_row_shards_hip)
     as AttnBankState keywords, {} without one. Sets layer._row_shards, and runs
-    after the attention built o_proj's wrappers: under a row-sharded switch,
-    o_proj writes into rows padded for its reduce-scatter."""
+    after the attention built o_proj's wrappers: either o_proj keeps its input
+    for chunked/row-sharded reduce-scatter, or writes into rows padded for it."""
     from sglang.srt.models.kimi_k3 import _o_proj_takes_output
+    from sglang.srt.models.kimi_k3_amd.row_shard_o_proj import (
+        is_row_shard_o_proj,
+        take_o_proj_row_shard,
+    )
 
     layer._row_shards = row_shards = ffn_row_shards_hip(layer)
     if row_shards is None:
         return {}
     o_proj = layer.self_attn.o_proj
-    if _row_sharded_switch_on() and _o_proj_takes_output(o_proj):
+    attn_rows = None
+    if is_row_shard_o_proj(o_proj):
+        o_proj.row_shards = row_shards
+        attn_rows = lambda num_tokens, o=o_proj: take_o_proj_row_shard(o, num_tokens)
+    elif _row_sharded_switch_on() and _o_proj_takes_output(o_proj):
         pad_o_proj_rows(
             o_proj, tp_size=get_parallel().attn_tp_size, row_shards=row_shards
         )
     return dict(
-        ffn_row_shard=RowShardRead(row_shards, shard_front=layer.mlp._hip.shard_front)
+        ffn_row_shard=RowShardRead(
+            row_shards,
+            shard_front=layer.mlp._hip.shard_front,
+            attn_rows=attn_rows,
+        )
     )
 
 

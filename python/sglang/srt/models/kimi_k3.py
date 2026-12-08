@@ -192,6 +192,10 @@ if _is_gfx95:
         prepare_hip_paths,
         row_shard_bank_hooks_hip,
     )
+    from sglang.srt.models.kimi_k3_amd.row_shard_o_proj import (
+        o_proj_keeps_input,
+        row_shard_o_proj,
+    )
 
 # (n, k) -> ((m_lo, m_hi, tactic), ...); tactic None = the ladder pick.
 _K3_TGV_M_RANGES = {
@@ -2409,6 +2413,8 @@ class KimiK3DeltaAttention(nn.Module):
             # buffer, which needs the GEMM to write into caller-owned storage
             self.all_reduce_fusion = False
             self.o_proj.use_dp_attention_reduce = True
+        if _is_gfx95 and o_proj_keeps_input():
+            row_shard_o_proj(self.o_proj)
         conv_weights = self.qkv_conv1d.weight.squeeze(1)
         bias = self.qkv_conv1d.bias
 
@@ -3025,6 +3031,9 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             # Allocate o_proj's output in the attention-TP group's symmetric
             # memory, where the stage boundary sums it.
             self.o_proj.use_dp_attention_reduce = True
+        if _is_gfx95 and o_proj_keeps_input():
+            # inside the output gate, which multiplies x before o_proj takes it
+            row_shard_o_proj(self.o_proj)
         if self.use_output_gate:
             projection_size = config.num_attention_heads * config.v_head_dim
             # Shard by attn-TP to match the attention output (DSV2 MLA shards

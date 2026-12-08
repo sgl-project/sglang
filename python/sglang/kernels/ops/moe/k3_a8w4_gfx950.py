@@ -32,6 +32,7 @@ def _module() -> Module:
             ("gateup", "K3A8W4MoE::gateup"),
             ("down", "K3A8W4MoE::down"),
             ("reduce", "K3A8W4MoE::reduce"),
+            ("sort", "K3A8W4MoE::sort"),
         ],
         extra_cuda_cflags=["-O3"],
     )
@@ -52,6 +53,16 @@ def _sort_routes(
     topk_ids, topk_weights, *, num_experts: int, hidden: int, block_m: int
 ):
     """(sorted_ids, expert_ids, num_valid) in AITER's moe_sorting format, padded per block_m."""
+    if num_experts <= 1024:
+        # AITER's sizes: every expert padded to whole blocks
+        rows = -(-(topk_ids.numel() + num_experts * block_m - topk_ids.shape[1]) // block_m) * block_m
+        dev = topk_ids.device
+        sorted_ids = torch.empty(rows, dtype=torch.int32, device=dev)
+        expert_ids = torch.empty(rows // block_m, dtype=torch.int32, device=dev)
+        num_valid = torch.empty(2, dtype=torch.int32, device=dev)
+        count = torch.zeros(num_experts, dtype=torch.int32, device=dev)
+        _module().sort(topk_ids, sorted_ids, expert_ids, num_valid, count, block_m)
+        return sorted_ids, expert_ids, num_valid
     from aiter.fused_moe import moe_sorting
 
     sorted_ids, _, expert_ids, num_valid, _ = moe_sorting(
