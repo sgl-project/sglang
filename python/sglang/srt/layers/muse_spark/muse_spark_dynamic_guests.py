@@ -39,8 +39,8 @@ def maybe_prepare_dynamic_guests(layers: Sequence[torch.nn.Module]) -> None:
         return
     if get_parallel().enable_p2p_check:
         # The flag distrusts the driver's peer-access report, and its probe
-        # (gpu_p2p_access_check) builds a cache behind a barrier on local rank 0;
-        # it cannot run inside the per-rank check below.
+        # (gpu_p2p_access_check) spawns a subprocess behind a cache file lock;
+        # avoid invoking it inside the per-rank driver-only check below.
         logger.warning(
             "MoE dynamic guests off: --enable-p2p-check asks for a probed P2P check"
         )
