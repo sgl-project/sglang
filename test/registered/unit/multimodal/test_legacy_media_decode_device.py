@@ -220,10 +220,13 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
         class Wrapper:
             def prepare_image_features(self, images):
                 cuda.record("cuda")
-                return images
+                return images, [(2, 2)], [{}], [(1, 1, 1)]
 
         processor = self._kimi_k3(Wrapper())
-        processor._prepare_image_features([torch.zeros((3, 2, 2), dtype=torch.uint8)])
+        processor._pixel_values_dtype = torch.bfloat16
+        features, *_ = processor._prepare_image_features([torch.zeros((3, 2, 2))])
+
+        self.assertEqual(features[0].dtype, torch.bfloat16)
 
         self.assertEqual(cuda.used, [1])
 
