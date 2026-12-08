@@ -61,7 +61,6 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_flags,
-    get_model,
     get_parallel,
     max_speculative_num_draft_tokens,
 )
@@ -249,10 +248,8 @@ class BaseRunner(ABC):
         self.tbo_plugin = TboCudaGraphRunnerPlugin()
 
     def model_context(self):
-        """Select the layout owned by this runner's current model."""
-        return get_model().override(
-            shared_experts=self.model_runner.model.shared_experts_config
-        )
+        """Select the per-model values of the model this runner executes."""
+        return self.model_runner.model_context()
 
     def warmup(self) -> None:
         with self.model_context():

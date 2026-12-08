@@ -581,11 +581,12 @@ class TestXpuMoeWna16(CustomTestCase):
                 quant_info = mock_run.call_args[0][1]
                 self.assertTrue(quant_info.per_channel_quant)
 
-        method = Fp8MoEMethod(Fp8Config(is_checkpoint_fp8_serialized=True))
         with patch(
             "sglang.srt.layers.quantization.fp8.get_moe_runner_backend",
             return_value=MoeRunnerBackend.TRITON,
         ):
+            # Fp8MoEMethod reads the runner backend once, at construction.
+            method = Fp8MoEMethod(Fp8Config(is_checkpoint_fp8_serialized=True))
             fp8_layer, _, _ = self._build_moe_layer(method)
             with patch.object(
                 method.runner,
