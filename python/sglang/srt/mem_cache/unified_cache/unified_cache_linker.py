@@ -208,6 +208,7 @@ class UnifiedCacheLinker(ABC):
     load_mode = "layer_wise"
     prefetch_policy = "timeout"
     prefetch_async_lookup = False
+    publishes_inserted_kv = False
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -253,6 +254,10 @@ class UnifiedCacheLinker(ABC):
         future = Future()
         future.set_result(self.lookup(rid, transfers))
         return future
+
+    def pinned_slots(self, pool: PoolName) -> int:
+        """Number of source slots currently protected by external readers."""
+        return 0
 
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
@@ -562,6 +567,9 @@ class UnifiedCacheLinkerWrapper:
         if hit_pages == 0:
             return result
         hit_tokens = hit_pages * page
+        total_hit = prepared.device_hit_len + hit_tokens
+        if req.bidir_prefix_len >= 0 and total_hit < req.bidir_prefix_len:
+            return result
         by_pool = {transfer.name: transfer for transfer in prepared.transfers}
 
         # Mamba keeps a single state slot per node, so a hit is worth one slot.
@@ -580,6 +588,11 @@ class UnifiedCacheLinkerWrapper:
         return result._replace(
             last_host_node=result.best_match_node,
             host_hit_length=hit_tokens,
+            full_kv_hit_length=(
+                max(result.full_kv_hit_length, total_hit)
+                if req.bidir_prefix_len >= 0
+                else result.full_kv_hit_length
+            ),
             window_host_hit_lengths=window_hits,
             mamba_host_hit_length=max(
                 result.mamba_host_hit_length, mamba_host_hit_length
@@ -724,7 +737,9 @@ class UnifiedCacheLinkerWrapper:
                 if self.metrics is not None:
                     self.metrics.increment_linker_failures("lookup")
                 restorable = []
-            pages = self._prefetch_hit_pages(len(hashes), restorable)
+            pages = self._prefetch_hit_pages(
+                len(hashes), restorable, req=req, device_hit_len=start
+            )
             if not pages:
                 return
         anchor_lock = self.cache.inc_lock_ref(anchor_node_id).to_dec_params()
@@ -857,7 +872,12 @@ class UnifiedCacheLinkerWrapper:
         if state.discard:
             restorable = []
 
-        pages = self._prefetch_hit_pages(len(state.hashes), restorable)
+        pages = self._prefetch_hit_pages(
+            len(state.hashes),
+            restorable,
+            req=state.req,
+            device_hit_len=state.device_hit_len,
+        )
         if not pages:
             self._finish_prefetch(request, publish=False)
             return
@@ -865,12 +885,24 @@ class UnifiedCacheLinkerWrapper:
         state.lookup_future = None
         self._start_prefetch_load(request, state, pages, restorable)
 
-    def _prefetch_hit_pages(self, num_pages: int, restorable: list[int]) -> int:
+    def _prefetch_hit_pages(
+        self,
+        num_pages: int,
+        restorable: list[int],
+        *,
+        req: Req,
+        device_hit_len: int,
+    ) -> int:
         pages, _ = self._sync_restorable_prefix(
             restorable, num_pages=num_pages, device_hit_pages=0
         )
         page_size = self.cache.page_size
         self._record_lookup(num_pages * page_size, pages * page_size)
+        if (
+            req.bidir_prefix_len >= 0
+            and device_hit_len + pages * page_size < req.bidir_prefix_len
+        ):
+            return 0
         return pages
 
     def _start_prefetch_load(
