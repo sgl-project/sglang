@@ -16,20 +16,27 @@ iteration and rank:
     t0     time.perf_counter() seconds before the call, with the device idle
     t1     time.perf_counter() seconds after the call, once the device finished
     calls  all-reduces between t0 and t1: 1 eager, ``--ingraph-calls`` for a graph replay
+    rel_l2   the backend's output against a float32 ``dist.all_reduce`` of the same input: ||out - ref|| / ||ref||
+             (``inf`` when the output is not finite), the same on every row of a rank and size
+    max_abs  the largest absolute difference of that comparison
+
+Beside every CSV is ``<csv name>.meta.json`` with the setup the run measured (see ``run_meta``): tp size, gfx arch,
+partition mode, aiter pin and the QuickReduce and FlyDSL options.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 import pandas as pd
 
 from sglang.auto_tune.allreduce_tuner import MODES
 
-COLUMNS = ("it", "rank", "size", "t0", "t1", "calls")
+COLUMNS = ("it", "rank", "size", "t0", "t1", "calls", "rel_l2", "max_abs")
 _BACKEND_NAME = re.compile(r"[\w.\-]+")
 
 
@@ -65,8 +72,8 @@ class RawResults:
         return path
 
     @staticmethod
-    def read(paths: List[str | Path]) -> Iterator[Tuple[str, str, Path, pd.DataFrame]]:
-        """(backend, mode, csv path, frame) of every raw CSV under ``paths``.
+    def files(paths: List[str | Path]) -> Iterator[Tuple[str, str, Path]]:
+        """(backend, mode, csv path) of every raw CSV under ``paths``.
 
         A path is a ``<backend>_<mode>`` directory, or a directory of such directories, for example the raw results
         dir itself. A directory whose name does not end in ``_eager`` or ``_graph`` is not a result and is skipped.
@@ -78,4 +85,26 @@ class RawResults:
                 if mode not in MODES or not backend:
                     continue
                 for csv in sorted(folder.glob("*.csv")):
-                    yield backend, mode, csv, pd.read_csv(csv)
+                    yield backend, mode, csv
+
+    @staticmethod
+    def read(paths: List[str | Path]) -> Iterator[Tuple[str, str, Path, pd.DataFrame]]:
+        """(backend, mode, csv path, frame) of every raw CSV under ``paths``, see ``files``.
+
+        A CSV written before the accuracy columns existed has no ``rel_l2`` and ``max_abs``.
+        """
+        for backend, mode, csv in RawResults.files(paths):
+            yield backend, mode, csv, pd.read_csv(csv)
+
+    @staticmethod
+    def write_meta(csv: Path, meta: Dict[str, str]) -> Path:
+        """Write the setup of the run beside its CSV, as ``<csv name>.meta.json``."""
+        path = csv.with_name(csv.name + ".meta.json")
+        path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+        return path
+
+    @staticmethod
+    def read_meta(csv: Path) -> Dict[str, str]:
+        """The setup written beside ``csv``, empty for a CSV that has none."""
+        path = csv.with_name(csv.name + ".meta.json")
+        return json.loads(path.read_text()) if path.is_file() else {}

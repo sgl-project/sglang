@@ -890,10 +890,11 @@ def add_scan_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--qr-quant",
-        default="INT4",
+        default="FP",
         choices=list(QR_QUANT_REGIMES),
         help=(
-            "HIP QuickReduce and FlyDSL codec. Default INT4. A row is "
+            "HIP QuickReduce and FlyDSL codec. Default FP, which is lossless: the INT codecs "
+            "(the FlyDSL ones are INT4) are timed only when asked for. A row is "
             "opened only when the scan declares this quant."
         ),
     )
