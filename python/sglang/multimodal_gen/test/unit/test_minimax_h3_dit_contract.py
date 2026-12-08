@@ -1010,7 +1010,6 @@ def test_ascend_fa_scopes_quantization_to_dit_blocks(prefix, precision, expected
 
 
 def test_npu_falls_back_from_pipelined_attention(monkeypatch):
-    from sglang.multimodal_gen import envs
     from sglang.multimodal_gen.runtime import platforms
     from sglang.multimodal_gen.runtime.distributed import parallel_state
     from sglang.multimodal_gen.runtime.distributed.device_communicators import (
@@ -1021,7 +1020,7 @@ def test_npu_falls_back_from_pipelined_attention(monkeypatch):
     )
     from sglang.multimodal_gen.runtime.platforms.npu import NPUPlatformBase
 
-    monkeypatch.setattr(envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 2)
+    monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "2")
     # The public name is resolved by module __getattr__. Patching it would
     # leave a concrete attribute behind when monkeypatch restores its value.
     monkeypatch.setattr(platforms, "_current_platform", NPUPlatformBase())

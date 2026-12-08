@@ -16,7 +16,6 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -65,6 +64,7 @@ from sglang.srt.utils import (
     is_sm100_supported,
     is_sm120,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +155,7 @@ def _resolve_trtllm_sparse_decode():
 @lru_cache(maxsize=1)
 def _resolve_flydsl_sparse_decode():
     """The fused gfx950 FlyDSL decode module, or None when off or unavailable."""
-    if not (envs.SGLANG_USE_AITER.get() and is_gfx95_supported()):
+    if not (use_aiter() and is_gfx95_supported()):
         return None
     try:
         from aiter.ops.flydsl import qsa_sparse_decode as qsa_flydsl
