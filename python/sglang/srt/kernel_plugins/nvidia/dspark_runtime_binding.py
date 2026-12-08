@@ -98,7 +98,6 @@ BINDINGS: dict[str, WorkerMember] = {
     ),
     # the stock round's phases, for a runtime that composes its round from both
     "proposer": WorkerMember("_proposer", object),
-    "verify_executor": WorkerMember("_verify_executor", object),
     "draft_sampler": WorkerMember("_draft_sampler", object),  # set by init_cuda_graphs
     "draft_context": WorkerMember("_draft_context", Callable),
     "observe_acceptance": WorkerMember("_observe_acceptance", Callable),
