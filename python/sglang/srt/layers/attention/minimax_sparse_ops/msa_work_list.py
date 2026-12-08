@@ -41,6 +41,8 @@ SLOT_BYTES = 16 * 128 * 2 + 16 * 4
 # The kernel reads a work list only on its split path: more than one split.
 MIN_SPLITS = 2
 
+_install_logged = False
+
 
 @dataclass(frozen=True)
 class WorkList:
@@ -185,4 +187,14 @@ def maybe_install(
         device=device,
         gqa_group_size=gqa_group_size,
     )
+    global _install_logged
+    if not _install_logged:
+        _install_logged = True
+        logger.info(
+            "MSA-v1 decode attention runs its direct-grid plans on a precomputed "
+            "work list (first: %d requests, %d items on %d CTAs)",
+            batch_size,
+            work_list.num_items,
+            num_ctas,
+        )
     return True
