@@ -299,9 +299,12 @@ class TestNpuReturnRoutedExperts(RoutedExpertsTestMixin, CustomTestCase):
 @unittest.skipUnless(weights.case_available(CASE), f"model not found: {CASE.model}")
 class TestNpuRoutedExpertsAttentionTP(RoutedExpertsTestMixin, CustomTestCase):
     tp_size = 4
-    # DeepEP scatters tokens across attention TP ranks.
-    moe_a2a_backend = "deepep"
-    extra_server_args = ("--deepep-mode", "low_latency", "--disable-radix-cache")
+    moe_a2a_backend = "ascend_ops"
+    extra_server_args = (
+        "--moe-ascend-ops-config",
+        '{"prefill": "alltoallv", "decode": "low_latency"}',
+        "--disable-radix-cache",
+    )
 
     def test_gathered_experts_preserve_request_rows(self):
         start_len = 2
