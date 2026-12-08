@@ -13,7 +13,11 @@ from sglang.srt.sampling.logit_bias import (
     LogitBiasStore,
     apply_logit_bias,
 )
-from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
+from sglang.srt.sampling.penalties import (
+    PenaltyRows,
+    PenaltyStatePool,
+    apply_scaling_penalties,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -240,6 +244,68 @@ class TestSamplingMetadataCUDA(_SamplingMetadataTestBase):
         expected = torch.zeros(len(reqs), VOCAB_SIZE)
         expected[0, 1], expected[0, 31] = 2, -1
         self.assert_device_tensor(logit_bias, expected, torch.float32)
+
+    def test_penalty_apply_parity_and_no_sync_cuda(self):
+        reqs = [
+            _req(
+                frequency_penalty=0.5,
+                presence_penalty=0.25,
+                repetition_penalty=1.2,
+                min_new_tokens=2,
+                stop_token_ids=[2, 3],
+            )
+            for _ in range(16)
+        ]
+        pool = _admitted_pool(reqs, self.device)
+        pool.live_tables()
+        host = np.full(16, -1, dtype=np.int64)
+        host[:8] = np.arange(8)
+        indices = torch.tensor(host, dtype=torch.int32, device=self.device)
+        additive, scaling = PenaltyRows.build(pool, indices, host).logit_penalties()
+        logits = torch.randn(16, VOCAB_SIZE, device=self.device)
+        expected = logits.clone()
+        if additive is not None:
+            expected.add_(additive)
+        if scaling is not None:
+            apply_scaling_penalties(expected, scaling)
+        step = PenaltyRows.build(pool, indices, host)
+        previous = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            step.apply(logits)
+            torch.cuda.synchronize()
+        finally:
+            try:
+                torch.cuda.set_sync_debug_mode(previous)
+            except (TypeError, ValueError):
+                torch.cuda.set_sync_debug_mode("warn")
+        self.assertIsNone(step._logit_penalties)
+        torch.testing.assert_close(logits, expected, atol=1e-5, rtol=1e-5)
+
+    def test_penalty_apply_sparse_allocates_no_working_tensor(self):
+        reqs = [
+            _req(frequency_penalty=0.5, min_new_tokens=2, stop_token_ids=[2, 3])
+            for _ in range(8)
+        ]
+        big_vocab = 1 << 20
+        pool = PenaltyStatePool(big_vocab, self.device)
+        pool.alloc(reqs)
+        pool.reset_history(reqs)
+        pool.live_tables()
+        host = np.arange(8, dtype=np.int64)
+        indices = torch.tensor(host, dtype=torch.int32, device=self.device)
+        step = PenaltyRows.build(pool, indices, host)
+        logits = torch.randn(8, big_vocab, device=self.device)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        step.apply(logits)
+        torch.cuda.synchronize()
+        peak = torch.cuda.max_memory_allocated() - base
+        # Only the [m, V] counts gather (32 MiB) may be allocated transiently,
+        # not a [B, V] additive + a [B, V+1] stop-token buffer.
+        self.assertLess(peak, 64 << 20)
+        self.assertIsNone(step._logit_penalties)
 
 
 if __name__ == "__main__":

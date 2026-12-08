@@ -57,6 +57,48 @@ def apply_scaling_penalties(logits, scaling_penalties):
     )
 
 
+@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
+def _apply_repetition_penalty(logits, present, repetition):
+    scale = torch.where(present, repetition, 1.0)
+    logits[:] = torch.where(logits < 0, logits * scale, logits / scale)
+
+
+def _apply_min_new_tokens(
+    target: torch.Tensor,
+    lens: torch.Tensor,
+    min_new_tokens: torch.Tensor,
+    stop_token_ids: torch.Tensor,
+) -> None:
+    """Apply a min-new-tokens penalty to `target` in place, sparsely.
+
+    `target` is [m, vocab] penalized logits, `lens` [m] the row's history
+    length. Out-of-range stop ids and duplicate ids are ignored, and a
+    +inf logit stays -inf without a NaN.
+    """
+    vocab_size = target.shape[-1]
+    if vocab_size == 0 or stop_token_ids.numel() == 0:
+        return
+    safe_ids = stop_token_ids.clamp(0, vocab_size - 1)
+    active = (
+        (lens.unsqueeze(1) < min_new_tokens)
+        & (stop_token_ids >= 0)
+        & (stop_token_ids < vocab_size)
+    )
+    # scatter_reduce_(amin) is deterministic even when vocab_size-1 is both a
+    # valid stop token and the clamped target of vocab_size padding in the same row.
+    target.scatter_reduce_(
+        1,
+        safe_ids,
+        torch.where(
+            active,
+            target.new_full((), float("-inf")),
+            target.new_full((), float("inf")),
+        ),
+        reduce="amin",
+        include_self=True,
+    )
+
+
 def _penalty_kinds(sampling_params) -> int:
     kinds = 0
     if sampling_params.frequency_penalty != 0.0:
@@ -415,11 +457,58 @@ class PenaltyRows:
         return self._logit_penalties
 
     def apply(self, logits: torch.Tensor) -> None:
-        additive, scaling = self.logit_penalties()
-        if additive is not None:
-            logits.add_(additive)
-        if scaling is not None:
-            apply_scaling_penalties(logits, scaling)
+        if not isinstance(self, PenaltyRows) or self._logit_penalties is not None:
+            additive, scaling = self.logit_penalties()
+            if additive is not None:
+                logits.add_(additive)
+            if scaling is not None:
+                apply_scaling_penalties(logits, scaling)
+            return
+        tables = self.pool.live_tables()
+        if tables is None:
+            # Every request of the step has exited.
+            return
+        params = self._params(tables).gather(self.penalty_indices)
+        full_batch = self.rows.numel() == self.batch_size
+        sub = logits if full_batch else logits[self.rows]
+        counts = None
+        if (
+            params.frequency is not None
+            or params.presence is not None
+            or params.repetition is not None
+        ):
+            counts = tables.counts[self.penalty_indices]
+        present = (
+            counts > 0
+            if params.presence is not None or params.repetition is not None
+            else None
+        )
+        if params.frequency is not None:
+            sub.addcmul_(
+                counts.to(sub.dtype) if _is_npu else counts,
+                params.frequency,
+                value=-1.0,
+            )
+        if counts is not None:
+            del counts
+        if params.presence is not None:
+            sub.addcmul_(
+                present.to(sub.dtype) if _is_npu else present,
+                params.presence,
+                value=-1.0,
+            )
+        if params.repetition is not None:
+            _apply_repetition_penalty(sub, present, params.repetition)
+        del present
+        if params.min_new_tokens is not None:
+            _apply_min_new_tokens(
+                sub,
+                tables.lens[self.penalty_indices],
+                params.min_new_tokens,
+                params.stop_token_ids,
+            )
+        if not full_batch:
+            logits[self.rows] = sub
 
     def _build_logit_penalties(
         self,
@@ -569,7 +658,6 @@ def _compute_logit_penalties(
     stop_token_ids: Optional[torch.Tensor],
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """(additive, scaling) [m, vocab] penalties of m histories, each None if unused."""
-    vocab_size = counts.shape[1]
     device = counts.device
     present = counts > 0 if presence is not None or repetition is not None else None
 
@@ -583,13 +671,7 @@ def _compute_logit_penalties(
             # aclnnInplaceAddcmul rejects DT_BOOL tensors; promote on NPU only.
             additive.addcmul_(mask, presence, value=-1)
         if min_new_tokens is not None:
-            stop_penalties = torch.zeros(
-                (counts.shape[0], vocab_size + 1), dtype=torch.float32, device=device
-            ).scatter_(1, stop_token_ids, float("-inf"))[:, :vocab_size]
-            # torch.where, not a boolean index: no host sync, no -inf * 0.
-            additive.add_(
-                torch.where(lens.unsqueeze(1) < min_new_tokens, stop_penalties, 0.0)
-            )
+            _apply_min_new_tokens(additive, lens, min_new_tokens, stop_token_ids)
 
     scaling = None
     if repetition is not None:
