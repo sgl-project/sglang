@@ -187,6 +187,22 @@ def test_scale_shift_3d_tiling_is_bit_exact(shape, scale_constant):
     )
 
 
+@pytest.mark.parametrize("scale_constant", [0.0, 1.0])
+def test_scale_shift_scalar_fast_path_honours_scale_constant(scale_constant):
+    """The scalar-zero copy fast path is only an identity for constant 1.
+
+    The kernel computes ``x * (scale_constant + scale) + shift``, so a zero
+    scalar scale with ``scale_constant=0`` must return zeros, not ``x``.
+    """
+    x = torch.full((1, 4, 16), 3.0, device=DEVICE, dtype=torch.float32)
+    zero = torch.zeros((1,), device=DEVICE, dtype=torch.float32)
+
+    out = fuse_scale_shift_kernel(x, zero, zero, scale_constant)
+
+    expected = x.clone() if scale_constant == 1.0 else torch.zeros_like(x)
+    assert torch.equal(out, expected)
+
+
 # ---------------------------------------------------------------------------
 # residual + gate * update
 # ---------------------------------------------------------------------------
@@ -578,6 +594,48 @@ def test_layernorm_scale_shift_gate_select01(dtype, shape, with_residual):
     torch.testing.assert_close(gate, gate_ref, atol=tol, rtol=tol)
     if with_residual:
         torch.testing.assert_close(residual_out, residual_ref, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_select01_strided_modulation(with_residual):
+    """``emb.chunk(6, dim=-1)`` views are non-contiguous (issue #56262).
+
+    The launchers hand the kernel ``.contiguous()`` copies, so the strides they
+    pass must come from those copies; taking them from the original views makes
+    every row with ``batch_idx >= 1`` read out of bounds.
+    """
+    batch_size, seq_len, hidden_size = 2, 8, 64
+    x = torch.randn(
+        batch_size, seq_len, hidden_size, device=DEVICE, dtype=torch.float32
+    )
+    weight = torch.randn(hidden_size, device=DEVICE, dtype=torch.float32)
+    bias = torch.randn(hidden_size, device=DEVICE, dtype=torch.float32)
+    index = torch.randint(0, 2, (batch_size, seq_len), device=DEVICE, dtype=torch.int32)
+    emb = torch.randn((batch_size, 6 * hidden_size), device=DEVICE, dtype=torch.float32)
+    mods_strided = emb.chunk(6, dim=-1)
+    mods_contiguous = tuple(m.contiguous() for m in mods_strided)
+    assert not mods_strided[0].is_contiguous()
+
+    def run(mods):
+        if with_residual:
+            residual = torch.full_like(x, 0.5)
+            residual_gate = torch.full_like(x, 0.25)
+            return fuse_residual_layernorm_scale_shift_gate_select01_kernel(
+                x,
+                residual,
+                residual_gate,
+                weight,
+                bias,
+                *mods,
+                index,
+                EPS,
+            )
+        return fuse_layernorm_scale_shift_gate_select01_kernel(
+            x, weight, bias, *mods, index, EPS
+        )
+
+    for got, want in zip(run(mods_strided), run(mods_contiguous)):
+        assert torch.equal(got, want)
 
 
 # ---------------------------------------------------------------------------
