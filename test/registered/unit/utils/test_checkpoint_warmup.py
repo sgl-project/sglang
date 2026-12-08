@@ -63,6 +63,7 @@ class TestCheckpointWarmup(CustomTestCase):
                 lambda: 1 << 40,
             ),
             mock.patch.object(cw, "_gpu_shares_host_memory", lambda: False),
+            mock.patch.dict(os.environ, {"SGLANG_ENABLE_CHECKPOINT_WARMUP": "1"}),
         ]
         for p in patches:
             p.start()
@@ -78,8 +79,12 @@ class TestCheckpointWarmup(CustomTestCase):
     def _start(self, **overrides):
         return cw.maybe_start_checkpoint_warmup(_server_args(self.dir, **overrides))
 
-    def test_modes_that_own_loading_skip(self):
-        """Modes that own the reads, evict them, or load part of the checkpoint skip; others warm."""
+    def test_opt_in_and_modes_that_own_loading_skip(self):
+        """Off unless enabled; once enabled, modes that own the reads, evict them,
+        or load part of the checkpoint still skip."""
+        with mock.patch.dict(os.environ):
+            del os.environ["SGLANG_ENABLE_CHECKPOINT_WARMUP"]
+            self.assertFalse(self._start())
         self.assertTrue(self._start())
         self.assertFalse(self._start(weight_loader_prefetch_checkpoints=True))
         self.assertFalse(self._start(startup_weight_load_mode="overlap"))

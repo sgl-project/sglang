@@ -1883,9 +1883,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
-    # The launcher reads a local checkpoint into the page cache in the background
-    # while the server imports and resolves arguments.
-    SGLANG_DISABLE_CHECKPOINT_WARMUP = EnvBool(False)
+    # Opt-in: the launcher reads a local checkpoint into the page cache in the
+    # background while the server imports and resolves arguments. Measured on Qwen4.
+    SGLANG_ENABLE_CHECKPOINT_WARMUP = EnvBool(False)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
