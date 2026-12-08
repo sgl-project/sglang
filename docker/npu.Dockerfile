@@ -157,7 +157,8 @@ RUN set -eux; \
         torchvision==${TORCHVISION_VERSION} \
         torchaudio==${TORCHAUDIO_VERSION} \
         --index-url https://download.pytorch.org/whl/cpu; \
-    ${PIP_INSTALL} "${TORCH_NPU_WHEEL}"
+    ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
+        --index-url "${TORCH_NPU_INDEX_URL}"
 
 ## Install triton-ascend
 RUN if [ "$TARGETARCH" = "arm64" ]; then \
