@@ -739,6 +739,57 @@ their source files. Allow for the storage SDK's timeouts and retries in your
 shutdown grace period. Cancellation does not roll back objects already uploaded;
 use your bucket's lifecycle rules for object retention.
 
+## Light decoders
+
+A light decoder (the TAESD / TAEHV family) decodes latents with a small
+network trained to approximate the model's VAE. It is much cheaper than the
+VAE and loses fine detail, so it never runs unless asked for.
+
+Load one beside the VAE at startup, then choose per request:
+
+```bash
+sglang serve \
+  --model-path Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
+  --light-decoder-path lightx2v/Autoencoders/lighttaew2_1.safetensors
+```
+
+```bash
+curl -s http://127.0.0.1:30000/v1/videos -H "Content-Type: application/json" \
+  -d '{"prompt": "A lighthouse beside a calm ocean", "vae_decoder": "light"}'
+```
+
+- `vae_decoder` is a request field: `"full"` runs the VAE, `"light"` the light
+  decoder. Requests that leave it unset get `--default-vae-decoder` (`full`
+  unless set). `sglang generate` takes `--vae-decoder`.
+- The choice is independent of `quality`. A quality level only governs how a
+  decoder's own math may be optimized; it never switches decoders.
+- A light request does not make the VAE resident or run it. The VAE stays
+  loaded for full requests and for conditioning encodes.
+- `--light-decoder-path` takes a local file or a Hugging Face file reference,
+  as `.safetensors`, `.pth`, `.pt` or `.bin`, full or decoder-only. Encoder
+  weights are ignored, and missing or unexpected decoder weights fail loading.
+- `--light-decoder-arch` names the architecture; most models default to the
+  one that matches their latent space. The decoder runs in fp16 on GPUs.
+
+| Model | Default `--light-decoder-arch` | Weights |
+| --- | --- | --- |
+| Wan2.1, Wan2.2 A14B | `taew2_1` | `lightx2v/Autoencoders/taew2_1.safetensors` |
+| Wan2.2 TI2V 5B | `taew2_2` | `lightx2v/Autoencoders/taew2_2.safetensors` |
+| MiniMax-H3 | `taeh3` | `taeh3.pth` from [madebyollin/taehv](https://github.com/madebyollin/taehv) |
+| HunyuanVideo | `taehv` | `taehv.pth` from madebyollin/taehv |
+| LTX-2 | `taeltx2` | `taeltx_2.pth` from madebyollin/taehv |
+| FLUX.1 | `taef1` | `taef1_decoder.pth` from [madebyollin/taesd](https://github.com/madebyollin/taesd) |
+| FLUX.2 | `taef2` | `taef2_decoder.pth` from madebyollin/taesd |
+
+For Wan2.1, LightX2V's `lightx2v/Autoencoders/lighttaew2_1_v2.safetensors`
+with `--light-decoder-arch lighttaew2_1` is closer to the VAE than `taew2_1`.
+Its checkpoints read the latents before the model's normalization, so they
+need their own architecture name; loading one under `taew2_1` decodes garbage.
+
+Other architectures need `--light-decoder-arch`: `taesd`, `taesdxl`, `taesd3`,
+`taeqi2_1` and `taehv1_5`. A pipeline whose decoding stage cannot use a light
+decoder refuses `--light-decoder-path` at startup.
+
 ## Component Path Overrides
 
 Override individual pipeline components such as `vae`, `transformer`, or `text_encoder` with `--<component>-path`.

@@ -31,7 +31,7 @@ from sglang.srt.model_loader.weight_utils import (
     get_pp_stage_load_group,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     dynamic_import,
@@ -40,6 +40,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 from sglang.srt.weight_sync.refusal import (
     cache_weight_update_check,
     plugin_weight_update_reason,
@@ -203,21 +204,6 @@ class WeightUpdater:
             logger.error(message)
             return False, message
 
-    def _assert_weight_cache_inactive(self: WeightUpdater, op: str) -> None:
-        """Reject weight mutations while the CUDA IPC weight cache is active:
-        param.data is the daemon's master copy shared with every co-attached
-        engine, so an in-place update would silently corrupt them all.
-        """
-        mode = get_model().weight_cache_mode
-        if mode != "off":
-            raise RuntimeError(
-                f"[weight_cache] {op} is not supported while the weight cache is "
-                f"active (--weight-cache-mode {mode}): model weights are shared "
-                f"with the daemon via CUDA IPC, so mutating them in place would "
-                f"corrupt the daemon's master copy and every co-attached engine. "
-                f"Restart with --weight-cache-mode off to use this operation."
-            )
-
     def load_rejection(self: WeightUpdater, op: str) -> Optional[str]:
         """Why ``op`` may not write this runner's weights, or None.
 
@@ -225,7 +211,7 @@ class WeightUpdater:
         derived-weight caches that in-place writes would leave stale.
         """
         try:
-            self._assert_weight_cache_inactive(op)
+            assert_weight_cache_inactive(op)
         except RuntimeError as e:
             return str(e)
         return _unsupported_derived_weight_cache_error(self.get_model())
@@ -239,7 +225,7 @@ class WeightUpdater:
         recapture_cuda_graph: bool = False,
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
-        self._assert_weight_cache_inactive("update_weights_from_disk")
+        assert_weight_cache_inactive("update_weights_from_disk")
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
             return False, error
@@ -405,7 +391,7 @@ class WeightUpdater:
     def load_weights_from_distributed(
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]
     ) -> Tuple[bool, str]:
-        self._assert_weight_cache_inactive("update_weights_from_distributed")
+        assert_weight_cache_inactive("update_weights_from_distributed")
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
             return False, error
@@ -434,7 +420,7 @@ class WeightUpdater:
             return False, error
 
         monkey_patch_torch_reductions()
-        self._assert_weight_cache_inactive("update_weights_from_tensor")
+        assert_weight_cache_inactive("update_weights_from_tensor")
         if load_format == "flattened_bucket":
             # Handle flattened bucket format
             return self._update_weights_from_flattened_bucket(
@@ -510,7 +496,7 @@ class WeightUpdater:
     @_in_weight_scope
     def update_weights_from_ipc(self: WeightUpdater, recv_req):
         """Update weights from IPC for checkpoint-engine integration."""
-        self._assert_weight_cache_inactive("update_weights_from_ipc")
+        assert_weight_cache_inactive("update_weights_from_ipc")
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
             return False, error

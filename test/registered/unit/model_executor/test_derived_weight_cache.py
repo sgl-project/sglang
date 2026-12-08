@@ -43,7 +43,7 @@ class TestDerivedWeightCache(CustomTestCase):
             get_model_runner=lambda: None,
         )
         with patch(
-            "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
+            "sglang.srt.weight_cache.utils.get_model",
             return_value=SimpleNamespace(weight_cache_mode="off"),
         ):
             self.assertEqual(
@@ -148,7 +148,7 @@ class TestDerivedWeightCache(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
+                "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
             patch(
@@ -160,6 +160,7 @@ class TestDerivedWeightCache(CustomTestCase):
                 side_effect=AssertionError("tensor setup ran despite the refusal"),
             ),
         ):
+            self.assertEqual(updater.load_rejection("begin_weight_update"), reason)
             for path, update in enumerate(updates):
                 with self.subTest(path=path):
                     self.assertEqual(update(), (False, reason))
