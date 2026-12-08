@@ -209,15 +209,20 @@ class SchedulerWeightUpdaterManager:
         control broadcast must rendezvous via ``DPVmmControlVote`` in
         ``prepare_mlp_sync_batch`` so all DP ranks enter on the exact same tick."""
         from sglang.srt.distributed.communication_op import is_control_broadcast_local
+        from sglang.srt.managers.scheduler_components.dp_attn import (
+            should_skip_scheduler_all_gather,
+        )
 
         try:
             if not is_control_broadcast_local():
                 return False
             parallel = get_parallel()
+            num_dp = getattr(parallel, "num_dp_ranks", 1)
             if (
                 getattr(parallel, "pp_size", 1) > 1
                 or getattr(parallel, "dwdp_size", 1) > 1
-                or getattr(parallel, "num_dp_ranks", 1) <= 1
+                or num_dp <= 1
+                or should_skip_scheduler_all_gather(num_dp)
             ):
                 return False
         except (ValueError, RuntimeError):
@@ -225,18 +230,71 @@ class SchedulerWeightUpdaterManager:
         scheduler = self.scheduler
         if scheduler is None:
             return False
+        if (
+            getattr(scheduler, "disaggregation_mode", DisaggregationMode.NULL)
+            != DisaggregationMode.NULL
+        ):
+            return False
+        if getattr(scheduler, "prefill_delayer", None) is not None:
+            return False
         if scheduler.pause_state.paused or self.is_serving_blocked():
             return False
         return bool(getattr(scheduler, "require_mlp_sync", False))
 
+    @staticmethod
+    def _dp_vmm_req_identity(kind: str, recv_req: Any) -> Tuple[Any, ...]:
+        if kind == "hotswap":
+            return (
+                "hotswap",
+                getattr(recv_req, "op_id", None) or "",
+                getattr(recv_req, "selector", "all"),
+                getattr(recv_req, "target_version", None),
+            )
+        if kind == "release":
+            tags = getattr(recv_req, "tags", None)
+            return (
+                "release",
+                tuple(sorted(tags)) if tags else tuple(sorted(GPU_MEMORY_ALL_TYPES)),
+                bool(getattr(recv_req, "evict_weight_cache", False)),
+            )
+        if kind == "resume":
+            tags = getattr(recv_req, "tags", None)
+            return (
+                "resume",
+                tuple(sorted(tags)) if tags else tuple(sorted(GPU_MEMORY_ALL_TYPES)),
+                getattr(recv_req, "weight_version", None),
+            )
+        return (kind,)
+
+    def _make_mismatch_output(self, kind: str, recv_req: Any, msg: str):
+        if kind == "hotswap":
+            return UpdateWeightsFromCacheReqOutput(
+                success=False, message=msg, op_id=getattr(recv_req, "op_id", "") or ""
+            )
+        if kind == "release":
+            return ReleaseMemoryOccupationReqOutput(success=False, message=msg)
+        if kind == "resume":
+            return ResumeMemoryOccupationReqOutput(success=False, message=msg)
+        return None
+
     def execute_pending_dp_vmm_control(self) -> None:
         """Run the head queued VMM control request after all attention-DP ranks
-        rendezvoused at ``DPVmmControlVote.all_ready``."""
+        rendezvoused at ``DPVmmControlVote.all_ready`` (or inside the paused /
+        serving-blocked loop)."""
         pending = getattr(self, "_pending_dp_vmm_reqs", None)
         if not pending:
             return
         kind, recv_req = pending.popleft()
-        if kind == "hotswap":
+        ident = self._dp_vmm_req_identity(kind, recv_req)
+        gathered_idents = self._vmm_all_gather_object(ident)
+        if len(set(gathered_idents)) != 1:
+            output = self._make_mismatch_output(
+                kind,
+                recv_req,
+                f"[weight_cache] DP-attention ranks disagreed on queued VMM control "
+                f"operation: {sorted(set(gathered_idents))}",
+            )
+        elif kind == "hotswap":
             output = self._update_weights_from_cache_impl(recv_req)
         elif kind == "release":
             output = self._release_memory_occupation_impl(recv_req)
@@ -246,6 +304,14 @@ class SchedulerWeightUpdaterManager:
             raise RuntimeError(f"unknown pending DP VMM control kind {kind!r}")
         if self.scheduler is not None and output is not None:
             self.scheduler.send_control_output(output, recv_req)
+
+    def drain_pending_dp_vmm_controls(self) -> None:
+        """Drain any queued DP VMM control requests while the scheduler is in
+        the paused or serving-blocked loop (so requests queued right before
+        pause_generation or behind a Sleep never strand without a reply)."""
+        self._dp_vmm_ready_to_execute = False
+        while self.has_pending_dp_vmm_control:
+            self.execute_pending_dp_vmm_control()
 
     def is_serving_blocked(self) -> bool:
         """True when VMM weights are suspended, switching, or corrupted and
@@ -574,6 +640,10 @@ class SchedulerWeightUpdaterManager:
             pass
         try:
             if is_control_broadcast_local():
+                from sglang.srt.managers.scheduler_components.dp_attn import (
+                    should_skip_scheduler_all_gather,
+                )
+
                 parallel = get_parallel()
                 num_dp = getattr(parallel, "num_dp_ranks", 1)
                 scheduler = self.scheduler
@@ -582,6 +652,30 @@ class SchedulerWeightUpdaterManager:
                         "[weight_cache] VMM hot-swap / Sleep-Wake under DP-attention "
                         "local control broadcast requires scheduler coordination."
                     )
+                if num_dp > 1 and should_skip_scheduler_all_gather(num_dp):
+                    return (
+                        "[weight_cache] VMM hot-swap / Sleep-Wake under DP-attention "
+                        "local control broadcast is incompatible with "
+                        "SGLANG_SCHEDULER_SKIP_ALL_GATHER=1."
+                    )
+                if num_dp > 1 and scheduler is not None:
+                    if (
+                        getattr(
+                            scheduler, "disaggregation_mode", DisaggregationMode.NULL
+                        )
+                        != DisaggregationMode.NULL
+                    ):
+                        return (
+                            "[weight_cache] VMM hot-swap / Sleep-Wake under DP-attention "
+                            "local control broadcast is not yet supported in "
+                            "disaggregated prefill/decode event loops."
+                        )
+                    if getattr(scheduler, "prefill_delayer", None) is not None:
+                        return (
+                            "[weight_cache] VMM hot-swap / Sleep-Wake under DP-attention "
+                            "local control broadcast is not yet supported with "
+                            "--enable-prefill-delayer."
+                        )
         except (ValueError, RuntimeError):
             pass
         scheduler = self.scheduler
@@ -800,14 +894,12 @@ class SchedulerWeightUpdaterManager:
         )
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
-        tags = recv_req.tags
-        if tags is None or len(tags) == 0:
-            tags = GPU_MEMORY_ALL_TYPES
-        eff_tags = set(tags) - self.offload_tags
-        if (
-            GPU_MEMORY_TYPE_WEIGHTS in eff_tags
-            and self._all_runners_vmm_hotswap(self._select_runners())
-            and self._should_defer_dp_vmm_control()
+        # Under DP-attention local control broadcast on VMM-backed runners,
+        # queue ALL release requests (including kv_cache-only) through the
+        # rendezvous FIFO so ranks never diverge on offload_tags or reorder
+        # release vs resume/hotswap.
+        if self._all_runners_vmm_hotswap(self._select_runners()) and (
+            self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control()
         ):
             self._pending_dp_vmm_reqs.append(("release", recv_req))
             return None
@@ -1179,7 +1271,7 @@ class SchedulerWeightUpdaterManager:
         self, recv_req: UpdateWeightsFromCacheReqInput
     ) -> Optional[UpdateWeightsFromCacheReqOutput]:
         """Mode B live RL hot-swap: remap VMM weights in place at the exact same VA."""
-        if self._should_defer_dp_vmm_control():
+        if self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control():
             self._pending_dp_vmm_reqs.append(("hotswap", recv_req))
             return None
         return self._update_weights_from_cache_impl(recv_req)
@@ -1243,14 +1335,10 @@ class SchedulerWeightUpdaterManager:
         self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
-        tags = recv_req.tags
-        if tags is None or len(tags) == 0:
-            tags = GPU_MEMORY_ALL_TYPES
-        eff_tags = self.offload_tags.intersection(tags)
-        if (
-            GPU_MEMORY_TYPE_WEIGHTS in eff_tags
-            and self._vmm_weights_suspended
-            and self._should_defer_dp_vmm_control()
+        # Keep strict FIFO ordering with any queued release/hotswap and
+        # rendezvous kv_cache-only resume on VMM runners under local broadcast.
+        if self._all_runners_vmm_hotswap(self._select_runners()) and (
+            self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control()
         ):
             self._pending_dp_vmm_reqs.append(("resume", recv_req))
             return None
@@ -1271,15 +1359,27 @@ class SchedulerWeightUpdaterManager:
 
         # For Mode A VMM wake, resume KV cache BEFORE hot-swap so that if
         # plain scalar attributes changed and CUDA Graph recapture runs during
-        # wake, KV pools are already mapped for warmup.
+        # wake, KV pools are already mapped for warmup. Gather per-rank KV
+        # resume errors across ALL control ranks before entering Vote 1 so a
+        # single-rank failure never strands peers waiting on _execute_vmm_hotswap!
         kv_resumed_early = False
         if (
             GPU_MEMORY_TYPE_WEIGHTS in tags
             and self._vmm_weights_suspended
             and GPU_MEMORY_TYPE_KV_CACHE in tags
         ):
-            self._resume_kv_cache_region()
-            kv_resumed_early = True
+            kv_err: Optional[str] = None
+            try:
+                self._resume_kv_cache_region()
+                kv_resumed_early = True
+            except BaseException as exc:
+                kv_err = f"KV cache resume failed before VMM wake: {exc}"
+            gathered_kv_errs = self._vmm_all_gather_object(kv_err)
+            errs = list(dict.fromkeys(e for e in gathered_kv_errs if e is not None))
+            if errs:
+                return ResumeMemoryOccupationReqOutput(
+                    success=False, message=" | ".join(errs)
+                )
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             if self._vmm_weights_suspended:

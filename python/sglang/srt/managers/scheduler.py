@@ -2236,6 +2236,7 @@ class Scheduler(
             # Receive requests
             self.ingest_requests()
             if self.pause_state.paused or self.weight_updater.is_serving_blocked():
+                self.weight_updater.drain_pending_dp_vmm_controls()
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
@@ -2285,6 +2286,7 @@ class Scheduler(
             # Receive requests
             self.ingest_requests()
             if self.pause_state.paused or self.weight_updater.is_serving_blocked():
+                self.weight_updater.drain_pending_dp_vmm_controls()
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
@@ -2830,8 +2832,12 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
-            get_vmm_ctrl_ready=lambda: self.weight_updater.has_pending_dp_vmm_control,
-            on_vmm_ctrl_all_ready=self.weight_updater.mark_dp_vmm_ready,
+            get_vmm_ctrl_ready=lambda: getattr(
+                self.weight_updater, "has_pending_dp_vmm_control", False
+            ),
+            on_vmm_ctrl_all_ready=getattr(
+                self.weight_updater, "mark_dp_vmm_ready", None
+            ),
             **self._dp_drain_column_callbacks(),
         )
 
