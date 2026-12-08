@@ -747,8 +747,9 @@ class AscendAttnBackend(AttentionBackend):
         # forward batch; every DSA indexer layer of this step reads it from
         # forward_metadata instead of calling the metadata op per layer.
         # CP prefill takes the legacy op path in the indexer and never calls
-        # quant_lightning_indexer, so it is skipped here.
-        if not self.quant_indexer_enabled:
+        # quant_lightning_indexer, so it is skipped here. getattr: tests may
+        # build the backend via __new__ without running __init__.
+        if not getattr(self, "quant_indexer_enabled", False):
             return
         if (
             forward_batch.forward_mode.is_extend()
