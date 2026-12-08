@@ -537,11 +537,9 @@ class MambaAttnBackendBase(AttentionBackend):
         track_mask = forward_batch.mamba_track_mask
         # At replay the batch's track tensors cover only its live requests. Zero the
         # rest: a stale conv index may lie past a smaller bucket's tokens.
-        live = 0 if track_mask is None else track_mask.shape[0]
+        live = track_mask.shape[0]
         m.mamba_track_indices[live:].zero_()
         m.track_conv_indices[live:].zero_()
-        if live == 0:
-            return
         m.mamba_track_indices[:live] = torch.where(
             track_mask,
             self._translate_mamba_indices(forward_batch.mamba_track_indices),
