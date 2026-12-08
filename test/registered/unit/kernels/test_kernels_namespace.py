@@ -660,6 +660,10 @@ def test_muse_spark_kernels_are_inventoried_by_operator(op, backends):
         ("attention.sparse_gqa_prefill_sm120", (10, 0), False),
         ("attention.sparse_gqa_prefill_sm120", (12, 0), True),
         ("attention.sparse_gqa_prefill_sm120", (12, 1), False),
+        ("gemm.hc_norm_mix_sm120", (10, 0), False),
+        ("gemm.hc_norm_mix_sm120", (12, 0), True),
+        ("gemm.hc_norm_mix_sm120", (12, 1), False),
+        ("gemm.hc_mix_sm120", (12, 0), True),
     ],
 )
 def test_registered_architecture_boundaries(op, sm, expected):
