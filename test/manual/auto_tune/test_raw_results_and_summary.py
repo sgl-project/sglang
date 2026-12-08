@@ -11,20 +11,38 @@ from pathlib import Path
 import pandas as pd
 
 from sglang.auto_tune.raw_results import COLUMNS, RawResults
+from sglang.auto_tune.run_meta import RunMeta
 from sglang.auto_tune.summarize_allreduce import Summary, main
 
 CLASS_A = "aiter.dist.device_communicators.custom_all_reduce.CustomAllreduce"
 CLASS_B = "sglang.srt.distributed.device_communicators.custom_all_reduce.CustomAllreduce"
+META = {
+    "tp_size": "8",
+    "gfx": "gfx950",
+    "partition": "SPX",
+    "aiter_pin": "90596736",
+    "qr_quant": "FP",
+    "qr_cast_bf16_to_fp16": "1",
+    "fly_algorithm": "mesh",
+}
 
 
-def raw(size, per_iteration_us, calls=1):
-    """The iterations frame of a run. ``per_iteration_us[it][rank]`` is the microseconds per call of that rank."""
+def raw(size, per_iteration_us, calls=1, rel_l2=0.003, arrival_skew_us=0.0):
+    """The iterations frame of a run. ``per_iteration_us[it][rank]`` is the microseconds per call from the common
+    start to the end of that rank. Rank r arrives ``r * arrival_skew_us`` late and ends with the others."""
     rows = []
     for it, per_rank in enumerate(per_iteration_us):
         for rank, us in enumerate(per_rank):
-            t0 = 1000.0 + it
-            rows.append({"it": it, "rank": rank, "size": size, "t0": t0, "t1": t0 + us * calls / 1e6, "calls": calls})
+            t0 = 1000.0 + it + rank * arrival_skew_us / 1e6
+            t1 = 1000.0 + it + us * calls / 1e6
+            rows.append(
+                {"it": it, "rank": rank, "size": size, "t0": t0, "t1": t1, "calls": calls, "rel_l2": rel_l2, "max_abs": 0.1}
+            )
     return pd.DataFrame(rows, columns=list(COLUMNS))
+
+
+def flat(size, us, iterations=3, **kwargs):
+    return raw(size, [[us]] * iterations, **kwargs)
 
 
 class RawResultsTest(unittest.TestCase):
@@ -34,7 +52,7 @@ class RawResultsTest(unittest.TestCase):
             path = RawResults.write(raw(1024, [[5.0, 6.0]]), tmp, CLASS_A, "graph", now=stamp)
             self.assertEqual(path, Path(tmp, f"{CLASS_A}_graph", f"{CLASS_A}_20261208T130509.csv"))
             frame = pd.read_csv(path)
-            self.assertEqual(list(frame.columns), ["it", "rank", "size", "t0", "t1", "calls"])
+            self.assertEqual(list(frame.columns), list(COLUMNS))
             self.assertEqual(len(frame), 2)
 
     def test_a_second_run_adds_a_file_to_the_same_directory(self):
@@ -72,6 +90,15 @@ class RawResultsTest(unittest.TestCase):
             one = [(b, m) for b, m, _, _ in RawResults.read([Path(tmp, f"{CLASS_A}_eager")])]
             self.assertEqual(one, [(CLASS_A, "eager")])
 
+    def test_the_setup_is_written_beside_the_csv_and_the_meta_file_is_not_a_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = RawResults.write(raw(1024, [[5.0]]), tmp, CLASS_A, "eager", now=1_800_000_000)
+            meta_path = RawResults.write_meta(path, META)
+            self.assertEqual(meta_path.parent, path.parent)
+            self.assertEqual(RawResults.read_meta(path), META)
+            self.assertEqual(len(list(RawResults.files([tmp]))), 1)
+            self.assertEqual(RawResults.read_meta(path.with_name("none.csv")), {})
+
 
 class SummaryTest(unittest.TestCase):
     def test_per_iteration_is_the_slowest_rank_in_microseconds_per_call(self):
@@ -80,11 +107,17 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(list(result["it"]), [0, 1, 2])
         self.assertEqual([round(v, 6) for v in result["duration"]], [12.0, 20.0, 30.0])
 
+    def test_the_time_runs_from_the_last_arrival_not_from_each_ranks_own_start(self):
+        # Rank 1 leaves the barrier 30 us after rank 0 and everyone ends 100 us after rank 0 started.
+        # Rank 0's own span, 100 us, mostly waited for rank 1: the all-reduce took 70 us from the last arrival.
+        frame = raw(1024, [[100.0, 100.0]], arrival_skew_us=30.0)
+        self.assertAlmostEqual(Summary.per_iteration(frame).loc[0, "duration"], 70.0, places=3)
+
     def test_graph_replays_are_divided_by_the_calls_in_the_graph(self):
         frame = raw(1024, [[40.0, 50.0], [60.0, 10.0]], calls=10)  # the frame holds the time of 10 calls per replay
         self.assertEqual([round(v, 6) for v in Summary.per_iteration(frame)["duration"]], [50.0, 60.0])
 
-    def test_timing_is_the_median_over_iterations_of_the_slowest_rank_and_runs_are_pooled(self):
+    def test_timing_is_the_median_over_iterations_and_runs_are_pooled(self):
         with tempfile.TemporaryDirectory() as tmp:
             RawResults.write(raw(1024, [[10.0, 12.0], [11.0, 20.0], [30.0, 5.0]]), tmp, CLASS_A, "eager", now=1_800_000_000)
             RawResults.write(raw(1024, [[14.0, 1.0], [15.0, 2.0], [16.0, 3.0]]), tmp, CLASS_A, "eager", now=1_800_000_100)
@@ -96,7 +129,7 @@ class SummaryTest(unittest.TestCase):
             self.assertAlmostEqual(row["timing"], 15.5, places=5)
             self.assertAlmostEqual(row["p90"], 25.0, places=5)  # between 20 and 30
             self.assertEqual(row["runs"], 2)
-            self.assertEqual(list(summary.columns), ["backend", "size", "timing", "p90", "runs"])
+            self.assertEqual(list(summary.columns), ["backend", "size", "timing", "p90", "runs", "rel_l2", "lossy"])
 
     def test_modes_stay_apart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,44 +140,125 @@ class SummaryTest(unittest.TestCase):
             self.assertAlmostEqual(summaries["eager"].loc[0, "timing"], 10.0, places=5)
             self.assertAlmostEqual(summaries["graph"].loc[0, "timing"], 3.0, places=5)
 
-    def test_champion_and_runner_up_per_size_with_a_backend_that_skipped_a_size(self):
+    def test_the_error_is_the_worst_of_all_ranks_and_runs_and_decides_lossy(self):
         with tempfile.TemporaryDirectory() as tmp:
-            RawResults.write(pd.concat([raw(1024, [[10.0]] * 3), raw(2048, [[30.0]] * 3)], ignore_index=True), tmp, CLASS_A, "eager", now=1_800_000_000)
-            RawResults.write(pd.concat([raw(1024, [[20.0]] * 3), raw(2048, [[25.0]] * 3)], ignore_index=True), tmp, CLASS_B, "eager", now=1_800_000_000)
-            RawResults.write(raw(1024, [[15.0]] * 3), tmp, "other.Comm", "eager", now=1_800_000_000)  # skipped 2048
-            champions = Summary.champions(Summary.summaries([tmp])["eager"]).set_index("size")
-            self.assertEqual(list(Summary.champions(Summary.summaries([tmp])["eager"]).columns),
-                             ["size", "champion", "timing_champion", "runner_up", "timing_runner_up"])
-            self.assertEqual(champions.loc[1024, "champion"], CLASS_A)
-            self.assertEqual(champions.loc[1024, "runner_up"], "other.Comm")
-            self.assertAlmostEqual(champions.loc[1024, "timing_runner_up"], 15.0, places=5)
-            self.assertEqual(champions.loc[2048, "champion"], CLASS_B)  # 25 < 30
-            self.assertEqual(champions.loc[2048, "runner_up"], CLASS_A)
+            RawResults.write(flat(1024, 5.0, rel_l2=0.003), tmp, CLASS_A, "eager", now=1_800_000_000)
+            RawResults.write(flat(1024, 5.0, rel_l2=0.11), tmp, CLASS_A, "eager", now=1_800_000_100)
+            RawResults.write(flat(1024, 5.0, rel_l2=0.003), tmp, CLASS_B, "eager", now=1_800_000_000)
+            RawResults.write(flat(1024, 5.0, rel_l2=float("inf")), tmp, "bad.Comm", "eager", now=1_800_000_000)
+            table = Summary.summaries([tmp])["eager"].set_index("backend")
+            self.assertAlmostEqual(table.loc[CLASS_A, "rel_l2"], 0.11)
+            self.assertEqual(table["lossy"].to_dict(), {CLASS_A: True, CLASS_B: False, "bad.Comm": True})
+            allowed = Summary.summaries([tmp], max_rel_l2=0.2)["eager"].set_index("backend")
+            self.assertEqual(allowed.loc[CLASS_A, "lossy"], False)
+            self.assertEqual(allowed.loc["bad.Comm", "lossy"], True)  # a non-finite output is never exact
+
+    def test_raw_results_without_the_accuracy_columns_are_not_lossy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, f"{CLASS_A}_eager")
+            folder.mkdir()
+            old = raw(1024, [[5.0]]).drop(columns=["rel_l2", "max_abs"])
+            old.to_csv(folder / f"{CLASS_A}_20261201T000000.csv", index=False)
+            (row,) = Summary.summaries([tmp])["eager"].to_dict("records")
+            self.assertTrue(pd.isna(row["rel_l2"]))
+            self.assertFalse(row["lossy"])
+
+
+class ChampionsTest(unittest.TestCase):
+    def summary(self, rows):
+        """rows: (backend, size, timing[, rel_l2]) -> a summary frame."""
+        frame = pd.DataFrame(
+            [(r[0], r[1], r[2], r[2], 1, r[3] if len(r) > 3 else 0.003) for r in rows],
+            columns=["backend", "size", "timing", "p90", "runs", "rel_l2"],
+        )
+        frame["lossy"] = frame["rel_l2"] > 0.02
+        return frame
+
+    def test_champion_and_runner_up_per_size_with_a_backend_that_skipped_a_size(self):
+        summary = self.summary(
+            [("A", 1024, 10.0), ("A", 2048, 30.0), ("B", 1024, 20.0), ("B", 2048, 25.0), ("C", 1024, 15.0)]
+        )
+        champions = Summary.champions(summary, min_gain_pct=0).set_index("size")
+        self.assertEqual(
+            list(Summary.champions(summary).columns),
+            ["size", "champion", "timing_champion", "runner_up", "timing_runner_up", "gain_pct"],
+        )
+        self.assertEqual((champions.loc[1024, "champion"], champions.loc[1024, "runner_up"]), ("A", "C"))
+        self.assertAlmostEqual(champions.loc[1024, "gain_pct"], (15 - 10) / 15 * 100)
+        self.assertEqual((champions.loc[2048, "champion"], champions.loc[2048, "runner_up"]), ("B", "A"))
 
     def test_a_size_with_one_backend_has_no_runner_up_and_ties_go_to_the_smaller_name(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            RawResults.write(raw(1024, [[10.0]]), tmp, "b.Comm", "eager", now=1_800_000_000)
-            RawResults.write(raw(1024, [[10.0]]), tmp, "a.Comm", "eager", now=1_800_000_000)
-            RawResults.write(raw(4096, [[7.0]]), tmp, "b.Comm", "eager", now=1_800_000_100)
-            champions = Summary.champions(Summary.summaries([tmp])["eager"]).set_index("size")
-            self.assertEqual(champions.loc[1024, "champion"], "a.Comm")
-            self.assertEqual(champions.loc[1024, "runner_up"], "b.Comm")
-            self.assertEqual(champions.loc[4096, "champion"], "b.Comm")
-            self.assertTrue(pd.isna(champions.loc[4096, "runner_up"]))
-            self.assertTrue(pd.isna(champions.loc[4096, "timing_runner_up"]))
+        summary = self.summary([("b", 1024, 10.0), ("a", 1024, 10.0), ("b", 4096, 7.0)])
+        champions = Summary.champions(summary, min_gain_pct=0).set_index("size")
+        self.assertEqual((champions.loc[1024, "champion"], champions.loc[1024, "runner_up"]), ("a", "b"))
+        self.assertEqual(champions.loc[4096, "champion"], "b")
+        for column in ("runner_up", "timing_runner_up", "gain_pct"):
+            self.assertTrue(pd.isna(champions.loc[4096, column]))
 
-    def test_main_writes_both_csv_files_per_mode(self):
+    def test_a_champion_must_beat_the_one_below_by_the_minimum_gain_to_replace_it(self):
+        summary = self.summary(
+            [
+                ("A", 1024, 10.0), ("B", 1024, 12.0),   # A wins
+                ("A", 2048, 10.2), ("B", 2048, 10.0),   # B is 1.96% faster: A stays
+                ("A", 4096, 12.0), ("B", 4096, 10.0),   # B is 16.7% faster: B takes over
+                ("A", 8192, 10.0), ("C", 8192, 9.0),    # B did not run here: nothing to hold, C wins
+            ]
+        )  # fmt: skip
+        champions = Summary.champions(summary, min_gain_pct=3.0).set_index("size")
+        self.assertEqual(list(champions["champion"]), ["A", "A", "B", "C"])
+        self.assertLess(champions.loc[2048, "gain_pct"], 0)  # the kept champion is slower than the runner-up
+        self.assertEqual(champions.loc[2048, "runner_up"], "B")
+        off = Summary.champions(summary, min_gain_pct=0).set_index("size")
+        self.assertEqual(off.loc[2048, "champion"], "B")
+
+    def test_lossy_backends_do_not_compete_unless_allowed(self):
+        summary = self.summary([("fast_int4", 1024, 5.0, 0.11), ("exact", 1024, 9.0), ("fast_int4", 2048, 5.0, 0.11)])
+        champions = Summary.champions(summary).set_index("size")
+        self.assertEqual(champions.loc[1024, "champion"], "exact")
+        self.assertNotIn(2048, champions.index)  # only a lossy backend ran there
+        allowed = Summary.champions(summary, allow_lossy=True).set_index("size")
+        self.assertEqual(allowed.loc[1024, "champion"], "fast_int4")
+        self.assertIn(2048, allowed.index)
+
+
+class MainTest(unittest.TestCase):
+    def write_runs(self, raw_dir, meta=META, mode="eager"):
+        path = RawResults.write(flat(1024, 10.0), raw_dir, CLASS_A, mode, now=1_800_000_000)
+        RawResults.write_meta(path, meta)
+        return path
+
+    def test_main_writes_both_csv_files_per_mode_with_the_setup_in_the_champions(self):
         with tempfile.TemporaryDirectory() as tmp:
             raw_dir, out = Path(tmp, "raw"), Path(tmp, "out")
-            RawResults.write(raw(1024, [[10.0]]), raw_dir, CLASS_A, "eager", now=1_800_000_000)
-            RawResults.write(raw(1024, [[3.0]]), raw_dir, CLASS_A, "graph", now=1_800_000_000)
+            self.write_runs(raw_dir)
+            self.write_runs(raw_dir, mode="graph")
             main([str(raw_dir), "--output-dir", str(out)])
             self.assertEqual(
                 sorted(p.name for p in out.iterdir()),
                 ["champions_eager.csv", "champions_graph.csv", "summary_eager.csv", "summary_graph.csv"],
             )
-            self.assertEqual(list(pd.read_csv(out / "champions_graph.csv").columns),
-                             ["size", "champion", "timing_champion", "runner_up", "timing_runner_up"])
+            champions = pd.read_csv(out / "champions_graph.csv", dtype=str)
+            self.assertEqual(
+                list(champions.columns),
+                ["size", "champion", "timing_champion", "runner_up", "timing_runner_up", "gain_pct", *RunMeta.KEYS],
+            )
+            self.assertEqual({key: champions.loc[0, key] for key in RunMeta.KEYS}, META)
+
+    def test_runs_of_different_setups_are_not_pooled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write_runs(Path(tmp, "a"))
+            self.write_runs(Path(tmp, "b"), meta={**META, "gfx": "gfx942", "aiter_pin": "581579ab"})
+            with self.assertRaises(SystemExit) as stopped:
+                main([str(Path(tmp, "a")), str(Path(tmp, "b")), "--output-dir", str(Path(tmp, "out"))])
+            self.assertIn("gfx", str(stopped.exception))
+            self.assertIn("aiter_pin", str(stopped.exception))
+
+    def test_raw_results_without_a_setup_give_empty_setup_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            RawResults.write(flat(1024, 10.0), Path(tmp, "raw"), CLASS_A, "eager", now=1_800_000_000)
+            main([str(Path(tmp, "raw")), "--output-dir", str(Path(tmp, "out"))])
+            champions = pd.read_csv(Path(tmp, "out", "champions_eager.csv"), dtype=str)
+            self.assertTrue(champions[list(RunMeta.KEYS)].isna().all().all())
 
     def test_main_stops_when_there_is_nothing_to_summarize(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(SystemExit):
