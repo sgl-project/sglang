@@ -12,8 +12,6 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
-_IS_HIP = torch.version.hip is not None
-
 HC_COUNT = 4
 HIDDEN_SIZE = 2560
 
@@ -150,76 +148,50 @@ def test_hc_combine_3d_input():
 def test_hc_combine_logits_and_norm_correctness(
     dtype, num_tokens, strided_logits, logits_fp32
 ):
-    block_output, residual, normed_residual, inject_weight = _make_inputs(
-        max(num_tokens, 1), dtype
-    )
-    norm_weight = torch.randn(HC_COUNT * HIDDEN_SIZE, dtype=dtype, device="cuda") * 0.1
+    bo, res, norm_res, inj_w = _make_inputs(max(num_tokens, 1), dtype)
+    norm_w = torch.randn(HC_COUNT * HIDDEN_SIZE, dtype=dtype, device="cuda") * 0.1
     if num_tokens == 0:
-        block_output, residual, normed_residual = (
-            block_output[:0],
-            residual[:0],
-            normed_residual[:0],
-        )
-    logits_dtype = torch.float32 if logits_fp32 else dtype
-    gate_logits_contig = F.linear(normed_residual, inject_weight).to(logits_dtype)
+        bo, res, norm_res = bo[:0], res[:0], norm_res[:0]
+    ldtype = torch.float32 if logits_fp32 else dtype
+    gl_contig = F.linear(norm_res, inj_w).to(ldtype)
     if strided_logits:
-        wide = torch.randn(num_tokens, 80, dtype=logits_dtype, device="cuda")
-        wide[:, 64 : 64 + HC_COUNT] = gate_logits_contig
-        gate_logits = wide[:, 64 : 64 + HC_COUNT]
+        wide = torch.randn(num_tokens, 80, dtype=ldtype, device="cuda")
+        wide[:, 64 : 64 + HC_COUNT] = gl_contig
+        gl = wide[:, 64 : 64 + HC_COUNT]
     else:
-        gate_logits = gate_logits_contig
-
-    out = hc_combine_logits(block_output, residual, gate_logits, HC_COUNT, HIDDEN_SIZE)
-    combined, normalized = hc_combine_logits_norm(
-        block_output,
-        residual,
-        gate_logits,
-        norm_weight,
-        1e-6,
-        HC_COUNT,
-        HIDDEN_SIZE,
+        gl = gl_contig
+    out = hc_combine_logits(bo, res, gl, HC_COUNT, HIDDEN_SIZE)
+    comb, norm = hc_combine_logits_norm(
+        bo, res, gl, norm_w, 1e-6, HC_COUNT, HIDDEN_SIZE
     )
-    assert (out.shape, combined.shape, normalized.shape) == (residual.shape,) * 3
+    assert (out.shape, comb.shape, norm.shape) == (res.shape,) * 3
     if num_tokens == 0:
         return
-
-    gates = 2.0 * torch.sigmoid(gate_logits_contig.float() / HC_COUNT)
-    ref_combined = (
-        (
-            residual.float().unflatten(-1, (HC_COUNT, HIDDEN_SIZE))
-            + block_output.float().unsqueeze(-2) * gates.unsqueeze(-1)
-        )
-        .flatten(-2)
-        .to(dtype)
-    )
-    c_f32 = ref_combined.float().unflatten(-1, (HC_COUNT, HIDDEN_SIZE))
-    inv_rms = torch.rsqrt(c_f32.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-    ref_norm = ((c_f32 * inv_rms).flatten(-2) * (1.0 + norm_weight.float())).to(dtype)
-
-    torch.testing.assert_close(out, ref_combined, **_TOLERANCES[dtype])
-    torch.testing.assert_close(combined, ref_combined, **_TOLERANCES[dtype])
-    norm_tol = (
+    a = 2.0 * torch.sigmoid(gl_contig.float() / HC_COUNT)
+    r3 = res.float().unflatten(-1, (HC_COUNT, HIDDEN_SIZE))
+    ref_c = (r3 + bo.float().unsqueeze(-2) * a.unsqueeze(-1)).flatten(-2).to(dtype)
+    cf = ref_c.float().unflatten(-1, (HC_COUNT, HIDDEN_SIZE))
+    inv_rms = torch.rsqrt(cf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+    ref_n = ((cf * inv_rms).flatten(-2) * (1.0 + norm_w.float())).to(dtype)
+    torch.testing.assert_close(out, ref_c, **_TOLERANCES[dtype])
+    torch.testing.assert_close(comb, ref_c, **_TOLERANCES[dtype])
+    ntol = (
         {"atol": 2e-3, "rtol": 2e-3} if dtype == torch.float16 else _TOLERANCES[dtype]
     )
-    torch.testing.assert_close(normalized, ref_norm, **norm_tol)
+    torch.testing.assert_close(norm, ref_n, **ntol)
 
 
 def test_hc_combine_logits_non_split_shape():
     torch.manual_seed(7)
-    hc_count, hidden_size, rows = 5, 2048, 4
-    block_output = torch.randn(rows, hidden_size, device="cuda", dtype=torch.bfloat16)
-    residual = torch.randn(
-        rows, hc_count * hidden_size, device="cuda", dtype=torch.bfloat16
-    )
-    gate_logits = torch.randn(rows, hc_count, device="cuda", dtype=torch.bfloat16)
-    out = hc_combine_logits(block_output, residual, gate_logits, hc_count, hidden_size)
-    a = 2.0 * torch.sigmoid(gate_logits.float() / hc_count)
+    hc, hs, rows = 5, 2048, 4
+    bo = torch.randn(rows, hs, device="cuda", dtype=torch.bfloat16)
+    res = torch.randn(rows, hc * hs, device="cuda", dtype=torch.bfloat16)
+    gl = torch.randn(rows, hc, device="cuda", dtype=torch.bfloat16)
+    out = hc_combine_logits(bo, res, gl, hc, hs)
+    a = 2.0 * torch.sigmoid(gl.float() / hc)
     ref = (
-        (
-            residual.float().view(rows, hc_count, hidden_size)
-            + a.unsqueeze(-1) * block_output.float().unsqueeze(1)
-        )
-        .view(rows, hc_count * hidden_size)
+        (res.float().view(rows, hc, hs) + a.unsqueeze(-1) * bo.float().unsqueeze(1))
+        .view(rows, hc * hs)
         .to(torch.bfloat16)
     )
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)

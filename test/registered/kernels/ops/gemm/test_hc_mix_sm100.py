@@ -60,9 +60,12 @@ def _make_gr(dev, *, hc=4, hs=2560, lr=320, comb=True, pbn=True, mtp=False, role
     )
     gr = GatedResidual(cfg, use_mix=True, use_combine=comb, role=role).to(dev, BF16)
     with torch.no_grad():
-        gr.hc_norm.weight.normal_(0, 0.1)
-        gr.input_mix_weight_down.weight.normal_(0, 0.02)
-        gr.input_mix_weight_up.weight.normal_(0, 0.05)
+        for w, std in (
+            (gr.hc_norm.weight, 0.1),
+            (gr.input_mix_weight_down.weight, 0.02),
+            (gr.input_mix_weight_up.weight, 0.05),
+        ):
+            w.normal_(0, std)
         if gr.block_inject_weight is not None:
             gr.block_inject_weight.weight.normal_(0, 0.02)
     return gr
@@ -80,11 +83,13 @@ def _r(shape, std, dev):
 
 
 def _ptrs(gr):
-    p = gr._mix_up_weight_padded
-    return (
-        gr._sm100_w_down_packed.data_ptr(),
-        gr._sm100_w_up_interleaved.data_ptr(),
-        p.data_ptr() if p is not None else 0,
+    return tuple(
+        t.data_ptr() if t is not None else 0
+        for t in (
+            gr._sm100_w_down_packed,
+            gr._sm100_w_up_interleaved,
+            gr._mix_up_weight_padded,
+        )
     )
 
 
@@ -113,14 +118,13 @@ class TestHcMixSm100Gating(CustomTestCase):
         with _patch_sm100(_arch()):
             self.assertTrue(ok(x, wd, wu, 4, 2560, wi))
             xm = _r((64, 12800), 1, dev)
-            self.assertFalse(
-                ok(xm, _r((320, 12800), 1, dev), _r((12800, 320), 1, dev), 5, 2560)
-            )
-            self.assertFalse(
-                ok(x, _r((384, 10240), 1, dev), _r((10240, 384), 1, dev), 4, 2560)
-            )
-            self.assertFalse(ok(x, wd, wu[:5120], 4, 2560))
-            self.assertFalse(ok(x, wd, wu, 4, 2560, wi[:2]))
+            for args in (
+                (xm, _r((320, 12800), 1, dev), _r((12800, 320), 1, dev), 5, 2560),
+                (x, _r((384, 10240), 1, dev), _r((10240, 384), 1, dev), 4, 2560),
+                (x, wd, wu[:5120], 4, 2560),
+                (x, wd, wu, 4, 2560, wi[:2]),
+            ):
+                self.assertFalse(ok(*args))
         for bad in (_arch(False), _arch(True, minor=7)):
             with _patch_sm100(bad):
                 self.assertFalse(ok(x, wd, wu, 4, 2560))
@@ -136,16 +140,17 @@ class TestHcMixSm100Gating(CustomTestCase):
             patch.object(hc_mod, "get_exec", return_value=det),
         ):
             gr.prepare_fused_weights()
-        self.assertIsNone(gr._sm100_w_down_packed)
-        self.assertIsNone(gr._mix_up_weight_padded)
+        self.assertEqual(_ptrs(gr), (0, 0, 0))
         self.assertIsNone(_direct_weight_update_error(gr))
 
     def test_pack_weights_in_place_preserves_data_ptr(self):
         torch.manual_seed(0)
         hc, hs, lr, k = 4, 512, 64, 2048
-        wd = torch.randn((lr, k), dtype=BF16)
-        wi = torch.randn((hc, k), dtype=BF16)
-        wu = torch.randn((k, lr), dtype=BF16)
+        wd, wu, wi = (
+            torch.randn((lr, k), dtype=BF16),
+            torch.randn((k, lr), dtype=BF16),
+            torch.randn((hc, k), dtype=BF16),
+        )
         pd = hc_sm100.pack_hc_down_inject_weight(wd, wi)
         pu = hc_sm100.pack_hc_up_interleaved_weight(wu, hc)
         ptrs = (pd.data_ptr(), pu.data_ptr())
@@ -181,17 +186,18 @@ class TestHcMixSm100Cuda(CustomTestCase):
             if gr.config.hc_per_branch_norm
             else gr.hc_norm(x.unflatten(-1, (hc, hs))).flatten(-2)
         )
-        wi = (
-            gr.block_inject_weight.weight
-            if gr.block_inject_weight is not None
-            else None
+        wi = gr.block_inject_weight.weight if gr.block_inject_weight else None
+        rm, ri = _ref_mix(
+            xn,
+            gr.input_mix_weight_down.weight,
+            gr.input_mix_weight_up.weight,
+            wi,
+            hc,
+            hs,
         )
-        wd, wu = gr.input_mix_weight_down.weight, gr.input_mix_weight_up.weight
-        rm, ri = _ref_mix(xn, wd, wu, wi, hc, hs)
         if y is None:
             return rm, ri, None, None
-        nw = nm.weight if nm is not None else None
-        rr, rn = _ref_comb(y, x, ri, nw, hc=hc, hs=hs)
+        rr, rn = _ref_comb(y, x, ri, nm.weight if nm else None, hc=hc, hs=hs)
         return rm, ri, rr, rn
 
     def test_parity_across_decode_and_prefill_shapes(self):
@@ -212,8 +218,10 @@ class TestHcMixSm100Cuda(CustomTestCase):
             with self.subTest(m=m):
                 x = _r((m, k), 0.5, dev)
                 out, inj = hc_sm100.hc_mix_sm100(x, wd_p, wu_p, lowrank=lr)
-                self.assertEqual((out.shape, out.dtype), ((m, hs), BF16))
-                self.assertEqual((inj.shape, inj.dtype), ((m, hc), torch.float32))
+                self.assertEqual(
+                    (out.shape, out.dtype, inj.shape, inj.dtype),
+                    ((m, hs), BF16, (m, hc), torch.float32),
+                )
                 if m == 0:
                     continue
                 ro, ri = _ref_mix(x, wd, wu, wi, hc, hs)
@@ -285,12 +293,13 @@ class TestHcMixSm100Cuda(CustomTestCase):
             mixed, res = gr.mix(x)
             out_r, out_n = gr.combine_and_normalize(y, res, nm)
             rm, _, rr, rn = self._gr_ref(gr, x, y, nm)
-            self.assertLess(self._diff(mixed, rm), 0.03)
-            self.assertLess(self._diff(out_r, rr), 0.03)
-            self.assertLess(self._diff(out_n, rn), 0.04)
+        for a, b, tol in zip((mixed, out_r, out_n), (rm, rr, rn), (0.03, 0.03, 0.04)):
+            self.assertLess(self._diff(a, b), tol)
 
-        self.assertFalse(gr._sm100_w_down_packed.is_inference())
-        self.assertFalse(gr._sm100_w_up_interleaved.is_inference())
+        self.assertFalse(
+            gr._sm100_w_down_packed.is_inference()
+            or gr._sm100_w_up_interleaved.is_inference()
+        )
         p0 = _ptrs(gr)
         self.assertTrue(gr.prepare_sm100_hc_weights(force=True))
         self.assertEqual(_ptrs(gr), p0)
@@ -301,8 +310,7 @@ class TestHcMixSm100Cuda(CustomTestCase):
         with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
             self.assertFalse(gr_f.prepare_sm100_hc_weights())
             m_fb, _ = gr_f.mix(xc)
-            self.assertIsNone(gr_f._sm100_w_down_packed)
-            self.assertIsNone(gr_f._sm100_w_up_interleaved)
+            self.assertEqual(_ptrs(gr_f)[:2], (0, 0))
         self.assertLess(self._diff(m_fb, self._gr_ref(gr_f, xc)[0]), 0.03)
 
         from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
@@ -311,7 +319,11 @@ class TestHcMixSm100Cuda(CustomTestCase):
         tgt.hc = _make_gr(dev)
         Qwen4ExpForConditionalGeneration.post_load_weights(tgt)
         g2 = tgt.hc
+        # Daemon / initial post_load_weights must not allocate packed HC buffers.
+        self.assertEqual(_ptrs(g2), (0, 0, 0))
+        Qwen4ExpForConditionalGeneration.prepare_serving_weights(tgt)
         p2 = _ptrs(g2)
+        self.assertTrue(all(p2))
         m1, _ = g2.mix(xc)
         with torch.no_grad():
             g2.input_mix_weight_down.weight.mul_(-1.0)
@@ -340,6 +352,8 @@ class TestHcMixSm100Cuda(CustomTestCase):
         mtp = _DummyMTP()
         mtp.post_load_weights()
         gr, nm = mtp.hc, mtp.next_norm
+        self.assertEqual(_ptrs(gr), (0, 0, 0))
+        mtp.prepare_serving_weights()
         ptrs = _ptrs(gr)
         self.assertTrue(all(ptrs))
         self.assertFalse(gr._mix_up_weight_padded.is_inference())
@@ -351,8 +365,6 @@ class TestHcMixSm100Cuda(CustomTestCase):
         with torch.no_grad():
             gr.combine_and_normalize(y256, gr.mix(x256)[1], nm)
             gr.mix(x8)
-        torch.cuda.synchronize()
-
         g_sm100, g_sk = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_sm100), torch.no_grad():
             cg_m, cg_res = gr.mix(x256)
@@ -361,7 +373,6 @@ class TestHcMixSm100Cuda(CustomTestCase):
         with torch.cuda.graph(g_sk), torch.no_grad():
             cg_m8, _ = gr.mix(x8)
         torch.cuda.synchronize()
-
         for seed in (101, 202):
             torch.manual_seed(seed)
             x256.normal_(0, 0.5)
@@ -372,7 +383,6 @@ class TestHcMixSm100Cuda(CustomTestCase):
             er, en = gr.combine_and_normalize(y256, eres, nm)
             for a, b in ((cg_m, em), (cg_i, eres[2]), (cg_r, er), (cg_n, en)):
                 self.assertTrue(torch.equal(a, b))
-
         g_sk.replay()
         torch.cuda.synchronize()
         cur = (cg_m, cg_i, cg_r, cg_n, cg_m8)
@@ -389,6 +399,28 @@ class TestHcMixSm100Cuda(CustomTestCase):
                     mp[name].data.copy_(t)
             return {name for name, _ in weights}
 
+        def _verify_reloaded(prev_m, prev_8, prev_all=None):
+            self.assertEqual(_ptrs(gr), ptrs)
+            g_sm100.replay()
+            g_sk.replay()
+            torch.cuda.synchronize()
+            with torch.no_grad():
+                rm, ri, rr, rn = self._gr_ref(gr, x256, y256, nm)
+                rm8 = self._gr_ref(gr, x8)[0]
+                if prev_all is not None:
+                    em, eres = gr.mix(x256)
+                    er, en = gr.combine_and_normalize(y256, eres, nm)
+                    for a, b in zip(cur, (em, eres[2], er, en, gr.mix(x8)[0])):
+                        self.assertTrue(torch.equal(a, b))
+                    for a, b, thr in zip(cur, prev_all, (0.01, 0.05, 0.01, 0.01, 0.01)):
+                        self.assertGreater(self._diff(a, b), thr)
+            for a, b, tol in zip(
+                cur, (rm, ri, rr, rn, rm8), (0.03, 0.08, 0.03, 0.04, 0.03)
+            ):
+                self.assertLess(self._diff(a, b), tol)
+            self.assertGreater(self._diff(cg_m, prev_m), 0.01)
+            self.assertGreater(self._diff(cg_m8, prev_8), 0.01)
+
         # 1) Draft reload via Qwen4ExpForCausalLMMTP.load_weights() in inference_mode.
         torch.manual_seed(142)
         nd = _r(gr.input_mix_weight_down.weight.shape, 0.02, dev)
@@ -400,43 +432,20 @@ class TestHcMixSm100Cuda(CustomTestCase):
         ):
             loaded = mtp.load_weights([("down", nd), ("up", nu), ("inject", ni)])
         self.assertEqual(loaded, {"down", "up", "inject"})
-        self.assertEqual(_ptrs(gr), ptrs)
-        g_sm100.replay()
-        g_sk.replay()
-        torch.cuda.synchronize()
-        with torch.no_grad():
-            em, eres = gr.mix(x256)
-            er, en = gr.combine_and_normalize(y256, eres, nm)
-            em8, _ = gr.mix(x8)
-            rm, ri, rr, rn = self._gr_ref(gr, x256, y256, nm)
-            rm8 = self._gr_ref(gr, x8)[0]
-        for a, b in zip(cur, (em, eres[2], er, en, em8)):
-            self.assertTrue(torch.equal(a, b))
-        for a, b, tol in zip(
-            cur, (rm, ri, rr, rn, rm8), (0.03, 0.08, 0.03, 0.04, 0.03)
-        ):
-            self.assertLess(self._diff(a, b), tol)
-        for a, b, thr in zip(cur, before, (0.01, 0.05, 0.01, 0.01, 0.01)):
-            self.assertGreater(self._diff(a, b), thr)
+        _verify_reloaded(before[0], before[4], before)
 
         # 2) Post-load-only refresh path (peer/RDMA copy + post_load_weights).
         mid_m, mid_8 = cg_m.clone(), cg_m8.clone()
         torch.manual_seed(243)
         with torch.inference_mode():
-            gr.input_mix_weight_down.weight.data.copy_(_r(nd.shape, 0.02, dev))
-            gr.input_mix_weight_up.weight.data.copy_(_r(nu.shape, 0.05, dev))
-            gr.block_inject_weight.weight.data.copy_(_r(ni.shape, 0.02, dev))
+            for w, sh, std in (
+                (gr.input_mix_weight_down.weight, nd.shape, 0.02),
+                (gr.input_mix_weight_up.weight, nu.shape, 0.05),
+                (gr.block_inject_weight.weight, ni.shape, 0.02),
+            ):
+                w.data.copy_(_r(sh, std, dev))
             mtp.post_load_weights()
-        self.assertEqual(_ptrs(gr), ptrs)
-        g_sm100.replay()
-        g_sk.replay()
-        torch.cuda.synchronize()
-        rm3, ri3, _, _ = self._gr_ref(gr, x256, y256, nm)
-        self.assertLess(self._diff(cg_m, rm3), 0.03)
-        self.assertLess(self._diff(cg_i, ri3), 0.08)
-        self.assertLess(self._diff(cg_m8, self._gr_ref(gr, x8)[0]), 0.03)
-        self.assertGreater(self._diff(cg_m, mid_m), 0.01)
-        self.assertGreater(self._diff(cg_m8, mid_8), 0.01)
+        _verify_reloaded(mid_m, mid_8)
 
 
 if __name__ == "__main__":

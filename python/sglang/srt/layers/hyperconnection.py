@@ -384,8 +384,8 @@ class GatedResidual(nn.Module):
         self._direct_weight_update_error = _DIRECT_WEIGHT_UPDATE_ERR
         return self._mix_up_weight_padded
 
-    def prepare_fused_weights(self) -> None:
-        """Eagerly allocate or refresh packed HC weights in place after weight load."""
+    def prepare_fused_weights(self, *, refresh_only: bool = False) -> None:
+        """Allocate or refresh packed HC weights in place after weight load."""
         if _is_deterministic_inference() or (
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         ):
@@ -395,9 +395,14 @@ class GatedResidual(nn.Module):
             and hasattr(self, "input_mix_weight_up")
             and self.input_mix_weight_up.weight.is_cuda
             and self.input_mix_weight_up.weight.dtype in (torch.bfloat16, torch.float16)
+            and (not refresh_only or self._mix_up_weight_padded is not None)
         ):
             self._get_mix_up_weight_padded(force_refresh=True)
-        self.prepare_sm100_hc_weights(force=True)
+        if not refresh_only or (
+            self._sm100_w_down_packed is not None
+            or self._sm100_w_up_interleaved is not None
+        ):
+            self.prepare_sm100_hc_weights(force=True)
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
@@ -784,3 +789,10 @@ class GatedResidual(nn.Module):
             self.hidden_size,
         ).to(self.params_dtype)
         return updated_residuals
+
+
+def prepare_hc_weights(model: nn.Module, *, refresh_only: bool = False) -> None:
+    """Prepare or refresh packed HyperConnection weights across ``model``."""
+    for module in model.modules():
+        if isinstance(module, GatedResidual):
+            module.prepare_fused_weights(refresh_only=refresh_only)
