@@ -170,6 +170,7 @@ def _build_pool(
         # The INT8 indexer recipe checks the memory config for HiCache.
         get_context().override_server_args(enable_hierarchical_cache=False),
         patch.object(memory_pool_npu, "get_parallel", return_value=parallel),
+        patch.object(memory_pool_npu, "is_npu_arch35", return_value=arch35),
     ):
         return NPUMLATokenToKVPool(
             16,
@@ -207,21 +208,21 @@ class TestNpuMlaPoolLayout(CustomTestCase):
         self.assertEqual(pool.v_buffer.shape[-1], 0)
         self.assertLayerIdsAlign(pool, [0, 1] * 3)
 
-    def test_int8_pool_transfers_packed_k_and_bf16_index_k(self):
-        """INT8 main KV is the packed record; the indexer stays BF16 with no
-        scale buffer, so PD moves K (656 B rows) and index K (256 B rows)."""
+    def test_int8_pool_transfers_packed_k_and_int8_index_k(self):
+        """INT8 main KV defaults to INT8 index K and FP16 index scales."""
         pool = _build_pool(INT8, arch35=False)
         self.assertEqual(pool.k_buffer.dtype, INT8)
         self.assertEqual(pool.v_buffer.shape[-1], 0)
-        self.assertEqual(pool.index_k_buffer.dtype, torch.bfloat16)
-        self.assertIsNone(pool.index_k_scale_buffer)
-        self.assertLayerIdsAlign(pool, [0, 1] * 2)
+        self.assertEqual(pool.index_k_buffer.dtype, INT8)
+        self.assertEqual(pool.index_k_scale_buffer.dtype, torch.float16)
+        self.assertLayerIdsAlign(pool, [0, 1] * 3)
         _, _, item_lens = pool.get_contiguous_buf_infos()
         page_size = pool.page_size
         self.assertEqual(
             item_lens,
             [PACKED_KV_CACHE_DIM * page_size] * 2
-            + [INDEX_HEAD_DIM * 2 * page_size] * 2,
+            + [INDEX_HEAD_DIM * page_size] * 2
+            + [2 * page_size] * 2,
         )
 
     def test_int8_main_kv_composes_with_the_int8_indexer(self):
@@ -304,7 +305,7 @@ class TestNpuMlaPoolLayout(CustomTestCase):
             # (kv dtype, arch35, indexer recipe, read dtype, stored dtype)
             (bf16, False, None, bf16, bf16),
             (bf16, False, QUANT_MODE_TOKEN_INT8, INT8, INT8),
-            (INT8, False, None, bf16, bf16),
+            (INT8, False, None, INT8, INT8),
             (INT8, False, QUANT_MODE_TOKEN_INT8, INT8, INT8),
             (FP8, True, None, FP8, FP8),
             (e5m2, False, None, e5m2, torch.uint8),
@@ -316,16 +317,24 @@ class TestNpuMlaPoolLayout(CustomTestCase):
                 self.assertEqual(pool.index_k_buffer.dtype, stored_dtype)
                 self.assertEqual(pool.get_index_k_buffer(0).dtype, read_dtype)
                 torch_npu = MagicMock(name="torch_npu")
-                with patch.object(memory_pool_npu, "torch_npu", torch_npu, create=True):
+                with patch.object(
+                    memory_pool_npu,
+                    "scatter_nd_update_",
+                    torch_npu.npu_scatter_nd_update_,
+                    create=True,
+                ):
                     pool.set_index_k_buffer(
                         0,
                         torch.tensor([1, 2]),
                         torch.zeros(
-                            2, INDEX_HEAD_DIM, dtype=bf16 if recipe is None else INT8
+                            2,
+                            INDEX_HEAD_DIM,
+                            dtype=INT8 if read_dtype == INT8 else bf16,
                         ),
                     )
-                written = torch_npu.npu_scatter_nd_update_.call_args.args[2]
-                self.assertEqual(written.dtype, stored_dtype)
+                write = torch_npu.npu_scatter_nd_update_.call_args
+                self.assertEqual(write.kwargs["impl"], "auto" if arch35 else "ascendc")
+                self.assertEqual(write.args[2].dtype, stored_dtype)
 
     def test_dsa_pool_rejects_fp8_on_a2(self):
         """A pool built without the configurator's check still refuses the
@@ -373,10 +382,10 @@ class TestHostPoolMirrorsTheDevicePool(CustomTestCase):
         self.addCleanup(host.destroy)
         return host
 
-    def test_int8_main_kv_mirrors_with_and_without_the_int8_indexer(self):
+    def test_quantized_main_kv_mirrors_the_indexer(self):
         # (main dtype, arch35, indexer recipe, index K dtype, scale dtype)
         cases = (
-            (INT8, False, None, torch.bfloat16, None),
+            (INT8, False, None, INT8, torch.float16),
             (INT8, False, QUANT_MODE_TOKEN_INT8, INT8, torch.float16),
             (FP8, True, None, FP8, torch.float32),
         )
@@ -528,8 +537,7 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         self.assertEqual(kwargs["kv_cache_dim"], PACKED_KV_CACHE_DIM)
 
     def test_int8_record_rejects_the_dsa_cache_layer_split(self):
-        """The CP layer-split pool allocates its indexer cache in the main KV
-        store dtype, so it cannot hold the INT8 record's BF16 indexer."""
+        """The CP layer-split pool does not support INT8 indexer scales."""
         self._use_npu(arch35=False)
         with (
             patch(
@@ -711,13 +719,12 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
     def test_sizer_matches_the_pool(self):
         """The sizer and the pool are written separately; a pool that outgrows
         its budget overruns device memory."""
-        # FP8 on arch35: FP8 index K plus one FP32 scale; BF16: no scale; an
-        # INT8 main KV keeps the BF16 indexer, not a one-byte one, unless the
-        # INT8 indexer recipe asks for INT8 index K plus one FP16 scale.
+        # FP8 on arch35: FP8 index K plus one FP32 scale; BF16: no scale;
+        # INT8 main KV defaults to INT8 index K plus one FP16 scale.
         for dtype, arch35, indexer_kv_cache_dtype, per_token in (
             (FP8, True, None, 132),
             (torch.bfloat16, False, None, 256),
-            (INT8, False, None, 256),
+            (INT8, False, None, 130),
             (torch.bfloat16, False, "int8", 130),
             (INT8, False, "int8", 130),
         ):
@@ -781,6 +788,23 @@ class _MockedNpuOpsTestCase(CustomTestCase):
             p = patch.object(module, "torch_npu", self.torch_npu, create=True)
             p.start()
             self.addCleanup(p.stop)
+        self.enterContext(
+            patch.multiple(
+                memory_pool_npu,
+                scatter_nd_update_=self.torch_npu.npu_scatter_nd_update_,
+                dynamic_quant=self.torch_npu.npu_dynamic_quant,
+                create=True,
+            )
+        )
+        self.enterContext(
+            patch.multiple(
+                dsa_npu_indexer,
+                dynamic_quant=self.torch_npu.npu_dynamic_quant,
+                rotary_mul=self.torch_npu.npu_rotary_mul,
+                lightning_indexer=self.torch_npu.npu_lightning_indexer,
+                create=True,
+            )
+        )
         self.pool = _build_pool(INT8, arch35=False)
         self.out_cache_loc = torch.tensor([5, 6])
 
@@ -914,8 +938,12 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         with (
             patch.multiple(
                 "sglang.srt.hardware_backend.npu.attention.ascend_backend.torch_npu",
-                npu_kv_quant_sparse_flash_attention=quant_attn,
                 npu_sparse_flash_attention=bf16_attn,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.ascend_backend.kv_quant_sparse_flash_attention_torch_npu",
+                quant_attn,
+                create=True,
             ),
             # Decode never takes a token-shard plan.
             patch(
@@ -1007,11 +1035,9 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
             )
 
     def test_indexer_writes_and_reads_bf16_without_quantization(self):
-        """The indexer quantizes whenever the pool has a scale buffer; an INT8
-        main KV alone must leave it BF16 and off the quantized lightning
-        indexer."""
+        """A BF16 main KV without an indexer recipe uses the BF16 indexer."""
         bf16 = torch.bfloat16
-        self._run_indexer(self.pool)
+        self._run_indexer(_build_pool(bf16, arch35=False))
         self.torch_npu.npu_quant_lightning_indexer.assert_not_called()
         self.torch_npu.npu_dynamic_quant.assert_not_called()
         written = self.torch_npu.npu_scatter_nd_update_.call_args.args[2]
@@ -1019,28 +1045,30 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
         key = self.torch_npu.npu_lightning_indexer.call_args.kwargs["key"]
         self.assertEqual(key.dtype, bf16)
 
-    def test_int8_indexer_recipe_quantizes_on_an_int8_main_kv(self):
-        """With the INT8 indexer recipe on top, the indexer writes INT8 keys
-        and FP16 scales and selects through the quantized lightning indexer."""
-        pool = _build_pool(INT8, arch35=False, indexer_quant_mode=QUANT_MODE_TOKEN_INT8)
-        npu_ops = MagicMock(name="torch.ops.npu")
-        with patch.object(torch.ops, "npu", npu_ops, create=True):
-            self._run_indexer(pool)
-        self.torch_npu.npu_lightning_indexer.assert_not_called()
-        self.assertEqual(
-            self.torch_npu.npu_dynamic_quant.call_args.kwargs["dst_type"], INT8
-        )
-        written = [
-            call.args[2]
-            for call in self.torch_npu.npu_scatter_nd_update_.call_args_list
-        ]
-        self.assertEqual(
-            sorted(str(w.dtype) for w in written),
-            sorted([str(INT8), str(torch.float16)]),
-        )
-        read = npu_ops.npu_quant_lightning_indexer.call_args.kwargs
-        self.assertEqual(read["key"].dtype, INT8)
-        self.assertEqual(read["key_dequant_scale"].dtype, torch.float16)
+    def test_int8_indexer_quantizes_on_an_int8_main_kv(self):
+        """Default and explicit INT8 indexers write keys and scales."""
+        for recipe in (None, QUANT_MODE_TOKEN_INT8):
+            with self.subTest(recipe=recipe):
+                self.torch_npu.reset_mock()
+                pool = _build_pool(INT8, arch35=False, indexer_quant_mode=recipe)
+                npu_ops = MagicMock(name="torch.ops.npu")
+                with patch.object(torch.ops, "npu", npu_ops, create=True):
+                    self._run_indexer(pool)
+                self.torch_npu.npu_lightning_indexer.assert_not_called()
+                self.assertEqual(
+                    self.torch_npu.npu_dynamic_quant.call_args.kwargs["dst_type"], INT8
+                )
+                written = [
+                    call.args[2]
+                    for call in self.torch_npu.npu_scatter_nd_update_.call_args_list
+                ]
+                self.assertEqual(
+                    sorted(str(w.dtype) for w in written),
+                    sorted([str(INT8), str(torch.float16)]),
+                )
+                read = npu_ops.npu_quant_lightning_indexer.call_args.kwargs
+                self.assertEqual(read["key"].dtype, INT8)
+                self.assertEqual(read["key_dequant_scale"].dtype, torch.float16)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
     build_ring_commit_inject_layout,
 )
+from sglang.srt.configs.model_execution import in_draft_model_scope
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
@@ -173,6 +174,7 @@ class TargetHiddenKvInjector:
             iteration_ids=iteration_ids,
         )
 
+    @in_draft_model_scope
     def _inject(
         self,
         *,
@@ -252,6 +254,7 @@ class TargetHiddenKvInjector:
                 swa_loc=swa_loc,
             )
 
+    @in_draft_model_scope
     def inject_projected_context(
         self,
         *,
@@ -330,6 +333,7 @@ class TargetHiddenKvInjector:
                 commit_lens=commit_lens,
             )
 
+    @in_draft_model_scope
     def _inject_mla(
         self,
         *,
@@ -453,6 +457,7 @@ class TargetHiddenKvInjector:
             loc = torch.where(committed, loc, torch.full_like(loc, -1))
         return loc.to(torch.int32)
 
+    @in_draft_model_scope
     def inject_ragged(
         self,
         *,

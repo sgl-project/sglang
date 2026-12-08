@@ -60,7 +60,7 @@ test("server builder has a footer link to the CLI reference", () => {
 });
 
 test("migrated recipes retain unverified status, valid scopes and editable ports", () => {
-  assert.equal(migrated.length, 22);
+  assert.equal(migrated.length, 23);
   const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
   const builtInIds = new Set([...shared.matchAll(/\bid: "([^"]+)"/g)].map((match) => match[1]));
   for (const config of migrated) {
@@ -592,7 +592,7 @@ test("structured prompts and realtime protocols remain model-specific", () => {
 });
 
 test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating, and quoted paths", async () => {
-  const page = readFileSync(join(docs, "cookbook/vla/GensPI/Motubrain-2.0.mdx"), "utf8")
+  const page = readFileSync(join(docs, "cookbook/diffusion/GensPI/Motubrain-2.0.mdx"), "utf8")
   assert.match(page, /<DiffusionModelTags\s+tags=\{\[/)
   assert.ok(page.indexOf("## 1. Quick start") < page.indexOf("<Deployment config={config} />"))
   assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))

@@ -128,6 +128,9 @@ class SpecTpSync:
         self._tp_group = tp_group
         # Parsed even on a single rank so a typo fails on every deployment.
         sites = parse_spec_tp_sync(envs.SGLANG_SPEC_TP_SYNC.get())
+        # Memory probes can coordinate a larger MoE group even when attention
+        # TP contains one rank. Keep their policy independently of broadcasts.
+        self._memory_sites = sites & _INIT
         self._sites = sites if tp_group.world_size > 1 else frozenset()
         if (
             envs.SGLANG_SPEC_TP_SYNC.is_set()
@@ -149,7 +152,7 @@ class SpecTpSync:
 
     def available_memory_gb(self, site: SpecTpSyncSite, device, gpu_id, *, group):
         """Free GPU memory, reduced to the group minimum when ``site`` is on."""
-        distributed = self.enabled(site) and group.world_size > 1
+        distributed = site in self._memory_sites and group.world_size > 1
         return get_available_gpu_memory(
             device,
             gpu_id,

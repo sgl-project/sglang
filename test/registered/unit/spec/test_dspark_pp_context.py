@@ -307,7 +307,10 @@ class TestDSparkPPContext(CustomTestCase):
             "sglang.srt.speculative.dspark_components.dspark_verify."
             "DFlashVerifyInput.prepare_for_verify",
             return_value=(
-                SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY),
+                SimpleNamespace(
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    mark_forward_metadata_ready=Mock(),
+                ),
                 False,
             ),
         ):
@@ -497,6 +500,9 @@ class TestDSparkPPContext(CustomTestCase):
             schedule_stream=Mock(),
             run_batch=Mock(return_value=result),
             _pp_wait_forward_dependencies=Mock(),
+            _pp_check_batch_layout=Mock(return_value=None),
+            _pp_mark_linker_verdict_batch=Mock(return_value=None),
+            _pp_attach_proxy_metadata=Mock(),
             pp_dspark_draft=draft_coordinator,
             _pp_prepare_tensor_dict=Mock(return_value={}),
             device_module=SimpleNamespace(
@@ -507,6 +513,7 @@ class TestDSparkPPContext(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[],
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            pp_linker_load=False,
         )
 
         with patch(
