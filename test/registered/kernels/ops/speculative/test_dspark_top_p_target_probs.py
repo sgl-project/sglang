@@ -20,6 +20,7 @@ from sglang.kernels.ops.speculative.dspark.top_p_probs import (
     top_p_probs_softmax,
 )
 from sglang.srt.layers import sampling_renorm
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import dflash_utils
 from sglang.test.test_utils import CustomTestCase
 
@@ -59,8 +60,7 @@ def _target_probs(logits, top_p, temperature, *, fused=False, one_call=False):
         temperatures=torch.full((1, 1), temperature, device=DEVICE),
         top_ps=torch.full((1,), top_p, device=DEVICE),
         top_ks=None,
-        need_top_k_sampling=False,
-        need_top_p_sampling=True,
+        facts=SamplingFacts(need_top_p=True),
     )
     return dflash_utils.build_speculative_verify_target_probs(
         next_token_logits=logits,
@@ -203,8 +203,7 @@ class TestTopPOneCall(TestTopPFusedSoftmax):
                     sampling_info=SimpleNamespace(
                         temperatures=torch.full((1, 1), 0.8, device=f"cuda:{index}"),
                         top_ps=torch.full((1,), 0.95, device=f"cuda:{index}"),
-                        need_top_k_sampling=False,
-                        need_top_p_sampling=True,
+                        facts=SamplingFacts(need_top_p=True),
                     ),
                     draft_token_num=ROWS,
                     bs=1,
@@ -247,8 +246,7 @@ class TestTopPOneCall(TestTopPFusedSoftmax):
         info = SimpleNamespace(
             temperatures=temperatures,
             top_ps=top_ps,
-            need_top_k_sampling=False,
-            need_top_p_sampling=True,
+            facts=SamplingFacts(need_top_p=True),
         )
         got = dflash_utils.build_speculative_verify_target_probs(
             next_token_logits=logits,

@@ -1260,10 +1260,13 @@ def build_speculative_verify_target_probs(
     renorm from ``top_p_probs``, one kernel call for the whole chain."""
     from sglang.srt.utils import is_cuda
 
+    facts = sampling_info.facts
+    # The one-call chain applies top-p only, so top-k and min-p rows step aside.
     if (
         one_call_top_p
-        and bool(getattr(sampling_info, "need_top_p_sampling", False))
-        and not bool(getattr(sampling_info, "need_top_k_sampling", True))
+        and facts.need_top_p
+        and not facts.need_top_k
+        and not facts.need_min_p
     ):
         from sglang.kernels.ops.speculative.dspark.top_p_probs import (
             can_top_p_probs,
