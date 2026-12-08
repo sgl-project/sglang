@@ -311,6 +311,58 @@ class TestFillFromAndExtract(unittest.TestCase):
         self.assertEqual(fb.batch_size, 2)
         self.assertIsNot(fb_view, fb)
 
+    def test_fill_from_skips_aliasing_view(self):
+        class _CopyRecorder(torch.overrides.TorchFunctionMode):
+            def __init__(self):
+                self.copies = []
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.copy_:
+                    self.copies.append((args[0], args[1]))
+                return func(*args, **(kwargs or {}))
+
+        r = self._build_registry()
+        ids_buf = r.get_slot("input_ids").buffer
+        ids_buf[:4].copy_(torch.tensor([10, 20, 30, 40], dtype=torch.int64))
+        req_buf = r.get_slot("req_pool_indices").buffer
+        req_buf.fill_(99)
+        distinct_req = torch.tensor([7, 8], dtype=torch.int64)
+
+        with _CopyRecorder() as rec:
+            r.fill_from(
+                _MiniForwardBatch(
+                    batch_size=2,
+                    input_ids=ids_buf[:4],
+                    req_pool_indices=distinct_req,
+                ),
+                raw_bs=2,
+                padded_bs=4,
+                raw_num_tokens=4,
+                padded_num_tokens=8,
+            )
+        self.assertEqual(len(rec.copies), 1)
+        self.assertIs(rec.copies[0][1], distinct_req)
+        self.assertTrue(
+            torch.equal(ids_buf[:4], torch.tensor([10, 20, 30, 40], dtype=torch.int64))
+        )
+        self.assertTrue(
+            torch.equal(req_buf[:4], torch.tensor([7, 8, 0, 0], dtype=torch.int64))
+        )
+
+        with _CopyRecorder() as rec_all_aliased:
+            r.fill_from(
+                _MiniForwardBatch(
+                    batch_size=2,
+                    input_ids=ids_buf[:4],
+                    req_pool_indices=req_buf[:2],
+                ),
+                raw_bs=2,
+                padded_bs=4,
+                raw_num_tokens=4,
+                padded_num_tokens=8,
+            )
+        self.assertEqual(rec_all_aliased.copies, [])
+
 
 class TestMissingAndOptionalSlots(unittest.TestCase):
     def test_extract_carries_none_for_absent_plain_slot(self):

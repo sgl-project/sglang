@@ -683,23 +683,10 @@ class DraftBlockProposer:
         prefix_lens = batch.seq_lens
         positions_2d = verify_window.positions_2d
 
-        direct_bufs = verify_window.direct_draft_bufs
-        if direct_bufs is not None:
-            draft_block_ids = direct_bufs.input_ids_2d
-            draft_positions = direct_bufs.positions
-            draft_cache_loc = direct_bufs.out_cache_loc
-            draft_seq_lens = direct_bufs.seq_lens
-            draft_req_pool_indices = direct_bufs.req_pool_indices
-        else:
-            draft_block_ids = self.draft_block_ids_view(
-                bs=bs, device=prefix_lens.device
-            )
-            if not anchor_prepared:
-                draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
-            draft_positions = positions_2d[:, :query_token_num].reshape(-1)
-            draft_cache_loc = None
-            draft_seq_lens = prefix_lens
-            draft_req_pool_indices = batch.req_pool_indices
+        draft_block_ids = self.draft_block_ids_view(bs=bs, device=prefix_lens.device)
+        if not anchor_prepared:
+            draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
+        draft_positions = positions_2d[:, :query_token_num].reshape(-1)
 
         draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(
             self.draft_model, "forward_embed"
@@ -723,9 +710,9 @@ class DraftBlockProposer:
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
             input_ids=draft_block_ids.flatten(),
-            req_pool_indices=draft_req_pool_indices,
-            seq_lens=draft_seq_lens,
-            out_cache_loc=draft_cache_loc,
+            req_pool_indices=batch.req_pool_indices,
+            seq_lens=prefix_lens,
+            out_cache_loc=None,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=draft_seq_lens_cpu,
             # Hand-built batch bypasses init_new: carry the scheduler's host
@@ -739,19 +726,11 @@ class DraftBlockProposer:
             global_num_token_non_padded=self._num_token_non_padded,
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
-        if direct_bufs is not None:
-            verify_window.iteration_ids.bind_slots(
-                draft_forward_batch,
-                self.draft_model_runner.runner_ids,
-                cols=slice(0, query_token_num),
-                slots=direct_bufs.out_cache_loc,
-            )
-        else:
-            verify_window.iteration_ids.bind(
-                draft_forward_batch,
-                self.draft_model_runner.runner_ids,
-                cols=slice(0, query_token_num),
-            )
+        verify_window.iteration_ids.bind(
+            draft_forward_batch,
+            self.draft_model_runner.runner_ids,
+            cols=slice(0, query_token_num),
+        )
         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
         graph_runner = self.draft_model_runner.decode_cuda_graph_runner
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(

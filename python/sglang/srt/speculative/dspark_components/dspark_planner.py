@@ -57,15 +57,6 @@ logger = logging.getLogger(__name__)
 _VERIFY_LEN_BUDGET = Invariant("dspark.verify_len_budget", Bucket.GUARD, IsTrue())
 
 
-class DirectDraftInputs(msgspec.Struct, frozen=True):
-    input_ids_2d: torch.Tensor
-    positions: torch.Tensor
-    out_cache_loc: torch.Tensor
-    seq_lens: torch.Tensor
-    req_pool_indices: torch.Tensor
-    mask_token_id: int
-
-
 class VerifyWindow(msgspec.Struct, frozen=True):
     positions_2d: torch.Tensor
     verify_cache_loc: torch.Tensor
@@ -73,8 +64,6 @@ class VerifyWindow(msgspec.Struct, frozen=True):
     # The iteration's plan of `verify_cache_loc`: the draft block, the verify
     # and the target-hidden KV writes all take their ids from it.
     iteration_ids: IterationIds
-    # Optional draft inputs written directly into draft_runner's static graph buffers.
-    direct_draft_bufs: Optional[DirectDraftInputs] = None
 
 
 class VerifyTierResolution(msgspec.Struct, frozen=True):
@@ -897,7 +886,6 @@ def alloc_verify_window(
     seq_lens_cpu: Optional[torch.Tensor],
     bonus: Optional[torch.Tensor] = None,
     anchor_ids: Optional[torch.Tensor] = None,
-    direct_draft: Optional[DirectDraftInputs] = None,
 ) -> VerifyWindow:
     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
     plan's read table. ``anchor_ids``, when given, gets ``bonus`` in column 0
@@ -909,18 +897,6 @@ def alloc_verify_window(
         positions_2d = torch.empty(
             (bs, verify_w), dtype=torch.int64, device=prefix_lens.device
         )
-    direct_kw = (
-        {
-            "draft_q_len": direct_draft.input_ids_2d.shape[1],
-            "draft_positions_out": direct_draft.positions,
-            "draft_cache_loc_out": direct_draft.out_cache_loc,
-            "draft_seq_lens_out": direct_draft.seq_lens,
-            "draft_req_pool_out": direct_draft.req_pool_indices,
-            "draft_mask_token_id": direct_draft.mask_token_id,
-        }
-        if direct_draft is not None
-        else {}
-    )
     plan = model_runner.runner_ids.plan_uniform_extend(
         req_pool_indices=batch.req_pool_indices,
         seq_lens=prefix_lens,
@@ -929,7 +905,6 @@ def alloc_verify_window(
         positions_out=positions_2d,
         anchor_src=bonus,
         anchor_out=anchor_ids,
-        **direct_kw,
     )
     if positions_2d is None:
         positions_2d = prefix_lens.unsqueeze(1) + block_pos_offsets
@@ -939,7 +914,6 @@ def alloc_verify_window(
         verify_cache_loc=verify_cache_loc,
         verify_cache_loc_2d=verify_cache_loc.view(bs, verify_w),
         iteration_ids=plan,
-        direct_draft_bufs=direct_draft,
     )
 
 

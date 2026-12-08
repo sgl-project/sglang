@@ -561,12 +561,6 @@ def assign_extend_cache_locs_uniform(
     anchor_src=None,
     anchor_out=None,
     anchor_stride=0,
-    draft_q_len: tl.constexpr = 0,
-    draft_positions_out=None,
-    draft_cache_loc_out=None,
-    draft_seq_lens_out=None,
-    draft_req_pool_out=None,
-    draft_mask_token_id: tl.constexpr = -1,
 ):
     """Uniform-length variant of assign_extend_cache_locs: every row extends
     exactly draft_token_num tokens, so the end offset is start +
@@ -574,15 +568,10 @@ def assign_extend_cache_locs_uniform(
     offset is pid * draft_token_num (no cross-row prefix-sum loads)."""
     BLOCK_SIZE: tl.constexpr = 64
     pid = tl.program_id(axis=0)
-    req_idx = tl.load(req_pool_indices + pid)
     kv_start = tl.load(start_offset + pid)
-    token_pool = req_to_token + req_idx * pool_len
+    token_pool = req_to_token + tl.load(req_pool_indices + pid) * pool_len
     out_cache_ptr = out_cache_loc + pid * draft_token_num
-    if draft_seq_lens_out is not None:
-        tl.store(draft_seq_lens_out + pid, kv_start)
-    if draft_req_pool_out is not None:
-        tl.store(draft_req_pool_out + pid, req_idx)
-    if anchor_out is not None and (draft_q_len <= 0 or draft_mask_token_id < 0):
+    if anchor_out is not None:
         tl.store(anchor_out + pid * anchor_stride, tl.load(anchor_src + pid))
 
     offs = tl.arange(0, BLOCK_SIZE)
@@ -598,18 +587,6 @@ def assign_extend_cache_locs_uniform(
                 kv_start.to(tl.int64) + o,
                 mask=mask,
             )
-        if draft_q_len > 0:
-            d_mask = o < draft_q_len
-            if draft_positions_out is not None:
-                tl.store(
-                    draft_positions_out + pid * draft_q_len + o,
-                    kv_start.to(tl.int64) + o,
-                    mask=d_mask,
-                )
-            if anchor_out is not None and draft_mask_token_id >= 0:
-                anc = tl.load(anchor_src + pid).to(tl.int64)
-                tok = tl.where(o == 0, anc, draft_mask_token_id)
-                tl.store(anchor_out + pid * anchor_stride + o, tok, mask=d_mask)
         if full_v2p is not None:
             page = data // PAGE_SIZE
             valid = mask & (data >= 0) & (page < num_v_pages)
@@ -618,12 +595,6 @@ def assign_extend_cache_locs_uniform(
             )
             full_loc = tl.maximum(physical * PAGE_SIZE + data % PAGE_SIZE, 0)
             tl.store(full_out + pid * draft_token_num + o, full_loc, mask=mask)
-            if draft_q_len > 0 and draft_cache_loc_out is not None:
-                tl.store(
-                    draft_cache_loc_out + pid * draft_q_len + o,
-                    full_loc,
-                    mask=o < draft_q_len,
-                )
             if swa_v2p is not None:
                 swa_valid = mask & (data >= 0) & (page < num_swa_pages)
                 physical = tl.load(
@@ -631,12 +602,6 @@ def assign_extend_cache_locs_uniform(
                 )
                 swa_loc = tl.maximum(physical * PAGE_SIZE + data % PAGE_SIZE, 0)
                 tl.store(swa_out + pid * draft_token_num + o, swa_loc, mask=mask)
-        elif draft_q_len > 0 and draft_cache_loc_out is not None:
-            tl.store(
-                draft_cache_loc_out + pid * draft_q_len + o,
-                data,
-                mask=o < draft_q_len,
-            )
 
 
 def assign_extend_cache_locs_uniform_func(
@@ -655,12 +620,6 @@ def assign_extend_cache_locs_uniform_func(
     positions_out: Optional[torch.Tensor] = None,
     anchor_src: Optional[torch.Tensor] = None,
     anchor_out: Optional[torch.Tensor] = None,
-    draft_q_len: int = 0,
-    draft_positions_out: Optional[torch.Tensor] = None,
-    draft_cache_loc_out: Optional[torch.Tensor] = None,
-    draft_seq_lens_out: Optional[torch.Tensor] = None,
-    draft_req_pool_out: Optional[torch.Tensor] = None,
-    draft_mask_token_id: int = -1,
 ) -> torch.Tensor:
     """assign_extend_cache_locs for the uniform case (all rows extend exactly
     draft_token_num tokens, e.g. spec target-verify prep). Computes end
@@ -680,34 +639,6 @@ def assign_extend_cache_locs_uniform_func(
             and swa_out.numel() == full_out.numel()
             and swa_out.is_contiguous()
             and swa_v2p.is_contiguous()
-        )
-    if draft_q_len > 0:
-        assert draft_q_len <= draft_token_num
-        if anchor_out is not None and draft_mask_token_id >= 0:
-            assert (
-                anchor_out.ndim == 2
-                and anchor_out.shape[1] >= draft_q_len
-                and anchor_out.stride(1) == 1
-            )
-        if draft_positions_out is not None:
-            assert (
-                draft_positions_out.is_contiguous()
-                and draft_positions_out.numel() >= batch_size * draft_q_len
-            )
-        if draft_cache_loc_out is not None:
-            assert (
-                draft_cache_loc_out.is_contiguous()
-                and draft_cache_loc_out.numel() >= batch_size * draft_q_len
-            )
-    if draft_seq_lens_out is not None:
-        assert (
-            draft_seq_lens_out.is_contiguous()
-            and draft_seq_lens_out.numel() >= batch_size
-        )
-    if draft_req_pool_out is not None:
-        assert (
-            draft_req_pool_out.is_contiguous()
-            and draft_req_pool_out.numel() >= batch_size
         )
     if _is_cuda or _is_hip or _is_musa or _is_xpu:
         out_cache_loc = torch.empty(
@@ -733,12 +664,6 @@ def assign_extend_cache_locs_uniform_func(
             anchor_src=anchor_src,
             anchor_out=anchor_out,
             anchor_stride=0 if anchor_out is None else anchor_out.stride(0),
-            draft_q_len=draft_q_len,
-            draft_positions_out=draft_positions_out,
-            draft_cache_loc_out=draft_cache_loc_out,
-            draft_seq_lens_out=draft_seq_lens_out,
-            draft_req_pool_out=draft_req_pool_out,
-            draft_mask_token_id=draft_mask_token_id,
         )
         return out_cache_loc
 
@@ -750,10 +675,8 @@ def assign_extend_cache_locs_uniform_func(
             + torch.arange(draft_token_num, device=start_offset.device)
         )
     if anchor_out is not None:
-        if draft_q_len > 0 and draft_mask_token_id >= 0:
-            anchor_out[:, :draft_q_len].fill_(draft_mask_token_id)
         anchor_out[:, 0].copy_(anchor_src.view(-1))
-    out_cache_loc = assign_extend_cache_locs_func(
+    return assign_extend_cache_locs_func(
         req_pool_indices=req_pool_indices,
         req_to_token=req_to_token,
         start_offset=start_offset,
@@ -762,26 +685,6 @@ def assign_extend_cache_locs_uniform_func(
         draft_token_num=draft_token_num,
         device=device,
     )
-    if draft_q_len > 0:
-        draft_nt = batch_size * draft_q_len
-        if draft_positions_out is not None:
-            draft_positions_out.reshape(-1)[:draft_nt].copy_(
-                (
-                    start_offset.to(torch.int64).view(-1, 1)
-                    + torch.arange(draft_q_len, device=start_offset.device)
-                ).reshape(-1)
-            )
-        if draft_cache_loc_out is not None:
-            draft_cache_loc_out.reshape(-1)[:draft_nt].copy_(
-                out_cache_loc.view(batch_size, draft_token_num)[
-                    :, :draft_q_len
-                ].reshape(-1)
-            )
-    if draft_seq_lens_out is not None:
-        draft_seq_lens_out.reshape(-1)[:batch_size].copy_(start_offset)
-    if draft_req_pool_out is not None:
-        draft_req_pool_out.reshape(-1)[:batch_size].copy_(req_pool_indices)
-    return out_cache_loc
 
 
 def assign_extend_cache_locs_func(
