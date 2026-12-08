@@ -173,22 +173,30 @@ class LocalShmTransfer(Handle):
         self.notify = notify
         self.error = error
         self.state = "PROC"
+        self.abandoned = False
+
+    def abandon(self) -> None:
+        """Leave pending DMA to the reaper without publishing request success."""
+        with self.owner._lock:
+            if self.state == "PROC":
+                self.abandoned = True
 
     def poll(self) -> str:
-        if self.state != "PROC":
+        with self.owner._lock:
+            if self.state != "PROC":
+                return self.state
+            if self.event is None:
+                raise RuntimeError("Local SHM completion event could not be recorded")
+            if not self.event.query():
+                return "PROC"
+            if self.error is None and not self.abandoned:
+                try:
+                    self.notify()
+                except Exception as exc:
+                    self.error = exc
+            self.state = "ERR" if self.error is not None or self.abandoned else "DONE"
+            self.owner.pending.remove(self)
             return self.state
-        if self.event is None:
-            raise RuntimeError("Local SHM completion event could not be recorded")
-        if not self.event.query():
-            return "PROC"
-        if self.error is None:
-            try:
-                self.notify()
-            except Exception as exc:
-                self.error = exc
-        self.state = "ERR" if self.error is not None else "DONE"
-        self.owner.pending.remove(self)
-        return self.state
 
 
 class LocalShmMapping:
@@ -201,6 +209,8 @@ class LocalShmMapping:
             raise ValueError("Incompatible local SHM descriptor")
         self.gpu_id = gpu_id
         self.endpoint = descriptor["endpoint"]
+        # Workers and the reaper share transfer state and pending ownership.
+        self._lock = threading.RLock()
         self.pending = set()
         self.buffer = None
         self.mapping = None
@@ -264,7 +274,7 @@ class LocalShmMapping:
         plan = build_copy_plan(
             src_lengths, self.lengths, self.items, src_indices, dst_indices
         )
-        with torch.cuda.device(self.gpu_id):
+        with self._lock, torch.cuda.device(self.gpu_id):
             stream = torch.cuda.Stream()
             event = torch.cuda.Event()
             handle = LocalShmTransfer(self, event, stream, notify)
@@ -310,24 +320,43 @@ class LocalShmMapping:
             return False
         return False
 
-    def close(self) -> None:
-        from sglang.srt.mem_cache.pool_host.common import _cuda_host_unregister
-
-        if self.pending:
-            raise RuntimeError("Cannot close local SHM while writes may be in flight")
-        if self.buffer is not None:
+    def reap_abandoned(self) -> None:
+        """Consume orphaned completion events; leave worker-owned writes alone."""
+        with self._lock:
+            handles = [handle for handle in self.pending if handle.abandoned]
+            if not handles:
+                return
             import torch
 
             with torch.cuda.device(self.gpu_id):
-                _cuda_host_unregister(self.buffer)
-            if getattr(self.buffer, "_sglang_cuda_host_registered_ranges", []):
+                for handle in handles:
+                    try:
+                        handle.poll()
+                    except Exception:
+                        # A failed query or missing event is not proof of drain.
+                        logger.exception("Retaining unresolved local SHM transfer")
+
+    def close(self) -> None:
+        with self._lock:
+            from sglang.srt.mem_cache.pool_host.common import _cuda_host_unregister
+
+            if self.pending:
                 raise RuntimeError(
-                    "Local SHM host unregister failed; retaining mapping"
+                    "Cannot close local SHM while writes may be in flight"
                 )
-            self.buffer = None
-        if self.mapping is not None:
-            self.mapping.close()
-            self.mapping = None
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+            if self.buffer is not None:
+                import torch
+
+                with torch.cuda.device(self.gpu_id):
+                    _cuda_host_unregister(self.buffer)
+                if getattr(self.buffer, "_sglang_cuda_host_registered_ranges", []):
+                    raise RuntimeError(
+                        "Local SHM host unregister failed; retaining mapping"
+                    )
+                self.buffer = None
+            if self.mapping is not None:
+                self.mapping.close()
+                self.mapping = None
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None

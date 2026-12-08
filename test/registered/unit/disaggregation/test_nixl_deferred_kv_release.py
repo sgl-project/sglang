@@ -5,6 +5,7 @@ bootstrap thread records the ACK target while a transfer is outstanding; only
 the worker can send that ACK after every handle reaches DONE.
 """
 
+import threading
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from sglang.srt.disaggregation.common.messages import AckTarget
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.nixl import conn as nixl_conn
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
+from sglang.srt.disaggregation.nixl.local_shm import LocalShmTransfer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
@@ -125,38 +127,61 @@ class TestNixlAbortNotification(
         self.assertEqual(manager._deferred_ack_targets, {})
 
     def test_settled_worker_failure_uncounts_chunk_and_acks(self):
-        # Every handle settled, so the writes are over: decode is told via
-        # conclude_failure, and its ABORT, which lands while the chunk is
-        # still counted, must be ACKed once the worker uncounts the chunk.
-        manager = _manager()
-        manager.enable_staging = False
-        manager._staging_ctx = None
-        manager._staging_outstanding = defaultdict(int)
-        manager.transfer_infos = {ROOM: {}}
-        manager.exceptions = {}
-        manager.check_status = MagicMock(side_effect=RuntimeError("worker error"))
+        """Failed requests may release destinations once all writes have drained."""
+        for failure in ("worker_error", "shm_copy_error"):
+            with self.subTest(failure=failure):
+                manager = _manager(status=KVPoll.Transferring)
+                if failure == "shm_copy_error":
+                    self._prepare_worker(manager, num_peers=1)
+                    owner = SimpleNamespace(_lock=threading.RLock(), pending=set())
+                    event = MagicMock()
+                    event.query.return_value = True
+                    notify = MagicMock()
+                    handle = LocalShmTransfer(
+                        owner,
+                        event,
+                        object(),
+                        notify,
+                        RuntimeError("partial copy failed"),
+                    )
+                    owner.pending.add(handle)
+                    # Replace only the GPU submission boundary, not the barrier
+                    # or worker logic which must reject success and allow drain.
+                    manager.send_kvcache = MagicMock(return_value=[handle])
+                else:
+                    manager.enable_staging = False
+                    manager._staging_ctx = None
+                    manager._staging_outstanding = defaultdict(int)
+                    manager.transfer_infos = {ROOM: {}}
+                    manager.exceptions = {}
+                    manager.check_status = MagicMock(
+                        side_effect=RuntimeError("worker error")
+                    )
+                manager.conclude_transfer = MagicMock()
 
-        def notify_decode(**kwargs):
-            manager.check_status = lambda room: manager.request_status[room]
-            self._dispatch_abort(manager)
+                def notify_decode(**kwargs):
+                    manager.check_status = lambda room: manager.request_status[room]
+                    self._dispatch_abort(manager)
 
-        manager.conclude_failure = MagicMock(side_effect=notify_decode)
-        queue = SimpleNamespace(
-            get=MagicMock(side_effect=(_chunk(), KeyboardInterrupt()))
-        )
+                manager.conclude_failure = MagicMock(side_effect=notify_decode)
+                queue = SimpleNamespace(
+                    get=MagicMock(side_effect=(_chunk(), KeyboardInterrupt()))
+                )
+                with patch("sglang.srt.disaggregation.nixl.conn.logger.exception"):
+                    with self.assertRaises(KeyboardInterrupt):
+                        manager.transfer_worker(queue)
 
-        with patch("sglang.srt.disaggregation.nixl.conn.logger.exception"):
-            with self.assertRaises(KeyboardInterrupt):
-                manager.transfer_worker(queue)
-
-        manager.conclude_failure.assert_called_once()
-        self.assertEqual(manager._staging_outstanding[ROOM], 0)
-        self.assertNotIn(ROOM, manager._deferred_ack_poisoned_rooms)
-        self.assertEqual(
-            manager._sent,
-            [(ROOM, AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION))],
-        )
-        self.assertEqual(manager._deferred_ack_targets, {})
+                manager.conclude_failure.assert_called_once()
+                manager.conclude_transfer.assert_not_called()
+                self.assertEqual(manager._staging_outstanding[ROOM], 0)
+                self.assertNotIn(ROOM, manager._deferred_ack_poisoned_rooms)
+                self.assertEqual(
+                    manager._sent,
+                    [(ROOM, AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION))],
+                )
+                if failure == "shm_copy_error":
+                    self.assertFalse(owner.pending)
+                    notify.assert_not_called()
 
     def _prepare_worker(self, manager, num_peers: int) -> None:
         """Wire transfer_worker to MLA decode peers over the prepped path."""
@@ -191,7 +216,7 @@ class TestNixlAbortNotification(
                 agent_name, manager._peers[agent_name].keys.kv, num_slots=4
             )
             manager.decode_kv_args_table[agent_name] = SimpleNamespace(
-                unified_layout_error=None,
+                layout_error=None,
                 decode_tp_size=1,
                 requires_dcp_relayout=False,
                 kv_xfer_segments=None,

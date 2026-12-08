@@ -281,7 +281,7 @@ class TestNixlTransferWorker(CustomTestCase):
         }
         mgr.decode_kv_args_table = {
             "agent": SimpleNamespace(
-                unified_layout_error=None,
+                layout_error=None,
                 decode_tp_size=1,
                 decode_tp_rank=0,
                 dst_kv_ptrs=[0],
@@ -367,7 +367,7 @@ class TestNixlTransferWorker(CustomTestCase):
 
     def test_cached_layout_rejection_blocks_aux_only_transfer(self):
         mgr = self._make_manager(34)
-        mgr.decode_kv_args_table["agent"].unified_layout_error = "layout mismatch"
+        mgr.decode_kv_args_table["agent"].layout_error = "layout mismatch"
         mgr.transport.is_loaded = MagicMock(return_value=False)
         mgr.transport.reload = MagicMock()
         mgr.send_kvcache = MagicMock()
@@ -651,7 +651,7 @@ class TestNixlTransferWorker(CustomTestCase):
         }
         mgr.decode_kv_args_table = {
             agent: SimpleNamespace(
-                unified_layout_error=None,
+                layout_error=None,
                 decode_tp_size=len(agents),
                 dst_kv_ptrs=[0x3000 + i * 0x100],
                 dst_aux_ptrs=[0],
@@ -1549,7 +1549,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
             agent_name="peer",
             dst_dcp_size=1,
             dst_dcp_rank=0,
-            unified_layout_error=None,
+            layout_error=None,
             dst_unified_layout=mgr._unified_wire_layout(),
             decode_tp_size=1,
             gpu_id=0,
@@ -1626,12 +1626,12 @@ class TestNixlUnifiedMemory(CustomTestCase):
                 mgr._add_remote_peer(peer)
                 self.assertIs(mgr.decode_kv_args_table["peer"], peer)
                 if field is None:
-                    self.assertIsNone(peer.unified_layout_error)
+                    self.assertIsNone(peer.layout_error)
                     self.agent.add_remote_agent.assert_called_once_with(b"metadata")
                     mgr._prepare_payload_xfer.assert_called_once_with(peer)
                     mgr._prepare_state_xfer.assert_called_once_with(peer)
                 else:
-                    self.assertIn("NIXL unified-memory PD", peer.unified_layout_error)
+                    self.assertIn("NIXL unified-memory PD", peer.layout_error)
                     self.agent.add_remote_agent.assert_not_called()
                     mgr._prepare_payload_xfer.assert_not_called()
                     mgr._prepare_state_xfer.assert_not_called()

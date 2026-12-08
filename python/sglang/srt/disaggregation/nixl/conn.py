@@ -1041,9 +1041,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 continue
             try:
                 mapping = peer.mapping
-                if mapping is None or mapping.pending or not mapping.exporter_closed():
+                if mapping is None:
                     continue
                 try:
+                    mapping.reap_abandoned()
+                    if mapping.pending or not mapping.exporter_closed():
+                        continue
                     mapping.close()
                 except Exception:
                     logger.exception(
@@ -1066,6 +1069,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if peer.mapping is None:
                     continue
                 try:
+                    peer.mapping.reap_abandoned()
                     peer.mapping.close()
                 except Exception:
                     # Never unmap unresolved writes or still-pinned memory.
@@ -1085,6 +1089,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         agent_name = decode_kv_args.agent_name
         peer = self._get_local_shm_peer(agent_name)
         with peer.lock:
+            if self._local_shm_shutdown.is_set():
+                raise RuntimeError("Local SHM manager has shut down")
             mapping = peer.mapping
             if mapping is not None:
                 return mapping
@@ -1141,43 +1147,56 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         The wait is unbounded while every handle is still healthy, and bounded
         to NIXL_ERR_SETTLE_TIMEOUT_S for a batch that raised before the barrier
-        ran (``failure_seen``). A FAILED handle counts as running, since it does
-        not prove the write into the decode's pages is over.
+        ran (``failure_seen``). A native FAILED handle counts as running, since
+        it does not prove the write into decode's pages is over. SHM ERR follows
+        a completed event, so it is settled but must not report request success.
         """
         deadline = time.time() + NIXL_ERR_SETTLE_TIMEOUT_S if failure_seen else None
-        while True:
-            all_settled = True
+        any_failed = failure_seen
+        try:
+            while True:
+                all_settled = True
+                for handle in handles:
+                    if isinstance(handle, LocalShmTransfer):
+                        try:
+                            state = handle.poll()
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to read local SHM transfer state: %s", exc
+                            )
+                            return False, True
+                        if state == "ERR":
+                            # The event has completed: this copy failed, but no
+                            # longer writes. Drain siblings before releasing KV.
+                            any_failed = True
+                            if deadline is None:
+                                deadline = time.time() + NIXL_ERR_SETTLE_TIMEOUT_S
+                        elif state != "DONE":
+                            all_settled = False
+                        continue
+                    result = self.transport.status(handle)
+                    if result.status is Status.FAILED:
+                        logger.warning(f"NIXL transfer failed: {result.reason}")
+                        return False, True
+                    if result.status is Status.PENDING:
+                        all_settled = False
+                if all_settled:
+                    return True, any_failed
+                if deadline is None:
+                    time.sleep(0)
+                    continue
+                # This room is already lost, so trade its notification for the
+                # worker's other rooms: back off, and give up waiting for the
+                # siblings once the deadline passes.
+                if time.time() >= deadline:
+                    return False, True
+                time.sleep(NIXL_ERR_SETTLE_POLL_S)
+        finally:
+            # Any pending local copy outlives this failed barrier in its mapping.
+            # Only the reaper may retire it later; no success notification follows.
             for handle in handles:
                 if isinstance(handle, LocalShmTransfer):
-                    try:
-                        state = handle.poll()
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to read local SHM transfer state: %s", exc
-                        )
-                        return False, True
-                    if state == "ERR":
-                        return False, True
-                    if state != "DONE":
-                        all_settled = False
-                    continue
-                result = self.transport.status(handle)
-                if result.status is Status.FAILED:
-                    logger.warning(f"NIXL transfer failed: {result.reason}")
-                    return False, True
-                if result.status is Status.PENDING:
-                    all_settled = False
-            if all_settled:
-                return True, failure_seen
-            if deadline is None:
-                time.sleep(0)
-                continue
-            # This room is already lost, so trade its notification for the
-            # worker's other rooms: back off, and give up waiting for the
-            # siblings once the deadline passes.
-            if time.time() >= deadline:
-                return False, True
-            time.sleep(NIXL_ERR_SETTLE_POLL_S)
+                    handle.abandon()
 
     def _remote(self, peer_name: str) -> Optional[NixlRemoteBuffers]:
         """The peer's imported buffers; "" names this side's own buffers."""
@@ -1529,8 +1548,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
 
     def _prepare_payload_xfer(self, peer_info: KVArgsRegisterInfo):
-        if peer_info.unified_layout_error:
-            raise ValueError(peer_info.unified_layout_error)
+        if peer_info.layout_error:
+            raise ValueError(peer_info.layout_error)
         # If prefill does not run speculative decoding (the usual case),
         # decode with speculative decoding will have more kv items.
         # Prefill having more kv items is impossible.
@@ -1757,8 +1776,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     self.validate_aux_buffers(
                         dst_info.dst_aux_ptrs, dst_info.dst_aux_item_lens
                     )
-                    if dst_info.unified_layout_error:
-                        raise ValueError(dst_info.unified_layout_error)
+                    if dst_info.layout_error:
+                        raise ValueError(dst_info.layout_error)
                     decode_tp_size = dst_info.decode_tp_size
                     self._ensure_local_shm_mapping(dst_info)
                     if self.kv_shard_state_peer_only:
@@ -1967,13 +1986,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         settle_timed_out = True
                         raise RuntimeError(f"NIXL DCP transfer for room {room} failed")
 
-                settled, _ = self._await_handles(handles, failure_seen=False)
+                settled, failed = self._await_handles(handles, failure_seen=False)
                 if not settled:
                     settle_timed_out = True
                     raise RuntimeError(
                         f"NIXL transfer for room {room} left a handle running "
                         f"{NIXL_ERR_SETTLE_TIMEOUT_S}s after a peer handle failed"
                     )
+                if failed:
+                    raise RuntimeError(f"Local SHM transfer for room {room} failed")
 
                 if staging_deferred:
                     # Drain posted writes before the retry reuses this worker's
@@ -2179,29 +2200,33 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
             decode_kv_args.dst_dcp_size, decode_kv_args.dst_dcp_rank
         )
-        if decode_kv_args.requires_dcp_relayout:
-            self._init_dcp_pack_buffers_once(decode_kv_args.dst_dcp_size)
-        decode_kv_args.unified_layout_error = None
+        decode_kv_args.layout_error = None
         try:
             self._validate_unified_peer(decode_kv_args)
         except ValueError as exc:
-            decode_kv_args.unified_layout_error = str(exc)
-        # Publish the validation result with the peer, including rejected peers
-        # whose requests must fail before any KV, state, or aux writes.
-        try:
-            self._ensure_local_shm_mapping(decode_kv_args)
-        except RuntimeError:
-            # Keep the registration for a later retry of transient socket errors.
-            # The transfer path rechecks compatibility before posting any writes.
-            pass
+            decode_kv_args.layout_error = str(exc)
+        if decode_kv_args.layout_error is None:
+            try:
+                self._ensure_local_shm_mapping(decode_kv_args)
+            except RuntimeError as exc:
+                peer = self._get_local_shm_peer(agent_name)
+                with peer.lock:
+                    # Socket failures can recover after backoff. A permanent
+                    # incompatibility must not import or prepare any buffers.
+                    if peer.retry_at is None:
+                        decode_kv_args.layout_error = str(exc)
+        # Retain rejected metadata only to report the error to later requests;
+        # it must never produce KV, state, or aux writes.
         self.decode_kv_args_table[agent_name] = decode_kv_args
-        if decode_kv_args.unified_layout_error:
+        if decode_kv_args.layout_error:
             logger.error(
                 "Rejected NIXL peer %s: %s",
                 agent_name,
-                decode_kv_args.unified_layout_error,
+                decode_kv_args.layout_error,
             )
             return
+        if decode_kv_args.requires_dcp_relayout:
+            self._init_dcp_pack_buffers_once(decode_kv_args.dst_dcp_size)
         self._peers[agent_name] = self._import_peer(decode_kv_args)
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.check_peer_aux_buffer_count(
@@ -2215,7 +2240,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         # restores it; reload it from the registration we already hold.
         for agent_name in list(room_transfer_infos):
             peer = self._peers.get(agent_name)
-            # A rejected unified-memory peer is never imported.
+            # A peer with an incompatible layout is never imported.
             if peer is None:
                 continue
             remote = peer.remote
