@@ -656,7 +656,11 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                 except Exception:
                     pass
             reservation.close(release_handles=True)
-        elif self._handles and self._owned_handle_indices:
+        elif (
+            self._handles
+            and self._owned_handle_indices
+            and not getattr(self, "_handles_owned_by_pool", False)
+        ):
             for idx in sorted(self._owned_handle_indices):
                 if 0 <= idx < len(self._handles) and self._handles[idx] is not None:
                     try:
@@ -1004,6 +1008,7 @@ class _ActiveLease:
     r_fd: int
     alloc_ids: Tuple[int, ...]
     owner_tag: str
+    version_key: Optional[Tuple[str, str]] = None
     closed: bool = False
 
 
@@ -1164,6 +1169,7 @@ class VmmAllocationPool:
                     r_fd=r_fd,
                     alloc_ids=ids,
                     owner_tag=owner_tag,
+                    version_key=version_key,
                 )
                 self._leases[lease_id] = lease
                 self._lease_by_rfd[r_fd] = lease_id
@@ -1341,19 +1347,14 @@ class VmmAllocationPool:
             return len(self._leases)
 
     def leased_version_keys(self) -> set:
-        """Return every ``(tag, version)`` key that currently has at least one
-        active reader lease referencing any of its allocations."""
+        """Return every ``(tag, version)`` key that currently has an active
+        reader lease opened directly against that version (never falsely
+        pinning unrelated versions that merely share static EPLB blocks)."""
         with self._lock:
-            leased_allocs: set = set()
-            for lease in self._leases.values():
-                if not lease.closed:
-                    leased_allocs.update(lease.alloc_ids)
-            if not leased_allocs:
-                return set()
             return {
-                vk
-                for vk, aids in self._version_allocs.items()
-                if any(aid in leased_allocs for aid in aids)
+                lease.version_key
+                for lease in self._leases.values()
+                if not lease.closed and lease.version_key is not None
             }
 
     @property

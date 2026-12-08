@@ -49,11 +49,16 @@ def _http_post_json(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, (json.loads(raw) if raw else {}), None
+            parsed = json.loads(raw) if raw else {}
+            if not isinstance(parsed, dict):
+                parsed = {}
+            return resp.status, parsed, None
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
         try:
             parsed = json.loads(raw) if raw else {}
+            if not isinstance(parsed, dict):
+                parsed = {"raw": raw}
         except Exception:
             parsed = {"raw": raw}
         return exc.code, parsed, f"HTTP {exc.code}"
@@ -91,7 +96,7 @@ class WeightCacheRLClient:
     def _sync_single_socket(
         self,
         sock_path: str,
-        buckets: Sequence[List[Tuple[str, torch.Tensor]]],
+        buckets_iter: Iterable[List[Tuple[str, torch.Tensor]]],
         *,
         op_id: str,
         expected_keys: Optional[Sequence[str]],
@@ -108,6 +113,7 @@ class WeightCacheRLClient:
         sock = _connect_daemon_or_raise(sock_path, self.timeout)
         all_keys: List[str] = []
         retained_tensors: List[torch.Tensor] = []
+        num_buckets = 0
         try:
             send_msg(
                 sock,
@@ -125,7 +131,8 @@ class WeightCacheRLClient:
             if ready.get("status") != "ready":
                 raise RuntimeError(f"daemon rejected ingest_stream: {ready}")
 
-            for bid, batch in enumerate(buckets):
+            for bid, batch in enumerate(buckets_iter):
+                num_buckets += 1
                 payload = []
                 for name, tensor in batch:
                     all_keys.append(name)
@@ -161,7 +168,7 @@ class WeightCacheRLClient:
                 {
                     "type": "end_of_stream",
                     "protocol_version": PROTOCOL_VERSION,
-                    "bucket_id": len(buckets),
+                    "bucket_id": num_buckets,
                     "expected_keys": eos_keys,
                 },
             )
@@ -178,7 +185,7 @@ class WeightCacheRLClient:
             if isinstance(final_msg.get("result"), dict):
                 result.update(final_msg["result"])
             result["client_elapsed_ms"] = round((time.perf_counter() - tic) * 1000.0, 2)
-            result["buckets"] = len(buckets)
+            result["buckets"] = num_buckets
             return result
         finally:
             retained_tensors.clear()
@@ -200,32 +207,34 @@ class WeightCacheRLClient:
     ) -> Dict[str, Any]:
         """Stream trainer weights over CUDA IPC into local Weight Cache Daemon(s).
 
-        When ``socket_index is None`` and multiple ``daemon_sockets`` were
-        configured (e.g. TP > 1 on the same node), streams concurrently across
-        all configured daemon sockets and verifies every rank commits the exact
-        same version.
+        For a single target socket, iterates ``named_tensors_or_buckets`` lazily
+        so ring-buffer trainers reusing a single staging tensor across buckets
+        with ``zero_copy_ipc=False`` never overwrite earlier buckets before send.
         """
-        if pre_bucketed:
-            buckets = [list(b) for b in named_tensors_or_buckets if b]
-        else:
-            buckets = []
+
+        def _lazy_buckets() -> Iterable[List[Tuple[str, torch.Tensor]]]:
+            if pre_bucketed:
+                for batch in named_tensors_or_buckets:
+                    if batch:
+                        yield list(batch)
+                return
             cur: List[Tuple[str, torch.Tensor]] = []
             cur_bytes = 0
             for name, tensor in named_tensors_or_buckets:
                 t_bytes = int(tensor.numel()) * int(tensor.element_size())
                 if cur and cur_bytes + t_bytes > bucket_bytes:
-                    buckets.append(cur)
+                    yield cur
                     cur = []
                     cur_bytes = 0
                 cur.append((name, tensor))
                 cur_bytes += t_bytes
             if cur:
-                buckets.append(cur)
+                yield cur
 
         if socket_index is not None:
             return self._sync_single_socket(
                 self.daemon_sockets[socket_index],
-                buckets,
+                _lazy_buckets(),
                 op_id=op_id,
                 expected_keys=expected_keys,
                 parent_version=parent_version,
@@ -237,7 +246,7 @@ class WeightCacheRLClient:
         if len(self.daemon_sockets) == 1:
             return self._sync_single_socket(
                 self.daemon_sockets[0],
-                buckets,
+                _lazy_buckets(),
                 op_id=op_id,
                 expected_keys=expected_keys,
                 parent_version=parent_version,
@@ -246,8 +255,8 @@ class WeightCacheRLClient:
                 zero_copy_ipc=zero_copy_ipc,
             )
 
-        # Multi-rank local daemon fan-out: stream concurrently so all ranks
-        # participate in the daemon's Gloo consensus vote simultaneously!
+        # Multi-rank local daemon fan-out: materialize once & stream concurrently
+        buckets = list(_lazy_buckets())
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=len(self.daemon_sockets)
         ) as ex:

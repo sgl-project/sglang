@@ -1380,6 +1380,21 @@ class StreamingWeightReceiver:
         self.completed = True
 
 
+def snapshot_model_plain_scalars(model: nn.Module) -> Dict[Tuple[str, str], Any]:
+    """Snapshot every plain scalar attribute (int/float/bool/str/None) across
+    all modules on ``model`` BEFORE ``load_weights_and_postprocess()`` so
+    ``build_direct_vmm_manifest()`` detects any scalar mutated from its
+    construction default (even when absent from ``v0.ops``)."""
+    snap: Dict[Tuple[str, str], Any] = {}
+    for mod_name, mod in model.named_modules(remove_duplicate=False):
+        for k, v in vars(mod).items():
+            if k.startswith("_"):
+                continue
+            if isinstance(v, (int, float, bool, str)) or v is None:
+                snap[(mod_name, k)] = v
+    return snap
+
+
 def build_direct_vmm_manifest(
     template_manifest: SnapshotManifest,
     rw_storages: Dict[str, torch.Tensor],
@@ -1387,6 +1402,7 @@ def build_direct_vmm_manifest(
     *,
     new_version: str,
     built_objects: Sequence[Any] = (),
+    pre_load_scalars: Optional[Dict[Tuple[str, str], Any]] = None,
 ) -> SnapshotManifest:
     """Verify via full ``load_diff.check_install(..., verify_digests=False)`` +
     exact RW VMM pointer checks that ``model`` retained EVERY view, shape,
@@ -1474,6 +1490,21 @@ def build_direct_vmm_manifest(
         raise HotswapIncompatibleError(
             f"direct-VMM post-load structural/view verification failed: {exc}"
         ) from exc
+
+    # 2b. Verify no plain scalar attribute drifted from its v0/construction
+    #     value during load_weights_and_postprocess() (catches e.g. k_scale
+    #     mutating from construction default 1.0 -> 0.25 when absent in v0.ops).
+    if pre_load_scalars is not None:
+        post_scalars = snapshot_model_plain_scalars(model)
+        if post_scalars != pre_load_scalars:
+            changed_keys = sorted(
+                k
+                for k in (pre_load_scalars.keys() | post_scalars.keys())
+                if pre_load_scalars.get(k) != post_scalars.get(k)
+            )[:5]
+            raise HotswapIncompatibleError(
+                f"direct-VMM plain scalar attribute(s) changed during load: {changed_keys}"
+            )
 
     # 3. Recompute BLAKE3-256 digests directly over the populated RW VMM pages.
     ordered_names = [
@@ -1621,6 +1652,7 @@ class IngestWorker:
             finally:
                 with self._lock:
                     self._in_flight_op_id = None
+                job = None
                 self._queue.task_done()
 
     def close(self, *, timeout: float = 10.0) -> None:

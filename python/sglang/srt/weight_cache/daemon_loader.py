@@ -220,26 +220,45 @@ class DaemonRegistry:
 
     def has_version(self, tag: str, version: str) -> bool:
         with self._lock:
+            ever = getattr(self, "_ever_staged", None)
+            if ever is not None and (tag, version) in ever:
+                return True
             return (tag, version) in self._staged or version in self._committed
 
     def stage(
         self, tag: str, manifest: SnapshotManifest, transport: WeightTransport
     ) -> None:
         with self._lock:
-            if (tag, manifest.version) in self._staged:
+            ever = getattr(self, "_ever_staged", None)
+            if ever is None:
+                ever = set()
+                self._ever_staged = ever
+            uncommitted = getattr(self, "_uncommitted", None)
+            if uncommitted is None:
+                uncommitted = set()
+                self._uncommitted = uncommitted
+            if (tag, manifest.version) in self._staged or (
+                tag,
+                manifest.version,
+            ) in ever:
                 raise RuntimeError(
-                    f"[DaemonRegistry] refusing to overwrite already-staged version "
+                    f"[DaemonRegistry] refusing to overwrite or reuse version "
                     f"{manifest.version[:12]} for tag {tag[:12]}"
                 )
         if self._on_stage is not None:
             self._on_stage(tag, manifest, transport)
         with self._lock:
-            if (tag, manifest.version) in self._staged:
+            if (tag, manifest.version) in self._staged or (
+                tag,
+                manifest.version,
+            ) in self._ever_staged:
                 raise RuntimeError(
                     f"[DaemonRegistry] concurrent stage collision for version "
                     f"{manifest.version[:12]} on tag {tag[:12]}"
                 )
             self._staged[tag, manifest.version] = (manifest, transport)
+            self._ever_staged.add((tag, manifest.version))
+            self._uncommitted.add((tag, manifest.version))
             pinned = getattr(transport, "pinned_layout", None)
             if pinned is not None and tag not in self._pinned_layouts:
                 self._pinned_layouts[tag] = pinned
@@ -247,6 +266,9 @@ class DaemonRegistry:
     def withdraw(self, tag: str, version: str) -> None:
         with self._lock:
             entry = self._staged.pop((tag, version), None)
+            uncommitted = getattr(self, "_uncommitted", None)
+            if uncommitted is not None:
+                uncommitted.discard((tag, version))
         if entry is not None and self._on_withdraw is not None:
             self._on_withdraw(tag, version, entry[1])
 
@@ -257,9 +279,12 @@ class DaemonRegistry:
             self._visible[group_tag] = version
             self._last_committed[group_tag] = version
             self._committed.add(version)
+            uncommitted = getattr(self, "_uncommitted", None)
             for tag, ver in self._staged:
                 if ver == version:
                     self._tag_group[tag] = group_tag
+                    if uncommitted is not None:
+                        uncommitted.discard((tag, ver))
 
     def retract(self, group_tag: str, version: str) -> None:
         with self._lock:
@@ -356,15 +381,16 @@ class DaemonRegistry:
         protected = exclude_keys or set()
         with self._lock:
             visible_vals = set(self._visible.values())
+            uncommitted = getattr(self, "_uncommitted", None) or set()
             for key in list(self._staged.keys()):
                 t, v = key
                 if tag is not None and t != tag:
                     continue
                 if version is not None and v != version:
                     continue
-                if key in protected:
+                if key in protected or key in uncommitted:
                     continue
-                if keep_visible and (v in visible_vals or v not in self._committed):
+                if keep_visible and v in visible_vals:
                     continue
                 _, transport = self._staged.pop(key)
                 evicted.append((t, v, transport))

@@ -1382,7 +1382,7 @@ class WeightCacheDaemon:
         from sglang.srt.weight_cache import load_diff
 
         from .coordinator import Ballot, vote
-        from .hotswap import build_direct_vmm_manifest
+        from .hotswap import build_direct_vmm_manifest, snapshot_model_plain_scalars
         from .load_diff import _built_objects
         from .load_diff_format import decode_manifest
         from .snapshot_loader import _group_tag, _initialize_model, _shares_marker
@@ -1396,34 +1396,15 @@ class WeightCacheDaemon:
         group_tag = _group_tag(target_spec, shared=_shares_marker(group))
         preserved_buffers = ctx.get("preserved_buffer_storages") or {}
 
-        ver_hasher = hashlib.sha256()
-        ver_hasher.update(template_manifest.version.encode())
-        ver_hasher.update(op_id.encode())
-        new_version = ver_hasher.hexdigest()
-
         tic = time.perf_counter()
         ingest_error: Optional[str] = None
         direct_backend = None
         new_manifest = None
         new_transport = None
+        new_version = ""
         model = None
         rw_storages: Dict[str, torch.Tensor] = {}
         try:
-            if self.registry is not None and self.registry.has_version(
-                target_tag, new_version
-            ):
-                raise RuntimeError(
-                    f"version {new_version[:12]} for op_id={op_id!r} already exists; "
-                    "retry with a fresh op_id"
-                )
-            if (
-                self.allocation_pool is not None
-                and self.allocation_pool.version_alloc_ids((target_tag, new_version))
-                is not None
-            ):
-                raise RuntimeError(
-                    f"version {new_version[:12]} is already registered in VmmAllocationPool"
-                )
             _, direct_backend = create_daemon_transport_backend(
                 self.transport_name, self.gpu_id, requested=self.transport_requested
             )
@@ -1448,6 +1429,7 @@ class WeightCacheDaemon:
                 include_expert_map=False,
                 verify_digests=False,
             )
+            pre_load_scalars = snapshot_model_plain_scalars(model)
             default_loader = DefaultModelLoader(load_config)
             default_loader.load_weights_and_postprocess(
                 model, receiver, device_config.device
@@ -1460,13 +1442,39 @@ class WeightCacheDaemon:
                 raise RuntimeError(
                     "direct-VMM streaming ingest did not reach END_OF_STREAM"
                 )
-            new_manifest = build_direct_vmm_manifest(
+            # Build temporary manifest first to compute content BLAKE3 digests,
+            # then derive a content-addressed version ID (prevents reusing an
+            # evicted version ID with different weight bytes even if op_id repeats!).
+            provisional = build_direct_vmm_manifest(
                 template_manifest,
                 rw_storages,
                 model,
-                new_version=new_version,
+                new_version="provisional",
                 built_objects=built_objs,
+                pre_load_scalars=pre_load_scalars,
             )
+            ver_hasher = hashlib.sha256()
+            ver_hasher.update(template_manifest.version.encode())
+            ver_hasher.update(op_id.encode())
+            for s_name in sorted(provisional.storages):
+                ver_hasher.update((provisional.storages[s_name].digest or "").encode())
+            new_version = ver_hasher.hexdigest()
+            if self.registry is not None and self.registry.has_version(
+                target_tag, new_version
+            ):
+                raise RuntimeError(
+                    f"version {new_version[:12]} for op_id={op_id!r} already exists; "
+                    "retry with a fresh op_id"
+                )
+            if (
+                self.allocation_pool is not None
+                and self.allocation_pool.version_alloc_ids((target_tag, new_version))
+                is not None
+            ):
+                raise RuntimeError(
+                    f"version {new_version[:12]} is already registered in VmmAllocationPool"
+                )
+            new_manifest = msgspec.structs.replace(provisional, version=new_version)
             # Release model AND clear process-wide caches (_ROPE_DICT, etc.)
             # BEFORE unmapping the temporary daemon RW VMM VA!
             self.model = model
@@ -1627,20 +1635,29 @@ class WeightCacheDaemon:
             parent_version=parent_version,
         )
 
-        quant_config = _get_quantization_config(model_config, load_config)
+        quant_config = None
         can_direct = False
         template_manifest = None
         pinned = None
-        if direct_vmm:
-            can_direct, template_manifest, pinned = self._can_use_direct_vmm_ingest(
-                ctx=ctx, device_config=device_config, quant_config=quant_config
-            )
-        # All ranks must agree on whether to enter direct-VMM vs legacy path!
-        if world_size > 1 and direct_vmm:
+        precheck_error: Optional[str] = None
+        try:
+            quant_config = _get_quantization_config(model_config, load_config)
+            if direct_vmm:
+                can_direct, template_manifest, pinned = self._can_use_direct_vmm_ingest(
+                    ctx=ctx, device_config=device_config, quant_config=quant_config
+                )
+        except BaseException as exc:
+            precheck_error = f"ingest_from_stream precheck failed: {exc}"
+            can_direct = False
+
+        # On world_size > 1, ALL ranks ALWAYS participate in the path-selection
+        # Gloo vote (even if one rank passed direct_vmm=False or hit a precheck
+        # error) so every rank deterministically takes the exact same path!
+        if world_size > 1:
             ballots = vote(
                 group=group,
                 ballot=Ballot(
-                    error=None,
+                    error=precheck_error,
                     agree=msgspec.msgpack.encode((resolved_op_id, "path_check")),
                     payload=msgspec.msgpack.encode(bool(can_direct)),
                 ),
@@ -1648,6 +1665,8 @@ class WeightCacheDaemon:
             can_direct = all(
                 bool(msgspec.msgpack.decode(b.payload)) for b in ballots
             )
+        elif precheck_error is not None:
+            raise RuntimeError(precheck_error)
         if can_direct:
             return self._ingest_from_stream_direct_vmm(
                 receiver,
@@ -2239,10 +2258,18 @@ class WeightCacheDaemon:
         )
         futures[op_id] = fut
 
+        def _sync_bound_gpu_if_zero_copy() -> None:
+            if zero_copy_ipc and torch.cuda.is_available():
+                try:
+                    torch.cuda.synchronize(self.gpu_id)
+                except Exception:
+                    pass
+
         def _on_worker_early_error(f) -> None:
             exc = f.exception()
             if exc is None or final_sent.is_set():
                 return
+            _sync_bound_gpu_if_zero_copy()
             with send_lock:
                 if final_sent.is_set():
                     return
@@ -2357,17 +2384,13 @@ class WeightCacheDaemon:
                 except queue.Full:
                     pass
                 # Under zero_copy_ipc=True, wait for the worker to stop reading
-                # previous CUDA IPC buckets and synchronize GPU BEFORE notifying
-                # the producer (which releases/reuses its tensors on receipt).
+                # previous CUDA IPC buckets and synchronize THIS daemon's bound
+                # GPU BEFORE notifying the producer!
                 try:
-                    fut.result(timeout=60.0)
+                    fut.result()
                 except BaseException:
                     pass
-                if zero_copy_ipc and torch.cuda.is_available():
-                    try:
-                        torch.cuda.synchronize()
-                    except Exception:
-                        pass
+                _sync_bound_gpu_if_zero_copy()
                 with send_lock:
                     if not final_sent.is_set():
                         final_sent.set()
