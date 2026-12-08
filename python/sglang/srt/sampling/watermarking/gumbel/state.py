@@ -349,6 +349,32 @@ class WatermarkState:
         )
         return contexts.flatten(0, 1), context_lengths.flatten()
 
+    def _within_chain_budget(
+        self, req_pool_indices: torch.Tensor, selected: torch.Tensor, width: int
+    ) -> torch.Tensor:
+        remaining = (
+            self.watermarked_context_hashes.shape[1]
+            - self.num_watermarked_contexts[req_pool_indices.long()]
+        )
+        ranks = selected.view(-1, width).cumsum(dim=1)
+        return selected & (ranks <= remaining[:, None]).flatten()
+
+    def admit_gated_chain(
+        self,
+        req_pool_indices: torch.Tensor,
+        context_hashes: torch.Tensor,
+        selected: torch.Tensor,
+        width: int,
+    ) -> torch.Tensor:
+        # A gated-out row consumes neither a distinct context nor the budget.
+        # On a chain every prior row is an ancestor of the current row.
+        hashes = context_hashes.view(-1, width)
+        prior = (hashes[:, :, None] == hashes[:, None, :]).tril(diagonal=-1)
+        repeated = (prior & selected.view(-1, 1, width)).any(dim=2)
+        return self._within_chain_budget(
+            req_pool_indices, selected & ~repeated.flatten(), width
+        )
+
     def force_speculative(
         self,
         logits: torch.Tensor,
@@ -359,6 +385,7 @@ class WatermarkState:
         draft_token_num: int,
         keys: torch.Tensor,
         watermark_enabled: torch.Tensor,
+        linear: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         context_hashes = hash_contexts(contexts, context_lengths)
         expanded_req_pool_indices = req_pool_indices.repeat_interleave(draft_token_num)
@@ -372,20 +399,25 @@ class WatermarkState:
         selected = self._new_context_mask(
             expanded_req_pool_indices, context_hashes, eligible
         )
-        context_hash_matrix = context_hashes.view(-1, draft_token_num)
-        prior_rows = torch.tril(
-            torch.ones(
-                (draft_token_num, draft_token_num),
-                dtype=torch.bool,
-                device=logits.device,
-            ),
-            diagonal=-1,
-        )
-        repeated_in_tree = (
-            (context_hash_matrix.unsqueeze(2) == context_hash_matrix.unsqueeze(1))
-            & prior_rows.view(1, draft_token_num, draft_token_num)
-        ).any(dim=2)
-        selected &= repeated_in_tree.flatten().logical_not()
+        if not linear or self.max_probability == 1.0:
+            context_hash_matrix = context_hashes.view(-1, draft_token_num)
+            prior_rows = torch.tril(
+                torch.ones(
+                    (draft_token_num, draft_token_num),
+                    dtype=torch.bool,
+                    device=logits.device,
+                ),
+                diagonal=-1,
+            )
+            repeated_in_tree = (
+                (context_hash_matrix.unsqueeze(2) == context_hash_matrix.unsqueeze(1))
+                & prior_rows.view(1, draft_token_num, draft_token_num)
+            ).any(dim=2)
+            selected &= repeated_in_tree.flatten().logical_not()
+        if linear and self.max_probability == 1.0:
+            selected = self._within_chain_budget(
+                req_pool_indices, selected, draft_token_num
+            )
         partial_scores, partial_token_ids, output_token_ids = (
             self._ensure_selection_buffers(logits.shape[0], logits.shape[1])
         )
@@ -423,6 +455,7 @@ class WatermarkState:
         keys: torch.Tensor,
         context_windows: torch.Tensor,
         watermark_enabled: torch.Tensor,
+        linear: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from sglang.kernels.ops.sampling.textseal_selector import (
             can_use_finite_topk_watermark,
@@ -451,6 +484,7 @@ class WatermarkState:
                 draft_token_num=draft_token_num,
                 keys=keys,
                 watermark_enabled=watermark_enabled,
+                linear=linear,
             )
 
         num_rows = req_pool_indices.shape[0] * draft_token_num
@@ -475,7 +509,12 @@ class WatermarkState:
             eligible,
             draft_token_num,
             full_mask,
+            check_prior_rows=not linear or self.max_probability == 1.0,
         )
+        if linear and self.max_probability == 1.0:
+            eligible = self._within_chain_budget(
+                req_pool_indices, eligible, draft_token_num
+            )
         keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
         _, _, output_token_ids = self._ensure_selection_buffers(
             num_rows, logits.shape[1]

@@ -27,6 +27,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
 )
 from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
+    request_top_p_renorm,
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
@@ -689,9 +690,11 @@ def _apply_joint_top_k_top_p(
 ) -> torch.Tensor:
     """Apply top-p to the original distribution before top-k renormalization."""
     if sampling_info.facts.need_top_p:
-        probs = top_p_renorm_prob(
+        probs = request_top_p_renorm(
             probs,
             torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
+            sampling_info,
+            top_p_renorm_prob,
         )
         maybe_detect_nan(probs, "verify: target_probs after top_p_renorm")
     if sampling_info.facts.need_top_k:

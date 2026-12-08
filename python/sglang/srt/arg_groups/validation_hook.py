@@ -83,10 +83,24 @@ def check_watermark_server_args(server_args: Any) -> None:
     if cfg.disaggregation_mode != "null":
         raise ValueError("--enable-watermark is not supported with PD disaggregation")
     if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
-        raise ValueError(
-            "--enable-watermark supports speculative algorithms NGRAM, EAGLE, "
-            f"EAGLE3, and DSPARK, got {cfg.speculative_algorithm!r}"
-        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+        if not algorithm.supports_watermark_block_verify():
+            raise ValueError(
+                f"--enable-watermark does not support speculative algorithm {algorithm.name}"
+            )
+        if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
+            raise ValueError(
+                f"{algorithm.name} watermarking requires real draft acceptance"
+            )
+        if (
+            cfg.speculative_accept_threshold_single != 1.0
+            or cfg.speculative_accept_threshold_acc != 1.0
+        ):
+            raise ValueError(
+                f"{algorithm.name} watermarking requires acceptance thresholds of 1"
+            )
     if cfg.pp_size > 1 and cfg.speculative_algorithm is not None:
         raise ValueError(
             "--enable-watermark is not supported with pipeline-parallel "

@@ -1,6 +1,6 @@
 ---
 title: "SynthID Text Watermarking"
-description: "Configure per-request SynthID Text watermarking for ordinary and EAGLE or EAGLE3 speculative generation."
+description: "Configure per-request SynthID Text watermarking for ordinary generation and EAGLE, EAGLE3, or DFLASH speculative decoding."
 ---
 
 SGLang supports the [SynthID Text](https://github.com/google-deepmind/synthid-text) tournament watermark on NVIDIA CUDA. Watermarking is per request and OFF by default; watermarked and unwatermarked requests share batches.
@@ -71,6 +71,8 @@ python -m sglang.launch_server \
   --watermark-algorithm synthid \
   --watermark-config /run/secrets/synthid.json
 ```
+
+For DFLASH, set `--speculative-algorithm DFLASH`, the matching `--speculative-draft-model-path`, and a `--speculative-dflash-block-size` of at most 8. Use the default acceptance thresholds of 1 and request `min_p=0`. DFLASH uses its own sampled block verifier. The `--speculative-use-rejection-sampling` flag applies to the EAGLE family.
 
 The watermark applies to the target distribution at verification; the draft model proposes as usual. Rejection sampling then emits tokens from the watermarked target distribution, and only accepted tokens, including the bonus token, advance a request's watermark state.
 

@@ -328,8 +328,14 @@ class GumbelVerify(VerifyWatermark):
         verify_rows: VerifyRows,
         keep_logits: bool,
     ) -> torch.Tensor:
-        if keep_logits:
-            logits = logits.clone()
+        gated_chain = verify_rows.is_block and self.state.max_probability < 1.0
+        original = logits
+        # The CUDA selector writes dense rows, including for TP gather views
+        # whose row stride may exceed their vocabulary size.
+        if keep_logits or gated_chain:
+            logits = logits.clone(memory_format=torch.contiguous_format)
+        else:
+            logits = logits.contiguous()
         draft_token_num = verify_rows.width
         draft_tokens = verify_rows.draft_tokens.reshape(-1)
         positions = verify_rows.positions.reshape(-1)
@@ -352,6 +358,7 @@ class GumbelVerify(VerifyWatermark):
                 keys=self.rows.keys,
                 context_windows=self.rows.context_windows,
                 watermark_enabled=self.rows.enabled,
+                linear=verify_rows.is_block,
             )
         else:
             contexts, context_lengths = self.state.speculative_contexts(
@@ -372,7 +379,13 @@ class GumbelVerify(VerifyWatermark):
                 draft_token_num=draft_token_num,
                 keys=self.rows.keys,
                 watermark_enabled=self.rows.enabled,
+                linear=verify_rows.is_block,
             )
+        if gated_chain:
+            selected = self.state.admit_gated_chain(
+                req_pool_indices, context_hashes, selected, draft_token_num
+            )
+            torch.where(selected[:, None], logits, original, out=logits)
         self._forced = (req_pool_indices, context_hashes, selected)
         return logits
 

@@ -1376,6 +1376,30 @@ class TestPrepareServerArgs(CustomTestCase):
 
 
 class TestWatermarkServerArgs(CustomTestCase):
+    def test_dflash_requires_real_strict_acceptance(self):
+        def config(**overrides):
+            return ServerArgs(
+                model_path="dummy",
+                device="cuda",
+                speculative_algorithm="DFLASH",
+                enable_watermark=True,
+                **overrides,
+            )
+
+        validation_hook.check_watermark_server_args(config())
+        for field in (
+            "speculative_accept_threshold_single",
+            "speculative_accept_threshold_acc",
+        ):
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, "thresholds of 1"),
+            ):
+                validation_hook.check_watermark_server_args(config(**{field: 0.5}))
+        with envs.SGLANG_SIMULATE_ACC_LEN.override(2):
+            with self.assertRaisesRegex(ValueError, "real draft acceptance"):
+                validation_hook.check_watermark_server_args(config())
+
     def test_unknown_algorithm_refused_with_watermarking_off(self):
         with self.assertRaisesRegex(ValueError, "unknown --watermark-algorithm"):
             validation_hook.check_watermark_server_args(

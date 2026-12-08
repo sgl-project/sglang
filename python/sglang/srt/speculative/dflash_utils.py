@@ -19,6 +19,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.sampler import top_p_normalize_probs_torch
 from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
+    request_top_p_renorm,
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
@@ -1287,7 +1288,12 @@ def build_speculative_verify_target_probs(
                         - torch.logsumexp(scaled_logits, dim=-1)
                     )
                     adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
-                topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
+                topk_probs = request_top_p_renorm(
+                    topk_probs,
+                    adjusted_top_ps,
+                    sampling_info,
+                    _dflash_top_p_renorm_prob,
+                )
 
             target_probs = topk_probs.new_zeros(next_token_logits.shape)
             target_probs.scatter_(1, topk_indices, topk_probs)
@@ -1296,9 +1302,11 @@ def build_speculative_verify_target_probs(
     if not sparse_topk_applied:
         target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
         if need_top_p:
-            target_probs = _dflash_top_p_renorm_prob(
+            target_probs = request_top_p_renorm(
                 target_probs,
                 torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
+                sampling_info,
+                _dflash_top_p_renorm_prob,
             )
         if need_top_k:
             target_probs = _dflash_top_k_renorm_prob(

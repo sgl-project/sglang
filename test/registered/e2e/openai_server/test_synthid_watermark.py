@@ -11,7 +11,9 @@ from sglang.srt.sampling.watermarking.synthid.state import SynthIDStatePool
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.synthid_utils import SYNTHID_TEST_KEYS
 from sglang.test.test_utils import (
+    DEFAULT_DRAFT_MODEL_DFLASH,
     DEFAULT_DRAFT_MODEL_EAGLE3,
+    DEFAULT_TARGET_MODEL_DFLASH,
     DEFAULT_TARGET_MODEL_EAGLE3,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -20,7 +22,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=149, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=300, stage="extra-a", runner_config="1-gpu-small")
 
 _CONFIG = SynthIDConfig(keys=SYNTHID_TEST_KEYS)
 # Each prompt is over 64 tokens, so a 64-token chunked prefill splits it.
@@ -182,6 +184,31 @@ class TestSynthIDWatermarkEagle3(SynthIDServerTest):
             accept_length = meta_info["completion_tokens"] / meta_info["spec_verify_ct"]
             print(f"watermark {on}: accept length {accept_length:.2f}")
             self.assertGreater(accept_length, 1.0)
+
+
+class TestSynthIDWatermarkDFlash(SynthIDServerTest):
+    model = DEFAULT_TARGET_MODEL_DFLASH
+    extra_args = [
+        "--speculative-algorithm",
+        "DFLASH",
+        "--speculative-draft-model-path",
+        DEFAULT_DRAFT_MODEL_DFLASH,
+        "--speculative-dflash-block-size",
+        "8",
+        "--context-length",
+        "4096",
+        "--max-running-requests",
+        "8",
+        "--mem-fraction-static",
+        "0.7",
+    ]
+
+    def test_mixed_verify(self):
+        enabled = [True, False] * 4
+        outputs = self.generate(enabled)
+        self.assert_watermarked(outputs, enabled)
+        for output in outputs:
+            self.assertGreater(output["meta_info"]["spec_num_correct_drafts"], 0)
 
 
 if __name__ == "__main__":

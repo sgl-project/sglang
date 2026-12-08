@@ -340,6 +340,7 @@ A detector written from scratch instead of reusing this package must implement t
 | EAGLE and EAGLE3 speculative decoding | Verified | Tree nodes use their own ancestor-derived contexts. |
 | NEXTN speculative decoding | Verified | NEXTN resolves to the EAGLE verification path. |
 | DSPARK speculative decoding | Verified | Verify rows form a linear chain; each row's context is the committed tail followed by the earlier draft tokens. On a forced row, DSPARK's rejection-sampling accept, with or without block verification, emits exactly the watermarked token. |
+| DFLASH speculative decoding | Supported | Use a CUDA build with sampled verification and the default acceptance thresholds of 1. The target selects the marked token at each eligible row. Only committed draft tokens and the bonus token advance the watermark state. DFLASH requires `min_p=0`. |
 | Pipeline-parallel speculative decoding | Rejected | Startup validation fails closed. |
 | Other speculative algorithms | Rejected | Startup validation fails closed. |
 | `--speculative-use-rejection-sampling` | Rejected | Startup validation fails closed. |

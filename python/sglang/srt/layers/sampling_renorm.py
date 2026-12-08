@@ -64,6 +64,25 @@ def renorm_deterministic() -> bool:
     return parallel.tp_size > 1
 
 
+def request_top_p_renorm(probs, top_ps, sampling_info, renorm, *, capture_indices=None):
+    if not getattr(sampling_info, "request_filters_applied", False):
+        return renorm(probs, top_ps)
+    rows = getattr(sampling_info, "request_filtered_rows", None)
+    if rows is None:
+        # Older callers provide only effective cutoffs and the batch flag.
+        mask = top_ps == 1
+    else:
+        if rows.numel() == sampling_info.top_ps.numel():
+            return probs
+        mask = torch.zeros_like(sampling_info.top_ps, dtype=torch.bool)
+        mask.index_fill_(0, rows, True)
+        if capture_indices is not None:
+            mask = mask.index_select(0, capture_indices)
+        elif probs.shape[0] != mask.shape[0]:
+            mask = mask.repeat_interleave(probs.shape[0] // mask.shape[0])
+    return torch.where(mask.view(-1, 1), probs, renorm(probs, top_ps))
+
+
 def _top_p_renorm_prob(
     probs: torch.Tensor,
     top_p: Union[torch.Tensor, float],

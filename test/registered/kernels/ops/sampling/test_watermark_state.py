@@ -467,9 +467,8 @@ def test_speculative_tree_paths_match_tensor_reference():
         )
 
 
-@pytest.mark.parametrize("block_verification", [False, True])
-def test_dspark_chain_commits_non_speculative_contexts(block_verification):
-    from sglang.kernels.ops.speculative.dspark.dspark_accept import AcceptSampling
+@pytest.mark.parametrize("algorithm", ["dflash", "dspark", "dspark_block"])
+def test_chain_commits_non_speculative_contexts(algorithm):
 
     vocab_size = 64
     req_pool_indices = torch.tensor([0], dtype=torch.int32, device="cuda")
@@ -523,24 +522,39 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
         ),
         keep_logits=False,
     )
-    draft_probs = torch.softmax(
-        torch.randn(
-            (1, 3, vocab_size),
-            generator=torch.Generator("cuda").manual_seed(5),
-            device="cuda",
-        ),
-        dim=-1,
-    )
-    correct_len, bonus, _ = AcceptSampling.execute(
-        candidates=chain_tokens,
-        target_logits=target_logits,
-        draft_probs=draft_probs,
-        sampling_info=sampling_info,
-        draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
-        gamma=3,
-        verify_num_draft_tokens=4,
-        block_verification=block_verification,
-    )
+    if algorithm == "dflash":
+        from sglang.srt.speculative.dflash_utils import (
+            compute_dflash_sampling_correct_drafts_and_bonus,
+        )
+
+        correct_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
+            candidates=chain_tokens,
+            next_token_logits=target_logits,
+            sampling_info=sampling_info,
+            threshold_single=1.0,
+            threshold_acc=1.0,
+        )
+    else:
+        from sglang.kernels.ops.speculative.dspark.dspark_accept import AcceptSampling
+
+        draft_probs = torch.softmax(
+            torch.randn(
+                (1, 3, vocab_size),
+                generator=torch.Generator("cuda").manual_seed(5),
+                device="cuda",
+            ),
+            dim=-1,
+        )
+        correct_len, bonus, _ = AcceptSampling.execute(
+            candidates=chain_tokens,
+            target_logits=target_logits,
+            draft_probs=draft_probs,
+            sampling_info=sampling_info,
+            draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+            gamma=3,
+            verify_num_draft_tokens=4,
+            block_verification=algorithm == "dspark_block",
+        )
     assert correct_len.tolist() == [1]
     assert bonus.tolist() == [forced[1]]
 
@@ -565,6 +579,94 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
         state.watermarked_context_hashes[0, :2],
         reference.watermarked_context_hashes[0, :2],
     )
+
+
+@pytest.mark.parametrize("top_k", [8, 64])
+@pytest.mark.parametrize("max_probability", [1.0, 0.8])
+def test_chain_crossing_context_budget_matches_ordinary_steps(top_k, max_probability):
+    width, vocab = 4, 64
+    slots = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    rows = _server_rows(2, 1)
+    rows.enabled[1] = False
+    info = SimpleNamespace(
+        temperatures=torch.ones(2, 1, device="cuda"),
+        top_ks=torch.full((2,), top_k, dtype=torch.int32, device="cuda"),
+        top_ps=torch.full((2,), 0.9, device="cuda"),
+        min_ps=torch.zeros(2, device="cuda"),
+        facts=SamplingFacts(max_top_k=top_k),
+    )
+    reference, state = (
+        WatermarkState(
+            max_num_reqs=2,
+            context_window=1,
+            max_contexts_per_req=1,
+            max_probability=max_probability,
+            device="cuda",
+        )
+        for _ in range(2)
+    )
+    for each in (reference, state):
+        each.init_from_prompt(slots, [[5], [7]])
+
+    # Row 0 draws 5 after 5. With the entropy gate this first draw is
+    # unforced, so the next row is still eligible for its one history slot.
+    backing = torch.randn(
+        2,
+        width,
+        vocab + 3,
+        device="cuda",
+        generator=torch.Generator("cuda").manual_seed(17),
+    )
+    logits = backing[:, :, :vocab]
+    logits[0, 0].fill_(-torch.inf)
+    logits[0, 0, 5] = 0
+    original = backing.clone()
+    expected = logits.clone()
+    emitted = []
+    for position in range(width):
+        step = expected[:, position].contiguous()
+        _force(reference, step, slots, info, rows)
+        expected[:, position].copy_(step)
+        tokens = step.argmax(dim=-1)
+        reference.append(slots, tokens)
+        emitted.append(tokens)
+
+    emitted = torch.stack(emitted, dim=1)
+    candidates = torch.cat(
+        (torch.tensor([[5], [7]], device="cuda"), emitted[:, :-1]), dim=1
+    )
+    verify = GumbelEngine(state).bind_verify(rows)
+    result = verify.apply(
+        logits.view(-1, vocab),
+        sampling_info=info,
+        req_pool_indices=slots,
+        verify_rows=VerifyRows.block(
+            candidates, torch.arange(width, device="cuda").expand(2, -1)
+        ),
+        keep_logits=False,
+    )
+    assert torch.equal(result.view_as(expected), expected)
+    assert torch.equal(backing[:, :, vocab:], original[:, :, vocab:])
+
+    # The second request is unmarked and stops at its first rejection.
+    lengths = torch.tensor([width, 1], device="cuda", dtype=torch.int32)
+    verify.commit(
+        BlockAccept(
+            tokens=emitted,
+            accept_lens=lengths,
+            num_correct_drafts=lengths - 1,
+            bonus_tokens=emitted.gather(1, lengths.long()[:, None] - 1).flatten(),
+            new_seq_lens=1 + lengths,
+        )
+    )
+    assert state.num_watermarked_contexts.tolist() == [1, 0]
+    assert torch.equal(
+        state.watermarked_context_hashes[0], reference.watermarked_context_hashes[0]
+    )
+    assert state.contexts_tail(slots)[0].flatten().tolist() == [
+        emitted[0, -1].item(),
+        emitted[1, 0].item(),
+    ]
 
 
 def test_chain_commit_matches_explicit_accept_index():

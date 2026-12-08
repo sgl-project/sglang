@@ -194,6 +194,9 @@ class SpeculativeAlgorithm(Enum):
         graphs in the decode cuda graph runner."""
         return self.is_dflash_family()
 
+    def supports_watermark_block_verify(self) -> bool:
+        return self.is_dflash()
+
     def supports_sampling_barrier(self) -> bool:
         # Whether verify() calls the sampling barrier. Needs a GPU draft phase to
         # hide its CPU work under: NGRAM drafts on the host, so it stays sync.

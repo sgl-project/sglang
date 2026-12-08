@@ -170,7 +170,7 @@ def _select_topk_watermark_token(
         & ((cumulative - probabilities) <= top_p)
         & (probabilities >= max_probability * min_p)
     )
-    below_probability_threshold = True
+    below_probability_threshold = max_probability > 0.0
     if APPLY_ENTROPY_GATE:
         candidate_mass = tl.sum(tl.where(is_candidate, probabilities, 0.0), axis=0)
         below_probability_threshold = (
@@ -596,6 +596,7 @@ def _speculative_context_eligible_kernel(
     draft_token_num: tl.constexpr,
     max_contexts_per_req: tl.constexpr,
     HISTORY_BLOCK_SIZE: tl.constexpr,
+    CHECK_PRIOR_ROWS: tl.constexpr,
 ):
     row = tl.program_id(0)
     request_row = row // draft_token_num
@@ -624,11 +625,12 @@ def _speculative_context_eligible_kernel(
         )
         repeated |= tl.sum((previous_hashes == context_hash) & history_mask, axis=0) > 0
         history_offset += HISTORY_BLOCK_SIZE
-    for prior_position in range(draft_token_num):
-        prior_hash = tl.load(
-            context_hashes + request_row * draft_token_num + prior_position
-        ).to(tl.int32)
-        repeated |= (prior_position < draft_position) & (prior_hash == context_hash)
+    if CHECK_PRIOR_ROWS:
+        for prior_position in range(draft_token_num):
+            prior_hash = tl.load(
+                context_hashes + request_row * draft_token_num + prior_position
+            ).to(tl.int32)
+            repeated |= (prior_position < draft_position) & (prior_hash == context_hash)
     tl.store(output_eligible + row, eligible & ~repeated)
 
 
@@ -818,8 +820,7 @@ def _watermark_finalize_and_write_kernel(
     token_id = tl.min(
         tl.where(mask & (scores == max_score), token_ids, 0x7FFFFFFF), axis=0
     )
-    token_id = tl.where(max_score == -float("inf"), 0, token_id)
-    row_eligible = tl.load(eligible + row)
+    row_eligible = tl.load(eligible + row) & (max_score > -float("inf"))
     tl.store(logits + row * vocab_size + token_id, 0.0, mask=row_eligible)
     tl.store(output_token_ids + row, tl.where(row_eligible, token_id, -1))
 
@@ -903,6 +904,7 @@ def prepare_speculative_watermark_contexts_triton(
     output_eligible: torch.Tensor,
     draft_token_num: int,
     full_mask: bool,
+    check_prior_rows: bool = True,
 ) -> None:
     batch_size = req_pool_indices.shape[0]
     num_rows = batch_size * draft_token_num
@@ -936,6 +938,7 @@ def prepare_speculative_watermark_contexts_triton(
         draft_token_num=draft_token_num,
         max_contexts_per_req=watermarked_context_hashes.shape[1],
         HISTORY_BLOCK_SIZE=_HISTORY_BLOCK_SIZE,
+        CHECK_PRIOR_ROWS=check_prior_rows,
         num_warps=8,
     )
 
