@@ -1355,6 +1355,35 @@ async def dump_expert_distribution_record_async():
     )
 
 
+@app.api_route("/start_token_frequency_record", methods=["GET", "POST"])
+async def start_token_frequency_record_async():
+    """Start counting emitted token ids for --speculative-token-map. Clears the previous record."""
+    _global_state.tokenizer_manager.start_token_frequency_record()
+    return Response(content="Start recording token frequencies.\n", status_code=200)
+
+
+@app.api_route("/stop_token_frequency_record", methods=["GET", "POST"])
+async def stop_token_frequency_record_async():
+    """Stop counting emitted token ids."""
+    _global_state.tokenizer_manager.stop_token_frequency_record()
+    return Response(content="Stop recording token frequencies.\n", status_code=200)
+
+
+@app.post("/dump_token_frequency_record")
+async def dump_token_frequency_record_async(obj: Annotated[dict, Body()]):
+    """Write raw counts and a --speculative-token-map of the top ``map_size`` ids.
+
+    Body: {"output_path": "<file>.pt", "map_size": 65536}.
+    """
+    try:
+        info = _global_state.tokenizer_manager.dump_token_frequency_record(
+            obj["output_path"], int(obj.get("map_size", 65536))
+        )
+    except (KeyError, RuntimeError, ValueError) as e:
+        return ORJSONResponse({"error": str(e)}, status_code=HTTPStatus.BAD_REQUEST)
+    return ORJSONResponse(info)
+
+
 @app.post("/update_weights_from_disk")
 async def update_weights_from_disk(
     obj: Annotated[UpdateWeightFromDiskReqInput, Body()], request: Request

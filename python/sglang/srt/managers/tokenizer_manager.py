@@ -953,6 +953,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.rid_to_state: Dict[str, ReqState] = {}
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
+        # Created by the first /start_token_frequency_record.
+        self.token_frequency_recorder = None
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
@@ -3761,6 +3763,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
 
             state.finished = recv_obj.finished_reasons[i] is not None
+            if self.token_frequency_recorder is not None and isinstance(
+                recv_obj, (BatchStrOutput, BatchTokenIDOutput)
+            ):
+                self.token_frequency_recorder.add(row_output_ids(recv_obj, i))
 
             # Must run after meta_info is fully populated.
             beam_out_dict = try_build_beam_search_out_dict(recv_obj, i, meta_info)
