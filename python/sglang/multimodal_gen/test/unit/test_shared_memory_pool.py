@@ -259,18 +259,15 @@ def test_component_offload_moves_back_pageable_on_a_shared_pool(monkeypatch):
             calls.append((args, kwargs))
             return self
 
-    monkeypatch.setattr(
-        strategies,
-        "_module_reference_tensor",
-        lambda module: SimpleNamespace(device=SimpleNamespace(type="cuda")),
-    )
+    module = _Module()
+    module.register_buffer("weight", torch.empty(1, device="meta"))
     use = SimpleNamespace(component_name="transformer")
     for shared, expected in ((True, False), (False, True)):
         _share_pool(monkeypatch, shared)
         strategy = strategies.ComponentOffloadStrategy()
         monkeypatch.setattr(strategy, "wait_for_use", lambda *a, **k: None)
         calls.clear()
-        strategy.finish_use(_Module(), use, None)
+        strategy.finish_use(module, use, None)
         assert calls == [(("cpu",), {"non_blocking": expected})]
 
 
