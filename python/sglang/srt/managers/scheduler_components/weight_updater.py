@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -65,12 +65,13 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     assert_empty,
 )
+from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_memory, get_model, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -545,6 +546,14 @@ class SchedulerWeightUpdaterManager:
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             # Cannot be refused: its idle gate is the check at the top.
             self.flush_cache()
+            if scheduler is not None and get_memory().release_hicache:
+                # The HiCache host pool is off the device: free it too, so the
+                # host side of an offloaded engine is not held by KV pages.
+                release_hicache = getattr(
+                    scheduler.tree_cache, "release_memory_occupation", None
+                )
+                if release_hicache is not None:
+                    release_hicache()
             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
@@ -571,6 +580,20 @@ class SchedulerWeightUpdaterManager:
 
         if tags is None or len(tags) == 0:
             tags = GPU_MEMORY_ALL_TYPES
+
+        hicache_budget = None
+        if GPU_MEMORY_TYPE_KV_CACHE in tags and get_memory().release_hicache:
+            scheduler = self.scheduler
+            prepare = (
+                getattr(scheduler.tree_cache, "prepare_resume_memory_occupation", None)
+                if scheduler is not None
+                else None
+            )
+            if prepare is not None:
+                hicache_budget = prepare()
+            # Sample on every control rank before any of them allocates. This
+            # precedes tag filtering so an already-resumed rank still joins.
+            control_request_barrier()
 
         # Only released tags; each is cleared once its own resume succeeds.
         tags = self.offload_tags.intersection(tags)
@@ -600,6 +623,19 @@ class SchedulerWeightUpdaterManager:
                         runner.req_to_token_pool.req_to_token[0].zero_()
             scheduler = self.scheduler
             if scheduler is not None:
+                if get_memory().release_hicache:
+                    # Rebuild the host pool before any transfer can address it.
+                    resume_hicache = getattr(
+                        scheduler.tree_cache, "resume_memory_occupation", None
+                    )
+                    if resume_hicache is not None:
+                        budget_scope = (
+                            host_memory_budget_scope(hicache_budget)
+                            if hicache_budget is not None
+                            else nullcontext()
+                        )
+                        with budget_scope:
+                            resume_hicache()
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
                     queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
                     if queue is not None:
