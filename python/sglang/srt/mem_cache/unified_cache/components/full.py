@@ -165,7 +165,7 @@ class FullComponent(TreeComponent):
         # Device layer
         if EvictLayer.DEVICE in target and cd.value is not None:
             device_frees[self.component_type].append(
-                device_kv_slots(cd.value, self.tree_core.node_rotation_phase(node))
+                device_kv_slots(cd.value, self.tree_core.rotation_phase_of(node.id))
             )
             # Progress toward an eviction request and the ledger move are
             # both in allocator units (see reclaimable_value_len).
@@ -520,15 +520,7 @@ class FullComponent(TreeComponent):
     ) -> Optional[PoolTransfer]:
         if phase == ExternalLinkerLoadPhase.ABORT:
             storage, sub_pool = self.storage_and_sub_pool()
-            if transfer.start_owner is not None:
-                # Sharded load slots are one cyclic run from start_owner.
-                storage.free_units(
-                    sub_pool,
-                    transfer.device_indices,
-                    rotation_base=transfer.start_owner,
-                )
-            else:
-                storage.release_taken(sub_pool, transfer.device_indices)
+            storage.release_taken(sub_pool, transfer.device_indices)
             return None
         return transfer
 
@@ -544,10 +536,9 @@ class FullComponent(TreeComponent):
             pass
         elif isinstance(action, FreeComponentDeviceSlot):
             storage, sub_pool = self.storage_and_sub_pool()
-            for item in action.indices:
+            for indices, phase in map(unpack_device_kv_slots, action.indices):
                 # tree values are page-aligned copies of a kv row: page-exact segments
-                indices, rotation_phase = unpack_device_kv_slots(item)
-                storage.free_units(sub_pool, indices, rotation_base=rotation_phase)
+                storage.free_units(sub_pool, indices, rotation_base=phase)
         else:
             raise AssertionError(
                 f"FullComponent: unhandled ComponentAction {type(action).__name__}"

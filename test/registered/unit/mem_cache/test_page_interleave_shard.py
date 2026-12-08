@@ -873,18 +873,11 @@ class TestRotationBaseFreeNoHostSync(CustomTestCase):
                 self.assertEqual(alloc.class_free_page_counts(), [32] * N)
                 alloc.debug_check_classes()
 
-    def test_untyped_device_free_raises(self):
-        # Splitting device pages by their owners would read the class counts
-        # back; a device free without a rotation base fails instead.
+    def test_loc_derived_free_syncs(self):
+        # Control: the check above catches the sync of the untyped path.
         alloc, row = self._row(need_sort=False)
-        before = alloc.class_free_page_counts()
-        for free in (
-            lambda: alloc.free_segment(row, start_pos=0),
-            lambda: alloc.free(row),
-        ):
-            with self.assertRaisesRegex(NotImplementedError, "rotation base"):
-                free()
-        self.assertEqual(alloc.class_free_page_counts(), before)
+        with self.assertRaises(RuntimeError), self._sync_debug_error():
+            alloc.free_segment(row, start_pos=0)
 
 
 class TestEvictUntilAllocatable(CustomTestCase):
@@ -2529,24 +2522,6 @@ class TestTreeFreesCarryRotationPhase(_TreeCoreBackendCase):
     @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
     def test_tree_frees_issue_no_host_sync(self):
         self._insert_and_evict("cuda")
-
-
-class TestShardedLinkerLoadAbort(CustomTestCase):
-    def test_abort_frees_the_load_slots_by_their_start_owner(self):
-        from sglang.srt.mem_cache.unified_cache.components.base import (
-            ExternalLinkerLoadPhase,
-        )
-
-        tree, allocator = _sharded_unified_tree()
-        slots = allocator.alloc_cyclic(start_class=3, need_size=2 * PS)
-        transfer = PoolTransfer(name=PoolName.KV, device_indices=slots, start_owner=3)
-        full = tree.components[ComponentType.FULL]
-        with _spy_free_pages(allocator) as freed:
-            full.update_external_linker_load(
-                ExternalLinkerLoadPhase.ABORT, None, transfer, transfer, 2 * PS
-            )
-        self.assertEqual(freed, [(2, 3)])
-        self.assertEqual(allocator.class_free_page_counts(), [8] * N)
 
 
 class TestGatherWaitsForLayerLoad(CustomTestCase):
