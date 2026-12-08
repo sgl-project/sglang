@@ -62,27 +62,29 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
 
 
+_TORCH_CUDA_GRAPH = torch.cuda.CUDAGraph
+_TORCH_CUDA_STREAM = torch.cuda.Stream
+
+
 def _upload_cuda_graph(
     graph: torch.cuda.CUDAGraph, stream: Optional[torch.cuda.Stream]
 ) -> bool:
     """Instantiate and pre-upload a captured CUDA graph onto the device so the
     first serving-time replay does not incur a lazy upload stall."""
-    stream_ptr = getattr(stream, "cuda_stream", None)
     if (
         cuda_rt is None
-        or not isinstance(stream_ptr, int)
-        or not hasattr(graph, "instantiate")
-        or not hasattr(graph, "raw_cuda_graph_exec")
+        or not isinstance(stream, _TORCH_CUDA_STREAM)
+        or not isinstance(graph, _TORCH_CUDA_GRAPH)
     ):
         return False
     graph.instantiate()
     try:
         graph_exec = int(graph.raw_cuda_graph_exec())
-    except (RuntimeError, TypeError, ValueError):
+    except RuntimeError:
         return False
     if not graph_exec:
         return False
-    checkCudaErrors(cuda_rt.cudaGraphUpload(graph_exec, stream_ptr))
+    checkCudaErrors(cuda_rt.cudaGraphUpload(graph_exec, stream.cuda_stream))
     return True
 
 
