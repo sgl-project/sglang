@@ -1878,10 +1878,12 @@ class XPUAttentionBackend(AttentionBackend):
             self.encoder_metadata = {}
 
         # Must run before ANY decode capture (see
-        # _ensure_mla_decode_workspace's docstring) -- this is the true,
-        # final decode-batch-size ceiling, so after this call no later
-        # decode-path call ever needs to grow/reassign workspace_decode.
-        self._ensure_mla_decode_workspace(max_bs)
+        # _ensure_mla_decode_workspace's docstring). The eager decode path
+        # (init_forward_metadata) runs for any batch the scheduler can form, which
+        # can exceed max_bs (the largest captured batch size), so size for the
+        # request-slot count as well: after this call no decode-path call ever
+        # needs to grow/reassign workspace_decode while a graph holds its pointer.
+        self._ensure_mla_decode_workspace(max(max_bs, self.req_to_token.shape[0]))
 
     def init_prefill_cuda_graph_state(
         self, *, max_num_tokens: int, max_req_slots: int
@@ -1891,8 +1893,14 @@ class XPUAttentionBackend(AttentionBackend):
         Called by PrefillCudaGraphRunner before its own capture (prefill
         graphs are captured BEFORE decode graphs -- this must not rely on
         init_cuda_graph_state having already run).
+
+        Size for the request-slot count too: full_prefill_max_req can be smaller
+        than the request pool, and eager prefill can run a larger batch. A later
+        growth would reassign workspace_prefill while prefill graphs hold its pointer.
         """
-        self._ensure_mla_prefill_workspace(max_req_slots)
+        self._ensure_mla_prefill_workspace(
+            max(max_req_slots, self.req_to_token.shape[0])
+        )
 
     def _spec_query_kv_offsets(
         self,

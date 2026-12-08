@@ -390,6 +390,55 @@ class TestXPUGraphMetadata(CustomTestCase):
         )
         self.assertNotIn("intel_xpu", CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS)
 
+    def test_mla_workspaces_preallocated_once_and_never_rebound(self):
+        """MLA decode/prefill workspaces are sized once at the graph ceiling and
+        never reassigned afterwards, so pointers baked into captured graphs stay valid."""
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = None
+        backend.use_sliding_window_kv_pool = False
+        backend.use_mla = True
+        backend.page_size = 64
+        backend.max_kv_len = 4096
+        backend.max_num_pages = 64
+        backend.is_encoder_decoder = False
+        backend.device = "cpu"
+        backend.num_local_heads = 16
+        # 16 request slots > max_bs=8: eager decode can run a batch larger than the
+        # captured max_bs, so the decode workspace must be sized for the slot count.
+        backend.req_to_token = torch.zeros((16, 8), dtype=torch.int32)
+
+        def fake_workspace_size(*, num_batches, **_):
+            return 1024 * num_batches
+
+        with (
+            patch(
+                "sglang.srt.layers.attention.xpu_backend.flash_mla_decode_get_workspace_size",
+                side_effect=fake_workspace_size,
+            ),
+            patch(
+                "sglang.srt.layers.attention.xpu_backend.flash_mla_prefill_get_workspace_size",
+                side_effect=fake_workspace_size,
+            ),
+        ):
+            # Prefill capture may use fewer slots than the pool (full_prefill_max_req);
+            # the workspace must still be sized for the pool's slot count.
+            backend.init_prefill_cuda_graph_state(max_num_tokens=8, max_req_slots=8)
+            prefill_ws = backend.workspace_prefill
+            backend.init_cuda_graph_state(max_bs=8, max_num_tokens=8)
+            decode_ws = backend.workspace_decode
+
+            self.assertEqual(decode_ws.numel(), 16 * 1024)
+            self.assertEqual(prefill_ws.numel(), 16 * 1024)
+
+            # Eager and replay calls up to the slot count must not rebind.
+            # Compare object identity (not data_ptr): a reallocation can reuse the same
+            # address after the old tensor is freed, which would hide the rebind.
+            for batch_size in (1, 4, 8, 16):
+                backend._ensure_mla_decode_workspace(batch_size)
+                backend._ensure_mla_prefill_workspace(batch_size)
+            self.assertIs(backend.workspace_decode, decode_ws)
+            self.assertIs(backend.workspace_prefill, prefill_ws)
+
     def test_decode_full_graph_context_optimization_and_bakes_bound(self):
         """Verify capture bakes variant-specific max_seq_len_k bounds and replay updates dynamically."""
         page_size = 64
@@ -402,6 +451,8 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.max_num_pages = -(-max_context_len // page_size)
         backend.is_encoder_decoder = False
         backend.device = "cpu"
+        # __init__ always sets use_mla; this fixture bypasses __init__.
+        backend.use_mla = False
 
         backend.req_to_token = torch.zeros((4, max_context_len), dtype=torch.int32)
         backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
