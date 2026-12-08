@@ -18,16 +18,16 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_LENGTH,
     FINISH_MATCHED_STR,
     FINISH_MATCHED_TOKEN,
 )
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 EOS_ID = 2
 STOP_ID = 1
@@ -172,12 +172,37 @@ class TestSpecOvershootCacheLen(CustomTestCase):
         req = _make_req([101, 102], max_new_tokens=10, vocab_size=10_000)
         req.kv.kv_committed_len = 100
         req.kv.kv_allocated_len = 100
-        with mock.patch("sglang.srt.managers.schedule_batch.get_parallel") as gp:
+        with mock.patch("sglang.srt.managers.req.get_parallel") as gp:
             gp().tp_rank = 0
             req.set_finish_with_abort("boom")
         self.assertIsNone(req.finished_len)
         with get_context().override_server_args(strip_thinking_cache=False):
             self.assertEqual(req.owned_kv_len(), req.kv.kv_committed_len)
+
+    def test_prompt_only_decode_radix_cache_owns_only_the_prompt(self):
+        """Decode-computed output KV goes back as overallocated, running or finished."""
+        req = _make_req([10, 11, 12, EOS_ID], max_new_tokens=100)
+        req.kv.kv_committed_len = len(req.origin_input_ids) + 3
+        prompt_only = get_context().override_server_args(
+            strip_thinking_cache=False,
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_radix_cache_prompt_only=True,
+        )
+        with prompt_only:
+            self.assertEqual(req.owned_kv_len(), len(req.origin_input_ids))
+        req.kv.kv_committed_len = len(req.origin_input_ids) + len(req.output_ids)
+        req.update_finish_state(new_accepted_len=4)
+        with prompt_only:
+            self.assertEqual(req.owned_kv_len(), len(req.origin_input_ids))
+        with get_context().override_server_args(
+            strip_thinking_cache=False,
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+        ):
+            self.assertEqual(
+                req.owned_kv_len(), len(req.origin_input_ids) + len(req.output_ids)
+            )
 
 
 def _commit_steps(steps, *, max_new_tokens, ignore_eos):

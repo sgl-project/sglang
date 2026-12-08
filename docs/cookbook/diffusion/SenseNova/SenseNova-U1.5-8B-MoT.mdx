@@ -3,6 +3,7 @@ title: SenseNova-U1.5-8B-MoT
 description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
 metatags:
     description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
+modalities: [image]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
@@ -104,6 +105,16 @@ Submit requests concurrently so they arrive within the batching delay. Requests
 in one batch must use the same resolution, inference steps, guidance settings,
 and output options. Requests with multiple outputs or `think_mode=true` are
 executed sequentially.
+
+### CUDA graph warmup
+
+For single-image lossless generation on CUDA, warm the image sizes you serve.
+For example, add `--enable-breakable-cuda-graph true`, `--warmup-mode server`
+and `--warmup-resolutions 1024x1024` to the server command. The dense BF16 decoder
+captures its image-token layers at startup. Each conditional or unconditional
+prediction uses its own current prefix KV cache. Prompt lengths may vary.
+An unwarmed token shape runs eagerly. Dynamic batches of multiple prompts,
+high quality, think-mode requests and routed MoE decoders use the eager path.
 
 ### 5.2 Ascend NPU optimizations
 

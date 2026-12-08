@@ -7,7 +7,7 @@ import sglang.srt
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=34, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 class TestNgramMambaVerifyUpdate(CustomTestCase):
@@ -272,8 +272,12 @@ class TestMtpVerifyHookSignature(CustomTestCase):
         srt = pathlib.Path(next(iter(sglang.srt.__path__)))
         found = []
         for path in srt.rglob("*.py"):
+            source = path.read_text()
+            # A definition of the hook names it; parse only the files that do.
+            if self.HOOK not in source:
+                continue
             try:
-                tree = ast.parse(path.read_text())
+                tree = ast.parse(source)
             except SyntaxError:
                 continue
             for node in ast.walk(tree):

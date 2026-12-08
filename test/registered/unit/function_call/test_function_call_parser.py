@@ -45,7 +45,7 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 register_cpu_ci(est_time=70, suite="extra-test-cpu-intel")
 
 
@@ -2867,6 +2867,51 @@ null
         self.assertIsInstance(structural_tag, xgr.StructuralTag)
         grammar = xgr.Grammar.from_structural_tag(structural_tag)
         self.assertIsInstance(grammar, xgr.Grammar)
+
+
+class TestQwen4ToolCallParser(unittest.TestCase):
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "days": {"type": "integer"},
+                        },
+                        "required": ["city"],
+                    },
+                ),
+            )
+        ]
+        self.text = (
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+            "</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"
+            "</tool_call>"
+        )
+
+    def test_non_stream(self):
+        normal, calls = FunctionCallParser(self.tools, "qwen4").parse_non_stream(
+            self.text
+        )
+        self.assertEqual(normal, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "get_weather")
+        self.assertEqual(json.loads(calls[0].parameters), {"city": "Paris", "days": 3})
+
+    def test_stream(self):
+        parser = FunctionCallParser(self.tools, "qwen4")
+        name, args = None, ""
+        for i in range(0, len(self.text), 7):
+            _, calls = parser.parse_stream_chunk(self.text[i : i + 7])
+            for call in calls:
+                name = name or call.name
+                args += call.parameters or ""
+        self.assertEqual(name, "get_weather")
+        self.assertEqual(json.loads(args), {"city": "Paris", "days": 3})
 
 
 class TestGptOssDetector(unittest.TestCase):
@@ -6130,6 +6175,48 @@ class TestGemma4Detector(CustomTestCase):
                             call.parameters
                         )
         return normal_text, tool_calls_by_index
+
+    def test_null_and_exponent_values_round_trip(self):
+        """The Gemma 4 chat template renders None as null and small or large
+        floats in exponent form; both used to come back as JSON strings."""
+        text = (
+            "<|tool_call>call:calculate{exact:true,limit:null,tolerance:1e-05,"
+            "values:[0,-0.5,1E+21,null],x:-3,y:2.5}<tool_call|>"
+        )
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="calculate", parameters={"type": "object", "properties": {}}
+                ),
+            )
+        ]
+        expected = {
+            "exact": True,
+            "limit": None,
+            "tolerance": 1e-05,
+            "values": [0, -0.5, 1e21, None],
+            "x": -3,
+            "y": 2.5,
+        }
+
+        result = self.detector.detect_and_parse(text, tools)
+        self.assertEqual(json.loads(result.calls[0].parameters), expected)
+
+        streamed = Gemma4Detector().parse_streaming_increment(text, tools)
+        self.assertEqual(
+            json.loads("".join(call.parameters for call in streamed.calls)), expected
+        )
+
+    def test_non_numeric_bare_values_stay_strings(self):
+        """Words containing "e" and spellings float() accepts must not become
+        numbers, and overflow must not serialize as the invalid token Infinity."""
+        for value in ("e5", "true_value", "nan", "inf", "Infinity", "1e999", "1_0e2"):
+            self.assertEqual(_parse_gemma4_value(value), value)
+
+        text = "<|tool_call>call:get_weather{location:1e999}<tool_call|>"
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(result.calls[0].parameters, '{"location": "1e999"}')
 
     def test_streaming_multiple_tool_calls(self):
         """Test streaming with two consecutive tool calls."""

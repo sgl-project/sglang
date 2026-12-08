@@ -122,10 +122,68 @@ class Magi2PipelineConfig(PipelineConfig):
             conf or "unset",
         )
 
+    def check_stage_invariants(self) -> None:
+        """The stages hard-code fps, audio alignment and RoPE constants that only
+        hold for these strides and rates. A checkpoint with other strides would
+        decode at the wrong speed, geometry or audio alignment without an error."""
+        from sglang.multimodal_gen.configs.sample.magi2 import (
+            MAGI2_PREVIEW_FPS,
+            MAGI2_REFINER_FPS,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.packed_sequence import (
+            AUDIO_TIME_COMPRESSION,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.preparation import (
+            AUDIO_LATENT_FPS,
+        )
+
+        preview = self.dit_config.arch_config
+        refiner = self.refiner_dit_config.arch_config
+        preview_t, preview_h, preview_w = preview.vae_stride
+        refiner_t, refiner_h, refiner_w = refiner.vae_stride
+        vae = self.vae_config.arch_config
+        audio = self.audio_vae_config.arch_config
+        checks = {
+            "DiT spatial vae_stride equals the VAE's spatial compression": {
+                preview_h,
+                preview_w,
+                refiner_h,
+                refiner_w,
+            }
+            == {vae.scale_factor_spatial},
+            "refiner temporal vae_stride equals the VAE's temporal compression": (
+                refiner_t == vae.scale_factor_temporal
+            ),
+            "MAGI2_PREVIEW_FPS * preview stride_t == MAGI2_REFINER_FPS * refiner stride_t": (
+                MAGI2_PREVIEW_FPS * preview_t == MAGI2_REFINER_FPS * refiner_t
+            ),
+            "AUDIO_TIME_COMPRESSION is audio latents per preview latent frame": (
+                AUDIO_TIME_COMPRESSION * MAGI2_REFINER_FPS
+                == AUDIO_LATENT_FPS * preview_t
+            ),
+            "AUDIO_LATENT_FPS equals the audio VAE's latent_fps": (
+                audio.latent_fps == AUDIO_LATENT_FPS
+            ),
+            "output_audio_sample_rate equals the audio VAE's output_sample_rate": (
+                self.output_audio_sample_rate in (None, audio.output_sample_rate)
+            ),
+            "rotary_dim is the 6 * rope_bands span the Fourier RoPE produces": (
+                preview.rotary_dim == 6 * preview.rope_bands
+                and refiner.rotary_dim == 6 * refiner.rope_bands
+            ),
+        }
+        failed = [name for name, held in checks.items() if not held]
+        if failed:
+            raise ValueError(
+                "MAGI-2 stage constants disagree with the model configs: "
+                + "; ".join(failed)
+            )
+
     def validate_server_args(self, server_args) -> None:
         super().validate_server_args(server_args)
         self._warn_about_allocator()
         self._stream_text_encoder_by_default(server_args)
+        self.check_stage_invariants()
 
         if server_args.enable_cfg_parallel:
             raise ValueError(

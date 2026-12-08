@@ -179,7 +179,7 @@ class DsparkDraftSampler:
         return self.step_logits
 
     def prepare_step(self, *, bs: int, sampling_info) -> None:
-        self._force_greedy.set(sampling_info is None)
+        self._force_greedy.set(sampling_info.facts.all_greedy)
 
     def __call__(self, hidden_states, input_ids, req_pool_indices):
         bs = hidden_states.shape[0] // self.query_token_num
@@ -343,6 +343,8 @@ def _int8_markov_walk_unsupported_reason(
     if online_estimator:
         return "the online acceptance estimator reads greedy rows' step logits"
     head = draft_model.markov_head
+    if head.step_logits_activation is not None:
+        return "the walk samples base + bias, not its activation"
     if head.vocab_shard is not None:
         return "markov_w2 is vocab-sharded over the TP ranks"
     # The fused greedy step's test: the bias is exactly W2 W1[prev].
