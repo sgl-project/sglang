@@ -114,6 +114,16 @@ class MlxModelRunnerStub(ModelRunner):
     # that path working instead of raising AttributeError.
     prefill_aware_swa = False
 
+    # No calibration namespace on the MLX path. The base ModelRunner assigns this
+    # in _init_kv_cache_scale_fingerprint(), called from its full load_model(),
+    # which this lightweight override skips. build_kv_cache() reads
+    # `model_runner.kv_cache_scale_fingerprint` unconditionally while the
+    # scheduler constructs the KV cache, so default to None as a class attribute
+    # to keep that path working instead of raising AttributeError. None is also
+    # the value the base path yields when hierarchical cache and decode offload
+    # are both off, which is always the case here.
+    kv_cache_scale_fingerprint = None
+
     @property
     def logical_max_total_num_tokens(self) -> int:
         """MLX pool slots already count logical tokens; no DCP expansion applies."""
