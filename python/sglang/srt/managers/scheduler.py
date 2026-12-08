@@ -3876,8 +3876,9 @@ class Scheduler(
             # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
-            if isinstance(req.to_finish, FINISH_ABORT) or isinstance(
-                req.finished_reason, FINISH_ABORT
+            # A pending dLLM abort is retired directly below, before media assembly.
+            if isinstance(req.finished_reason, FINISH_ABORT) or (
+                self.dllm_config is None and isinstance(req.to_finish, FINISH_ABORT)
             ):
                 self.init_req_max_new_tokens(req)
                 self._add_request_to_queue(req)

@@ -111,6 +111,24 @@ class TestMultimodalTokensPadding(CustomTestCase):
         self.assertEqual(parent.mm_items[0].offsets, [(3, 7), (10, 14)])
         self.assertNotIn("session_full_embedding_tokens", item.model_specific_data)
 
+    def test_packed_branch_with_a_discarded_item_stays_on_the_per_item_path(self):
+        from sglang.srt.managers.mm_schedule import _item_overlap
+
+        first = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(3, 4), (6, 7)])
+        dropped = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(12, 13)])
+        parent = MultimodalInputs(
+            mm_items=[first, dropped], image_offsets=[3, 6, 12], image_pad_len=[2, 2, 2]
+        )
+        branch = Session._trim_llava_inputs(parent, 10)
+        appended = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(10, 11)])
+        branch.merge(
+            MultimodalInputs(mm_items=[appended], image_offsets=[10], image_pad_len=[2])
+        )
+        self.assertTrue(branch.has_clipped_embedding_spans)
+        self.assertIsNone(_item_overlap(branch.mm_items[1], 10, 12))
+        self.assertEqual(_item_overlap(branch.mm_items[2], 10, 12), 2)
+        self.assertEqual(dropped.offsets, [(12, 13)])
+
     def test_appended_turn_preserves_saved_image_keys(self):
         # Branch twice from A, first with B and then with A. The tokens and
         # feature positions must agree with one-shot padding on both branches.
