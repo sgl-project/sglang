@@ -791,7 +791,10 @@ class TestFa4PrefillMhaCompanionOnCuda(CustomTestCase):
         runner._fa4_prefill_lacks_qv = fa4_prefill_lacks_qv
         runner._capture_chunked_prefix = False
         runner.dllm_attention = None
-        runner.model_runner = SimpleNamespace(attn_backend=SimpleNamespace())
+        # Not DSA: the prefix decision is the FA4 one under test.
+        attn_backend = SimpleNamespace()
+        attn_backend.resolve = lambda _mode: attn_backend
+        runner.model_runner = SimpleNamespace(attn_backend=attn_backend)
         return runner
 
     def _batch(self, prefix_len):
