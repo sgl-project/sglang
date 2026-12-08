@@ -1,12 +1,6 @@
 """FlashInfer-based kernels for GDN (Gated Delta Network) linear attention.
 
 Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
-
-SM90 (Hopper) and SM100 (Blackwell): decode, prefill, and MTP verify. Decode
-reads and writes the pool in place on both; SM90 prefill runs on a float32
-copy of the state.
-
-Requires flashinfer >= 0.6.14.
 """
 
 from __future__ import annotations
@@ -247,8 +241,6 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
 
     Decode reads and writes the state pool in place through pool indices on
     SM90 and SM100; prefill and MTP verify are supported on both.
-
-    Requires flashinfer >= 0.6.14.
     """
 
     uses_state_checkpoints = True
@@ -274,9 +266,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             raise RuntimeError("FlashInfer GDN decode kernel is unavailable.")
 
         sm_major = torch.cuda.get_device_capability()[0]
-        # SM90 and SM120 run chunked prefill on a float32 copy of the state (the
-        # SM120 kernel only accepts float32); SM100 uses the pool dtype directly.
+        # extend() runs prefill on a gathered copy of each state: float32 on SM90
+        # and SM120 (the SM120 kernel only accepts float32), the pool dtype on SM100.
         self._prefill_needs_fp32_state = sm_major < 10 or sm_major >= 12
+        # The SM100 verify kernel indexes its intermediate-state workspace by
+        # batch position, so it needs one with exactly B rows.
         self._verify_needs_exact_batch_workspace = sm_major >= 10
         self.supports_target_verify = flashinfer_gdn_verify_supported(
             torch.cuda.get_device_capability()
@@ -301,7 +295,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             raise RuntimeError("FlashInfer GDN MTP (verify) kernel is unavailable.")
 
         if sm_major >= 10 and mtp_bf16_fn is not None:
-            # Adapt bf16 kernel to fp32 kernel interface so target_verify needs no branching.
+            # Adapt the bf16 kernel to the fp32 kernel interface so target_verify
+            # needs no branching.
             def _mtp_bf16_adapted(
                 q,
                 k,
@@ -802,7 +797,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         stable_rows: bool = False,
         **kwargs,
     ) -> torch.Tensor:
-        # MTP verify using FlashInfer gated_delta_rule_mtp kernel (SM90 + SM100+).
+        # MTP verify using FlashInfer gated_delta_rule_mtp kernel (SM90 and SM100).
         if retrieve_parent_token is not None:
             raise RuntimeError(
                 "FlashInfer GDN verify kernel only supports topk=1 "
@@ -828,7 +823,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         if intermediate_states_buffer is not None and (
             self._verify_needs_exact_batch_workspace or stable_rows
         ):
-            # FlashInfer writes positional rows; isolate them in exact-B scratch.
+            # FlashInfer writes rows by batch position; hand it exactly B rows.
             (
                 intermediate_states_buffer_mtp,
                 copy_verify_intermediate_back,

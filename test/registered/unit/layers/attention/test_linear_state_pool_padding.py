@@ -63,7 +63,7 @@ class TestLinearStatePoolPadding(CustomTestCase):
         torch.testing.assert_close(states[2:], torch.full((6, 1, 4, 4), 19.0))
         torch.testing.assert_close(result, torch.full((1, 4, 1, 4), 7.0))
 
-    def test_flashinfer_prefill_uses_the_same_sink_for_every_architecture(self):
+    def test_flashinfer_prefill_uses_the_same_sink_for_either_state_dtype(self):
         """Empty prefill lanes neither gather reserved-tail state nor scatter into it."""
         for needs_fp32_state in (True, False):
             with self.subTest(needs_fp32_state=needs_fp32_state):
