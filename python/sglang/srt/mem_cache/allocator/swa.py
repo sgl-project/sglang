@@ -185,6 +185,28 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return self._swa_req_ring
 
     @property
+    def frees_follow_forward_stream(self) -> bool:
+        # A subclass can add pools or reuse paths, so it answers for itself.
+        return (
+            type(self) is SWATokenToKVPoolAllocator and self._members_follow_forward()
+        )
+
+    @property
+    def frees_act_at_once(self) -> bool:
+        return (
+            self.full_attn_allocator.frees_act_at_once
+            or self.swa_attn_allocator.frees_act_at_once
+        )
+
+    def _members_follow_forward(self) -> bool:
+        """Whether both pools free behind the forward stream, with no request ring."""
+        return (
+            not self._swa_req_ring
+            and self.full_attn_allocator.frees_follow_forward_stream
+            and self.swa_attn_allocator.frees_follow_forward_stream
+        )
+
+    @property
     def swa_ring_cost_tokens(self) -> int:
         return self._swa_ring_cost
 
