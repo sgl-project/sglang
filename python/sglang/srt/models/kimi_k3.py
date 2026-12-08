@@ -867,6 +867,7 @@ class KimiK3MoE(nn.Module):
             self.routed_expert_norm = None
             self.routed_expert_up_proj = None
         self._latent_dwdp = False
+        # TODO: rename kda_dwdp to dense_dwdp once all dense families are unified.
         if self.use_latent_moe and kda_dwdp is not None and kda_dwdp.latent is not None:
             kda_dwdp.latent.register(
                 layer_idx,
@@ -884,7 +885,11 @@ class KimiK3MoE(nn.Module):
                     ),
                     ("gate", "replicated", self.gate),
                 ),
-                on_bind=lambda: setattr(self, "_latent_dwdp", True),
+                on_bind=lambda labels: setattr(
+                    self,
+                    "_latent_dwdp",
+                    "routed_expert_down_proj" in labels or "gate" in labels,
+                ),
             )
 
         # Static eligibility for fusing the latent all-reduce with the RMSNorm

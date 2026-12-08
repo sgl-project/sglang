@@ -117,7 +117,7 @@ class DwdpWeights:
         *,
         owner,
         projs: Sequence[Tuple[str, str, object]],
-        on_bind: Optional[Callable[[], None]] = None,
+        on_bind: Optional[Callable[[Sequence[str]], None]] = None,
     ) -> None:
         """Register candidate ``(label, kind, proj)`` entries for all-or-nothing commit in ``build()``."""
         if layer_idx not in self._unit_index:
@@ -179,6 +179,7 @@ class DwdpWeights:
             )
         if not committed_indices:
             return
+        committed_labels = tuple(slot_schema[idx][0] for idx in committed_indices)
         for li in self.layers:
             owner, projs, on_bind = self._candidates[li]
             entries = [
@@ -191,7 +192,7 @@ class DwdpWeights:
             ]
             self._bind_entries(li, owner=owner, entries=entries)
             if on_bind is not None:
-                on_bind()
+                on_bind(committed_labels)
 
     def bind_pair(self, layer_idx: int, *, owner, in_proj, out_proj) -> None:
         entries: List[Tuple[str, object, int]] = []
