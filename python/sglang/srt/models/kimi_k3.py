@@ -1790,10 +1790,10 @@ class KimiK3MoE(nn.Module):
 
         if buf is None:
             latent = k3_sp_collective.sp_partial_rows(
-                "moe_latent", hidden_states, self.moe_hidden_size
+                k3_sp_collective.SP_MOE_LATENT, hidden_states, self.moe_hidden_size
             )
             shared_output = k3_sp_collective.sp_partial_rows(
-                "moe_shared", hidden_states, hidden_size
+                k3_sp_collective.SP_MOE_SHARED, hidden_states, hidden_size
             )
         else:
             latent = buf[:latent_numel].view(num_tokens, self.moe_hidden_size)
@@ -1908,6 +1908,13 @@ class KimiK3MoE(nn.Module):
         # starts; only `a`'s producer can still be in flight at PDL entry.
         return _add3(out, shared_output, prefix_sum, prefetch_bc=True)
 
+    def ar_fusion_buffer_width(self, hidden_size: int) -> Optional[int]:
+        """Width of the ``k3_ar_fusion.MOE_LATENT_SHARED`` buffer that
+        :meth:`_forward_fused` reads outside SP, or None when it never runs."""
+        if not self._eligible_for_fused_front:
+            return None
+        return self.moe_hidden_size + hidden_size
+
     def sp_partial_widths(self, hidden_size: int) -> dict[str, int]:
         """``k3_sp_collective.sp_partial_rows`` buffers (name -> width) that
         :meth:`_forward_sp_rows` reads: those of ``_forward_fused(scatters=True)``."""
@@ -1917,7 +1924,10 @@ class KimiK3MoE(nn.Module):
             or not self._eligible_for_fused_front
         ):
             return {}
-        return {"moe_latent": self.moe_hidden_size, "moe_shared": hidden_size}
+        return {
+            k3_sp_collective.SP_MOE_LATENT: self.moe_hidden_size,
+            k3_sp_collective.SP_MOE_SHARED: hidden_size,
+        }
 
     def _forward_sp_rows(
         self,
@@ -4424,15 +4434,29 @@ class KimiK3LinearForCausalLM(nn.Module):
 
     def _reserve_layernorm_sp_buffers(self) -> None:
         """Create LayerNorm SP's multicast buffers before the KV cache is sized."""
+        hidden_size = self.config.hidden_size
+        fusion_widths: dict[str, int] = {}
         partial_widths: dict[str, int] = {}
         for layer in self.model.layers:
-            if isinstance(layer, PPMissingLayer) or not isinstance(
-                layer.mlp, KimiK3MoE
-            ):
+            if isinstance(layer, PPMissingLayer):
                 continue
-            partial_widths.update(layer.mlp.sp_partial_widths(self.config.hidden_size))
+            if layer.self_attn.all_reduce_fusion:
+                fusion_widths[k3_ar_fusion.ATTN_O_PROJ] = (
+                    layer.self_attn.o_proj.weight.shape[0]
+                )
+            if not isinstance(layer.mlp, KimiK3MoE):
+                continue
+            moe_width = layer.mlp.ar_fusion_buffer_width(hidden_size)
+            if moe_width is not None:
+                fusion_widths[k3_ar_fusion.MOE_LATENT_SHARED] = moe_width
+            partial_widths.update(layer.mlp.sp_partial_widths(hidden_size))
+        # The all-reduce fusion buffers bind first: they have no NCCL fallback,
+        # and the SP buffers that can fall back would otherwise bind ahead of them.
+        if k3_ar_fusion.enabled():
+            for name, width in fusion_widths.items():
+                k3_ar_fusion.symm_buffer(name, 1, width, torch.bfloat16)
         k3_sp_collective.reserve_sp_buffers(
-            gather_width=self.config.hidden_size, partial_widths=partial_widths
+            gather_width=hidden_size, partial_widths=partial_widths
         )
 
 

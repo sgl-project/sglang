@@ -38,6 +38,11 @@ _O_PROJ = "sp_o_proj"  # TP-partial o_proj output, read by the pull RS
 _ALL_GATHER = "sp_all_gather"  # full-batch output of the direct AG
 _ATTN_RES_AG = "sp_attn_res_ag"  # ... and of its attention-residual fusion
 
+# sp_partial_rows names of the SP MoE's two TP-partial sums; reserve_sp_buffers
+# callers pass the same names, or the reservation creates buffers nothing reads.
+SP_MOE_LATENT = "moe_latent"
+SP_MOE_SHARED = "moe_shared"
+
 
 class _State:
     def __init__(self, group: GroupCoordinator, lease: WorkspaceLease):

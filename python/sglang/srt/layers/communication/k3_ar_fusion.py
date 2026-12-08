@@ -185,15 +185,12 @@ def _max_buffer_rows() -> int:
     return int(schedule.max_prefill_tokens or 0)
 
 
-# Cached in place of a buffer whose rendezvous got no multicast mapping on some
-# rank, so the collective rendezvous is attempted once per name, not per call.
-_NO_MULTICAST = object()
-
-
-def _create_buffer(name: str, width: int, dtype: torch.dtype, group_name: str):
-    """One symmetric buffer, rendezvoused once, or ``_NO_MULTICAST``.
-    ``empty_strided_p2p`` skips the caching allocator, so this is right for a
-    persistent buffer only. Collective over ``group_name``."""
+def _create_buffer(
+    name: str, width: int, dtype: torch.dtype, group_name: str
+) -> _Buffer | Literal[False]:
+    """One symmetric buffer, rendezvoused once, or False when some rank got no
+    multicast mapping. ``empty_strided_p2p`` skips the caching allocator, so this
+    is right for a persistent buffer only. Collective over ``group_name``."""
     import torch.distributed as dist
     from torch._C._distributed_c10d import _SymmetricMemory
     from torch.distributed.distributed_c10d import _resolve_process_group
@@ -228,7 +225,9 @@ def _create_buffer(name: str, width: int, dtype: torch.dtype, group_name: str):
             width,
             region.numel() * region.element_size() / (1024 * 1024),
         )
-        return _NO_MULTICAST
+        # False, not None: ctx.get_buffer would take None as not created yet
+        # and redo the collective rendezvous on every call
+        return False
     buf = _Buffer(
         region=region,
         base=int(region.data_ptr()),
@@ -285,7 +284,7 @@ def _get_buffer(
     buf = ctx.get_buffer(
         f"k3_symm:{name}", lambda: _create_buffer(name, width, dtype, group_name)
     )
-    return None if buf is _NO_MULTICAST else buf
+    return None if buf is False else buf
 
 
 def find_mc_ptr(x: torch.Tensor) -> Optional[int]:

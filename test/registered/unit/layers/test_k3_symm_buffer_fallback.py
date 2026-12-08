@@ -11,7 +11,7 @@ from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 MAX_ROWS = 16
 WORLD_SIZE = 4
@@ -119,7 +119,10 @@ class TestReserveLayerNormSpBuffers(CustomTestCase):
             return None
 
         parallel = SimpleNamespace(tp_group=SimpleNamespace(world_size=WORLD_SIZE))
-        partial_widths = {"moe_latent": 6, "moe_shared": 8}
+        partial_widths = {
+            k3_sp_collective.SP_MOE_LATENT: 6,
+            k3_sp_collective.SP_MOE_SHARED: 8,
+        }
         with (
             patch.object(k3_sp_collective, "_sp_multicast", lambda: True),
             patch.object(k3_ar_fusion, "try_symm_buffer", try_symm_buffer),
@@ -141,6 +144,56 @@ class TestReserveLayerNormSpBuffers(CustomTestCase):
                 k3_sp_collective.sp_partial_rows(name, like, width)
         self.assertEqual(set(requested), reserved)
         self.assertEqual(len(reserved), 3)
+
+
+class TestKimiK3ReservationOrder(CustomTestCase):
+    def test_fusion_buffers_bind_before_sp_buffers(self):
+        """The all-reduce fusion buffers have no NCCL fallback, so they must bind
+        before the SP buffers, which can fall back, take multicast resources."""
+        from sglang.srt.models.kimi_k3 import KimiK3LinearForCausalLM, KimiK3MoE
+
+        partial_widths = {
+            k3_sp_collective.SP_MOE_LATENT: 4,
+            k3_sp_collective.SP_MOE_SHARED: 8,
+        }
+        layer = SimpleNamespace(
+            self_attn=SimpleNamespace(
+                all_reduce_fusion=True,
+                o_proj=SimpleNamespace(weight=torch.empty(8, 2)),
+            ),
+            mlp=KimiK3MoE.__new__(KimiK3MoE),
+        )
+        model = SimpleNamespace(
+            config=SimpleNamespace(hidden_size=8),
+            model=SimpleNamespace(layers=[layer]),
+        )
+        calls = []
+        with (
+            patch.object(KimiK3MoE, "ar_fusion_buffer_width", lambda self, h: 12),
+            patch.object(
+                KimiK3MoE, "sp_partial_widths", lambda self, h: partial_widths
+            ),
+            patch.object(k3_ar_fusion, "enabled", lambda: True),
+            patch.object(
+                k3_ar_fusion,
+                "symm_buffer",
+                lambda name, rows, width, dtype: calls.append((name, width)),
+            ),
+            patch.object(
+                k3_sp_collective,
+                "reserve_sp_buffers",
+                lambda **kwargs: calls.append(("sp", kwargs)),
+            ),
+        ):
+            KimiK3LinearForCausalLM._reserve_layernorm_sp_buffers(model)
+        self.assertEqual(
+            calls,
+            [
+                (k3_ar_fusion.ATTN_O_PROJ, 8),
+                (k3_ar_fusion.MOE_LATENT_SHARED, 12),
+                ("sp", {"gather_width": 8, "partial_widths": partial_widths}),
+            ],
+        )
 
 
 if __name__ == "__main__":
