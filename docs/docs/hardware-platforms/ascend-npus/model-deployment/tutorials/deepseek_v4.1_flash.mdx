@@ -836,60 +836,6 @@ sgl-router \
     --port 6688
 ```
 
-### Mooncake PD request example
-
-After the Router starts, open another terminal on the same host and send this example request to its endpoint. The model name matches the A3 script. For A5, use the `SERVED_MODEL_NAME` value configured in its script.
-
-```bash
-curl http://127.0.0.1:6688/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"dsv41","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
-```
-
-This is an example request for checking the PD service. A successful request returns an OpenAI-compatible Chat Completions response like the one shown below. The response fields and values are illustrative. The response ID, creation time, generated content, and token counts vary between requests.
-
-```json
-{
-  "id": "chatcmpl-example",
-  "object": "chat.completion",
-  "created": 1796355593,
-  "model": "dsv41",
-  "choices": [
-    {
-      "index": 0,
-      "message": {
-        "role": "assistant",
-        "content": "Hello! How can I help you?",
-        "reasoning_content": null
-      },
-      "logprobs": null,
-      "finish_reason": "stop",
-      "matched_stop": 1
-    }
-  ],
-  "usage": {
-    "prompt_tokens": 5,
-    "total_tokens": 17,
-    "completion_tokens": 12,
-    "prompt_tokens_details": null,
-    "reasoning_tokens": 0,
-    "completion_tokens_details": {
-      "reasoning_tokens": 0
-    }
-  },
-  "metadata": {
-    "weight_version": "default",
-    "weight_versions": [
-      {
-        "version": "default",
-        "start": 0,
-        "end": 12
-      }
-    ]
-  }
-}
-```
-
 ### HiCache with Mooncake storage
 
 This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACHE_RATIO` for your workload, replace the IP placeholders and backend tag, and use a Mooncake-compatible SGLang/Ascend environment.
@@ -908,22 +854,25 @@ This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACH
 
 ## Functional verification
 
-Once the server prints `The server is fired up and ready to roll!` in the terminal, it is ready to accept requests. For
-more testing examples (health checks, Generate, Chat Completions, and port usage), see
-[Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
+After the service starts, invoke the model by sending a prompt. Before running the command, set `HOST` to the server host address and `PORT` to the service port. For a multi-node deployment, use the address of the service endpoint reachable from the client, typically the rank-0 node (`MASTER_ADDR`).
 
-Send a chat completion request to the service endpoint on port `30000`:
+```bash
+# Set HOST to the server host address (for example, localhost).
+# Set PORT to the listening port of the endpoint you are requesting: 30000 for a unified SGLang service or 6688 for the Mooncake PD Router shown above.
+HOST=localhost
+PORT=30000
 
-```shell
-curl -i http://127.0.0.1:30000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"dsv41","messages":[{"role":"user","content":"Hello"}]}'
+curl "http://${HOST}:${PORT}/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "dsv41",
+    "messages": [{"role": "user", "content": "What is the capital of France?"}]
+  }'
 ```
 
-Expected result: an HTTP 200 response containing a generated answer.
+Expected result: an HTTP 200 response containing generated text with "Paris".
 
-For a multi-node deployment, send the request to the service endpoint reachable from the client, typically on the
-rank-0 node (`MASTER_ADDR`). The service output is displayed in the terminal on each node.
+Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests. For more testing examples (health checks, Generate, Chat Completions, and port usage), see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
 
 ## Accuracy evaluation
 
