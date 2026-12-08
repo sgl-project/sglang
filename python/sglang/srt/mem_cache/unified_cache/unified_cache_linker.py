@@ -271,6 +271,15 @@ class UnifiedCacheLinker(ABC):
 
         Return ``None`` to use the standard single-source path, or ``(pages, submit)``
         where ``pages == 0`` skips prefetch.
+
+        Contract for overrides:
+        - Even when ``submit_lookup()`` normally returns a tuple, ``result`` falls
+          back to ``[]`` on single-rank lookup errors, cancellation, or discard.
+        - Overrides must still participate unconditionally in ``reduce`` (e.g. with
+          an all-zero mask) when ``result == []`` instead of returning early.
+        - Do not acquire leases or resources that rely on ``submit`` being called;
+          the wrapper may still reject the returned plan (e.g. ``bidir_prefix_len``)
+          without invoking ``submit``.
         """
         return None
 
