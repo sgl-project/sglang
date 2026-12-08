@@ -18,10 +18,7 @@ from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import CommonKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
-from sglang.srt.disaggregation.prefill import (
-    _PP_PD_EARLY_SEND_STATE_TYPES,
-    SchedulerDisaggregationPrefillMixin,
-)
+from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
@@ -48,9 +45,14 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.managers.scheduler_pp_mixin import (
+    _PP_PD_EARLY_SEND_STATE_TYPES,
+    SchedulerPPMixin,
+)
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -1058,7 +1060,7 @@ class _ForwardEvent:
         self.ready = True
 
 
-class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin):
+class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
     def __init__(self, is_last_rank):
         self.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
         self.model_config = SimpleNamespace(num_hidden_layers=8)
@@ -1077,9 +1079,7 @@ class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin):
             sender = req.disagg_kv_sender
             wait_event = sender._next_send_wait_event
             sender._next_send_wait_event = None
-            self.sent.append(
-                (req.rid, end_idx == len(req.origin_input_ids), kwargs, wait_event)
-            )
+            self.sent.append((req.rid, end_idx, kwargs, wait_event))
 
         self._send_kv = send
 
@@ -1125,38 +1125,17 @@ def _launched(reqs, forward_iter, chunked_req=None):
 
 
 def _sampled(*token_ids, customized_info=None):
-    return GenerationBatchResult(
+    return SimpleNamespace(
         next_token_ids=torch.tensor(token_ids),
         logits_output=SimpleNamespace(
             customized_info=customized_info, auxiliary_device_output=None
         ),
+        forward_auxiliary_output=None,
+        auxiliary_host_output=None,
     )
 
 
 class TestPPPrefillEarlySend(CustomTestCase):
-    def test_auxiliary_output_keeps_last_stage_on_result_path(self):
-        self.enterContext(published_topology(pp_size=2))
-        req = _early_req("done", 1)
-        batch = _launched([req], 1)
-        for field in (
-            "forward_auxiliary_output",
-            "auxiliary_host_output",
-            "auxiliary_device_output",
-        ):
-            with self.subTest(field=field):
-                last = _PPEarlySendScheduler(is_last_rank=True)
-                result = _sampled(7)
-                owner = (
-                    result.logits_output
-                    if field == "auxiliary_device_output"
-                    else result
-                )
-                setattr(owner, field, object())
-                last._pp_pd_early_send_last_chunks(batch, result, _ForwardEvent())
-                last._pp_pd_flush_early_sends()
-                self.assertFalse(last.sent)
-                self.assertFalse(last.disagg_prefill_early_send_pending)
-
     def test_stage_sends_last_chunk_at_its_forward_and_leaves_aux_to_last_stage(self):
         self.enterContext(published_topology(pp_size=2))
         done = _early_req("done", 1)
@@ -1170,7 +1149,9 @@ class TestPPPrefillEarlySend(CustomTestCase):
         stage = _PPEarlySendScheduler(is_last_rank=False)
         stage._pp_pd_early_send_last_chunks(batch, None, launch_event)
         no_aux = dict(first_output_id=None, send_aux=False)
-        self.assertEqual(stage.sent, [("done", True, no_aux, launch_event)])
+        self.assertEqual(
+            stage.sent, [("done", len(done.origin_input_ids), no_aux, launch_event)]
+        )
         self.assertEqual(stage.disagg_prefill_early_sent_rids, {"done"})
 
         # The last stage waits for its forward's first token, then sends it as aux.
@@ -1182,7 +1163,15 @@ class TestPPPrefillEarlySend(CustomTestCase):
         ready.ready = True
         last._pp_pd_flush_early_sends()
         self.assertEqual(
-            last.sent, [("done", True, dict(first_output_id=7, send_aux=True), None)]
+            last.sent,
+            [
+                (
+                    "done",
+                    len(done.origin_input_ids),
+                    dict(first_output_id=7, send_aux=True),
+                    None,
+                )
+            ],
         )
         self.assertFalse(last.disagg_prefill_early_send_pending)
 
@@ -1206,6 +1195,23 @@ class TestPPPrefillEarlySend(CustomTestCase):
         last._pp_pd_flush_early_sends(block_upto_forward_iter=6)
         self.assertEqual([s[0] for s in last.sent], ["done"])
         self.assertEqual(last.sent[0][2], dict(first_output_id=3, send_aux=True))
+
+    def test_last_stage_keeps_auxiliary_output_on_the_result_path(self):
+        self.enterContext(published_topology(pp_size=2))
+        batch = _launched([_early_req("done", 1)], 5)
+        for location in ("sampling", "forward", "host"):
+            with self.subTest(location=location):
+                result = _sampled(7)
+                if location == "sampling":
+                    result.logits_output.auxiliary_device_output = object()
+                elif location == "forward":
+                    result.forward_auxiliary_output = object()
+                else:
+                    result.auxiliary_host_output = object()
+                last = _PPEarlySendScheduler(is_last_rank=True)
+                last._pp_pd_early_send_last_chunks(batch, result, _ForwardEvent())
+                self.assertFalse(last.disagg_prefill_early_send_pending)
+                self.assertEqual(last.sent, [])
 
     def test_stage_keeps_the_aux_for_a_decode_that_runs_pp(self):
         # A decode rank that never pulls the last stage reads its aux from this
@@ -1272,8 +1278,13 @@ class TestPPPrefillEarlySend(CustomTestCase):
             )
         )
 
-        def enabled(is_mla=False, state_types=()):
+        def enabled(is_mla=False, state_types=(), tree_cache=None):
             stage = _PPEarlySendScheduler(is_last_rank=False)
+            stage.tree_cache = (
+                UnifiedRadixCache.__new__(UnifiedRadixCache)
+                if tree_cache is None
+                else tree_cache
+            )
             stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
                 kv_manager=SimpleNamespace(
                     is_mla_backend=is_mla,
@@ -1289,6 +1300,18 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertTrue(enabled())  # on by default
         with envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False):
             self.assertFalse(enabled())
+
+        # FlexKV subclasses RadixCache; cache plugins may use another base.
+        class FlexKVLikeCache(RadixCache):
+            pass
+
+        for cache in (
+            RadixCache.__new__(RadixCache),
+            FlexKVLikeCache.__new__(FlexKVLikeCache),
+            Mock(),
+        ):
+            with self.subTest(cache_type=type(cache).__name__):
+                self.assertFalse(enabled(tree_cache=cache))
         self.assertTrue(enabled(is_mla=True))
         # Layouts no token-exact check covered keep the result path.
         for state_type in (StateType.SWA, StateType.DSA, StateType.MAMBA):
