@@ -515,14 +515,10 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   OutputVec out_vec;
 #pragma unroll
   for (uint32_t i = 0; i < 4; ++i) {
-    float scaled_val0 = results[2 * i + 0] * inv_scale;
-    float scaled_val1 = results[2 * i + 1] * inv_scale;
-    if constexpr (kRoundToBF16) {
-      // Padded expert slots can be uninitialized during graph capture.
-      scaled_val0 = fminf(scaled_val0, math::FP8_E4M3_MAX);
-      scaled_val1 = fminf(scaled_val1, math::FP8_E4M3_MAX);
-    }
-    out_vec[i] = pack_fp8(scaled_val0, scaled_val1);
+    const float scaled_val0 = results[2 * i + 0] * inv_scale;
+    const float scaled_val1 = results[2 * i + 1] * inv_scale;
+    // The BF16 reference quantizer preserves NaNs, including SiLU(-inf).
+    out_vec[i] = pack_fp8<kRoundToBF16>(scaled_val0, scaled_val1);
   }
 
   PDLTriggerSecondary<kUsePDL>();
@@ -608,7 +604,7 @@ struct SiluAndMulContigPostQuantKernel {
           .with_device(device)
           .verify(output_scale);
       RuntimeCheck(
-          (SM.unwrap() == num_groups && SG.unwrap() == 1) || (SM.unwrap() == 1 && SG.unwrap() >= M.unwrap()),
+          output_scale.is_contiguous() || (SM.unwrap() == 1 && SG.unwrap() >= M.unwrap()),
           "invalid FP32 scale strides");
       scale_stride_m = static_cast<uint32_t>(SM.unwrap());
       scale_stride_g = static_cast<uint32_t>(SG.unwrap());

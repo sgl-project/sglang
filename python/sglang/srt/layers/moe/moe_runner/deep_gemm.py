@@ -86,7 +86,6 @@ else:
     _legacy_silu_and_mul = None
 
 
-_FUSE_DG_ACT_QUANT = get_bool_env_var("SGLANG_DEEPGEMM_FUSE_ACTIVATION_QUANT", "false")
 _masked_standard_layout_memory_budget_bytes: Optional[int] = None
 
 
@@ -478,7 +477,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states_scale)
 
         fused_bf16_quant = (
-            _FUSE_DG_ACT_QUANT
+            envs.SGLANG_DEEPGEMM_FUSE_ACTIVATION_QUANT.get()
             and _is_cuda
             and self.config.activation == "silu"
             and self.swiglu_limit is not None

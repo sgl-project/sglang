@@ -106,6 +106,54 @@ def test_zero_and_nan_padding_matches_separate_kernels():
     assert torch.equal(actual_s, expected_s)
 
 
+@pytest.mark.parametrize("intermediate_size", [512, 2560, 8192])
+@pytest.mark.parametrize("tma_aligned", [False, True])
+def test_negative_infinite_gate_preserves_nan(intermediate_size, tma_aligned):
+    # Unlike NaN inputs clamped by SwiGLU, a -inf gate produces a NaN
+    # during SiLU itself. These are real rows, not unused expert padding.
+    x = torch.ones(17, 2 * intermediate_size, device="cuda", dtype=torch.bfloat16)
+    rows = [0, 5, 8]
+    columns = [0, 127, intermediate_size - 1]
+    x[rows, columns] = -float("inf")
+    x[5, intermediate_size + 127] = -1
+    expected_q, expected_s = _reference(x)
+    actual_q, actual_s = _fused(x, tma_aligned=tma_aligned)
+    assert torch.isnan(expected_q.float()[rows, columns]).all()
+    assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(actual_s.view(torch.int32), expected_s.view(torch.int32))
+
+
+@pytest.mark.parametrize("round_to_bf16", [False, True])
+def test_single_row_contiguous_scale_view(round_to_bf16):
+    torch.manual_seed(23)
+    x = torch.randn(1, 1024, device="cuda", dtype=torch.bfloat16)
+    expected_q = torch.empty(1, 512, device="cuda", dtype=torch.float8_e4m3fn)
+    expected_s = torch.empty(1, 4, device="cuda", dtype=torch.float32)
+    actual_q = torch.empty_like(expected_q)
+    storage = torch.full((2, 8), -12345.0, device="cuda", dtype=torch.float32)
+    actual_s = storage[1:2, :4]
+    assert actual_s.is_contiguous() and actual_s.stride() == (8, 1)
+    for q, scale in [(expected_q, expected_s), (actual_q, actual_s)]:
+        silu_and_mul_contig_post_quant(
+            x, q, scale, 128, swiglu_limit=10.0, round_to_bf16=round_to_bf16
+        )
+    assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(actual_s, expected_s)
+    assert torch.all(storage[0] == -12345.0)
+    assert torch.all(storage[1, 4:] == -12345.0)
+
+
+@pytest.mark.parametrize("strides", [(2, 33), (1, 8)])
+def test_invalid_column_major_scale_strides_are_rejected(strides):
+    x = torch.ones(17, 1024, device="cuda", dtype=torch.bfloat16)
+    q = torch.empty(17, 512, device="cuda", dtype=torch.float8_e4m3fn)
+    storage = torch.empty(256, device="cuda", dtype=torch.float32)
+    scale = storage.as_strided((17, 4), strides)
+    assert not scale.is_contiguous()
+    with pytest.raises(RuntimeError, match="invalid FP32 scale strides"):
+        silu_and_mul_contig_post_quant(x, q, scale, 128)
+
+
 def test_empty_input_does_not_launch_an_empty_grid():
     q, scale = _fused(torch.empty(0, 1024, device="cuda", dtype=torch.bfloat16))
     assert q.shape == (0, 512) and scale.shape == (0, 4)

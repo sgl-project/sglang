@@ -42,14 +42,20 @@ SGL_DEVICE float inv_scale_ue8m0(int32_t exp) {
 
 // Clamp to [-FP8_E4M3_MAX, FP8_E4M3_MAX].
 // Uses platform-specific max from type.cuh (448 for E4M3FN, 224 for E4M3FNUZ).
+// Keep historical NaN clipping unless the caller requests quantizer parity.
+template <bool kPreserveNaN = false>
 SGL_DEVICE float fp8_e4m3_clip(float val) {
+  if constexpr (kPreserveNaN) {
+    if (isnan(val)) return val;
+  }
   return fmaxf(fminf(val, kFP8E4M3Max), -kFP8E4M3Max);
 }
 
 #ifndef USE_ROCM
 // Pack two fp32 values into a single fp8x2_e4m3 with clamping.
+template <bool kPreserveNaN = false>
 SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
-  return fp8x2_e4m3_t{fp32x2_t{fp8_e4m3_clip(x), fp8_e4m3_clip(y)}};
+  return fp8x2_e4m3_t{fp32x2_t{fp8_e4m3_clip<kPreserveNaN>(x), fp8_e4m3_clip<kPreserveNaN>(y)}};
 }
 #else
 #ifdef SGL_ROCM_FP8_HW_CVT
@@ -60,14 +66,25 @@ SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
 //
 // gfx942 keeps the software cast below, top-segment bug and all -- this instruction does
 // not produce the fnuz flavour that arch needs, so it takes a separate fix.
+template <bool kPreserveNaN = false>
 SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
-  const fp32x2_t v{fp8_e4m3_clip(x), fp8_e4m3_clip(y)};
+  const fp32x2_t v{fp8_e4m3_clip<kPreserveNaN>(x), fp8_e4m3_clip<kPreserveNaN>(y)};
   return __hip_cvt_float2_to_fp8x2(v, __HIP_NOSAT, __HIP_E4M3);
 }
 #else
 // Software float -> FP8 E4M3 conversion for the archs the branch above skips: gfx942,
 // plus any target with no native fp8 convert.
+template <bool kPreserveNaN = false>
 SGL_DEVICE uint8_t cvt_float_to_fp8_e4m3(float val) {
+  if constexpr (kPreserveNaN) {
+    if (isnan(val)) {
+#if HIP_FP8_TYPE_FNUZ
+      return 0x80;
+#else
+      return 0x7F;
+#endif
+    }
+  }
   val = fp8_e4m3_clip(val);
   if (val == 0.0f) return 0;
 
@@ -132,9 +149,10 @@ SGL_DEVICE uint8_t cvt_float_to_fp8_e4m3(float val) {
 }
 
 // Pack two fp32 values into a single fp8x2_e4m3 (uint16_t on HIP).
+template <bool kPreserveNaN = false>
 SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
-  uint8_t x8 = cvt_float_to_fp8_e4m3(x);
-  uint8_t y8 = cvt_float_to_fp8_e4m3(y);
+  uint8_t x8 = cvt_float_to_fp8_e4m3<kPreserveNaN>(x);
+  uint8_t y8 = cvt_float_to_fp8_e4m3<kPreserveNaN>(y);
   return static_cast<uint16_t>(x8) | (static_cast<uint16_t>(y8) << 8);
 }
 #endif  // HIP_FP8_TYPE_OCP && !HIP_FP8_TYPE_FNUZ
