@@ -788,6 +788,7 @@ class WeightCacheDaemon:
                         revision=getattr(model_config, "revision", None),
                     ),
                     "routed_index": routed_index,
+                    "template_manifest": manifest,
                 }
             }
             if draft_owner is not None and draft_spec is not None and draft_tag is not None:
@@ -802,6 +803,7 @@ class WeightCacheDaemon:
                         getattr(draft_model_config, "model_path", None),
                         revision=getattr(draft_model_config, "revision", None),
                     ),
+                    "template_manifest": draft_manifest,
                 }
             self._reload_fn = self._reload_from_path_impl
             # The packed weights live in cuMemCreate allocations, which the
@@ -1266,6 +1268,185 @@ class WeightCacheDaemon:
             op_id=op_id,
         )
 
+    def _can_use_direct_vmm_ingest(
+        self,
+        *,
+        ctx: Dict[str, Any],
+        device_config,
+        quant_config,
+    ) -> tuple:
+        """True when streaming RL weights can write directly into fresh target
+        VMM physical pages on a meta-device skeleton (eliminating the full-model
+        PyTorch caching-allocator copy and post-load VMM repack copy)."""
+        from .load_diff_format import decode_manifest
+
+        if self.transport_name != VMM_FD_BACKEND or device_config.device.type != "cuda":
+            return False, None, None
+        if quant_config is not None:
+            # Quantized loaders may run post-load kernel repacking / scale creation.
+            return False, None, None
+        template_manifest = ctx.get("template_manifest")
+        target_tag = ctx.get("tag")
+        pinned = (
+            self.allocation_pool.pinned_layout(target_tag)
+            if (self.allocation_pool is not None and target_tag is not None)
+            else None
+        )
+        if template_manifest is None or pinned is None or not template_manifest.load_diff:
+            return False, None, None
+        decoded = decode_manifest(template_manifest.load_diff)
+        if decoded.new_modules or decoded.removed_modules:
+            return False, None, None
+        for sid, st_e in enumerate(decoded.storages):
+            if st_e.nbytes > 0 and (
+                st_e.where != "model" or str(sid) not in pinned.entries
+            ):
+                return False, None, None
+        return True, template_manifest, pinned
+
+    def _ingest_from_stream_direct_vmm(
+        self,
+        receiver,
+        *,
+        ctx: Dict[str, Any],
+        template_manifest,
+        pinned,
+        op_id: Optional[str],
+        zero_copy_ipc: bool,
+    ) -> Dict[str, Any]:
+        """Direct-to-VMM streaming ingest: allocates final VMM physical pages
+        FIRST, installs them onto a 0-byte meta-device skeleton, streams RL
+        trainer tensors straight into ``model.load_weights()``, hashes in place,
+        and publishes via Gloo consensus with ZERO repack copy."""
+        import hashlib
+
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
+        from sglang.srt.weight_cache import load_diff
+
+        from .coordinator import Ballot, vote
+        from .hotswap import build_direct_vmm_manifest
+        from .snapshot_loader import _group_tag, _initialize_model, _shares_marker
+
+        model_config = ctx["model_config"]
+        load_config = ctx["load_config"]
+        self._bind_worker_device(ctx["device_config"])
+        group = ctx["group"]
+        target_spec = ctx["spec"]
+        target_tag = ctx["tag"]
+        group_tag = _group_tag(target_spec, shared=_shares_marker(group))
+
+        _, direct_backend = create_daemon_transport_backend(
+            self.transport_name, self.gpu_id, requested=self.transport_requested
+        )
+        tic = time.perf_counter()
+        ingest_error: Optional[str] = None
+        new_manifest = None
+        new_transport = None
+        new_version = ""
+        model = None
+        rw_storages: Dict[str, torch.Tensor] = {}
+        try:
+            rw_storages = direct_backend.begin_direct_vmm_stage(pinned)
+            with set_default_torch_dtype(model_config.dtype), torch.device("meta"):
+                model = _initialize_model(model_config, load_config, None)
+            model = load_diff.install(
+                skeleton=model,
+                manifest=template_manifest,
+                storages=rw_storages,
+                include_expert_map=False,
+            )
+            model.load_weights(receiver)
+            if hasattr(receiver, "flush_deferred_acks"):
+                receiver.flush_deferred_acks()
+            current_platform.synchronize()
+            if not getattr(receiver, "completed", False):
+                raise RuntimeError(
+                    "direct-VMM streaming ingest did not reach END_OF_STREAM"
+                )
+            ver_hasher = hashlib.sha256()
+            ver_hasher.update(template_manifest.version.encode())
+            ver_hasher.update((op_id or uuid.uuid4().hex).encode())
+            new_version = ver_hasher.hexdigest()
+            new_manifest = build_direct_vmm_manifest(
+                template_manifest,
+                rw_storages,
+                model,
+                new_version=new_version,
+            )
+            # Release every Python reference into the RW VMM VA before unmapping!
+            del model
+            model = None
+            rw_storages.clear()
+            direct_backend.finalize_direct_vmm_stage(release_owner_va=True)
+            new_transport = VmmFdTransport(backend=direct_backend)
+        except BaseException as exc:
+            ingest_error = f"direct_vmm ingest_from_stream failed: {exc}"
+            if model is not None:
+                del model
+            rw_storages.clear()
+            try:
+                direct_backend.abort_direct_vmm_stage()
+            except Exception:
+                pass
+
+        # Gloo consensus vote across all TP/PP daemon ranks before staging/showing.
+        if group is not None and getattr(group, "world_size", 1) > 1:
+            agree_payload = msgspec.msgpack.encode(
+                (group_tag, new_version, op_id or "")
+            )
+            try:
+                vote(group=group, ballot=Ballot(error=ingest_error, agree=agree_payload))
+            except BaseException:
+                if new_transport is not None:
+                    try:
+                        new_transport.close()
+                    except Exception:
+                        pass
+                raise
+        elif ingest_error is not None:
+            raise RuntimeError(ingest_error)
+
+        assert new_manifest is not None and new_transport is not None
+        assert self.registry is not None
+        self.registry.stage(target_tag, new_manifest, new_transport)
+        # Second vote ensures every rank staged before any rank makes version visible.
+        if group is not None and getattr(group, "world_size", 1) > 1:
+            try:
+                vote(
+                    group=group,
+                    ballot=Ballot(
+                        error=None,
+                        agree=msgspec.msgpack.encode((group_tag, new_version, "staged")),
+                    ),
+                )
+            except BaseException:
+                try:
+                    self.registry.withdraw(target_tag, new_version)
+                except Exception:
+                    pass
+                raise
+        self.registry.show(group_tag, new_version)
+        self._transport_backends.append(direct_backend)
+        current_platform.empty_cache()
+        elapsed_s = time.perf_counter() - tic
+        logger.info(
+            "[WeightCacheDaemon gpu=%s tp_rank=%s] Direct-VMM ingested version %s "
+            "in %.3fs (zero_copy_ipc=%s, op_id=%s)",
+            self.gpu_id,
+            self.tp_rank,
+            new_version[:12],
+            elapsed_s,
+            zero_copy_ipc,
+            op_id,
+        )
+        return {
+            "version": new_version,
+            "op_id": op_id,
+            "direct_vmm": True,
+            "zero_copy_ipc": zero_copy_ipc,
+            "elapsed_s": round(elapsed_s, 4),
+        }
+
     def ingest_from_stream(
         self,
         receiver,
@@ -1273,12 +1454,16 @@ class WeightCacheDaemon:
         op_id: Optional[str] = None,
         parent_version: Optional[str] = None,
         role: str = "target",
+        direct_vmm: bool = True,
+        zero_copy_ipc: bool = False,
     ) -> Dict[str, Any]:
-        """Single-pass streaming ingest via ``DefaultModelLoader.load_weights_and_postprocess``.
+        """Single-pass streaming ingest into the pinned VMM layout.
 
-        Feeds ``receiver`` (a ``StreamingWeightReceiver``) once into the native
-        SGLang model loader, releases the raw model before packing, then packs
-        into the pinned v0 VMM layout and publishes atomically via Gloo vote.
+        When ``direct_vmm=True`` and eligible (CUDA ``vmm_fd``, unquantized
+        model with pinned layout), writes directly from the RL stream into fresh
+        target VMM physical pages on a meta-device skeleton (1x HBM, 0 repack
+        copies). Otherwise uses ``DefaultModelLoader.load_weights_and_postprocess``
+        followed by pinned packing.
         """
         import weakref
 
@@ -1313,13 +1498,28 @@ class WeightCacheDaemon:
             parent_version=parent_version,
         )
 
+        quant_config = _get_quantization_config(model_config, load_config)
+        if direct_vmm:
+            can_direct, template_manifest, pinned = self._can_use_direct_vmm_ingest(
+                ctx=ctx, device_config=device_config, quant_config=quant_config
+            )
+            if can_direct:
+                return self._ingest_from_stream_direct_vmm(
+                    receiver,
+                    ctx=ctx,
+                    template_manifest=template_manifest,
+                    pinned=pinned,
+                    op_id=op_id,
+                    zero_copy_ipc=zero_copy_ipc,
+                )
+
         owner = CacheDaemonLoader(load_config, owner=True, registry=self.registry)
         owner._prepared_spec = target_spec
         owner._prepared_group = group
 
+        tic = time.perf_counter()
         exported = None
         try:
-            quant_config = _get_quantization_config(model_config, load_config)
             with set_default_torch_dtype(model_config.dtype), torch.device(
                 device_config.device
             ):
@@ -1335,6 +1535,8 @@ class WeightCacheDaemon:
             default_loader.load_weights_and_postprocess(
                 model, receiver, device_config.device
             )
+            if hasattr(receiver, "flush_deferred_acks"):
+                receiver.flush_deferred_acks()
             model = model.eval()
             self.model = model
             self._models = [model]
@@ -1351,13 +1553,17 @@ class WeightCacheDaemon:
                 error=f"ingest_from_stream failed: {exc}",
             )
 
-        return self._pack_and_publish_exported(
+        res = self._pack_and_publish_exported(
             owner=owner,
             exported=exported,
             group=group,
             target_tag=target_tag,
             op_id=op_id,
         )
+        res["direct_vmm"] = False
+        res["zero_copy_ipc"] = zero_copy_ipc
+        res["elapsed_s"] = round(time.perf_counter() - tic, 4)
+        return res
 
     def _rebalance_experts_impl(
         self,
@@ -1790,6 +1996,8 @@ class WeightCacheDaemon:
         parent_version: Optional[str],
         role: str,
         expected_keys: Optional[list],
+        direct_vmm: bool = True,
+        zero_copy_ipc: bool = False,
     ) -> None:
         """Accept a live trainer streaming-ingest connection without blocking the
         ``selectors`` event loop. Feeds buckets into ``StreamingWeightReceiver``
@@ -1822,7 +2030,10 @@ class WeightCacheDaemon:
         # by standard RL trainers deserialize cleanly in this daemon process.
         monkey_patch_torch_reductions()
 
-        bucket_q: "queue.Queue[Any]" = queue.Queue(maxsize=4)
+        # When zero_copy_ipc=True, the producer streams all buckets without
+        # waiting for per-bucket ACKs (all ACKs flush after load_weights + sync);
+        # keep bucket_q unbounded so dict(weights) loaders never deadlock.
+        bucket_q: "queue.Queue[Any]" = queue.Queue(maxsize=0 if zero_copy_ipc else 4)
         send_lock = threading.Lock()
         final_sent = threading.Event()
         _EOF = object()
@@ -1852,7 +2063,8 @@ class WeightCacheDaemon:
         receiver = StreamingWeightReceiver(
             _bucket_iter(),
             ack_fn=_send_ack,
-            clone_to_daemon=True,
+            clone_to_daemon=not zero_copy_ipc,
+            defer_ack_until_eos=zero_copy_ipc,
             expected_keys=expected_keys,
         )
         worker = self._ensure_ingest_worker()
@@ -1860,14 +2072,24 @@ class WeightCacheDaemon:
         if futures is None:
             futures = {}
             self._ingest_futures = futures
+        import inspect
+
+        ingest_fn = self.ingest_from_stream
+        sig_params = inspect.signature(ingest_fn).parameters
+        extra_kw: Dict[str, Any] = {}
+        if "direct_vmm" in sig_params:
+            extra_kw["direct_vmm"] = direct_vmm
+        if "zero_copy_ipc" in sig_params:
+            extra_kw["zero_copy_ipc"] = zero_copy_ipc
         fut = worker.submit(
             op_id=op_id,
             parent_version=parent_version,
-            fn=lambda: self.ingest_from_stream(
+            fn=lambda: ingest_fn(
                 receiver,
                 op_id=op_id,
                 parent_version=parent_version,
                 role=role,
+                **extra_kw,
             ),
         )
         futures[op_id] = fut
@@ -1961,6 +2183,7 @@ class WeightCacheDaemon:
                                 "version": (
                                     res.get("version") if isinstance(res, dict) else None
                                 ),
+                                "result": res if isinstance(res, dict) else {},
                             },
                         )
             except BaseException as exc:
@@ -2392,6 +2615,8 @@ class WeightCacheDaemon:
                 parent_version=parent_version,
                 role=role,
                 expected_keys=ctx.get("expected_keys"),
+                direct_vmm=bool(req.get("direct_vmm", True)),
+                zero_copy_ipc=bool(req.get("zero_copy_ipc", False)),
             )
             return True
 

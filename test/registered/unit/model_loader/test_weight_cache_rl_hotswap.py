@@ -2393,6 +2393,150 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
             self.assertIsNotNone(err)
             self.assertIn("DP-attention local control broadcast", err)
 
+    def test_zero_copy_ipc_receiver_and_direct_vmm_manifest_builder(self):
+        """Verifies zero-copy IPC StreamingWeightReceiver (defer_ack_until_eos)
+        and build_direct_vmm_manifest (in-place BLAKE3 + reallocation guard)."""
+        from sglang.srt.weight_cache.hotswap import build_direct_vmm_manifest
+
+        # 1. clone_to_daemon=False without defer_ack_until_eos is still rejected
+        with self.assertRaises(ValueError):
+            StreamingWeightReceiver([], clone_to_daemon=False, defer_ack_until_eos=False)
+
+        # 2. clone_to_daemon=False WITH defer_ack_until_eos=True yields exact
+        #    tensor pointers and holds all ACKs until flush_deferred_acks()
+        t0 = torch.full((4, 4), 3.0)
+        t1 = torch.full((4,), 2.0)
+        acked: list[int] = []
+        buckets = [
+            StreamBucket(bucket_id=0, weights=[("linear.weight", t0)]),
+            StreamBucket(bucket_id=1, weights=[("scale_buf", t1)]),
+            StreamBucket(
+                bucket_id=2,
+                weights=[],
+                is_end=True,
+                expected_keys=["linear.weight", "scale_buf"],
+            ),
+        ]
+        recv = StreamingWeightReceiver(
+            buckets,
+            ack_fn=acked.append,
+            clone_to_daemon=False,
+            defer_ack_until_eos=True,
+            expected_keys=["linear.weight", "scale_buf"],
+        )
+        got = list(recv)
+        self.assertTrue(recv.completed)
+        self.assertEqual(acked, [])  # ACKs strictly deferred until load_weights returns!
+        self.assertEqual(got[0][1].data_ptr(), t0.data_ptr())
+        self.assertEqual(got[1][1].data_ptr(), t1.data_ptr())
+        recv.flush_deferred_acks()
+        self.assertEqual(acked, [0, 1, 2])
+
+        # 3. build_direct_vmm_manifest verifies in-place VMM binding + recomputes BLAKE3
+        man0, st0 = _export_toy_manifest(weight_val=1.0, version="v0")
+        with torch.device("meta"):
+            skel = _ToyRLModel(hidden=8)
+        rw_storages = {k: v.clone() for k, v in st0.items()}
+        live = load_diff.install(
+            skeleton=skel, manifest=man0, storages=rw_storages, include_expert_map=False
+        )
+        with torch.no_grad():
+            live.linear.weight.fill_(7.5)
+        man1 = build_direct_vmm_manifest(
+            man0, rw_storages, live, new_version="v1-direct"
+        )
+        self.assertEqual(man1.version, "v1-direct")
+        self.assertTrue(man1.source.get("direct_vmm_ingest"))
+        self.assertEqual(
+            compute_manifest_layout_digest(man0),
+            compute_manifest_layout_digest(man1),
+        )
+        validate_post_hotswap(live, rw_storages, man1, include_expert_map=False)
+
+        # If a loader reallocates a parameter outside the RW VMM VA -> strictly refused!
+        live.linear.weight = nn.Parameter(torch.full((8, 8), 7.5))
+        with self.assertRaises(HotswapIncompatibleError):
+            build_direct_vmm_manifest(
+                man0, rw_storages, live, new_version="v2-bad"
+            )
+
+    def test_rl_client_pre_bucketed_zero_copy_ipc_over_unix_socket(self):
+        """Verifies WeightCacheRLClient.sync_weights() with verl-style
+        pre_bucketed=True and zero_copy_ipc=True over a live Unix socket."""
+        from sglang.srt.weight_cache.rl_client import WeightCacheRLClient
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = os.path.join(tmpdir, "daemon.sock")
+            ready_path = os.path.join(tmpdir, "daemon.ready")
+
+            daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+            daemon.gpu_id = 0
+            daemon.tp_rank = 0
+            daemon.socket_path = sock_path
+            daemon.ready_path = ready_path
+            daemon.config = {}
+            daemon.transport_name = VMM_FD_BACKEND
+            daemon.daemon_instance_id = "inst-rl-client"
+            daemon.packings = {}
+            daemon._packings_by_tag = {}
+            daemon.preloaded_weights_bytes = 0
+            daemon._preloaded_bytes_by_tag = {}
+            daemon.allocation_pool = VmmAllocationPool(release_fn=lambda h: None)
+            daemon.registry = DaemonRegistry()
+            daemon._selector = None
+            daemon._ingest_worker = None
+            daemon._ingest_futures = {}
+            daemon._reload_fn = None
+            daemon._running = False
+            daemon._reload_ctx_by_role = {
+                "target": {"expected_keys": ["linear.weight", "scale_buf"]}
+            }
+            seen_flags: dict = {}
+
+            def _fake_ingest(receiver, *, op_id=None, parent_version=None, role="target", direct_vmm=True, zero_copy_ipc=False):
+                got = dict(receiver)
+                receiver.flush_deferred_acks()
+                seen_flags["direct_vmm"] = direct_vmm
+                seen_flags["zero_copy_ipc"] = zero_copy_ipc
+                seen_flags["keys"] = sorted(got.keys())
+                return {
+                    "version": "ver-direct-1",
+                    "op_id": op_id,
+                    "direct_vmm": direct_vmm,
+                    "zero_copy_ipc": zero_copy_ipc,
+                }
+
+            daemon.ingest_from_stream = _fake_ingest  # type: ignore[method-assign]
+            srv = threading.Thread(target=daemon.serve, daemon=True)
+            srv.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while not os.path.exists(ready_path) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                client = WeightCacheRLClient(sock_path)
+                # verl get_named_tensor_buckets style pre-bucketed batches
+                verl_buckets = [
+                    [("linear.weight", torch.ones(4, 4))],
+                    [("scale_buf", torch.full((4,), 2.0))],
+                ]
+                res = client.sync_weights(
+                    verl_buckets,
+                    op_id="rl-step-1",
+                    pre_bucketed=True,
+                    direct_vmm=True,
+                    zero_copy_ipc=True,
+                )
+                self.assertEqual(res["version"], "ver-direct-1")
+                self.assertTrue(res["direct_vmm"])
+                self.assertTrue(res["zero_copy_ipc"])
+                self.assertEqual(res["buckets"], 2)
+                self.assertEqual(seen_flags["keys"], ["linear.weight", "scale_buf"])
+            finally:
+                daemon._running = False
+                srv.join(timeout=5.0)
+                if daemon._ingest_worker is not None:
+                    daemon._ingest_worker.close()
+
 
 if __name__ == "__main__":
     unittest.main()

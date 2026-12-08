@@ -555,6 +555,108 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         )
         return plan.entries, to_create
 
+    def begin_direct_vmm_stage(
+        self,
+        pinned: PinnedVmmLayout,
+    ) -> Dict[str, torch.Tensor]:
+        """Allocate fresh VMM physical handles matching ``pinned`` and return RW
+        ``uint8`` storage views pointing DIRECTLY into the target VMM pages.
+
+        Callers install these storages onto a ``meta``-device model skeleton and
+        stream RL trainer weights directly into ``model.load_weights()`` —
+        eliminating BOTH the full-model PyTorch caching-allocator allocation and
+        the post-load VMM repack copy.
+        """
+        from sglang.srt.utils.cuda_vmm_utils import VmmReservation, tensor_from_pointer
+
+        if self._reservation is not None or self._handles:
+            raise RuntimeError("vmm_fd backend already holds exported state")
+        if not pinned.alloc_sizes:
+            self._pinned_layout = pinned
+            return {}
+
+        torch.cuda.empty_cache()
+        offsets = _prefix_offsets(pinned.alloc_sizes)
+        reservation = VmmReservation(
+            sum(pinned.alloc_sizes),
+            self._prop,
+            self._device.index,
+            alignment=self._granularity,
+        )
+        handles: List[Any] = []
+        try:
+            for alloc_index, size in enumerate(pinned.alloc_sizes):
+                handle = reservation.map(
+                    offsets[alloc_index], size, retain_handle=True
+                )
+                handles.append(handle)
+                # Zero-fill padding bytes so BLAKE3 digests are deterministic.
+                alloc_view = tensor_from_pointer(
+                    reservation.base + offsets[alloc_index],
+                    size,
+                    device_id=self._device.index,
+                )
+                alloc_view.zero_()
+            torch.cuda.synchronize(self._device)
+        except BaseException:
+            reservation.close(release_handles=True)
+            raise
+
+        self._reservation = reservation
+        self._handles = handles
+        self._owned_handle_indices = set(range(len(handles)))
+        self._alloc_sizes = list(pinned.alloc_sizes)
+        self._alloc_offsets = offsets
+        self._pinned_layout = pinned
+        self.exported_bytes = sum(pinned.alloc_sizes)
+
+        rw_storages: Dict[str, torch.Tensor] = {}
+        for name, entry in pinned.entries.items():
+            aidx = int(entry["alloc_index"])
+            ptr = reservation.base + offsets[aidx] + int(entry["offset"])
+            rw_storages[name] = tensor_from_pointer(
+                ptr, int(entry["storage_nbytes"]), device_id=self._device.index
+            )
+        return rw_storages
+
+    def finalize_direct_vmm_stage(
+        self,
+        *,
+        release_owner_va: bool = True,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Finalize a ``begin_direct_vmm_stage`` write: synchronize CUDA, unmap
+        the temporary daemon RW VA (retaining the populated physical handles),
+        and return ``pinned.entries`` with ZERO repack copy."""
+        if self._pinned_layout is None:
+            raise RuntimeError("finalize_direct_vmm_stage called without active stage")
+        if self._device is not None and self._device.type == "cuda":
+            torch.cuda.synchronize(self._device)
+        if release_owner_va:
+            self.unmap_owner_va()
+        logger.info(
+            "[weight_cache] vmm_fd: finalized direct-VMM stage (%d allocation(s), %.2f GiB, 0 repack copies)",
+            len(self._handles),
+            self.exported_bytes / (1 << 30),
+        )
+        return dict(self._pinned_layout.entries)
+
+    def abort_direct_vmm_stage(self) -> None:
+        """Abort an in-progress direct-VMM stage and release all physical handles."""
+        reservation, self._reservation = self._reservation, None
+        if reservation is not None:
+            if self._device is not None and self._device.type == "cuda":
+                try:
+                    torch.cuda.synchronize(self._device)
+                except Exception:
+                    pass
+            reservation.close(release_handles=True)
+        self._handles.clear()
+        self._owned_handle_indices.clear()
+        self._alloc_sizes.clear()
+        self._alloc_offsets.clear()
+        self._pinned_layout = None
+        self.exported_bytes = 0
+
     def unmap_owner_va(self) -> None:
         """Daemon: unmap the owner's packing VA while retaining physical handles."""
         reservation, self._reservation = self._reservation, None

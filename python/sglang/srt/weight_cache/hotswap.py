@@ -1253,19 +1253,23 @@ class StreamingWeightReceiver:
         *,
         ack_fn: Optional[Callable[[int], None]] = None,
         clone_to_daemon: bool = True,
+        defer_ack_until_eos: bool = False,
         sync_fn: Optional[Callable[[], None]] = None,
         require_unique_keys: bool = True,
         require_expected_keys: bool = True,
         expected_keys: Optional[Sequence[str]] = None,
     ) -> None:
-        if not clone_to_daemon:
+        if not clone_to_daemon and not defer_ack_until_eos:
             raise ValueError(
-                "StreamingWeightReceiver requires clone_to_daemon=True so "
-                "deferred-read model loaders (e.g. dict(weights)) cannot read "
-                "reused producer staging buffers after BUCKET_ACK"
+                "StreamingWeightReceiver requires clone_to_daemon=True or "
+                "defer_ack_until_eos=True so deferred-read model loaders "
+                "(e.g. dict(weights)) cannot read reused producer staging "
+                "buffers after BUCKET_ACK"
             )
         self._source = source
         self._ack_fn = ack_fn
+        self._clone_to_daemon = bool(clone_to_daemon)
+        self._defer_ack_until_eos = bool(defer_ack_until_eos)
         self._sync_fn = sync_fn
         self._require_unique_keys = require_unique_keys
         self._require_expected_keys = require_expected_keys
@@ -1275,6 +1279,21 @@ class StreamingWeightReceiver:
         self.received_keys: List[str] = []
         self.completed: bool = False
         self.buckets_acked: List[int] = []
+        self._deferred_ack_ids: List[int] = []
+        self._deferred_tensors: List[Tuple[str, torch.Tensor]] = []
+
+    def flush_deferred_acks(self) -> None:
+        """Synchronize all CUDA reads from zero-copy IPC buckets and send any
+        deferred ``BUCKET_ACK`` frames AFTER ``model.load_weights()`` returns."""
+        if not self._deferred_ack_ids:
+            return
+        self._sync_bucket(self._deferred_tensors)
+        for bid in self._deferred_ack_ids:
+            if self._ack_fn is not None:
+                self._ack_fn(bid)
+            self.buckets_acked.append(bid)
+        self._deferred_ack_ids.clear()
+        self._deferred_tensors.clear()
 
     def _sync_bucket(self, pairs: Sequence[Tuple[str, torch.Tensor]]) -> None:
         if self._sync_fn is not None:
@@ -1296,9 +1315,12 @@ class StreamingWeightReceiver:
                 saw_end = True
                 if bucket.expected_keys is not None:
                     eos_expected = set(bucket.expected_keys)
-                if self._ack_fn is not None:
-                    self._ack_fn(bucket.bucket_id)
-                self.buckets_acked.append(bucket.bucket_id)
+                if self._defer_ack_until_eos:
+                    self._deferred_ack_ids.append(bucket.bucket_id)
+                else:
+                    if self._ack_fn is not None:
+                        self._ack_fn(bucket.bucket_id)
+                    self.buckets_acked.append(bucket.bucket_id)
                 break
 
             owned_pairs: List[Tuple[str, torch.Tensor]] = []
@@ -1309,14 +1331,24 @@ class StreamingWeightReceiver:
                     )
                 seen.add(name)
                 self.received_keys.append(name)
-                owned_pairs.append((name, tensor.detach().clone()))
+                if self._clone_to_daemon:
+                    owned_pairs.append((name, tensor.detach().clone()))
+                else:
+                    # Zero-copy IPC path: yield the raw CUDA IPC tensor directly
+                    # into model.load_weights() and defer BUCKET_ACK until AFTER
+                    # load_weights() finishes and CUDA syncs.
+                    owned_pairs.append((name, tensor.detach()))
 
-            # Daemon now owns cloned tensors: sync + ACK before yielding so the
-            # producer may safely reuse its staging buffer immediately.
-            self._sync_bucket(owned_pairs)
-            if self._ack_fn is not None:
-                self._ack_fn(bucket.bucket_id)
-            self.buckets_acked.append(bucket.bucket_id)
+            if self._defer_ack_until_eos:
+                self._deferred_ack_ids.append(bucket.bucket_id)
+                self._deferred_tensors.extend(owned_pairs)
+            else:
+                # Daemon now owns cloned tensors: sync + ACK before yielding so the
+                # producer may safely reuse its staging buffer immediately.
+                self._sync_bucket(owned_pairs)
+                if self._ack_fn is not None:
+                    self._ack_fn(bucket.bucket_id)
+                self.buckets_acked.append(bucket.bucket_id)
             for pair in owned_pairs:
                 yield pair
 
@@ -1346,6 +1378,116 @@ class StreamingWeightReceiver:
                 "producer END_OF_STREAM expected_keys disagreed with daemon inventory"
             )
         self.completed = True
+
+
+def build_direct_vmm_manifest(
+    template_manifest: SnapshotManifest,
+    rw_storages: Dict[str, torch.Tensor],
+    model: nn.Module,
+    *,
+    new_version: str,
+) -> SnapshotManifest:
+    """Verify every tensor in ``model`` remained bound to ``rw_storages`` after
+    direct-to-VMM ``model.load_weights()``, recompute BLAKE3-256 digests directly
+    over the populated VMM pages, and emit an updated ``SnapshotManifest`` with
+    identical ``layout_digest`` and ZERO repack copies."""
+    from .load_diff import storage_digests
+    from .load_diff_format import StorageEntry, encode_manifest
+    from .schema import StorageMeta
+    from .validator import update_attestation_for_eplb
+
+    if not template_manifest.load_diff:
+        raise HotswapIncompatibleError(
+            "direct-VMM ingest requires a template manifest with load_diff"
+        )
+    old_m: Manifest = decode_manifest(template_manifest.load_diff)
+
+    # 1. Verify every live tensor stayed at the EXACT RW VMM storage pointer
+    #    (catches any model loader that reallocated a parameter outside the VMM VA).
+    modules: Dict[str, nn.Module] = {}
+    for name, mod in model.named_modules(remove_duplicate=False):
+        modules.setdefault(name, mod)
+    for entry in old_m.tensors:
+        st_entry = old_m.storages[entry.sid]
+        if st_entry.nbytes == 0:
+            continue
+        expected_t = rw_storages.get(str(entry.sid))
+        if expected_t is None:
+            raise HotswapIncompatibleError(
+                f"direct-VMM missing RW storage {entry.sid}"
+            )
+        path = decode_path(entry.home)
+        live_t = resolve_path(modules, path)
+        if not isinstance(live_t, torch.Tensor):
+            raise HotswapIncompatibleError(
+                f"direct-VMM path {path!r} is not a Tensor"
+            )
+        expected_ptr = expected_t.untyped_storage().data_ptr() + entry.offset
+        actual_ptr = (
+            live_t.untyped_storage().data_ptr()
+            + live_t.storage_offset() * live_t.element_size()
+        )
+        if actual_ptr != expected_ptr:
+            raise HotswapIncompatibleError(
+                f"direct-VMM path {path!r} reallocated outside VMM VA "
+                f"(actual={hex(actual_ptr)}, expected={hex(expected_ptr)})"
+            )
+
+    # 2. Recompute BLAKE3-256 digests directly over the populated RW VMM pages.
+    ordered_names = [
+        str(sid)
+        for sid, st_e in enumerate(old_m.storages)
+        if st_e.nbytes > 0 and str(sid) in rw_storages
+    ]
+    raw_digests = storage_digests([rw_storages[n] for n in ordered_names])
+    digest_by_name = dict(zip(ordered_names, raw_digests))
+
+    new_m_storages: List[StorageEntry] = []
+    for sid, st_e in enumerate(old_m.storages):
+        s_name = str(sid)
+        if s_name in digest_by_name:
+            new_m_storages.append(
+                StorageEntry(
+                    nbytes=st_e.nbytes,
+                    where=st_e.where,
+                    digest=digest_by_name[s_name],
+                )
+            )
+        else:
+            new_m_storages.append(st_e)
+
+    new_m = msgspec.structs.replace(old_m, storages=new_m_storages)
+    new_load_diff = encode_manifest(new_m)
+    decode_manifest(new_load_diff)
+
+    new_metas: Dict[str, StorageMeta] = {}
+    for name, meta in template_manifest.storages.items():
+        if name in digest_by_name:
+            new_metas[name] = msgspec.structs.replace(
+                meta, digest=f"blake3:{digest_by_name[name].hex()}"
+            )
+        else:
+            new_metas[name] = meta
+
+    new_source = dict(template_manifest.source)
+    new_source.pop("eplb_rebalance", None)
+    new_source.pop("rebalance_parent_version", None)
+    new_source["direct_vmm_ingest"] = True
+
+    new_attestation = update_attestation_for_eplb(
+        attestation=template_manifest.attestation,
+        updated_digests=digest_by_name,
+        new_expert_map_metadata=None,
+    )
+    return SnapshotManifest(
+        version=new_version,
+        spec_digest=template_manifest.spec_digest,
+        policy_digest=template_manifest.policy_digest,
+        source=new_source,
+        storages=new_metas,
+        load_diff=new_load_diff,
+        attestation=new_attestation,
+    )
 
 
 # ---------------------------------------------------------------------------
