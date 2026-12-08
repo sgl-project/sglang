@@ -237,6 +237,21 @@ def get_sparsity_driven_kv_offload_indexer_layer_count(
     return num_indexer_layers
 
 
+def get_fp8_indexer_overhead(
+    *, model_config: ModelConfig, num_layers: int, start_layer: int, page_size: int
+) -> tuple[int, int]:
+    """Return extra bytes per token and fixed bytes for the fused FP8 indexer."""
+    indexer_layers = get_sparsity_driven_kv_offload_indexer_layer_count(
+        model_config=model_config, num_layers=num_layers, start_layer=start_layer
+    )
+    scale_bytes_per_token = indexer_layers * torch.float32.itemsize
+    # One shared Hadamard matrix and one padding page of per-token scales.
+    fixed_bytes = (
+        128 * 128 * torch.bfloat16.itemsize + page_size * scale_bytes_per_token
+    )
+    return scale_bytes_per_token, fixed_bytes
+
+
 def build_sparse_kv_budget_options(
     *,
     model_config: ModelConfig,
