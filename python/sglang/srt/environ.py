@@ -1295,6 +1295,11 @@ class Envs:
     # Enable dual-stream MoE (shared experts vs routed experts) on the
     # ROCm/AITER path. Requires GPU_MAX_HW_QUEUES>=5 to avoid HW-queue serialization.
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
+    # GLM-5.2 on AITER: route, append the shared expert and emit fused_moe's
+    # general MoE sort (plus its zeroed output) from one launch, up to 64 tokens
+    # (needs the plain-layout register_presorted_moe in AITER). Only batch sizes
+    # fused_moe sorts on its general path take it, with that path's block size.
+    SGLANG_OPT_HIP_GLM_ROUTE_SORT = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
