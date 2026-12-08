@@ -492,5 +492,90 @@ class TestDCPA2AReduceWithCUDAGraphBuffers(CustomTestCase):
         self.assertEqual(buffers["recv_combined"].data_ptr(), recv_ptr)
 
 
+class TestLSECombineStridedLSE(CustomTestCase):
+    """recv_lse may be a strided or transposed view (issue #56044).
+
+    The kernel used to store the combined LSE using recv_lse's strides into the
+    freshly allocated contiguous out_lse buffer, which silently transposed the
+    result or wrote out of bounds.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("CUDA required")
+        cls.device = "cuda"
+
+    @staticmethod
+    def _ref(recv_output, recv_lse, base_e=True):
+        lse_max = recv_lse.max(dim=0).values
+        centered = recv_lse - lse_max.unsqueeze(0)
+        weights = torch.exp(centered) if base_e else torch.pow(2.0, centered)
+        weight_sum = weights.sum(dim=0)
+        out = (recv_output.float() * (weights / weight_sum).unsqueeze(-1)).sum(dim=0)
+        log = torch.log if base_e else torch.log2
+        return out, log(weight_sum) + lse_max
+
+    def test_transposed_recv_lse(self):
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+
+        torch.manual_seed(0)
+        N, B, H, D = 2, 4, 8, 64
+        recv_output = torch.randn(N, B, H, D, device=self.device, dtype=torch.bfloat16)
+        # shape [N, B, H] but physically [N, H, B] -> non-contiguous
+        recv_lse = torch.randn(
+            N, H, B, device=self.device, dtype=torch.float32
+        ).transpose(1, 2)
+        self.assertFalse(recv_lse.is_contiguous())
+
+        out, lse = dcp_lse_combine_triton(
+            recv_output, recv_lse, is_lse_base_on_e=True, return_lse=True
+        )
+        out_ref, lse_ref = self._ref(recv_output, recv_lse)
+
+        torch.testing.assert_close(lse, lse_ref, atol=1e-4, rtol=1e-5)
+        torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
+
+    def test_strided_recv_lse(self):
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+
+        torch.manual_seed(0)
+        N, B, H, D, LPD = 2, 4, 8, 64, 3
+        recv_output = torch.randn(N, B, H, D, device=self.device, dtype=torch.bfloat16)
+        # stats_buf[..., 0] has head stride LPD -> non-contiguous, and the old
+        # code wrote past the end of out_lse for it.
+        stats_buf = torch.randn(N, B, H, LPD, device=self.device, dtype=torch.float32)
+        recv_lse = stats_buf[..., 0]
+        self.assertFalse(recv_lse.is_contiguous())
+        self.assertEqual(recv_lse.stride(2), LPD)
+
+        out, lse = dcp_lse_combine_triton(
+            recv_output, recv_lse, is_lse_base_on_e=True, return_lse=True
+        )
+        out_ref, lse_ref = self._ref(recv_output, recv_lse)
+
+        self.assertEqual(lse.shape, (B, H))
+        torch.testing.assert_close(lse, lse_ref, atol=1e-4, rtol=1e-5)
+        torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
+
+    def test_transposed_recv_lse_base_2(self):
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+
+        torch.manual_seed(0)
+        N, B, H, D = 2, 2, 8, 64
+        recv_output = torch.randn(N, B, H, D, device=self.device, dtype=torch.bfloat16)
+        recv_lse = torch.randn(
+            N, H, B, device=self.device, dtype=torch.float32
+        ).transpose(1, 2)
+
+        out, lse = dcp_lse_combine_triton(
+            recv_output, recv_lse, is_lse_base_on_e=False, return_lse=True
+        )
+        out_ref, lse_ref = self._ref(recv_output, recv_lse, base_e=False)
+
+        torch.testing.assert_close(lse, lse_ref, atol=1e-4, rtol=1e-5)
+        torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
+
+
 if __name__ == "__main__":
     unittest.main()
