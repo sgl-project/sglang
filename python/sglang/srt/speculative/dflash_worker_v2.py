@@ -673,6 +673,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
         self.selector = self.draft_model.candidate_selector
+        # Before the scheduler sizes the KV pools, so they account for the hot head copy.
+        self._bind_hot_vocab()
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
         self.lilicorr = self.draft_model.lilicorr
@@ -2068,6 +2070,23 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         return int(resolved_id)
+
+    def _bind_hot_vocab(self) -> None:
+        token_map = get_spec().speculative_token_map
+        if token_map is None or not hasattr(self.draft_model, "set_hot_vocab"):
+            return
+        from sglang.srt.speculative.spec_utils import load_token_map
+
+        self.draft_model.lm_head = unwrap_lora_layer(
+            self._target_worker.model_runner.model.lm_head
+        )
+        self.draft_model.set_hot_vocab(torch.tensor(load_token_map(token_map)))
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH draft candidates restricted to %d hot tokens from %s.",
+                self.draft_model.hot_token_ids.numel(),
+                token_map,
+            )
 
     def _propose_selector_block(
         self,
