@@ -13,6 +13,7 @@ from sglang.srt.lora.moe.families import default_vendor, resolve_vendor
 from sglang.srt.lora.moe.quant_info import (
     MoeLoraNvFp4A16QuantInfo,
     MoeLoraNvFp4QuantInfo,
+    bind_swizzled_blockscales_on_receiver,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -230,6 +231,7 @@ def test_lora_cutedsl_swizzles_nvfp4_scales_in_place(monkeypatch):
         recv, _ = _cutedsl_nvfp4_layer(**kwargs)
         for name in names:
             getattr(recv, f"{name}_weight_scale").data.zero_()
+        bind_swizzled_blockscales_on_receiver(recv)
         assert te_loader.load_model_from_remote_instance_by_transfer_engine(
             recv, te, "http://seed:30000", tp_rank=0
         )

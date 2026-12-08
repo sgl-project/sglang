@@ -3317,6 +3317,16 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
 
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
+
+        if get_moe_runner_backend() == MoeRunnerBackend.LORA_CUTEDSL:
+            # A receiver skips weight prep; its parameters must match the seed's.
+            from sglang.srt.lora.moe.quant_info import (
+                bind_swizzled_blockscales_on_receiver,
+            )
+
+            bind_swizzled_blockscales_on_receiver(model)
+
         if (
             load_config.remote_instance_weight_loader_backend
             == RemoteInstanceWeightLoaderBackend.NCCL
@@ -3381,20 +3391,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 model_config=model_config,
                 device_config=device_config,
             )
-            self._rebind_remote_instance_aliases(model)
         else:
             raise ValueError("Invalid remote instance weight loader backend.")
 
         return model.eval()
-
-    @staticmethod
-    def _rebind_remote_instance_aliases(
-        model: nn.Module, *, allocate_padded: bool = False
-    ) -> None:
-        for module, quant_method in _modules_with_quant_method(model):
-            rebind = getattr(quant_method, "rebind_remote_instance_aliases", None)
-            if rebind is not None:
-                rebind(module, allocate_padded=allocate_padded)
 
     def load_model_from_remote_instance_by_nccl(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
@@ -3427,7 +3427,6 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
-            self._rebind_remote_instance_aliases(model, allocate_padded=True)
             post_recv = getattr(model, "post_remote_instance_nccl_recv_tensor", None)
             for name, tensor in model.named_parameters():
                 torch.distributed.broadcast(
@@ -3503,7 +3502,6 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             return False
 
         post_load_weights(model)
-        self._rebind_remote_instance_aliases(model)
 
         return True
 

@@ -161,6 +161,35 @@ class MoeLoraFp8TensorQuantInfo(msgspec.Struct, kw_only=True):
         )
 
 
+def bind_swizzled_blockscales(base_layer: FusedMoE) -> None:
+    """lora_cutedsl's NVFP4 scale layout: tcgen05 atoms, swizzled into each scale
+    parameter's own storage with ``w*_blockscale_swizzled`` as its alias, or bound
+    as a padded parameter of that name when the shape needs padding."""
+    from sglang.srt.layers.quantization.utils import swizzle_blockscale
+    from sglang.srt.layers.utils import alias_or_bind_derived_param
+
+    for name in ("w13", "w2"):
+        alias_or_bind_derived_param(
+            base_layer,
+            f"{name}_weight_scale",
+            f"{name}_blockscale_swizzled",
+            swizzle_blockscale(getattr(base_layer, f"{name}_weight_scale")),
+        )
+
+
+def bind_swizzled_blockscales_on_receiver(model: torch.nn.Module) -> None:
+    """A remote_instance receiver copies a seed's parameters by name and skips
+    weight prep: bind, before it receives, what a lora_cutedsl seed's prep binds."""
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptNvFp4FusedMoEMethod,
+    )
+
+    for module in model.modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, ModelOptNvFp4FusedMoEMethod):
+            bind_swizzled_blockscales(module)
+
+
 class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
     """E4M3 or packed E2M1 pairs; E8M0 scales per 32 (MXFP8, MXFP4) or E4M3 per 16
     (NVFP4). W13: [E, S*I, H / elements_per_byte]; W2: [E, H, I / elements_per_byte];
