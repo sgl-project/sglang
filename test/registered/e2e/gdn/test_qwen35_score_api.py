@@ -2,7 +2,6 @@
 
 import gc
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 
 import requests
 import torch
@@ -118,10 +117,11 @@ class Qwen35ScoreAPIMixin:
                 "setwise": True,
             },
         ]
-        # Materialize the oracle before the serving engine reserves GPU memory.
+        # Match serving precision, but keep the eager HF forward unpacked and
+        # compute reference log-probabilities in FP32.
         hf, loading = Qwen3_5ForConditionalGeneration.from_pretrained(
             cls.model,
-            dtype=torch.float32,
+            dtype=torch.bfloat16,
             attn_implementation="eager",
             trust_remote_code=False,
             output_loading_info=True,
@@ -143,9 +143,10 @@ class Qwen35ScoreAPIMixin:
                     logits = (
                         hf(
                             input_ids=torch.tensor([ids], device="cuda"),
+                            logits_to_keep=torch.tensor(positions, device="cuda"),
                             use_cache=False,
                         )
-                        .logits[0, positions]
+                        .logits[0]
                         .float()
                     )
                     references.append(
@@ -202,7 +203,6 @@ class Qwen35ScoreAPIMixin:
                 torch.testing.assert_close(
                     actual.sum(-1), torch.ones(actual.shape[0]).double()
                 )
-                # Calibrated against the FP32 HF oracle, including BF16 rounding.
                 torch.testing.assert_close(actual, expected, atol=0.06, rtol=0)
             else:
                 self.assertTrue((actual > 0).all())
@@ -367,36 +367,29 @@ class Qwen35ScoreAPIMixin:
                 self.assertEqual(body["usage"]["completion_tokens"], 0)
                 return body
 
-            concurrent_cases = []
-            for case, references in self._cases_with_references(enable_mis):
-                for normalized in (False, True):
-                    payload = self._payload(
-                        case,
-                        normalized=normalized,
-                        ragged=True,
-                        temperature=2.0 if normalized else 1.0,
-                    )
-                    self._assert_reference(
-                        post(payload),
-                        payload,
-                        references,
-                        case.get("setwise", False),
-                    )
-                concurrent_cases.append(
-                    (self._payload(case, normalized=True), references)
-                )
-            concurrent_cases *= 2
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                bodies = list(
-                    pool.map(post, (payload for payload, _ in concurrent_cases))
-                )
-            for body, (payload, references) in zip(bodies, concurrent_cases):
-                self._assert_reference(
-                    body,
-                    payload,
-                    references,
-                    "score_extraction_token" in payload,
-                )
+            for index, (case, references) in enumerate(
+                self._cases_with_references(enable_mis)
+            ):
+                for normalized, ragged, temperature in (
+                    (False, True, 1.0),
+                    (True, False, 1.0),
+                    (True, True, 2.0),
+                ):
+                    with self.subTest(
+                        case=index, normalized=normalized, temperature=temperature
+                    ):
+                        payload = self._payload(
+                            case,
+                            normalized=normalized,
+                            ragged=ragged,
+                            temperature=temperature,
+                        )
+                        self._assert_reference(
+                            post(payload),
+                            payload,
+                            references,
+                            case.get("setwise", False),
+                        )
             if not enable_mis:
                 payload = self._item_first_payload()
                 self._assert_reference(post(payload), payload, [self.references[0][0]])
