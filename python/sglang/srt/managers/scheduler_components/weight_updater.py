@@ -962,8 +962,10 @@ class SchedulerWeightUpdaterManager:
         if tags is None or len(tags) == 0:
             tags = GPU_MEMORY_ALL_TYPES
 
-        # Only tags not yet released; each is recorded once its own release succeeds.
-        tags = set(tags) - self.offload_tags
+        # Only tags not yet released (plus any tag locally resumed during an
+        # earlier partially-failed multi-rank wake so Release re-pauses it).
+        locally_resumed = getattr(self, "_locally_resumed_tags", set())
+        tags = (set(tags) - self.offload_tags) | (set(tags) & locally_resumed)
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             # Vote pre-check across all control ranks BEFORE any tag moves or
             # _vmm_weights_suspended flips, so a single-rank refusal never leaves
@@ -1370,8 +1372,14 @@ class SchedulerWeightUpdaterManager:
             recaptured_graphs=result.recaptured_graphs,
         )
 
-    def _resume_kv_cache_region(self) -> None:
-        self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
+    def _resume_kv_cache_region(self, *, keep_offload_tag: bool = False) -> None:
+        locally_resumed = getattr(self, "_locally_resumed_tags", None)
+        if locally_resumed is None:
+            locally_resumed = set()
+            self._locally_resumed_tags = locally_resumed
+        if GPU_MEMORY_TYPE_KV_CACHE not in locally_resumed:
+            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
+            locally_resumed.add(GPU_MEMORY_TYPE_KV_CACHE)
         scheduler = self.scheduler
         if scheduler is not None:
             if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
@@ -1382,7 +1390,9 @@ class SchedulerWeightUpdaterManager:
                 queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                 if queue is not None:
                     queue.resume_memory_occupation()
-        self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+        if not keep_offload_tag:
+            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+            locally_resumed.discard(GPU_MEMORY_TYPE_KV_CACHE)
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
         # Enforce static topology gates BEFORE any collective or memory op,
@@ -1443,12 +1453,8 @@ class SchedulerWeightUpdaterManager:
                     locally_resumed.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
                     resumed_cg_now = True
                 if GPU_MEMORY_TYPE_KV_CACHE in tags:
-                    if GPU_MEMORY_TYPE_KV_CACHE not in locally_resumed:
-                        self._resume_kv_cache_region()
-                        locally_resumed.add(GPU_MEMORY_TYPE_KV_CACHE)
-                        # Keep offload_tags rank-uniform until all ranks succeed.
-                        self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
-                        resumed_kv_now = True
+                    self._resume_kv_cache_region(keep_offload_tag=True)
+                    resumed_kv_now = True
                     kv_resumed_early = True
             except BaseException as exc:
                 pre_wake_err = f"Pre-VMM-wake memory resume failed: {exc}"
@@ -1477,11 +1483,7 @@ class SchedulerWeightUpdaterManager:
                     self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
                     locally_resumed.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
                 if GPU_MEMORY_TYPE_KV_CACHE in tags:
-                    if GPU_MEMORY_TYPE_KV_CACHE not in locally_resumed:
-                        self._resume_kv_cache_region()
-                        locally_resumed.add(GPU_MEMORY_TYPE_KV_CACHE)
-                        # Keep offload_tags rank-uniform until all ranks succeed.
-                        self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+                    self._resume_kv_cache_region(keep_offload_tag=True)
                     kv_resumed_early = True
             except BaseException as exc:
                 standalone_err = f"Memory resume failed: {exc}"
