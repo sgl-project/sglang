@@ -1,11 +1,15 @@
 """Error and watchdog logs print sizes, not request content, unless the server
 runs with --log-request-content-on-error. Pure CPU."""
 
+import asyncio
 import logging
 import unittest
 from array import array
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest import mock
+
+import requests
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -20,10 +24,16 @@ from xgrammar import TokenizerInfo
 
 from sglang.srt.constrained.base_grammar_backend import InvalidGrammarObject
 from sglang.srt.constrained.grammar_manager import GrammarManager
-from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
+from sglang.srt.constrained.xgrammar_backend import (
+    XGrammarGrammar,
+    XGrammarGrammarBackend,
+)
 from sglang.srt.managers.req import Req
+from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.multimodal.cache.identity import snapshot_media
 from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
-from sglang.srt.observability.log_redaction import redact_content
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 from sglang.srt.runtime_context import get_context, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 
@@ -116,6 +126,105 @@ class TestLogRedaction(CustomTestCase):
                 mgr.process_req_with_grammar(req)
             self.assertIn(CANARY, req.to_finish.message)
             self.assertEqual(CANARY in "\n".join(logs.output), flag)
+
+    def test_snapshot_media_404_keeps_http_status_and_redacts_signed_url(self):
+        self._publish()
+        signed_url = f"https://bucket.invalid/img.png?sig={CANARY}"
+        response = SimpleNamespace(status_code=404)
+        http_err = requests.HTTPError(
+            f"404 Client Error: Not Found for url: {signed_url}", response=response
+        )
+        with mock.patch(
+            "sglang.srt.multimodal.cache.identity._read_media_bytes",
+            side_effect=http_err,
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                snapshot_media(signed_url)
+        err = ctx.exception
+        self.assertNotIn(CANARY, str(err))
+        self.assertIn("HTTP 404", str(err))
+        self.assertIn("<url scheme=https>", str(err))
+        # Sanitized media errors preserve HTTP status when logged via redact_exception.
+        logged = redact_exception(err)
+        self.assertNotIn(CANARY, logged)
+        self.assertIn("HTTP 404", logged)
+        # Re-wrapping through _load_media_lists preserves sanitization for callers
+        # such as the Anthropic stream handler.
+        processor = object.__new__(LlavaImageProcessor)
+        processor.io_executor = mock.MagicMock()
+        failed = Future()
+        failed.set_exception(err)
+        processor.io_executor.submit.return_value = failed
+        with self.assertLogs(level=logging.INFO) as logs:
+            with self.assertRaises(ValueError) as wrapped_ctx:
+                asyncio.run(
+                    processor._load_media_lists(
+                        [signed_url],
+                        None,
+                        None,
+                        audio_sample_rate=None,
+                        discard_alpha_channel=True,
+                    )
+                )
+        self.assertNotIn(CANARY, "\n".join(logs.output))
+        self.assertIn("HTTP 404", "\n".join(logs.output))
+        anthropic_logged = redact_exception(wrapped_ctx.exception)
+        self.assertNotIn(CANARY, anthropic_logged)
+        self.assertIn("HTTP 404", anthropic_logged)
+
+    def test_match_prefix_consensus_summary_digests_request_and_grammar_state(self):
+        self._publish()
+
+        def _make_params(
+            *,
+            tail_token: int = 90020,
+            output_ids: list[int] | None = None,
+            max_new_tokens: int = 8,
+            accepted_tokens: list[int] | None = None,
+            current_token: int | None = 42,
+        ) -> MatchPrefixParams:
+            tokens = array("q", [90001 + i for i in range(15)] + [tail_token])
+            req = Req(
+                rid="rid-consensus",
+                origin_input_text="",
+                origin_input_ids=tokens,
+                sampling_params=SamplingParams(max_new_tokens=max_new_tokens),
+                vocab_size=100_000,
+            )
+            if output_ids:
+                req.output_ids.extend(output_ids)
+            grammar = XGrammarGrammar(
+                matcher=None,
+                vocab_size=100_000,
+                ctx=None,
+                override_stop_tokens=None,
+                key_string=BAD_SCHEMA,
+            )
+            grammar.accepted_tokens = list(accepted_tokens or [10, 20])
+            grammar.current_token = current_token
+            req.grammar = grammar
+            return MatchPrefixParams(key=RadixKey(tokens), req=req)
+
+        base = _make_params().consensus_summary()
+        self.assertIn("rid=rid-consensus", base)
+        self.assertIn("digest=", base)
+        self.assertNotIn(CANARY, base)
+        self.assertNotIn("90001", base)
+        self.assertNotIn("max_new_tokens", base)
+        self.assertEqual(base, _make_params().consensus_summary())
+
+        # Any divergence in prompt tail, output ids, sampling params, or
+        # XGrammar matcher position produces a different digest.
+        self.assertNotEqual(base, _make_params(tail_token=99999).consensus_summary())
+        self.assertNotEqual(base, _make_params(output_ids=[7]).consensus_summary())
+        self.assertNotEqual(base, _make_params(max_new_tokens=16).consensus_summary())
+        self.assertNotEqual(
+            base, _make_params(accepted_tokens=[10, 21]).consensus_summary()
+        )
+        self.assertNotEqual(base, _make_params(current_token=43).consensus_summary())
+
+        self._publish(log_request_content_on_error=True)
+        self.assertIn("90001", _make_params().consensus_summary())
 
     @mock.patch.dict("os.environ", {"SGLANG_CPU_WORKERS": "1"})
     def test_spawned_pool_worker_follows_the_server_flag(self):

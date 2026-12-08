@@ -206,6 +206,14 @@ class XGrammarGrammar(BaseGrammarObject):
             f"current_token={redact_content(self.current_token)})"
         )
 
+    def consensus_state(self) -> tuple:
+        return (
+            type(self).__name__,
+            self.key_string,
+            tuple(self.accepted_tokens),
+            self.current_token,
+        )
+
 
 class TokenizerNotSupportedError(Exception):
     """Raised when tokenizer is not supported by XGrammar backend."""

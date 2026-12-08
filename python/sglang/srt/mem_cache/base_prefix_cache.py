@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import time
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
@@ -28,6 +29,7 @@ from sglang.srt.mem_cache.events import KVCacheEventRecorder
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.observability.log_redaction import log_request_content_on_error
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_RADIX_CACHE,
     RadixCacheMetricsCollector,
@@ -84,6 +86,37 @@ class MatchPrefixParams:
     req: Optional[Req] = None
     # Whether a match with a req also probes the external KV store (linker).
     probe_external: bool = True
+
+    def consensus_summary(self) -> str:
+        """Rank-consensus representation of match_prefix inputs.
+
+        When `--log-request-content-on-error` is off, compares a digest over
+        the full key and request/grammar state so mismatch logs only carry the
+        rid and digest instead of prompt tokens or sampling parameters.
+        """
+        if log_request_content_on_error():
+            return repr(self)
+        rid = None if self.req is None else getattr(self.req, "rid", None)
+        req_digest = (
+            None
+            if self.req is None
+            else (
+                self.req.consensus_digest()
+                if hasattr(self.req, "consensus_digest")
+                else repr(self.req)
+            )
+        )
+        payload = (
+            f"{self.key.extra_key!r}|{self.key.cache_salt!r}|"
+            f"{self.key.request_cache_salt!r}|{self.key.is_bigram!r}|"
+            f"{self.key.limit!r}|{self.key.raw_token_ids()!r}|"
+            f"{self.cow_mamba!r}|{self.defer_cow_slot!r}|{self.probe_external!r}|"
+            f"{req_digest!r}"
+        )
+        digest = hashlib.blake2b(
+            payload.encode("utf-8", "replace"), digest_size=8
+        ).hexdigest()
+        return f"rid={rid} digest={digest}"
 
 
 @dataclasses.dataclass

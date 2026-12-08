@@ -39,6 +39,8 @@ def redact_exception(e: BaseException) -> str:
     """Exception messages quote the input that was rejected."""
     if log_request_content_on_error():
         return repr(e)
+    if getattr(e, "_sglang_sanitized", False):
+        return str(e)
     try:
         msg = str(e)
     except Exception:

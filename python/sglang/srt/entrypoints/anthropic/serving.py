@@ -59,7 +59,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
-from sglang.srt.observability.log_redaction import redact_content
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 from sglang.srt.observability.req_time_stats import monotonic_time
 
 if TYPE_CHECKING:
@@ -1335,7 +1335,10 @@ class AnthropicServing:
                 # ``stream_started`` flag is still False — surface as a
                 # proper Anthropic error event rather than aborting the
                 # StreamingResponse generator.
-                logger.warning("OpenAI stream raised before first chunk: %s", e)
+                logger.warning(
+                    "OpenAI stream raised before first chunk: %s",
+                    redact_exception(e),
+                )
                 for frame in _flush_on_error(
                     "invalid_request_error", str(e) or "Request failed"
                 ):

@@ -566,7 +566,38 @@ class TestCohereEmbeddingHTTP(unittest.TestCase):
                 )
                 self.assertEqual(log_error.call_count, failure.status_code >= 500)
                 if log_error.called:
-                    self.assertIn("backend detail", log_error.call_args.args[0])
+                    logged = log_error.call_args.args[0]
+                    self.assertNotIn("backend detail", logged)
+                    self.assertIn("<redacted len=14>", logged)
+        # With --log-request-content-on-error enabled, the 503 log keeps the detail
+        # while the HTTP response, headers, and envelope stay unchanged.
+        failure = StarletteHTTPException(
+            503, "backend detail", headers={"Retry-After": "7"}
+        )
+
+        async def dependency_503():
+            raise failure
+
+        overrides[http_server.validate_json_request] = dependency_503
+        with (
+            get_context().override_server_args(log_request_content_on_error=True),
+            patch.object(serving_embedding.logger, "error") as log_error,
+        ):
+            response = self.client.post(
+                "/v2/embed",
+                json={"texts": ["hello"]},
+                headers={"origin": "https://example.com"},
+            )
+            error = self.assert_error(response, 503)
+            self.assertEqual(error["type"], "InternalServerError")
+            self.assertEqual(error["message"], "Internal server error")
+            self.assertEqual(response.headers.get("retry-after"), "7")
+            self.assertIn(
+                response.headers["access-control-allow-origin"],
+                ("*", "https://example.com"),
+            )
+            log_error.assert_called_once()
+            self.assertIn("backend detail", log_error.call_args.args[0])
         self.assertFalse(self.manager.requests)
 
 

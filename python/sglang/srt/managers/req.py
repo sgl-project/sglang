@@ -1764,6 +1764,26 @@ class Req(ReqDllmMixin):
 
         self.update_reasoning_tokens(token_id[consumed:], think_end_ids)
 
+    def consensus_digest(self) -> str:
+        """Deterministic digest of request fields that must match across ranks,
+        including grammar matcher state, without exposing request content."""
+        if self.grammar is None:
+            grammar_state: Any = None
+        elif isinstance(self.grammar, Future):
+            grammar_state = ("Future", self.grammar_key)
+        elif hasattr(self.grammar, "consensus_state"):
+            grammar_state = self.grammar.consensus_state()
+        else:
+            grammar_state = repr(self.grammar)
+        payload = (
+            f"{self.rid!r}|{self.origin_input_ids!r}|{self.output_ids!r}|"
+            f"{grammar_state!r}|{self.sampling_params!r}"
+        )
+        payload = re.sub(r" at 0x[0-9a-fA-F]+", " at 0x?", payload)
+        return hashlib.blake2b(
+            payload.encode("utf-8", "replace"), digest_size=8
+        ).hexdigest()
+
     def __repr__(self):
         if not log_request_content_on_error():
             return (
