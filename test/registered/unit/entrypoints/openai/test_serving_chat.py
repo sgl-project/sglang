@@ -2882,6 +2882,8 @@ class ServingChatTestCase(CustomTestCase):
                 "<|close|>response<|sep|><|close|>message<|sep|>",
                 ("", '{"word": "hi"}', []),
             ),
+            # Cut off right after the opener: still an answer turn.
+            ("Plan.<|open|>response<|sep|>", ("", "", [])),
         )
         for raw, expected in cases:
             for stream, incremental in ((False, False), (True, False), (True, True)):

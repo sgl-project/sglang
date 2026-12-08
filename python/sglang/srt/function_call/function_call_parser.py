@@ -181,6 +181,9 @@ class FunctionCallParser:
         )
         self._thinking_tail = ""
         self._held_thinking: List[str] = []
+        # Whether a marker ended the thinking before thinking_end; that turn
+        # answers unless it calls tools, as in split_thinking.
+        self._thinking_ended_at_marker = False
         self._undecided_text = ""
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
         if detector_class:
@@ -449,6 +452,7 @@ class FunctionCallParser:
         # marker that ends it implicitly belongs to the turn after it.
         text = self._thinking_tail + chunk_text
         end, _ = self._implicit_end_in_thinking(text)
+        self._thinking_ended_at_marker = end != -1
         if end == -1:
             end = text.find(self._thinking_end)
             if end == -1:
@@ -493,11 +497,13 @@ class FunctionCallParser:
         if self._stream_phase == "thinking" and self._keep_thinking_before_calls:
             normal_text = "".join(self._held_thinking) + self._thinking_tail
         elif self._stream_phase == "undecided":
-            normal_text = "".join(self._held_thinking)
+            if not self._thinking_ended_at_marker:
+                normal_text = "".join(self._held_thinking)
             undecided_text = self._undecided_text
         self._stream_phase = None
         self._thinking_tail = ""
         self._held_thinking = []
+        self._thinking_ended_at_marker = False
         self._undecided_text = ""
         if not self.tools and not self.detector.parses_without_tools():
             return [(normal_text + undecided_text, [])]
