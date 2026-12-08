@@ -710,3 +710,385 @@ def build_page_table_positions_small(
         page_table=table,
         swa_topk_lengths=swa,
     )
+
+
+@triton.jit
+def _fused_early_verify_metadata_kernel(
+    # Inputs
+    req_to_token_ptr,
+    full_to_swa_ptr,
+    req_pool_indices_ptr,
+    seq_lens_ptr,
+    out_cache_loc_ptr,
+    # Core metadata outputs (updated in place)
+    raw_out_loc_ptr,
+    seq_lens_casual_ptr,
+    positions_casual_ptr,
+    page_table_ptr,
+    swa_page_indices_ptr,
+    swa_topk_lengths_ptr,
+    swa_out_cache_loc_ptr,
+    c1_out_loc_ptr,
+    c1_topk_lengths_clamp1_ptr,
+    c1_sparse_topk_lengths_ptr,
+    c1_sparse_page_indices_ptr,
+    c2_out_loc_ptr,
+    c2_topk_lengths_clamp1_ptr,
+    c2_sparse_topk_lengths_ptr,
+    c2_sparse_page_indices_ptr,
+    # Indexer metadata outputs (updated in place)
+    c1_index_page_table_ptr,
+    c2_index_page_table_ptr,
+    c1_deep_gemm_meta_ptr,
+    c2_deep_gemm_meta_ptr,
+    # Strides & compile-time geometry
+    rt_stride,
+    NUM_PAGE_TILES: tl.constexpr,
+    BS: tl.constexpr,
+    QO_LEN: tl.constexpr,
+    NUM_PAGES: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    SWA_WINDOW: tl.constexpr,
+    PADDED_SWA_WIDTH: tl.constexpr,
+    INDEX_TOPK: tl.constexpr,
+    PADDED_TOPK: tl.constexpr,
+    C1_BPP: tl.constexpr,
+    C2_BPP: tl.constexpr,
+    SPLIT_KV: tl.constexpr,
+    NUM_SMS: tl.constexpr,
+    HAS_DEEP_GEMM: tl.constexpr,
+    PAGE_BLOCK: tl.constexpr,
+    SWA_BLOCK: tl.constexpr,
+    TOPK_BLOCK: tl.constexpr,
+    BS_BLOCK: tl.constexpr,
+    SM_BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    page_cta_end = BS * NUM_PAGE_TILES
+    row_cta_end = page_cta_end + BS * QO_LEN
+
+    if pid < page_cta_end:
+        req_i = pid // NUM_PAGE_TILES
+        tile = pid % NUM_PAGE_TILES
+        rp = tl.load(req_pool_indices_ptr + req_i).to(tl.int64)
+        p = tile * PAGE_BLOCK + tl.arange(0, PAGE_BLOCK)
+        pmask = p < NUM_PAGES
+        slot = tl.load(
+            req_to_token_ptr + rp * rt_stride + p.to(tl.int64) * PAGE_SIZE,
+            mask=pmask,
+            other=0,
+        ).to(tl.int32)
+        page = slot // PAGE_SIZE
+        if C1_BPP > 1:
+            c1_k = tl.arange(0, C1_BPP)
+            c1_exp = (page.to(tl.int64)[:, None] * C1_BPP + c1_k[None, :]).to(tl.int32)
+            c1_cols = p[:, None] * C1_BPP + c1_k[None, :]
+        if C2_BPP > 1:
+            c2_k = tl.arange(0, C2_BPP)
+            c2_exp = (page.to(tl.int64)[:, None] * C2_BPP + c2_k[None, :]).to(tl.int32)
+            c2_cols = p[:, None] * C2_BPP + c2_k[None, :]
+        for k in tl.static_range(QO_LEN):
+            row = req_i * QO_LEN + k
+            tl.store(page_table_ptr + row * NUM_PAGES + p, page, mask=pmask)
+            if C1_BPP > 1:
+                tl.store(
+                    c1_index_page_table_ptr + row * (NUM_PAGES * C1_BPP) + c1_cols,
+                    c1_exp,
+                    mask=pmask[:, None],
+                )
+            if C2_BPP > 1:
+                tl.store(
+                    c2_index_page_table_ptr + row * (NUM_PAGES * C2_BPP) + c2_cols,
+                    c2_exp,
+                    mask=pmask[:, None],
+                )
+    elif pid < row_cta_end:
+        row = pid - page_cta_end
+        req_i = row // QO_LEN
+        k = row % QO_LEN
+        base_len = tl.load(seq_lens_ptr + req_i).to(tl.int32)
+        length = base_len + (k + 1)
+        pos = length - 1
+        rp = tl.load(req_pool_indices_ptr + req_i).to(tl.int64)
+        loc = tl.load(out_cache_loc_ptr + row).to(tl.int64)
+        swa_loc = tl.load(full_to_swa_ptr + loc).to(tl.int32)
+
+        len1 = tl.maximum(length, 1)
+        len2 = tl.maximum(length >> 1, 1)
+
+        tl.store(raw_out_loc_ptr + row, loc.to(raw_out_loc_ptr.dtype.element_ty))
+        tl.store(seq_lens_casual_ptr + row, length)
+        tl.store(positions_casual_ptr + row, pos)
+        tl.store(swa_topk_lengths_ptr + row, tl.minimum(length, SWA_WINDOW))
+        tl.store(swa_out_cache_loc_ptr + row, swa_loc)
+        tl.store(c1_out_loc_ptr + row, loc)
+        tl.store(c2_out_loc_ptr + row, tl.where((length & 1) == 0, loc >> 1, -1))
+        tl.store(c1_topk_lengths_clamp1_ptr + row, len1)
+        tl.store(c2_topk_lengths_clamp1_ptr + row, len2)
+        tl.store(c1_sparse_topk_lengths_ptr + row, tl.minimum(len1, INDEX_TOPK))
+        tl.store(c2_sparse_topk_lengths_ptr + row, tl.minimum(len2, INDEX_TOPK))
+
+        req_base = req_to_token_ptr + rp * rt_stride
+        swa_out_base = swa_page_indices_ptr + row.to(tl.int64) * PADDED_SWA_WIDTH
+        pos64 = pos.to(tl.int64)
+        for s0 in tl.static_range(0, PADDED_SWA_WIDTH, SWA_BLOCK):
+            sk = s0 + tl.arange(0, SWA_BLOCK)
+            smask = sk < PADDED_SWA_WIDTH
+            off = pos64 - sk.to(tl.int64)
+            valid = (sk < SWA_WINDOW) & (off >= 0) & smask
+            full_loc = tl.load(
+                req_base + tl.where(valid, off, 0), mask=valid, other=-1
+            ).to(tl.int64)
+            swa = tl.load(full_to_swa_ptr + full_loc, mask=valid, other=-1).to(tl.int32)
+            tl.store(swa_out_base + sk, tl.where(valid, swa, -1), mask=smask)
+
+        tcols = tl.arange(0, TOPK_BLOCK)
+        tmask = tcols < PADDED_TOPK
+        tl.store(c1_sparse_page_indices_ptr + row * PADDED_TOPK + tcols, -1, mask=tmask)
+        tl.store(c2_sparse_page_indices_ptr + row * PADDED_TOPK + tcols, -1, mask=tmask)
+    elif HAS_DEEP_GEMM:
+        which = pid - row_cta_end
+        sched_ptr = c1_deep_gemm_meta_ptr if which == 0 else c2_deep_gemm_meta_ptr
+        sm = tl.arange(0, SM_BLOCK)
+        sm_mask = sm <= NUM_SMS
+        sm64 = sm.to(tl.int64)
+        if BS == 1:
+            dg_base_len_s = tl.load(seq_lens_ptr).to(tl.int32)
+            dg_last_len_s = dg_base_len_s + QO_LEN
+            dg_ctx_len_s = (
+                tl.maximum(dg_last_len_s, 1)
+                if which == 0
+                else tl.maximum(dg_last_len_s >> 1, 1)
+            )
+            dg_total_work_s = (
+                (dg_ctx_len_s.to(tl.int64) + SPLIT_KV - 1) // SPLIT_KV
+            ) * QO_LEN
+            dg_q_s = dg_total_work_s // NUM_SMS
+            dg_rem_s = dg_total_work_s % NUM_SMS
+            dg_w_s = sm64 * dg_q_s + tl.minimum(sm64, dg_rem_s)
+            dg_in_range_s = dg_w_s < dg_total_work_s
+            q_tok = tl.where(dg_in_range_s, 0, QO_LEN).to(tl.int32)
+            kv_split = tl.where(dg_in_range_s, dg_w_s // QO_LEN, 0).to(tl.int32)
+        else:
+            r_idx = tl.arange(0, BS_BLOCK)
+            rmask = r_idx < BS
+            dg_base_len_v = tl.load(seq_lens_ptr + r_idx, mask=rmask, other=0).to(
+                tl.int32
+            )
+            dg_last_len_v = dg_base_len_v + QO_LEN
+            dg_ctx_len_v = (
+                tl.maximum(dg_last_len_v, 1)
+                if which == 0
+                else tl.maximum(dg_last_len_v >> 1, 1)
+            )
+            dg_work_v = tl.where(
+                rmask,
+                ((dg_ctx_len_v.to(tl.int64) + SPLIT_KV - 1) // SPLIT_KV) * QO_LEN,
+                0,
+            )
+            dg_prefix_v = tl.cumsum(dg_work_v, axis=0)
+            dg_total_work_v = tl.sum(dg_work_v, axis=0)
+            dg_q_v = dg_total_work_v // NUM_SMS
+            dg_rem_v = dg_total_work_v % NUM_SMS
+            dg_w_v = sm64 * dg_q_v + tl.minimum(sm64, dg_rem_v)
+            dg_lt = rmask[None, :] & (dg_prefix_v[None, :] <= dg_w_v[:, None])
+            dg_req_idx = tl.sum(dg_lt.to(tl.int32), axis=1)
+            dg_prev_prefix = tl.max(tl.where(dg_lt, dg_prefix_v[None, :], 0), axis=1)
+            dg_in_range_v = dg_req_idx < BS
+            q_tok = tl.where(dg_in_range_v, dg_req_idx * QO_LEN, BS * QO_LEN).to(
+                tl.int32
+            )
+            kv_split = tl.where(
+                dg_in_range_v, (dg_w_v - dg_prev_prefix) // QO_LEN, 0
+            ).to(tl.int32)
+        tl.store(sched_ptr + sm * 2, q_tok, mask=sm_mask)
+        tl.store(sched_ptr + sm * 2 + 1, kv_split, mask=sm_mask)
+
+
+def refresh_early_verify_metadata_inplace(
+    *,
+    req_to_token: torch.Tensor,
+    full_to_swa_mapping: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    raw_out_loc: torch.Tensor,
+    seq_lens_casual: torch.Tensor,
+    positions_casual: torch.Tensor,
+    page_table: torch.Tensor,
+    swa_page_indices: torch.Tensor,
+    swa_topk_lengths: torch.Tensor,
+    swa_out_cache_loc: torch.Tensor,
+    c1_out_loc: torch.Tensor,
+    c1_topk_lengths_clamp1: torch.Tensor,
+    c1_sparse_topk_lengths: torch.Tensor,
+    c1_sparse_page_indices: torch.Tensor,
+    c2_out_loc: torch.Tensor,
+    c2_topk_lengths_clamp1: torch.Tensor,
+    c2_sparse_topk_lengths: torch.Tensor,
+    c2_sparse_page_indices: torch.Tensor,
+    c1_index_page_table: torch.Tensor,
+    c2_index_page_table: torch.Tensor,
+    c1_deep_gemm_metadata: Optional[torch.Tensor],
+    c2_deep_gemm_metadata: Optional[torch.Tensor],
+    qo_len: int,
+    page_size: int,
+    swa_window: int,
+    index_topk: int,
+    c1_bpp: int,
+    c2_bpp: int,
+    split_kv: int = 256,
+) -> None:
+    """Refresh captured early-verify DSV41 (c1+c2) metadata buffers in one launch.
+
+    Replaces the multi-kernel rebuild plus D2D ``copy_`` chain in
+    ``_install_early_verify_metadata`` with a single in-place Triton launch that
+    matches every destination tensor bit for bit.
+    """
+    bs = int(seq_lens.numel())
+    rows = bs * qo_len
+    num_pages = int(page_table.shape[1])
+    padded_swa_width = int(swa_page_indices.shape[1])
+    padded_topk = int(c1_sparse_page_indices.shape[1])
+    has_deep_gemm = (
+        c1_deep_gemm_metadata is not None and c2_deep_gemm_metadata is not None
+    )
+    num_sms = int(c1_deep_gemm_metadata.shape[0] - 1) if has_deep_gemm else 1
+
+    page_block = 256
+    num_page_tiles = triton.cdiv(num_pages, page_block)
+    swa_block = min(256, triton.next_power_of_2(padded_swa_width))
+    topk_block = triton.next_power_of_2(padded_topk)
+    bs_block = 1 if bs == 1 else triton.next_power_of_2(bs)
+    sm_block = triton.next_power_of_2(num_sms + 1)
+
+    total_ctas = bs * num_page_tiles + rows + (2 if has_deep_gemm else 0)
+    dummy_sched = seq_lens_casual
+    _fused_early_verify_metadata_kernel[(total_ctas,)](
+        req_to_token,
+        full_to_swa_mapping,
+        req_pool_indices,
+        seq_lens,
+        out_cache_loc,
+        raw_out_loc,
+        seq_lens_casual,
+        positions_casual,
+        page_table,
+        swa_page_indices,
+        swa_topk_lengths,
+        swa_out_cache_loc,
+        c1_out_loc,
+        c1_topk_lengths_clamp1,
+        c1_sparse_topk_lengths,
+        c1_sparse_page_indices,
+        c2_out_loc,
+        c2_topk_lengths_clamp1,
+        c2_sparse_topk_lengths,
+        c2_sparse_page_indices,
+        c1_index_page_table,
+        c2_index_page_table,
+        c1_deep_gemm_metadata if has_deep_gemm else dummy_sched,
+        c2_deep_gemm_metadata if has_deep_gemm else dummy_sched,
+        req_to_token.stride(0),
+        NUM_PAGE_TILES=num_page_tiles,
+        BS=bs,
+        QO_LEN=qo_len,
+        NUM_PAGES=num_pages,
+        PAGE_SIZE=page_size,
+        SWA_WINDOW=swa_window,
+        PADDED_SWA_WIDTH=padded_swa_width,
+        INDEX_TOPK=index_topk,
+        PADDED_TOPK=padded_topk,
+        C1_BPP=c1_bpp,
+        C2_BPP=c2_bpp,
+        SPLIT_KV=split_kv,
+        NUM_SMS=num_sms,
+        HAS_DEEP_GEMM=has_deep_gemm,
+        PAGE_BLOCK=page_block,
+        SWA_BLOCK=swa_block,
+        TOPK_BLOCK=topk_block,
+        BS_BLOCK=bs_block,
+        SM_BLOCK=sm_block,
+        num_warps=4,
+    )
+
+
+@triton.jit
+def _refresh_dspark_draft_block_metadata_kernel(
+    req_to_token_ptr,
+    req_pool_indices_ptr,
+    seq_lens_ptr,
+    out_cache_loc_ptr,
+    raw_out_loc_ptr,
+    seq_lens_casual_ptr,
+    positions_casual_ptr,
+    page_table_ptr,
+    rt_stride,
+    out_loc_len,
+    n_q,
+    BLOCK_SIZE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    mask = offs < n_q
+    req_i = offs // BLOCK_SIZE
+    step = offs % BLOCK_SIZE
+    base_len = tl.load(seq_lens_ptr + req_i, mask=mask, other=0).to(tl.int32)
+    seq_len_causal = base_len + step + 1
+    pos_causal = base_len + step
+    rp = tl.load(req_pool_indices_ptr + req_i, mask=mask, other=0).to(tl.int64)
+    tok0 = tl.load(req_to_token_ptr + rp * rt_stride, mask=mask, other=0).to(tl.int32)
+    out_val = tl.load(
+        out_cache_loc_ptr + offs, mask=mask & (offs < out_loc_len), other=0
+    )
+    tl.store(
+        raw_out_loc_ptr + offs,
+        out_val.to(raw_out_loc_ptr.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(seq_lens_casual_ptr + offs, seq_len_causal, mask=mask)
+    tl.store(positions_casual_ptr + offs, pos_causal, mask=mask)
+    tl.store(page_table_ptr + offs, tok0 // PAGE_SIZE, mask=mask)
+
+
+def refresh_dspark_draft_block_metadata_inplace(
+    *,
+    req_to_token: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    raw_out_loc: torch.Tensor,
+    seq_lens_casual: torch.Tensor,
+    positions_casual: torch.Tensor,
+    page_table: torch.Tensor,
+    block_size: int,
+    page_size: int,
+) -> None:
+    """Refresh captured DSpark draft-block metadata buffers in one launch.
+
+    Replaces the multi-kernel prefill rebuild plus D2D ``copy_`` chain in
+    ``init_forward_metadata_out_graph`` (which otherwise emits a cast kernel
+    plus three 20 B D2D memcpy graph nodes on the forked head-prep stream).
+    """
+    bs = int(seq_lens.numel())
+    n_q = bs * block_size
+    block_q = min(256, max(16, triton.next_power_of_2(n_q)))
+    num_warps = 1 if block_q <= 32 else 4
+    _refresh_dspark_draft_block_metadata_kernel[(triton.cdiv(n_q, block_q),)](
+        req_to_token,
+        req_pool_indices,
+        seq_lens,
+        out_cache_loc,
+        raw_out_loc,
+        seq_lens_casual,
+        positions_casual,
+        page_table,
+        req_to_token.stride(0),
+        int(out_cache_loc.numel()),
+        n_q,
+        BLOCK_SIZE=block_size,
+        PAGE_SIZE=page_size,
+        BLOCK_Q=block_q,
+        num_warps=num_warps,
+    )
