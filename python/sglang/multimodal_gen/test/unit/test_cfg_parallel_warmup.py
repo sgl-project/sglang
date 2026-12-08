@@ -67,6 +67,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
     LTX2HalveResolutionStage,
 )
 from sglang.multimodal_gen.runtime.server_warmup import (
+    build_client_warmup_reqs,
     format_warmup_req,
     should_run_explicit_client_warmup,
     should_run_synthetic_server_warmup,
@@ -757,6 +758,56 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         self.assertEqual(len(reqs), 1)
         self.assertEqual((reqs[0].width, reqs[0].height), (384, 640))
         self.assertEqual(reqs[0].num_frames, case.sampling_params.num_frames)
+
+    def test_bcg_extra_warmups_use_independent_model_defaults(self):
+        server_args = _make_bare_scheduler(enable_cfg_parallel=False).server_args
+        server_args.pipeline_class_name = None
+        server_args.enable_breakable_cuda_graph = True
+        server_args.warmup_resolutions = ["512x512", "1024x1024"]
+        server_args.warmup_sampling_params = {"quality": "lossless", "prompt": "main"}
+        server_args.bcg_extra_warmup_sampling_params = [
+            {"quality": "lossless", "num_outputs_per_prompt": 2},
+            {"quality": "high"},
+        ]
+        with patch.object(
+            SamplingParams, "from_pretrained", return_value=SamplingParams()
+        ):
+            reqs = build_client_warmup_reqs(server_args)
+
+        self.assertEqual(
+            [(r.quality, r.batch_size, r.width) for r in reqs],
+            [
+                (q, b, w)
+                for q, b in [("lossless", 1), ("lossless", 2), ("high", 1)]
+                for w in (512, 1024)
+            ],
+        )
+        self.assertEqual(
+            [r.prompt for r in reqs], ["main"] * 2 + [DEFAULT_PLACEHOLDER_PROMPT] * 4
+        )
+        self.assertTrue(all(r.is_warmup and r.extra["warmup_total"] == 6 for r in reqs))
+        self.assertEqual(
+            [bool(r.extra.get("warmup_last")) for r in reqs], [False] * 5 + [True]
+        )
+        self.assertEqual(len({id(r.sampling_params) for r in reqs}), 6)
+        self.assertEqual(
+            server_args.warmup_sampling_params,
+            {"quality": "lossless", "prompt": "main"},
+        )
+
+    def test_bcg_extra_warmup_rejects_unknown_sampling_fields(self):
+        server_args = _make_bare_scheduler(enable_cfg_parallel=False).server_args
+        server_args.pipeline_class_name = None
+        server_args.warmup_resolutions = ["512x512"]
+        server_args.warmup_sampling_params = None
+        server_args.bcg_extra_warmup_sampling_params = [{"unknown_warmup_field": 2}]
+        with (
+            patch.object(
+                SamplingParams, "from_pretrained", return_value=SamplingParams()
+            ),
+            self.assertRaisesRegex(ValueError, "unknown_warmup_field"),
+        ):
+            build_client_warmup_reqs(server_args)
 
     def test_ci_warmup_runs_the_request_quality(self):
         """A request below the server default level unmounts the fusions warmup
