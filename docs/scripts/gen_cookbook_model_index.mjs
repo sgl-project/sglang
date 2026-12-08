@@ -14,6 +14,8 @@
 //   modalities: [video, audio]   # required: what the model outputs
 //   use_cases: [robotics]        # optional
 //   capabilities: [world-model]  # optional searchable tags within a use case
+// Tag the served interface, not its internal encoders. The VLM / MLLM preset
+// includes recipes declaring either family; neither implies VQA or video input.
 //
 // Mintlify cannot read another page's frontmatter at runtime, hence a committed index.
 
@@ -37,6 +39,7 @@ export const VOCABULARY = {
     action: "Action",
   },
   use_cases: {
+    "vlm-mllm": "VLM / MLLM",
     robotics: "Robotics & Physical AI",
     ocr: "OCR & Document Parsing",
     embeddings: "Embeddings",
@@ -49,6 +52,15 @@ export const VOCABULARY = {
 // Display name first, then search aliases. The existing sidebar badges already
 // identify dVLA and WAM policies; those pages do not need another tag.
 const CAPABILITIES = {
+  vlm: ["VLM", "vision-language model", "vision-language models"],
+  mllm: ["MLLM", "multimodal LLM", "multimodal LLMs", "multimodal large language model", "multimodal large language models"],
+  vqa: ["VQA", "visual question answering"],
+  "video-understanding": ["Video Understanding"],
+  t2i: ["T2I", "text-to-image"],
+  i2i: ["I2I", "image-to-image"],
+  "image-editing": ["Image Editing", "reference-image editing"],
+  t2v: ["T2V", "text-to-video"],
+  i2v: ["I2V", "image-to-video"],
   vla: ["VLA", "vision-language-action"],
   wam: ["WAM", "world action model"],
   "world-model": ["World Model", "world simulation"],
@@ -351,6 +363,24 @@ const stripNonRenderedMdx = (source) => {
 };
 
 // ------------------------------------------------------------------------ build
+// Read only literal recipe badges, not model names, prose or code examples.
+// Dynamic JSX badges can declare capabilities in frontmatter instead.
+const mediaTerms = new Map(["t2i", "i2i", "image-editing", "t2v", "i2v"].flatMap(
+  (tag) => CAPABILITIES[tag].map((term) => [term.toLowerCase().replaceAll("-", " "), tag]),
+));
+const mediaCapabilities = (source) => {
+  const badges = /<DiffusionModelTags\s+tags=\{(\[[^\]]*\])\}\s*\/>/.exec(stripNonRenderedMdx(source));
+  if (!badges) return [];
+  let labels;
+  try {
+    labels = JSON.parse(badges[1]);
+  } catch {
+    return [];
+  }
+  return labels.filter((s) => typeof s === "string").flatMap((s) => s.split(" / "))
+    .map((s) => mediaTerms.get(s.toLowerCase().replaceAll("-", " "))).filter(Boolean);
+};
+
 export const buildIndex = (docsDir = DOCS) => {
   const failures = [];
   const fail = (where, message) => failures.push(`${where}: ${message}`);
@@ -386,7 +416,8 @@ export const buildIndex = (docsDir = DOCS) => {
       fail(where, "listed in docs.json but the file does not exist");
       continue;
     }
-    const data = parseFrontmatter(readFileSync(path, "utf8"));
+    const source = readFileSync(path, "utf8");
+    const data = parseFrontmatter(source);
     if (!data) {
       fail(where, "no frontmatter");
       continue;
@@ -394,6 +425,10 @@ export const buildIndex = (docsDir = DOCS) => {
     const description = data.description || data.metatags?.description || "";
     const capabilities = tagList(where, data, "capabilities", false, CAPABILITIES);
     if (Object.hasOwn(BADGE_CAPABILITIES, data.tag)) capabilities.push(BADGE_CAPABILITIES[data.tag]);
+    if (source.includes("<DiffusionModelTags")) capabilities.push(...mediaCapabilities(source));
+    const useCases = new Set(tagList(where, data, "use_cases", false));
+    // This preset is a union. An audio-language recipe need not support vision.
+    if (capabilities.includes("vlm") || capabilities.includes("mllm")) useCases.add("vlm-mllm");
     if (!data.title) fail(where, "missing `title`");
     models.push({
       title: data.title || page,
@@ -401,7 +436,7 @@ export const buildIndex = (docsDir = DOCS) => {
       section,
       vendor,
       modalities: tagList(where, data, "modalities", true),
-      use_cases: tagList(where, data, "use_cases", false),
+      use_cases: [...useCases],
       ...(capabilities.length ? { capabilities: [...new Set(capabilities)] } : {}),
       description: typeof description === "string" ? description : "",
     });

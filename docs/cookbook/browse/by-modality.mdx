@@ -17,6 +17,6 @@ import { ModelDirectory } from "/src/snippets/_model_directory.jsx"
   <div id="action" />
 </div>
 
-Tags come from each model page's `modalities` frontmatter. Models that output more than one modality appear under each section, and robot action policies follow the [action API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
+Models appear under each modality they **output**. For models that take images or speech as input and respond in language, see [VLM / MLLM](/cookbook/browse/by-use-case#vlm-mllm). Robot action policies use the [action API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
 
 <ModelDirectory index={cookbookModelIndex} mode="modalities" />

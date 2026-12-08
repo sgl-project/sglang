@@ -4,6 +4,7 @@ description: "Deploy Kimi-K2.7-Code with SGLang for coding-focused agentic workf
 metatags:
     description: "Deploy Kimi-K2.7-Code native multimodal agentic model with SGLang - reasoning, tool calling, and multimodal capabilities."
 modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding]
 ---
 
 ## 1. Model Introduction

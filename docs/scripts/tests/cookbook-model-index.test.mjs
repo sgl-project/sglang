@@ -90,6 +90,7 @@ const fixture = (pages, browse) => {
   }
 };
 const DIRECTORY = [
+  '<div id="vlm-mllm" />',
   '<div id="action" />',
   '<div id="video" />',
   '<div id="robotics" />',
@@ -137,11 +138,25 @@ test("capabilities preserve model roles and overlapping document tasks", () => {
   assert.deepEqual(page("FLUX 3 Action").capabilities, ["wam"]);
   assert.ok(page("Kandinsky6 SR").capabilities.includes("upscaling"));
   assert.ok(!page("LingBot World").capabilities.includes("upscaling"));
-  assert.deepEqual(page("PaddleOCR-VL").capabilities, ["text-recognition", "document-parsing"]);
+  assert.deepEqual(page("PaddleOCR-VL").capabilities, ["vlm", "mllm", "text-recognition", "document-parsing"]);
   assert.deepEqual(page("ModernBERT-base").use_cases, ["embeddings"]);
   assert.deepEqual(page("Jina-reranker-m0").use_cases, ["reranking"]);
   const { failures } = fixture({ ...ok, policy: ok.policy + "capabilities: [typo]\n" }, DIRECTORY);
   assert.ok(failures.some((f) => f.includes('unknown capabilities tag "typo"')));
+});
+
+test("language model families, visual tasks and generation routes stay distinct", () => {
+  const { models } = buildIndex();
+  const page = (name) => models.find((m) => m.title === name);
+  assert.deepEqual(page("Qwen3-VL").capabilities, ["vlm", "mllm", "vqa", "video-understanding"]);
+  assert.deepEqual(page("Chroma-1.0").capabilities, ["mllm"]);
+  for (const m of models) {
+    assert.equal(m.use_cases.includes("vlm-mllm"), (m.capabilities || []).some((c) => c === "vlm" || c === "mllm"));
+  }
+  assert.deepEqual(new Set(page("FLUX.3").capabilities), new Set(["t2i", "i2i", "image-editing"]));
+  assert.deepEqual(new Set(page("Wan2.1").capabilities), new Set(["t2v", "i2v"]));
+  assert.ok(!page("ModernBERT-base").use_cases.includes("vlm-mllm"));
+  assert.ok(!page("Pi0.5").use_cases.includes("vlm-mllm"));
 });
 
 test("model directory validates index, mode, anchors, vocabulary tags, and robotics roles", () => {

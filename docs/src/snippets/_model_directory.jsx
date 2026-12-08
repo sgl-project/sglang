@@ -22,7 +22,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   const [selected, setSelected] = useState(null);
   const [roleModality, setRoleModality] = useState(null);
   const [query, setQuery] = useState("");
-  const [capability, setCapability] = useState(null);
+  const [filters, setFilters] = useState([]);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [cursor, setCursor] = useState(0);
   const [showAllText, setShowAllText] = useState(false);
@@ -81,7 +81,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
     setSelected(null);
     setRoleModality(null);
     setQuery("");
-    setCapability(null);
+    setFilters([]);
     setSuggestOpen(false);
     writeHash(null);
   };
@@ -103,16 +103,21 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   const baseModels = isUseCases ? models.filter((m) => (m.use_cases || []).length > 0) : models;
   const normalize = (s) => s.toLowerCase().replace(/[-‐‑–_\s]+/g, " ").trim();
   const trimmedQuery = normalize(query);
-  const hasFilters = Boolean(selected || roleModality || trimmedQuery || capability);
+  const hasFilters = Boolean(selected || roleModality || trimmedQuery || filters.length);
   const capabilities = vocab.capabilities || {};
-  const tags = isUseCases ? [
+  const tags = [
     ...Object.entries(capabilities).map(([id, terms]) => ({ id, terms, field: "capabilities" })),
     ...useCaseKeys.map((id) => ({
       id, terms: [useCaseLabels[id], ...(id === "reranking" ? ["reranker"] : [])], field: "use_cases",
     })),
-  ] : [];
+  ];
   const hasTag = (m, tag) => (m[tag.field] || []).includes(tag.id);
   const exactTag = tags.find((tag) => tag.terms.some((term) => normalize(term) === trimmedQuery));
+  // In a mixed query ("vlm Chroma"), the umbrella preset's label isn't
+  // evidence of visual input. Exact capability tokens must match the recipe.
+  const parts = trimmedQuery.split(/\s+/).map((term) => ({
+    term, tag: tags.find((t) => t.field === "capabilities" && t.terms.some((s) => normalize(s) === term)),
+  }));
 
   const matchesQuery = (m) => {
     if (!trimmedQuery) return true;
@@ -126,24 +131,24 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       ...(m.use_cases || []).map((u) => `${u} ${useCaseLabels[u] || ""}`),
       ...tags.filter((tag) => hasTag(m, tag)).flatMap((tag) => tag.terms),
     ].join(" "));
-    return trimmedQuery.split(/\s+/).every((part) => haystack.includes(part));
+    return parts.every(({ term, tag }) => tag ? hasTag(m, tag) : haystack.includes(term));
   };
 
   const facetField = isUseCases ? "use_cases" : "modalities";
   const inPreset = (m) => (!selected || m[facetField].includes(selected))
     && (!roleModality || m.modalities.includes(roleModality));
-  const available = capability ? baseModels.filter((m) => (m.capabilities || []).includes(capability)) : baseModels;
+  const available = baseModels.filter((m) => filters.every((tag) => hasTag(m, tag)));
   const matches = available.filter(matchesQuery);
   for (const m of matches) for (const id of m[facetField]) counts[id] += 1;
   const filtered = matches.filter(inPreset);
 
   const suggestions = [];
-  if (isUseCases && suggestOpen && trimmedQuery) {
+  if (suggestOpen && trimmedQuery) {
     const scope = available.filter(inPreset);
     // Exact aliases precede partial matches, e.g. OCR before OCR & Document Parsing.
     const matchingTags = tags.filter((t) => t.terms.some((s) => normalize(s).includes(trimmedQuery)));
     for (const t of [...new Set([exactTag, ...matchingTags])]) {
-      if (!t || (t.field === "use_cases" ? selected : capability)) continue;
+      if (!t || (t.field === facetField && selected) || filters.some((f) => f.id === t.id)) continue;
       const count = scope.filter((m) => hasTag(m, t)).length;
       if (count) suggestions.push({ tag: t, label: t.terms[0], detail: t.field === "capabilities" && t.terms[1], count });
     }
@@ -157,8 +162,8 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       window.location.assign(item.href);
       return;
     }
-    if (item.tag.field === "use_cases") toggleTag(item.tag.id);
-    else setCapability(item.tag.id);
+    if (item.tag.field === facetField) toggleTag(item.tag.id);
+    else setFilters((prev) => [...prev, item.tag]);
     setQuery("");
     setSuggestOpen(false);
     setCursor(0);
@@ -289,6 +294,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   };
 
   const useCaseBlurbs = {
+    "vlm-mllm": "Language models with visual or other non-text inputs. Supported inputs can vary by checkpoint and serving configuration.",
     ocr: "Dedicated optical character recognition and document-parsing models for multi-page text, tables, formulas, and charts.",
     embeddings: "Encode each input as a vector for similarity search or retrieval.",
     reranking: "Score candidate documents against a query to reorder search results.",
@@ -411,7 +417,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       );
     }
 
-    if (trimmedQuery || capability) {
+    if (trimmedQuery || filters.length) {
       return renderGrid(filtered, false, isUseCases ? null : selected);
     }
 
@@ -503,7 +509,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   };
 
   const isTextPreview =
-    !isUseCases && !selected && !trimmedQuery && !showAllText && (counts.text || 0) > textPreviewLimit;
+    !isUseCases && !hasFilters && !showAllText && (counts.text || 0) > textPreviewLimit;
   const statusText = isTextPreview
     ? `${baseModels.length} models (showing first ${textPreviewLimit} of ${counts.text} Text models)`
     : isUseCases && !hasFilters ? `${baseModels.length} models across featured use cases`
@@ -516,19 +522,14 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
           <label htmlFor="sgc-dir-search" className="sr-only">
             Search cookbook models
           </label>
-          {capability ? (
-            <button type="button" className="sgc-pill" aria-label={`Remove ${capabilities[capability][0]} filter`} onClick={() => setCapability(null)}>
-              {capabilities[capability][0]} <span aria-hidden="true">&times;</span>
-            </button>
-          ) : null}
           <input
             id="sgc-dir-search"
             type="search"
             className="sgc-dir-search"
-            placeholder={isUseCases ? "Search by model, provider, or tag" : "Search by model or provider"}
-            role={isUseCases ? "combobox" : undefined}
-            aria-autocomplete={isUseCases ? "list" : undefined}
-            aria-expanded={isUseCases ? suggestions.length > 0 : undefined}
+            placeholder="Search by model, provider, or tag"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={suggestions.length > 0}
             aria-controls={suggestions.length ? "sgc-dir-options" : undefined}
             aria-activedescendant={suggestions.length ? `sgc-dir-option-${active}` : undefined}
             value={query}
@@ -541,7 +542,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
                 e.preventDefault();
                 if (suggestions.length) setSuggestOpen(false);
                 else setQuery("");
-              } else if (isUseCases && trimmedQuery && !suggestOpen && e.key === "ArrowDown") {
+              } else if (trimmedQuery && !suggestOpen && e.key === "ArrowDown") {
                 e.preventDefault();
                 setCursor(0);
                 setSuggestOpen(true);
@@ -579,6 +580,17 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
             </div>
           ) : null}
         </div>
+
+        {filters.length > 0 && (
+          <div className="sgc-dir-pills" role="group" aria-label="Selected tags">
+            {filters.map((tag) => (
+              <button key={tag.id} type="button" className="sgc-pill" aria-label={`Remove ${tag.terms[0]} filter`}
+                onClick={() => setFilters((prev) => prev.filter((f) => f.id !== tag.id))}>
+                {tag.terms[0]} <span aria-hidden="true">&times;</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="sgc-dir-row">
           <span className="sgc-dir-label">{isUseCases ? "Use case" : "Modality"}</span>
