@@ -631,10 +631,33 @@ class PrefillBootstrapQueue:
                 self.scheduler.attn_tp_cpu_group,
             )
 
+        bootstrap_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
+        now = time.perf_counter()
+
         for req, poll in zip(queue, polls):
             if poll == KVPoll.Failed:
                 self.scheduler.handle_bootstrap_failure(req)
             elif poll == KVPoll.Bootstrapping:
+                entry_time = req.time_stats.prefill_bootstrap_queue_entry_time
+                if entry_time > 0 and now - entry_time > bootstrap_timeout:
+                    error_message = (
+                        f"Prefill bootstrap timed out after {now - entry_time:.1f}s "
+                        f"for request rank={self.tp_rank} "
+                        f"{req.rid=} {req.bootstrap_room=}"
+                    )
+                    logger.error(error_message)
+                    prepare_abort(
+                        req,
+                        error_message,
+                        status_code=HTTPStatus.GATEWAY_TIMEOUT,
+                    )
+                    self.scheduler.output_streamer.stream_output(
+                        [req], req.return_logprob
+                    )
+                    self.scheduler.request_retirer.release(req, checkpoint=False)
+                    if self.scheduler.metrics_reporter.enable_metrics:
+                        self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
+                    continue
                 if not req.is_retracted and self.can_prefill_before_bootstrap(req):
                     if not self.ensure_metadata_buffer(req):
                         continue  # no more metadata buffer
@@ -1371,6 +1394,8 @@ class SchedulerDisaggregationPrefillMixin:
         )
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
+        transfer_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
+        now = time.perf_counter()
         for req, poll in zip(transfer_queue, polls):
             if rids_to_check is not None:
                 if req.rid not in rids_to_check:
@@ -1424,8 +1449,25 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
 
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
-                # todo: set Transferring correctly in backend
-                pass
+                entry_time = req.time_stats.prefill_transfer_queue_entry_time
+                if entry_time > 0 and now - entry_time > transfer_timeout:
+                    error_message = (
+                        f"Prefill transfer timed out after {now - entry_time:.1f}s "
+                        f"(state={poll}) for request rank={get_parallel().tp_rank} "
+                        f"{req.rid=} {req.bootstrap_room=}"
+                    )
+                    logger.error(error_message)
+                    release_kv_cache(req, self.tree_cache)
+                    prepare_abort(
+                        req,
+                        error_message,
+                        status_code=HTTPStatus.GATEWAY_TIMEOUT,
+                    )
+                    if hasattr(req.disagg_kv_sender, "clear"):
+                        req.disagg_kv_sender.clear()
+                    done_reqs.append(req)
+                    if self.metrics_reporter.enable_metrics:
+                        self.metrics_collector.increment_transfer_failed_reqs()
             elif poll == KVPoll.Success:  # transfer done
                 if req.return_routed_experts:
                     self.batch_result_processor._maybe_collect_routed_experts(req)
