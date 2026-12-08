@@ -42,6 +42,7 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -804,6 +805,8 @@ def test_mm_abort_restores_real_kv_and_mamba_pools(path, device):
         kvcache=None,
         need_sort=False,
     )
+    allocator.state = pool.state
+    storage = kv_storage_of(pool, allocator)
     cache = UnifiedRadixCache(
         CacheInitParams(
             disable=True,
@@ -824,7 +827,7 @@ def test_mm_abort_restores_real_kv_and_mamba_pools(path, device):
             origin_input_ids=array("q", range(8)),
             sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
         )
-        pool.alloc([req])
+        storage.acquire([req])
         pool.req_to_token[req.kv.req_pool_idx, :8] = allocator.alloc(8).to(torch.int32)
         req.kv.kv_allocated_len = req.kv.kv_committed_len = 8
         media = req.multimodal_inputs = Mock()
