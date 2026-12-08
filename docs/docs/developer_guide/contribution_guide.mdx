@@ -173,7 +173,7 @@ Unknown hardware arguments are rejected before any label is added or workflow re
 
 The "amd" label classifies PRs touching paths containing `amd` or `rocm`. It does not opt into AMD Extra or disable NVIDIA CI; "run-ci-amd-extra" is the separate execution opt-in. Commands preserve existing labels and do not cancel queued or running workflows.
 
-Reruns keep the original workflow revision, so a run created before a workflow change keeps its old gate; push to create fresh runs (PR Test Base and Extra then need a new approval). PR Test Base and Extra run on `pull_request_target`, and only for PRs into `main` or a `release/*` branch: their workflow files always come from the base branch, so a PR's edits to them do not affect its own runs. To test a workflow change, a maintainer dispatches it from a branch of `sgl-project/sglang` (`gh workflow run pr-test.yml --ref <branch>`); see the [CI workflow guide](https://github.com/sgl-project/sglang/blob/main/.agents/skills/ci-workflow-guide/SKILL.md).
+Reruns keep the original workflow revision, so a run created before a workflow change keeps its old gate; push to create fresh runs (PR Test Base and Extra then need a new approval). PR Test Base and Extra run on `pull_request_target`, for PRs into any base, a stacked PR's branch included: their workflow files always come from the default branch, so a PR's edits to them do not affect its own runs. To test a workflow change, a maintainer dispatches it from a branch of `sgl-project/sglang` (`gh workflow run pr-test.yml --ref <branch>`); see the [CI workflow guide](https://github.com/sgl-project/sglang/blob/main/.agents/skills/ci-workflow-guide/SKILL.md).
 
 The rerun commands have the following permission rules:
 
