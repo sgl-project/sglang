@@ -952,9 +952,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             graphs = self._round_graphs = DFlashRoundGraphs(self, max_bs=max_bs)
             if get_parallel().tp_rank == 0:
                 logger.info(
-                    "DFLASH round graphs: accept and KDA commit replay from CUDA "
-                    "graphs for bs 1..%d (aux graphs=%s, aux overlap=%s)",
+                    "DFLASH round graphs: the accept replays from CUDA graphs for "
+                    "bs 1..%d (KDA commit graph=%s, aux graphs=%s, aux overlap=%s)",
                     max_bs,
+                    graphs.serves_kda_commit,
                     self._use_aux_graph,
                     self._aux_overlap,
                 )

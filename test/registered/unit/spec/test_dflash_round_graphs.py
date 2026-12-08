@@ -11,6 +11,9 @@ import torch
 
 from sglang.kernels.ops.speculative import dflash as dflash_ops
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    HybridLinearAttnBackend,
+)
 from sglang.srt.speculative import dflash_round_graphs
 from sglang.srt.speculative.dflash_round_graphs import DFlashRoundGraphs
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
@@ -63,6 +66,9 @@ def _worker():
     worker._accept_bonus_buffer_slot = 0
     worker._selector_sample = None
     worker._draft_probs_buf = None
+    worker._target_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(attn_backend=SimpleNamespace(), model=None)
+    )
     return worker
 
 
@@ -191,6 +197,53 @@ class TestAcceptGraph(CustomTestCase):
             slot, bonus = outputs[-2]
             torch.testing.assert_close(worker._bonus_tokens_bufs[slot][:3], bonus)
 
+    def test_selector_samples_at_new_addresses_reuse_the_graph(self):
+        """Eager selector paths allocate a new sample every round: the graph must
+        read it through a static copy, not be captured again per address."""
+        worker = _worker()
+        captures, samples = [], []
+
+        def core(*, candidates, prefix_lens, bs, **_):
+            candidate_ids, q_rows = worker._selector_sample
+            num_correct, accept_lens, _, accept_tokens, new_seq_lens = (
+                worker._next_accept_bonus_buffers(bs)
+            )
+            num_correct.copy_(candidate_ids[:, 0, 0])
+            accept_lens.copy_(num_correct + 1)
+            bonus = (q_rows[:, 0, 0] * 100).long()
+            accept_tokens.copy_(candidates)
+            new_seq_lens.copy_(prefix_lens + accept_lens)
+            return (num_correct, accept_lens, bonus, accept_tokens, new_seq_lens)
+
+        gen = torch.Generator().manual_seed(1)
+        with (
+            _fake_cuda(captures),
+            patch.object(worker, "_accept_block_core", core),
+        ):
+            graphs = DFlashRoundGraphs(worker, max_bs=2)
+            worker._ensure_accept_bonus_buffers(2)
+            candidates = torch.zeros((2, BLOCK), dtype=torch.int64)
+            for _ in range(4):
+                sample = (
+                    torch.randint(0, BLOCK - 1, (2, BLOCK - 1, 2), generator=gen),
+                    torch.rand((2, BLOCK - 1, 2), generator=gen),
+                )
+                samples.append(sample)  # alive, so every round has a new address
+                worker._selector_sample = sample
+                out = self._round(
+                    graphs,
+                    worker,
+                    candidates=candidates,
+                    logits=torch.randn((2 * BLOCK, VOCAB), generator=gen),
+                    temps=torch.rand((2, 1), generator=gen),
+                    prefix=torch.zeros(2, dtype=torch.int64),
+                )
+                torch.testing.assert_close(out[1], (sample[0][:, 0, 0] + 1).int())
+                torch.testing.assert_close(out[2], (sample[1][:, 0, 0] * 100).long())
+                self.assertIs(worker._selector_sample, sample)
+        # One graph per accept slot.
+        self.assertEqual(len(captures), 2)
+
     def test_unservable_rounds_return_none(self):
         worker = _worker()
         with _fake_cuda([]):
@@ -284,12 +337,11 @@ class TestCommitGraph(CustomTestCase):
                 None,
             )
 
-        backend = SimpleNamespace(
-            update_mamba_state_after_mtp_verify=fold,
-            forward_state_slots=forward_state_slots,
-            linear_attn_backend=SimpleNamespace(
-                state_pool=SimpleNamespace(replayssm_is_kda=True)
-            ),
+        backend = object.__new__(HybridLinearAttnBackend)
+        backend.update_mamba_state_after_mtp_verify = fold
+        backend.forward_state_slots = forward_state_slots
+        backend.linear_attn_backend = SimpleNamespace(
+            state_pool=SimpleNamespace(replayssm_is_kda=True)
         )
         worker._target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=backend, model=None)
@@ -362,32 +414,45 @@ class TestCommitGraph(CustomTestCase):
 
 class TestRoundGraphSwitch(CustomTestCase):
     _AUX = (
-        "SGLANG_OPT_DFLASH_AUX_GRAPH",
-        "SGLANG_OPT_DFLASH_AUX_OVERLAP",
-        "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
+        envs.SGLANG_OPT_DFLASH_AUX_GRAPH,
+        envs.SGLANG_OPT_DFLASH_AUX_OVERLAP,
+        envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY,
     )
 
     def test_off_by_default_and_one_switch_turns_on_the_aux_defaults(self):
         with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.override(False):
             self.assertFalse(envs.SGLANG_OPT_DFLASH_ROUND_GRAPH.get())
-            self.assertFalse(any(getattr(envs, n).get() for n in self._AUX))
+            self.assertFalse(any(flag.get() for flag in self._AUX))
             with envs.SGLANG_OPT_DFLASH_ROUND_GRAPH.override(True):
-                self.assertTrue(all(getattr(envs, n).get() for n in self._AUX))
+                self.assertTrue(all(flag.get() for flag in self._AUX))
                 # An explicit setting still wins.
                 with envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.override(False):
                     self.assertFalse(envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.get())
         with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.override(True):
             self.assertTrue(envs.SGLANG_OPT_DFLASH_ROUND_GRAPH.get())
-            self.assertTrue(all(getattr(envs, n).get() for n in self._AUX))
+            self.assertTrue(all(flag.get() for flag in self._AUX))
 
 
 class TestCopyIntoStatic(CustomTestCase):
     def test_skips_aliases_and_copies_the_rest(self):
-        a = torch.zeros(4)
-        b = torch.zeros(10000)
-        src_b = torch.arange(10000.0)
-        dflash_round_graphs.copy_into_static([a, b], [a, src_b])
-        torch.testing.assert_close(b, src_b)
+        alias = torch.zeros(4)
+        small = [torch.zeros(3), torch.zeros(5)]
+        small_src = [torch.arange(3.0), torch.arange(5.0)]
+        large, large_src = torch.zeros(10000), torch.arange(10000.0)
+        batched = []
+
+        def try_small_copy(dsts, srcs):
+            batched.append([d.data_ptr() for d in dsts])
+            return False  # the per-pair fallback copies them
+
+        with patch.object(dflash_round_graphs, "try_small_copy", try_small_copy):
+            dflash_round_graphs.copy_into_static(
+                [alias, *small, large], [alias, *small_src, large_src]
+            )
+        # One batched launch for the small pairs; the alias is not in it.
+        self.assertEqual(batched, [[d.data_ptr() for d in small]])
+        for dst, src in zip([*small, large], [*small_src, large_src]):
+            torch.testing.assert_close(dst, src)
 
 
 if __name__ == "__main__":

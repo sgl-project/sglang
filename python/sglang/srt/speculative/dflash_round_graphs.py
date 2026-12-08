@@ -34,13 +34,26 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tupl
 import torch
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 
 logger = logging.getLogger(__name__)
 
-_SAMPLING_FIELDS = ("temperatures", "top_ps", "top_ks", "min_ps")
+
+_SAMPLING_NAMES = ("temperatures", "top_ps", "top_ks", "min_ps")
+
+
+def _sampling_tensors(info) -> Tuple[Optional[torch.Tensor], ...]:
+    return (info.temperatures, info.top_ps, info.top_ks, info.min_ps)
+
+
+def _with_sampling_tensors(info, tensors: Sequence[Optional[torch.Tensor]]):
+    """A shallow copy of ``info`` that reads the given sampling tensors."""
+    out = copy.copy(info)
+    out.temperatures, out.top_ps, out.top_ks, out.min_ps = tensors
+    return out
 
 
 def copy_into_static(dsts: Sequence[torch.Tensor], srcs: Sequence[torch.Tensor]):
@@ -58,6 +71,23 @@ def copy_into_static(dsts: Sequence[torch.Tensor], srcs: Sequence[torch.Tensor])
         small = []
     for d, s in small + large:
         d.copy_(s)
+
+
+def _kda_commit_backend(backend):
+    """The backend whose verify commit the commit graph replays, else None.
+
+    The KDA ReplaySSM fold only: the null-row capture relies on its kernels
+    skipping slot -1, which the other commits' index writes do not."""
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+
+    if (
+        isinstance(backend, HybridLinearAttnBackend)
+        and backend.linear_attn_backend.state_pool.replayssm_is_kda
+    ):
+        return backend
+    return None
 
 
 class _Captured:
@@ -78,6 +108,10 @@ class DFlashRoundGraphs:
         self.block_size = int(worker.block_size)
         self.device = torch.device(worker.device)
         self.enabled = True
+        # The target's backend is fixed for the run; other commits stay eager.
+        self._commit_backend = _kda_commit_backend(
+            worker.target_worker.model_runner.attn_backend
+        )
         self._buffers: Dict[tuple, torch.Tensor] = {}
         self._accept: Dict[tuple, _Captured] = {}
         self._commit: Dict[tuple, _Captured] = {}
@@ -119,15 +153,18 @@ class DFlashRoundGraphs:
         current = torch.cuda.current_stream(self.device)
         stream = self._capture_stream
         stream.wait_stream(current)
-        if warmup:
-            with torch.cuda.stream(stream):
-                fn()
-            current.wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(
-            graph, pool=pool, stream=stream, capture_error_mode="thread_local"
-        ):
-            out = fn()
+        # A graph-pool borrow must stay on the stream that created the borrow
+        # pool (the forward stream); the sampled accept borrows when enabled.
+        with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
+            if warmup:
+                with torch.cuda.stream(stream):
+                    fn()
+                current.wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(
+                graph, pool=pool, stream=stream, capture_error_mode="thread_local"
+            ):
+                out = fn()
         current.wait_stream(stream)
         self.num_captures += 1
         return graph, out
@@ -176,16 +213,11 @@ class DFlashRoundGraphs:
             facts.need_top_p,
             facts.need_min_p,
             sampling_info.sampling_seeds is None,
-            getattr(draft_input, "max_top_k", None),
-            getattr(draft_input, "uniform_top_k_value", None),
+            draft_input.max_top_k,
+            draft_input.uniform_top_k_value,
             tuple(
-                None
-                if getattr(sampling_info, f, None) is None
-                else (
-                    getattr(sampling_info, f).dtype,
-                    getattr(sampling_info, f).shape[1:],
-                )
-                for f in _SAMPLING_FIELDS
+                None if t is None else (t.dtype, tuple(t.shape[1:]))
+                for t in _sampling_tensors(sampling_info)
             ),
         )
 
@@ -232,32 +264,38 @@ class DFlashRoundGraphs:
             if target_predict is not None
             else ("selector" if selector is not None else "logits")
         )
+        # Every per-round input reaches the graph through a static buffer, so the
+        # key holds layouts only: eager selector paths allocate new tensors.
+        names = ["prefix_lens"]
+        live = [prefix_lens]
+        if target_predict is not None:
+            names.append("target_predict")
+            live.append(target_predict.reshape(bs, self.block_size))
+        if selector is not None:
+            names += ["selector.candidate_ids", "selector.q_rows"]
+            live += list(selector)
+        sampling = None
+        if sampling_info is not None:
+            sampling = _sampling_tensors(sampling_info)
+            for name, t in zip(_SAMPLING_NAMES, sampling):
+                if t is not None:
+                    names.append(f"sampling.{name}")
+                    live.append(t)
+        if any(t.shape[0] != bs for t in live):
+            return None
         key = (
             bs,
             kind,
             slot,
             candidates.data_ptr(),
             tuple(candidates.stride()),
-            None if selector is None else tuple(t.data_ptr() for t in selector),
             None
             if next_token_logits is None
             else (next_token_logits.data_ptr(), tuple(next_token_logits.shape)),
             tuple(t.data_ptr() for t in out_bufs),
+            tuple(zip(names, ((t.dtype, tuple(t.shape[1:])) for t in live))),
             self._sampling_key(sampling_info, draft_input),
         )
-        live = [prefix_lens]
-        if target_predict is not None:
-            live.append(target_predict.reshape(bs, self.block_size))
-        fields = []
-        if sampling_info is not None:
-            fields = [
-                f
-                for f in _SAMPLING_FIELDS
-                if getattr(sampling_info, f, None) is not None
-            ]
-            live += [getattr(sampling_info, f) for f in fields]
-        if any(t.shape[0] != bs for t in live):
-            return None
         if kind == "selector":
             # Sized once for the largest batch: a captured scatter keeps its address.
             gamma, vocab = self.block_size - 1, int(next_token_logits.shape[-1])
@@ -265,16 +303,11 @@ class DFlashRoundGraphs:
             if (
                 probs is None
                 or probs.shape[0] < self.max_bs
-                or probs.shape[1:]
-                != (
-                    gamma,
-                    vocab,
-                )
+                or probs.shape[1:] != (gamma, vocab)
             ):
                 w._draft_probs_buf = torch.zeros(
                     (self.max_bs, gamma, vocab), dtype=torch.float32, device=self.device
                 )
-        if kind == "selector":
             key += (w._draft_probs_buf.data_ptr(),)
         entry = self._accept.get(key)
         if entry is None:
@@ -284,9 +317,9 @@ class DFlashRoundGraphs:
                     candidates=candidates,
                     next_token_logits=next_token_logits,
                     sampling_info=sampling_info,
-                    fields=fields,
+                    sampling=sampling,
                     draft_input=draft_input,
-                    selector=selector,
+                    names=names,
                     live=live,
                     bs=bs,
                     slot=slot,
@@ -309,46 +342,55 @@ class DFlashRoundGraphs:
         candidates,
         next_token_logits,
         sampling_info,
-        fields: List[str],
+        sampling: Optional[Tuple[Optional[torch.Tensor], ...]],
         draft_input,
-        selector,
+        names: List[str],
         live: List[torch.Tensor],
         bs: int,
         slot: int,
         kind: str,
     ) -> _Captured:
         w = self.worker
-        static_bufs = [self._static_like("prefix_lens", live[0])]
-        i = 1
-        predict_static = None
-        if kind == "predict":
-            predict_static = self._static_like("target_predict", live[1])
-            static_bufs.append(predict_static)
-            i = 2
+        static_bufs = [self._static_like(n, t) for n, t in zip(names, live)]
+        copy_into_static(static_bufs, live)
+        by_name = dict(zip(names, static_bufs))
         info = None
         if sampling_info is not None:
-            info = copy.copy(sampling_info)
-            for f, t in zip(fields, live[i:]):
-                s = self._static_like(f"sampling.{f}", t)
-                setattr(info, f, s)
-                static_bufs.append(s)
-        copy_into_static(static_bufs, live)
-        prefix_static = static_bufs[0]
+            info = _with_sampling_tensors(
+                sampling_info,
+                [
+                    None if t is None else by_name[f"sampling.{name}"]
+                    for name, t in zip(_SAMPLING_NAMES, sampling)
+                ],
+            )
+        selector_static = None
+        if kind == "selector":
+            selector_static = (
+                by_name["selector.candidate_ids"],
+                by_name["selector.q_rows"],
+            )
+        predict_static = by_name.get("target_predict")
+        prefix_static = by_name["prefix_lens"]
         bonus_slot = w._bonus_tokens_bufs[slot][:bs]
 
         def run():
             w._accept_bonus_buffer_slot = slot
-            out = list(
-                w._accept_block_core(
-                    candidates=candidates,
-                    next_token_logits=next_token_logits,
-                    sampling_info=info,
-                    draft_input=draft_input,
-                    prefix_lens=prefix_static,
-                    bs=bs,
-                    target_predict=predict_static,
+            # The accept reads the selector sample off the worker.
+            selector_sample, w._selector_sample = w._selector_sample, selector_static
+            try:
+                out = list(
+                    w._accept_block_core(
+                        candidates=candidates,
+                        next_token_logits=next_token_logits,
+                        sampling_info=info,
+                        draft_input=draft_input,
+                        prefix_lens=prefix_static,
+                        bs=bs,
+                        target_predict=predict_static,
+                    )
                 )
-            )
+            finally:
+                w._selector_sample = selector_sample
             if out[2].data_ptr() != bonus_slot.data_ptr():
                 # The sampled accept returns a fresh bonus; the round hands the
                 # next draft its slot buffer, as the greedy accept does.
@@ -372,6 +414,10 @@ class DFlashRoundGraphs:
         return entry
 
     # ------------------------------------------------------------------ commit
+    @property
+    def serves_kda_commit(self) -> bool:
+        return self._commit_backend is not None
+
     def stash_pre_verify(self, seq_lens: torch.Tensor) -> torch.Tensor:
         """`seq_lens.clone()` into the commit graph's static prefix lengths."""
         out = self._static_like("commit.pre", seq_lens)
@@ -388,21 +434,11 @@ class DFlashRoundGraphs:
         """Replay the KDA / Mamba verify commit; False: the caller runs it eagerly."""
         from sglang.srt.runtime_context import mamba_track_grid
 
-        w = self.worker
         bs = int(commit_lens.numel())
         if not self.enabled or bs > self.max_bs or bs <= 0:
             return False
-        model_runner = w.target_worker.model_runner
-        backend = model_runner.attn_backend
-        if not hasattr(backend, "update_mamba_state_after_mtp_verify") or not hasattr(
-            backend, "forward_state_slots"
-        ):
-            return False
-        # The KDA ReplaySSM fold only: the null-row capture relies on its kernels
-        # skipping slot -1, which the other commits' index writes do not.
-        linear = getattr(backend, "linear_attn_backend", None)
-        pool = getattr(linear, "state_pool", None)
-        if not getattr(pool, "replayssm_is_kda", False):
+        backend = self._commit_backend
+        if backend is None:
             return False
         has_track = batch.mamba_track_indices is not None
         slots = backend.forward_state_slots(bs, batch.mamba_track_indices)
@@ -442,9 +478,8 @@ class DFlashRoundGraphs:
             ForwardStateSlots,
         )
 
-        w = self.worker
-        model_runner = w.target_worker.model_runner
-        backend = model_runner.attn_backend
+        backend = self._commit_backend
+        model = self.worker.target_worker.model_runner.model
         names = ["commit.lens", "commit.pre", "commit.working", "commit.rpi"]
         if has_track:
             names.append("commit.track")
@@ -476,7 +511,7 @@ class DFlashRoundGraphs:
                 last_correct_step_indices=last,
                 mamba_track_indices=track_s,
                 mamba_steps_to_track=steps if has_track else None,
-                model=model_runner.model,
+                model=model,
                 req_pool_indices=rpi_s,
                 state_slots=ForwardStateSlots(working_s, track_s, ring_s),
             )
