@@ -63,6 +63,11 @@ CASES = get_ci_test_range(
         (33, 288),
     ],
 )
+# decode and prefill split these rows over different thread counts (fused 12288: 32 B vectors only)
+TOKEN_INVARIANCE_CASES = [
+    *((d, RMSNormMode.FUSED_ADD) for d in (1024, 2880, 3072, 4096, 7168, 12288)),
+    (3072, RMSNormMode.PLAIN),
+]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -81,6 +86,9 @@ def _prebuild_modules() -> None:
             if not is_hip() and dtype == torch.bfloat16:
                 signatures.add((hidden_size, dtype, RMSNormMode.QUANT, False))
                 signatures.add((hidden_size, dtype, RMSNormMode.FUSED_ADD_QUANT, False))
+    for hidden_size, mode in TOKEN_INVARIANCE_CASES:
+        for dtype in DTYPES:
+            signatures.add((hidden_size, dtype, mode, False))
     parallel_compile(
         partial(precompile_rmsnorm, *sig) for sig in sorted(signatures, key=str)
     )
@@ -112,7 +120,7 @@ def _reference(
 def _assert_close_16(out: torch.Tensor, ref: torch.Tensor, max_ulp: int = 1) -> None:
     # accumulation order and the fused product-then-scale epilogue move at most one 16-bit ulp;
     # the HF form rounds twice, so a 1-ulp flip of x * r can become 2 ulp after the weight
-    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2 * max_ulp)
     diff = (out.view(torch.int16).int() - ref.view(torch.int16).int()).abs()
     diff = torch.where((out == 0) & (ref == 0), torch.zeros_like(diff), diff)  # +-0
     assert diff.max().item() <= max_ulp, f"max ulp distance {diff.max().item()}"
@@ -197,6 +205,45 @@ def test_rmsnorm_quant(
     torch.testing.assert_close(
         out.float(), ref.float(), atol=0.0, rtol=0.13
     )  # <= 1 ulp of e4m3 (2^-3)
+
+
+@pytest.mark.parametrize("hidden_size,mode", TOKEN_INVARIANCE_CASES)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_rmsnorm_token_count_invariant(
+    hidden_size: int, mode: RMSNormMode, dtype: torch.dtype
+) -> None:
+    """A row's output must not depend on how many rows share the call: the token-count
+    threshold switches schedules, and both must reduce the row in the same fp32 order."""
+    _, _, threshold = jit_norm._schedule_rmsnorm(
+        hidden_size, dtype.itemsize, mode.fused_add
+    )
+    # at D <= 1536 only a few rows per 1024 flip, so use more rows
+    num_tokens = 16384 if hidden_size <= 1536 else 4096
+    x, w, res = _inputs(num_tokens, hidden_size, dtype, residual=mode.fused_add)
+    x_chunked = x.clone()
+    res_chunked = res.clone() if res is not None else None
+
+    def run(rows: torch.Tensor, rows_res: torch.Tensor | None) -> torch.Tensor:
+        if rows_res is not None:
+            jit_norm.fused_add_rmsnorm(rows, rows_res, w, EPS)
+            return rows
+        out = torch.empty_like(rows)
+        jit_norm.rmsnorm(rows, w, out, EPS)
+        return out
+
+    whole = run(x, res)
+    chunked = torch.cat(
+        [
+            run(
+                x_chunked[i : i + threshold],
+                res_chunked[i : i + threshold] if res_chunked is not None else None,
+            )
+            for i in range(0, num_tokens, threshold)
+        ]
+    )
+    assert torch.equal(whole.view(torch.int16), chunked.view(torch.int16))
+    if res is not None:
+        assert torch.equal(res, res_chunked)
 
 
 def test_rmsnorm_strided_rows() -> None:
