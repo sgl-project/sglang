@@ -1159,6 +1159,31 @@ class TestGemma4AttentionOverrides(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "single shape per layer type"):
             _apply_gemma4_attention_overrides(config)
 
+    def test_load_standalone_text_config_with_distinct_attention_shapes(self):
+        """Text-only exports need the same full and SWA shapes as wrapped models."""
+        from sglang.srt.hf_transformers.config import get_config
+
+        text_config = self._make_config().text_config
+        text_config.architectures = ["Gemma4ForCausalLM"]
+        with tempfile.TemporaryDirectory() as model_dir:
+            text_config.save_pretrained(model_dir)
+            config = get_config(model_dir, trust_remote_code=False)
+
+        self.assertEqual(config.model_type, "gemma4_text")
+        self.assertFalse(config.is_heterogeneous)
+        self.assertEqual(
+            (config.head_dim, config.v_head_dim, config.num_key_value_heads),
+            (256, 256, 4),
+        )
+        self.assertEqual(
+            (
+                config.swa_head_dim,
+                config.swa_v_head_dim,
+                config.swa_num_key_value_heads,
+            ),
+            (128, 128, 2),
+        )
+
 
 class TestLayerTypesValidationPatch(CustomTestCase):
     """Step-3.5-Flash lists a `layer_types` entry per main *and* next-n-predict
