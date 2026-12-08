@@ -31,6 +31,9 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
 )
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
+    checkCudaErrors,
+)
 from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
     has_replay_hooks,
     replay_until_settled,
@@ -46,12 +49,41 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
+try:
+    from cuda.bindings import runtime as cuda_rt
+except ImportError:
+    cuda_rt = None
+
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+
+def _upload_cuda_graph(
+    graph: torch.cuda.CUDAGraph, stream: Optional[torch.cuda.Stream]
+) -> bool:
+    """Instantiate and pre-upload a captured CUDA graph onto the device so the
+    first serving-time replay does not incur a lazy upload stall."""
+    stream_ptr = getattr(stream, "cuda_stream", None)
+    if (
+        cuda_rt is None
+        or not isinstance(stream_ptr, int)
+        or not hasattr(graph, "instantiate")
+        or not hasattr(graph, "raw_cuda_graph_exec")
+    ):
+        return False
+    graph.instantiate()
+    try:
+        graph_exec = int(graph.raw_cuda_graph_exec())
+    except (RuntimeError, TypeError, ValueError):
+        return False
+    if not graph_exec:
+        return False
+    checkCudaErrors(cuda_rt.cudaGraphUpload(graph_exec, stream_ptr))
+    return True
 
 
 def _allocate_output_buffer(output: Any) -> Optional[Any]:
@@ -229,6 +261,8 @@ class FullCudaGraphBackend(BaseGraphBackend):
                 self._reuse_output_buffer = shared_output is not None
                 if shared_output is not None:
                     out = shared_output
+
+        _upload_cuda_graph(graph, self._capture_stream)
 
         if profiler is not None:
             profiler.step()

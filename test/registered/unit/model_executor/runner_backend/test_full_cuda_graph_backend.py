@@ -196,5 +196,42 @@ class TestMemorySaverEnv(CustomTestCase):
         self.assertTrue(backend._memory_saver_adapter.enabled)
 
 
+class TestUploadCudaGraph(CustomTestCase):
+    def test_capture_one_instantiates_and_uploads_graph(self):
+        backend = _make_backend(_make_runner(enable_profile=False, profiler=None))
+        backend._capture_stream = SimpleNamespace(cuda_stream=0x1234)
+        graph = SimpleNamespace(
+            instantiate=mock.Mock(),
+            raw_cuda_graph_exec=mock.Mock(return_value=0x5678),
+        )
+        fake_rt = SimpleNamespace(
+            cudaGraphUpload=mock.Mock(return_value=(0,)),
+        )
+        with (
+            mock.patch("torch.cuda.CUDAGraph", return_value=graph),
+            mock.patch.object(full_backend_module, "cuda_rt", fake_rt),
+            mock.patch.object(full_backend_module, "checkCudaErrors") as check_err,
+        ):
+            backend.capture_one(ShapeKey(size=1), lambda: None)
+
+        graph.instantiate.assert_called_once_with()
+        fake_rt.cudaGraphUpload.assert_called_once_with(0x5678, 0x1234)
+        check_err.assert_called_once_with((0,))
+
+    def test_upload_noops_when_bindings_or_exec_unavailable(self):
+        stream = SimpleNamespace(cuda_stream=0x1234)
+        graph = SimpleNamespace(
+            instantiate=mock.Mock(),
+            raw_cuda_graph_exec=mock.Mock(side_effect=RuntimeError("empty")),
+        )
+        fake_rt = SimpleNamespace(cudaGraphUpload=mock.Mock())
+        with mock.patch.object(full_backend_module, "cuda_rt", None):
+            self.assertFalse(full_backend_module._upload_cuda_graph(graph, stream))
+        with mock.patch.object(full_backend_module, "cuda_rt", fake_rt):
+            self.assertFalse(full_backend_module._upload_cuda_graph(graph, None))
+            self.assertFalse(full_backend_module._upload_cuda_graph(graph, stream))
+        fake_rt.cudaGraphUpload.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
