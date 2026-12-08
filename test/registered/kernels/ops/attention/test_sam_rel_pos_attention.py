@@ -15,7 +15,7 @@ from sglang.kernels.spec import PlatformInfo
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.sam import sam_rel_pos_attention_reference
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=220, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 HEADS = 12
 
