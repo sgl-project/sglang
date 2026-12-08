@@ -13,6 +13,18 @@ from sglang.kernels.jit.utils import cache_once
 _TILE_K = 64  # quack int4awq k-tile
 
 
+def quack_w4a16_enabled() -> bool:
+    """Whether AWQ int4 linears load as QuACK weights in this process (SM90 + flag).
+
+    Depends only on the env flag and the GPU, so it is the same on every TP / PP
+    rank, including a pipeline stage that holds no AWQ layer.
+    """
+    from sglang.kernels.arch import current_arch
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_USE_QUACK_W4A16.get() and current_arch().is_sm(9, 0)
+
+
 @cache_once
 def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count

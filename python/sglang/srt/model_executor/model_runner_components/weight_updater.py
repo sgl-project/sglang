@@ -84,6 +84,16 @@ def _unsupported_derived_weight_cache_error(
             reason = getattr(module, "_derived_weight_cache_error", None)
             if reason is not None:
                 return reason
+    from sglang.kernels.ops.gemm.quack_w4a16 import quack_w4a16_enabled
+
+    if quack_w4a16_enabled():
+        # Checked on every rank, so a pipeline stage without AWQ layers rejects too.
+        return (
+            "Online weight updates are not supported with SGLANG_USE_QUACK_W4A16: "
+            "AWQ weights are repacked into quack's layout at load (qweight / scales "
+            "hold the repacked tensors and qzeros is gone). Unset it to update "
+            "weights online."
+        )
     from sglang.kernels.ops.gemm.bf16_fp32 import hpc_bf16xfp32_gemm_enabled
 
     if hpc_bf16xfp32_gemm_enabled():

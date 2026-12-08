@@ -169,18 +169,24 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
         self._check_parity(kernel, layer, w, 4096, 4096, gen, (1, 64))
 
     def test_online_weight_update_rejected(self):
+        """Every rank rejects, including a PP stage that holds no AWQ (QuACK) layer."""
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
             _unsupported_derived_weight_cache_error,
         )
 
         gen = torch.Generator(device="cuda").manual_seed(6)
         _, layer, _, _ = self._layer(4096, 4096, gen)
-        model = torch.nn.Sequential(layer)
-        self.assertIn(
-            "SGLANG_USE_QUACK_W4A16", _unsupported_derived_weight_cache_error(model)
-        )
-        _, marlin, _, _ = self._layer(4096, 4096, gen, enabled=False)
-        self.assertIsNone(getattr(marlin, "_derived_weight_cache_error", None))
+        for model in (
+            torch.nn.Sequential(layer),
+            torch.nn.Sequential(torch.nn.Linear(8, 8)),
+        ):
+            with envs.SGLANG_USE_QUACK_W4A16.override(True):
+                self.assertIn(
+                    "SGLANG_USE_QUACK_W4A16",
+                    _unsupported_derived_weight_cache_error(model),
+                )
+            with envs.SGLANG_USE_QUACK_W4A16.override(False):
+                self.assertIsNone(_unsupported_derived_weight_cache_error(model))
 
     def test_split_k_off_under_two_batch_overlap(self):
         gen = torch.Generator(device="cuda").manual_seed(2)

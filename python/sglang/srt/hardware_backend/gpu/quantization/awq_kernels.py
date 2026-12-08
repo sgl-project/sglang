@@ -157,13 +157,6 @@ def _quack_w4a16_load(layer: torch.nn.Module) -> None:
     torch.cuda.empty_cache()
     layer.qweight = torch.nn.Parameter(blob.to(device), requires_grad=False)
     layer.scales = torch.nn.Parameter(sf.to(device), requires_grad=False)
-    # An online update would write AWQ tensors into slots that now hold quack weights
-    # (and qzeros is gone); reject it before anything is written.
-    layer._derived_weight_cache_error = (
-        "Online weight updates are not supported with SGLANG_USE_QUACK_W4A16: the "
-        "AWQ weights are repacked into quack's layout at load. Unset it to update "
-        "weights online."
-    )
     # quack 0.6.5 shares one split-k semaphore per shape across callers: safe for the
     # serial replays of one stream, not for two micro-batches in flight together.
     layer.quack_w4_split_k_ok = not get_exec().overlap.enable_two_batch_overlap
