@@ -929,7 +929,7 @@ pub(super) fn generate_requests(
         Ok(body) => body,
         Err(error) => return Err((StatusCode::BAD_REQUEST, error.to_string(), false)),
     };
-    clear_remaining_context(body.sampling_params.as_mut());
+    clear_remaining_context(body.sampling_params.as_mut(), &client_max_new_tokens);
     let stream = body.stream.unwrap_or(false);
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
     // payloads. `is_batch` = list form -> the response is a JSON array.
@@ -2248,8 +2248,8 @@ mod tests {
         );
     }
 
-    /// `use_remaining_context` reads as an explicit null, past the preferred value
-    /// and a limit the client sent, object by object.
+    /// `use_remaining_context` reads as an explicit null past the preferred value,
+    /// object by object; a limit the client sent still wins.
     #[tokio::test]
     async fn use_remaining_context_reads_as_an_explicit_null() {
         use crate::message::config::{PreferredSamplingParams, ServerArgs};
@@ -2270,7 +2270,7 @@ mod tests {
         let submitted = submitted_max_new_tokens(server_args, body, 3).await;
         assert_eq!(
             submitted,
-            vec![(None, true), (None, false), (Some(4096), true)]
+            vec![(None, true), (Some(8), false), (Some(4096), true)]
         );
     }
 

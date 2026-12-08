@@ -228,7 +228,7 @@ impl SglangService for GrpcService {
         // Protobuf has no null: a field the client left unset takes the
         // schema default, as an absent JSON key does.
         request.apply_absent_defaults();
-        clear_remaining_context(request.sampling_params.as_mut());
+        clear_remaining_context(request.sampling_params.as_mut(), &client_max_new_tokens);
         let stream = request.stream.unwrap_or(false);
         let (mut payloads, is_batch) = into_requests(request, &self.config.generation_policy)
             .map_err(|error| {
@@ -2019,7 +2019,7 @@ mod tests {
     }
 
     /// `use_remaining_context` is protobuf's explicit null: no limit survives the
-    /// preferred and schema fills, and it overrides one the client sent.
+    /// preferred and schema fills, but one the client sent still wins.
     #[tokio::test]
     async fn use_remaining_context_leaves_an_unset_limit_unbounded() {
         let preferred = PreferredSamplingParams(serde_json::json!({"max_new_tokens": 32}));
@@ -2031,7 +2031,9 @@ mod tests {
             Some(preferred),
             test_server_args(),
         );
-        for (max_new_tokens, defaulted) in [(None, true), (Some(100), false)] {
+        for (max_new_tokens, expected, defaulted) in
+            [(None, None, true), (Some(100), Some(100), false)]
+        {
             let mut request = ids_request(&[1], None);
             request.sampling_params = Some(api::SamplingParamsOrList {
                 value: Some(api::sampling_params_or_list::Value::One(
@@ -2057,7 +2059,7 @@ mod tests {
                     intake.request.sampling_params.max_new_tokens,
                     intake.request.max_new_tokens_defaulted,
                 ),
-                (None, defaulted)
+                (expected, defaulted)
             );
         }
     }

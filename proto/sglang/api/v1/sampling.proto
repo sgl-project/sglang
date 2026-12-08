@@ -101,8 +101,9 @@ message SamplingParams {
   // Literal alternatives. The server lowers these to an escaped regex before
   // grammar compilation, matching the legacy native gRPC contract.
   repeated string choice = 28;
-  // Protobuf's `"max_new_tokens": null`: no limit, overriding max_new_tokens,
-  // so generation runs to a stop condition or the context limit.
+  // Protobuf's `"max_new_tokens": null`: no limit when max_new_tokens is unset,
+  // so generation runs to a stop condition or the context limit. An explicit
+  // max_new_tokens wins.
   optional bool use_remaining_context = 29;
 }
 

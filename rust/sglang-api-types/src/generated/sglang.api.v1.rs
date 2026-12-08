@@ -1163,8 +1163,9 @@ pub struct SamplingParams {
     /// grammar compilation, matching the legacy native gRPC contract.
     #[prost(string, repeated, tag = "28")]
     pub choice: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Protobuf's `"max_new_tokens": null`: no limit, overriding max_new_tokens,
-    /// so generation runs to a stop condition or the context limit.
+    /// Protobuf's `"max_new_tokens": null`: no limit when max_new_tokens is unset,
+    /// so generation runs to a stop condition or the context limit. An explicit
+    /// max_new_tokens wins.
     #[prost(bool, optional, tag = "29")]
     pub use_remaining_context: ::core::option::Option<bool>,
 }
