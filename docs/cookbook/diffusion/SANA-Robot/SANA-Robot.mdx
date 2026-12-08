@@ -1,0 +1,113 @@
+---
+title: SANA-Robot
+metatags:
+    description: "Deploy NVIDIA SANA-Robot-AR, a world action model with a memory of the whole episode that generates robot actions and future video latents together, with SGLang's native multimodal_gen runtime."
+tag: WAM
+modalities: [action]
+use_cases: [robotics]
+---
+
+## 1. Model Introduction
+
+SANA-Robot-AR is a 4.5B world action model from NVIDIA. From the camera frames, the robot state and a language instruction, it denoises the next chunk of video latents **jointly** with the chunk's actions, on a memory of the whole episode. The actions are returned.
+
+The model has three parts:
+
+- **Video-action transformer**: the backbone of [SANA-Video 2.0](/cookbook/diffusion/SANA-Video/SANA-Video#6-sana-video-20) with Gated DeltaNet layers in place of its linear attention layers. The softmax layers read the episode's first frame and the last chunk; the Gated DeltaNet layers carry one recurrent state over every past chunk, so the cost of a chunk does not grow with the episode.
+- **Text encoder**: [Gemma 2 2B](https://huggingface.co/Efficient-Large-Model/gemma-2-2b-it), one prompt per camera and one for the robot.
+- **Video VAE**: the encoder of the [LTX-2.3 VAE](https://huggingface.co/Efficient-Large-Model/LTX-2.3-Diffusers), run causally on the frames as they arrive.
+
+The sampler is a 2-step flow-matching Euler sampler. A session keeps the memory of one episode; every call commits the frames the robot observed since the last call and generates the next chunk.
+
+SGLang runs it in the native `multimodal_gen` runtime and loads the released checkpoint directly (`.pth` weights, `meta.json`, `normalization.json`).
+
+| Checkpoint | Embodiment | Cameras | State | Actions per call | Rate |
+| --- | --- | --- | --- | --- | ---: |
+| [`Efficient-Large-Model/SANA-Robot-AR-LIBERO`](https://huggingface.co/Efficient-Large-Model/SANA-Robot-AR-LIBERO) | Franka Panda (LIBERO) | `image`, `wrist_image`, 256x256 | 17 values | 16 rows of 10 values | 20 Hz |
+
+References:
+
+- [Project page](https://nvlabs.github.io/Sana/Robot/)
+- [Code](https://github.com/NVlabs/Sana/tree/robot)
+
+## 2. Installation
+
+```bash Command
+git clone https://github.com/sgl-project/sglang.git
+cd sglang
+pip install -e "python[diffusion]"
+```
+
+## 3. Model Deployment
+
+```bash Command
+sglang serve Efficient-Large-Model/SANA-Robot-AR-LIBERO \
+  --model-type diffusion \
+  --host 127.0.0.1 \
+  --port 30000
+```
+
+The text encoder and the VAE are downloaded from their own Hub repositories on first start; pass `--component-paths.text_encoder`, `--component-paths.tokenizer` and `--component-paths.vae` to use local copies. A local copy of the release (a directory holding `meta.json`, `normalization.json` and the `.pth` file) is detected automatically when passed as the model path.
+
+The server runs on one GPU and takes about 16 GB (H100, BF16). A call takes about 220 ms on an H100.
+
+### 3.1 Action Request Schema
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `input.task` | string | Language instruction, e.g. `put the bowl on the plate`. |
+| `input.observation.images.image` / `wrist_image` | array | The external and the wrist camera, uint8 `[T, H, W, 3]` (or floats in `[0, 1]`), oldest first. `T` is 1 on the first call of a session; later calls carry the frames of every 4th control step since the last call, `T = 4`, the last one the current frame. Frames are scaled to cover 256x256 and cut at the centre. |
+| `input.observation.state` | array | The current state, 17 values: the 7 joint positions, the flange position in the robot base frame (3), the flange rotation as the first two columns of its rotation matrix (6) and the gripper closedness in `[0, 1]` (1). |
+| `input.observation.session_id` | string | Calls with the same id continue one episode. Without it every call is the first call of a new episode. The server keeps the 32 most recently used sessions. |
+| `parameters.seed` | integer, optional | Noise seed of a new session. Default `0`. |
+| `parameters.num_inference_steps` | integer, optional | Denoising steps, fixed when a session starts. Default `2`. |
+| `parameters.guidance_scale` | number, optional | Classifier-free guidance of the video against the prompt without the instruction, fixed when a session starts. Default `1.0` (off); other values run every forward twice. |
+| `runtime.output_format` | `"list"` or `"numpy"`, optional | Use `"numpy"` with msgpack clients. |
+
+The response returns `data[0].action` with shape `[16, 10]`: the actions of the next 16 control steps, each the target flange position in the robot base frame (3), its rotation as 6 values (the first two columns of its rotation matrix) and the target gripper closedness (1). The client calls again after 16 control steps. `GET /v1/actions/metadata` reports the camera keys, the state and action slots and the clock of the served checkpoint.
+
+The state and the actions are those of the released LIBERO evaluation; [`eval/libero/policy.py`](https://github.com/NVlabs/Sana/blob/robot/eval/libero/policy.py) of the SANA-Robot repository computes the state from the simulator and turns the actions into controller commands.
+
+## 4. API Usage
+
+Send msgpack with numpy arrays. `pack_msgpack` and `unpack_msgpack` come with SGLang.
+
+```python Example
+import numpy as np
+import requests
+
+from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
+    pack_msgpack,
+    unpack_msgpack,
+)
+
+URL = "http://127.0.0.1:30000/v1/actions/generations"
+HEADERS = {"Content-Type": "application/msgpack", "Accept": "application/msgpack"}
+
+
+def step(frames: int, session_id: str) -> np.ndarray:
+    view = np.zeros((frames, 256, 256, 3), dtype=np.uint8)
+    state = np.zeros(17, dtype=np.float32)
+    body = {
+        "input": {
+            "task": "put the bowl on the plate",
+            "observation": {
+                "images": {"image": view, "wrist_image": view},
+                "state": state,
+                "session_id": session_id,
+            },
+        },
+        "parameters": {"seed": 0},
+        "runtime": {"output_format": "numpy"},
+    }
+    response = requests.post(URL, data=pack_msgpack(body), headers=HEADERS)
+    response.raise_for_status()
+    out = unpack_msgpack(response.content)
+    print(out["timings"]["policy_ms"])
+    return out["data"][0]["action"]["values"]
+
+
+first = step(1, "episode-0")  # the first frame of every camera
+later = step(4, "episode-0")  # the frames of steps 4, 8, 12 and 16
+print(later.shape)  # (16, 10)
+```

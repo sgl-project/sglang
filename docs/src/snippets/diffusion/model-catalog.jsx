@@ -404,6 +404,11 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/SANA-WM/SANA-WM",
     },
     {
+      name: "SANA-Robot",
+      modelIds: ["Efficient-Large-Model/SANA-Robot-AR-LIBERO"],
+      cookbook: "/cookbook/diffusion/SANA-Robot/SANA-Robot",
+    },
+    {
       name: "Pi0.5",
       modelIds: ["lerobot/pi05_base", "lerobot/pi05_libero_base"],
       cookbook: "/cookbook/diffusion/OpenPI/Pi0.5",

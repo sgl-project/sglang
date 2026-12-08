@@ -665,10 +665,21 @@ class LTXVideoDownsampler3d(nn.Module):
             spatial_padding_mode=spatial_padding_mode,
         )
 
-    def forward(self, hidden_states: torch.Tensor, causal: bool = True) -> torch.Tensor:
-        hidden_states = torch.cat(
-            [hidden_states[:, :, : self.stride[0] - 1], hidden_states], dim=2
-        )
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        causal: bool = True,
+        conv_cache: Optional[dict] = None,
+        cache_key: Optional[str] = None,
+    ) -> torch.Tensor:
+        # A stream pads the first frame of the video only, on its first chunk.
+        stream = conv_cache is not None and cache_key is not None
+        if not (stream and conv_cache.get(f"{cache_key}.started")):
+            hidden_states = torch.cat(
+                [hidden_states[:, :, : self.stride[0] - 1], hidden_states], dim=2
+            )
+        if stream:
+            conv_cache[f"{cache_key}.started"] = True
 
         residual = (
             hidden_states.unflatten(4, (-1, self.stride[2]))
@@ -679,7 +690,12 @@ class LTXVideoDownsampler3d(nn.Module):
         residual = residual.unflatten(1, (-1, self.group_size))
         residual = residual.mean(dim=2)
 
-        hidden_states = self.conv(hidden_states, causal=causal)
+        hidden_states = self.conv(
+            hidden_states,
+            causal=causal,
+            conv_cache=conv_cache,
+            cache_key=None if cache_key is None else f"{cache_key}.conv",
+        )
         hidden_states = (
             hidden_states.unflatten(4, (-1, self.stride[2]))
             .unflatten(3, (-1, self.stride[1]))
@@ -905,15 +921,39 @@ class LTX2VideoDownBlock3D(nn.Module):
         temb: Optional[torch.Tensor] = None,
         generator: Optional[torch.Generator] = None,
         causal: bool = True,
+        conv_cache: Optional[dict] = None,
+        cache_key: Optional[str] = None,
     ) -> torch.Tensor:
         r"""Forward method of the `LTXDownBlock3D` class."""
 
+        def key(name: str) -> Optional[str]:
+            return None if cache_key is None else f"{cache_key}.{name}"
+
         for i, resnet in enumerate(self.resnets):
-            hidden_states = resnet(hidden_states, temb, generator, causal=causal)
+            hidden_states = resnet(
+                hidden_states,
+                temb,
+                generator,
+                causal=causal,
+                conv_cache=conv_cache,
+                cache_key=key(f"resnets.{i}"),
+            )
 
         if self.downsamplers is not None:
-            for downsampler in self.downsamplers:
-                hidden_states = downsampler(hidden_states, causal=causal)
+            for i, downsampler in enumerate(self.downsamplers):
+                if conv_cache is None:
+                    hidden_states = downsampler(hidden_states, causal=causal)
+                elif isinstance(downsampler, LTXVideoDownsampler3d):
+                    hidden_states = downsampler(
+                        hidden_states,
+                        causal=causal,
+                        conv_cache=conv_cache,
+                        cache_key=key(f"downsamplers.{i}"),
+                    )
+                else:
+                    raise NotImplementedError(
+                        "Streaming encoding needs space-/time-to-channel downsamplers"
+                    )
 
         return hidden_states
 
@@ -1339,9 +1379,16 @@ class LTX2VideoEncoder3d(nn.Module):
         )
 
     def forward(
-        self, hidden_states: torch.Tensor, causal: Optional[bool] = None
+        self,
+        hidden_states: torch.Tensor,
+        causal: Optional[bool] = None,
+        conv_cache: Optional[dict] = None,
     ) -> torch.Tensor:
-        r"""The forward method of the `LTXVideoEncoder3d` class."""
+        r"""The forward method of the `LTXVideoEncoder3d` class.
+
+        With ``conv_cache`` the frames continue the stream the cache holds: its first call takes the first
+        frame of the video alone, every later call a multiple of the temporal compression ratio of frames.
+        """
 
         p = self.patch_size
         p_t = self.patch_size_t
@@ -1364,16 +1411,23 @@ class LTX2VideoEncoder3d(nn.Module):
         )
         # Thanks for driving me insane with the weird patching order :(
         hidden_states = hidden_states.permute(0, 1, 3, 7, 5, 2, 4, 6).flatten(1, 4)
-        hidden_states = self.conv_in(hidden_states, causal=causal)
+        stream = {} if conv_cache is None else {"conv_cache": conv_cache}
 
-        for down_block in self.down_blocks:
-            hidden_states = down_block(hidden_states, causal=causal)
+        def key(name: str) -> dict:
+            return dict(stream, cache_key=name) if stream else {}
 
-        hidden_states = self.mid_block(hidden_states, causal=causal)
+        hidden_states = self.conv_in(hidden_states, causal=causal, **key("conv_in"))
+
+        for i, down_block in enumerate(self.down_blocks):
+            hidden_states = down_block(
+                hidden_states, causal=causal, **key(f"down_blocks.{i}")
+            )
+
+        hidden_states = self.mid_block(hidden_states, causal=causal, **key("mid_block"))
 
         hidden_states = self.norm_out(hidden_states)
         hidden_states = self.conv_act(hidden_states)
-        hidden_states = self.conv_out(hidden_states, causal=causal)
+        hidden_states = self.conv_out(hidden_states, causal=causal, **key("conv_out"))
 
         last_channel = hidden_states[:, -1:]
         last_channel = last_channel.repeat(1, hidden_states.size(1) - 2, 1, 1, 1)
@@ -2486,6 +2540,12 @@ class AutoencoderKLLTX2Video(ParallelTiledVAE):
         if not return_dict:
             return (dec.sample,)
         return dec
+
+    def encode_chunk(self, x: torch.Tensor, conv_cache: dict) -> torch.Tensor:
+        """Causally encode the next frames of a video, carrying ``conv_cache`` (empty for a new video) across
+        calls: the first call takes the first frame alone, every later call a multiple of the temporal
+        compression ratio of frames. Returns the latent moments; bypasses the tiled ``encode`` on purpose."""
+        return self.encoder(x, causal=True, conv_cache=conv_cache)
 
 
 class AutoencoderKLCausalLTX2Video(AutoencoderKLLTX2Video):
