@@ -58,6 +58,7 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                     "model_config_of",
                     return_value=SimpleNamespace(
                         hf_config=hf_config,
+                        hf_text_config=hf_config,
                         linear_attn_registry_result=None,
                         is_draft_model=False,
                     ),
