@@ -17,6 +17,7 @@ from sglang.srt.layers.cp.padding import (
     pad_logical_token_to_physical,
 )
 from sglang.srt.layers.cp.utils import (
+    cp_interleave_input_ids,
     cp_split_before_forward,
 )
 from sglang.srt.layers.cp.zigzag import ZigzagCPStrategy
@@ -751,6 +752,47 @@ class TestCPInterleaveStrategy(CustomTestCase):
                 )
 
             self.assertTrue(torch.equal(gathered, x))
+
+    def test_interleave_input_ids_ignore_prefill_graph_bucket_padding(self):
+        """Global MoE token ids must hold only the live tokens, in each rank's shard
+        rows, when bucket padding makes input_ids longer than the CP physical rows."""
+        cp_size = 4
+        live_tokens = 265
+        # A 288-token prefill-graph bucket; CP4 pads 265 live tokens to 272 rows.
+        input_ids = torch.cat(
+            [
+                torch.arange(1, live_tokens + 1),
+                torch.zeros(288 - live_tokens, dtype=torch.long),
+            ]
+        )
+        metadata = self._metadata_for_rank(
+            0,
+            cp_size=cp_size,
+            seq_lens=[live_tokens],
+            extend_seq_lens=[live_tokens],
+        )
+        fb = SimpleNamespace(
+            input_ids=input_ids,
+            forward_mode=_ExtendMode(),
+            extend_seq_lens_cpu=[live_tokens],
+            attn_cp_metadata=metadata,
+        )
+
+        with get_parallel().override(attn_cp_size=cp_size):
+            pad_logical_token_to_physical(metadata)
+            input_ids_global = cp_interleave_input_ids(input_ids, fb)
+
+        local_shards = []
+        for rank in range(cp_size):
+            with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+                local_shards.append(
+                    InterleaveCPStrategy(cp_size=cp_size).shard_hidden_states(
+                        input_ids, fb
+                    )
+                )
+
+        self.assertEqual(sum(metadata.per_rank_actual_token), 272)
+        self.assertTrue(torch.equal(input_ids_global, torch.cat(local_shards)))
 
     def test_interleave_gathers_hidden_states_to_original_order(self):
         cp_size = 4
