@@ -13,6 +13,10 @@ attempt has completed, reading each attempt's own result, and marks the line
 `:done`. So two commands waiting on one attempt both get the result, and a
 late event for an older attempt never fills a newer attempt's line.
 
+The handler also runs finish_replies on its own reply right after posting it,
+since a run can complete after the handler read its status but before the
+reply exists, when that run's writer has already looked for it.
+
 run-ci-reply.yml lets one writer run at a time per PR branch. GitHub keeps
 only the newest pending writer, and dropping the others loses nothing, since
 the newest one finishes every line the dropped ones would have.
@@ -24,6 +28,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -145,7 +150,15 @@ def _waiting_replies(repo, prs, token):
 
 def _attempt_result(repo, run_id, attempt, token):
     """The result text of a completed run attempt, or None while it runs."""
-    run = _gh("GET", f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}", token)
+    path = f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}"
+    try:
+        run = _gh("GET", path, token)
+    except urllib.error.HTTPError as e:
+        # A deleted run never completes; finish its line so it stops waiting.
+        if e.code == 404:
+            return "❔ run not found"
+        print(f"WARNING: could not read run {run_id} attempt {attempt}: {e}")
+        return None
     if run["status"] != "completed":
         return None
     jobs = _paginate(
@@ -183,9 +196,18 @@ def main():
         print(f"No reply on {prs} has a line waiting; nothing to update.")
         return 0
 
+    finish_replies(repo=args.repo, replies=replies, token=token)
+    return 0
+
+
+def finish_replies(repo, replies, token):
+    """
+    Finish each waiting line in replies whose attempt has completed. replies
+    are issue comments as the REST API returns them: url, html_url and body.
+    """
     results = {}
     for key in set().union(*(waiting_attempts(c["body"]) for c in replies)):
-        text = _attempt_result(args.repo, *key, token)
+        text = _attempt_result(repo, *key, token)
         if text is not None:
             results[key] = text
     for comment in replies:
@@ -195,7 +217,6 @@ def main():
             print(f"Updated {comment['html_url']}")
     for (run_id, attempt), text in sorted(results.items()):
         print(f"Run {run_id} attempt {attempt}: {text}")
-    return 0
 
 
 if __name__ == "__main__":

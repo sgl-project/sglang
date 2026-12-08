@@ -22,6 +22,7 @@ import npu_suites as _npu_suites  # noqa: E402
 import partition_rerun_tests as _partition  # noqa: E402
 import rerun_groups as _rerun_groups  # noqa: E402
 import runner_configs as _runner_configs  # noqa: E402
+import update_run_ci_reply as _run_ci_reply  # noqa: E402
 
 # ci_register.py imports nothing from sglang, so it loads without the package.
 sys.path.insert(
@@ -819,9 +820,27 @@ def handle_run_hardware_ci(gh_repo, pr, comment, user_perms, selected_tiers):
         reply_workflows=required_workflows,
     )
     _refresh_pr_states(gh_repo, pr)
-    pr.create_issue_comment(message)
+    reply = pr.create_issue_comment(message)
+    _finish_reply(gh_repo, reply)
     comment.create_reaction("+1" if acted else "confused")
     return acted
+
+
+def _finish_reply(gh_repo, reply):
+    """
+    Fill in the lines of runs that completed before the reply was posted: their
+    run-ci-reply.yml writers may have looked for the reply before it existed.
+    """
+    if not _run_ci_reply.waiting_attempts(reply.body):
+        return
+    try:
+        _run_ci_reply.finish_replies(
+            repo=gh_repo.full_name,
+            replies=[reply.raw_data],
+            token=get_env_var("GITHUB_TOKEN"),
+        )
+    except Exception as e:
+        print(f"WARNING: could not fill in finished runs in the reply: {e}")
 
 
 MULTIMODAL_TEST_DIR = "python/sglang/multimodal_gen/test"

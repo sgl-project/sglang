@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
@@ -46,7 +47,10 @@ class FakeGitHub:
         if "/pulls?" in path:
             return [{"number": n} for n in self.prs]
         run_id, attempt = path.split("/runs/")[1].split("/attempts/")
-        status, conclusion = self.attempts[(int(run_id), int(attempt))]
+        state = self.attempts[(int(run_id), int(attempt))]
+        if isinstance(state, int):
+            raise urllib.error.HTTPError(path, state, "error", None, None)
+        status, conclusion = state
         return {"status": status, "conclusion": conclusion}
 
     def paginate(self, path, token, key=None):
@@ -155,6 +159,18 @@ class TestUpdateRunCiReply(unittest.TestCase):
         )
         run_main(fake, mlu_run(pull_requests=()))
         self.assertIn("<!--run-ci-reply:11:2:done-->", fake.comments[0]["body"])
+
+    def test_a_deleted_run_does_not_block_the_other_lines(self):
+        fake = FakeGitHub([REPLY], {(11, 2): ("completed", "success"), (22, 2): 404})
+        run_main(fake, mlu_run())
+        body = fake.comments[0]["body"]
+        self.assertIn("✅ success <!--run-ci-reply:11:2:done-->", body)
+        self.assertIn("❔ run not found <!--run-ci-reply:22:2:done-->", body)
+
+    def test_an_unreadable_run_stays_waiting(self):
+        fake = FakeGitHub([REPLY], {(11, 2): ("completed", "success"), (22, 2): 502})
+        run_main(fake, mlu_run())
+        self.assertEqual(reply.waiting_attempts(fake.comments[0]["body"]), {(22, 2)})
 
     def test_main_ignores_a_reply_someone_else_wrote(self):
         fake = FakeGitHub([REPLY], {}, author="someone")
