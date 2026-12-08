@@ -150,9 +150,10 @@ class TestSmallCopy(CustomTestCase):
         self.assertTrue(bool((backing[13:16] == -1).all()))
         self.assertTrue(bool((mrope[:, 4:] == -1).all()))
 
-    def test_dynamic_metadata_has_bounded_specializations(self):
+    def test_dynamic_metadata_compiles_once(self):
+        """Sizes and strides that equal 1 or divide by 16 (decode batches as requests
+        finish) reuse the kernel compiled for the first call."""
         kernel_cache = _small_copy_kernel.device_caches[torch.cuda.current_device()][0]
-        initial_count = len(kernel_cache)
         specialization_count = None
         for n in [*range(1, 130), 255, 256, 511, 512, 1023, 1024, 2048, 2730]:
             step = 1 + n % 3
@@ -174,11 +175,9 @@ class TestSmallCopy(CustomTestCase):
             self.assertTrue(bool((matrix_backing[:, n:] == -7).all()))
             for offset in range(1, step):
                 self.assertTrue(bool((backing[offset::step] == -7).all()))
-            if n == 48:
+            if specialization_count is None:
                 specialization_count = len(kernel_cache)
-                self.assertLessEqual(specialization_count - initial_count, 16)
-            elif n > 48:
-                self.assertEqual(len(kernel_cache), specialization_count)
+            self.assertEqual(len(kernel_cache), specialization_count, f"n={n}")
 
 
 def _raw_bits(tensor):
