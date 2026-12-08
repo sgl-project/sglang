@@ -706,15 +706,30 @@ class SchedulerPPMixin:
         around the PP ring, so every PP stage can enter world_group collectives
         simultaneously without deadlocking pending P2P output relays."""
         mbs = getattr(self, "mbs", None)
+        local_drained = True
         if mbs is not None and any(mb is not None for mb in mbs):
-            return False
-        if getattr(self, "pp_outputs", None) is not None:
-            return False
-        if getattr(self, "send_output_work", None) or getattr(
+            local_drained = False
+        elif getattr(self, "pp_outputs", None) is not None:
+            local_drained = False
+        elif getattr(self, "send_output_work", None) or getattr(
             self, "send_proxy_work", None
         ):
-            return False
-        return True
+            local_drained = False
+        try:
+            parallel = get_parallel()
+            if (
+                getattr(parallel, "attn_dp_enabled", False)
+                and getattr(parallel, "tp_group", None) is not None
+                and parallel.tp_group.world_size > 1
+            ):
+                (local_drained,) = all_reduce_flags(
+                    [local_drained],
+                    parallel.tp_group.cpu_group,
+                    torch.distributed.ReduceOp.MIN,
+                )
+        except (ValueError, RuntimeError):
+            pass
+        return bool(local_drained)
 
     def _pp_finish_vmm_control(self: Scheduler) -> None:
         """Execute queued PP > 1 VMM control requests (hot-swap / Sleep / Wake)
@@ -740,6 +755,13 @@ class SchedulerPPMixin:
             to_run = list(deferred)
             deferred.clear()
             self.process_input_requests(to_run)
+            # Flush any verdict requests (e.g. RpcReqInput between Wake and Swap)
+            # before looping into a subsequent world_group VMM operation!
+            if getattr(self, "_pp_verdict_send_work", None):
+                self._pp_commit_comm_work(self._pp_verdict_send_work)
+                self._pp_verdict_send_work = []
+            if getattr(self, "_pp_reqs_awaiting_verdict", None):
+                self._pp_answer_verdict_requests()
 
     def _pp_apply_war_barrier(self: Scheduler) -> None:
         """Order later schedule-stream writes after the launched forward's reads.

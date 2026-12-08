@@ -255,24 +255,32 @@ class SchedulerWeightUpdaterManager:
             try:
                 if get_parallel().pp_size > 1:
                     last_mbs = getattr(scheduler, "last_mbs", None)
-                    if last_mbs is not None and any(
-                        mb is not None and not mb.is_empty() for mb in last_mbs
-                    ):
-                        return False
+                    if last_mbs is not None:
+                        for mb in last_mbs:
+                            if mb is None or mb.is_empty():
+                                continue
+                            reqs = getattr(mb, "reqs", None)
+                            if reqs is None:
+                                return False
+                            if any(not req.finished() for req in reqs):
+                                return False
             except (ValueError, RuntimeError):
                 pass
         return True
 
     def _is_pp_weight_cache_client(self) -> bool:
         """Static launch-time flag (uniform across all PP stages!) indicating
-        this PP engine was launched with weight_cache client mode. Using a
-        static flag avoids deadlocking Release/Resume when one PP stage falls
-        back from VMM to torch_ipc under --weight-cache-transport auto."""
+        this PP engine was launched with weight_cache enabled (client or daemon).
+        Using a static flag avoids deadlocking Release/Resume when one PP stage
+        falls back from VMM to torch_ipc under --weight-cache-transport auto."""
         scheduler = self.scheduler
         if scheduler is None:
             return False
         sargs = getattr(scheduler, "server_args", None)
-        if sargs is not None and getattr(sargs, "weight_cache_mode", None) == "client":
+        if sargs is not None and getattr(sargs, "weight_cache_mode", None) not in (
+            None,
+            "disabled",
+        ):
             return True
         return self._all_runners_vmm_hotswap(self._select_runners())
 
@@ -1061,18 +1069,18 @@ class SchedulerWeightUpdaterManager:
         )
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
-        # Under PP > 1 with weight cache enabled (checked via static launch
-        # config so mixed VMM / torch_ipc fallback ranks never split!) or
-        # DP-attention local control broadcast on VMM-backed runners, enforce
+        # Under PP > 1 with weight cache enabled (static launch config, uniform
+        # across all stages even if one stage fell back to torch_ipc!), enforce
         # static topology gates BEFORE any collective and queue through the FIFO.
-        if self._should_defer_pp_vmm_control() and self._is_pp_weight_cache_client():
+        if self._is_pp_weight_cache_client():
             topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
                 return ReleaseMemoryOccupationReqOutput(
                     success=False, message=topo_err
                 )
-            self._pending_pp_vmm_reqs.append(("release", recv_req))
-            return None
+            if self._should_defer_pp_vmm_control():
+                self._pending_pp_vmm_reqs.append(("release", recv_req))
+                return None
         if self._all_runners_vmm_hotswap(self._select_runners()):
             topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
@@ -1232,25 +1240,40 @@ class SchedulerWeightUpdaterManager:
 
         torch.get_device_module().synchronize()
         # Gather per-TP-rank VMM suspend/evict errors and telemetry across peers
-        # instead of throwing early or returning only rank 0's counters.
+        # instead of throwing early or returning only rank 0's counters. Also
+        # union paused tags across ranks on partial failure so every PP/DP stage
+        # stays uniform on offload_tags (and _pp_may_launch never splits!).
         gathered_suspend = gather_fn(
             (
                 vmm_suspend_error,
                 released_allocs,
                 remaining_leases,
                 live_cache_bytes,
+                tuple(sorted(self.offload_tags)),
             )
         )
         suspend_errors = list(
-            dict.fromkeys(err for err, _, _, _ in gathered_suspend if err is not None)
+            dict.fromkeys(err for err, _, _, _, _ in gathered_suspend if err is not None)
         )
+        if suspend_errors:
+            # Keep offload_tags rank-uniform: if ANY rank paused a tag, mark it
+            # in offload_tags everywhere (and record tags that stayed active
+            # locally in _locally_resumed_tags so retry/release handles them).
+            union_offload: Set[str] = set()
+            for _, _, _, _, r_tags in gathered_suspend:
+                union_offload.update(r_tags)
+            missing_locally = union_offload - self.offload_tags
+            if missing_locally:
+                self.offload_tags.update(missing_locally)
+                if hasattr(self, "_locally_resumed_tags"):
+                    self._locally_resumed_tags.update(missing_locally)
         per_tp_rank = [
             {
                 "released_allocs": int(ra),
                 "remaining_leases": int(rl),
                 "live_cache_bytes": int(lb),
             }
-            for _, ra, rl, lb in gathered_suspend
+            for _, ra, rl, lb, _ in gathered_suspend
         ]
         total_released = sum(r["released_allocs"] for r in per_tp_rank)
         max_leases = max((r["remaining_leases"] for r in per_tp_rank), default=0)
@@ -1594,14 +1617,15 @@ class SchedulerWeightUpdaterManager:
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
         # Enforce static topology gates BEFORE any collective or memory op,
         # and keep strict FIFO ordering with any queued release/hotswap.
-        if self._should_defer_pp_vmm_control() and self._is_pp_weight_cache_client():
+        if self._is_pp_weight_cache_client():
             topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
                 return ResumeMemoryOccupationReqOutput(
                     success=False, message=topo_err
                 )
-            self._pending_pp_vmm_reqs.append(("resume", recv_req))
-            return None
+            if self._should_defer_pp_vmm_control():
+                self._pending_pp_vmm_reqs.append(("resume", recv_req))
+                return None
         if self._all_runners_vmm_hotswap(self._select_runners()):
             topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
@@ -1773,6 +1797,8 @@ class SchedulerWeightUpdaterManager:
             return CheckWeightsReqOutput(success=False, message=f"{e}")
 
     def save_remote_model(self, params):
+        if (reason := self.serving_block_reason()) is not None:
+            raise RuntimeError(reason)
         if _is_later_dp_replica():
             return
         url = params["url"]
@@ -1787,6 +1813,8 @@ class SchedulerWeightUpdaterManager:
             self.draft_worker.model_runner.weight_exporter.save_remote_model(draft_url)
 
     def save_sharded_model(self, params):
+        if (reason := self.serving_block_reason()) is not None:
+            raise RuntimeError(reason)
         if _is_later_dp_replica():
             return
         self.tp_worker.model_runner.weight_exporter.save_sharded_model(
