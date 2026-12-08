@@ -27,7 +27,6 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_size,
     get_cp_sharded_padded_cache_transfer_indices,
 )
-from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.common import (
@@ -61,6 +60,7 @@ if _is_cpu:
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
@@ -443,9 +443,9 @@ def _prefix_last_locs(
     return last_locs
 
 
-def _reserve_prefill_capacity(
+def reserve_prefill_capacity(
     batch: ScheduleBatch, capacity: NoKVPrefillCapacity
-) -> tuple[None, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     if (
         batch.forward_mode != ForwardMode.EXTEND
         or not batch.is_prefill_only
@@ -458,7 +458,7 @@ def _reserve_prefill_capacity(
         cpu = torch.tensor(
             rows, dtype=torch.int64, pin_memory=is_pin_memory_available(batch.device)
         )
-        return None, cpu.to(batch.device, non_blocking=True), cpu
+        return cpu.to(batch.device, non_blocking=True), cpu
     except Exception:
         for req in batch.reqs:
             capacity.release_request(req)
@@ -467,19 +467,14 @@ def _reserve_prefill_capacity(
 
 def alloc_for_extend(
     batch: ScheduleBatch,
-) -> tuple[Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Allocate KV cache for extend batch and write to req_to_token_pool.
 
     Returns ``(out_cache_loc, req_pool_indices_device, req_pool_indices_cpu)``
     (the last is the host/CPU mirror). ``alloc_req_slots`` raises ``RuntimeError``
     if the pool can't satisfy the batch (fail-loud — see its docstring).
-    ``out_cache_loc`` is absent when the prefill uses raw K/V.
     """
-    allocator = batch.token_to_kv_pool_allocator
-    if isinstance(allocator, NoKVPrefillCapacity):
-        return _reserve_prefill_capacity(batch, allocator)
-
     # free out-of-window swa tokens
     batch.maybe_evict_swa()
 

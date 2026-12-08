@@ -75,6 +75,7 @@ from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
     alloc_tracking_slots,
+    reserve_prefill_capacity,
     retire_window,
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
@@ -837,13 +838,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 continue
             req.logprob_start_len = max(req.logprob_start_len, encoder_len)
 
-    def _allocate_extend(self) -> None:
-        self.out_cache_loc, self.req_pool_indices, self.req_pool_indices_cpu = (
-            alloc_for_extend(self)
-        )
-
     def prepare_for_extend(self):
-        capacity_only = isinstance(self.token_to_kv_pool_allocator, NoKVPrefillCapacity)
+        allocator = self.token_to_kv_pool_allocator
+        prefill_capacity = (
+            allocator if isinstance(allocator, NoKVPrefillCapacity) else None
+        )
         self.forward_mode = ForwardMode.EXTEND
 
         if self.is_dllm():
@@ -909,8 +908,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         "positional_embed_overrides"
                     )
             self.encoder_swa_reset = [resets_swa_window(r) for r in reqs]
-        if not capacity_only:
-            self._allocate_extend()
+        if prefill_capacity is None:
+            out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = (
+                alloc_for_extend(self)
+            )
+        else:
+            out_cache_loc = req_pool_indices_tensor = req_pool_indices_cpu = None
 
         # Set fields
         input_embeds = []
@@ -926,9 +929,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         mamba_track_seqlens_cpu = []
 
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
-            if not capacity_only:
-                req.extend_batch_idx += 1
-
             # If input_embeds are available, store them
             if req.input_embeds is not None:
                 # Slice to match extend_input_len — PrefillAdder truncates
@@ -960,8 +960,40 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
             multimodal_inputs.append(req.multimodal_inputs)
 
-            if not capacity_only:
-                self._record_extend_progress(req, seq_len=seq_len, pre_len=pre_len)
+            if prefill_capacity is None:
+                req.extend_batch_idx += 1
+                # Only calculate cached_tokens once. Once retracted, the 'retracted_stain'
+                # flag will always True
+                if not req.retracted_stain:
+                    new_cached = pre_len - req.already_computed
+                    if req.is_dllm():
+                        # Denoising revisits the current block while only earlier
+                        # blocks are a reusable prefix. Recomputing that block must
+                        # not subtract its size from cross-request cache hits.
+                        new_cached = max(0, new_cached)
+                    req.cached_tokens += new_cached
+
+                    # Calculate detailed breakdown of cached tokens by source (for HiCache)
+                    # Only compute once on FIRST chunk - subsequent chunks in chunked prefill
+                    # would incorrectly count previously computed tokens as cache hits.
+                    if not req._cache_breakdown_computed:
+                        # storage_hit_length is set after pop_prefetch_loaded_span()
+                        # returns a completed prefetch.
+                        (
+                            req.cached_tokens_device,
+                            req.cached_tokens_host,
+                            req.cached_tokens_storage,
+                        ) = split_cached_prefix_by_tier(
+                            prefix_len=req.prefix_len,
+                            host_hit_len=req.materialized_host_hit_len(),
+                            storage_hit_len=req.storage_hit_length,
+                            storage_hit_start=req.storage_hit_start,
+                            host_hit_is_storage=req.host_hit_is_storage,
+                        )
+                        req._cache_breakdown_computed = True
+
+                    req.already_computed = seq_len
+                req.is_retracted = False
 
             if get_exec().mamba.enable_mamba_extra_buffer:
                 track_entry = self._mamba_radix_cache_v2_req_prepare_for_extend(req)
@@ -1036,7 +1068,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self.input_ids = None
         self.prefill_input_ids_cpu = pinned_input_ids
+        self.req_pool_indices = req_pool_indices_tensor
+        self.req_pool_indices_cpu = req_pool_indices_cpu
         self.orig_seq_lens = orig_seq_lens_tensor
+        self.out_cache_loc = out_cache_loc
         self.input_embeds = (
             torch.tensor(input_embeds, pin_memory=_pin).to(
                 self.device, non_blocking=True
@@ -1109,50 +1144,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.sampling_info = SamplingBatchInfo(
             vocab_size=self.model_config.vocab_size, device=self.device
         )
-        if capacity_only:
+        if prefill_capacity is not None:
             # A raw-K/V prefill can bind its rows after the other batch inputs
             # are ready, so a preparation failure leaves no reservation.
-            self._allocate_extend()
+            self.req_pool_indices, self.req_pool_indices_cpu = reserve_prefill_capacity(
+                self, prefill_capacity
+            )
             for req, seq_len in zip(reqs, seq_lens):
                 req.extend_batch_idx += 1
                 req.is_retracted = False
                 req.already_computed = seq_len
                 req._cache_breakdown_computed = True
-
-    @staticmethod
-    def _record_extend_progress(req: Req, *, seq_len: int, pre_len: int) -> None:
-        # Only calculate cached_tokens once. Once retracted, the 'retracted_stain'
-        # flag will always True
-        if not req.retracted_stain:
-            new_cached = pre_len - req.already_computed
-            if req.is_dllm():
-                # Denoising revisits the current block while only earlier
-                # blocks are a reusable prefix. Recomputing that block must
-                # not subtract its size from cross-request cache hits.
-                new_cached = max(0, new_cached)
-            req.cached_tokens += new_cached
-
-            # Calculate detailed breakdown of cached tokens by source (for HiCache)
-            # Only compute once on FIRST chunk - subsequent chunks in chunked prefill
-            # would incorrectly count previously computed tokens as cache hits.
-            if not req._cache_breakdown_computed:
-                # storage_hit_length is set after pop_prefetch_loaded_span()
-                # returns a completed prefetch.
-                (
-                    req.cached_tokens_device,
-                    req.cached_tokens_host,
-                    req.cached_tokens_storage,
-                ) = split_cached_prefix_by_tier(
-                    prefix_len=req.prefix_len,
-                    host_hit_len=req.materialized_host_hit_len(),
-                    storage_hit_len=req.storage_hit_length,
-                    storage_hit_start=req.storage_hit_start,
-                    host_hit_is_storage=req.host_hit_is_storage,
-                )
-                req._cache_breakdown_computed = True
-
-            req.already_computed = seq_len
-        req.is_retracted = False
 
     def _mamba_radix_cache_v2_req_prepare_for_extend(
         self,
