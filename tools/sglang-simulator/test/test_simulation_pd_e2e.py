@@ -89,6 +89,7 @@ def _server_args(mode: str, index: int):
         model_path=str(ASSETS / "qwen3-8b"),
         load_format="dummy",
         device="cpu",
+        hicache_size=1,
         max_total_tokens=10 * 1024,
         page_size=256,
         chunked_prefill_size=CHUNKED_PREFILL_SIZE,

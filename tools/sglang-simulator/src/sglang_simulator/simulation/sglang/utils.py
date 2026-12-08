@@ -33,6 +33,30 @@ def _resolved_server_args(server_args: "ServerArgs") -> dict:
     return values if isinstance(values, dict) else {}
 
 
+def price_mamba_state_at_attn_tp(attn_tp_size: int) -> None:
+    """Price mamba state slots at the simulated attention TP (idempotent per factory)."""
+    if attn_tp_size <= 1:
+        return
+
+    from sglang.srt.configs import mamba_utils
+
+    for cls_name in ("Mamba2StateShape", "KimiLinearStateShape"):
+        shape_cls = getattr(mamba_utils, cls_name, None)
+        if shape_cls is None:
+            continue
+        for factory_name in ("create", "create_full_rank"):
+            factory = getattr(shape_cls, factory_name, None)
+            if factory is None or getattr(factory, "_sim_attn_tp_size", None):
+                continue
+
+            def forced(*args, __factory=factory, **kwargs):
+                kwargs["tp_world_size"] = attn_tp_size
+                return __factory(*args, **kwargs)
+
+            forced._sim_attn_tp_size = attn_tp_size
+            setattr(shape_cls, factory_name, staticmethod(forced))
+
+
 def resolve_scheduler_config(
     server_args: "ServerArgs",
     model_config: typing.Optional["ModelConfig"] = None,
@@ -52,7 +76,7 @@ def resolve_scheduler_config(
         model_config = _resolve_model_config(server_args, model_config)
         dtype = str(model_config.dtype).strip("torch.")
     data_type = DataType.from_torch_dtype(dtype)
-    return SchedulerConfig(
+    config = SchedulerConfig(
         data_type=data_type,
         kv_cache_data_type=DataType.from_torch_dtype(get_arg("kv_cache_dtype"))
         or data_type,
@@ -72,6 +96,14 @@ def resolve_scheduler_config(
         backend_name="sglang",
         backend_version=__version__,
     )
+    # The runtime is pinned to one worker, but the external simulator config
+    # describes the target deployment. Apply its scheduler overrides before any
+    # consumer (device budget, mamba state pricing, latency predictor) sizes
+    # pools, instead of registering them after the scheduler finished init.
+    from sglang_simulator.simulation.manager import ConfigManager  # noqa: PLC0415
+
+    ConfigManager.set_scheduler_config(config)
+    return config
 
 
 def resolve_model_info(model_config: "ModelConfig") -> ModelInfo:
