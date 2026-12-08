@@ -81,7 +81,7 @@ struct RMSNormParams {
 // before `griddepcontrol.wait`, and rows spanning several warps reduce through shared memory with one
 // barrier. Rows past `num_tokens` (the last packed CTA's surplus) load zeros, store nothing and still
 // join the barrier.
-template <typename Tile, RMSNormMode kMode, bool kCastXBeforeOutMul, bool kUsePDL>
+template <typename Tile, RMSNormMode kMode, bool kCastXBeforeOutMul, bool kUsePDL, bool kVectorwiseReduction>
 __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNormParams __grid_constant__ params) {
   using namespace device;
   using T = typename Tile::T;
@@ -91,6 +91,10 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   constexpr uint32_t kVecsPerThread = Tile::kVecsPerThread;
   constexpr uint32_t kThreadsPerRow = Tile::kThreadsPerRow;
   constexpr uint32_t kWarpsPerRow = Tile::kWarpsPerRow;
+  constexpr uint32_t kReductionPasses = kVectorwiseReduction ? kVecsPerThread : 1;
+  constexpr uint32_t kVecsPerPass = kVecsPerThread / kReductionPasses;
+  constexpr uint32_t kNumPartials = kVectorwiseReduction ? host::div_ceil(Tile::kNumVecs, kWarpThreads) : kWarpsPerRow;
+  static_assert(!kVectorwiseReduction || kThreadsPerRow % kWarpThreads == 0);
   constexpr bool kFusedAdd = (kMode == RMSNormMode::FUSED_ADD || kMode == RMSNormMode::FUSED_ADD_QUANT);
   constexpr bool kQuant = (kMode == RMSNormMode::QUANT || kMode == RMSNormMode::FUSED_ADD_QUANT);
   constexpr float kInvDim = 1.0f / static_cast<float>(Tile::kDim);
@@ -106,7 +110,7 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   // with one row per CTA the grid is exactly num_tokens; only packed CTAs have surplus rows
   const bool valid = Tile::kRowsPerCTA == 1 || row < params.num_tokens;
 
-  __shared__ float s_partial[Tile::kRowsPerCTA][kWarpsPerRow];
+  __shared__ float s_partial[Tile::kRowsPerCTA][kReductionPasses * kWarpsPerRow];
 
   vec_t weight[kVecsPerThread];
 #pragma unroll
@@ -160,32 +164,39 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
     }
   }
 
-  // two accumulation chains; on Blackwell the mixed fma squares the 16-bit value without a convert
-  float acc0 = 0.0f, acc1 = 0.0f;
+  // Reduce vector tiles in the same order even when the number of warps per row changes.
+  constexpr uint32_t kReduceLanes = std::min(kThreadsPerRow, kWarpThreads);
+  float sum = 0.0f;
 #pragma unroll
-  for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+  for (uint32_t pass = 0; pass < kReductionPasses; ++pass) {
+    float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll
-    for (uint32_t j = 0; j < kPacks; ++j) {
-      if constexpr (kMixedFMA) {
-        const auto& e = unpack(x[i][j]);
-        acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
-        acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
-      } else {
-        const auto v = cast<fp32x2_t>(x[i][j]);
-        acc0 = fmaf(v.x, v.x, acc0);
-        acc1 = fmaf(v.y, v.y, acc1);
+    for (uint32_t offset = 0; offset < kVecsPerPass; ++offset) {
+      const uint32_t i = pass * kVecsPerPass + offset;
+#pragma unroll
+      for (uint32_t j = 0; j < kPacks; ++j) {
+        if constexpr (kMixedFMA) {
+          const auto& e = unpack(x[i][j]);
+          acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
+          acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
+        } else {
+          const auto v = cast<fp32x2_t>(x[i][j]);
+          acc0 = fmaf(v.x, v.x, acc0);
+          acc1 = fmaf(v.y, v.y, acc1);
+        }
       }
     }
+    const float partial = warp::reduce_sum<kReduceLanes>(acc0 + acc1);
+    if constexpr (kWarpsPerRow > 1) {
+      if (lane_id == 0) s_partial[row_in_cta][pass * kWarpsPerRow + warp_in_row] = partial;
+    } else {
+      sum += partial;
+    }
   }
-  // rows shorter than a warp reduce over their own lane slice
-  constexpr uint32_t kReduceLanes = std::min(kThreadsPerRow, kWarpThreads);
-  float sum = warp::reduce_sum<kReduceLanes>(acc0 + acc1);
   if constexpr (kWarpsPerRow > 1) {
-    if (lane_id == 0) s_partial[row_in_cta][warp_in_row] = sum;
     __syncthreads();
-    sum = 0.0f;
 #pragma unroll
-    for (uint32_t w = 0; w < kWarpsPerRow; ++w) {
+    for (uint32_t w = 0; w < kNumPartials; ++w) {
       sum += s_partial[row_in_cta][w];
     }
   }
@@ -258,7 +269,8 @@ template <
     bool kUsePDL,
     uint32_t kVecBytes,
     uint32_t kThreadsPerRow,
-    uint32_t kRowsPerCTA>
+    uint32_t kRowsPerCTA,
+    bool kVectorwiseReduction>
 struct RMSNormKernel {
   static constexpr bool kFusedAdd = (kMode == RMSNormMode::FUSED_ADD || kMode == RMSNormMode::FUSED_ADD_QUANT);
   static constexpr bool kQuant = (kMode == RMSNormMode::QUANT || kMode == RMSNormMode::FUSED_ADD_QUANT);
@@ -267,7 +279,7 @@ struct RMSNormKernel {
 #endif
   static_assert(kVecBytes <= device::kMaxVecBytes, "vector width exceeds this arch");
   using Tile = RMSNormTile<T, kDim, kVecBytes, kThreadsPerRow, kRowsPerCTA>;
-  static constexpr auto kernel = rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL>;
+  static constexpr auto kernel = rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL, kVectorwiseReduction>;
 
   static void
   run(const tvm::ffi::TensorView input,

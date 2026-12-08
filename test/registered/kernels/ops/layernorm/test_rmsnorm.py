@@ -159,6 +159,19 @@ def test_fused_add_rmsnorm(
     _assert_close_16(x, ref)
 
 
+def test_fused_add_rmsnorm_across_schedules() -> None:
+    """Crossing the token-count cutoff must preserve the normalized values of existing rows."""
+    x, weight, residual = _inputs(512, 4096, torch.bfloat16, residual=True)
+    extra_row = torch.zeros_like(x[:1])
+    larger_x = torch.cat((x, extra_row))
+    larger_residual = torch.cat((residual, extra_row))
+
+    jit_norm.fused_add_rmsnorm(x, residual, weight, EPS)
+    jit_norm.fused_add_rmsnorm(larger_x, larger_residual, weight, EPS)
+
+    assert torch.equal(x, larger_x[:512])
+
+
 @pytest.mark.parametrize("batch_size,hidden_size", CASES)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_rmsnorm_hf(batch_size: int, hidden_size: int, dtype: torch.dtype) -> None:

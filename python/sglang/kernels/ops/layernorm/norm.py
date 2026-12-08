@@ -138,6 +138,7 @@ def _jit_rmsnorm_module(
     mode: RMSNormMode,
     cast_x_before_out_mul: bool,
     schedule: RMSNormSchedule,
+    vectorwise_reduction: bool,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -148,6 +149,7 @@ def _jit_rmsnorm_module(
         schedule.vec_bytes,
         schedule.threads_per_row,
         schedule.rows_per_cta,
+        vectorwise_reduction,
     )
     return load_jit(
         "rmsnorm",
@@ -179,9 +181,19 @@ def precompile_rmsnorm(
     """Build both schedules of a signature at once, so a token count seen for the first time
     (e.g. inside a CUDA graph capture) never compiles."""
     decode, prefill, threshold = _schedule_rmsnorm(dim, dtype.itemsize, mode.fused_add)
+    vectorwise_reduction = (
+        mode == RMSNormMode.FUSED_ADD
+        and decode.threads_per_row != prefill.threads_per_row
+    )
     modules = parallel_compile(
         functools.partial(
-            _jit_rmsnorm_module, dim, dtype, mode, cast_x_before_out_mul, s
+            _jit_rmsnorm_module,
+            dim,
+            dtype,
+            mode,
+            cast_x_before_out_mul,
+            s,
+            vectorwise_reduction,
         )
         for s in dict.fromkeys((decode, prefill))
     )
