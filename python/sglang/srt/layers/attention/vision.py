@@ -383,11 +383,7 @@ class VisionSdpaAttention(nn.Module):
         return self._generate_mask_cache(s, flatten_batch, cu_seqlens_tuple)
 
     def _maskless_seq_lens(
-        self,
-        s: int,
-        bsz: int,
-        cu_seqlens: Optional[torch.Tensor],
-        forward_metadata: Optional[VisionAttentionMetadata] = None,
+        self, s: int, bsz: int, cu_seqlens: Optional[torch.Tensor]
     ) -> Optional[List[int]]:
         """Per-sequence lengths when the patch mask would be all-True or block-diagonal,
         so one unmasked SDPA per sequence is equivalent; None when the mask is needed.
@@ -399,15 +395,7 @@ class VisionSdpaAttention(nn.Module):
             or self.num_kv_heads != self.num_heads
         ):
             return None
-        if (
-            forward_metadata is not None
-            and forward_metadata.cu_seqlens is cu_seqlens
-            and forward_metadata.actual_seq_lengths_cpu is not None
-        ):
-            # bounds the caller already read to the host, so no device sync per layer
-            cu = [0, *forward_metadata.actual_seq_lengths_cpu]
-        else:
-            cu = cu_seqlens.tolist()
+        cu = cu_seqlens.tolist()
         if cu[0] != 0 or cu[-1] != s or (len(cu) > 2 and not self.flatten_batch):
             return None
         seq_lens = [end - start for start, end in zip(cu[:-1], cu[1:]) if end > start]
@@ -467,12 +455,7 @@ class VisionSdpaAttention(nn.Module):
 
         # A mask, even an all-True one, keeps SDPA off its flash kernels.
         if attention_mask is None:
-            seq_lens = self._maskless_seq_lens(
-                s=s,
-                bsz=bsz,
-                cu_seqlens=cu_seqlens,
-                forward_metadata=kwargs.get("forward_metadata"),
-            )
+            seq_lens = self._maskless_seq_lens(s=s, bsz=bsz, cu_seqlens=cu_seqlens)
             if seq_lens is not None:
                 return self._sdpa_per_sequence(q=q, k=k, v=v, seq_lens=seq_lens)
 
@@ -1386,22 +1369,20 @@ class VisionAttention(nn.Module):
 
         # Layers with nothing between the QKV-parallel projection and the backend
         # but per-head qk-norm and rotary take `_forward_fast`: the same kernels,
-        # without `forward`'s per-call layout handling. Calls whose backend reads
-        # back to the host keep main's code (sdpa measured slower inline):
-        # FlashInfer cuDNN on every call, sdpa unless the caller passes host bounds.
+        # without `forward`'s per-call layout handling. Backends that read back to
+        # the host on every call keep main's code: sdpa (`cu_seqlens.tolist()`)
+        # and FlashInfer cuDNN (its bounds check).
         self._fast_qkv_parallel = (
             use_qkv_parallel
             and not qk_normalization
             and customized_position_embedding_applier is None
             and self.sinks is None
             and not self._rl_on_policy_target
-            and not isinstance(self.qkv_backend, VisionFlashInferAttention)
+            and not isinstance(
+                self.qkv_backend, (VisionSdpaAttention, VisionFlashInferAttention)
+            )
         )
-        self._fast_needs_host_bounds = self._fast_qkv_parallel and isinstance(
-            self.qkv_backend, VisionSdpaAttention
-        )
-        inline_only = self._fast_qkv_parallel and not self._fast_needs_host_bounds
-        assert inline_only or not (
+        assert self._fast_qkv_parallel or not (
             packed_input or eager_rotary or self._caller_owned_backend
         ), (
             "packed_input, eager_rotary and a caller-owned backend need a QKV-parallel "
@@ -1564,15 +1545,7 @@ class VisionAttention(nn.Module):
         Returns:
              [s, b, head * head_size]
         """
-        if self._fast_qkv_parallel and (
-            not self._fast_needs_host_bounds
-            or cu_seqlens is None
-            or (
-                forward_metadata is not None
-                and forward_metadata.cu_seqlens is cu_seqlens
-                and forward_metadata.actual_seq_lengths_cpu is not None
-            )
-        ):
+        if self._fast_qkv_parallel:
             return self._forward_fast(
                 x,
                 cu_seqlens,
