@@ -890,6 +890,26 @@ class UnifiedCacheLinkerWrapper:
             if transfer.name == pool and transfer.device_indices is not None
         )
 
+    @staticmethod
+    def _load_progress(state: _ExternalCachePrefetch) -> tuple[int, int]:
+        future = state.load_future
+        done = future is None or future.done()
+        landed = False
+        try:
+            if done and future is not None and not future.cancelled():
+                landed = future.result() is True
+        except Exception:
+            logger.warning("External linker prefetch failed", exc_info=True)
+        return int(done), int(landed and not state.discard)
+
+    def _completed_publications(self) -> int:
+        completed = 0
+        for _, _, future in self.pending_publications:
+            if future is not None and not future.done():
+                break
+            completed += 1
+        return completed
+
     def check_prefetch_events(self) -> None:
         has_publications = bool(self.pending_publications)
         lookup_pending = []
@@ -902,58 +922,31 @@ class UnifiedCacheLinkerWrapper:
         if not has_publications and not lookup_pending and not load_pending:
             return
 
-        if not has_publications and not lookup_pending:
-            progress = []
-            for _, state in load_pending:
-                future = state.load_future
-                done = future is None or future.done()
-                landed = False
-                try:
-                    if done and future is not None and not future.cancelled():
-                        landed = future.result() is True
-                except Exception:
-                    logger.warning("External linker prefetch failed", exc_info=True)
-                progress.append([done, landed and not state.discard])
-            # Keep the same operation order on every rank, including discarded
-            # reads. Local cancellation must not change collective participation.
-            verdicts = torch.tensor(progress, dtype=torch.int)
-            self.cache._all_reduce_attn_groups(verdicts, torch.distributed.ReduceOp.MIN)
-            for (request, _), (done, landed) in zip(load_pending, verdicts.tolist()):
-                if done:
-                    self._finish_prefetch(request, publish=bool(landed))
-            return
-
-        # Pack publication, lookup, and load readiness into one MIN all-reduce.
-        packed: list[int] = []
-        if has_publications:
-            completed = 0
-            for _, _, future in self.pending_publications:
-                if future is not None and not future.done():
-                    break
-                completed += 1
-            packed.append(completed)
-        for _, state in lookup_pending:
-            packed.append(int(state.lookup_future.done()))
-        for _, state in load_pending:
-            future = state.load_future
-            done = future is None or future.done()
-            landed = False
-            try:
-                if done and future is not None and not future.cancelled():
-                    landed = future.result() is True
-            except Exception:
-                logger.warning("External linker prefetch failed", exc_info=True)
-            packed.extend((int(done), int(landed and not state.discard)))
-
+        load_progress = [self._load_progress(state) for _, state in load_pending]
         # Keep the same operation order on every rank, including discarded
         # reads. Local cancellation must not change collective participation.
-        synced = torch.tensor(packed, dtype=torch.int, device="cpu")
-        self.cache._all_reduce_attn_groups(synced, torch.distributed.ReduceOp.MIN)
-
-        values = iter(synced.tolist())
-        pub_done = next(values) if has_publications else 0
-        lookup_ready = list(islice(values, len(lookup_pending)))
-        load_verdicts = list(zip(values, values, strict=True))
+        if not has_publications and not lookup_pending:
+            synced = torch.tensor(load_progress, dtype=torch.int)
+            self.cache._all_reduce_attn_groups(synced, torch.distributed.ReduceOp.MIN)
+            pub_done = 0
+            lookup_ready: list[int] = []
+            load_verdicts = synced.tolist()
+        else:
+            # Pack publication, lookup, and load readiness into one MIN all-reduce.
+            packed: list[int] = []
+            if has_publications:
+                packed.append(self._completed_publications())
+            packed.extend(
+                int(state.lookup_future.done()) for _, state in lookup_pending
+            )
+            for pair in load_progress:
+                packed.extend(pair)
+            synced = torch.tensor(packed, dtype=torch.int)
+            self.cache._all_reduce_attn_groups(synced, torch.distributed.ReduceOp.MIN)
+            values = iter(synced.tolist())
+            pub_done = next(values) if has_publications else 0
+            lookup_ready = list(islice(values, len(lookup_pending)))
+            load_verdicts = list(zip(values, values, strict=True))
 
         # Finish publications and completed loads before starting new ones so
         # unlocked/published slots are available to lookups entering allocation.
