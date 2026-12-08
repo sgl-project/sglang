@@ -1,8 +1,8 @@
 // Single `export const config` literal — no spreads/calls/IIFE (Mintlify re-evals at hydration).
 // Cells are denormalized: no `--nnodes`/`--node-rank`/`--dist-init-addr`/`--host`/`--port` literals — engine injects them.
 //
-// ASCEND (A3/A5): recipes transcribed from local runs and verified on a release
-// build. TODO(NPU) marks what is still missing (images, Playground gating).
+// ASCEND (A3/A5): recipes transcribed from the measured Ascend runs and from the
+// registered NPU test recipes.
 
 export const config = {
   modelName: "DeepSeek-V4",
@@ -216,7 +216,7 @@ export const config = {
     NODE0_IP:  { target: "command", label: "Head node IP",    default: "<node0-ip>"   },
     NODE_RANK: { target: "command", label: "This node rank",  default: "<node-rank>"  },
     NETWORK_IFACE: { target: "command", label: "Cross-node NIC", default: "<your-nic>",
-      showWhen: (s) => s.hw === "a3" },
+      showWhen: (s) => s.hw === "a3" && s.nodes !== "single" },
     HF_TOKEN:  { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
     CURL_HOST: { target: "curl",    label: "Server host",     default: "localhost" },
     CURL_PORT: { target: "curl",    label: "Server port",     default: "30000"     },
@@ -4065,7 +4065,7 @@ sgl-eval run mmmu_pro \\
 
     // Ascend: A3 ModelSlim recipes for Flash Official W8A8 and Pro Official
     // 0813 W4A8 (two-node PD-mixed), plus the 950PR/DT (a5) Flash FP8 recipe.
-    // All verified on a release build.
+    // All verified from the measured Ascend recipes / registered NPU tests.
     {
       match: { hw: "a3", variant: "flash-official", quant: "modelslim", strategy: "balanced", nodes: "single" },
       verified: true,
@@ -4107,6 +4107,13 @@ sgl-eval run mmmu_pro \\
       // Two A3 nodes (16 cards, 32 dies), TP32 · DP-Attention 8. The 0813
       // checkpoint bundles the DSpark draft head; the engine injects
       // --nnodes/--node-rank/--dist-init-addr from the `multi-2` node pick.
+      // Operating point: 128K-in / 1K-out with a 90% shared prefix at
+      // concurrency 8 (the registered test's shape), so it parks under low-latency.
+      // Deliberate env omissions vs
+      // test/registered/npu/performance/deepseek_v4_pro/test_npu_deepseek_v4_pro_w4a8_16p_in128k_out1k_prefix90_20ms.py:
+      // SGLANG_OPT_USE_OVERLAP_STORE_CACHE, FORCE_DRAFT_MODEL_NON_QUANT,
+      // SGLANG_ENABLE_SPEC_V2 and the SGLANG_DSPARK_QUANT_AUDIT toggles — the draft
+      // quant is pinned explicitly below and the audit toggles are test-side only.
       match: { hw: "a3", variant: "pro-official", quant: "modelslim", strategy: "low-latency", nodes: "multi-2" },
       verified: true,
       verificationStatus: "verified",

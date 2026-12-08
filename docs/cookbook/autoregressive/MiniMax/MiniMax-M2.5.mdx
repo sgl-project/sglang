@@ -61,7 +61,7 @@ The A3 selector provides **one Ascend A3 node with 8 cards / 16 NPU dies**, runn
 This recipe is based on the upstream Ascend best practice and is verified on A3 hardware. The reference accuracy and performance values below are upstream measurements, not measurements of this exact preset. The A2 selector is a separate low-concurrency configuration.
 </Note>
 
-1. Set up the Ascend runtime using the [MiniMax-M2.5 installation instructions](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/minimax_m2_5#installation). For the current CANN 9.2.0 daily build, use `quay.io/ascend/sglang:main-cann9.2.0-a3`. Map `/dev/davinci0` through `/dev/davinci15` and mount your model directory into the container, for example `-v /path/to/models:/models`.
+1. Set up the Ascend runtime using the [MiniMax-M2.5 installation instructions](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/minimax_m2_5#installation). Use the validated `cann9.2.0-a3-B060` build: `swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060`. Map `/dev/davinci0` through `/dev/davinci15` and mount your model directory into the container, for example `-v /path/to/models:/models`.
 2. Check device health and allocation with `npu-smi info` inside the container. Confirm that all 16 dies are visible. For source builds, follow [installation with NPU support](/docs/hardware-platforms/ascend-npus/getting-started/installation), keep the CANN, TorchNPU, and kernel versions compatible, and record the SGLang commit you install.
 3. Reserve space for the **230.82 GB** main weights, the draft model, download cache, and at least **30 GB** for the container image. Download both models below, or reuse complete copies from shared storage.
 
@@ -1241,7 +1241,7 @@ run_task(task_cfg=TaskConfig(
 
 Run the full **198-question** dataset and retain the EvalScope version, dataset revision, generation settings, reports, and all attempt scores. The upstream test declares an accuracy baseline of **0.852**; its [comparison utility](https://github.com/sgl-project/sglang/blob/c389dd086340878934bf96bc209534f1fbb8440c/python/sglang/test/ascend/e2e/test_npu_accuracy_utils.py) allows a fluctuation of 5 questions, giving a threshold of `0.852 - 5/198`, approximately **0.8267**, with up to 3 attempts. These are upstream validation criteria, not measured accuracy for this cookbook command.
 
-{/* TODO: Add A3 startup, accuracy, and performance evidence. */}
+{/* TODO: Add a measured A3 round (startup, accuracy, performance) for this preset. */}
 
 ### 5.4 Ascend A2 smoke validation
 

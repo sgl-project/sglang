@@ -89,7 +89,7 @@ See the [Ascend hardware reference](/docs/hardware-platforms/ascend-npus/referen
   <tr><td>Qwen3-30B-A3B</td><td>W8A8</td><td>Low latency / high throughput</td><td>A3 / 1</td><td>2</td><td>Measured</td></tr>
   <tr><td>Qwen3-32B</td><td>BF16</td><td>Low latency</td><td>A2 / 4</td><td>4</td><td>Measured</td></tr>
   <tr><td>Qwen3-32B</td><td>W8A8</td><td>High throughput</td><td>A2 / 4</td><td>4</td><td>Measured</td></tr>
-  <tr><td>Qwen3-235B-A22B</td><td>W8A8</td><td>High throughput</td><td>A2 / 8</td><td>8</td><td>Verified on v0.5.18</td></tr>
+  <tr><td>Qwen3-235B-A22B</td><td>W8A8</td><td>High throughput</td><td>A2 / 8</td><td>8</td><td>Verified (b44e248); v0.5.18 target not re-run</td></tr>
 </AscendTable>
 
 The 32B W8A8 recipe follows the command in the
@@ -111,8 +111,8 @@ recipe passed startup, temperature-0/1 inference, performance, and full GSM8K
 evaluation. The historical 235B W8A8 run at `b44e248` passed model loading, service health, first
 inference, and the 200-question GSM8K evaluation described below; its performance
 workload timed out, so no performance number is recorded for that historical run.
-The v0.5.18 recipe is verified independently; the 96.0% 200-question GSM8K
-result below is a historical `b44e248` measurement, not a v0.5.18 result.
+The v0.5.18 recipe is verified at its `b44e248` baseline; the 96.0% 200-question GSM8K
+result below is that historical `b44e248` measurement, not a v0.5.18 result.
 
 <Info>
 The [235B model tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b#model-weights)
@@ -135,8 +135,8 @@ model, or workload requires a new performance measurement.
 Complete [SGLang installation with NPU support](/docs/hardware-platforms/ascend-npus/getting-started/installation)
 and check `npu-smi info` before launching a recipe. The **235B-A22B NPU recipe
 targets [v0.5.18](https://github.com/sgl-project/sglang/releases/tag/v0.5.18)**,
-at commit `71de97b264b04dcd514cf904003028aefe9775c8`, and is verified on that
-version. The other recipes retain
+at commit `71de97b264b04dcd514cf904003028aefe9775c8`; its verification rests on the
+`b44e248` run, and the v0.5.18 target has not been re-run. The other recipes retain
 their recorded `main` revisions below. Use the dependency combination documented
 for your CANN version and record the exact SGLang commit and runtime versions.
 The historical runtime table is not a v0.5.18 compatibility matrix.
@@ -160,9 +160,9 @@ python -c "from importlib.metadata import version; v = version('sglang'); assert
 ```
 
 The launch flags, `sglang serve`, `sglang.benchmark.serving`, and
-`sglang.test.run_eval` were checked against this tag's source. The 235B recipe
-is verified on this version; the historical results below were measured at
-`b44e248` and are not v0.5.18 numbers.
+`sglang.test.run_eval` were checked against this tag's source. The 235B recipe's
+verification rests on the `b44e248` run; the historical results below were measured
+at `b44e248` and are not v0.5.18 numbers.
 
 The A3 measurements and A2 32B validation use the following environments:
 
@@ -459,7 +459,7 @@ per request.
   <tr><td>A3</td><td>Qwen3-30B-A3B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b#qwen3-30b-a3b-w8a8-1p-in3k5-out1k5-50ms">High throughput</a></td><td>3500</td><td>1500</td><td>160</td><td>640</td><td>50 ms</td></tr>
   <tr><td>A2</td><td>Qwen3-32B / BF16</td><td>Low latency</td><td>18000</td><td>4000</td><td>1</td><td>4</td><td>No reference target</td></tr>
   <tr><td>A2</td><td>Qwen3-32B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b#qwen3-32b-w8a8-2p-in3k5-out1k5-55ms-a2-series">High throughput</a></td><td>3584</td><td>1536</td><td>100</td><td>400</td><td>55 ms (source)</td></tr>
-  <tr><td>A2</td><td>Qwen3-235B-A22B / W8A8</td><td>v0.5.18 verified</td><td>3500</td><td>1500</td><td>8</td><td>32</td><td>No published performance number</td></tr>
+  <tr><td>A2</td><td>Qwen3-235B-A22B / W8A8</td><td>Verified (b44e248)</td><td>3500</td><td>1500</td><td>8</td><td>32</td><td>No published performance number</td></tr>
 </AscendTable>
 
 The A2 32B reference's card-count inconsistency prevents treating its published

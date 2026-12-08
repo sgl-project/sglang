@@ -283,7 +283,7 @@ Speculation: DSPARK holds block size + 1 (= 8) intermediate states per request �
 - Calculator ratios run well above 1 here (`r > 1` is legal): `bfloat16` state buys admission, `fp8` KV buys context.
 - Don't use EP with an a2a backend: a2a buffers reclaim the KV that DCP buys. Compose only to measure. a2a backend is set when `--moe-a2a-backend` is set.
 
-Outside the verified B300 1×8 `Unified` cells and the four Ascend NPU cells, no cell has a serving round in this exact shape — treat those as starting points to verify.
+Outside the verified B300 1×8 `Unified` cells and the four Ascend NPU cells, no cell has completed verification in this exact shape — treat those as starting points to verify.
 
 <a id="amd-env" />
 

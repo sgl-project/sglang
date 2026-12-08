@@ -435,7 +435,7 @@ export const config = {
       },
       "verified": true,
       "verificationStatus": "verified",
-      "warn": "Targets SGLang v0.5.18 on A2: 8 cards with 64 GB each on one node (TP=8), eight concurrent requests, no EAGLE3 or graph capture. Verified on v0.5.18. Historical startup and GSM8K 192/200 (96.0%) used b44e248; that version's performance attempt timed out without final metrics. BF16 needs separate two-node resource validation and is not offered by this single-node selector.",
+      "warn": "Targets SGLang v0.5.18 on A2: 8 cards with 64 GB each on one node (TP=8), eight concurrent requests, no EAGLE3 or graph capture. Verified at its b44e248 baseline; the v0.5.18 target has not been re-run. Historical startup and GSM8K 192/200 (96.0%) used b44e248; that version's performance attempt timed out without final metrics. BF16 needs separate two-node resource validation and is not offered by this single-node selector.",
       "env": [
         "GLOO_SOCKET_IFNAME={{GLOO_IFNAME}}",
         "HCCL_SOCKET_IFNAME={{HCCL_IFNAME}}",

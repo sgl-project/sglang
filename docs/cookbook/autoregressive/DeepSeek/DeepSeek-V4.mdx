@@ -81,10 +81,12 @@ docker run \
 Use a Linux host with the Ascend driver and a compatible CANN / TorchNPU environment.
 Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation)
 to start a container with the NPU devices, driver mounts, and checkpoint directory;
-run the generated **Python** command inside it (on A3, the Docker tab uses the same image).
+run the generated **Python** command inside it, using the image for the hardware you
+selected (A3: `cann9.2.0-a3-B060`; 950PR/DT: `cann9.2.0-950-B060`).
 
 ```bash Command
 docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
 ```
 
 Source the CANN and ATB environments before launching; apply host CPU/NUMA tuning if needed.
