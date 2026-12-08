@@ -17,7 +17,6 @@ export const config = {
   modelName: "Hy3 preview",
   supportedHardware: [...nvidia.map(({ hw }) => hw), "xeon", "a3"],
   hardware: [{ id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" }],
-  groupHardware: false,
   matchDims: [],
   modelNames: { default: model },
 
