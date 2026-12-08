@@ -258,14 +258,9 @@ def test_kda_target_verify_flashinfer_checkpoint_states(
 
 
 def test_kda_target_verify_flashinfer_fused_accept_request_rows():
-    """Fused-accept verify addresses scratch by request-table row.
-
-    The two requests hold mamba slots far past the scratch rows (as with
-    ``--max-mamba-cache-size`` above the running-request count), and an eager
-    padded entry carries request row 0 with slot 0. Each request seeds from step
-    ``nat - 1`` of its row; the padded entry must neither read nor write row 0,
-    which is poisoned with NaN here.
-    """
+    """Fused-accept verify addresses scratch by request-table row, even when
+    mamba slots exceed the scratch rows, and an eager padded entry (row 0,
+    slot 0) neither reads nor writes row 0."""
     torch.manual_seed(2024)
     T = 4
     d = _make_verify_inputs(3, T)  # two requests + one padded entry

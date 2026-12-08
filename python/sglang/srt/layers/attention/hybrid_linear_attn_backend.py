@@ -85,10 +85,9 @@ class MambaAttnBackendBase(AttentionBackend):
     # Per-request-row accept lengths for the KDA fused-accept spec path;
     # allocated only by KDAAttnBackend where `_can_fuse_accept_state` holds.
     # None everywhere else — update_mamba_state_after_mtp_verify keys the fused
-    # branch on it, and forward metadata carries request rows only with it.
+    # branch on it.
     accept_lens_pool: Optional[torch.Tensor] = None
-    # Per-bs static request-row buffers for fused-accept under cuda graph;
-    # allocated by init_cuda_graph_state only with accept_lens_pool.
+    # per-bs static request rows for captured graphs; only with accept_lens_pool
     request_rows_list: Optional[list[torch.Tensor]] = None
 
     # Most sequences the prefill graph tables hold (larger batches replay no
@@ -703,8 +702,7 @@ class MambaAttnBackendBase(AttentionBackend):
         req_pool_indices: torch.Tensor,
         num_padding: int = 0,
     ) -> Optional[torch.Tensor]:
-        # Like state_indices_list: captured kernels read the rows this replay
-        # resolved, with padded entries on row 0, which no request holds.
+        # padded entries go to row 0, which no request holds
         if not self.request_rows_list:
             return None
         buf = self.request_rows_list[bs - 1]
@@ -1972,11 +1970,10 @@ class HybridLinearAttnBackend(AttentionBackend):
         # accepted checkpoint step (recurrent_kda's num_accepted_tokens), so the
         # SSM state never round-trips through `temporal` and only the conv
         # windows still need the accept rollback. Recording this round's accept
-        # length, by request-table row as verify reads it, is what selects that
-        # seed next round; chain layout only (see above), so accept_lens ==
-        # last_correct_step_indices + 1. The pool exists only where
-        # KDAAttnBackend found the contract satisfied, which includes mamba
-        # radix tracking being off.
+        # length is what selects that seed next round; chain layout only (see
+        # above), so accept_lens == last_correct_step_indices + 1. The pool
+        # exists only where KDAAttnBackend found the contract satisfied, which
+        # includes mamba radix tracking being off.
         accept_lens_pool = self.linear_attn_backend.accept_lens_pool
         if accept_lens_pool is not None:
             assert mamba_track_indices is None, "fused-accept runs with radix off"

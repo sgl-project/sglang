@@ -66,8 +66,8 @@ class ForwardMetadata:
     # KDA host-only ReplaySSM: ring rows are live requests (req_pool_idx),
     # not mamba slots. None keeps the ring indexed by mamba_cache_indices.
     replayssm_ring_indices: Optional[torch.Tensor] = None
-    # KDA fused-accept: the forward's request-table rows (padded entries 0),
-    # which index its scratch and accept lengths. None unless fused-accept is on.
+    # KDA fused-accept: request-table rows (0 for padding) that index the
+    # scratch and accept lengths; None unless fused-accept is on.
     request_rows: Optional[torch.Tensor] = None
     # For topk > 1 eagle
     retrieve_next_token: Optional[torch.Tensor] = None

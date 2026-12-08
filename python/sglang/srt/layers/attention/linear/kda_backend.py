@@ -618,9 +618,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # seeds itself in-kernel from the accepted checkpoint slot
         # (num_accepted_tokens), so the per-round SSM commit scatter is skipped.
         # accept_lens_pool holds last round's accept length per request-table
-        # row, the same rows that index the scratch; extend stages fresh
-        # requests with 1 (read step 0). Its presence is the signal that
-        # switches the post-verify commit to conv-only.
+        # row, as the scratch is indexed; extend stages fresh requests with 1
+        # (read step 0). Its presence is the signal that switches the
+        # post-verify commit to conv-only.
         if self._can_fuse_accept_state(verify_backend):
             self.accept_lens_pool = torch.ones(
                 self.req_to_token_pool.size + 1,
@@ -671,8 +671,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         Every KDA layer of a forward verifies the same requests over the same
         draft window, so the build is hoisted onto the shared forward metadata:
         layer 0 builds, the rest reuse. Under cuda graph the capture then holds
-        a single build reading the static row and slot buffers, instead of one
-        per layer.
+        a single build reading the static buffers, instead of one per layer.
         """
         metadata = self.forward_metadata
         if metadata.fused_accept_state_indices is None:
@@ -694,9 +693,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
-        # Graph warmup and capture run the forward on one metadata object. Drop
-        # the previous run's fused-accept build, so the capture records its own
-        # build instead of replaying tensors frozen (and later freed) at warmup.
+        # warmup and capture share one metadata object; drop the previous run's
+        # build so the capture records its own rather than tensors freed after
+        # warmup
         super().init_forward_metadata_in_graph(forward_batch)
         metadata = self.forward_metadata
         if metadata is not None:
@@ -711,14 +710,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         ssm_states: torch.Tensor,
         intermediate_ssm: torch.Tensor,
     ):
-        """Seed fused-accept from the state an extend just wrote.
-
-        Copies each request's committed state into step 0 of its request row's
-        scratch and resets its accept length to 1, so the first verify reads
-        step 0. Runs once per KDA layer (the nat write is idempotent; the
-        scratch copy is per-layer). Padded rows land on row 0, which no request
-        holds and verify never reads.
-        """
+        """Copy each request's freshly written state into step 0 of its
+        request row's scratch and reset its accept length to 1, so the first
+        verify reads step 0. Padded entries land on row 0, which no request
+        holds."""
         rows = torch.where(cache_indices >= 0, request_rows.to(torch.int64), 0)
         slots = cache_indices.to(torch.int64)
         intermediate_ssm[rows, 0] = ssm_states[slots].to(intermediate_ssm.dtype)

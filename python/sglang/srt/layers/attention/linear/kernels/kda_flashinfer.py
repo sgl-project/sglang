@@ -69,16 +69,14 @@ def build_fused_accept_indices(
     """Request-row-indexed verify indices + accept lengths for fused-accept mode.
 
     Row n of the returned ``[N, T]`` index tensor addresses the scratch of
-    request-table row ``request_rows[n]``. The scratch and ``accept_lens_pool``
-    have one row per request-table row, while mamba slot ids are sized
-    separately (``--max-mamba-cache-size``) and can exceed them.
+    request-table row ``request_rows[n]``; mamba slot ids are sized separately
+    and can exceed the scratch rows.
 
-    A row is padding when its request row is 0 (eager padding) or its slot is
-    negative (graph padding). It yields ONLY negative indices
-    (``-scratch_steps + step`` with ``step < scratch_steps``), which
-    recurrent_kda treats as inactive -- the padding contract must survive any
-    refactor of this arithmetic. The kernel seeds each active row from step
-    ``nat - 1`` of its ``[T]`` index row, so ``nat`` is clamped to
+    A padded entry (request row 0 in eager mode, slot < 0 under cuda graph)
+    yields ONLY negative indices (``-scratch_steps + step`` with
+    ``step < scratch_steps``), which recurrent_kda treats as inactive -- the
+    padding contract must survive any refactor of this arithmetic. The kernel
+    seeds from step ``nat - 1``, so ``nat`` is clamped to
     ``[1, draft_token_num]``. All ops are device-side and capture-safe.
     """
     valid = (request_rows > 0) & (slots >= 0)
