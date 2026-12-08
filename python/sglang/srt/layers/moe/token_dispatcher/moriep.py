@@ -30,7 +30,6 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
     get_bool_env_var,
     get_int_env_var,
-    is_hip,
 )
 from sglang.srt.utils.aiter import use_aiter
 
@@ -52,7 +51,6 @@ MXFP4_BLOCK_SIZE = 32
 MORI_MIN_LOGICAL_RECV_ROWS = 32
 MORI_LOGICAL_RECV_ROW_ALIGN = 32
 
-_is_hip = is_hip()
 _use_aiter = use_aiter()
 
 if _use_aiter:
