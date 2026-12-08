@@ -222,3 +222,7 @@ def test_other_calls_add_the_shared_expert_beside_the_routed_call(serve, op, cou
     assert call["shared_in"] is None and call["slice_output"] is False
     assert len(moe.dense_calls) == 1
     assert torch.equal(output, torch.full((4, HIDDEN), 3.0))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
