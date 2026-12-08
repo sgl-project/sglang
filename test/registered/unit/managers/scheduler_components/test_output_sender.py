@@ -41,9 +41,10 @@ class TestOutputSink(CustomTestCase):
             abort = AbortReq(rid="request")
             channels.send_to_detokenizer.send_output(token_output)
             channels.send_to_tokenizer.send_output(
-                abort, _make_scheduler_req("ipc:///unused")
+                abort, _make_scheduler_req("ipc:///tokenizer-worker-2")
             )
             self.assertEqual(outputs, [token_output, abort])
+            self.assertEqual(abort.http_worker_ipc, "ipc:///tokenizer-worker-2")
 
 
 if __name__ == "__main__":
