@@ -256,6 +256,19 @@ class SendRecord:
         self.held: Optional[list] = None
 
 
+def check_deferred_allocation_state_types(state_types) -> None:
+    """Auxiliary states a decode worker can place once prefill has finished."""
+    allowed = {StateType.DSA}
+    if envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
+        # The DSpark draft tail ring is addressed by the request row, which a
+        # late reservation takes together with the KV rows; its floor slot is empty.
+        allowed |= {StateType.DRAFT_RING, StateType.REQUEST_ROW}
+    if any(state not in allowed for state in state_types):
+        raise ValueError(
+            "prefill_complete currently supports full-attention and DSA KV pools only"
+        )
+
+
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
@@ -464,10 +477,7 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
-                raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
-                )
+            check_deferred_allocation_state_types(args.state_types)
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()

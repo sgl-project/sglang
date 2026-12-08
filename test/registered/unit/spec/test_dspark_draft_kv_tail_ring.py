@@ -4,12 +4,14 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVTransferMetric
+from sglang.srt.disaggregation.base.conn import KVTransferMetric, StateType
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVSender,
+    check_deferred_allocation_state_types,
 )
 from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
+from sglang.srt.environ import envs
 from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_paged_rows_per_req,
     draft_kv_ring_pool_rows,
@@ -217,6 +219,16 @@ class TestDSparkDraftKVTailRing(CustomTestCase):
             "sliding_attention",
             _reason(draft={**MHA_DRAFT, "layer_types": ["full_attention"] * 5}),
         )
+
+    def test_deferred_allocation_accepts_the_ring_only_with_the_switch(self):
+        states = [StateType.DSA, StateType.DRAFT_RING, StateType.REQUEST_ROW]
+        with envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.override(False):
+            with self.assertRaises(ValueError):
+                check_deferred_allocation_state_types(states)
+        with envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.override(True):
+            check_deferred_allocation_state_types(states)
+            with self.assertRaises(ValueError):
+                check_deferred_allocation_state_types(states + [StateType.SWA])
 
 
 if __name__ == "__main__":
