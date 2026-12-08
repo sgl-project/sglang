@@ -43,6 +43,12 @@ BASE_ARGS = [
     "4",
     "--mem-fraction-static",
     "0.6",
+    # The unified pool admits only flashmla_kv, so the static run must use it
+    # too: the parity checks assume both runs read the same attention kernel.
+    "--dsa-prefill-backend",
+    "flashmla_kv",
+    "--dsa-decode-backend",
+    "flashmla_kv",
 ]
 # New tokens the second request of each case appends to the cached prefix.
 CONTINUATION = [200 + i for i in range(64)]
@@ -181,7 +187,7 @@ class TestKimiK31UnifiedMemoryParity(CustomTestCase):
     def test_unified_matches_static(self):
         for name, extra in (
             ("cuda graph", []),
-            ("eager", ["--disable-cuda-graph"]),
+            ("eager", ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]),
         ):
             with self.subTest(mode=name):
                 static = self._run(extra)
