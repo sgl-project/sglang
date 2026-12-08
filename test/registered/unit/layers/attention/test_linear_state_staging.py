@@ -19,8 +19,7 @@ register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 def _kernel():
     kernel = FlashInferGDNKernel.__new__(FlashInferGDNKernel)
-    kernel.use_state_pool = False
-    kernel._prefill_needs_fp32_state = False
+    kernel._prefill_needs_fp32_state = True
     kernel._aligned_input_buffers = {}
     kernel._aligned_parameter_cache = {}
     kernel._alignment_fallback_warned = False

@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=1, suite="extra-a-test-npu")
 
@@ -19,7 +20,7 @@ from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 
 
-class TestNPUW8A8BlockFP8Linear(unittest.TestCase):
+class TestNPUW8A8BlockFP8Linear(CustomTestCase):
     def test_fp8_config_preserves_ue8m0_scale_format(self):
         quant_config = Fp8Config.from_config(
             {

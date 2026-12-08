@@ -28,7 +28,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 def _band_stub(*, page_size, pool_page_size, device="cpu"):
@@ -210,7 +210,6 @@ class TestRestoreRecordedWhereMovesReadIt(CustomTestCase):
             tree_cache=_restoring_cache(streams),
             forward_stream=streams.forward,
             schedule_stream=streams.schedule,
-            enable_overlap=True,
         )
         device = SimpleNamespace(
             current_stream=lambda: streams.current, stream=streams.on
