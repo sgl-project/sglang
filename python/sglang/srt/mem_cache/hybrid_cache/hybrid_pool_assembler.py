@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+import torch
+
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
@@ -213,6 +215,7 @@ def build_kv_host_pool(
         get_memory().hicache_mem_layout,
         allocator_type=_get_allocator_type(),
         pool_label=pool_label,
+        io_backend=get_memory().hicache_io_backend,
         **kwargs,
     )
     if isinstance(kv_pool, PageInterleaveKVPoolMixin):
@@ -435,6 +438,7 @@ def _draft_swa_entry(
         page_size=page_size,
         layout=get_memory().hicache_mem_layout,
         allocator_type=_get_allocator_type(),
+        io_backend=get_memory().hicache_io_backend,
         **host_kwargs,
         pool_label="draft_swa",
     )
@@ -597,13 +601,34 @@ def _check_dsv4_indexer_page_size(key: DSV4PagedBufferInfo, page_size: int) -> N
         )
 
 
+def _dsv4_full_page_index_row(
+    buffer: torch.Tensor,
+    *,
+    full_pages: int,
+    index_pages_per_full_page: int,
+    slots_per_full_page: int,
+) -> torch.Tensor:
+    """One full-page row per buffer, preserving an NPU PA_ND view.
+
+    GPU index buffers are 2-D rows; NPU buffers are 4-D PA_ND pages whose
+    native K slots must be folded into one full logical page.
+    """
+    page = buffer[: full_pages * index_pages_per_full_page]
+    if page.ndim == 4:
+        return page.reshape(full_pages, slots_per_full_page, *page.shape[2:])
+    return page.view(torch.uint8).reshape(full_pages, -1)
+
+
+def _dsv4_full_page_bytes(buffers: list[torch.Tensor]) -> int:
+    """Bytes in one full logical page, for either 2-D or 4-D device rows."""
+    return buffers[0][0].numel() * buffers[0].element_size()
+
+
 def _dsv4_low_ratio_regions(
     kvcache: Any, infos: dict[PoolName, DevicePoolInfo], page_size: int
 ) -> list[tuple[PoolName, Any, list, dict[int, int]]]:
     """(name, device_pool, buffers, layer_mapping) per shared source KV and
     indexer buffer group, in FULL-page units."""
-    import torch
-
     regions = []
     for ratio, names in (
         (
@@ -649,9 +674,12 @@ def _dsv4_low_ratio_regions(
             for buffer in index.buffer_info.buffers:
                 full_pages = buffer.shape[0] // index_pages_per_full_page
                 rows.append(
-                    buffer[: full_pages * index_pages_per_full_page]
-                    .view(torch.uint8)
-                    .reshape(full_pages, -1)
+                    _dsv4_full_page_index_row(
+                        buffer,
+                        full_pages=full_pages,
+                        index_pages_per_full_page=index_pages_per_full_page,
+                        slots_per_full_page=slots_per_page,
+                    )
                 )
             regions.append((name, kvcache.index_pools[ratio], rows, layer_mapping))
     return regions
@@ -675,7 +703,7 @@ def _dsv4_low_ratio_entries(
                 host_pool=DeepSeekV4PagedHostPool(
                     pool_name=str(name),
                     device_buffers=buffers,
-                    item_bytes=buffers[0].shape[1] * buffers[0].element_size(),
+                    item_bytes=_dsv4_full_page_bytes(buffers),
                     num_host_pages=num_host_pages,
                     slot_page_size=page_size,
                     layout=get_memory().hicache_mem_layout,
@@ -785,6 +813,26 @@ def _build_dsv4_rope_entry(
     )
 
 
+def _sidecar_draft_swa_layer_bytes(
+    params: CacheInitParams, *, swa_num_host_pages: int
+) -> list[int]:
+    """Host bytes of each sidecar DSpark SWA layer, matching build_swa_draft_pools."""
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    layer_bytes = []
+    for pool in params.sidecar_draft_device_pools:
+        if not isinstance(pool, DeepSeekV4TokenToKVPool):
+            continue
+        draft_swa = _dsv4_pool_infos(pool).get(PoolName.SWA)
+        if draft_swa is None or not draft_swa.layer_ids:
+            continue
+        layer_bytes.extend(
+            [swa_num_host_pages * draft_swa.buffer_info.page_bytes]
+            * len(draft_swa.buffer_info.buffers)
+        )
+    return layer_bytes
+
+
 def build_deepseek_v4_hicache_stack(
     *,
     params: CacheInitParams,
@@ -820,8 +868,13 @@ def build_deepseek_v4_hicache_stack(
             DeepSeekV4TokenToKVPool,
         )
 
+        # Sidecar drafts get their own DRAFT_SWA host pool; only packed drafts
+        # share the target's SWA rows.
+        sidecar_draft_ids = {id(pool) for pool in params.sidecar_draft_device_pools}
         # NextN has one layer per pool, while DSpark keeps all stages in one pool.
         for pool in params.mtp_draft_device_pools:
+            if id(pool) in sidecar_draft_ids:
+                continue
             if isinstance(pool, DeepSeekV4TokenToKVPool) and not pool.swa_layer_ids():
                 # A draft with no SWA layer has no SWA buffer to pack.
                 continue
@@ -863,6 +916,13 @@ def build_deepseek_v4_hicache_stack(
         swa_num_host_pages=swa_num_host_pages,
         c128_num_host_pages=c128_num_host_pages,
         num_draft_swa_layers=len(mtp_swa_device_buffers),
+        sidecar_draft_swa_layer_bytes=(
+            _sidecar_draft_swa_layer_bytes(
+                params, swa_num_host_pages=swa_num_host_pages
+            )
+            if swa_info is not None
+            else ()
+        ),
     )
 
     logical_host_pool = LogicalHostPool(
@@ -1456,6 +1516,7 @@ def build_unified_host_stack(
             pool_label=name,
             dcp_size=parallel.attn_dcp_size if parallel.dcp_enabled else 1,
             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
+            io_backend=memory.hicache_io_backend,
         )
         return layout.build(
             options,
@@ -1621,6 +1682,7 @@ def _build_sidecar_host_pool(
         # mirror spends one page per rank, a replicated one spends dcp_size.
         storage_pages_per_key=(1 if dsa_shards_index_k() else root_host_pool.dcp_size),
         allocator_type=_get_allocator_type(),
+        io_backend=root_host_pool.io_backend,
     )
     host.start_layer, host.end_layer = root.start_layer, root.end_layer
     return host
@@ -1731,6 +1793,7 @@ def _build_mha_mla_host_pool(
         allocator_type=allocator_type,
         pool_label=pool_label,
         host_token_capacity=host_token_capacity,
+        io_backend=get_memory().hicache_io_backend,
     )
     if is_mha:
         host_cls, host_kwargs = _mha_host_inputs(pool, buffer_info)
@@ -2786,6 +2849,7 @@ def build_minimax_sparse_hicache_stack(
                 anchor_host=kv_host_pool,
                 layout=memory.hicache_mem_layout,
                 allocator_type=_get_allocator_type(),
+                io_backend=memory.hicache_io_backend,
             )
         entries.append(
             build_pool_entry(
