@@ -406,8 +406,7 @@ class MoeLoraFp8MarlinQuantInfo(MoeLoraMarlinQuantInfo):
 
     @classmethod
     def from_layer(cls, base_layer: FusedMoE) -> MoeLoraFp8MarlinQuantInfo:
-        # prepare_moe_fp8_layer_for_lora_marlin: one group size for both stages,
-        # widths kept.
+        # prepare_moe_fp8_layer_for_marlin: one group size for both stages, widths kept.
         fields = cls._prepared_fields(base_layer)
         group_size = fields["hidden_size"] // fields["w13_scales"].shape[1]
         return cls(group_size=group_size, **fields)

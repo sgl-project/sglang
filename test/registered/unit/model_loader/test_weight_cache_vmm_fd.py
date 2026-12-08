@@ -527,6 +527,12 @@ class TestVmmExportAndImport(CustomTestCase):
             mock.patch.object(
                 transformers_backend, "_TRANSFORMERS_MOE_LAYERS", registry
             ),
+            mock.patch.object(
+                _TinyModel,
+                "release_moe_layer_registry",
+                transformers_backend.MoEMixin.release_moe_layer_registry,
+                create=True,
+            ),
             _host_vmm(),
         ):
             daemon._export_state()
