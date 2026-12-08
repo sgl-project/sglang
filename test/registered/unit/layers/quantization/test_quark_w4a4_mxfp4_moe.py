@@ -94,6 +94,7 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
     import sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe as mod
 
     monkeypatch.setattr(mod, "_use_triton_w4a16", False)
+    monkeypatch.setattr(mod, "_use_aiter_moe_layout", True)
     monkeypatch.setattr(mod, "_is_shuffle_moe_mxfp4", True)
     monkeypatch.setattr(mod, "_is_gfx1250", False)
     _deterministic_mode(monkeypatch, mod, deterministic)
