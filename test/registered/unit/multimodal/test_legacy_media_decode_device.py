@@ -179,6 +179,8 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
         cuda = self.cuda
 
         class FakeVideoDecoder:
+            metadata = SimpleNamespace(height=2, width=2)
+
             def __init__(self, source, device="cpu", **kwargs):
                 self._device = device
                 cuda.record(device)
