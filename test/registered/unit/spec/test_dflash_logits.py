@@ -12,12 +12,12 @@ from sglang.srt.models.dflash import (
     CandidateSelector,
     DFlash2DraftModel,
     _grouped_conv,
-    candidate_topk,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.sampling.verify_rows import VerifyRows
+from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.srt.speculative.dflash_utils import (
     block_accept_tokens,
     parse_dflash_draft_config,
@@ -276,7 +276,7 @@ def test_selector_projects_a_quantized_target_lm_head_through_its_quant_method(
         merge_candidates_fused=False,
     )
     monkeypatch.setattr(
-        "sglang.srt.models.dflash.get_parallel",
+        "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
         lambda: SimpleNamespace(tp_size=draft_tp_size),
     )
 
@@ -331,7 +331,8 @@ def test_selector_gathers_global_candidates_across_vocab_shards(monkeypatch):
 
     lm_head.tp_group = SimpleNamespace(all_gather=fake_all_gather)
     monkeypatch.setattr(
-        "sglang.srt.models.dflash.get_parallel", lambda: SimpleNamespace(tp_size=2)
+        "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
+        lambda: SimpleNamespace(tp_size=2),
     )
 
     candidate_ids, unary_logits = DFlash2DraftModel.compute_candidates(model, hidden)
@@ -480,7 +481,8 @@ def test_a_head_sharded_over_another_group_is_rejected(monkeypatch):
         weight=torch.empty(6, 4, dtype=torch.bfloat16), quant_method=None, tp_size=4
     )
     monkeypatch.setattr(
-        "sglang.srt.models.dflash.get_parallel", lambda: SimpleNamespace(tp_size=2)
+        "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
+        lambda: SimpleNamespace(tp_size=2),
     )
     with pytest.raises(RuntimeError, match="--enable-dp-lm-head"):
         candidate_topk(torch.randn(2, 4, dtype=torch.bfloat16), lm_head, 4)
@@ -533,11 +535,11 @@ def test_candidate_topk_on_a_tied_embedding_head_under_tp(monkeypatch):
     lm_head = torch.nn.Embedding(16, 8).to(torch.bfloat16)
 
     monkeypatch.setattr(
-        "sglang.srt.models.dflash.get_parallel",
+        "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
         lambda: SimpleNamespace(tp_size=2),
     )
     monkeypatch.setattr(
-        "sglang.srt.models.dflash.radix_topk",
+        "sglang.srt.speculative.dflash_candidate_topk.radix_topk",
         lambda logits, k: torch.topk(logits, k, dim=-1),
     )
 
