@@ -1,17 +1,24 @@
 import sys
+import tempfile
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
+from transformers import LlamaConfig
 
+from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.models.dflash import (
     CandidateSelector,
     DFlash2DraftModel,
     _grouped_conv,
     candidate_topk,
 )
+from sglang.srt.runtime_context import SpawnRanks, create_context, use_context
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=42, suite="base-a-test-cpu")
 
@@ -705,6 +712,139 @@ def test_grouped_conv_supports_runtime_block_sizes():
                     value += coefficient * hidden_3d[batch, position - tap]
                 expected[batch * block_size + position] = value.flatten()
         torch.testing.assert_close(actual, expected)
+
+
+class TestDFlashHotVocabulary(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config = LlamaConfig(
+            hidden_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            intermediate_size=16,
+            vocab_size=11,
+            architectures=["DFlash2DraftModel"],
+            max_position_embeddings=64,
+            dflash_config=dict(
+                selector_rank=2,
+                selector_top_k=3,
+                target_layer_ids=[0],
+                num_target_layers=1,
+                output_multiplier=1.5,
+                final_logit_softcapping=0.8,
+            ),
+        )
+        self.config.save_pretrained(directory.name)
+        context = create_context(
+            ServerArgs(
+                model_path=directory.name,
+                device="cpu",
+                dtype="float32",
+                skip_tokenizer_init=True,
+                disable_cuda_graph=True,
+            ),
+            role="test",
+            ranks=SpawnRanks(world_rank=0, gpu_id=None),
+        )
+        scope = use_context(context)
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+
+    def _model(self, dtype):
+        # These tests never apply RoPE; on a GPU-less host without the CPU engine,
+        # constructing it would otherwise import vllm's rotary kernel.
+        with mock.patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True):
+            model = DFlash2DraftModel(self.config)
+        head = ParallelLMHead(
+            11, 8, padding_size=8, params_dtype=dtype, enable_tp=False
+        )
+        with torch.no_grad():
+            head.weight.copy_(
+                torch.arange(head.weight.numel()).reshape_as(head.weight) / 200
+            )
+            head.weight[11:].fill_(1000)
+            model.candidate_selector.predecessor_codebook.copy_(
+                torch.arange(22).reshape(11, 2) / 100
+            )
+            model.candidate_selector.successor_codebook.copy_(
+                torch.arange(22).reshape(11, 2) / 80
+            )
+            model.candidate_selector.hidden_projection.weight.fill_(0.1)
+        model.lm_head = head
+        return model
+
+    def test_hotmap_order_keeps_global_ids_and_selector_paths(self):
+        """Map positions must not leak into global candidate/codebook indices.
+
+        Dominant padded head rows must stay outside the vocabulary, and a
+        permutation of the same map must preserve candidates and mixed
+        greedy/sampling selector paths, including an anchor outside a hot subset.
+        """
+        maps = [
+            ([10, 2, 7, 0, 9], [7, 9, 0, 10, 2], [10, 9, 7]),
+            (list(range(11)), list(reversed(range(11))), [10, 9, 8]),
+        ]
+        for dtype in [torch.float32, torch.float16, torch.bfloat16]:
+            for first, second, expected in maps:
+                with self.subTest(dtype=dtype, map_size=len(first)):
+                    model = self._model(dtype)
+                    target_weight = model.lm_head.weight.detach().clone()
+                    hidden = torch.ones(2, 3, 8)
+                    full_ids, _ = model.compute_candidates(hidden.reshape(6, 8))
+                    self.assertEqual(full_ids.tolist(), [[10, 9, 8]] * 6)
+                    outputs = []
+                    for mapping in [first, second]:
+                        model.set_hot_vocab(torch.tensor(mapping))
+                        ids, values = model.compute_candidates(hidden.reshape(6, 8))
+                        self.assertEqual(ids.tolist(), [expected] * 6)
+                        ids, values = ids.reshape(2, 3, 3), values.reshape(2, 3, 3)
+                        scores = model.candidate_selector.build_lattice(
+                            candidate_ids=ids,
+                            unary_logits=values,
+                            hidden_states=hidden,
+                            anchor_token_ids=torch.tensor([3, 3]),
+                        )
+                        tokens, rows = model.candidate_selector.sample_path(
+                            candidate_ids=ids,
+                            scores=scores,
+                            uniforms=torch.tensor([[0.2, 0.8, 0.5], [0.7, 0.3, 0.9]]),
+                            temperatures=torch.tensor([1.0, 0.7]),
+                            greedy_mask=torch.tensor([True, False]),
+                        )
+                        torch.testing.assert_close(rows.sum(-1), torch.ones(2, 3))
+                        outputs.append((ids, values, tokens, rows))
+                        self.assertTrue(
+                            torch.equal(
+                                model.lm_head.weight.view(torch.uint8),
+                                target_weight.view(torch.uint8),
+                            )
+                        )
+                    for left, right in zip(outputs[0], outputs[1]):
+                        torch.testing.assert_close(left, right)
+
+    def test_invalid_map_does_not_replace_an_existing_valid_binding(self):
+        """Failed startup binding must not partially replace an admitted map."""
+        model = self._model(torch.float32)
+        invalid = [
+            torch.tensor([0, 1]),
+            torch.tensor([0, 1, 1]),
+            torch.tensor([0, 1, 11]),
+            torch.tensor([-1, 0, 1]),
+            torch.tensor([0.0, 1.0, 2.0]),
+            torch.tensor([[0, 1, 2]]),
+        ]
+        for mapping in invalid:
+            model.set_hot_vocab(torch.tensor([10, 2, 7, 0, 9]))
+            original_ids = model.hot_token_ids
+            original_weight = model.hot_head_weight
+            with self.subTest(mapping=mapping.tolist()):
+                with self.assertRaises(ValueError):
+                    model.set_hot_vocab(mapping)
+                self.assertIs(model.hot_token_ids, original_ids)
+                self.assertIs(model.hot_head_weight, original_weight)
 
 
 if __name__ == "__main__":
