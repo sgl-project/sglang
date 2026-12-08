@@ -2137,6 +2137,138 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
         self.assertTrue(torch.allclose(live.attn.w_kc_qrep, torch.full((4, 4), 8.0, dtype=torch.bfloat16)))
         self.assertTrue(torch.allclose(live.attn.w_vc_qrep, torch.full((4, 4), 9.0, dtype=torch.bfloat16)))
 
+    def test_changed_ops_only_allows_scalar_update_alongside_unchanged_structural_op(
+        self,
+    ):
+        """Regression test for Nemotron-3.5 Mamba+Attention scalar recapture:
+        unchanged structural ops in load_diff.ops must not block a pure Python
+        scalar update (e.g. k_scale_float), while a CHANGED structural op must
+        still be strictly refused."""
+        from sglang.srt.weight_cache.hotswap import _ops_contain_tensor_or_module_ref
+
+        class _HybridScalarModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.k_scale_float = 0.0
+                self.sub = nn.Linear(4, 4, bias=False)
+                self.shared_a = None
+                self.shared_b = None
+
+        spec = _make_toy_spec()
+
+        def _export_hybrid(ver: str, k_val: float, change_ref: bool):
+            m = _HybridScalarModel()
+            base = load_diff.record_construction(m)
+            with torch.no_grad():
+                m.sub.weight.fill_(1.0)
+            m.k_scale_float = k_val
+            shared = [1, 2]
+            m.shared_a = shared
+            m.shared_b = [9, 9] if change_ref else shared
+            with mock.patch(
+                "sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None
+            ):
+                storages, ld = load_diff.export(model=m, constructed=base, spec=spec)
+            dec = decode_manifest(ld)
+            metas = {
+                str(sid): StorageMeta(
+                    nbytes=e.nbytes,
+                    device="cpu",
+                    sharing="shared_ro",
+                    digest=f"blake3:{e.digest.hex()}",
+                )
+                for sid, e in enumerate(dec.storages)
+                if e.nbytes > 0
+            }
+            return (
+                SnapshotManifest(
+                    version=ver,
+                    spec_digest=spec.digest(),
+                    policy_digest="pol",
+                    source={"kind": VMM_FD_BACKEND},
+                    storages=metas,
+                    load_diff=ld,
+                    attestation=b"",
+                ),
+                storages,
+            )
+
+        man_v0, st_v0 = _export_hybrid("v0", 1.0, change_ref=False)
+        man_v1_scalar, _ = _export_hybrid("v1", 1.5, change_ref=False)
+        man_v2_struct, _ = _export_hybrid("v2", 1.5, change_ref=True)
+
+        # Confirm man_v0/man_v1 genuinely carry a structural ["ref", ...] op!
+        self.assertTrue(
+            _ops_contain_tensor_or_module_ref(decode_manifest(man_v0.load_diff).ops)
+        )
+        self.assertTrue(
+            _ops_contain_tensor_or_module_ref(
+                decode_manifest(man_v1_scalar.load_diff).ops
+            )
+        )
+
+        # Pure scalar change alongside unchanged structural op -> ALLOWED + triggers recapture!
+        diff = diff_manifest_hotswap(man_v0, man_v1_scalar)
+        self.assertTrue(diff.ops_changed)
+        self.assertTrue(diff.need_graph_recapture)
+
+        skel = _HybridScalarModel()
+        baseline = capture_baseline_plain_values(skel, man_v0)
+        live = load_diff.install(
+            skeleton=skel, manifest=man_v0, storages=st_v0, include_expert_map=False
+        )
+        self.assertIs(live.shared_b, live.shared_a)
+        self.assertAlmostEqual(live.k_scale_float, 1.0)
+
+        apply_manifest_plain_ops(
+            live,
+            man_v1_scalar,
+            device=CPU,
+            old_manifest=man_v0,
+            baseline_values=baseline,
+        )
+        self.assertAlmostEqual(live.k_scale_float, 1.5)
+        self.assertIs(live.shared_b, live.shared_a)
+
+        # Actually CHANGED structural op -> STILL STRICTLY REFUSED!
+        with self.assertRaises(HotswapIncompatibleError):
+            diff_manifest_hotswap(man_v1_scalar, man_v2_struct)
+        with self.assertRaises(HotswapIncompatibleError):
+            apply_manifest_plain_ops(
+                live,
+                man_v2_struct,
+                device=CPU,
+                old_manifest=man_v1_scalar,
+                baseline_values=baseline,
+            )
+
+    def test_pp_gt_1_topology_allowed_while_local_dp_broadcast_still_rejected(self):
+        """Verifies _vmm_topology_rejection admits pp_size > 1 (per-stage TP vote)
+        while continuing to reject DP-attention local control broadcast."""
+        mgr = SchedulerWeightUpdaterManager.__new__(SchedulerWeightUpdaterManager)
+        mgr.scheduler = SimpleNamespace(
+            tree_cache=SimpleNamespace(linker=None, cache_controller=None)
+        )
+        with (
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
+                return_value=SimpleNamespace(pp_size=2),
+            ),
+            mock.patch(
+                "sglang.srt.distributed.communication_op.is_control_broadcast_local",
+                return_value=False,
+            ),
+        ):
+            self.assertIsNone(mgr._vmm_topology_rejection())
+
+        with mock.patch(
+            "sglang.srt.distributed.communication_op.is_control_broadcast_local",
+            return_value=True,
+        ):
+            err = mgr._vmm_topology_rejection()
+            self.assertIsNotNone(err)
+            self.assertIn("DP-attention local control broadcast", err)
+
 
 if __name__ == "__main__":
     unittest.main()
