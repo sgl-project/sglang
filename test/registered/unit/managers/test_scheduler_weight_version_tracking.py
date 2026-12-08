@@ -37,6 +37,9 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -254,7 +257,9 @@ def _runner(result=(True, "ok")):
     runner.weight_updater.receive_weights_from_distributed.return_value = [
         ("weight", torch.tensor([1.0]))
     ]
-    runner.weight_updater.load_rejection.return_value = None
+    runner.weight_updater.load_rejection = Mock(
+        wraps=lambda op: WeightUpdater.load_rejection(runner.weight_updater, op)
+    )
     runner.weight_updater.end_weight_update.return_value = None
     return runner
 
@@ -308,6 +313,12 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         )
         cache_patcher.start()
         self.addCleanup(cache_patcher.stop)
+        mode_patcher = patch(
+            "sglang.srt.weight_cache.utils.get_model",
+            return_value=SimpleNamespace(weight_cache_mode="off"),
+        )
+        mode_patcher.start()
+        self.addCleanup(mode_patcher.stop)
         self.recorded = []
 
     def _build_manager(self, target, draft):
@@ -438,20 +449,58 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
+    def test_active_weight_cache_rejects_before_any_runner_mutates(self):
+        operations = (
+            "begin_weight_update",
+            "update_weights_from_disk",
+            "update_weights_from_ipc",
+            "update_weights_from_distributed",
+            "update_weights_from_tensor",
+        )
+        for mode in ("client", "daemon"):
+            for operation in operations:
+                with (
+                    self.subTest(mode=mode, operation=operation),
+                    patch(
+                        "sglang.srt.weight_cache.utils.get_model",
+                        return_value=SimpleNamespace(weight_cache_mode=mode),
+                    ),
+                ):
+                    target, draft = _runner(), _runner()
+                    manager = self._manager(
+                        target, draft, session=operation != "begin_weight_update"
+                    )
+                    session = manager._session
+                    output = getattr(manager, operation)(_request())
+                    self.assertFalse(output.success)
+                    self.assertIn("weight cache is active", output.message)
+                    self.assertIs(manager._session, session)
+                    self.assertEqual(self.recorded, [])
+                    target.weight_updater.load_rejection.assert_called_once_with(
+                        operation
+                    )
+                    for runner in (target, draft):
+                        for mutation in operations + (
+                            "receive_weights_from_distributed",
+                            "load_weights_from_distributed",
+                        ):
+                            getattr(runner.weight_updater, mutation).assert_not_called()
+
     def test_rejects_all_runners_before_restoring_any_derived_weights(self):
+        """A rejection (the weight cache, a derived-weight cache) is an answer,
+        not an exception, and no runner restores its weights."""
         target, draft = _runner(), _runner()
-        draft.weight_updater.get_model.return_value._derived_weight_cache_error = (
+        draft.weight_updater.load_rejection.return_value = (
             "CP decode attention TP requires restart"
         )
         manager = self._manager(target, draft, session=False)
-        with patch(
-            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
-            return_value=False,
-        ):
-            result = manager.begin_weight_update(BeginWeightUpdateReqInput())
+        result = manager.begin_weight_update(BeginWeightUpdateReqInput())
         self.assertFalse(result.success)
         self.assertIn("CP decode attention TP", result.message)
         self.assertIsNone(manager._session)
+        target.weight_updater.load_rejection.assert_called_once_with(
+            "begin_weight_update"
+        )
         target.weight_updater.begin_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_not_called()
 

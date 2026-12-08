@@ -38,7 +38,7 @@ class TestDerivedWeightCache(CustomTestCase):
             get_model_runner=lambda: None,
         )
         with patch(
-            "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
+            "sglang.srt.weight_cache.utils.get_model",
             return_value=SimpleNamespace(weight_cache_mode="off"),
         ):
             weights = [("0.weight", torch.zeros_like(original))]
