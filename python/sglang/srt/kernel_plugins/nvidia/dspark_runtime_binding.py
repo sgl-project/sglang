@@ -188,9 +188,7 @@ def bind_dspark_runtime(
         return None
 
     runtime_cls = pkgutil.resolve_name(path)
-    runtime = runtime_cls(
-        DSparkBinding(worker, frozenset(runtime_cls.bindings)), built
-    )
+    runtime = runtime_cls(DSparkBinding(worker, frozenset(runtime_cls.bindings)), built)
     megakernel_agree(
         (runtime.target_graph_runner is None, runtime.draft_graph_runner is None),
         what="DSPARK graph runners",

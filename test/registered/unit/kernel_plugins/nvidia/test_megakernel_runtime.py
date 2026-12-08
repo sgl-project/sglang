@@ -603,7 +603,9 @@ class TestDSparkBinding(CustomTestCase):
         worker.__dict__.update(attrs)
         gathered = lambda value, group=None: [value] * ranks  # noqa: E731
         with (
-            patch.object(dspark_runtime_binding, "built_megakernel", return_value=built),
+            patch.object(
+                dspark_runtime_binding, "built_megakernel", return_value=built
+            ),
             patch.object(binding, "_gather_tp", side_effect=gathered),
             patch.object(_fakes, "FakeDSparkRuntime", runtime),
         ):
@@ -656,7 +658,9 @@ class TestDSparkBinding(CustomTestCase):
             return [value, "other"] if value == (True, True) else [value, value]
 
         with (
-            patch.object(dspark_runtime_binding, "built_megakernel", return_value=names),
+            patch.object(
+                dspark_runtime_binding, "built_megakernel", return_value=names
+            ),
             patch.object(binding, "_gather_tp", side_effect=runners_differ_on_rank_1),
             self.assertRaisesRegex(RuntimeError, "graph runners differ"),
         ):

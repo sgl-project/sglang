@@ -431,9 +431,7 @@ class TestSubclassSeams(CustomTestCase):
         )
         r._init_capture_attn_metadata(backend, "fb")
         r._run_capture_tail_hooks("out", "fb", 6)
-        self.assertEqual(
-            calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)]
-        )
+        self.assertEqual(calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)])
 
 
 class TestInstalledRunnerClass(CustomTestCase):
