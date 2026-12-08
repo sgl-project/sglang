@@ -190,8 +190,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
-          # The PR's base, not main's tip: main may have changed the Dockerfile since.
-          BASE: ${{ github.event.pull_request.base.sha }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
           ROCM_VERSION: ${{ inputs.rocm_version || 'rocm10' }}
           CUSTOM_IMAGE: ${{ inputs.amd_ci_image }}
           FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
@@ -199,8 +198,16 @@ jobs:
         run: |
           api() { for i in 1 2 3; do gh api "$@" && return; sleep 10; done; return 1; }
           blob() { api "repos/${GITHUB_REPOSITORY}/contents/$1?ref=$2" --jq .sha; }
-          # A dispatch for a PR head has no event base: use its merge base with main.
-          base=${BASE:-$(api "repos/${GITHUB_REPOSITORY}/compare/main...${REF}" --jq .merge_base_commit.sha)}
+          # Compare with what REF builds on, so Dockerfile changes main made after the
+          # PR branched don't count as the PR's. On pull_request REF is the merge
+          # commit, whose first parent is the base tip it merged onto (the event's
+          # base.sha can be older); a dispatch tests the PR head, so use its merge
+          # base with main.
+          if [[ "$IS_PR" == "true" ]]; then
+            base=$(api "repos/${GITHUB_REPOSITORY}/commits/${REF}" --jq '.parents[0].sha')
+          else
+            base=$(api "repos/${GITHUB_REPOSITORY}/compare/main...${REF}" --jq .merge_base_commit.sha)
+          fi
           pr_blob=$(blob docker/rocm.Dockerfile "$REF")
           base_blob=$(blob docker/rocm.Dockerfile "$base")
           if [[ "$pr_blob" == "$base_blob" || -n "$CUSTOM_IMAGE" ]]; then
