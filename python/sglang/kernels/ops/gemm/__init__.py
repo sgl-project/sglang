@@ -868,6 +868,23 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.vidu_s3_int8_linear",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.vidu_s3_int8:int8_linear",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="gemm.vidu_s3_w4a8_linear",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.vidu_s3_w4a8:w4a8_linear",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.hc_mix_sm100",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.hc_mix_sm100:hc_mix_sm100",
