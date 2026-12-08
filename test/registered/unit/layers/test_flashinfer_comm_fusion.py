@@ -838,6 +838,42 @@ def _gloo_tp12_dp3_worker(rank: int, init_file: str) -> None:
                 2048, 2560, torch.bfloat16, prefill_token_budget=16384
             )
             assert unavail() and cr.call_count == 0, (rank, cr.call_count, unavail())
+
+        # 5) Real in_the_same_node_as: if the second host is out of /dev/shm inodes,
+        #    its probe source broadcasts None so peers never hang and all ranks fall back.
+        if sg_idx == 0:
+            from sglang.srt.distributed import parallel_state
+
+            events = []
+
+            class _FakeShm:
+                def __init__(self, *, name, create=False, size=0):
+                    if create:
+                        if rank == 1:
+                            events.append("create_fail")
+                            raise OSError("No space left on device")
+                        events.append("create")
+                        self.name = name
+                        self.buf = bytearray(size)
+                    else:
+                        events.append("open")
+                        raise FileNotFoundError(name)
+
+                def close(self):
+                    pass
+
+                def unlink(self):
+                    pass
+
+            with (
+                get_context().override_server_args(
+                    tp_size=12, attn_dp_size=3, nnodes=2
+                ),
+                patch.object(parallel_state.shared_memory, "SharedMemory", _FakeShm),
+            ):
+                nn = fusion._resolve_group_nnodes(2, attn_pg)
+            expected_events = ["create"] if rank == 0 else ["open", "create_fail"]
+            assert nn == 2 and events == expected_events, (rank, nn, events)
     finally:
         fusion.cleanup_flashinfer_workspace()
         fusion._flashinfer_allreduce_unavailable = False
