@@ -108,6 +108,57 @@ class _BatchedTensorProcessor(_Processor):
         ]
 
 
+_CORRUPT = b"corrupt"
+
+
+class _JoinSignalingCache(MultimodalPreprocessCache):
+    def __init__(self, max_size_bytes):
+        super().__init__(max_size_bytes)
+        self.joined = asyncio.Event()
+
+    async def wait_for_miss(self, miss):
+        self.joined.set()
+        return await super().wait_for_miss(miss)
+
+
+class _HeldMissProcessor(_Processor):
+    """Holds claimed misses until released and fails on the corrupt input."""
+
+    def __init__(self, *, fail_in):
+        super().__init__()
+        self.mm_preprocess_cache = _JoinSignalingCache(1024 * 1024)
+        self.fail_in = fail_in
+        self.decoded = []
+        self.claimed = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def decode_media_snapshot(self, snapshot, modality):
+        self.decoded.append(snapshot.data)
+        if self.fail_in == "decode" and snapshot.data == _CORRUPT:
+            raise ValueError("Could not load image: corrupt")
+        return super().decode_media_snapshot(snapshot, modality)
+
+    def prepare_artifact_batch(self, entries):
+        if self.fail_in == "preprocess" and any(e.media == _CORRUPT for e in entries):
+            raise ValueError("Could not preprocess image: corrupt")
+        return super().prepare_artifact_batch(entries)
+
+    async def _compute_cache_misses(self, *args):
+        self.claimed.set()
+        await self.release.wait()
+        await super()._compute_cache_misses(*args)
+
+
+async def _fail_owner_while_waiting(processor, owner_inputs, waiter_inputs):
+    """Fail a request that owns its misses while a second one waits on them."""
+    owner = asyncio.create_task(processor.prepare_media_artifacts(owner_inputs))
+    await processor.claimed.wait()
+    waiter = asyncio.create_task(processor.prepare_media_artifacts(waiter_inputs))
+    await processor.mm_preprocess_cache.joined.wait()
+    processor.release.set()
+    return await asyncio.gather(owner, waiter, return_exceptions=True)
+
+
 class TestMediaArtifactProcessor(CustomTestCase):
     def test_batched_misses_are_charged_and_freed_per_image(self):
         """Images preprocessed in one batch must each own their bytes in the cache.
@@ -319,6 +370,43 @@ class TestMediaArtifactProcessor(CustomTestCase):
         )
         self.assertIs(artifacts[0], artifacts[3])
         self.assertIs(artifacts[1], artifacts[2])
+
+    def test_waiter_is_not_failed_by_another_input_of_the_owner(self):
+        """A request waiting on a fine input that another request claimed must
+        not fail when that request fails on a different input."""
+        for fail_in in ("decode", "preprocess"):
+            with self.subTest(fail_in=fail_in):
+                processor = _HeldMissProcessor(fail_in=fail_in)
+                try:
+                    owner, waiter = asyncio.run(
+                        _fail_owner_while_waiting(
+                            processor, [_CORRUPT, b"fine"], [b"fine"]
+                        )
+                    )
+                finally:
+                    processor.close()
+
+                self.assertIsInstance(owner, ValueError)
+                self.assertIsInstance(waiter, list, f"waiter failed: {waiter!r}")
+                self.assertEqual(
+                    [artifact.content_digest for artifact in waiter],
+                    [snapshot_media(b"fine").content_digest],
+                )
+
+    def test_waiter_shares_the_decode_failure_of_its_own_input(self):
+        """A request waiting on a corrupt input gets the owner's decode error,
+        without decoding the input again."""
+        processor = _HeldMissProcessor(fail_in="decode")
+        try:
+            owner, waiter = asyncio.run(
+                _fail_owner_while_waiting(processor, [_CORRUPT, b"fine"], [_CORRUPT])
+            )
+        finally:
+            processor.close()
+
+        self.assertIsInstance(owner, ValueError)
+        self.assertIsInstance(waiter, ValueError)
+        self.assertEqual(processor.decoded.count(_CORRUPT), 1)
 
     def test_adapter_cannot_change_validated_artifact_identity(self):
         processor = _Processor()

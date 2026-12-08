@@ -57,6 +57,13 @@ class CacheMiss(Generic[K, V]):
     should_compute: bool
 
 
+class MissAbandoned(RuntimeError):
+    """The computing caller gave up on a miss because another key failed.
+
+    The key itself may be fine, so a waiter can claim it again.
+    """
+
+
 @dataclass
 class _Entry(Generic[V]):
     value: V
@@ -429,8 +436,18 @@ class MultimodalPreprocessCache(Generic[K, V]):
             ):
                 self._inflight.pop(miss.key, None)
 
+    def abandon_miss(self, miss: CacheMiss[K, V], cause: BaseException) -> None:
+        """Release a claim whose computation stopped because another key failed."""
+        error = MissAbandoned("Preprocessing stopped because another input failed")
+        error.__cause__ = cause
+        self.fail_miss(miss, error)
+
     async def wait_for_miss(self, miss: CacheMiss[K, V]) -> V:
-        """Wait for another caller's computation without cancelling it."""
+        """Wait for another caller's computation without cancelling it.
+
+        Raises ``MissAbandoned`` when that caller gave up because another key
+        failed; the key is no longer in flight and can be claimed again.
+        """
         return await asyncio.shield(asyncio.wrap_future(miss.future))
 
     def stats(self) -> dict[str, int]:
