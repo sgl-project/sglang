@@ -10,6 +10,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     MatchResult,
 )
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.session.session_controller import Session, SessionController
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -55,6 +57,8 @@ class _FakeInnerCache:
     """Stands in for UnifiedRadixCache: owns the session and tries it first."""
 
     free_kv_row = BasePrefixCache.free_kv_row
+    session_records = UnifiedRadixCache.session_records
+    release_session = UnifiedRadixCache.release_session
 
     def __init__(self, req_to_token_pool, allocator, page_size, match_results=None):
         self.req_to_token_pool = req_to_token_pool
@@ -149,6 +153,36 @@ def test_finished_turn_leaves_its_record_in_the_slot():
     assert slot.kv.window_evicted_seqlens == {"swa": 2}
     assert req.kv is not record
     assert req.swa_branching_seqlen is None
+
+
+def test_idle_record_release_takes_the_session_parked_longest():
+    """Under memory pressure the record parked longest goes first; a session
+    with a turn in flight, or a retracted turn back in the queue, keeps its
+    record."""
+    req_to_token = torch.arange(512, dtype=torch.int32).reshape(4, 128)
+    req_to_token_pool = _FakeReqToTokenPool(req_to_token)
+    tree_cache = _FakeInnerCache(req_to_token_pool, _FakeAllocator(), page_size=1)
+    controller = SessionController(tree_cache)
+    for row, session_id in enumerate("abcd"):
+        controller.sessions[session_id] = Session(0, session_id, streaming=True)
+        req = _FakeReq(session_id, req_pool_idx=row, committed=4, allocated=4)
+        _finished_turn(tree_cache, req)
+    # A second turn of "a" parks its record again, after the others.
+    req = _FakeReq("a", req_pool_idx=0, committed=4, allocated=4)
+    req.kv = tree_cache.session.slots["a"].kv
+    _finished_turn(tree_cache, req)
+    controller.sessions["b"]._inflight = True
+    controller.sessions["d"].turns["retracted"] = SimpleNamespace(
+        finished=lambda: False
+    )
+
+    assert controller.release_idle_record()
+    assert controller.release_idle_record()
+    assert not controller.release_idle_record()
+
+    assert req_to_token_pool.free_slots == [2, 0]
+    assert list(tree_cache.session.slots) == ["b", "d"]
+    assert set(controller.sessions) == {"a", "b", "c", "d"}
 
 
 def test_preabort_detaches_session_and_preserves_slot():

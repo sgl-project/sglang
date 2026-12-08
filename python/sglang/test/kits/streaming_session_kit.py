@@ -7,6 +7,8 @@ the fixture only launches the server; the kit owns the `test_*` methods.
 - `StreamingSessionKitMixin`: KV-inheritance + chunked-prefill + abort-recovery
   + concurrent-logprob/stress test methods.
 - `AbortLeakReproKitMixin`: single test method for abort-heavy chunked-prefill leak repro.
+- `IdleRecordReclaimKitMixin`: parked session records give request rows back to
+  new requests; pair with a small `--max-running-requests`.
 """
 
 import asyncio
@@ -444,3 +446,49 @@ class AbortLeakReproKitMixin:
             200,
             "Server unhealthy after abort-heavy streaming session cleanup.",
         )
+
+
+class IdleRecordReclaimKitMixin:
+    """Parked session records under request-row pressure."""
+
+    # The server's --max-running-requests: as many request rows.
+    max_running_requests: int
+
+    def test_idle_records_yield_request_rows(self) -> None:
+        """With more sessions parked than request rows, a new turn takes the
+        row of the session idle the longest instead of waiting forever, and
+        that session still runs its next turn."""
+        prompt = self.tokenizer.encode("Count from one to ten.")
+        sampling_params = {"temperature": 0, "max_new_tokens": 4}
+
+        def turn(session_id, rid):
+            response = requests.post(
+                self.base_url + "/generate",
+                json={
+                    "input_ids": prompt,
+                    "session_params": {"id": session_id, "rid": rid},
+                    "sampling_params": sampling_params,
+                },
+                timeout=60,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["meta_info"]["id"]
+
+        session_ids, rids = [], []
+        for _ in range(self.max_running_requests + 4):
+            session_id = requests.post(
+                self.base_url + "/open_session",
+                json={"capacity_of_str_len": 1000, "streaming": True},
+                timeout=30,
+            ).json()
+            session_ids.append(session_id)
+            rids.append(turn(session_id, None))
+        turn(session_ids[0], rids[0])
+
+        for session_id in session_ids:
+            ret = requests.post(
+                self.base_url + "/close_session",
+                json={"session_id": session_id},
+                timeout=30,
+            )
+            self.assertEqual(ret.status_code, 200)

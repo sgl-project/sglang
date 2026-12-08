@@ -5232,8 +5232,11 @@ class Scheduler(
             running_bs, running_batch=running_batch
         )
         if running_bs == 0 and self.chunked_req is None and num_allocatable_reqs <= 0:
-            if self.get_prefill_adder_class().release_request_slot(
-                self.tree_cache, self.waiting_queue
+            if (
+                self.get_prefill_adder_class().release_request_slot(
+                    self.tree_cache, self.waiting_queue
+                )
+                or self.session_controller.release_idle_record()
             ):
                 num_allocatable_reqs = self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
@@ -5543,6 +5546,18 @@ class Scheduler(
                     self._drop_unadmitted_match(req)
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
+                    # Nothing admitted or running (batch_is_full above) will
+                    # free memory for this request, or the budget found it
+                    # unschedulable: drop the record of the session idle the
+                    # longest and retry next pass.
+                    nothing_frees_memory = res == AddReqResult.UNSCHEDULABLE or (
+                        res == AddReqResult.NO_TOKEN and not running_batch.batch_is_full
+                    )
+                    if (
+                        nothing_frees_memory
+                        and self.session_controller.release_idle_record()
+                    ):
+                        break
                 if res == AddReqResult.UNSCHEDULABLE and not added:
                     # Nothing holding memory will give it back: waiting would
                     # keep the request queued forever.

@@ -59,6 +59,12 @@ class Session:
         self.committed_unpadded_len: Optional[int] = None
         self.committed_fill_len: Optional[int] = None
 
+    def is_idle(self) -> bool:
+        """Whether no turn is queued or running. A retracted turn sits in
+        `turns` unfinished, back in the queue or running, and borrows the
+        record."""
+        return not self._inflight and all(t.finished() for t in self.turns.values())
+
     def is_timed_out(self) -> bool:
         if self.timeout is None:
             return False
@@ -453,6 +459,24 @@ class SessionController:
             for sid in timed_out:
                 log_info_on_rank0(logger, f"Session {sid} timed out, closing.")
                 self._close(sid)
+
+    def release_idle_record(self) -> bool:
+        """Drop the KV record of the session idle the longest, for a request
+        no other memory will come back for; that session's next turn
+        re-prefills. False when no idle session holds a record."""
+        # Records come oldest parked first; a busy session's turn may
+        # already borrow its record.
+        for session_id in self.tree_cache.session_records():
+            session = self.sessions.get(session_id)
+            if session is not None and session.is_idle():
+                log_info_on_rank0(
+                    logger,
+                    f"Dropping the KV record of idle session {session_id} "
+                    "for a request that does not fit",
+                )
+                self.tree_cache.release_session(session_id)
+                return True
+        return False
 
     @staticmethod
     def _has_live_readers(session: Session) -> bool:

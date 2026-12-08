@@ -72,6 +72,8 @@ class StreamingSession:
 
     def __init__(self, cache: UnifiedRadixCache):
         self.cache = cache
+        # In the order their records were last parked: the first one parked
+        # has been idle the longest.
         self.slots: Dict[str, SessionSlot] = {}
 
     def any_holding_kv(self) -> bool:
@@ -220,6 +222,7 @@ class StreamingSession:
         slot.kv.commit_finished(target)
         # The slot keeps its row until the next turn, with nothing running.
         self._storage().park_row(slot)
+        self.slots[req.session.session_id] = self.slots.pop(req.session.session_id)
 
         # Update turns to this successfully finished request.
         req.session.finish_req(req)
