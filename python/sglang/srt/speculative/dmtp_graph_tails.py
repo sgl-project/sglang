@@ -7,7 +7,7 @@ from sglang.srt.speculative.dmtp_head_conditioner_graph import conditioned_embed
 from sglang.srt.speculative.dmtp_selector_graph import (
     DMTPSelectorGraphs, _tensor_signature, native_proposal,
 )
-from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
+from sglang.srt.speculative.dmtp_runtime import resolve_greedy_mask
 
 
 class DMTPGraphSamplingTail:

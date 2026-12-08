@@ -281,3 +281,23 @@ to every workload. No-spec exited normally on SIGTERM. All three speculative
 servers required SIGKILL during harness shutdown after their requests and
 health checks had passed, so graceful speculative shutdown remains an open
 issue. These results do not establish B>2, sampling or production-load SLAs.
+
+
+### Latest-main merge validation, 2026-12-08
+
+The DMTP stack was merged with upstream main `8e7ea124`. The merged source
+passed **104 manual tests**, with two CUDA-only cases skipped and no failures.
+The run used the same upstream-main source tree for runtime and tests, with an
+explicit CPU-only `sgl_kernel_npu` stub matching the upstream CPU-test approach.
+It covered the new accept-sampling API, compact/normal verify dispatch, GDN
+backend selection, private-state accounting, scheduler admission and graph replay
+source contracts. These CPU results do not prove NPU operator compatibility.
+
+Real-weight NPU validation remains pending. The installed `sgl_kernel_npu`
+2026.9.0 package lacks several modules required by the latest main, including
+`attention_update`, `operators.activation` and `data_move`. In addition, the TP2
+launch did not pass the per-rank memory-balance check: NPU 7 had 30.04 GiB free,
+below the required 53.78 GiB. A subsequent two-hour wait did not release the
+device. No token parity, replay or performance claim is made for the merged
+commit. These dependency and device constraints must be resolved before the
+real-weight B1/B2 checks can run.

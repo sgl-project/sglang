@@ -588,7 +588,9 @@ class PrivateStateBudgetTests(unittest.TestCase):
         configurator._draft_swa_layers_num = 0
         configurator._draft_swa_full_layers_num = 0
         configurator._full_per_token = 2048
+        configurator._full_dequant_per_token = 0
         configurator._swa_per_token = 0
+        configurator._swa_dequant_per_token = 0
         configurator._draft_cell_size = 0
         configurator._draft_swa_cell_size = 0
         configurator._fused_full_entry = None
@@ -626,6 +628,16 @@ class PrivateStateBudgetTests(unittest.TestCase):
 
 
 class RequestAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+
+        patcher = patch(
+            "sglang.srt.speculative.dflash_utils.get_schedule",
+            return_value=SimpleNamespace(launches_before_result=False),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @staticmethod
     def make_request():
         return SimpleNamespace(
@@ -660,17 +672,17 @@ class RequestAdmissionTests(unittest.TestCase):
             patch.dict("os.environ", {"SGLANG_DMTP_T1_RESIDUAL": "1"}),
             patch("sglang.srt.speculative.dflash_utils.get_spec", return_value=spec),
         ):
-            error = validate_dflash_request(request, enable_overlap=False)
+            error = validate_dflash_request(request, bound_runtime=False)
             self.assertIn("top_k=1", error)
             request.sampling_params.top_k = 1
-            self.assertIsNone(validate_dflash_request(request, enable_overlap=False))
+            self.assertIsNone(validate_dflash_request(request, bound_runtime=False))
             with patch.dict("os.environ", {"SGLANG_DMTP_T1_RESIDUAL": "0"}):
                 request.sampling_params.top_k = 1 << 30
                 self.assertIsNone(
-                    validate_dflash_request(request, enable_overlap=False)
+                    validate_dflash_request(request, bound_runtime=False)
                 )
             spec.speculative_draft_attention_backend = "fa3"
-            self.assertIsNone(validate_dflash_request(request, enable_overlap=False))
+            self.assertIsNone(validate_dflash_request(request, bound_runtime=False))
 
     def test_dmtp_rejects_unsupported_sampling_options_before_worker(self):
         from unittest.mock import patch
@@ -707,10 +719,10 @@ class RequestAdmissionTests(unittest.TestCase):
                         else request.sampling_params
                     )
                     setattr(target, field, value)
-                    error = validate_dflash_request(request, enable_overlap=False)
+                    error = validate_dflash_request(request, bound_runtime=False)
                     self.assertIn(expected, error)
             self.assertIsNone(
-                validate_dflash_request(self.make_request(), enable_overlap=False)
+                validate_dflash_request(self.make_request(), bound_runtime=False)
             )
 
     def test_rejected_request_is_retired_without_entering_scheduler_queue(self):
@@ -720,11 +732,14 @@ class RequestAdmissionTests(unittest.TestCase):
         from sglang.srt.managers.scheduler import Scheduler
 
         scheduler = SimpleNamespace(
-            request_retirer=Mock(), _add_request_to_queue=Mock()
+            request_retirer=Mock(),
+            _add_request_to_queue=Mock(),
+            _flush_linker_ingress_batch=Mock(),
         )
         request = SimpleNamespace(rid="non-greedy")
         with patch("sglang.srt.managers.scheduler.prepare_abort") as prepare:
-            Scheduler._reject_dflash_request(scheduler, request, "greedy only")
+            Scheduler._reject_bad_request(scheduler, request, "greedy only")
+        scheduler._flush_linker_ingress_batch.assert_called_once_with()
         prepare.assert_called_once_with(
             request, "greedy only", status_code=HTTPStatus.BAD_REQUEST
         )

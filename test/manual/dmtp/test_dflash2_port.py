@@ -311,7 +311,7 @@ class ProposalTests(unittest.TestCase):
                 return torch.tensor([1]), torch.tensor([9]), None
 
             with patch(
-                "sglang.srt.speculative.dflash_worker_v2.AcceptSampling.execute",
+                "sglang.srt.speculative.dflash_worker_v2.accept_sampling",
                 side_effect=verify,
             ):
                 worker._selector_sampling_accept(

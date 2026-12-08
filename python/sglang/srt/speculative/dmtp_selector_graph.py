@@ -7,7 +7,7 @@ import torch
 
 from sglang.srt.distributed import get_tp_group
 from sglang.srt.models.dflash import CandidateSelector, candidate_topk
-from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
+from sglang.srt.speculative.dmtp_runtime import resolve_greedy_mask
 
 logger = logging.getLogger(__name__)
 

@@ -233,7 +233,7 @@ class NativeMTPBridge:
         c.sampling = c.validate_sampling(batch)
         c.hidden = None if fused else self.hidden_by_req.index_select(0, c.req_indices)
         if c.two_graphs:
-            from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
+            from sglang.srt.speculative.dmtp_runtime import resolve_greedy_mask
             tail = c.mtp_tail
             sig_ok = (tail.fast_signature_ok() if hasattr(tail, 'fast_signature_ok')
                       else (tail.signature() == tail.initial_signature))

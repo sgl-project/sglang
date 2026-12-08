@@ -11,6 +11,14 @@ from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disable
 from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 
+import torch
+
+
+def resolve_greedy_mask(*, bs, sampling_info, device):
+    if sampling_info is None:
+        return torch.ones(bs, dtype=torch.bool, device=device)
+    return (sampling_info.top_ks <= 1).view(-1)
+
 
 @contextmanager
 def scoped_config(**fields):

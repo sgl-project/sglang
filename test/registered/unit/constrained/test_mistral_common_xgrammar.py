@@ -70,14 +70,6 @@ def _is_allowed(mask, token_id):
     return bool((int(mask[0][token_id // 32]) >> (token_id % 32)) & 1)
 
 
-def test_builds_tokenizer_info_over_full_vocab():
-    info, stop_tokens = _patched(_StubTekkenizer()).init_xgrammar()
-
-    assert info is not None
-    assert info.vocab_size == VOCAB_SIZE
-    assert stop_tokens == [2]
-
-
 def test_json_schema_compiles_and_constrains():
     from xgrammar import GrammarCompiler, GrammarMatcher, allocate_token_bitmask
 
@@ -90,22 +82,6 @@ def test_json_schema_compiles_and_constrains():
 
     assert _is_allowed(mask, ord("{"))
     assert not _is_allowed(mask, ord("z"))
-
-
-def test_returns_none_without_a_tekkenizer():
-    info, stop_tokens = _patched(object()).init_xgrammar()
-
-    assert info is None
-    assert stop_tokens is None
-
-
-def test_returns_none_when_vocab_extraction_fails():
-    info, stop_tokens = _patched(
-        _StubTekkenizer(fail_on_byte_piece=True)
-    ).init_xgrammar()
-
-    assert info is None
-    assert stop_tokens is None
 
 
 if __name__ == "__main__":

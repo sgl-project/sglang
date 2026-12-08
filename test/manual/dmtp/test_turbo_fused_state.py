@@ -71,7 +71,7 @@ class TurboFusedStateTest(unittest.TestCase):
         )[:, ::2]
         block[:, 0] = anchors[order]
         with patch(
-            "sglang.srt.speculative.dspark_components.dspark_draft.resolve_greedy_mask",
+            "sglang.srt.speculative.dmtp_runtime.resolve_greedy_mask",
             return_value=tail.greedy_mask[order],
         ):
             bridge.t1(batch, block)

@@ -650,6 +650,7 @@ class GraphRecipeValidationTests(unittest.TestCase):
 
 class SelectorScopeTests(unittest.TestCase):
     def test_draft_graph_does_not_enable_selector_graphs(self):
+        from sglang.srt.speculative import dmtp_selector_graph
         from sglang.srt.speculative.mtp_first_controller import MTPFirstController
 
         controller = MTPFirstController.__new__(MTPFirstController)
@@ -667,8 +668,9 @@ class SelectorScopeTests(unittest.TestCase):
         }
         with (
             patch.dict(os.environ, env),
-            patch(
-                "sglang.srt.speculative.dmtp_selector_graph.DMTPSelectorGraphs",
+            patch.object(
+                dmtp_selector_graph,
+                "DMTPSelectorGraphs",
                 return_value=SimpleNamespace(last_used=False),
             ) as selector,
         ):
@@ -690,7 +692,9 @@ class DecodeGraphCaptureTests(unittest.TestCase):
         runner.model_runner = SimpleNamespace(
             model=SimpleNamespace(mtp_prefix_graph_preconditioned=True)
         )
-        forward_batch = SimpleNamespace(moe_num_token_non_padded=None)
+        forward_batch = SimpleNamespace(
+            moe_num_token_non_padded=None, moe_dp_real_rows=None
+        )
         runner.capture_prepare = Mock(
             return_value=(forward_batch, SimpleNamespace(mtp_anchor_ascend=object()), None)
         )
