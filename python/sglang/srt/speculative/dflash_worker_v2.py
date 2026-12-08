@@ -223,9 +223,18 @@ class _DflashDraftSampler:
     """
 
     def __init__(
-        self, *, weight, block_size, num_org, org_vocab_start, max_bs, tp_group=None
+        self,
+        *,
+        weight,
+        block_size,
+        num_org,
+        org_vocab_start,
+        max_bs,
+        tp_group=None,
+        lm_head=None,
     ):
         self.weight = weight
+        self.lm_head = lm_head
         self.block_size = int(block_size)
         self.num_org = int(num_org)
         self.org_vocab_start = int(org_vocab_start)
@@ -267,7 +276,17 @@ class _DflashDraftSampler:
         if hs.dtype != self.weight.dtype:
             hs = hs.to(self.weight.dtype)
         n = hs.shape[0]
-        logits = torch.matmul(hs, self.weight[: self.num_org].T)
+        logits = None
+        if self.lm_head is not None:
+            from sglang.srt.speculative.dflash_lm_head_quant import (
+                project_dflash_draft_lm_head,
+            )
+
+            logits = project_dflash_draft_lm_head(
+                hs, self.lm_head, num_org=self.num_org
+            )
+        if logits is None:
+            logits = torch.matmul(hs, self.weight[: self.num_org].T)
         if self.tp_size == 1:
             tokens = torch.argmax(logits, dim=-1).to(torch.long)
             if self.org_vocab_start:
@@ -1427,6 +1446,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             # compute_candidates needs the target lm_head attached before capture.
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
+            from sglang.srt.speculative.dflash_lm_head_quant import (
+                prepare_dflash_draft_lm_head,
+            )
+
+            prepare_dflash_draft_lm_head(
+                lm_head, get_spec().speculative_dflash_lm_head_dtype
+            )
             self.draft_model.lm_head = lm_head
             if self._runtime is not None:
                 sampler = self._runtime.draft_sampler(lm_head)
@@ -1451,6 +1477,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self.lilicorr is not None:
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
+            from sglang.srt.speculative.dflash_lm_head_quant import (
+                prepare_dflash_draft_lm_head,
+            )
+
+            prepare_dflash_draft_lm_head(
+                lm_head, get_spec().speculative_dflash_lm_head_dtype
+            )
             return build_lilicorr_draft_sampler(
                 sampling_enabled=self._lilicorr_sampling_enabled,
                 sampling_params_table=sampling_params_table,
@@ -1527,6 +1560,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "DFLASH draft greedy head folded into the draft cuda graph (tp=%d).",
                 tp_group.world_size,
             )
+        from sglang.srt.speculative.dflash_candidate_topk import (
+            prepare_dflash_draft_lm_head,
+        )
+
+        prepare_dflash_draft_lm_head(
+            lm_head, get_spec().speculative_dflash_lm_head_dtype
+        )
         return _DflashDraftSampler(
             weight=lm_head.weight,
             block_size=self.block_size,
@@ -1534,6 +1574,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             org_vocab_start=org_vocab_start,
             max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
             tp_group=tp_group if tp_group.world_size > 1 else None,
+            lm_head=lm_head,
         )
 
     def _build_corrector_sampler(self, *, max_bs: int) -> CorrectorDraftSampler:
@@ -2081,6 +2122,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         """The eager fallback for batches the draft graph cannot take."""
         draft_model = self.draft_model
         if draft_model.lm_head is None:
+            from sglang.srt.speculative.dflash_lm_head_quant import (
+                prepare_dflash_draft_lm_head,
+            )
+
+            prepare_dflash_draft_lm_head(
+                lm_head, get_spec().speculative_dflash_lm_head_dtype
+            )
             draft_model.lm_head = lm_head
 
         draft_hidden = draft_logits_output.hidden_states

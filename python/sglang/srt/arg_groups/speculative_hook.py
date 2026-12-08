@@ -314,6 +314,24 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             algo.handle_server_args(server_args)
 
 
+def _resolve_dflash_lm_head_dtype(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    dtype = cfg.speculative_dflash_lm_head_dtype
+    if dtype is None:
+        return
+    platform = get_platform()
+    if dtype == "nvfp4" and (not cfg.device.startswith("cuda") or platform.is_hip):
+        raise ValueError(
+            "--speculative-dflash-lm-head-dtype nvfp4 requires an NVIDIA CUDA device."
+        )
+    if dtype == "fp8" and not (
+        (cfg.device.startswith("cuda") and not platform.is_hip) or platform.is_gfx95
+    ):
+        raise ValueError(
+            "--speculative-dflash-lm-head-dtype fp8 requires CUDA or ROCm gfx95x."
+        )
+
+
 def _handle_dflash(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
 
@@ -329,6 +347,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             f"{algorithm} speculative decoding is not supported by "
             f"{type(current_platform).__name__} on device {cfg.device!r}."
         )
+    _resolve_dflash_lm_head_dtype(server_args)
 
     if attn_dp_enabled_of(cfg) and cfg.device != "npu":
         if not cfg.device.startswith("cuda"):

@@ -181,6 +181,19 @@ class Spec(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    speculative_dflash_lm_head_dtype: A[
+        Optional[str],
+        Arg(
+            help="DFLASH only. Online quantized dtype for the draft's projection through "
+            "the shared target lm_head; quantized once before CUDA graph capture while "
+            "leaving the target lm_head weight untouched in exact precision for "
+            "verification. 'nvfp4' repacks to Marlin W4A16 (~0.56 bytes/param, CUDA) "
+            "and 'fp8' uses per-row torch._scaled_mm (~1 byte/param, CUDA/gfx95x). "
+            "Default keeps the lm_head's own dtype.",
+            choices=["fp8", "nvfp4"],
+            resolvable=True,
+        ),
+    ] = None
     speculative_draft_window_size: A[
         Optional[int],
         "Sliding window size for the draft model. Honored by Llama EAGLE-3 (`LlamaForCausalLMEagle3`), DFLASH, and the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; other EAGLE-3 backends (e.g. MLA-based drafters) silently ignore it. For Llama EAGLE-3, the drafter only attends to the most recent N keys (verifier hidden states + its own outputs); the verifier is unaffected. For DFLASH, the draft worker keeps a recent target-token window in its local KV cache (paged backends may retain up to one extra page on the left for alignment). For the built-in EAGLE/MTP draft, each draft-decode step attends to a --speculative-draft-sink-size sink plus the most recent N tokens, leaving the target verify pass unchanged; it is ignored (with a warning) if the draft model has a native sliding window of its own. Default is full attention/context.",
