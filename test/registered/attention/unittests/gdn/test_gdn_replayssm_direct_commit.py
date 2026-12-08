@@ -25,6 +25,7 @@ from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
     commit_gdn_replayssm_after_verify,
     commit_gdn_replayssm_spec,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
@@ -40,7 +41,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=38, stage="base-b", runner_config="1-gpu-large")
 
 # Qwen3.5/3.8 GDN head shape (HV / H = 3); DFlash block 8 and the default
 # --linear-replayssm-cache-len.
@@ -182,6 +183,9 @@ class _Arm:
         backend.kernel_dispatcher = self.dispatcher
         backend.mis_metadata = None
         backend._use_strided_target_verify_qkv = False
+        backend._replayssm_verify_num_stages = (
+            envs.SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES.get()
+        )
         hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
         hybrid.linear_attn_backend = backend
         self.hybrid = hybrid
