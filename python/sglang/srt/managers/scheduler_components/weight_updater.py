@@ -150,6 +150,7 @@ class SchedulerWeightUpdaterManager:
     _vmm_hotswap_in_progress: bool = False
     _pending_dp_vmm_reqs: Deque[Tuple[str, Any]] = field(default_factory=deque)
     _dp_vmm_ready_to_execute: bool = False
+    _locally_resumed_tags: Set[str] = field(default_factory=set)
     tp_cpu_group: Any = field(init=False)
 
     @property
@@ -311,11 +312,12 @@ class SchedulerWeightUpdaterManager:
             self.scheduler.send_control_output(output, recv_req)
 
     def drain_pending_dp_vmm_controls(self) -> None:
-        """Drain any queued DP VMM control requests while the scheduler is in
-        the paused or serving-blocked loop (so requests queued right before
-        pause_generation or behind a Sleep never strand without a reply)."""
+        """Drain queued DP VMM control requests while VMM serving remains
+        uniformly blocked across all DP ranks. Stops immediately if a Wake
+        unblocks serving so any follow-up Swap/Release goes back through the
+        cross-DP ``DPVmmControlVote`` rendezvous."""
         self._dp_vmm_ready_to_execute = False
-        while self.has_pending_dp_vmm_control:
+        while self.has_pending_dp_vmm_control and self.is_serving_blocked():
             self.execute_pending_dp_vmm_control()
 
     def is_serving_blocked(self) -> bool:
@@ -990,6 +992,8 @@ class SchedulerWeightUpdaterManager:
             # Cannot be refused: its idle gate is the check at the top.
             self.flush_cache()
             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+            if hasattr(self, "_locally_resumed_tags"):
+                self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
 
         released_allocs = 0
         remaining_leases = 0
@@ -1032,6 +1036,8 @@ class SchedulerWeightUpdaterManager:
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
             self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            if hasattr(self, "_locally_resumed_tags"):
+                self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         torch.get_device_module().synchronize()
         # Gather per-TP-rank VMM suspend/evict errors and telemetry across peers
@@ -1414,19 +1420,35 @@ class SchedulerWeightUpdaterManager:
         # Only released tags; each is cleared once its own resume succeeds.
         tags = self.offload_tags.intersection(req_tags_set)
 
-        # For Mode A VMM wake, resume CUDA Graph & KV cache BEFORE hot-swap and
-        # gather per-rank errors across ALL ranks based on req_tags_set (so even
-        # on retry after a single-rank KV/CG failure, ranks that already cleared
-        # the tag locally still participate in the same pre-wake error ballot!).
+        # For Mode A VMM wake or standalone KV/CUDA-Graph resume on VMM runners,
+        # keep offload_tags rank-uniform until ALL ranks succeed and track
+        # _locally_resumed_tags so retries never double-resume an already active
+        # torch_memory_saver allocation AND never diverge on Gloo vs NCCL.
+        locally_resumed = getattr(self, "_locally_resumed_tags", None)
+        if locally_resumed is None:
+            locally_resumed = set()
+            self._locally_resumed_tags = locally_resumed
+
         kv_resumed_early = False
         if GPU_MEMORY_TYPE_WEIGHTS in req_tags_set and self._vmm_weights_suspended:
             pre_wake_err: Optional[str] = None
+            resumed_cg_now = False
+            resumed_kv_now = False
             try:
-                if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+                if (
+                    GPU_MEMORY_TYPE_CUDA_GRAPH in tags
+                    and GPU_MEMORY_TYPE_CUDA_GRAPH not in locally_resumed
+                ):
                     self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
-                    self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                    locally_resumed.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                    resumed_cg_now = True
                 if GPU_MEMORY_TYPE_KV_CACHE in tags:
-                    self._resume_kv_cache_region()
+                    if GPU_MEMORY_TYPE_KV_CACHE not in locally_resumed:
+                        self._resume_kv_cache_region()
+                        locally_resumed.add(GPU_MEMORY_TYPE_KV_CACHE)
+                        # Keep offload_tags rank-uniform until all ranks succeed.
+                        self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+                        resumed_kv_now = True
                     kv_resumed_early = True
             except BaseException as exc:
                 pre_wake_err = f"Pre-VMM-wake memory resume failed: {exc}"
@@ -1436,39 +1458,45 @@ class SchedulerWeightUpdaterManager:
                 return ResumeMemoryOccupationReqOutput(
                     success=False, message=" | ".join(errs)
                 )
+            if resumed_cg_now or GPU_MEMORY_TYPE_CUDA_GRAPH in (tags & locally_resumed):
+                self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                locally_resumed.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            if resumed_kv_now or GPU_MEMORY_TYPE_KV_CACHE in (tags & locally_resumed):
+                self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+                locally_resumed.discard(GPU_MEMORY_TYPE_KV_CACHE)
         elif use_vmm_group and (
             GPU_MEMORY_TYPE_CUDA_GRAPH in req_tags_set
             or GPU_MEMORY_TYPE_KV_CACHE in req_tags_set
         ):
-            # Standalone kv_cache / cuda_graph resume on VMM runners: gather
-            # per-rank errors BEFORE mutating offload_tags so every rank keeps
-            # identical offload_tags (and identical Gloo/NCCL group choice) if
-            # any single rank fails.
             standalone_err: Optional[str] = None
-            resumed_cg = False
-            resumed_kv = False
             try:
-                if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+                if (
+                    GPU_MEMORY_TYPE_CUDA_GRAPH in tags
+                    and GPU_MEMORY_TYPE_CUDA_GRAPH not in locally_resumed
+                ):
                     self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
-                    resumed_cg = True
+                    locally_resumed.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
                 if GPU_MEMORY_TYPE_KV_CACHE in tags:
-                    self._resume_kv_cache_region()
-                    resumed_kv = True
+                    if GPU_MEMORY_TYPE_KV_CACHE not in locally_resumed:
+                        self._resume_kv_cache_region()
+                        locally_resumed.add(GPU_MEMORY_TYPE_KV_CACHE)
+                        # Keep offload_tags rank-uniform until all ranks succeed.
+                        self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
                     kv_resumed_early = True
             except BaseException as exc:
                 standalone_err = f"Memory resume failed: {exc}"
             gathered_errs = self._vmm_all_gather_object(standalone_err)
             errs = list(dict.fromkeys(e for e in gathered_errs if e is not None))
             if errs:
-                # Keep offload_tags rank-uniform on failure so next tick picks
-                # the same Gloo/NCCL backend on every DP rank.
-                if resumed_kv:
-                    self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
                 return ResumeMemoryOccupationReqOutput(
                     success=False, message=" | ".join(errs)
                 )
-            if resumed_cg:
+            if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
                 self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                locally_resumed.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            if GPU_MEMORY_TYPE_KV_CACHE in tags:
+                self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+                locally_resumed.discard(GPU_MEMORY_TYPE_KV_CACHE)
         elif GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
             self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
