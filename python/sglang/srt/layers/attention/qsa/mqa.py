@@ -837,6 +837,10 @@ def qsa_mqa_prefill(
         from sgl_kernel_npu.operators.indexer import qsa_mqa_packed
 
         return qsa_mqa_packed(q, k, row_starts, row_ends)
+    import os
+    if os.getenv("QWEN4_ADA_MQA") == "1" and q.is_cuda and q.shape[1:] == (4, 128) and q.dtype == torch.bfloat16 and q.stride(-1) == 1 and k.dtype == torch.bfloat16 and k.stride(-1) == 1 and k.size(0) > 0:
+        from .ada_mqa import prefill
+        return prefill(q, k, row_starts, row_ends, score_scale)
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
@@ -878,6 +882,10 @@ def qsa_mqa_decode(
         from sgl_kernel_npu.operators.indexer import qsa_mqa_paged
 
         return qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
+    import os
+    if os.getenv("QWEN4_ADA_MQA") == "1" and q.is_cuda and q.shape[1:] == (4, 128) and q.dtype == torch.bfloat16 and q.stride(-1) == 1 and k_cache.is_contiguous() and page_table.stride(1) == 1 and context_lens.is_contiguous():
+        from .ada_mqa import decode
+        return decode(q, k_cache, page_table, context_lens, max_model_len, score_scale)
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_decode(
             q,
