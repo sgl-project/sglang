@@ -72,6 +72,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_is_cuda = is_cuda()
+_is_hip = is_hip()
+
 _in_replay_tail = False
 
 
@@ -134,7 +137,7 @@ def _flatten_state(state: HcState):
         # HIP only: the fused mHC boundary (forward_layer_fused_boundary) hands the
         # next layer the previous layer's FFN post still pending, as its four row
         # tensors, instead of one residual streams tensor.
-        assert is_hip(), "a pending mHC post comes only from the HIP fused boundary"
+        assert _is_hip, "a pending mHC post comes only from the HIP fused boundary"
         streams = list(state.streams)
         assert all(isinstance(t, torch.Tensor) for t in streams), streams
         num_streams = len(streams)
@@ -183,7 +186,7 @@ class DecoderReplayTail:
         if not (
             model.tail_writes_source_kv
             # HIP's late-layer DP re-layout is not wired through the tail graphs.
-            and (is_cuda() or (is_hip() and get_parallel().attn_dp_size == 1))
+            and (_is_cuda or (_is_hip and get_parallel().attn_dp_size == 1))
             and max_rows > 0
             # Borrowed graph-pool storage forbids capturing mid-serving.
             and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
@@ -588,11 +591,15 @@ class DecoderReplayTail:
 
     @contextmanager
     def _break_context(self, tail_batch: ForwardBatch):
-        # A backend whose captured KV store reads its target by address points it
-        # at the step's live tail rows, padding rows at the dummy slot.
-        prepare_store = getattr(get_attn_backend(), "prepare_decoder_tail_store", None)
-        if prepare_store is not None:
-            prepare_store(tail_batch.global_num_token_non_padded_cpu)
+        if _is_hip:
+            # HIP only: the HIP radix backend's captured fused SWA store reads its
+            # target by address (prepare_decoder_tail_store); point it at the step's
+            # live tail rows, padding rows at the dummy slot.
+            prepare_store = getattr(
+                get_attn_backend(), "prepare_decoder_tail_store", None
+            )
+            if prepare_store is not None:
+                prepare_store(tail_batch.global_num_token_non_padded_cpu)
         outer = get_tc_piecewise_forward_context()
         if outer is not None:
             # Nested in a prefill-graph break: swap only the batch the breaks read.
@@ -633,7 +640,7 @@ class DecoderReplayTail:
         capture_dspark: bool,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
         """The graphs' body; mirrors the model loop past the tail switch."""
-        if is_hip():
+        if _is_hip:
             return self._layer_stack_hip(
                 state,
                 positions=positions,

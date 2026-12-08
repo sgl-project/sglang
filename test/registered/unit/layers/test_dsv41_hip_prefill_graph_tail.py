@@ -410,8 +410,8 @@ class TestHipDecoderTailGraphs(CustomTestCase):
         for dp_size, created in ((1, True), (2, False)):
             with (
                 self.subTest(dp_size=dp_size),
-                patch.object(replay_tail, "is_cuda", return_value=False),
-                patch.object(replay_tail, "is_hip", return_value=True),
+                patch.object(replay_tail, "_is_cuda", False),
+                patch.object(replay_tail, "_is_hip", True),
                 patch.object(
                     replay_tail,
                     "get_parallel",
