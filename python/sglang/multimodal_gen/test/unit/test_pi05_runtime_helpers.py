@@ -359,11 +359,12 @@ def test_pi05_core_precision_follows_policy_dtype(monkeypatch):
         )
 
     precisions = []
-    monkeypatch.setattr(
-        pi05_core_module,
-        "PaliGemmaWithExpertModel",
-        lambda *args, precision, **kwargs: precisions.append(precision),
-    )
+
+    def capture_precision(*args, precision, **kwargs):
+        precisions.append(precision)
+        return SimpleNamespace(gemma_expert=None)
+
+    monkeypatch.setattr(pi05_core_module, "PaliGemmaWithExpertModel", capture_precision)
     with set_default_torch_dtype(torch.bfloat16):
         Pi05CoreModel(
             Pi05PipelineConfig(materialize_dtype="BF16"), runtime_role="prefix"
