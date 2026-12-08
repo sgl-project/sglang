@@ -10,6 +10,8 @@ Example:
 
 Set `"beam_trie_output_head": true` in the model's config.json after exporting.
 The model must already have the corresponding token IDs in its vocabulary.
+Export to a local filesystem with hard-link support. For object-storage
+mounts, export locally and copy the finished artifact into the model bundle.
 """
 
 import argparse
@@ -30,9 +32,11 @@ from sglang.srt.beam_search.trie_config import (
 
 def read_catalog(path: Path, codebook_size: int) -> list[tuple[int, int, int]]:
     codes = set()
-    with path.open(encoding="utf-8", newline="") as source:
+    with path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.reader(source, strict=True)
         for row in reader:
+            if not row:
+                continue
             try:
                 a, b, c = map(int, row)
             except ValueError as exc:
@@ -79,6 +83,8 @@ def main() -> None:
         parser.error("--token-start must be nonnegative and --codebook-size positive")
 
     output = args.model_dir / TRIE_OUTPUT_HEAD_FILENAME
+    if output.exists() or output.is_symlink():
+        parser.error(f"Catalog already exists: {output}")
     try:
         catalog = read_catalog(args.catalog, args.codebook_size)
         metadata = {
