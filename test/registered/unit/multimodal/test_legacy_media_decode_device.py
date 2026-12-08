@@ -146,7 +146,10 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
 
         with (
             patch("sglang.srt.multimodal.media_io.is_cuda", return_value=True),
-            patch("torchvision.io.decode_jpeg", side_effect=decode_jpeg),
+            patch.dict(
+                "sys.modules",
+                {"torchcodec.decoders": SimpleNamespace(decode_jpeg=decode_jpeg)},
+            ),
         ):
             self._load(_jpeg_bytes(), Modality.IMAGE)
 
