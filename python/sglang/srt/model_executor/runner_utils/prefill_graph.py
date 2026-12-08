@@ -1,5 +1,7 @@
 """Runner-owned prefill graph policy, independent of the attention backend."""
 
+import functools
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -11,6 +13,8 @@ import torch
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -71,7 +75,8 @@ class PrefillAttentionState(msgspec.Struct, frozen=True):
     """ForwardBatch fields an eager attention break reads at replay.
 
     Model code writes them before each attention call, but that code is inside
-    the captured segments and does not rerun at replay.
+    the captured segments and does not rerun at replay. Every replay starts from
+    the defaults: ``load_batch`` builds a new ForwardBatch for it.
     """
 
     mha_one_shot: bool | None = None
@@ -92,25 +97,87 @@ class PrefillAttentionState(msgspec.Struct, frozen=True):
         forward_batch.set_attn_attend_prefix_cache(self.attn_attend_prefix_cache)
 
 
-class PrefillAttentionBreaks(msgspec.Struct):
-    """The state each attention layer's eager break saw while one prefill graph
-    was captured; replaying that graph restores it at the layer's break."""
+_DEFAULT_STATE = PrefillAttentionState()
 
-    states: dict[object, PrefillAttentionState] = {}
-    # Layers whose breaks saw more than one state. A replay cannot tell which
-    # one a break needs, so the graph does not replay.
-    ambiguous_layers: set[object] = set()
+
+def _describe_layer(layer: object) -> str:
+    layer_id = getattr(layer, "layer_id", None)
+    name = type(layer).__name__
+    return name if layer_id is None else f"{name} {layer_id}"
+
+
+class PrefillAttentionBreaks(msgspec.Struct):
+    """The state at each eager attention break one prefill graph's capture
+    registered, per layer in registration order.
+
+    A replay runs a layer's breaks in that order, so its k-th break restores the
+    k-th state, including a layer that breaks more than once in different states.
+    """
+
+    states: dict[object, list[PrefillAttentionState]] = {}
 
     def note(self, layer: object, state: PrefillAttentionState) -> None:
-        if self.states.setdefault(layer, state) != state:
-            self.ambiguous_layers.add(layer)
+        self.states.setdefault(layer, []).append(state)
+
+    def needs_restore(self) -> bool:
+        """Whether a replay must write any field. A graph whose breaks all saw
+        the defaults needs nothing, since every replay starts from them."""
+        return any(
+            state != _DEFAULT_STATE
+            for layer_states in self.states.values()
+            for state in layer_states
+        )
+
+
+class _PrefillAttentionReplay:
+    """Restores, at each attention break of one graph replay, the state the
+    capture recorded for that break."""
+
+    def __init__(self, breaks: PrefillAttentionBreaks, graph: object) -> None:
+        self._breaks = breaks
+        self._graph = graph
+        self._next: dict[object, int] = {}
+
+    def restore(self, layer: object, forward_batch: "ForwardBatch") -> None:
+        states = self._breaks.states.get(layer)
+        if states is None:
+            # The capture registered no break for this layer: its attention
+            # body runs inside another break (``run_eager``), which reads the
+            # state as the replay left it.
+            return
+        index = self._next.get(layer, 0)
+        if index == len(states):
+            raise RuntimeError(
+                f"Prefill graph replay of {self._graph} reached attention break "
+                f"{index + 1} of {_describe_layer(layer)}, but its capture "
+                f"registered {len(states)}. A replay must run exactly the "
+                "captured breaks; an attention body that runs inside another "
+                "break must belong to a layer without breaks of its own."
+            )
+        self._next[layer] = index + 1
+        state = states[index]
+        if state != PrefillAttentionState.of(forward_batch):
+            state.apply(forward_batch)
+
+    def check_complete(self) -> None:
+        missed = [
+            f"{_describe_layer(layer)}: {self._next.get(layer, 0)} of {len(states)}"
+            for layer, states in self._breaks.states.items()
+            if self._next.get(layer, 0) != len(states)
+        ]
+        if missed:
+            raise RuntimeError(
+                f"Prefill graph replay of {self._graph} did not run every "
+                "attention break its capture registered, so their attention "
+                f"state was never restored ({', '.join(missed)})."
+            )
 
 
 _recorded_breaks: ContextVar[PrefillAttentionBreaks | None] = ContextVar(
     "recorded_prefill_attention_breaks", default=None
 )
-_replayed_breaks: ContextVar[PrefillAttentionBreaks | None] = ContextVar(
-    "replayed_prefill_attention_breaks", default=None
+_replay: ContextVar[_PrefillAttentionReplay | None] = ContextVar(
+    "prefill_attention_replay", default=None
 )
 
 
@@ -127,30 +194,43 @@ def record_prefill_attention_breaks() -> Iterator[PrefillAttentionBreaks]:
 
 @contextmanager
 def replay_prefill_attention_breaks(
-    breaks: PrefillAttentionBreaks | None,
+    breaks: PrefillAttentionBreaks, graph: object
 ) -> Iterator[None]:
-    """Let each attention break of this replay restore its captured state."""
-    reset_token = _replayed_breaks.set(breaks)
+    """Let each attention break of one replay of ``graph`` restore its captured
+    state, and check on exit that every captured break ran."""
+    replay = _PrefillAttentionReplay(breaks, graph)
+    reset_token = _replay.set(replay)
     try:
         yield
     finally:
-        _replayed_breaks.reset(reset_token)
+        _replay.reset(reset_token)
+    replay.check_complete()
+
+
+@functools.cache
+def _warn_unrecorded_attention_break() -> None:
+    logger.warning(
+        "A breakable graph captured an eager attention break outside a prefill "
+        "graph capture that records it; its replay will not restore the "
+        "attention fields (mha_one_shot, mha_return_lse, "
+        "attn_attend_prefix_cache) that the skipped model code set."
+    )
 
 
 def note_prefill_attention_break(layer: object, forward_batch: "ForwardBatch") -> None:
-    """Capture side: runs in the layer's forward, which a replay skips."""
+    """Capture side: runs when a breakable capture registers the layer's eager
+    attention break, so it sees each break the replay will run, once."""
     breaks = _recorded_breaks.get()
-    if breaks is not None:
-        breaks.note(layer, PrefillAttentionState.of(forward_batch))
+    if breaks is None:
+        _warn_unrecorded_attention_break()
+        return
+    breaks.note(layer, PrefillAttentionState.of(forward_batch))
 
 
 def restore_prefill_attention_state(
     layer: object, forward_batch: "ForwardBatch"
 ) -> None:
     """Replay side: runs first in the eager break body, which a replay reruns."""
-    breaks = _replayed_breaks.get()
-    if breaks is None:
-        return
-    state = breaks.states.get(layer)
-    if state is not None and state != PrefillAttentionState.of(forward_batch):
-        state.apply(forward_batch)
+    replay = _replay.get()
+    if replay is not None:
+        replay.restore(layer, forward_batch)
