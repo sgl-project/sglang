@@ -1759,6 +1759,9 @@ class Envs:
     # Speculative decoding
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    # Temporary opt-in mitigation for malformed EAGLE draft top-k values.
+    # Off by default so the normal replay path is unchanged.
+    SGLANG_EAGLE_CLAMP_TOPK = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
