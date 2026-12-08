@@ -45,6 +45,7 @@ from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.decl import window_sub_pool_name
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
@@ -63,6 +64,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    get_spec,
 )
 from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
 from sglang.srt.utils import ceil_align, is_hip, is_npu
@@ -70,6 +72,7 @@ from sglang.srt.utils import ceil_align, is_hip, is_npu
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.tp_worker import BaseTpWorker
+    from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -240,6 +243,30 @@ def agree_on_stage_request_capacity(*, tp_worker: BaseTpWorker) -> None:
         allocator.agree_on_stage_shares(get_parallel().pp_group.cpu_group)
 
 
+def check_window_bands(
+    allocator: BaseTokenToKVPoolAllocator,
+    draft_window_reaches: Optional[dict[str, int]],
+) -> None:
+    """Every window band beside the target's window is one a draft reads, and
+    is named by that draft's reach plus the verify block."""
+    target = allocator.target_window_pool()
+    num_draft_tokens = get_spec().speculative_num_draft_tokens
+    for name in allocator.window_pool_names():
+        if name == target:
+            continue
+        reach = (draft_window_reaches or {}).get(name)
+        expected = (
+            None
+            if reach is None
+            else window_sub_pool_name(reach + int(num_draft_tokens))
+        )
+        if name != expected:
+            raise ValueError(
+                f"window band {name!r} does not match the draft's window: reach "
+                f"{reach}, {num_draft_tokens} draft tokens give {expected!r}"
+            )
+
+
 def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     """Resolve the retraction backend onto the config bags and return it.
 
@@ -408,6 +435,7 @@ def build_kv_cache(
     req_to_token_pool, token_to_kv_pool_allocator, sampling_params_pool = (
         tp_worker.get_memory_pool()
     )
+    check_window_bands(token_to_kv_pool_allocator, draft_window_reaches)
     # The tail a running request keeps of each window, which the prefix tree,
     # PD peers and admission read from the storage alone.
     kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(

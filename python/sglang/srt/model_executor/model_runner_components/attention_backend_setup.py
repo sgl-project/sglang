@@ -150,6 +150,32 @@ def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
     )
 
 
+def build_micro_batch_attention_backends(
+    *, model_runner: ModelRunner
+) -> list[AttentionBackend]:
+    """The two micro-batches' attention backends of a target runner's split
+    extend passes (`batch_overlap/prefill_micro_batches.py`), built as the
+    primary is."""
+    resolved = ResolvedAttentionBackendStr(
+        prefill=model_runner.prefill_attention_backend_str,
+        decode=model_runner.decode_attention_backend_str,
+    )
+    from sglang.srt.batch_overlap.prefill_micro_batches import MicroBatchKV
+
+    backends = []
+    link = MicroBatchKV()
+    for index in range(2):
+        attn_backend = _build_resolved_backend(
+            model_runner=model_runner, resolved=resolved, init_new_workspace=False
+        )
+        attn_backend.prefill_attention_backend_str = resolved.prefill
+        attn_backend.decode_attention_backend_str = resolved.decode
+        attn_backend.micro_batch_kv = link
+        attn_backend.micro_batch_index = index
+        backends.append(attn_backend)
+    return backends
+
+
 def get_attention_backend(
     *, model_runner: ModelRunner, init_new_workspace: bool = False
 ) -> AttentionBackend:

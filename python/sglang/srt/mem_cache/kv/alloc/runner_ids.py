@@ -322,11 +322,18 @@ class RunnerIds:
             self._full_v2p_table = None
             self._translate_full = None
             self.defer_read_translate = False
-            self._spaces = (
-                {IdSpaceKind.FULL: _target_swa_space(token_to_kv_pool_allocator)}
-                if getattr(token_to_kv_pool, "follows_target_swa_ids", False)
-                else token_to_kv_pool.id_spaces()
-            )
+            band = getattr(token_to_kv_pool, "follows_target_window", None)
+            if band is not None:
+                # The pool's rows are a target band's: its full ids are the band's.
+                self._spaces = {
+                    IdSpaceKind.FULL: token_to_kv_pool_allocator.window_id_space(band)
+                }
+            elif getattr(token_to_kv_pool, "follows_target_swa_ids", False):
+                self._spaces = {
+                    IdSpaceKind.FULL: _target_swa_space(token_to_kv_pool_allocator)
+                }
+            else:
+                self._spaces = token_to_kv_pool.id_spaces()
             parallel = get_parallel()
             if _is_npu and parallel.dcp_enabled and not is_draft_worker:
                 # An NPU DCP target writes its rank's share of the window in
@@ -366,9 +373,13 @@ class RunnerIds:
 
         self._token_to_kv_pool_allocator = token_to_kv_pool_allocator
 
+        # The row ids of a translated table: needed where this runner
+        # translates, or one of its sub-pools translates reads (a static
+        # target's window band).
         self._rows: Optional[torch.Tensor] = (
             torch.arange(req_to_token.shape[0], dtype=torch.int64, device=device)
             if self.is_translating
+            or any(space.read_v2p is not None for space in self._spaces.values())
             else None
         )
 
@@ -383,6 +394,12 @@ class RunnerIds:
         names the iteration's slots, or None when its pool has no such
         sub-pool."""
         return self._spaces.get(self.sub_pool_name(kind))
+
+    def has_space(self, space: Optional[IdSpace]) -> bool:
+        """Whether one of this runner's sub-pools is named by ``space``."""
+        return space is not None and any(
+            own.key == space.key for own in self._spaces.values()
+        )
 
     def ids_in(self, kind: str, virtual_ids: torch.Tensor) -> torch.Tensor:
         """``virtual_ids`` as this runner's ``kind`` sub-pool indexes them, for

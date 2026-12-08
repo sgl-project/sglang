@@ -251,6 +251,10 @@ class TreeComponent(ABC):
     # The slot family this class keeps (`kv.plan` TREE_*): what its values are
     # rows of. None when it keeps none of the storage families.
     family: Optional[str] = None
+    # Whether evicting this component's value off a node that stays (no leaf
+    # collapse) leaves every other component alone, and only the token
+    # slot's eviction takes it along.
+    evicts_alone: bool = False
 
     def __init__(
         self, cache: UnifiedRadixCache, params: CacheInitParams, slot: TreeSlot
@@ -477,6 +481,9 @@ class TreeComponent(ABC):
     def needs_incremental_backup(self, node: UnifiedTreeNode) -> bool:
         """Whether this component has new device data missing from Host."""
         return False
+
+    def on_insert_tail(self, node: UnifiedTreeNode, params: InsertParams) -> None:
+        """An insert ended on ``node``; only window slots act on it."""
 
     def refresh_lru(
         self,

@@ -34,28 +34,48 @@ def a16w16_is_tuned(m: int, n: int, k: int, has_bias: bool) -> bool:
     )
 
 
+def _flydsl_tuned_params(m: int, n: int, k: int, has_bias: bool) -> Optional[dict]:
+    """The FlyDSL kernel parameters AITER's bf16 table tuned for this shape, if it
+    picked FlyDSL there."""
+    from aiter.ops.flydsl import gemm_kernels
+    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+    config = get_GEMM_A16W16_tuned_config(
+        m, n, k, has_bias, str(torch.bfloat16), str(torch.bfloat16)
+    )
+    if config is None or config["libtype"] != "flydsl":
+        return None
+    return gemm_kernels.get_flydsl_hgemm_kernel_params(config["kernelName"])
+
+
+def _sums_out_of_order(params: Optional[dict]) -> bool:
+    # more than two K-split partials added atomically sum in a varying order; two
+    # added onto zero commute exactly
+    return params is not None and params["split_k"] > 2
+
+
+@functools.lru_cache(maxsize=4096)
+def a16w16_sums_out_of_order(m: int, n: int, k: int, has_bias: bool) -> bool:
+    """Whether AITER's tuned bf16 GEMM for this shape (gfx950 FlyDSL) adds more than
+    two K-split partials atomically, so its result varies run to run."""
+    return _is_gfx95 and _sums_out_of_order(_flydsl_tuned_params(m, n, k, has_bias))
+
+
 @functools.lru_cache(maxsize=4096)
 def _a16w16_flydsl_launch(m: int, n: int, k: int) -> Optional[dict]:
     """The FlyDSL tile AITER's bf16 table tuned for this shape, if it picked FlyDSL.
 
     Where the table picked another library at this M, the FlyDSL tile tuned at the
     nearest M takes it (a tile runs at any M); measured within ~0.2 us at decode M.
+    Tiles whose K splits would sum out of order are skipped.
     """
-    from aiter.ops.flydsl import gemm_kernels
-    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
-
     keys = ("block_m", "block_n", "block_k", "stages", "split_k")
     keys += ("m_waves", "n_waves", "k_waves", "group_m", "use_half_tile_interleaved")
     for cand in (m, m + 8, m - 8, 2 * m, m // 2, m + 16, m - 16):
         if cand <= 0:
             continue
-        config = get_GEMM_A16W16_tuned_config(
-            cand, n, k, False, str(torch.bfloat16), str(torch.bfloat16)
-        )
-        if config is None or config["libtype"] != "flydsl":
-            continue
-        p = gemm_kernels.get_flydsl_hgemm_kernel_params(config["kernelName"])
-        if p is not None:
+        p = _flydsl_tuned_params(cand, n, k, False)
+        if p is not None and not _sums_out_of_order(p):
             return {key: p[key] for key in keys}
     return None
 

@@ -833,12 +833,32 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return key
         return dataclasses.replace(key, logits_variant=logits_variant)
 
+    def _logits_variants(self, bs: int) -> tuple:
+        """The logits formats captured for graph batch size ``bs``: with a row band
+        (``verify_shard_min_rows``), the one its rows take; otherwise every variant."""
+        processor = self._verify_logits_processor
+        if processor is None or processor.verify_shard_min_rows is None:
+            return self.logits_graph_variants
+        return (self._band_logits_variant(processor, bs),)
+
+    def _band_logits_variant(self, processor: LogitsProcessor, bs: int) -> str:
+        if processor.verify_rows_use_vocab_shards(bs * self.captured_req_width):
+            return VERIFY_VOCAB_SHARDS
+        return VERIFY_FULL_LOGITS
+
     def _resolve_logits_variant(
-        self, forward_batch: ForwardBatch, *, padded: bool = False
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        padded: bool = False,
+        bs: Optional[int] = None,
     ) -> Optional[str]:
+        """``bs``: the graph's batch size, which a row band decides by."""
         processor = self._verify_logits_processor
         if processor is None:
             return None
+        if processor.verify_shard_min_rows is not None:
+            return self._band_logits_variant(processor, bs)
         # The full-logits graph gathers the vocabulary of every padding row too;
         # a padded replay keeps shards so the consumer gathers only real rows.
         if padded or processor.verify_uses_vocab_shards(forward_batch):
@@ -1044,7 +1064,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     else None
                 ),
             ),
-            self._resolve_logits_variant(forward_batch),
+            self._resolve_logits_variant(forward_batch, bs=cuda_graph_bs),
         )
 
         is_bs_supported = (
@@ -1472,7 +1492,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 with capture_lora_variant(variant_label):
                     for attention_variant in attention_variants:
                         _set_capture_attention_variant(attention_variant)
-                        for logits_variant in self.logits_graph_variants:
+                        for logits_variant in self._logits_variants(bs):
                             self._set_profile_trace_tag(
                                 bs,
                                 variant_label,
@@ -1745,6 +1765,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     padded=self._replay_pads_rows(
                         raw_bs=self.raw_bs, bs=self.bs, is_ragged=is_ragged
                     ),
+                    bs=self.bs,
                 ),
             )
             return
@@ -1866,6 +1887,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 padded=self._replay_pads_rows(
                     raw_bs=raw_bs, bs=bs, is_ragged=is_ragged
                 ),
+                bs=bs,
             ),
         )
 

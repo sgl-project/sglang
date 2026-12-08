@@ -81,7 +81,7 @@ def sampling_accept_commit_lens(
     draft_block = DraftBlockResult(
         draft_tokens=draft_tokens,
         corrected_logits=(
-            None if draft_sampler.greedy_draft else draft_sampler.step_logits[:bs]
+            None if draft_sampler.greedy_draft else draft_sampler.step_logits_rows(bs)
         ),
         greedy_mask=params.greedy_mask[:bs],
         temperatures=params.temperatures[:bs],
@@ -164,13 +164,18 @@ class DsparkSamplingAcceptGraph:
         if self.disabled:
             return None
         draft_sampler = self._resolve_draft_sampler()
-        if draft_sampler is None or (
-            not draft_sampler.greedy_draft and draft_sampler.step_logits is None
-        ):
+        if draft_sampler is None:
             return None
         epilogue = self._epilogue
         graph_bs = min((b for b in epilogue.static_io if b >= bs), default=None)
         if graph_bs is None:
+            return None
+        # the step logits the block was drafted with (the sampler's buffer, or the
+        # Markov chain launch's where it drafted the block)
+        step_logits = (
+            None if draft_sampler.greedy_draft else draft_sampler.step_logits_rows(graph_bs)
+        )
+        if not draft_sampler.greedy_draft and step_logits is None:
             return None
         io = epilogue.static_io[graph_bs]
         # The replayed verify graph must be the one whose buffers were recorded.
@@ -180,9 +185,7 @@ class DsparkSamplingAcceptGraph:
             graph_bs,
             io.logits.data_ptr(),
             draft_sampler.params.temperatures.data_ptr(),
-            0
-            if draft_sampler.step_logits is None
-            else draft_sampler.step_logits.data_ptr(),
+            0 if step_logits is None else step_logits.data_ptr(),
         )
         region = partial(
             epilogue.run_static,

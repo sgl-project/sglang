@@ -4,7 +4,7 @@ import dataclasses
 import time
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
-from enum import Enum, auto
+from enum import Enum, IntEnum, auto
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -84,6 +84,18 @@ class MatchPrefixParams:
     req: Optional[Req] = None
 
 
+class TailKind(IntEnum):
+    """How an insert ended, which ranks the window tail it leaves for
+    eviction: a lower kind goes first."""
+
+    # A finished request's prompt and output.
+    REQUEST_END = 0
+    # A prefill chunk's end, which no later chunk reads.
+    CHUNK_END = 1
+    # A prompt end, a fork, or a tail a match has read.
+    ORDINARY = 2
+
+
 @dataclasses.dataclass
 class InsertParams:
     """Unified parameters for insert across different cache types"""
@@ -114,6 +126,8 @@ class InsertParams:
     # SWA specific
     prev_prefix_len: int = 0
     swa_branching_seqlen: Optional[int] = None
+    # How the insert ended (`TailKind`).
+    tail_kind: TailKind = TailKind.ORDINARY
 
     # General
     component_evicted_seqlens: dict[ComponentType, int] = dataclasses.field(
@@ -264,6 +278,11 @@ class IncLockRefResult:
     component_host_lock_uuids: dict[ComponentType, Optional[int]] = dataclasses.field(
         default_factory=dict
     )
+    # Each non-gating window's tokens live on the device in the run ending at
+    # the locked node, as the lock found them.
+    window_live_lengths: dict[ComponentType, int] = dataclasses.field(
+        default_factory=dict
+    )
 
     def set_lock_uuid(
         self,
@@ -324,6 +343,8 @@ class TreeLock:
     node: Any
     receipt: DecLockRefParams
     swa_released: bool = False
+    # Each non-gating window's live tokens at the locked node, by sub-pool.
+    window_live_lengths: Mapping[str, int] = MappingProxyType({})
 
 
 @dataclasses.dataclass
@@ -398,19 +419,26 @@ class MatchResult(NamedTuple):
     # its device pool: by tree slot id inside the tree, by sub-pool name once
     # the cache hands the match out (`with_window_hits_by_sub_pool`).
     window_host_hit_lengths: Mapping[ComponentType | str, int] = MappingProxyType({})
+    # Each non-gating window's floor: the first prefix position whose window
+    # rows are live on the device. Keyed like ``window_host_hit_lengths``.
+    window_floors: Mapping[ComponentType | str, int] = MappingProxyType({})
 
     def with_window_hits_by_sub_pool(
         self, sub_pool_of_slot: Callable[[ComponentType], str]
     ) -> MatchResult:
-        """This match with each window's host hit keyed by its sub-pool's name
-        instead of its tree slot id, as the cache hands a match out."""
-        if not self.window_host_hit_lengths:
+        """This match with each window's host hit and floor keyed by its
+        sub-pool's name instead of its tree slot id, as the cache hands a
+        match out."""
+        if not self.window_host_hit_lengths and not self.window_floors:
             return self
         return self._replace(
             window_host_hit_lengths={
                 sub_pool_of_slot(slot): n
                 for slot, n in self.window_host_hit_lengths.items()
-            }
+            },
+            window_floors={
+                sub_pool_of_slot(slot): n for slot, n in self.window_floors.items()
+            },
         )
 
 
@@ -594,19 +622,16 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Give back ascending, disjoint, half-open row-position ranges
         of the ``kv`` record's row; one call keeps a shared page freed once.
         """
-        from sglang.srt.mem_cache.common import free_kv_row_segments
-        from sglang.srt.mem_cache.kv.advance import coalesce_ranges
+        from sglang.srt.mem_cache.common import free_kv_row
 
-        allocator = self.token_to_kv_pool_allocator
-        row = self.req_to_token_pool.req_to_token[kv.req_pool_idx]
         # Adjacent pieces whose seam falls inside one (DCP-widened) page would
-        # free that page twice; the allocator rejects that, so merge them first.
-        global_page_size = self.logical_page_size
-        free_kv_row_segments(
-            allocator,
-            [(row[start:end], start) for start, end in coalesce_ranges(ranges)],
-            window_evicted_seqlen=kv.get_evicted_seqlen(window_sub_pool_of(allocator)),
-            window_dead_lo=kv.window_dead_lo(global_page_size),
+        # free that page twice; free_kv_row merges them first.
+        free_kv_row(
+            self.token_to_kv_pool_allocator,
+            self.req_to_token_pool.req_to_token[kv.req_pool_idx],
+            kv,
+            ranges,
+            page_size=self.logical_page_size,
         )
 
     @abstractmethod

@@ -80,6 +80,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
 from sglang.srt.mem_cache.common import (
+    lock_matched_prefix,
     match_kv_cache,
     prefill_load_tokens,
     touch_waiting_prefix,
@@ -2470,7 +2471,7 @@ class PrefillAdder:
     ) -> None:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
-        req.lock = self.tree_cache.lock(req.last_node)
+        lock_matched_prefix(req, self.tree_cache)
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req

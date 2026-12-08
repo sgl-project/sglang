@@ -265,6 +265,7 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_num_draft_tokens",
     "speculative_dflash_block_size",
     "speculative_dspark_block_size",
+    "speculative_dspark_draft_window",
     "speculative_dspark_sps_table_path",
     "speculative_dspark_confidence_sts_path",
     "speculative_dspark_align_verify_tokens_to_graph_tier",
@@ -607,5 +608,6 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_delayer_kv_high_watermark",
     "disable_mamba_decode_tracking",
     "_moe_a2a_backend_explicitly_set",
+    "draft_window_band_tokens",
 )
 # fmt: on

@@ -11,7 +11,8 @@ import copy
 import functools
 import logging
 import re
-from typing import Iterable, Optional, Sequence, Tuple, Union
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Iterable, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -28,7 +29,13 @@ from sglang.kernels.ops.communication.ergo_boundary import (
     owned_rows,
     plan_for,
 )
+from sglang.kernels.ops.communication.ergo_seq_exchange import (
+    ErgoSeqExchange,
+    Pending,
+)
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+from sglang.kernels.ops.gemm.splitk_bf16_gemm import warm_splitk_gemm
+from sglang.kernels.ops.sampling.softmax_triton import warm_temperature_softmax
 from sglang.kernels.ops.layernorm.ergo_norm_residual import (
     ergo_moe_out_norm_residual_norm,
     ergo_norm_residual_norm,
@@ -49,6 +56,12 @@ from sglang.kernels.ops.moe.ergo import (
     pack_shared_routed,
 )
 from sglang.kernels.ops.moe.ergo_router_gemv import router_gemv, router_gemv_covered
+from sglang.srt.batch_overlap.prefill_micro_batches import (
+    MAX_MICRO_BATCH_TOKENS,
+    MICRO_BATCH_BUILD_TOKENS,
+    micro_batch_stages,
+    prefill_micro_batches_enabled,
+)
 from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -101,6 +114,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     precompile_splitk_tactics,
     register_bf16_splitk_tactics,
+    warm_aiter_bf16_linears,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
@@ -111,6 +125,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
+    ForwardContext,
+    forward_context,
     get_attn_backend,
     get_forward_context,
     has_forward_context,
@@ -124,12 +140,33 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.models import ergo_lowb_run
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_memory,
+    get_parallel,
+    get_server_args,
+)
 from sglang.srt.utils import is_gfx95_supported, is_hip
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+
+
+def _max_pass_rows() -> int:
+    """The most rows one forward pass can hold under this server's prefill limits."""
+    args = get_server_args()
+    return max(args.chunked_prefill_size or 0, args.max_prefill_tokens or 0)
+
+
+def _kv_cache_dtype(compute_dtype: torch.dtype) -> torch.dtype:
+    """The KV cache's element dtype under this server's --kv-cache-dtype."""
+    if str(get_server_args().kv_cache_dtype).startswith("fp8_e4m3"):
+        return torch.float8_e4m3fn
+    return compute_dtype
 
 
 # Decode and target-verify batches of up to this many rows run this rank's shared expert slice's up projection in
@@ -341,6 +378,30 @@ def _prefill_seq_shard(
     return seq_shard
 
 
+@dataclass
+class _MicroBatch:
+    """One micro-batch of `ErgoModel.forward_micro_batches`: its forward batch, the
+    forward context of its attention backend, and this rank's rows of it."""
+
+    forward_batch: ForwardBatch
+    ctx: ForwardContext
+    shard: _SeqShard
+    # fp32 residual stream of this rank's rows.
+    residual: torch.Tensor
+    # The exchange in flight, waited by the next segment of this micro-batch.
+    pending: Optional[Pending] = None
+    # The shared expert's output on this rank's rows, before its norm.
+    shared: Optional[torch.Tensor] = None
+    # The last layer's output on this rank's rows.
+    hidden: Optional[torch.Tensor] = None
+    # The aux captures of this rank's rows, packed as the logits processor packs
+    # them (capture i in columns [i * hidden, (i + 1) * hidden)).
+    aux: Optional[torch.Tensor] = None
+
+    def scope(self):
+        return forward_context(self.ctx, forward_batch=self.forward_batch)
+
+
 class ErgoModel(nn.Module):
     def __init__(
         self,
@@ -371,6 +432,24 @@ class ErgoModel(nn.Module):
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         if _PREFILL_SEQ_PARALLEL and not (is_dp_attention_enabled()):
             get_multimem_plane(config.hidden_size)
+        if prefill_micro_batches_enabled():
+            if get_memory().enable_unified_memory:
+                raise ValueError(
+                    "Split sequence-parallel extends do not support "
+                    "--enable-unified-memory: its read tables are indexed by the "
+                    "whole batch's rows"
+                )
+            for layer in self.layers:
+                ffn = layer.feed_forward
+                if isinstance(ffn, ErgoMoEFeedForward) and not (
+                    ffn.allreduce_ep
+                    and (not ffn.shard_shared_expert or ffn.prefill_shared_up is not None)
+                ):
+                    raise ValueError(
+                        "Split sequence-parallel extends need all-reduce EP "
+                        "(--moe-a2a-backend none) with the whole shared expert on "
+                        "every rank"
+                    )
         # A collective: every rank of the attention TP group maps the others'
         # boundary buffers here, before the KV cache is sized.
         self.boundary = _make_boundary(config)
@@ -508,6 +587,186 @@ class ErgoModel(nn.Module):
         self.boundary.begin_step()
         return self.boundary
 
+    @torch.no_grad()
+    def build_micro_batch_kernels(self, exchange: ErgoSeqExchange) -> None:
+        """Runs, on zeros, the kernels a split extend pass runs at every class of
+        micro-batch size (each size up to MAX_MICRO_BATCH_TOKENS, rows that are and
+        are not a multiple of 16), so that no first pass loads or compiles one while
+        serving: attention projections and norms and the second micro-batch's
+        attention variants, a rank's norms, blends and shared expert, the routed
+        experts (dense MLP) over every row, and the exchange's sum. Weights are
+        only read."""
+        device = self.layers[0].attention_norm.weight.device
+        # The dense first block and a MoE block: every other block repeats their kernels.
+        blocks = (
+            self.layers[0],
+            next(b for b in self.layers if isinstance(b.feed_forward, ErgoMoEFeedForward)),
+        )
+        saved_is_extend_in_batch = get_is_extend_in_batch()
+        set_is_extend_in_batch(True)
+        try:
+            self._build_micro_batch_kernels(blocks, exchange, device)
+        finally:
+            set_is_extend_in_batch(saved_is_extend_in_batch)
+
+    def _build_micro_batch_kernels(self, blocks, exchange, device) -> None:
+        hidden = self.config.hidden_size
+        for tokens in MICRO_BATCH_BUILD_TOKENS:
+            rows = torch.zeros(tokens, hidden, dtype=self.compute_dtype, device=device)
+            own = rows[: -(-tokens // 4)]
+            residual = torch.zeros_like(own, dtype=torch.float32)
+            blocks4 = [own] * 4  # the sequence exchange's reduce-scatter blocks
+            for block in blocks:
+                block.attention.build_extend_kernels(rows)
+                residual, ffn_input = block.blend_attention(blocks4, residual)
+                ffn = block.feed_forward
+                ffn.partial_sums(rows)
+                exchange.build_sum(own.shape[0])
+                ffn_output = blocks4
+                if isinstance(ffn, ErgoMoEFeedForward):
+                    ffn_output = ffn.combine(ffn.shared_rows(ffn_input), own, self.compute_dtype)
+                block.blend_ffn(ffn_output, residual, self.norm)
+
+    @torch.no_grad()
+    def forward_micro_batches(
+        self,
+        input_ids: torch.Tensor,
+        micro_batches: Sequence[tuple[ForwardBatch, AttentionBackend]],
+        exchange: ErgoSeqExchange,
+    ) -> tuple[torch.Tensor, Optional[AuxHiddenStates]]:
+        """`forward` of a sequence-parallel extend pass cut into two micro-batches
+        (`batch_overlap/prefill_micro_batches.py`), each a forward batch planned on
+        its own attention backend, with its own rows on every rank. The
+        micro-batches' layers interleave on the stream so each reduce-scatter and
+        all-gather moves on the copy engines while the other micro-batch computes.
+        B runs half a layer behind A, so a rank whose routed experts are slow in one
+        layer keeps the others busy with the other micro-batch instead of holding
+        them at its reduce-scatter (`lagged_stages`); per layer L:
+
+            A.attn(L)  B.mid(L-1)  A.mid(L)  B.ffn(L-1)  A.ffn(L)  B.end(L-1)  A.end(L)  B.attn(L)
+
+        Shorter passes run the FFN once over both micro-batches' rows, so the
+        experts' weights are read once a layer (`shared_ffn_stages`):
+
+            A.attn(L)  B.attn(L)  A.mid(L)  B.mid(L)  ffn(L)  A.end(L)  B.end(L)
+
+        attn: attention over every row, reduce-scatter of wo's partial sums
+        started; mid: their sum blended into the residual stream, gather of the FFN
+        input started, the shared expert on this rank's rows; ffn: this rank's
+        routed experts (the dense MLP) over every row, reduce-scatter of their
+        partial sums started; end: their sum blended, gather of the next attention
+        input started. Each exchange is waited right before the work that reads
+        it."""
+        hidden_size = self.config.hidden_size
+        group = get_parallel().attn_tp_group
+        ctx = get_forward_context()
+        embeds = self.tok_embeddings(input_ids).float()
+        mbs, first = [], 0
+        for forward_batch, attn_backend in micro_batches:
+            shard = _SeqShard(forward_batch.input_ids.shape[0], group, hidden_size=hidden_size)
+            mbs.append(
+                _MicroBatch(
+                    forward_batch=forward_batch,
+                    ctx=replace(
+                        ctx,
+                        attn_backend=attn_backend,
+                        tbo_parent_token_range=forward_batch.tbo_parent_token_range,
+                    ),
+                    shard=shard,
+                    residual=shard.shard(embeds[first : first + shard.num_tokens]),
+                )
+            )
+            first += shard.num_tokens
+        num_tokens = first
+        aux_columns = {
+            layer_id: slice(i * hidden_size, (i + 1) * hidden_size)
+            for i, layer_id in enumerate(sorted(self.aux_capture_layer_ids))
+        }
+        if aux_columns:
+            for mb in mbs:
+                mb.aux = embeds.new_empty(
+                    (mb.shard.rows, len(aux_columns) * hidden_size),
+                    dtype=self.compute_dtype,
+                )
+        next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
+        for mb_index, layer_id, stage in micro_batch_stages(num_tokens, len(self.layers)):
+            layer = self.layers[layer_id]
+            ffn = layer.feed_forward
+            moe = isinstance(ffn, ErgoMoEFeedForward)
+            if mb_index is None:  # the FFN over both micro-batches' rows, in token order
+                rows = torch.cat(
+                    [exchange.wait_all_gather(mb.pending)[: mb.shard.num_tokens] for mb in mbs]
+                )
+                partial, row = ffn.partial_sums(rows), 0
+                for mb in mbs:
+                    mb_partial = partial[row : row + mb.shard.num_tokens]
+                    mb.pending = exchange.issue_reduce_scatter(mb.shard.pad(mb_partial))
+                    row += mb.shard.num_tokens
+                continue
+            mb = mbs[mb_index]
+            with mb.scope():
+                if stage == "start":
+                    hidden = exchange.gather_rows(mb.shard.rows)
+                    hidden.copy_(layer.attention_norm(mb.residual))
+                    mb.pending = exchange.issue_all_gather(hidden)
+                elif stage == "attn":
+                    rows = exchange.wait_all_gather(mb.pending)[: mb.shard.num_tokens]
+                    partial = layer.attention.forward_gathered(
+                        rows,
+                        positions=mb.forward_batch.positions,
+                        forward_batch=mb.forward_batch,
+                    )
+                    mb.pending = exchange.issue_reduce_scatter(mb.shard.pad(partial))
+                elif stage == "mid":
+                    mb.residual, ffn_input = layer.blend_attention(
+                        exchange.wait_reduce_scatter_blocks(mb.pending),
+                        mb.residual,
+                        out=exchange.gather_rows(mb.shard.rows),
+                    )
+                    mb.pending = exchange.issue_all_gather(ffn_input)
+                    if moe:
+                        mb.shared = ffn.shared_rows(ffn_input)
+                elif stage == "ffn":
+                    rows = exchange.wait_all_gather(mb.pending)[: mb.shard.num_tokens]
+                    mb.pending = exchange.issue_reduce_scatter(
+                        mb.shard.pad(ffn.partial_sums(rows))
+                    )
+                else:  # end
+                    ffn_output = (
+                        ffn.combine(
+                            mb.shared,
+                            exchange.wait_reduce_scatter(mb.pending),
+                            self.compute_dtype,
+                        )
+                        if moe
+                        else exchange.wait_reduce_scatter_blocks(mb.pending)
+                    )
+                    last = layer_id + 1 == len(self.layers)
+                    mb.residual, mb.hidden = layer.blend_ffn(
+                        ffn_output,
+                        mb.residual,
+                        next_norms[layer_id],
+                        out=None if last else exchange.gather_rows(mb.shard.rows),
+                    )
+                    if layer_id in aux_columns:
+                        mb.aux[:, aux_columns[layer_id]].copy_(mb.residual)
+                    if not last:
+                        mb.pending = exchange.issue_all_gather(mb.hidden)
+        # Each micro-batch's gather writes its padded rows in place after the
+        # previous micro-batch's tokens; the next gather overwrites the padding.
+        rows = num_tokens - mbs[-1].shard.num_tokens + mbs[-1].shard.padded_tokens
+        hidden_states = mbs[0].hidden.new_empty((rows, hidden_size))
+        aux = mbs[0].aux.new_empty((rows, mbs[0].aux.shape[1])) if aux_columns else None
+        first = 0
+        for mb in mbs:
+            end = first + mb.shard.padded_tokens
+            group.all_gather_into_tensor(hidden_states[first:end], mb.hidden)
+            if aux is not None:
+                group.all_gather_into_tensor(aux[first:end], mb.aux)
+            first += mb.shard.num_tokens
+        return hidden_states[:num_tokens], None if aux is None else aux[:num_tokens]
+
+
 class ErgoForCausalLM(nn.Module):
     def __init__(
         self,
@@ -527,6 +786,18 @@ class ErgoForCausalLM(nn.Module):
         self.logits_processor = LogitsProcessor(config)
         self._weights_loaded = False
         self.vr_gemm_table = _register_vr_gemm_table()
+        # A collective (IPC and copy-engine setup) on every rank, before the KV
+        # cache is sized and CUDA graphs are captured: the exchange of split
+        # sequence-parallel extend passes.
+        self.micro_batch_exchange = (
+            ErgoSeqExchange(
+                get_parallel().attn_tp_group,
+                max_tokens=MAX_MICRO_BATCH_TOKENS,
+                hidden=config.hidden_size,
+            )
+            if prefill_micro_batches_enabled()
+            else None
+        )
 
     def make_shard_accept(self) -> Optional[ergo_lowb_run.ShardAccept]:
         """For DSpark's verify: the fused sampling accept of target verifies of up to
@@ -537,8 +808,25 @@ class ErgoForCausalLM(nn.Module):
         return ergo_lowb_run.ShardAccept(self.config.vocab_size, self.output.weight.device)
 
     def precompile_kernels_after_loading(self) -> None:
-        # The fused MoE launch's variants, built here so that none builds once the
-        # server serves.
+        from sglang.srt.layers.sampler import warm_torch_sampling
+
+        # Every variant of the kernels whose variants depend on the batch, and the
+        # lazily loaded sampling kernels, built here so that none builds or loads
+        # once the server serves.
+        device = self.output.weight.device
+        if _is_hip and is_gfx95_supported():
+            warm_splitk_gemm(device)
+        warm_temperature_softmax(self.config.vocab_size, device)
+        warm_torch_sampling(self.config.vocab_size, device)
+        warm_aiter_bf16_linears(self, _max_pass_rows())
+        kv_dtype = _kv_cache_dtype(self.model.compute_dtype)
+        built = set()
+        for layer in self.model.layers:
+            if layer.attention.attn.sliding_window_size not in built:
+                built.add(layer.attention.attn.sliding_window_size)
+                layer.attention.build_extend_attention(kv_dtype)
+        if self.micro_batch_exchange is not None:
+            self.model.build_micro_batch_kernels(self.micro_batch_exchange)
         boundary = self.model.boundary
         if boundary is not None:
             moe = next(
@@ -564,10 +852,18 @@ class ErgoForCausalLM(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
+        micro_batches: Optional[Sequence[tuple[ForwardBatch, AttentionBackend]]] = None,
     ) -> LogitsProcessorOutput:
-        hidden_states, aux_hidden_states = self.model(
-            input_ids, positions, forward_batch, input_embeds
-        )
+        """`micro_batches`: the two halves of a split extend pass in token order,
+        each planned on its attention backend; the logits are the whole pass's."""
+        if micro_batches is None:
+            hidden_states, aux_hidden_states = self.model(
+                input_ids, positions, forward_batch, input_embeds
+            )
+        else:
+            hidden_states, aux_hidden_states = self.model.forward_micro_batches(
+                input_ids, micro_batches, self.micro_batch_exchange
+            )
         return self.logits_processor(
             input_ids,
             hidden_states,
@@ -907,6 +1203,8 @@ class ErgoAttention(nn.Module):
             parallel_group="attn_tp",
             use_dp_attention_reduce=True,
         )
+        # the projections' verify-width GEMMs run on the split-K kernel tuned for them
+        self.wqkv.splitk_gemm = self.wo.splitk_gemm = True
         self.q_norm = ErgoRMSNorm(config.head_dim, config.rms_norm_eps)
         self.k_norm = ErgoRMSNorm(config.head_dim, config.rms_norm_eps)
         self.rotary_emb = (
@@ -932,6 +1230,8 @@ class ErgoAttention(nn.Module):
             sliding_window_size=config.local_attention_window - 1 if is_local else -1,
             prefix=add_prefix("attn", prefix),
         )
+        # prefill and extend dots with an 8-bit cache's prefix K/V widened to bf16
+        self.attn.extend_bf16_dot = True
 
     def forward(
         self,
@@ -961,6 +1261,22 @@ class ErgoAttention(nn.Module):
             self.wo(attention_output, skip_all_reduce=True, output_tensor=partial_out)
             return partial_out
         output, _ = self.wo(attention_output)
+        return output
+
+    def forward_gathered(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """`wo`'s partial sums [num_tokens, hidden] of every token row given, not
+        reduced over the attention TP group: the sequence-parallel path without its
+        gather and reduce-scatter, for a caller that runs those itself."""
+        output, _ = self.wo(
+            self._attend(hidden_states, positions, forward_batch),
+            skip_all_reduce=True,
+        )
         return output
 
     def _attend(
@@ -1002,6 +1318,27 @@ class ErgoAttention(nn.Module):
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
         return q, k, v
+
+    def build_extend_kernels(self, rows: torch.Tensor) -> None:
+        """Runs this layer's extend projections, norms and RoPE on `rows` (zeros
+        of every row of a pass)."""
+        qkv, _ = self.wqkv(rows)
+        q, k, v = self._norm_rope(qkv, torch.arange(rows.shape[0], device=rows.device))
+        self.wo(torch.zeros_like(q), skip_all_reduce=True)
+
+    def build_extend_attention(self, kv_dtype: torch.dtype) -> None:
+        """Compiles every variant of this layer's extend attention kernel."""
+        from sglang.kernels.ops.attention.extend_attention import build_extend_variants
+
+        build_extend_variants(
+            num_heads=self.attn.tp_q_head_num,
+            num_kv_heads=self.attn.tp_k_head_num,
+            head_dim=self.head_dim,
+            kv_dtype=kv_dtype,
+            sliding_window_size=self.attn.sliding_window_size,
+            scale=self.attn.scaling,
+            bf16_dot=self.attn.extend_bf16_dot,
+        )
 
     def _can_fuse_qk(self, qkv: torch.Tensor) -> bool:
         return (

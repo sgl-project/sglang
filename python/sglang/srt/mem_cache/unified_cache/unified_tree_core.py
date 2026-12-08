@@ -445,6 +445,28 @@ class UnifiedLRUList:
     def get_lru_no_lock(self):
         return self.get_prev_no_lock(self.tail, check_id=False)
 
+    def get_prev_no_lock_where(
+        self,
+        node: Optional[UnifiedTreeNode],
+        predicate: Callable[[UnifiedTreeNode], bool],
+    ) -> Optional[UnifiedTreeNode]:
+        """The nearest unlocked node before ``node`` (the LRU end when None)
+        that satisfies ``predicate``, within the unreferenced partition when
+        sessions partition the list."""
+        pt = self._pt
+        ct = self.component_type
+        stop = self.head if self.mid is None else self.mid
+        x = (self.tail if node is None else node).lru_prev[pt]
+        while x is not stop:
+            if (
+                x is not self.cursor
+                and x.component_data[ct].lock_ref == 0
+                and predicate(x)
+            ):
+                return x
+            x = x.lru_prev[pt]
+        return None
+
     def get_lru_no_host_lock(self):
         return self.get_prev_no_host_lock(self.tail, check_id=False)
 
@@ -1644,6 +1666,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 component.refresh_lru(
                     LRURefreshPhase.INSERT_END, state.target_node, self.root_node
                 )
+                component.on_insert_tail(state.target_node, state.params)
 
         if self._should_backup_after_insert(state):
             state.pending_actions.append(
@@ -2498,6 +2521,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         is_leaf: bool,
     ) -> bool:
         """Return whether a component is an unlocked cascade-eviction target."""
+        if not is_leaf and (
+            trigger.evicts_alone
+            or (comp.evicts_alone and trigger.component_type != BASE_COMPONENT_TYPE)
+        ):
+            return False
         trigger_priority = trigger.eviction_priority(is_leaf)
         if comp.eviction_priority(is_leaf) > trigger_priority:
             return False

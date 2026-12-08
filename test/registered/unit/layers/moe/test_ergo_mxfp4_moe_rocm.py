@@ -1609,13 +1609,16 @@ class TestErgoMoERandom(_ErgoMoECase):
 class TestLargeMRoutesRandom(_ErgoMoECase):
     def test_load_builds_every_pass_size(self):
         """A random layer's large-M path as an EP4 rank (router, large-M experts, indexed route norm and sum) builds
-        no Triton kernel after load at 513-8192 rows (row counts a multiple of 16 or not), with the padding count a
-        server passes, with padding rows and without a count; variants counted as in
+        no Triton kernel after load at 513-8192 rows (row counts a multiple of 16 or not), with the padding counts a
+        server passes (a whole pass's own count; a split pass's micro-batch counts, elements of one two-count tensor,
+        so the second's is not 16-byte aligned), with padding rows and without a count; variants counted as in
         test_build_compiles_every_pass_size."""
         from sglang.kernels.ops.moe import moe_fused_gate
         from sglang.kernels.ops.moe import mxfp4_w4a16_moe_large_m_rocm as large_m
         from sglang.kernels.ops.moe.ep_moe_kernels import _expert_rmsnorm_weighted_sum_indexed_kernel
         from sglang.kernels.ops.moe.mxfp4_w4a16_moe_rocm import M_SPLIT
+        from sglang.srt.batch_overlap.prefill_micro_batches import micro_batch_split_point
+        from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
 
         kernels = (
             moe_fused_gate._router_triton_kernel,
@@ -1635,6 +1638,16 @@ class TestLargeMRoutesRandom(_ErgoMoECase):
         calls = []
         for num_tokens in (M_SPLIT + 1, 777, 1000, 2048, 3001, 4096, 8192):
             calls += [(num_tokens, count(num_tokens)), (num_tokens, count(num_tokens - 5)), (num_tokens, None)]
+        for num_tokens in (5003, 8192):
+            cut, _, _ = micro_batch_split_point([num_tokens])
+            # as compute_tbo_children_num_token_non_padded_raw puts them on the server's device
+            halves = count(
+                TboForwardBatchPreparer._split_num_token_non_padded(
+                    tbo_split_token_index=cut, num_token_non_padded=num_tokens
+                )
+            )
+            self.assertNotEqual(halves[1].data_ptr() % 16, 0)
+            calls += [(cut, halves[0]), (num_tokens - cut, halves[1])]
         for num_tokens, num_valid in calls:
             x = self._inputs(config, num_tokens, seed=300 + num_tokens)
             with torch.no_grad(), harness.ergo_context(ep_size=4, ep_rank=1):
@@ -1642,7 +1655,8 @@ class TestLargeMRoutesRandom(_ErgoMoECase):
             self.assertGreater(out.abs().max().item(), 0.0)
             tag = f"T={num_tokens} count={None if num_valid is None else int(num_valid)}"
             self.assertEqual([_triton_variants(k) for k in kernels], built, tag)
-        print(f"[ergo-moe] large-M path builds at load {built} (router, experts, route sum); none at 513-8192 rows", flush=True)
+        print(f"[ergo-moe] large-M path builds at load {built} (router, experts, route sum); none at 513-8192 rows "
+              "or split-pass micro-batches", flush=True)
 
 
 @unittest.skipUnless(is_hip(), "requires ROCm")

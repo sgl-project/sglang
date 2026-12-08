@@ -361,6 +361,8 @@ class _PoolSizes(msgspec.Struct, frozen=True, kw_only=True):
     c128_state_dtype: Optional[torch.dtype]
     unified_memory_pool_bytes: Optional[int] = None
     unified_total_bytes: Optional[int] = None
+    # The target window band a draft pool follows (MemoryPoolConfig).
+    draft_window_band: Optional[str] = None
 
 
 def host_only_mamba_checkpoint() -> bool:
@@ -767,6 +769,7 @@ class KVCacheConfigurator:
             c4_state_dtype=c4_state_dtype,
             c128_state_dtype=c128_state_dtype,
             unified_total_bytes=config.unified_total_bytes,
+            draft_window_band=config.draft_window_band,
         )
 
     def _init_pools(
@@ -881,6 +884,11 @@ class KVCacheConfigurator:
                             draft_virtual_id_space
                         )
                 sizes = msgspec.structs.replace(sizes, **size_overrides)
+            elif sizes.draft_window_band is not None:
+                # The draft's rows are the target band's rows.
+                sizes = msgspec.structs.replace(
+                    sizes, max_total_num_tokens=get_spec().draft_window_band_tokens
+                )
             elif get_spec().speculative_dflash_draft_kv_ring:
                 from sglang.srt.speculative.dflash_draft_ring import (
                     draft_kv_ring_pool_rows_from_config,
@@ -959,6 +967,13 @@ class KVCacheConfigurator:
             req_to_token_pool=req_to_token_pool,
             state=state,
         )
+        if self.is_draft_worker and sizes.draft_window_band is not None:
+            if not isinstance(token_to_kv_pool, MHATokenToKVPool):
+                raise ValueError(
+                    "--draft-window-band-tokens needs an MHA draft KV pool, got "
+                    f"{type(token_to_kv_pool).__name__}"
+                )
+            token_to_kv_pool.follows_target_window = sizes.draft_window_band
 
         if self.kv_shard_rank is not None:
             # Hybrid pools stripe their inner full-attention pool.
@@ -3042,6 +3057,21 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
+    def _draft_window_band_bytes(self) -> int:
+        """The draft pool a window band holds: its rows and one padding page."""
+        band_tokens = get_spec().draft_window_band_tokens
+        if self.is_draft_worker or band_tokens is None:
+            return 0
+        band_bytes = (band_tokens + get_schedule().page_size) * int(
+            self.dflash_draft_cell_size_per_token
+        )
+        logger.info(
+            "Draft window band: %d rows, %.2f GB charged to the KV budget.",
+            band_tokens,
+            band_bytes / (1 << 30),
+        )
+        return band_bytes
+
     def _dflash_draft_kv_ring_bytes(self) -> int:
         if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
             return 0
@@ -3273,6 +3303,15 @@ class KVCacheConfigurator:
                         kvcache=token_to_kv_pool,
                         need_sort=need_sort,
                         req_to_token_pool=req_to_token_pool,
+                        window_bands=(
+                            None
+                            if sizes.draft_window_band is None
+                            else {
+                                sizes.draft_window_band: (
+                                    get_spec().draft_window_band_tokens
+                                )
+                            }
+                        ),
                     )
                 else:
                     if get_memory().enable_hisparse:
@@ -3430,6 +3469,7 @@ class KVCacheConfigurator:
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        rest_memory -= self._draft_window_band_bytes() / (1 << 30)
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:

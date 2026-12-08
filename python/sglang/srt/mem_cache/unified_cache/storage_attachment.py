@@ -165,7 +165,7 @@ class StorageAttachment:
                     host_pool_group=cache.host_pool_group,
                     swa_component=cache.component_of(TREE_WINDOW),
                     further_window_components=tuple(
-                        cache.components[ct] for ct in cache.window_slots()[1:]
+                        cache.components[ct] for ct in cache.host_window_slots()[1:]
                     ),
                     storage_prefetch_threshold=prefetch_threshold,
                 )

@@ -72,9 +72,10 @@ class TestAcceptTailParity(CustomTestCase):
         eager_sync = _RecordingTpSync()
         target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(
+                model=SimpleNamespace(),
                 model_config=SimpleNamespace(
                     hf_text_config=SimpleNamespace(model_type="test")
-                )
+                ),
             ),
             random_seed=0,
         )

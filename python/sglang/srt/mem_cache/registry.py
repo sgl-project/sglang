@@ -174,6 +174,7 @@ def _static_tree_shape(ctx: TreeCacheBuildContext, allocator):
         token_capacity=allocator.size,
         window=ctx.params.sliding_window_size,
         checkpoint_interval=mamba_cache_chunk_size() if ctx.is_hybrid_ssm else None,
+        chunk_tokens=ctx.params.chunked_prefill_size,
     )
 
 

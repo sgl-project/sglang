@@ -2,6 +2,7 @@ import logging
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
@@ -10,6 +11,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.quantization.unquant import warm_aiter_bf16_linears
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -27,6 +29,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+from sglang.srt.sampling.grammar_mask import build_verify_grammar_mask
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -57,7 +60,9 @@ from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
+    gather_draft_logits_whole,
     make_next_draft_input,
+    step_logits_width,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     maybe_build_draft_sampler,
@@ -78,6 +83,7 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
+from sglang.kernels.ops.speculative.dspark.fused_sampling_accept import VocabSplit
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
@@ -175,6 +181,9 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
+    _verify_vocab_split = None
+    num_split_accepts = 0
+    num_shard_gathers = 0
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -597,6 +606,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             rejection_noise=self._rejection_noise,
         )
 
+        self._verify_vocab_split = self._enable_verify_shards()
+
         self._need_mamba_verify_commit = False
 
         self._observers = DsparkStepObservers(
@@ -662,6 +673,17 @@ class DSparkWorkerV2(BaseSpecWorker):
     @property
     def carries_confidence(self) -> bool:
         return self._hosts_draft and self._verify_planner.carries_confidence
+
+    @property
+    def draft_window_reaches(self) -> dict[str, int]:
+        """A draft pool that follows a target window band reads, per request,
+        the draft window's keys before the committed length."""
+        if not self._hosts_draft:
+            return {}
+        band = self.draft_model_runner.token_to_kv_pool.follows_target_window
+        if band is None:
+            return {}
+        return {band: self.draft_model_runner.sliding_window_size}
 
     @property
     def spec_v2_attn_backends(self) -> tuple:
@@ -766,6 +788,28 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if deferred_draft_kv is not None:
                 deferred_draft_kv.disarm()
+        # The scheduler's resolved sizes (the server arguments may leave them unset).
+        schedule = get_schedule()
+        warm_aiter_bf16_linears(
+            self.draft_model,
+            max(schedule.chunked_prefill_size or 0, schedule.max_prefill_tokens or 0),
+        )
+        head = self.draft_model.markov_head
+        if head is not None:
+            self._verify_executor.warm_accept_kernels(
+                vocab=self.target_worker.model_runner.model_config.vocab_size,
+                draft_vocab=step_logits_width(
+                    head, int(self.draft_model.lm_head.org_vocab_size)
+                ),
+                draft_dtype=head.step_logits_dtype(torch.bfloat16),
+                fused=not self._greedy_draft and not self._sharded_accept,
+                vocab_split=self._verify_vocab_split,
+                draft_on_split=(
+                    self._draft_sampler is not None
+                    and self._draft_sampler.keep_logits_on_shard
+                    and getattr(head, "batch_shard", None) is not None
+                ),
+            )
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(
@@ -785,6 +829,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             acceptance_estimator=self._acceptance_estimator,
+            keep_logits_on_shard=self._verify_vocab_split is not None,
         )
 
     def clear_cache_pool(self):
@@ -1255,6 +1300,17 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        vocab_split = self._verify_split_for_step(
+            logits_output=logits_output,
+            run_compact=run_compact,
+            draft_block=draft_block,
+            sampling_info=sampling_info,
+            layout=layout,
+            facts=facts,
+            return_logprob=batch.return_logprob,
+        )
+        if vocab_split is None and draft_block.logits_shard is not None:
+            draft_block = gather_draft_logits_whole(draft_block)
         if not run_compact and target_model_type(self.target_worker) == "ergo":
             with self._draft_context():
                 self._verify_executor.begin_commit_projection(
@@ -1269,15 +1325,36 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
-        # run_compact scatters its rows back to (bs * chain_len), so the rows
-        # line up with the verify ids on both verify paths.
-        target_logits, info = verify.adjust(
-            logits_output, host_tree=host_tree, barrier=grammar_barrier
-        )
-        # Without a stage, adjust returns the batch's info, which would replace
-        # a simulated greedy accept's stand-in.
-        if facts.edits_logits:
-            sampling_info = info
+        # A fused accept applies a grammar-only step's bitmask itself.
+        grammar_mask = None
+        if (
+            facts.grammar
+            and not msgspec.structs.replace(facts, grammar=False).edits_logits
+            and not run_compact
+            and self._verify_executor.fuses_sampling_accept(
+                draft_block=draft_block, sampling_info=sampling_info, layout=layout
+            )
+        ):
+            target_logits = logits_output.next_token_logits
+            mask = build_verify_grammar_mask(
+                grammars=batch.sampling_info.grammars,
+                tree=host_tree,
+                vocab_size=batch.sampling_info.vocab_size,
+                device=target_logits.device,
+                barrier=grammar_barrier,
+            )
+            if mask is not None:
+                grammar_mask = mask.vocab_mask
+        else:
+            # run_compact scatters its rows back to (bs * chain_len), so the rows
+            # line up with the verify ids on both verify paths.
+            target_logits, info = verify.adjust(
+                logits_output, host_tree=host_tree, barrier=grammar_barrier
+            )
+            # Without a stage, adjust returns the batch's info, which would replace
+            # a simulated greedy accept's stand-in.
+            if facts.edits_logits:
+                sampling_info = info
         region_accept = None
         if (
             not folded_accept
@@ -1315,6 +1392,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                grammar_mask=grammar_mask,
+                vocab_split=vocab_split,
             )
         accept = verify.commit(accept, logits_output=logits_output)
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
@@ -1433,6 +1512,110 @@ class DSparkWorkerV2(BaseSpecWorker):
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
         )
+
+    def _enable_verify_shards(self) -> Optional[VocabSplit]:
+        """Above the low-batch path's 8 requests, the target verify keeps its logits
+        on the TP vocabulary shards and the fused sampling accept runs split over
+        them (no fp32 logits all-gather); up to 8 requests keep the gathered logits,
+        unless the target model accepts them on the shards (its ``shard_accept``).
+        Set before the target's graphs are captured, which then hold one logits
+        format per batch size. Returns this rank's split, or None where the fused
+        accept cannot read shards: no TP, greedy or vocab-split draft logits, block
+        verification, a compact verify schedule, or a diagnostic that reads the
+        whole target logits."""
+        from sglang.kernels.ops.speculative.dspark.fused_sampling_accept import (
+            VOCAB_CHUNK,
+        )
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+        from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
+            block_accept_estimate_enabled,
+        )
+
+        group = get_parallel().tp_group
+        vocab = self.target_worker.model_runner.model_config.vocab_size
+        processors = [
+            module
+            for module in self.target_worker.model_runner.model.modules()
+            if isinstance(module, LogitsProcessor)
+        ]
+        if not (
+            is_hip()
+            and group.world_size > 1
+            and vocab % (group.world_size * VOCAB_CHUNK) == 0
+            and len(processors) == 1
+            and not self._greedy_draft
+            and not self._sharded_accept
+            and self._verify_planner.mode_value == "static"
+            and not get_spec().speculative_use_block_verification
+            and self._rejection_noise is None
+            and not envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+            and not envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+            and not block_accept_estimate_enabled()
+        ):
+            return None
+        # every verify when the target model accepts the small ones on its shards
+        min_rows = (
+            0
+            if self._verify_executor.shard_accept is not None
+            else 8 * self.verify_num_draft_tokens
+        )
+        if not processors[0].enable_verify_shards_above(min_rows):
+            return None
+        log_info_on_rank0(
+            logger,
+            "DSpark target verify keeps its logits on the vocab shards above "
+            f"{min_rows} rows; the sampling accept runs split over them.",
+        )
+        return VocabSplit(
+            rank=group.rank_in_group,
+            world=group.world_size,
+            gather=group.all_gather_into_tensor,
+        )
+
+    def _verify_split_for_step(
+        self,
+        *,
+        logits_output,
+        run_compact: bool,
+        draft_block,
+        sampling_info,
+        layout,
+        facts,
+        return_logprob: bool,
+    ) -> Optional[VocabSplit]:
+        """This step's vocabulary split when its verify kept the logits on the shards
+        and its accept is the fused one with nothing else reading the whole logits
+        (a grammar mask is the only edit; no logprobs or sampling masks); otherwise
+        the shards are gathered here, before anything reads them."""
+        shard = logits_output.next_token_logits_vocab_shard
+        if shard is None:
+            return None
+        split = self._verify_vocab_split
+        if (
+            not run_compact
+            and not msgspec.structs.replace(facts, grammar=False).edits_logits
+            and not return_logprob
+            and sampling_info.sampling_mask_batch_indices is None
+            and self._verify_executor.fuses_sampling_accept(
+                draft_block=draft_block, sampling_info=sampling_info, layout=layout
+            )
+        ):
+            assert shard.start == split.rank * shard.valid
+            self.num_split_accepts += 1
+            if self.num_split_accepts == 1:
+                log_info_on_rank0(
+                    logger, "DSpark sampling accept split over the vocab shards (first step)."
+                )
+            return split
+        logits_output.gather_vocab_shard()
+        self.num_shard_gathers += 1
+        if self.num_shard_gathers == 1:
+            log_info_on_rank0(
+                logger,
+                "DSpark verify shards gathered for a step whose accept reads the "
+                "whole vocabulary (first step).",
+            )
+        return None
 
     def _sampling_graph_eligible(
         self,

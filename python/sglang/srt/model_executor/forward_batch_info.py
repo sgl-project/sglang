@@ -756,6 +756,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     tbo_parent_dp_offset: Optional[int] = None
     tbo_padded_len: Optional[int] = None
     tbo_children: Optional[List[ForwardBatch]] = None
+    # An extend pass split into two micro-batches at a request
+    # (batch_overlap/prefill_micro_batches.py): the rows of that request in the
+    # first micro-batch, whose K/V the first micro-batch's attention hands to the
+    # second's in the pass's dtype instead of the second reading them back from
+    # the cache; set on both micro-batches.
+    micro_batch_kv_rows: Optional[int] = None
+    # That request's cached prefix keys when they are all of the second
+    # micro-batch's prefix keys: the second's attention then reads them in BF16
+    # from the first's instead of gathering them again; set on both.
+    micro_batch_prefix_rows: Optional[int] = None
 
     attn_cp_metadata: Optional[BaseContextParallelMetadata] = None
     # Capture-stable local views, populated only by PrefillCPBCGInput.prepare.
