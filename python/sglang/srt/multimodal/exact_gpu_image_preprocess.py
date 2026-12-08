@@ -1,0 +1,315 @@
+"""Bit-exact GPU resize, normalization and patchify for Qwen2-VL-layout HF image processors.
+
+HF's torchvision backend resizes CUDA images in float32, which differs from its
+own CPU uint8 path by up to tens of levels on high-frequency content and needs
+several float copies of every image. On CUDA, these processors compute the CPU
+result instead with ``mm.resize_rgb``: torchvision's integer resampling, HF's
+normalization through a lookup table built by HF itself, written straight into
+the patch layout. Geometry and kwargs resolution stay HF's.
+Combinations the kernel cannot reproduce run HF's CPU path.
+
+The covered HF classes share Qwen2-VL's patch layout and differ in geometry:
+Qwen2-VL (Qwen2-VL through Qwen3.6), GLM-4.1V/4.5V, GLM-4.6V, and GLM-5-Next,
+which also zero-pads the resized image to its aligned canvas.
+"""
+
+import copy
+import logging
+import math
+from functools import lru_cache
+from typing import Callable, Optional
+
+import msgspec
+import torch
+from torchvision.transforms.v2.functional import InterpolationMode
+from torchvision.transforms.v2.functional._geometry import (
+    _do_native_uint8_resize_on_cpu,
+)
+from transformers.image_processing_utils import BatchFeature
+from transformers.image_utils import PILImageResampling, pil_torch_interpolation_mapping
+from transformers.models.glm4v import image_processing_glm4v as glm4v
+from transformers.models.glm5_next import image_processing_glm5_next as glm5_next
+from transformers.models.glm46v import image_processing_glm46v as glm46v
+from transformers.models.qwen2_vl import image_processing_qwen2_vl as qwen2_vl
+
+from sglang.kernels import get_kernel
+
+logger = logging.getLogger(__name__)
+
+_FILTERS = {
+    InterpolationMode.BICUBIC: "bicubic",
+    InterpolationMode.BILINEAR: "bilinear",
+}
+_MAX_INDEX = 2**31 - 1
+# On x86 without AVX2, or with ATEN_CPU_CAPABILITY=default, torchvision resizes
+# uint8 bilinear through float32 on the CPU, which the kernel does not reproduce.
+_NATIVE_UINT8_BILINEAR = _do_native_uint8_resize_on_cpu(InterpolationMode.BILINEAR)
+
+
+class _Canvas(msgspec.Struct, frozen=True):
+    """The resized content size and the zero padding below and right of it."""
+
+    height: int
+    width: int
+    pad_bottom: int = 0
+    pad_right: int = 0
+
+
+@lru_cache(maxsize=None)
+def _warn_cpu_fallback(reason: str) -> None:
+    logger.warning("Image preprocessing runs on CPU: %s", reason)
+
+
+def _filter_for(resample) -> Optional[str]:
+    if isinstance(resample, (PILImageResampling, int)):
+        resample = pil_torch_interpolation_mapping.get(resample)
+    return _FILTERS.get(resample)
+
+
+def _cpu_fallback_reason(
+    images: list[torch.Tensor], kwargs: dict, *, reads_size: bool
+) -> Optional[str]:
+    filter = _filter_for(kwargs.get("resample"))
+    if filter is None:
+        return f"resample={kwargs.get('resample')!r} has no exact GPU kernel"
+    if filter == "bilinear" and not _NATIVE_UINT8_BILINEAR:
+        return "torchvision resizes uint8 bilinear in float32 on this CPU"
+    if not kwargs.get("do_resize"):
+        return "do_resize=False"
+    size = kwargs.get("size")
+    if reads_size and (size is None or not size.shortest_edge or not size.longest_edge):
+        return "size lacks shortest_edge/longest_edge"
+    if len({image.device for image in images}) != 1:
+        return "images span several devices"
+    for image in images:
+        if image.dtype != torch.uint8 or image.ndim != 3 or image.shape[0] != 3:
+            return "an input is not a uint8 RGB image"
+        if image.numel() > _MAX_INDEX:
+            return "image exceeds int32 indexing"
+    return None
+
+
+def _normalization_table(image_processor, kwargs: dict) -> Optional[torch.Tensor]:
+    """HF's own rescale/normalize applied to every uint8 value, per channel."""
+    pixels = torch.arange(256, dtype=torch.uint8).expand(1, 3, 1, 256).contiguous()
+    table = image_processor.rescale_and_normalize(
+        pixels,
+        kwargs["do_rescale"],
+        kwargs["rescale_factor"],
+        kwargs["do_normalize"],
+        kwargs["image_mean"],
+        kwargs["image_std"],
+    )
+    if table.dtype == torch.uint8:
+        return None
+    return table.to(torch.float32).reshape(3, 256)
+
+
+def _qwen2_vl_canvas(height: int, width: int, kwargs: dict) -> _Canvas:
+    height, width = qwen2_vl.smart_resize(
+        height,
+        width,
+        factor=kwargs["patch_size"] * kwargs["merge_size"],
+        min_pixels=kwargs["size"].shortest_edge,
+        max_pixels=kwargs["size"].longest_edge,
+    )
+    return _Canvas(height=height, width=width)
+
+
+def _glm4v_canvas(smart_resize) -> Callable[[int, int, dict], _Canvas]:
+    """GLM-4.1V and GLM-4.6V budget one temporal patch; each module has its own copy."""
+
+    def canvas(height: int, width: int, kwargs: dict) -> _Canvas:
+        height, width = smart_resize(
+            num_frames=kwargs["temporal_patch_size"],
+            height=height,
+            width=width,
+            temporal_factor=kwargs["temporal_patch_size"],
+            factor=kwargs["patch_size"] * kwargs["merge_size"],
+            min_pixels=kwargs["size"].shortest_edge,
+            max_pixels=kwargs["size"].longest_edge,
+        )
+        return _Canvas(height=height, width=width)
+
+    return canvas
+
+
+_GLM4V_CANVAS = _glm4v_canvas(glm4v.smart_resize)
+_GLM46V_CANVAS = _glm4v_canvas(glm46v.smart_resize)
+
+
+def _glm5_next_canvas(height: int, width: int, kwargs: dict) -> _Canvas:
+    # Glm5NextImageProcessor.resize: fit the content in the aligned canvas, pad the rest.
+    temporal = kwargs["temporal_patch_size"]
+    factor = kwargs["patch_size"] * kwargs["merge_size"] * kwargs["patch_expand_factor"]
+    min_tokens = kwargs["min_image_tokens"]
+    canvas_height, canvas_width = glm5_next.smart_resize(
+        num_frames=temporal,
+        height=height,
+        width=width,
+        temporal_factor=temporal,
+        factor=factor,
+        min_pixels=min_tokens,
+        max_pixels=kwargs["max_image_tokens"],
+    )
+    scale = min(canvas_height / height, canvas_width / width)
+    if temporal * height * width >= temporal * factor**2 * min_tokens:
+        scale = min(1.0, scale)
+    content_height = max(1, min(canvas_height, math.floor(height * scale)))
+    content_width = max(1, min(canvas_width, math.floor(width * scale)))
+    return _Canvas(
+        height=content_height,
+        width=content_width,
+        pad_bottom=canvas_height - content_height,
+        pad_right=canvas_width - content_width,
+    )
+
+
+def _resize_on_gpu(
+    image_processor,
+    images: list[torch.Tensor],
+    kwargs: dict,
+    canvas_of: Callable[[int, int, dict], _Canvas],
+) -> BatchFeature:
+    patch_size = kwargs["patch_size"]
+    patches = (patch_size, kwargs["merge_size"], kwargs["temporal_patch_size"])
+    lut = _normalization_table(image_processor, kwargs)
+    canvases = [canvas_of(*image.shape[-2:], kwargs) for image in images]
+    sizes = [
+        (canvas.height + canvas.pad_bottom, canvas.width + canvas.pad_right)
+        for canvas in canvases
+    ]
+    rows = [height * width // patch_size**2 for height, width in sizes]
+    pixel_values = torch.empty(
+        (sum(rows), 3 * patches[2] * patch_size**2),
+        dtype=torch.uint8 if lut is None else torch.float32,
+        device=images[0].device,
+    )
+    resize_rgb = get_kernel("mm.resize_rgb")
+    start = 0
+    for image, canvas, count in zip(images, canvases, rows):
+        resize_rgb(
+            image.permute(1, 2, 0),
+            canvas.height,
+            canvas.width,
+            filter=_filter_for(kwargs["resample"]),
+            reference="torchvision",
+            pad=(canvas.pad_bottom, canvas.pad_right),
+            lut=lut,
+            patches=patches,
+            out=pixel_values[start : start + count],
+        )
+        start += count
+    grid = [[1, height // patch_size, width // patch_size] for height, width in sizes]
+    return BatchFeature(
+        data={
+            "pixel_values": pixel_values,
+            "image_grid_thw": torch.tensor(grid, dtype=torch.long),
+        },
+        tensor_type=kwargs.get("return_tensors"),
+    )
+
+
+def _preprocess(
+    image_processor,
+    images: list[torch.Tensor],
+    args: tuple,
+    kwargs: dict,
+    *,
+    hf_preprocess,
+    canvas_of: Callable[[int, int, dict], _Canvas],
+    reads_size: bool,
+) -> BatchFeature:
+    if args or not images or any(not image.is_cuda for image in images):
+        return hf_preprocess(images, *args, **kwargs)
+    reason = _cpu_fallback_reason(images, kwargs, reads_size=reads_size)
+    if reason is not None:
+        _warn_cpu_fallback(reason)
+        return hf_preprocess([image.cpu() for image in images], **kwargs)
+    return _resize_on_gpu(image_processor, images, kwargs, canvas_of)
+
+
+class ExactGpuQwen2VLImageProcessor(qwen2_vl.Qwen2VLImageProcessor):
+    """Qwen2VLImageProcessor whose CUDA results equal its CPU results."""
+
+    def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
+        return _preprocess(
+            self,
+            images,
+            args,
+            kwargs,
+            hf_preprocess=super()._preprocess,
+            canvas_of=_qwen2_vl_canvas,
+            reads_size=True,
+        )
+
+
+class ExactGpuGlm4vImageProcessor(glm4v.Glm4vImageProcessor):
+    """Glm4vImageProcessor whose CUDA results equal its CPU results."""
+
+    def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
+        return _preprocess(
+            self,
+            images,
+            args,
+            kwargs,
+            hf_preprocess=super()._preprocess,
+            canvas_of=_GLM4V_CANVAS,
+            reads_size=True,
+        )
+
+
+class ExactGpuGlm46VImageProcessor(glm46v.Glm46VImageProcessor):
+    """Glm46VImageProcessor whose CUDA results equal its CPU results."""
+
+    def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
+        return _preprocess(
+            self,
+            images,
+            args,
+            kwargs,
+            hf_preprocess=super()._preprocess,
+            canvas_of=_GLM46V_CANVAS,
+            reads_size=True,
+        )
+
+
+class ExactGpuGlm5NextImageProcessor(glm5_next.Glm5NextImageProcessor):
+    """Glm5NextImageProcessor whose CUDA results equal its CPU results."""
+
+    def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
+        # Glm5Next ignores ``size``; min/max_image_tokens bound the canvas.
+        return _preprocess(
+            self,
+            images,
+            args,
+            kwargs,
+            hf_preprocess=super()._preprocess,
+            canvas_of=_glm5_next_canvas,
+            reads_size=False,
+        )
+
+
+_EXACT_CLASSES = {
+    qwen2_vl.Qwen2VLImageProcessor: ExactGpuQwen2VLImageProcessor,
+    glm4v.Glm4vImageProcessor: ExactGpuGlm4vImageProcessor,
+    glm46v.Glm46VImageProcessor: ExactGpuGlm46VImageProcessor,
+    glm5_next.Glm5NextImageProcessor: ExactGpuGlm5NextImageProcessor,
+}
+
+
+def with_exact_gpu_image_preprocess(processor):
+    """A shallow copy of an HF processor whose image processor runs the exact CUDA path.
+
+    Only the exact HF classes qualify: a subclass, or remote code under
+    ``transformers_modules``, may change resize or patchify. The shared
+    processor keeps its class, which other consumers match by name.
+    """
+    exact_class = _EXACT_CLASSES.get(type(processor.image_processor))
+    if exact_class is None:
+        return processor
+    image_processor = copy.copy(processor.image_processor)
+    image_processor.__class__ = exact_class
+    processor = copy.copy(processor)
+    processor.image_processor = image_processor
+    return processor
