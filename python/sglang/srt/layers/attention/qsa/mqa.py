@@ -875,7 +875,9 @@ def _uniform_decode_grid_n(
     if num_tiles <= 1:
         return 1
     num_sms = (
-        torch.cuda.get_device_properties(device).multi_processor_count
+        _num_sms(
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
         if device.type == "cuda"
         else 128
     )

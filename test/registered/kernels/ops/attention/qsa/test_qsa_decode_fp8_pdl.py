@@ -913,15 +913,13 @@ class TestQSASparseFP8DecodeCuda(CustomTestCase):
         self.assertTrue(torch.equal(cg_out, eager_out))
 
     def test_bounded_mqa_grid_zero_copy_q_and_int64_req_ids(self):
-        from types import SimpleNamespace
-
         # 1) Bounded uniform MQA grid: 64 reqs x 65536 cols on 148 SMs -> 10 n-progs (640 CTAs), not 16,384.
-        with patch.object(
-            torch.cuda,
-            "get_device_properties",
-            return_value=SimpleNamespace(multi_processor_count=148),
+        with (
+            patch.object(torch.cuda, "current_device", return_value=1),
+            patch.object(mqa, "_num_sms", return_value=148) as mock_sms,
         ):
             grid_n = mqa._uniform_decode_grid_n(64, 65536, torch.device("cuda"))
+        mock_sms.assert_called_once_with(1)
         self.assertEqual(grid_n, 10)
         self.assertLess(64 * grid_n, 1024)
 
@@ -1136,6 +1134,43 @@ class TestQSASparseFP8DecodeCuda(CustomTestCase):
         self.assertEqual(out_ext.shape, (96, 16 * 256))
         self.assertEqual(events_ext, ["read", "store"])
         self.assertEqual(fp8_ext, [92])
+
+        # 2b) Unpadded verify batch reuses q_3d directly (no slice) and passes 3D q_3d to fused helper.
+        be_unpad, _ = _make_backend(fused_eligible=True)
+        q64 = torch.empty((64, 16 * 256), dtype=torch.bfloat16)
+        k64 = torch.empty((64, 2, 256), dtype=torch.bfloat16)
+        idx64 = torch.zeros((64, 8), dtype=torch.int32)
+        unpad_fb = SimpleNamespace(
+            forward_mode=ext_fb.forward_mode,
+            spec_info=SimpleNamespace(draft_token_num=4),
+            out_cache_loc=torch.arange(64, dtype=torch.int32),
+            req_pool_indices=torch.zeros(16, dtype=torch.int64),
+        )
+        seen_q = {}
+
+        def _capture_fused(q_arg, *_a, **_kw):
+            seen_q["fused"] = q_arg
+            return None
+
+        def _capture_paged(q_arg, *_a, **_kw):
+            seen_q["paged"] = q_arg
+            return torch.zeros((q_arg.shape[0], 16 * 256), dtype=q_arg.dtype)
+
+        with (
+            patch.object(qsa_be, "is_qsa_fp8_decode_supported", return_value=False),
+            patch.object(be_unpad, "_is_speculative_paged_mode", return_value=True),
+            patch.object(
+                be_unpad, "_try_fused_kv_attention", side_effect=_capture_fused
+            ),
+            patch.object(
+                be_unpad, "_forward_paged_attention", side_effect=_capture_paged
+            ),
+        ):
+            be_unpad.forward_extend(
+                q64, k64, k64, layer, unpad_fb, save_kv_cache=True, topk_indices=idx64
+            )
+        self.assertEqual(seen_q["fused"].shape, (64, 16, 256))
+        self.assertIs(seen_q["paged"], seen_q["fused"])
 
         # 3) Non-fused pool must store KV before reading layer_router views.
         be_nf, events_nf = _make_backend(fused_eligible=False)
