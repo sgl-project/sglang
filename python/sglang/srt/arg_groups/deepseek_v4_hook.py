@@ -307,27 +307,20 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
     cfg = resolving_view(server_args)
     if not cfg.enable_encoder_swa_bounded_replay:
         return
-    if not _encoder_replay_budget_fits(cfg):
-        raise ValueError(
-            "encoder SWA replay requires --max-running-requests > 0 and at least "
-            f"{_encoder_replay_min_chunk(cfg)} chunked prefill tokens per attention "
-            "DP rank (128 replay tokens plus one page)"
-        )
-
-
-def _encoder_replay_min_chunk(cfg) -> int:
     # A hit's first chunk also runs up to 128 replay rows and floors its extend to
     # whole pages, so a smaller chunk leaves the hit no page and it never admits.
-    return 128 + (cfg.page_size or 1)
-
-
-def _encoder_replay_budget_fits(cfg) -> bool:
-    return (
-        cfg.max_running_requests is not None
-        and cfg.max_running_requests > 0
-        and bool(cfg.chunked_prefill_size)
-        and cfg.chunked_prefill_size >= _encoder_replay_min_chunk(cfg)
-    )
+    min_chunk = 128 + (cfg.page_size or 1)
+    if (
+        cfg.max_running_requests is None
+        or cfg.max_running_requests <= 0
+        or not cfg.chunked_prefill_size
+        or cfg.chunked_prefill_size < min_chunk
+    ):
+        raise ValueError(
+            "encoder SWA replay requires --max-running-requests > 0 and at least "
+            f"{min_chunk} chunked prefill tokens per attention DP rank (128 replay "
+            "tokens plus one page)"
+        )
 
 
 def _resolve_deepseek_v41_encoder_replay(server_args: ServerArgs, cfg) -> None:
@@ -392,10 +385,11 @@ def _resolve_deepseek_v41_encoder_replay(server_args: ServerArgs, cfg) -> None:
         return
 
     blockers = [feature for feature, enabled in incompatible if enabled]
-    if not _encoder_replay_budget_fits(cfg):
+    # The chunk floor validate_deepseek_v41_encoder_replay_budget enforces.
+    min_chunk = 128 + (cfg.page_size or 1)
+    if not cfg.chunked_prefill_size or cfg.chunked_prefill_size < min_chunk:
         blockers.append(
-            f"a prefill chunk below {_encoder_replay_min_chunk(cfg)} tokens per "
-            "attention DP rank"
+            f"a prefill chunk below {min_chunk} tokens per attention DP rank"
         )
     # Image requests are refused off CUDA under encoder replay (request
     # validation), so ROCm keeps it opt-in rather than reject them by default.
