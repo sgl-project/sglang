@@ -1580,9 +1580,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             batch_size, num_tokens, prefix_lens, contains_mm_inputs
         ):
             return False
-        if contains_mm_inputs and (
-            self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft
-        ):
+        # The Qwen MTP draft receives the target's composed embeddings at the raw
+        # token count, not the padded bucket; its multimodal prefill stays eager.
+        if contains_mm_inputs and self._qwen_bcg_mtp_draft:
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
         # Keep FA4 multimodal prefill eager until its full-graph path is
