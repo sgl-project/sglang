@@ -606,3 +606,19 @@ curl http://127.0.0.1:8000/v1/completions \
 ```
 
 > **Note:** If UCX's shared-memory transport fails to attach a peer's segment (it opens `/proc/<pid>/fd/<fd>`, which needs ptrace rights), set `UCX_POSIX_USE_PROC_LINK=n` to have it open the segment by its `/dev/shm` path instead.
+
+### Prefill context parallelism
+
+`--enable-prefill-cp --cp-strategy zigzag --attn-cp-size N` splits each prefill
+across N ranks on XPU for dense GQA/MHA models with `--attention-backend intel_xpu`:
+
+```bash
+python -m sglang.launch_server --model-path <dense GQA model> --device xpu \
+    --attention-backend intel_xpu --tp-size 2 --attn-cp-size 2 \
+    --enable-prefill-cp --cp-strategy zigzag
+```
+
+Each rank all-gathers the chunk's K/V into its pool and attends its two zigzag
+segments against the full cache. The server refuses MLA models, other CP
+strategies, other attention backends and decode context parallelism (`--dcp-size`).
+Sliding-window, local, cross and bidirectional attention fail at the first prefill.

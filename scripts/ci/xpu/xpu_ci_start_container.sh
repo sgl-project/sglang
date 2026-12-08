@@ -292,7 +292,8 @@ docker exec "${CONTAINER_NAME}" git config --global --add safe.directory /sglang
 # The HF_TOKEN environment variable is enough for downloads.
 for model in \
     "meta-llama/Llama-3.2-1B-Instruct" \
-    "rescommons/SpecForge-EAGLE3-Llama-3.2-1B-Instruct"; do
+    "rescommons/SpecForge-EAGLE3-Llama-3.2-1B-Instruct" \
+    "Qwen/Qwen3-0.6B"; do
   echo "Pre-downloading HF model: ${model}"
   docker exec "${CONTAINER_NAME}" /opt/venv/bin/hf download "${model}" \
     >/dev/null 2>&1 || echo "Warning: pre-download of ${model} failed; test will retry online" >&2
