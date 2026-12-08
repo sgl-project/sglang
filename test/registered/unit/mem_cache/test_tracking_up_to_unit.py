@@ -60,3 +60,9 @@ def test_a_cut_record_takes_no_checkpoint_from_a_slot_that_holds_none():
     assert _cut(_table(slots=2), kv, 255)[0] is None
     kv = _kv(256, 128, last_idx=0)
     assert _cut(_table(slots=1), kv, 255)[0] is None
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))
