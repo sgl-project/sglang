@@ -117,6 +117,97 @@ def topk_packed(logits: torch.Tensor, k: int, start: int) -> torch.Tensor:
     return packed
 
 
+@triton.jit
+def _merge_unpacked_kernel(
+    V,
+    I,
+    IDS,
+    VALS,
+    multiplier,
+    softcap,
+    K: tl.constexpr,
+    N_COLS: tl.constexpr,
+    KP: tl.constexpr,
+    APPLY_MULT: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    c = tl.arange(0, KP)
+    valid = c < N_COLS
+    active = valid
+    v = tl.load(V + row * N_COLS + c, mask=valid, other=float("-inf")).to(tl.float32)
+    ids = tl.load(I + row * N_COLS + c, mask=valid, other=0).to(tl.int64)
+    for t in tl.static_range(K):
+        is_nan = active & (v != v)
+        has_nan = tl.max(is_nan.to(tl.int32), axis=0) > 0
+        m_finite = tl.max(tl.where(active & ~is_nan, v, float("-inf")), axis=0)
+        hit = tl.where(has_nan, is_nan, active & (v == m_finite))
+        pos = tl.min(tl.where(hit, c, KP), axis=0)
+        sel = c == pos
+        m = tl.where(has_nan, float("nan"), m_finite)
+        cid = tl.sum(tl.where(sel, ids, 0), axis=0)
+        x = m * multiplier if APPLY_MULT else m
+        if SOFTCAP:
+            x = libdevice.tanh(x / softcap) * softcap
+        tl.store(IDS + row * K + t, cid.to(tl.int64))
+        tl.store(VALS + row * K + t, x)
+        active = active & ~sel
+        v = tl.where(sel, float("-inf"), v)
+
+
+def merge_unpacked_candidates(
+    gathered_vals: torch.Tensor,
+    gathered_ids: torch.Tensor,
+    k: int,
+    *,
+    multiplier: float = 1.0,
+    softcap: float | None = None,
+):
+    """Fused global top-k + gather + optional unary logit transform for unpacked TP candidates."""
+    if gathered_vals.ndim != 2:
+        raise ValueError(
+            f"merge_unpacked_candidates requires 2D gathered_vals, got shape={tuple(gathered_vals.shape)}."
+        )
+    if gathered_ids.shape != gathered_vals.shape:
+        raise ValueError(
+            "merge_unpacked_candidates requires matching shapes, "
+            f"got gathered_vals={tuple(gathered_vals.shape)}, gathered_ids={tuple(gathered_ids.shape)}."
+        )
+    if gathered_ids.device != gathered_vals.device:
+        raise ValueError(
+            "merge_unpacked_candidates requires gathered_vals and gathered_ids on the same device."
+        )
+    if not gathered_vals.is_cuda:
+        raise ValueError("merge_unpacked_candidates requires CUDA tensors.")
+    gathered_vals = gathered_vals.contiguous()
+    gathered_ids = gathered_ids.contiguous()
+    rows, n_cols = gathered_vals.shape
+    if k <= 0 or n_cols < k:
+        raise ValueError(
+            f"merge_unpacked_candidates requires 0 < k <= n_cols, got k={k}, n_cols={n_cols}."
+        )
+    ids = torch.empty((rows, k), device=gathered_vals.device, dtype=torch.int64)
+    vals = torch.empty((rows, k), device=gathered_vals.device, dtype=torch.float32)
+    if rows == 0:
+        return ids, vals
+    kp = triton.next_power_of_2(n_cols)
+    _merge_unpacked_kernel[(rows,)](
+        gathered_vals,
+        gathered_ids,
+        ids,
+        vals,
+        float(multiplier),
+        1.0 if softcap is None else float(softcap),
+        K=k,
+        N_COLS=n_cols,
+        KP=kp,
+        APPLY_MULT=multiplier != 1.0,
+        SOFTCAP=softcap is not None,
+        num_warps=4 if kp <= 256 else 8,
+    )
+    return ids, vals
+
+
 def merge_candidates(
     gathered: torch.Tensor,
     k: int,
