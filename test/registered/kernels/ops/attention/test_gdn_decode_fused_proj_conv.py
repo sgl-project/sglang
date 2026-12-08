@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -12,6 +14,7 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
 # CUDA; the presence of the optional sgl_kernel AOT extension does not reroute
 # GDN decode through srt.layers.attention.mamba.causal_conv1d.
 from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
+from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=7, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -415,6 +418,37 @@ class TestGDNDecodeFusedProjectionConv1D(unittest.TestCase):
         )
         self.assertFalse(eligible)
         self.assertIn("FP16, BF16, or FP32", reason)
+
+
+class TestGDNDecodeEmptyBatchGuard(unittest.TestCase):
+    # Guard returns before forward_decode touches self, so call it unbound on CPU.
+    LAYER = SimpleNamespace(num_v_heads=4, head_v_dim=16, layer_id=0)
+
+    def _forward_decode(self, mixed_qkv):
+        with mock.patch.object(gdn_backend, "_is_hip", True):
+            return gdn_backend.GDNAttnBackend.forward_decode(
+                None, self.LAYER, None, mixed_qkv, None, None
+            )
+
+    def test_empty_tuple_batch_returns_the_pair_the_caller_requires(self):
+        result = self._forward_decode((torch.empty(0, 96), torch.empty(0, 8)))
+
+        self.assertIsInstance(result, tuple)
+        self.assertEqual(len(result), 2)
+        core_attn_out, z = result
+        self.assertEqual(tuple(core_attn_out.shape), (1, 0, 4, 16))
+        self.assertEqual(tuple(z.shape), (0, 4, 16))
+        # Qwen3_5GatedDeltaNet.forward flattens both and compares them.
+        self.assertEqual(
+            core_attn_out.reshape(-1, core_attn_out.shape[-1]).shape,
+            z.reshape(-1, z.shape[-1]).shape,
+        )
+
+    def test_empty_tensor_batch_still_returns_a_bare_tensor(self):
+        result = self._forward_decode(torch.empty(0, 96))
+
+        self.assertIsInstance(result, torch.Tensor)
+        self.assertEqual(tuple(result.shape), (1, 0, 4, 16))
 
 
 if __name__ == "__main__":
