@@ -103,7 +103,7 @@ class Gemma3MLP(nn.Module):
                 "`gelu_pytorch_tanh`."
             )
         self.act_fn = GeluAndMul()
-        # Opt-in QuACK gate_up GEMM with GeGLU in its epilogue, prefill batches only.
+        # SM100 / SM90: QuACK gate_up GEMM with GeGLU in its epilogue, prefill batches only.
         self.dual_gemm = DualGemm(
             self.gate_up_proj,
             self.down_proj,
