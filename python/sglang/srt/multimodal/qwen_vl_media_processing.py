@@ -185,12 +185,9 @@ def _resize_frames(video, size, retry_on_cpu_after_gpu_oom, **resize_kwargs):
         return torchvision.transforms.functional.resize(video, size, **resize_kwargs)
 
     def run_on_cpu():
-        # Rebind first: the GPU-resident input frames are exactly the memory
-        # the empty_cache below must reclaim before resizing on CPU.
-        nonlocal video
-        video = video.cpu()
-        torch.cuda.empty_cache()
-        return torchvision.transforms.functional.resize(video, size, **resize_kwargs)
+        return torchvision.transforms.functional.resize(
+            video.cpu(), size, **resize_kwargs
+        )
 
     # retry_on_cpu_after_gpu_oom the function is imported under a different
     # name: this parameter shadows it otherwise.
@@ -363,7 +360,13 @@ def preprocess_qwen3_vl_video_sync(
         retry_on_cpu_after_gpu_oom,
         interpolation=InterpolationMode.BICUBIC,
         antialias=True,
-    ).float()
+    )
+    video = retry_preprocess_on_cpu(
+        lambda: video.float(),
+        lambda: video.cpu().float(),
+        device=str(video.device) if retry_on_cpu_after_gpu_oom else None,
+        what=f"Video float cast {tuple(video.shape)}",
+    )
     video_metadata = {
         "fps": video_fps,
         "frames_indices": indices,

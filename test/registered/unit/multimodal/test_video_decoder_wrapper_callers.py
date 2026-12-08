@@ -281,14 +281,109 @@ class TestQwenVLCpuFallback(CustomTestCase):
         ):
             result = _resize_frames(video, [224, 224], True)
 
-        # The retry reruns the resize on the CPU copy; the rebind in
-        # run_on_cpu dropped the GPU-resident original before empty_cache.
-        self.assertEqual(len(resize_inputs), 2)
-        self.assertIs(resize_inputs[0], video)
-        self.assertIs(resize_inputs[1], cpu_video)
+        # The retry reruns the resize on the CPU copy; the helper empties the
+        # platform cache after run_on_cpu.
+        self.assertEqual(resize_inputs, [video, cpu_video])
         self.assertIs(result, resized)
         video.cpu.assert_called_once_with()
-        empty_cache.assert_called_once_with()
+        empty_cache.assert_called()
+
+    def test_float_cast_oom_falls_back_to_cpu(self):
+        """A cast OOM redoes the cast on the CPU copy of the resized frames."""
+        import torchvision.transforms.functional as TF
+
+        from sglang.srt.multimodal.qwen_vl_media_processing import (
+            preprocess_qwen3_vl_video_sync,
+        )
+
+        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+        gpu_resized = Mock(
+            spec=torch.Tensor,
+            device=torch.device("cuda"),
+            shape=(4, 3, 224, 224),
+        )
+        cpu_frames = Mock(spec=torch.Tensor, device=torch.device("cpu"))
+        gpu_resized.cpu.return_value = cpu_frames
+        gpu_resized.float.side_effect = torch.cuda.OutOfMemoryError(
+            "CUDA out of memory"
+        )
+        final = torch.zeros(4, 3, 224, 224, dtype=torch.float32)
+        cpu_frames.float.return_value = final
+        resize_inputs = []
+
+        def fake_resize(tensor, size, **kw):
+            resize_inputs.append(tensor)
+            return gpu_resized
+
+        with (
+            patch.object(TF, "resize", side_effect=fake_resize),
+            patch("torch.cuda.empty_cache") as empty_cache,
+        ):
+            video, metadata = preprocess_qwen3_vl_video_sync(
+                vr,
+                image_factor=28,
+                video_config={},
+                retry_on_cpu_after_gpu_oom=True,
+            )
+
+        # The resize ran once on the decoded frames; the float cast
+        # OOM'd on GPU and the helper redid it on the CPU copy of the
+        # resized frames.
+        self.assertEqual(len(resize_inputs), 1)
+        self.assertEqual(resize_inputs[0].device.type, "cpu")
+        gpu_resized.float.assert_called()
+        gpu_resized.cpu.assert_called_once_with()
+        cpu_frames.float.assert_called_once_with()
+        self.assertIs(video, final)
+        self.assertEqual(metadata["fps"], 8.0)
+        self.assertTrue(empty_cache.called)
+
+    def test_float_cast_oom_runtime_error_form_falls_back_to_cpu(self):
+        """The same fallback for an OOM raised as a plain RuntimeError."""
+        import torchvision.transforms.functional as TF
+
+        from sglang.srt.multimodal.qwen_vl_media_processing import (
+            preprocess_qwen3_vl_video_sync,
+        )
+
+        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+        gpu_resized = Mock(
+            spec=torch.Tensor,
+            device=torch.device("cuda"),
+            shape=(4, 3, 224, 224),
+        )
+        cpu_frames = Mock(spec=torch.Tensor, device=torch.device("cpu"))
+        gpu_resized.cpu.return_value = cpu_frames
+        # A CUDA-call OOM surfaced as a plain RuntimeError (e.g. from a kernel
+        # launch) — the helper's is_cuda_out_of_memory must classify it.
+        gpu_resized.float.side_effect = RuntimeError("CUDA error: out of memory")
+        final = torch.zeros(4, 3, 224, 224, dtype=torch.float32)
+        cpu_frames.float.return_value = final
+        resize_inputs = []
+
+        def fake_resize(tensor, size, **kw):
+            resize_inputs.append(tensor)
+            return gpu_resized
+
+        with (
+            patch.object(TF, "resize", side_effect=fake_resize),
+            patch("torch.cuda.empty_cache") as empty_cache,
+        ):
+            video, metadata = preprocess_qwen3_vl_video_sync(
+                vr,
+                image_factor=28,
+                video_config={},
+                retry_on_cpu_after_gpu_oom=True,
+            )
+
+        self.assertEqual(len(resize_inputs), 1)
+        self.assertEqual(resize_inputs[0].device.type, "cpu")
+        gpu_resized.float.assert_called()
+        gpu_resized.cpu.assert_called_once_with()
+        cpu_frames.float.assert_called_once_with()
+        self.assertIs(video, final)
+        self.assertEqual(metadata["fps"], 8.0)
+        self.assertTrue(empty_cache.called)
 
     def test_resize_oom_flag_off(self):
         """Without the flag an OOM propagates: no CPU copy, no empty_cache."""
