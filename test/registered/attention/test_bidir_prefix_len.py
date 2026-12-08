@@ -106,6 +106,48 @@ class TestBidirPrefixLen(DefaultServerBase):
         self.assertGreater(_max_abs_diff(cold, causal), 2.0)
         self.assertGreater(_max_abs_diff(warm, causal), 2.0)
 
+    def _state_prefill(self, state_ids: list[int]) -> dict:
+        response = requests.post(
+            self.base_url + "/generate",
+            json={
+                "input_ids": state_ids,
+                "bidir_prefix_len": len(state_ids),
+                "sampling_params": {"max_new_tokens": 0},
+            },
+            timeout=120,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["meta_info"]
+
+    def test_repeated_state_prefill_is_served_from_the_cache(self):
+        state_ids = self._tokenize(STATE_TEXT, add_special_tokens=True)
+        question_ids = self._tokenize(QUESTION_TEXT, add_special_tokens=False)
+        response = requests.post(self.base_url + "/flush_cache")
+        self.assertEqual(response.status_code, 200, response.text)
+        _, reference = self._question_logprobs(
+            state_ids=state_ids,
+            question_ids=question_ids,
+            bidir_prefix_len=len(state_ids),
+        )
+        response = requests.post(self.base_url + "/flush_cache")
+        self.assertEqual(response.status_code, 200, response.text)
+
+        cold = self._state_prefill(state_ids)
+        repeat = self._state_prefill(state_ids)
+        question_cached, question = self._question_logprobs(
+            state_ids=state_ids,
+            question_ids=question_ids,
+            bidir_prefix_len=len(state_ids),
+        )
+
+        self.assertEqual(cold["cached_tokens"], 0)
+        # The repeat matches the whole state block and computes nothing.
+        self.assertEqual(repeat["cached_tokens"], len(state_ids))
+        self.assertEqual(repeat["finish_reason"]["type"], "length")
+        # The state the prefill cached serves the question as a question-built one does.
+        self.assertEqual(question_cached, len(state_ids))
+        self.assertLess(_max_abs_diff(reference, question), 0.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=3)

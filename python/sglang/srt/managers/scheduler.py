@@ -260,6 +260,7 @@ from sglang.srt.managers.prefill_delayer import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
+    FINISH_LENGTH,
     MultimodalInputs,
     MultimodalProcessorOutput,
 )
@@ -5150,6 +5151,16 @@ class Scheduler(
             f"picked-rids={picked_rids}{more}"
         )
 
+    def _finish_cached_state_prefill(self, req: Req) -> None:
+        """Finish a state-only prefill whose whole state block is cached. It has
+        nothing to compute: its only effect is the cache entry, which the match
+        has already refreshed."""
+        req.cached_tokens = req.prefix_len
+        req.cached_tokens_device = req.prefix_len
+        req.finish_outside_step(FINISH_LENGTH(length=0))
+        self.request_retirer.release(req, checkpoint=False)
+        self.output_streamer.stream_output([req], req.return_logprob)
+
     def _drop_unadmitted_match(self, req: Req) -> None:
         """Undo what the prefix match staged for a request this pass does not admit."""
         # init_next_round_input() may stage deferred Mamba COW/clear metadata,
@@ -5398,6 +5409,13 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        # State-only prefills whose whole state block is cached; finished after the loop.
+        cached_state_prefills: List[Req] = []
+        # Other ranks and PD prefill servers still need a prefill row per request.
+        match_whole_state = (
+            self.disaggregation_mode == DisaggregationMode.NULL
+            and get_parallel().pp_size == 1
+        )
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.policy._bounded_active
         candidates = (
@@ -5492,7 +5510,15 @@ class Scheduler(
             defer_cow_slot = state_aware_admission or shares_memory(
                 self.token_to_kv_pool_allocator
             )
-            req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            req.init_next_round_input(
+                self.tree_cache,
+                defer_cow_slot=defer_cow_slot,
+                match_whole_state=match_whole_state,
+            )
+            if req.bidir_state_fully_cached():
+                self._drop_unadmitted_match(req)
+                cached_state_prefills.append(req)
+                continue
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
@@ -5549,6 +5575,9 @@ class Scheduler(
                     unschedulable.append(req)
                     continue
                 break
+
+        for req in cached_state_prefills:
+            self._finish_cached_state_prefill(req)
 
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:

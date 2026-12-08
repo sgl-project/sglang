@@ -1139,6 +1139,7 @@ class Req(ReqDllmMixin):
         cow_mamba: Optional[bool] = None,
         *,
         defer_cow_slot: bool = False,
+        match_whole_state: bool = False,
     ):
         if self.is_dllm():
             self._init_fill_ids_for_dllm()
@@ -1166,7 +1167,9 @@ class Req(ReqDllmMixin):
         # Pass the full array with a raw-token cap (limit) instead of slicing,
         # avoiding an O(context) copy per prefill-batch build.
         token_ids_to_match = self.full_untruncated_fill_ids
-        key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
+        key_limit: Optional[int] = self._compute_max_prefix_len(
+            input_len, match_whole_state=match_whole_state
+        )
 
         # Disable prefix caching when embed overrides are present: same token IDs
         # with different override vectors must not share cached KV values.
@@ -1215,9 +1218,33 @@ class Req(ReqDllmMixin):
             return 0
         return self.external_cache_hit_length or 0
 
-    def _compute_max_prefix_len(self, input_len: int) -> int:
+    def is_bidir_state_prefill(self) -> bool:
+        """A prefill-only request whose whole prompt is its state block. It
+        returns no tokens and no logprobs, so a fully cached state leaves it
+        nothing to compute."""
+        return (
+            self.bidir_prefix_len >= 0
+            and self.bidir_prefix_len == len(self.origin_input_ids)
+            and not self.output_ids
+            and self.is_prefill_only
+            and not self.return_logprob
+        )
+
+    def bidir_state_fully_cached(self) -> bool:
+        """A state-only prefill whose whole state block the cache already holds."""
+        return (
+            self.is_bidir_state_prefill() and self.prefix_len >= self.bidir_prefix_len
+        )
+
+    def _compute_max_prefix_len(
+        self, input_len: int, *, match_whole_state: bool = False
+    ) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
+        if match_whole_state and self.is_bidir_state_prefill():
+            # The block-bidirectional guard rejects any match shorter than the
+            # state, so a state-only prefill must be able to match all of it.
+            max_prefix_len = input_len
         if (
             self.dllm_config is not None
             and self.dllm_config.requires_separate_context_encoding
