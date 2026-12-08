@@ -600,7 +600,7 @@ def sparse_gqa_paged_prefill_triton(
 
 
 @triton.jit
-def _fa2_valid_counts(
+def _topk_valid_counts(
     seq_lens,
     indices,
     counts,
@@ -635,7 +635,7 @@ def qwen_sparse_fa2_cu_seqlens_triton(
     block_b = block_b or triton.next_power_of_2(batch)
     # One request per program: Triton caps a tile at 1M elements,
     # which [next_pow2(topk), next_pow2(batch)] exceeds at topk=2051, batch=512.
-    _fa2_valid_counts[(batch,)](
+    _topk_valid_counts[(batch,)](
         seq_lens,
         indices,
         counts,
@@ -727,7 +727,7 @@ def _compact_kv(
 
 def qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk):
     """Valid-count pass alone, without the packed cu_seqlens prefix sum."""
-    _fa2_valid_counts[(batch,)](
+    _topk_valid_counts[(batch,)](
         seq_lens,
         indices,
         counts,

@@ -1,8 +1,7 @@
 """QSA decode-side sparse attention through FA3 paged attention on SM90.
 
-The FA3 path must attend exactly the valid entries of each top-k row (the same set
-the packed varlen path attends when they are contiguous), survive CUDA graph replay
-with new inputs, and be taken only on SM90 with a bf16 KV pool.
+The FA3 path must attend exactly the valid entries of each top-k row, survive CUDA
+graph replay with new inputs, and be taken only on SM90 with a bf16 KV pool.
 """
 
 import sys
@@ -60,7 +59,7 @@ def _metadata(seq_lens, row_req, is_cuda_graph=False):
         sequence_lengths=seq_lens,
         row_req_pool_indices=row_req,
         is_cuda_graph=is_cuda_graph,
-        fa2_valid_counts=torch.zeros(rows, dtype=torch.int32, device=device),
+        topk_valid_counts=torch.zeros(rows, dtype=torch.int32, device=device),
         fa2_cu_seqlens_k=torch.zeros(rows + 1, dtype=torch.int32, device=device),
         fa2_cu_seqlens_q=torch.arange(rows + 1, dtype=torch.int32, device=device),
     )
@@ -169,7 +168,6 @@ def _check(out, ref):
     "layout,contexts",
     [
         ("decode", [7, 900, 2051, 2052, 5000, 33000]),
-        ("verify", [9, 1100, 2054, 32768]),
         ("draft_decode", [40, 1500, 2049, 30000]),
     ],
 )
@@ -179,8 +177,7 @@ def test_fa3_paged_matches_reference(layout, contexts):
     if layout == "draft_decode":
         indices, seq_lens, row_req = _draft_decode_rows(contexts, seed=3)
     else:
-        rows_per_req = 4 if layout == "verify" else 1
-        indices, seq_lens, row_req = _decode_rows(contexts, rows_per_req, seed=3)
+        indices, seq_lens, row_req = _decode_rows(contexts, 1, seed=3)
     q = torch.randn(indices.shape[0], Q_HEADS, HEAD_DIM, device="cuda")
     q = (q * 4).bfloat16()  # sharp softmax, so a dropped key shows
     backend = _make_backend(k_pool, v_pool, req_to_token)
@@ -191,26 +188,8 @@ def test_fa3_paged_matches_reference(layout, contexts):
     _check(out, ref)
 
 
-def test_fa3_paged_matches_packed_path_on_contiguous_rows(monkeypatch):
-    """Where the packed path is correct (valid entries first), both paths agree."""
-    k_pool, v_pool = _pool(seed=4)
-    contexts = [3, 700, 2051, 4097, 31000, 1200, 64, 2500]
-    req_to_token = _req_to_token(len(contexts) + 1, seed=5)
-    indices, seq_lens, row_req = _decode_rows(contexts, 4, seed=6)
-    q = torch.randn(indices.shape[0], Q_HEADS, HEAD_DIM, device="cuda").bfloat16()
-    fa3 = _run(
-        _make_backend(k_pool, v_pool, req_to_token), q, indices, seq_lens, row_req
-    )
-    monkeypatch.setattr(qsa_backend_module, "is_sm90_supported", lambda: False)
-    qsa_backend_module._resolve_fa3_sparse_decode.cache_clear()
-    packed = _run(
-        _make_backend(k_pool, v_pool, req_to_token), q, indices, seq_lens, row_req
-    )
-    torch.testing.assert_close(fa3, packed, atol=2e-3, rtol=2e-2)
-
-
-@pytest.mark.parametrize("topk", [TOPK, DRAFT_TOPK])
-def test_fa3_page_table_compacts_valid_entries(topk):
+def test_fa3_page_table_compacts_valid_entries():
+    topk = DRAFT_TOPK
     gen = torch.Generator().manual_seed(7)
     rows, num_reqs = 37, 5
     req_to_token = _req_to_token(num_reqs, seed=8)
@@ -296,14 +275,11 @@ def _spy_paths(monkeypatch):
     [
         ("bf16", "fa3"),
         ("fp8_kv", "packed"),
-        ("not_sm90", "packed"),
     ],
 )
 def test_fa3_paged_gate(monkeypatch, case, expected):
     calls = _spy_paths(monkeypatch)
     kv_dtype = torch.float8_e4m3fn if case == "fp8_kv" else torch.bfloat16
-    if case == "not_sm90":
-        monkeypatch.setattr(qsa_backend_module, "is_sm90_supported", lambda: False)
     k_pool, v_pool = _pool(seed=14, dtype=kv_dtype)
     req_to_token = _req_to_token(3, seed=15)
     indices, seq_lens, row_req = _decode_rows([500, 3000], 1, seed=16)

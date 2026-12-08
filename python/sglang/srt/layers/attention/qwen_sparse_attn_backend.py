@@ -74,8 +74,8 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
-# Row stride of the FA3 page table, in slots. Arbitrary; FA3 only needs a
-# contiguous last dim. One width covers decode (2051) and draft decode (2055).
+# FA3 page-table rows are padded to a multiple of this many slots. Any value
+# works: FA3 only needs a contiguous last dim.
 _FA3_PAGE_TABLE_ALIGN = 64
 
 
@@ -267,7 +267,7 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     indexer_metadata: QSAIndexerMetadata
     row_req_pool_indices: Optional[torch.Tensor] = None
     is_cuda_graph: bool = False
-    fa2_valid_counts: Optional[torch.Tensor] = None
+    topk_valid_counts: Optional[torch.Tensor] = None
     fa2_cu_seqlens_k: Optional[torch.Tensor] = None
     fa2_cu_seqlens_q: Optional[torch.Tensor] = None
     # This field references the live request-pool table used by graph fallback
@@ -410,7 +410,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._graph_seq_lens = None
         self._graph_token_to_batch = None
         self._graph_cu_seqlens_q = None
-        self._graph_fa2_valid_counts = None
+        self._graph_topk_valid_counts = None
         self._graph_fa2_cu_seqlens_k = None
         self._graph_write_locs = None
         self._graph_compressed_page_table = None
@@ -1048,7 +1048,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._graph_cu_seqlens_q = torch.arange(
             max_num_tokens + 1, dtype=torch.int32, device=self.device
         )
-        self._graph_fa2_valid_counts = torch.zeros(
+        self._graph_topk_valid_counts = torch.zeros(
             max_num_tokens, dtype=torch.int32, device=self.device
         )
         self._graph_fa2_cu_seqlens_k = torch.zeros(
@@ -1178,7 +1178,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             indexer_metadata=indexer_metadata,
             row_req_pool_indices=self._graph_row_req_pool_indices[:metadata_rows],
             is_cuda_graph=True,
-            fa2_valid_counts=self._graph_fa2_valid_counts[:metadata_rows],
+            topk_valid_counts=self._graph_topk_valid_counts[:metadata_rows],
             fa2_cu_seqlens_k=self._graph_fa2_cu_seqlens_k[: metadata_rows + 1],
             fa2_cu_seqlens_q=self._graph_cu_seqlens_q[: metadata_rows + 1],
             req_to_token=self.req_to_token,
@@ -2069,7 +2069,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         device = q.device
         sequence_lens = metadata.sequence_lengths
         if metadata.is_cuda_graph:
-            valid_counts = metadata.fa2_valid_counts
+            valid_counts = metadata.topk_valid_counts
             if valid_counts is None:
                 raise RuntimeError("QSA CUDA graph metadata is incomplete")
         else:
@@ -2303,6 +2303,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices = topk_indices.to(torch.int32).contiguous()
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
+            logger.info_once("QSA sparse decode runs on trtllm-gen paged decode")
             return self._forward_trtllm_sparse(
                 q,
                 k_buffer,
@@ -2318,6 +2319,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if flydsl_decode is not None and flydsl_decode.can_use_flydsl_qsa_sparse_decode(
             q, k_buffer, v_buffer
         ):
+            logger.info_once("QSA sparse decode runs on FlyDSL fused decode")
             return self._forward_flydsl_fused_sparse(
                 flydsl_decode,
                 q,
@@ -2336,6 +2338,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             and q.dtype == torch.bfloat16
             and q.shape[0] == topk_indices.shape[0]
         ):
+            logger.info_once(
+                "QSA sparse decode runs on FA3 paged decode over the KV pool"
+            )
             return self._forward_fa3_paged(
                 fa3_decode,
                 q,
@@ -2347,10 +2352,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
             )
 
+        logger.info_once("QSA sparse decode runs on the packed K/V fallback")
         batch, topk = topk_indices.shape
         sequence_lens = metadata.sequence_lengths
         if metadata.is_cuda_graph:
-            valid_counts = metadata.fa2_valid_counts
+            valid_counts = metadata.topk_valid_counts
             cu_seqlens_k = metadata.fa2_cu_seqlens_k
             cu_seqlens_q = metadata.fa2_cu_seqlens_q
             if valid_counts is None or cu_seqlens_k is None or cu_seqlens_q is None:
@@ -2431,8 +2437,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         return output.reshape(q.shape[0], -1)
 
     def _get_fa3_page_table(self, rows: int, topk: int, device) -> torch.Tensor:
-        # Sized once for every captured batch and never reallocated;
-        # a larger eager batch gets a per-call table.
+        # The cached table covers the largest CUDA-graph batch, whose replays keep
+        # its pointer; a larger batch gets a per-call table.
         width = -(-topk // _FA3_PAGE_TABLE_ALIGN) * _FA3_PAGE_TABLE_ALIGN
         table = self._fa3_page_tables.get(width)
         if table is None:
@@ -2462,9 +2468,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         size 1) lists the pool slots of its valid entries."""
         rows, topk = topk_indices.shape
         if metadata.is_cuda_graph:
-            if metadata.fa2_valid_counts is None:
+            if metadata.topk_valid_counts is None:
                 raise RuntimeError("QSA CUDA graph FA3 metadata is incomplete")
-            cache_seqlens = metadata.fa2_valid_counts[:rows]
+            cache_seqlens = metadata.topk_valid_counts[:rows]
         else:
             cache_seqlens = torch.empty(rows, dtype=torch.int32, device=q.device)
         page_table = self._get_fa3_page_table(rows, topk, q.device)
