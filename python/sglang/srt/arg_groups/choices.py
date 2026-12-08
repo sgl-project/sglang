@@ -81,12 +81,16 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "int8",
     "nvfp4",
     "fp4_mx_block16",
+    "manifold_2b2b",
+    "manifold_4b4b",
+    "manifold_5b5b_fp16",
 )
 KV_CACHE_DTYPE_CHOICES = list(BUILT_IN_KV_CACHE_DTYPES)
 
 ATTENTION_BACKEND_CHOICES = [
     # Common
     "triton",
+    "manifold",
     "torch_native",
     "flex_attention",
     "dsa",
