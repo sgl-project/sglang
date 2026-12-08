@@ -803,6 +803,7 @@ class KimiK3MoE(nn.Module):
                     f"must be divisible by shared-expert TP size ({shared_tp})."
                 )
             dwdp_shared = kda_dwdp is not None and kda_dwdp.shared is not None
+            self._dwdp_pure_tp = dwdp_shared and kda_dwdp.tp_only
             self._dwdp_tp_split = dwdp_shared and kda_dwdp.tp_split
             mlp_args = dict(
                 hidden_size=config.hidden_size,
@@ -843,6 +844,7 @@ class KimiK3MoE(nn.Module):
             object.__setattr__(self, "_shared_experts_tp_mlp", tp_mlp)
         else:
             self.shared_experts = None
+            self._dwdp_pure_tp = False
             self._dwdp_tp_split = False
         # The shared-expert MLP a pass runs (_select_shared_pass); a plain
         # attribute, not a second registration of a submodule.
@@ -1374,18 +1376,20 @@ class KimiK3MoE(nn.Module):
         return output
 
     def _select_shared_pass(self, sp_rows: bool) -> None:
-        """TP-split DWDP: a sequence-parallel pass runs the gathered whole shared
-        experts on this rank's rows (no collective); any other pass runs the
-        TP-sharded ones on this rank's shard, gathering rows and reduce-scattering
-        the partial sums as without DWDP. Host-side, static per captured graph."""
+        """Pure-TP DWDP: a sequence-parallel pass runs the gathered whole shared
+        experts on this rank's rows (no collective), on the current stream.
+        TP-split: any other pass runs the TP-sharded ones on this rank's shard,
+        gathering rows and reduce-scattering the partial sums as without DWDP.
+        Host-side, static per captured graph."""
+        if self._dwdp_pure_tp:
+            # On this rank's ~2k SP rows the whole shared MLP is a short full-machine
+            # GEMM pair; on the side stream it competes with MegaMoE's persistent
+            # grid and stretches it, so it runs on the current stream instead.
+            self._shared_serial = sp_rows
         if not self._dwdp_tp_split:
             return
         self._shared_experts_tp1 = sp_rows
         self._shared_experts_tp_comm = not sp_rows
-        # On this rank's ~2k SP rows the whole shared MLP is a short full-machine
-        # GEMM pair; on the side stream it competes with MegaMoE's persistent
-        # grid and stretches it, so it runs on the current stream instead.
-        self._shared_serial = sp_rows
         object.__setattr__(
             self,
             "_shared_mlp",
