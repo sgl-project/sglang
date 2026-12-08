@@ -88,7 +88,6 @@ from sglang.srt.utils import (
     is_cuda,
     is_flashinfer_available,
     is_gfx1250_supported,
-    is_hip,
     is_npu,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -96,7 +95,6 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_is_hip = is_hip()
 _is_cuda = is_cuda()
 _is_tinygemm_supported = (
     _is_cuda
