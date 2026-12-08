@@ -1663,6 +1663,9 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
+        if self.fa_skip_kv_cache:
+            # Without a KV cache, K and V reach attention raw in the compute dtype.
+            return q, q_rope, k_rope, k_descale, v_descale
         if self.kv_cache_dtype_str == "auto" or self.kv_cache_is_mxfp8:
             return q, q_rope, k_rope, k_descale, v_descale
         fa4_casts_kv = ver == 4 and self.fa4_casts_fp8_kv
