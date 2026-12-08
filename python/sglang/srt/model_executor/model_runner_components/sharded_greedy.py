@@ -7,6 +7,7 @@ from sglang.srt.configs.model_config import is_unlimited_ocr_v2
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import initialize_deferred_decode_logits
 from sglang.srt.layers.sampler import Sampler
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 
 if TYPE_CHECKING:
@@ -36,7 +37,6 @@ class ShardedGreedyConfiguration:
         forward_observer,
         uocr_greedy_graph,
         hf_config,
-        tp_rank: int,
     ) -> Optional[SamplingPipeline]:
         if self._initialized:
             return sampling_pipeline
@@ -74,7 +74,7 @@ class ShardedGreedyConfiguration:
             )
         self._observer_registration_frozen = allowed
         self._initialized = True
-        if requested and not allowed and tp_rank == 0:
+        if requested and not allowed and get_parallel().tp_rank == 0:
             logger.info(
                 "SGLANG_ENABLE_SHARDED_GREEDY_DECODE: full logits retained for this model/sampler/observer configuration"
             )

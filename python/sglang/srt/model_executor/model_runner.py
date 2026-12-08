@@ -798,7 +798,6 @@ class ModelRunner:
             forward_observer=self.forward_observer,
             uocr_greedy_graph=self.uocr_greedy_graph,
             hf_config=self.model_config.hf_config,
-            tp_rank=get_parallel().tp_rank,
         )
 
     def init_kv_cache_configurator(

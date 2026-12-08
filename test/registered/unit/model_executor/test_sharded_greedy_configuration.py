@@ -10,6 +10,7 @@ import torch
 
 import sglang.srt.layers.logits_processor as logits_processor
 import sglang.srt.model_executor.model_runner as model_runner
+import sglang.srt.model_executor.model_runner_components.sharded_greedy as sharded_configuration
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.sampler import Sampler
@@ -61,6 +62,7 @@ def _runner(monkeypatch, capable=True):
     monkeypatch.setattr(logits_processor, "get_parallel", lambda: parallel)
     monkeypatch.setattr(logits_processor, "is_hip", lambda: False)
     monkeypatch.setattr(model_runner, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(sharded_configuration, "get_parallel", lambda: parallel)
     monkeypatch.setattr(
         model_runner,
         "get_exec",
@@ -71,9 +73,12 @@ def _runner(monkeypatch, capable=True):
 
 
 def test_flag_off_startup_skips_model_scan_but_keeps_tp_agreement(monkeypatch):
-    """Disabled startup must not inspect the model but must join every TP rank."""
+    """Disabled startup needs neither model traversal nor a rank, but joins TP."""
     runner, processor = _runner(monkeypatch)
     runner.model.modules = Mock(side_effect=AssertionError("disabled model scan"))
+    rank_lookup = Mock(side_effect=AssertionError("disabled rank lookup"))
+    monkeypatch.setattr(model_runner, "get_parallel", rank_lookup)
+    monkeypatch.setattr(sharded_configuration, "get_parallel", rank_lookup)
     group = object()
     monkeypatch.setattr(logits_processor, "is_hip", lambda: True)
     monkeypatch.setattr(
@@ -88,6 +93,7 @@ def test_flag_off_startup_skips_model_scan_but_keeps_tp_agreement(monkeypatch):
         runner.freeze_sharded_greedy_configuration()
     assert not processor.defer_decode_gather
     assert not runner.sampling_pipeline.sharded_greedy_allowed
+    rank_lookup.assert_not_called()
     agreement.assert_called_once()
     assert agreement.call_args.args[0].item() == 0
     assert agreement.call_args.kwargs["group"] is group
