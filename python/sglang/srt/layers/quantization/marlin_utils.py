@@ -287,7 +287,12 @@ def check_moe_marlin_supports_layer(
     the user passed, a layer with the router weight on the input keeps the
     fallback it had before Marlin served such layers."""
     hidden_size = layer.hidden_size
-    intermediate_size_per_partition = layer.intermediate_size_per_partition
+    # gpt_oss.py shards MXFP4 experts by whole 32-element blocks, so a rank can
+    # load more or fewer channels than intermediate_size // tp (736 or 672 vs 720
+    # at tp=4); validate the size the loader actually wrote when it is known.
+    intermediate_size_per_partition = getattr(
+        layer, "loaded_intermediate_size", layer.intermediate_size_per_partition
+    )
     # The Marlin runner applies a router weight on the input in GEMM1's
     # epilogue, after the w13 bias, so it cannot serve such a layer with one.
     on_input = layer.moe_runner_config.apply_router_weight_on_input
