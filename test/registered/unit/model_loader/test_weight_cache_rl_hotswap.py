@@ -2502,6 +2502,29 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
             mgr._vmm_weights_suspended = True
             self.assertFalse(sched._pp_may_launch())
             mgr._vmm_weights_suspended = False
+            mgr.offload_tags = {"kv_cache"}
+            self.assertFalse(sched._pp_may_launch())
+            mgr.offload_tags = set()
+
+            # Busy output ring delays _pp_finish_vmm_control until drained!
+            sched.mbs = [SimpleNamespace(is_empty=lambda: False), None]
+            self.assertFalse(sched._pp_pipeline_ring_drained())
+            sched.mbs = [None, None]
+            sched.pp_outputs = None
+            sched.send_output_work = []
+            sched.send_proxy_work = []
+            self.assertTrue(sched._pp_pipeline_ring_drained())
+
+            # Non-empty last_mbs (e.g. Pause(in_place) unfinished prefill) blocks _is_vmm_idle!
+            mgr.is_fully_idle = lambda ignore_waiting=False: True
+            sched.last_mbs = [SimpleNamespace(is_empty=lambda: False), None]
+            with mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
+                return_value=fake_parallel,
+            ):
+                self.assertFalse(mgr._is_vmm_idle(ignore_waiting=True))
+                sched.last_mbs = [None, None]
+                self.assertTrue(mgr._is_vmm_idle(ignore_waiting=True))
 
             barriers = []
             with (

@@ -2445,6 +2445,33 @@ class Scheduler(
                 self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
                 continue
 
+            # Under PP > 1, once a VMM control request (hot-swap / Sleep / Wake)
+            # is queued for post-drain world execution, hold any subsequent
+            # non-VMM requests (and anything behind them, preserving strict FIFO
+            # for e.g. [Wake, Continue, Swap]) until _pp_finish_vmm_control runs!
+            wu = getattr(self, "weight_updater", None)
+            has_deferred_after_vmm = bool(
+                getattr(self, "_pp_deferred_after_vmm", None)
+            )
+            if get_parallel().pp_size > 1 and (
+                has_deferred_after_vmm
+                or (
+                    getattr(wu, "has_pending_pp_vmm_control", False)
+                    and not isinstance(
+                        recv_req,
+                        (
+                            UpdateWeightsFromCacheReqInput,
+                            ReleaseMemoryOccupationReqInput,
+                            ResumeMemoryOccupationReqInput,
+                        ),
+                    )
+                )
+            ):
+                if not hasattr(self, "_pp_deferred_after_vmm"):
+                    self._pp_deferred_after_vmm = []
+                self._pp_deferred_after_vmm.append(recv_req)
+                continue
+
             output = self._request_dispatcher(recv_req)
             if output is None:
                 output = self._rust_control_ack(recv_req)

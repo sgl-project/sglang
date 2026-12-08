@@ -241,6 +241,41 @@ class SchedulerWeightUpdaterManager:
             return
         control_request_barrier()
 
+    def _is_vmm_idle(self, *, ignore_waiting: bool = False) -> bool:
+        """Rank-local idle check for VMM hot-swap / Sleep / Wake.
+
+        On PP > 1, also requires every slot in ``scheduler.last_mbs`` to be
+        empty so an in-place Pause with an unfinished prefill in ``last_mbs``
+        can never flush live KV allocations.
+        """
+        if not self.is_fully_idle(ignore_waiting=ignore_waiting):
+            return False
+        scheduler = self.scheduler
+        if scheduler is not None:
+            try:
+                if get_parallel().pp_size > 1:
+                    last_mbs = getattr(scheduler, "last_mbs", None)
+                    if last_mbs is not None and any(
+                        mb is not None and not mb.is_empty() for mb in last_mbs
+                    ):
+                        return False
+            except (ValueError, RuntimeError):
+                pass
+        return True
+
+    def _is_pp_weight_cache_client(self) -> bool:
+        """Static launch-time flag (uniform across all PP stages!) indicating
+        this PP engine was launched with weight_cache client mode. Using a
+        static flag avoids deadlocking Release/Resume when one PP stage falls
+        back from VMM to torch_ipc under --weight-cache-transport auto."""
+        scheduler = self.scheduler
+        if scheduler is None:
+            return False
+        sargs = getattr(scheduler, "server_args", None)
+        if sargs is not None and getattr(sargs, "weight_cache_mode", None) == "client":
+            return True
+        return self._all_runners_vmm_hotswap(self._select_runners())
+
     def _should_defer_pp_vmm_control(self) -> bool:
         """True when a VMM control request under PP > 1 must defer out of
         ``process_input_requests`` until ``_pp_finish_vmm_control`` (after
@@ -251,10 +286,20 @@ class SchedulerWeightUpdaterManager:
         scheduler = self.scheduler
         if scheduler is None:
             return False
-        return (
+        if (
             getattr(scheduler, "disaggregation_mode", DisaggregationMode.NULL)
-            == DisaggregationMode.NULL
-        )
+            != DisaggregationMode.NULL
+        ):
+            return False
+        try:
+            parallel = get_parallel()
+            if getattr(parallel, "dp_size", 1) > 1 and not getattr(
+                parallel, "attn_dp_enabled", False
+            ):
+                return False
+        except (ValueError, RuntimeError):
+            return False
+        return True
 
     def _should_defer_dp_vmm_control(self) -> bool:
         """True when an incoming VMM control request under DP-attention local
@@ -727,6 +772,14 @@ class SchedulerWeightUpdaterManager:
                         "support combining --pp-size > 1 with DP-attention "
                         "local control broadcast."
                     )
+                if getattr(parallel, "dp_size", 1) > 1 and not getattr(
+                    parallel, "attn_dp_enabled", False
+                ):
+                    return (
+                        "[weight_cache] VMM hot-swap / Sleep-Wake does not yet "
+                        "support combining --pp-size > 1 with plain DP replicas "
+                        "(--dp-size > 1 without DP-attention)."
+                    )
                 scheduler = self.scheduler
                 if scheduler is None:
                     return (
@@ -1008,26 +1061,38 @@ class SchedulerWeightUpdaterManager:
         )
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
-        # Under DP-attention local control broadcast on VMM-backed runners,
-        # enforce static topology gates BEFORE any collective or memory op,
-        # and queue ALL release requests (including kv_cache-only) through the
-        # rendezvous FIFO so ranks never diverge on offload_tags or reorder.
+        # Under PP > 1 with weight cache enabled (checked via static launch
+        # config so mixed VMM / torch_ipc fallback ranks never split!) or
+        # DP-attention local control broadcast on VMM-backed runners, enforce
+        # static topology gates BEFORE any collective and queue through the FIFO.
+        if self._should_defer_pp_vmm_control() and self._is_pp_weight_cache_client():
+            topo_err = self._vmm_static_topology_rejection()
+            if topo_err is not None:
+                return ReleaseMemoryOccupationReqOutput(
+                    success=False, message=topo_err
+                )
+            self._pending_pp_vmm_reqs.append(("release", recv_req))
+            return None
         if self._all_runners_vmm_hotswap(self._select_runners()):
             topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
                 return ReleaseMemoryOccupationReqOutput(
                     success=False, message=topo_err
                 )
-            if self.has_pending_pp_vmm_control or self._should_defer_pp_vmm_control():
-                self._pending_pp_vmm_reqs.append(("release", recv_req))
-                return None
             if self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control():
                 self._pending_dp_vmm_reqs.append(("release", recv_req))
                 return None
         return self._release_memory_occupation_impl(recv_req)
 
     def _release_memory_occupation_impl(self, recv_req: ReleaseMemoryOccupationReqInput):
-        use_vmm_group = self._all_runners_vmm_hotswap(self._select_runners())
+        local_is_vmm = self._all_runners_vmm_hotswap(self._select_runners())
+        # Under PP > 1 with weight_cache client mode, ALL PP stages always vote
+        # together on world_group.cpu_group (even if one stage fell back from
+        # VMM to torch_ipc under --weight-cache-transport auto!).
+        pp_world_mode = (
+            self._use_world_group_for_vmm_control() and self._is_pp_weight_cache_client()
+        )
+        use_vmm_group = local_is_vmm or pp_world_mode
         if use_vmm_group:
             topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
@@ -1040,7 +1105,7 @@ class SchedulerWeightUpdaterManager:
                     success=False, message=ident_err
                 )
         scheduler = self.scheduler
-        idle = self.is_fully_idle(
+        idle = self._is_vmm_idle(
             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
         )
         # A rank refusing alone would leave its peers in the barriers below.
@@ -1063,10 +1128,14 @@ class SchedulerWeightUpdaterManager:
         if tags is None or len(tags) == 0:
             tags = GPU_MEMORY_ALL_TYPES
 
-        # Only tags not yet released (plus any tag locally resumed during an
-        # earlier partially-failed multi-rank wake so Release re-pauses it).
+        # Separate newly-offloaded tags (rank-uniform) from tags that were only
+        # locally resumed during an earlier partially-failed multi-rank wake.
+        # Locally-resumed KV tags were already flushed during the original Sleep,
+        # so re-pausing them must NOT re-enter flush_cache() on only one rank!
         locally_resumed = getattr(self, "_locally_resumed_tags", set())
-        tags = (set(tags) - self.offload_tags) | (set(tags) & locally_resumed)
+        newly_released_tags = set(tags) - self.offload_tags
+        repause_only_tags = set(tags) & locally_resumed
+        tags = newly_released_tags | repause_only_tags
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             # Vote pre-check across all control ranks BEFORE any tag moves or
             # _vmm_weights_suspended flips, so a single-rank refusal never leaves
@@ -1079,29 +1148,39 @@ class SchedulerWeightUpdaterManager:
                     success=False, message=" | ".join(errors)
                 )
 
+        vmm_suspend_error: Optional[str] = None
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
-            if scheduler is not None:
-                # Held requests keep no KV and wait out the release.
-                assert_empty(scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD})
-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
-                    if queue is not None:
-                        queue.release_memory_occupation()
-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-                    if queue is not None:
-                        queue.release_memory_occupation()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-            # Cannot be refused: its idle gate is the check at the top.
-            self.flush_cache()
-            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
-            if hasattr(self, "_locally_resumed_tags"):
-                self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+            try:
+                if scheduler is not None:
+                    # Held requests keep no KV and wait out the release.
+                    assert_empty(
+                        scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD}
+                    )
+                    if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+                        queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
+                        if queue is not None:
+                            queue.release_memory_occupation()
+                    elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+                        queue = getattr(
+                            scheduler, "disagg_prefill_bootstrap_queue", None
+                        )
+                        if queue is not None:
+                            queue.release_memory_occupation()
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+                # Only flush when newly releasing KV across all ranks (never on
+                # single-rank re-pause after a partially-failed Wake!).
+                if GPU_MEMORY_TYPE_KV_CACHE in newly_released_tags:
+                    self.flush_cache()
+                self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+                if hasattr(self, "_locally_resumed_tags"):
+                    self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+            except BaseException as exc:
+                vmm_suspend_error = f"KV cache release failed: {exc}"
+                logger.exception("[weight_cache] KV cache release failed")
 
         released_allocs = 0
         remaining_leases = 0
         live_cache_bytes = 0
-        vmm_suspend_error: Optional[str] = None
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             runners = self._select_runners()
             if self._all_runners_vmm_hotswap(runners):
@@ -1137,10 +1216,19 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            if hasattr(self, "_locally_resumed_tags"):
-                self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            try:
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                if hasattr(self, "_locally_resumed_tags"):
+                    self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            except BaseException as exc:
+                err_msg = f"CUDA Graph release failed: {exc}"
+                vmm_suspend_error = (
+                    f"{vmm_suspend_error} | {err_msg}"
+                    if vmm_suspend_error
+                    else err_msg
+                )
+                logger.exception("[weight_cache] CUDA Graph release failed")
 
         torch.get_device_module().synchronize()
         # Gather per-TP-rank VMM suspend/evict errors and telemetry across peers
@@ -1313,15 +1401,20 @@ class SchedulerWeightUpdaterManager:
                     prepared_by_role[role],
                     model=getattr(runner, "model", None),
                 )
-            if (
-                version_changed
-                and not consensus_preserve_kv[0]
-                and not self.flush_cache()
-            ):
-                raise RuntimeError(
-                    "[weight_cache] cache flush refused during hot-swap; "
-                    "refusing to serve stale KV cache with updated weights"
-                )
+            if version_changed and not consensus_preserve_kv[0]:
+                # During Mode A Wake (_vmm_weights_suspended=True), Sleep
+                # already drained & flushed all KV owners and blocked new
+                # scheduling; any requests sitting in waiting_queue have never
+                # allocated KV blocks, so flush safely with pp_all_idle=True.
+                if self._vmm_weights_suspended:
+                    flushed = self.flush_cache(pp_all_idle=True)
+                else:
+                    flushed = self.flush_cache()
+                if not flushed:
+                    raise RuntimeError(
+                        "[weight_cache] cache flush refused during hot-swap; "
+                        "refusing to serve stale KV cache with updated weights"
+                    )
 
         def _post_remap_sync(any_recapture: bool) -> None:
             # Runs ONLY after Vote 2 passes on ALL ranks (safe for cross-rank collectives).
@@ -1436,7 +1529,7 @@ class SchedulerWeightUpdaterManager:
                 success=False, message=ident_err, op_id=recv_req.op_id or ""
             )
         scheduler = self.scheduler
-        idle = self.is_fully_idle(
+        idle = self._is_vmm_idle(
             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
         )
         if not all(self._vmm_all_gather_object(idle)):
@@ -1500,23 +1593,32 @@ class SchedulerWeightUpdaterManager:
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
         # Enforce static topology gates BEFORE any collective or memory op,
-        # and keep strict FIFO ordering with any queued release/hotswap on VMM runners.
+        # and keep strict FIFO ordering with any queued release/hotswap.
+        if self._should_defer_pp_vmm_control() and self._is_pp_weight_cache_client():
+            topo_err = self._vmm_static_topology_rejection()
+            if topo_err is not None:
+                return ResumeMemoryOccupationReqOutput(
+                    success=False, message=topo_err
+                )
+            self._pending_pp_vmm_reqs.append(("resume", recv_req))
+            return None
         if self._all_runners_vmm_hotswap(self._select_runners()):
             topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:
                 return ResumeMemoryOccupationReqOutput(
                     success=False, message=topo_err
                 )
-            if self.has_pending_pp_vmm_control or self._should_defer_pp_vmm_control():
-                self._pending_pp_vmm_reqs.append(("resume", recv_req))
-                return None
             if self.has_pending_dp_vmm_control or self._should_defer_dp_vmm_control():
                 self._pending_dp_vmm_reqs.append(("resume", recv_req))
                 return None
         return self._resume_memory_occupation_impl(recv_req)
 
     def _resume_memory_occupation_impl(self, recv_req: ResumeMemoryOccupationReqInput):
-        use_vmm_group = self._all_runners_vmm_hotswap(self._select_runners())
+        local_is_vmm = self._all_runners_vmm_hotswap(self._select_runners())
+        pp_world_mode = (
+            self._use_world_group_for_vmm_control() and self._is_pp_weight_cache_client()
+        )
+        use_vmm_group = local_is_vmm or pp_world_mode
         if use_vmm_group:
             topo_err = self._vmm_static_topology_rejection()
             if topo_err is not None:

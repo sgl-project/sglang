@@ -693,22 +693,53 @@ class SchedulerPPMixin:
         wu = getattr(self, "weight_updater", None)
         if wu is None:
             return True
-        if wu.is_serving_blocked() or getattr(wu, "has_pending_pp_vmm_control", False):
+        if (
+            wu.is_serving_blocked()
+            or bool(getattr(wu, "offload_tags", None))
+            or getattr(wu, "has_pending_pp_vmm_control", False)
+        ):
+            return False
+        return True
+
+    def _pp_pipeline_ring_drained(self: Scheduler) -> bool:
+        """True when no PP micro-batch or output/proxy relay is still in flight
+        around the PP ring, so every PP stage can enter world_group collectives
+        simultaneously without deadlocking pending P2P output relays."""
+        mbs = getattr(self, "mbs", None)
+        if mbs is not None and any(mb is not None for mb in mbs):
+            return False
+        if getattr(self, "pp_outputs", None) is not None:
+            return False
+        if getattr(self, "send_output_work", None) or getattr(
+            self, "send_proxy_work", None
+        ):
             return False
         return True
 
     def _pp_finish_vmm_control(self: Scheduler) -> None:
         """Execute queued PP > 1 VMM control requests (hot-swap / Sleep / Wake)
         atomically across ALL PP x TP x EP ranks on ``world_group.cpu_group``
-        after all request/tensor sends for the current micro-batch tick have
-        been issued."""
+        once the PP output/proxy ring has completely drained, then dispatch any
+        trailing requests that arrived after the VMM control in strict FIFO."""
         wu = getattr(self, "weight_updater", None)
         if wu is None or not getattr(wu, "has_pending_pp_vmm_control", False):
+            return
+        if not self._pp_pipeline_ring_drained():
             return
         if not self.pp_group.is_last_rank and self.send_req_work:
             self._pp_commit_comm_work(self.send_req_work)
             self.send_req_work = []
-        wu.execute_pending_pp_vmm_controls()
+        while (
+            getattr(wu, "has_pending_pp_vmm_control", False)
+            and self._pp_pipeline_ring_drained()
+        ):
+            wu.execute_pending_pp_vmm_controls()
+            deferred = getattr(self, "_pp_deferred_after_vmm", None)
+            if not deferred:
+                break
+            to_run = list(deferred)
+            deferred.clear()
+            self.process_input_requests(to_run)
 
     def _pp_apply_war_barrier(self: Scheduler) -> None:
         """Order later schedule-stream writes after the launched forward's reads.
