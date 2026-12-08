@@ -7,8 +7,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from sglang.srt.multimodal.kimi_float_image_preprocess import chw_rgb_or_rgba
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_hip
 
 DEFERRED_PREPROCESSING_KEY = "kimi_k3_deferred_preprocessing"
 # Part of each deferred item's cache identity: bump it when the owner-side
@@ -56,9 +55,9 @@ def prepare_kimi_k3_encoder_inputs(
         navit_resize_config,
     )
 
-    # mm.resize_rgb runs on NVIDIA CUDA only; elsewhere the owner keeps the
-    # float path, which stages images without resizing any on the host.
-    exact = is_cuda()
+    # The deferred GPU arm runs mm.resize_rgb on NVIDIA CUDA and the float path
+    # on ROCm; elsewhere the checkpoint processor runs on the owner's CPU.
+    use_gpu_preprocessing = use_gpu_preprocessing and (is_cuda() or is_hip())
     try:
         media_proc_cfg = image_processor.media_proc_cfg
     except AttributeError as exc:
@@ -106,7 +105,7 @@ def prepare_kimi_k3_encoder_inputs(
         backend="gpu" if use_gpu_preprocessing else "cpu",
         version=(
             FLOAT_PREPROCESSING_VERSION
-            if use_gpu_preprocessing and not exact
+            if use_gpu_preprocessing and not is_cuda()
             else DEFERRED_PREPROCESSING_VERSION
         ),
         image_mean=list(media_proc_cfg["image_mean"]),
@@ -142,15 +141,11 @@ def prepare_kimi_k3_encoder_inputs(
         }
         if content_digest is not None:
             model_specific_data["content_digest"] = content_digest
-        if not use_gpu_preprocessing:
-            feature = image
-        elif exact:
-            feature = to_chw_uint8(image, resize_config)
-        else:
-            feature = chw_rgb_or_rgba(image)
         item = MultimodalDataItem(
             modality=Modality.IMAGE,
-            feature=feature,
+            feature=(
+                to_chw_uint8(image, resize_config) if use_gpu_preprocessing else image
+            ),
             model_specific_data=model_specific_data,
         )
         if not use_gpu_preprocessing:

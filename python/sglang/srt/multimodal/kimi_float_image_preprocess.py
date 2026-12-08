@@ -3,8 +3,10 @@
 ``mm.resize_rgb`` has no ROCm build, so there the processors keep the float32
 path they ran before it: antialiased bicubic ``F.interpolate`` rounded to 8-bit
 levels, a float transparent-background fill, then float32 scale and bias. It is
-close to the checkpoint processors, not bit-exact. Remove this module once
-``mm.resize_rgb`` runs on ROCm and is verified bit-exact there.
+close to the checkpoint processors, not bit-exact. K3 images are staged as the
+exact path stages them, and RGBA is resized premultiplied by alpha, as Pillow
+does. Remove this module once ``mm.resize_rgb`` runs on ROCm and is verified
+bit-exact there.
 """
 
 import functools
@@ -15,6 +17,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+
+from sglang.srt.multimodal.kimi_k3_image_processing import to_chw_uint8
 
 _RESIZE_SOURCE_BATCH_BYTES = 2 * 1024**3
 
@@ -37,30 +41,6 @@ def chw_rgb(image: Union[torch.Tensor, Image.Image], device) -> torch.Tensor:
     if c == 1:
         return image.repeat(3, 1, 1)
     return image[:3]
-
-
-def chw_rgb_or_rgba(
-    image: Union[torch.Tensor, Image.Image], device=None
-) -> torch.Tensor:
-    """K3 staging: (C, H, W) uint8 RGB, or RGBA for images with transparency."""
-    if isinstance(image, Image.Image):
-        has_alpha = image.mode != "RGB" and (
-            "A" in image.getbands() or "transparency" in image.info
-        )
-        array = np.array(image.convert("RGBA" if has_alpha else "RGB"), copy=True)
-        image = torch.from_numpy(array).permute(2, 0, 1)
-
-    if image.dtype != torch.uint8:
-        raise ValueError(
-            f"Kimi-K3 preprocessing expects raw uint8 pixels, got {image.dtype}"
-        )
-    if device is not None:
-        image = image.to(device)
-    if image.dim() == 2:
-        image = image.unsqueeze(0)
-    if image.shape[0] == 1:
-        image = image.repeat(3, 1, 1)
-    return image
 
 
 def fill_transparent_bg(x: torch.Tensor, bg_config: Union[dict, None]) -> torch.Tensor:
@@ -116,11 +96,19 @@ def _normalization_tensors(
 def _resize_bicubic_if_needed(
     image: torch.Tensor, target_height: int, target_width: int
 ) -> torch.Tensor:
-    """Antialiased bicubic downscale, rounded and clipped to 8-bit levels as PIL returns."""
+    """Antialiased bicubic downscale, rounded and clipped to 8-bit levels as PIL returns.
+
+    RGBA goes through Pillow's premultiplied round trip, so colors under
+    transparent pixels do not bleed into visible ones.
+    """
     image = image.float()
     if image.shape[-2:] == (target_height, target_width):
         return image
-    return (
+    rgba = image.shape[1] == 4
+    if rgba:
+        alpha = image[:, 3:]
+        image = torch.cat([(image[:, :3] * alpha / 255).round_(), alpha], dim=1)
+    image = (
         F.interpolate(
             image,
             size=(target_height, target_width),
@@ -131,6 +119,13 @@ def _resize_bicubic_if_needed(
         .round_()
         .clamp_(0.0, 255.0)
     )
+    if rgba:
+        rgb, alpha = image[:, :3], image[:, 3:]
+        # Pillow keeps the stored value where alpha is 0 or 255, else truncates.
+        divided = (rgb * 255 / alpha).floor_().clamp_(max=255.0)
+        rgb = torch.where((alpha > 0) & (alpha < 255), divided, rgb)
+        image = torch.cat([rgb, alpha], dim=1)
+    return image
 
 
 def _normalize_and_patchify(
@@ -286,14 +281,20 @@ def preprocess_k3_images(
     transparent_bg_config: Optional[dict],
     device: Optional[torch.device] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # Staged as for the exact path: modes Pillow does not resample like RGB or
+    # RGBA (palette, 1-bit, a transparency key, ...) are resized on the host
+    # with the checkpoint's own call.
+    staged = [
+        to_chw_uint8(image, config) for image, config in zip(images, resize_configs)
+    ]
     return preprocess_images(
-        images,
+        staged,
         resize_configs,
         image_mean=image_mean,
         image_std=image_std,
         patch_size=patch_size,
         device=device,
-        to_chw=chw_rgb_or_rgba,
+        to_chw=lambda image, device: image.to(device),
         post_resize=functools.partial(
             fill_transparent_bg, bg_config=transparent_bg_config
         ),

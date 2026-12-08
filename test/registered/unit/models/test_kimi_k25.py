@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import functools
 import io
 import math
@@ -68,6 +69,7 @@ from sglang.srt.multimodal.processors.kimi_common import (
     kimi_image_identity,
 )
 from sglang.srt.multimodal.processors.kimi_k3 import (
+    KimiK3GPUProcessorWrapper,
     KimiK3ImageProcessor,
     _expand_k3_image_prompt_text,
     _expand_k3_image_prompt_token_ids,
@@ -1072,23 +1074,38 @@ def test_kimi_k3_cpu_transport_defers_gpu_preprocessing():
     assert [config.resize_config["new_width"] for config in deferred] == [4, 2]
 
 
-@pytest.mark.parametrize("cuda", [False, True])
-def test_kimi_k3_encoder_gpu_preprocessing_stages_for_its_backend(cuda):
-    """Off CUDA (ROCm) the owner keeps the float path, so staging and version follow it."""
+@pytest.mark.parametrize(
+    "cuda, hip, version",
+    [
+        (True, False, DEFERRED_PREPROCESSING_VERSION),
+        (False, True, FLOAT_PREPROCESSING_VERSION),
+        (False, False, None),
+    ],
+)
+def test_kimi_k3_encoder_gpu_preprocessing_follows_the_platform(cuda, hip, version):
+    """CUDA defers exact items, ROCm float items; other owners keep the CPU processor."""
     image = Image.fromarray(np.zeros((28, 56, 3), dtype=np.uint8))
     image_processor = _HFProcessor().media_processor
-    with patch(
-        "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=cuda
+    with (
+        patch(
+            "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=cuda
+        ),
+        patch(
+            "sglang.srt.multimodal.kimi_k3_image_processing.is_hip", return_value=hip
+        ),
     ):
         output = prepare_kimi_k3_encoder_inputs(
             [image], image_processor, use_gpu_preprocessing=True
         )
     (item,) = output.mm_items
     config = item.model_specific_data[DEFERRED_PREPROCESSING_KEY]
+    if version is None:
+        assert config.backend == "cpu"
+        assert item.feature is image
+        assert output.materialize_local_items is not None
+        return
     assert config.backend == "gpu"
-    assert config.version == (
-        DEFERRED_PREPROCESSING_VERSION if cuda else FLOAT_PREPROCESSING_VERSION
-    )
+    assert config.version == version
     assert torch.equal(item.feature, torch.zeros((3, 28, 56), dtype=torch.uint8))
     assert output.materialize_local_items is None
 
@@ -1113,8 +1130,13 @@ def test_kimi_k3_deferred_images_run_the_float_path_off_cuda():
     images = [Image.new("RGB", (56, 28), colors[0]), Image.new("LA", (28, 28))]
     images[1].putdata([(colors[1][0], 255)] * (28 * 28))
     image_processor = _HFProcessor().media_processor
-    with patch(
-        "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=False
+    with (
+        patch(
+            "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=False
+        ),
+        patch(
+            "sglang.srt.multimodal.kimi_k3_image_processing.is_hip", return_value=True
+        ),
     ):
         output = prepare_kimi_k3_encoder_inputs(
             images, image_processor, use_gpu_preprocessing=True
@@ -1137,6 +1159,78 @@ def test_kimi_k3_deferred_images_run_the_float_path_off_cuda():
     expected = torch.tensor(levels, dtype=torch.float32) / 255 / 0.5 - 1
     expected = expected[:, :, None, None].expand(-1, -1, 14, 14)
     torch.testing.assert_close(features.reshape(-1, 3, 14, 14), expected)
+
+
+@contextlib.contextmanager
+def _kimi_platform(cuda, hip):
+    with contextlib.ExitStack() as stack:
+        for module in ("kimi_k25", "kimi_k3"):
+            target = f"sglang.srt.multimodal.processors.{module}"
+            stack.enter_context(patch(f"{target}.is_cuda", return_value=cuda))
+            stack.enter_context(patch(f"{target}.is_hip", return_value=hip))
+        yield
+
+
+def _kimi_k25_wrapper(device=None):
+    hf_processor = _HFProcessor()
+    cfg = hf_processor.media_processor.media_proc_cfg
+    return KimiGPUProcessorWrapper(
+        hf_processor,
+        image_token="<|media_pad|>",
+        image_token_id=7,
+        patch_size=cfg["patch_size"],
+        merge_kernel_size=cfg["merge_kernel_size"],
+        in_patch_limit=cfg["in_patch_limit"],
+        patch_limit_on_one_side=cfg["patch_limit_on_one_side"],
+        fixed_output_tokens=None,
+        image_mean=cfg["image_mean"],
+        image_std=cfg["image_std"],
+        device=device,
+    )
+
+
+def _kimi_k3_wrapper(device=None):
+    return KimiK3GPUProcessorWrapper(
+        _HFProcessor(),
+        image_token="<|media_pad|>",
+        image_token_id=7,
+        config=_k3_preprocess_config(),
+        device=device,
+    )
+
+
+@pytest.mark.parametrize("make_wrapper", [_kimi_k25_wrapper, _kimi_k3_wrapper])
+def test_kimi_float_preprocessing_has_its_own_fingerprint(make_wrapper):
+    """Exact (CUDA) and float (ROCm) patches never share an artifact identity."""
+    wrapper = make_wrapper()
+    payloads = []
+    for cuda, hip in ((True, False), (False, True)):
+        with _kimi_platform(cuda, hip):
+            payloads.append(wrapper.preprocess_fingerprint_payload())
+    assert payloads[0] != payloads[1]
+
+
+def test_kimi_cuda_fingerprints_keep_their_payload():
+    with _kimi_platform(cuda=True, hip=False):
+        k25 = _kimi_k25_wrapper().preprocess_fingerprint_payload()
+        k3 = _kimi_k3_wrapper().preprocess_fingerprint_payload()
+    assert "image_preprocessing" not in k25 and k25["cuda_available"] is True
+    assert k3 == _k3_preprocess_config()
+
+
+def test_kimi_float_path_runs_on_the_engine_device():
+    """The float path allocates on the wrapper's device, not the thread's current one."""
+    image = Image.fromarray(np.full((28, 56, 3), 128, dtype=np.uint8))
+    cpu = torch.device("cpu")
+    k25, k3 = _kimi_k25_wrapper(cpu), _kimi_k3_wrapper(cpu)
+    with _kimi_platform(cuda=False, hip=True):
+        out = k25._gpu_call("a<|media_pad|>b", [image], original_input_ids=[1, 7, 2])
+        k3_pixels, _ = k3._gpu_preprocess(
+            [image],
+            [navit_resize_config(56, 28, 14, 2, 16384, 512, None)],
+        )
+    assert out["pixel_values"].device == k3_pixels.device == cpu
+    torch.testing.assert_close(out["pixel_values"], k3_pixels)
 
 
 def test_kimi_k3_deferred_identity_changes_with_preprocessing_version():

@@ -317,7 +317,7 @@ def _splice_k3_media(
 
 
 class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
-    def __init__(self, hf_processor, image_token, image_token_id, config):
+    def __init__(self, hf_processor, image_token, image_token_id, config, device=None):
         self.preprocess_config = config
         super().__init__(
             hf_processor,
@@ -330,10 +330,14 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             fixed_output_tokens=config.fixed_output_tokens,
             image_mean=config.image_mean,
             image_std=config.image_std,
+            device=device,
         )
         self._transparent_bg_config = config.transparent_bg_config
 
     def preprocess_fingerprint_payload(self):
+        if is_hip():
+            # The float path's patches differ from the exact path's.
+            return {"config": self.preprocess_config, "image_preprocessing": "float"}
         return self.preprocess_config
 
     def _prepare_input_ids(
@@ -400,6 +404,7 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
                 image_std=self._image_std,
                 patch_size=self._patch_size,
                 transparent_bg_config=self._transparent_bg_config,
+                device=self._device,
             )
         return _gpu_preprocess_images(
             images,
@@ -557,6 +562,7 @@ class KimiK3ImageProcessor(
             image_token=mm_tokens.image_token,
             image_token_id=mm_tokens.image_token_id,
             config=preprocess_config,
+            device=torch.device("cuda", server_args.base_gpu_id),
         )
         super().__init__(hf_config, server_args, processor, *args, **kwargs)
         self.mm_tokens = mm_tokens

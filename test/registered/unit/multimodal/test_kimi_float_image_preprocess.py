@@ -12,7 +12,6 @@ from PIL import Image
 from sglang.srt.multimodal.kimi_float_image_preprocess import (
     _resize_bicubic_if_needed,
     _resize_images_by_source_shape,
-    chw_rgb_or_rgba,
     fill_transparent_bg,
     preprocess_images,
     preprocess_k3_images,
@@ -209,8 +208,6 @@ def test_k3_fills_transparent_background_after_the_resize():
     alpha = np.full(rgb.shape[:2], 255, dtype=np.uint8)
     alpha[:, :28] = 0
     image = Image.fromarray(np.dstack([rgb, alpha]))
-    staged = chw_rgb_or_rgba(image)
-    assert staged.shape == (4, 56, 84)
     config = navit_resize_config(84, 56, _PATCH, 2, 16384, 512, None)
 
     pixel_values, _ = preprocess_k3_images(
@@ -226,6 +223,73 @@ def test_k3_fills_transparent_background_after_the_resize():
     composited = rgb.copy()
     composited[:, :28] = 255
     expected = _checkpoint_patches(composited, config)
+    torch.testing.assert_close(pixel_values, expected, rtol=0, atol=1e-6)
+
+
+def _checkpoint_k3_patches(
+    image: Image.Image, config: dict, background
+) -> torch.Tensor:
+    # The checkpoint resizes in the source mode, then composites as
+    # media_utils.fill_transparent_bg_with does.
+    size = (config["new_width"], config["new_height"])
+    resized = image.resize(size, Image.Resampling.BICUBIC).convert("RGBA")
+    pixels = np.asarray(resized).astype(np.float32)
+    alpha = pixels[..., 3:] / 255.0
+    composited = (alpha * pixels[..., :3] + (1 - alpha) * background).astype(np.uint8)
+    return _checkpoint_patches(composited, config)
+
+
+def test_k3_downscale_ignores_colors_under_transparent_pixels():
+    """RGBA is resized premultiplied, as Pillow resizes it, before the fill."""
+    rgb = _natural_image(300, 420)
+    alpha = np.full(rgb.shape[:2], 255, dtype=np.uint8)
+    alpha[:, :140] = 0
+    alpha[150:, 140:200] = np.linspace(255, 0, 60, dtype=np.uint8)
+    hidden = [rgb.copy(), rgb.copy()]
+    hidden[0][:, :140] = 0
+    hidden[1][:, :140] = (255, 0, 255)
+    images = [Image.fromarray(np.dstack([pixels, alpha])) for pixels in hidden]
+    config = navit_resize_config(420, 300, _PATCH, 2, 64, 512, None)
+    assert config["new_width"] < 420
+
+    patches = [
+        preprocess_k3_images(
+            [image],
+            [config],
+            image_mean=_MEAN,
+            image_std=_STD,
+            patch_size=_PATCH,
+            transparent_bg_config={"pattern": "white"},
+            device=_CPU,
+        )[0]
+        for image in images
+    ]
+
+    assert torch.equal(patches[0], patches[1])
+    expected = _checkpoint_k3_patches(images[1], config, 255.0)
+    # Within a few 8-bit levels of the checkpoint where bicubic rounds
+    # differently: straight RGBA would put magenta into the visible edge.
+    level = 1 / 255 / _STD[0]
+    assert (patches[1] - expected).abs().max() <= 3 * level + 1e-6
+
+
+def test_k3_palette_images_resize_on_the_host_as_the_checkpoint_does():
+    """Pillow resizes palette images with nearest neighbor; the float path must too."""
+    rgb = _natural_image(300, 420)
+    image = Image.fromarray(rgb).convert("P", palette=Image.Palette.ADAPTIVE)
+    config = navit_resize_config(420, 300, _PATCH, 2, 64, 512, None)
+
+    pixel_values, _ = preprocess_k3_images(
+        [image],
+        [config],
+        image_mean=_MEAN,
+        image_std=_STD,
+        patch_size=_PATCH,
+        transparent_bg_config={"pattern": "white"},
+        device=_CPU,
+    )
+
+    expected = _checkpoint_k3_patches(image, config, 255.0)
     torch.testing.assert_close(pixel_values, expected, rtol=0, atol=1e-6)
 
 
