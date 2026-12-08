@@ -2298,6 +2298,66 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
         with self.assertRaises(HotswapIncompatibleError):
             diff_manifest_hotswap(man_v1_scalar, man_alias)
 
+        # Dict key-order change alongside value change ([q=1, k=2] -> [k=2, q=3]) MUST be refused,
+        # while same-order value update ([q=1, k=2] -> [q=3, k=2]) preserves [q, k]!
+        class _DictOrderModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = nn.Linear(4, 4, bias=False)
+                self.cfg: dict = {}
+
+        def _export_dict(ver: str, pairs: list):
+            dm = _DictOrderModel()
+            bc = load_diff.record_construction(dm)
+            with torch.no_grad():
+                dm.w.weight.fill_(1.0)
+            for dk, dv in pairs:
+                dm.cfg[dk] = dv
+            with mock.patch(
+                "sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None
+            ):
+                st, ld = load_diff.export(model=dm, constructed=bc, spec=spec)
+            dec = decode_manifest(ld)
+            return (
+                SnapshotManifest(
+                    version=ver,
+                    spec_digest=spec.digest(),
+                    policy_digest="pol",
+                    source={"kind": VMM_FD_BACKEND},
+                    storages={
+                        str(sid): StorageMeta(
+                            nbytes=e.nbytes,
+                            device="cpu",
+                            sharing="shared_ro",
+                            digest=f"blake3:{e.digest.hex()}",
+                        )
+                        for sid, e in enumerate(dec.storages)
+                        if e.nbytes > 0
+                    },
+                    load_diff=ld,
+                    attestation=b"",
+                ),
+                st,
+            )
+
+        dm0, dst0 = _export_dict("d0", [("q", 1), ("k", 2)])
+        dm1_same_order, _ = _export_dict("d1", [("q", 3), ("k", 2)])
+        dm2_reordered, _ = _export_dict("d2", [("k", 2), ("q", 3)])
+
+        diff_same = diff_manifest_hotswap(dm0, dm1_same_order)
+        self.assertTrue(diff_same.ops_changed)
+        dskel = _DictOrderModel()
+        dbase = capture_baseline_plain_values(dskel, dm0)
+        dlive = load_diff.install(
+            skeleton=dskel, manifest=dm0, storages=dst0, include_expert_map=False
+        )
+        apply_manifest_plain_ops(
+            dlive, dm1_same_order, device=CPU, old_manifest=dm0, baseline_values=dbase
+        )
+        self.assertEqual(list(dlive.cfg.items()), [("q", 3), ("k", 2)])
+        with self.assertRaises(HotswapIncompatibleError):
+            diff_manifest_hotswap(dm0, dm2_reordered)
+
     def test_pp_gt_1_and_local_dp_broadcast_remain_gated(self):
         """Verifies _vmm_topology_rejection keeps pp_size > 1 and DP-attention
         local control broadcast gated until full cross-stage PP consensus lands."""

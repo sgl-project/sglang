@@ -241,7 +241,23 @@ def _changed_op_paths(
             unchanged_ops.extend(n_list)
 
     unsafe_change = False
-    if changed_paths:
+    # Check dict-key op sequence per parent container (even when values also change)
+    # so key-order changes (e.g. [q=1, k=2] -> [k=2, q=3]) never silently diverge
+    # from cold-start insertion order.
+    old_dict_orders: Dict[tuple, List[tuple]] = {}
+    for op in old_ops:
+        p = decode_path(op[1])
+        if len(p) >= 2 and isinstance(p[-1], tuple) and p[-1][0] == "k":
+            old_dict_orders.setdefault(p[:-1], []).append(p)
+    new_dict_orders: Dict[tuple, List[tuple]] = {}
+    for op in new_ops:
+        p = decode_path(op[1])
+        if len(p) >= 2 and isinstance(p[-1], tuple) and p[-1][0] == "k":
+            new_dict_orders.setdefault(p[:-1], []).append(p)
+    if old_dict_orders != new_dict_orders:
+        unsafe_change = True
+
+    if not unsafe_change and changed_paths:
         # 1. Parent/child overlap between a changed path and any unchanged op
         for up in unchanged_paths:
             if any(_paths_overlap(up, cp) for cp in changed_paths):
@@ -254,7 +270,7 @@ def _changed_op_paths(
                 if any(_paths_overlap(target, cp) for cp in changed_paths):
                     unsafe_change = True
                     break
-    elif msgspec.msgpack.encode(list(old_ops)) != msgspec.msgpack.encode(list(new_ops)):
+    elif not unsafe_change and msgspec.msgpack.encode(list(old_ops)) != msgspec.msgpack.encode(list(new_ops)):
         # Identical per-path ops in a different global sequence
         unsafe_change = True
 
