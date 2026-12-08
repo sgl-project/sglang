@@ -38,7 +38,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Ty
 import msgspec
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
     first_row_only_batch_indices,
@@ -77,6 +76,7 @@ _Accept = TypeVar("_Accept", bound=VerifyAccept)
 class SamplingPipeline(msgspec.Struct, frozen=True):
     sampler: Sampler
     watermark: Optional[WatermarkEngine]
+    sharded_greedy_allowed: bool = False
 
     def sample(
         self,
@@ -100,28 +100,17 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             observer = None
         deferred = logits_output.next_token_logits_deferred_processor
         if deferred is not None:
-            from sglang.srt.layers.sampler import Sampler
-
             facts = sampling_info.facts
             eligible = (
-                type(self.sampler) is Sampler
-                and self.sampler.supports_torch_greedy_argmax()
-                and observer is None
-                and self.watermark is None
-                and graph_token_ids is None
+                self.sharded_greedy_allowed
                 and facts.all_greedy
                 # No stage edits the logits, so the sharded argmax sees what the
                 # sampler would (the sanitize stage is part of `edits_logits`).
                 and not facts.edits_logits
                 and not forward_batch.return_logprob
                 and sampling_info.sampling_mask_batch_indices is None
-                and not envs.SGLANG_SANITIZE_NAN_LOGITS.get()
-                and not envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.get()
-                and not envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
             )
-            # Observers and plugin samplers can exist on only one rank. All ranks
-            # must choose the same payload size for the following logits gather.
-            if deferred.sharded_greedy_consensus(eligible):
+            if eligible:
                 next_token_ids = deferred.deferred_argmax(
                     logits_output.next_token_logits_shard, torch_compatible=True
                 )

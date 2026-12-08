@@ -18,6 +18,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
     configure_deferred_decode_logits,
+    initialize_deferred_decode_logits,
 )
 from sglang.srt.layers.sampler import Sampler
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -38,10 +39,12 @@ def _processor():
     processor.defer_decode_gather_available = True
     processor.beam_trie_output_head = None
     processor.vocab_size = 8
+    processor.use_row_gather = False
+    processor.final_logit_softcapping = None
     return processor
 
 
-def _case(full=None):
+def _case(full=None, *, allowed=None):
     sampler = Sampler.__new__(Sampler)
     torch.nn.Module.__init__(sampler)
     if full is None:
@@ -49,10 +52,6 @@ def _case(full=None):
     events = []
 
     class Processor:
-        def sharded_greedy_consensus(self, eligible):
-            events.append(("consensus", eligible))
-            return eligible
-
         def finish_deferred_gather(self, local):
             events.append(("gather", local.shape[1]))
             return torch.cat((local, full[:, 4:]), dim=1)
@@ -77,7 +76,23 @@ def _case(full=None):
         positions=torch.tensor([0]),
         forward_mode=ForwardMode.DECODE,
     )
-    return SamplingPipeline(sampler=sampler, watermark=None), output, batch, events
+    if allowed is None:
+        allowed = sampler.supports_torch_greedy_argmax() and not any(
+            flag.get()
+            for flag in (
+                envs.SGLANG_SANITIZE_NAN_LOGITS,
+                envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
+                envs.SGLANG_ENABLE_ASYNC_ASSERT,
+            )
+        )
+    return (
+        SamplingPipeline(
+            sampler=sampler, watermark=None, sharded_greedy_allowed=allowed
+        ),
+        output,
+        batch,
+        events,
+    )
 
 
 class TestDeferredConsumers(unittest.TestCase):
@@ -127,7 +142,7 @@ class TestDeferredConsumers(unittest.TestCase):
                     )
                     self.assertEqual(ids.tolist(), [expected])
                     self.assertEqual(ids.tolist(), baseline_ids.tolist())
-                    self.assertEqual(events, [("consensus", True), ("argmax", 4)])
+                    self.assertEqual(events, [("argmax", 4)])
                     self.assertIsNone(output.next_token_logits)
                     aiter_sample.assert_not_called()
 
@@ -160,31 +175,35 @@ class TestDeferredConsumers(unittest.TestCase):
                 )
                 self.assertEqual(ids.tolist(), [1])
                 self.assertEqual(ids.tolist(), baseline_ids.tolist())
-                self.assertEqual(events, [("consensus", False), ("gather", 4)])
+                self.assertEqual(events, [("gather", 4)])
                 self.assertEqual(output.next_token_logits.shape, (1, 8))
                 self.assertIsNone(output.next_token_logits_deferred_processor)
                 self.assertEqual(aiter_sample.call_count, 2)
 
     def test_sampling_observer_sees_full_logits_before_grammar(self):
         pipeline, output, batch, events = _case()
+        pipeline = SamplingPipeline(
+            sampler=pipeline.sampler, watermark=None, sharded_greedy_allowed=False
+        )
         observer = Mock(is_active=Mock(return_value=True))
         observer.before_grammar.side_effect = lambda logits, info: (
             events.append(("observer", logits.shape[1])) or "state"
         )
         ids = pipeline.sample(output, batch, observer=observer, graph_token_ids=None)
         self.assertEqual(ids.tolist(), [7])
-        self.assertEqual(
-            events[:3], [("consensus", False), ("gather", 4), ("observer", 8)]
-        )
+        self.assertEqual(events[:3], [("gather", 4), ("observer", 8)])
         observer.after_sample.assert_called_once_with("state", ids)
         self.assertIsNone(output.next_token_logits_deferred_processor)
 
-    def test_inactive_observer_does_not_require_materialization(self):
+    def test_inactive_observer_keeps_frozen_full_logits(self):
         pipeline, output, batch, events = _case()
+        pipeline = SamplingPipeline(
+            sampler=pipeline.sampler, watermark=None, sharded_greedy_allowed=False
+        )
         observer = Mock(is_active=Mock(return_value=False))
         ids = pipeline.sample(output, batch, observer=observer, graph_token_ids=None)
         self.assertEqual(ids.tolist(), [7])
-        self.assertEqual(events, [("consensus", True), ("argmax", 4)])
+        self.assertEqual(events, [("gather", 4)])
         observer.before_grammar.assert_not_called()
 
     def test_full_logits_consumers_veto_candidate_reduction(self):
@@ -224,6 +243,11 @@ class TestDeferredConsumers(unittest.TestCase):
                     batch.sampling_info.facts = SamplingFacts(all_greedy=False)
                 else:
                     graph_ids = torch.tensor([6])
+                    pipeline = SamplingPipeline(
+                        sampler=pipeline.sampler,
+                        watermark=None,
+                        sharded_greedy_allowed=False,
+                    )
 
                 def check_full(logits, *args, **kwargs):
                     self.assertEqual(logits.shape, (1, 8))
@@ -247,24 +271,19 @@ class TestDeferredConsumers(unittest.TestCase):
                         output, batch, observer=None, graph_token_ids=graph_ids
                     )
                 self.assertEqual(ids.tolist(), [6 if graph_ids is not None else 7])
-                self.assertEqual(events, [("consensus", False), ("gather", 4)])
+                self.assertEqual(events, [("gather", 4)])
                 self.assertIsNone(output.next_token_logits_deferred_processor)
 
     def test_watermark_receives_full_logits_and_commits(self):
         pipeline, output, batch, events = _case()
-        step = SimpleNamespace(
-            sampling_info=batch.sampling_info,
-            logprob_logits=None,
-            token_ids=torch.tensor([5]),
-        )
         watermark = Mock()
-        watermark.apply.side_effect = lambda logits, **kw: (
-            self.assertEqual(logits.shape, (1, 8)) or step
+        watermark.sample_if_fused.side_effect = lambda logits, **kw: (
+            self.assertEqual(logits.shape, (1, 8)) or torch.tensor([5])
         )
         engine = Mock(bind_sample=Mock(return_value=watermark))
         pipeline = SamplingPipeline(sampler=pipeline.sampler, watermark=engine)
         ids = pipeline.sample(output, batch, observer=None, graph_token_ids=None)
-        self.assertEqual(events, [("consensus", False), ("gather", 4)])
+        self.assertEqual(events, [("gather", 4)])
         watermark.commit.assert_called_once_with(ids)
 
     def test_diagnostics_keep_full_logits(self):
@@ -282,7 +301,7 @@ class TestDeferredConsumers(unittest.TestCase):
                     ),
                 ):
                     pipeline.sample(output, batch, observer=None, graph_token_ids=None)
-                self.assertEqual(events, [("consensus", False), ("gather", 4)])
+                self.assertEqual(events, [("gather", 4)])
                 self.assertEqual(output.next_token_logits.shape, (1, 8))
 
     def test_custom_sampler_gets_full_logits(self):
@@ -290,7 +309,7 @@ class TestDeferredConsumers(unittest.TestCase):
         sampler = Mock(return_value=torch.tensor([7]))
         pipeline = SamplingPipeline(sampler=sampler, watermark=None)
         pipeline.sample(output, batch, observer=None, graph_token_ids=None)
-        self.assertEqual(events, [("consensus", False), ("gather", 4)])
+        self.assertEqual(events, [("gather", 4)])
         self.assertEqual(sampler.call_args.args[0].next_token_logits.shape, (1, 8))
 
     def test_logprobs_only_materializes_once_before_preprocessing(self):
@@ -374,7 +393,7 @@ def _tp_worker(rank, world, rendezvous, veto_kind="observer"):
             patch.object(
                 logits_processor,
                 "get_parallel",
-                return_value=SimpleNamespace(tp_group=Group()),
+                return_value=SimpleNamespace(tp_group=Group(), tp_size=world),
             ),
             patch.object(
                 logits_processor, "softcap_row_argmax", side_effect=_cpu_local_argmax
@@ -393,37 +412,67 @@ def _tp_worker(rank, world, rendezvous, veto_kind="observer"):
             envs.SGLANG_ENABLE_ASYNC_ASSERT.override(False),
         ):
             for veto_rank in (None, 0, world - 1, None):
-                pipeline, output, batch, _ = _case()
+                pipeline, _, batch, _ = _case()
                 width = 8 // world
                 full = torch.arange(8, dtype=torch.float32).view(1, 8)
-                output.next_token_logits_shard = full[
-                    :, rank * width : (rank + 1) * width
-                ].contiguous()
-                output.next_token_logits_deferred_processor = processor
                 observer = None
                 if veto_kind == "observer" and rank == veto_rank:
                     observer = Mock(
-                        is_active=Mock(return_value=True),
+                        is_active=Mock(side_effect=[False, True]),
                         before_grammar=Mock(return_value=None),
                     )
                     observer.before_grammar.side_effect = lambda logits, info: (
                         torch.testing.assert_close(logits, full) or None
                     )
                 use_aiter = veto_kind == "sampler" and rank == veto_rank
+
+                class Model(torch.nn.Module):
+                    supports_deferred_decode_logits = True
+
+                model = Model()
+                model.logits_processor = processor
                 with patch("sglang.srt.layers.sampler._use_aiter", use_aiter):
-                    assert pipeline.sampler.supports_torch_greedy_argmax() == (
-                        not use_aiter
+                    local_allowed = (
+                        observer is None
+                        and pipeline.sampler.supports_torch_greedy_argmax()
                     )
-                    ids = pipeline.sample(
-                        output, batch, observer=observer, graph_token_ids=None
+                    with (
+                        patch.object(logits_processor, "is_hip", return_value=True),
+                        patch.object(
+                            dist, "all_reduce", wraps=dist.all_reduce
+                        ) as agreement,
+                    ):
+                        allowed = initialize_deferred_decode_logits(
+                            model, local_allowed=local_allowed
+                        )
+                        assert agreement.call_count == 1
+                    assert allowed == (veto_rank is None)
+                    pipeline = SamplingPipeline(
+                        sampler=pipeline.sampler,
+                        watermark=None,
+                        sharded_greedy_allowed=allowed,
                     )
-                assert ids.tolist() == [7]
-                assert output.next_token_logits_deferred_processor is None
-                assert (output.next_token_logits is None) == (veto_rank is None)
-                if veto_rank is not None:
-                    torch.testing.assert_close(output.next_token_logits, full)
-            # Reusing the agreement for a later step is unsafe: local consumers
-            # changed above, and each step used the real CPU MIN collective.
+                    for _ in range(2):
+                        output = LogitsProcessorOutput(
+                            next_token_logits=None,
+                            next_token_logits_shard=full[
+                                :, rank * width : (rank + 1) * width
+                            ].contiguous(),
+                            next_token_logits_deferred_processor=processor,
+                        )
+                        with patch.object(
+                            dist,
+                            "all_reduce",
+                            side_effect=AssertionError("per-step CPU agreement"),
+                        ):
+                            ids = pipeline.sample(
+                                output, batch, observer=observer, graph_token_ids=None
+                            )
+                        assert ids.tolist() == [7]
+                        assert output.next_token_logits_deferred_processor is None
+                        assert (output.next_token_logits is None) == allowed
+                        if not allowed:
+                            torch.testing.assert_close(output.next_token_logits, full)
     finally:
         dist.destroy_process_group()
 
@@ -541,7 +590,7 @@ class TestDistributedConsumers(unittest.TestCase):
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "CPU Gloo required"
     )
-    def test_rank_local_observer_switches_every_rank_between_collectives(self):
+    def test_rank_local_observer_freezes_fallback_even_while_inactive(self):
         for world in (2, 4):
             with self.subTest(world=world), tempfile.TemporaryDirectory() as directory:
                 mp.spawn(
@@ -554,7 +603,7 @@ class TestDistributedConsumers(unittest.TestCase):
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "CPU Gloo required"
     )
-    def test_rank_local_sampler_capability_switches_every_rank_between_collectives(
+    def test_rank_local_sampler_contract_agrees_once_per_configuration(
         self,
     ):
         for world in (2, 4):

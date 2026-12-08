@@ -1,0 +1,102 @@
+"""Observer registration must establish full-logit fallback before graph capture."""
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+import sglang.srt.layers.logits_processor as logits_processor
+import sglang.srt.model_executor.model_runner as model_runner
+from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.sampler import Sampler
+from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+def _runner(monkeypatch, capable=True):
+    class Model(torch.nn.Module):
+        supports_deferred_decode_logits = capable
+
+    model = Model()
+    processor = LogitsProcessor.__new__(LogitsProcessor)
+    torch.nn.Module.__init__(processor)
+    processor.defer_decode_gather_available = True
+    processor.defer_decode_gather = False
+    model.logits_processor = processor
+    sampler = Sampler.__new__(Sampler)
+    torch.nn.Module.__init__(sampler)
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.model = model
+    runner.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["GptOssForCausalLM"])
+    )
+    runner.sampling_pipeline = SamplingPipeline(sampler=sampler, watermark=None)
+    runner._sampling_observer = runner._forward_observer = None
+    runner.is_generation = True
+    runner.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+    parallel = SimpleNamespace(tp_size=2, tp_rank=0, pp_size=1)
+    monkeypatch.setattr(logits_processor, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(logits_processor, "is_hip", lambda: False)
+    monkeypatch.setattr(model_runner, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(
+        model_runner,
+        "get_exec",
+        lambda: SimpleNamespace(dllm=SimpleNamespace(dllm_algorithm=None)),
+    )
+    monkeypatch.setattr(Sampler, "supports_torch_greedy_argmax", lambda _: True)
+    for flag in (
+        envs.SGLANG_SANITIZE_NAN_LOGITS,
+        envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
+        envs.SGLANG_ENABLE_ASYNC_ASSERT,
+        envs.SGLANG_TRACE_LOGITS_E2E,
+        envs.SGLANG_TRACE_LOGITS_E2E_SYNC,
+    ):
+        monkeypatch.setenv(flag.name, "0")
+    monkeypatch.setenv("SGLANG_ENABLE_SHARDED_GREEDY_DECODE", "1")
+    return runner, processor
+
+
+@pytest.mark.parametrize("kind", ["forward_observer", "sampling_observer"])
+def test_installed_observer_wins_before_freeze(monkeypatch, kind):
+    runner, processor = _runner(monkeypatch)
+    observer = Mock(is_active=Mock(return_value=False))
+    setattr(runner, kind, observer)
+    runner.freeze_sharded_greedy_configuration()
+    assert getattr(runner, kind) is observer
+    observer.is_active.assert_not_called()
+    assert not processor.defer_decode_gather
+    assert not runner.sampling_pipeline.sharded_greedy_allowed
+    # Later activation/registration stays safe in the frozen full-logit path.
+    observer.is_active.return_value = True
+    replacement = Mock()
+    setattr(runner, kind, replacement)
+    assert getattr(runner, kind) is replacement
+
+
+@pytest.mark.parametrize("kind", ["forward_observer", "sampling_observer"])
+def test_active_deferral_refuses_late_observer_registration(monkeypatch, kind):
+    runner, processor = _runner(monkeypatch)
+    runner.freeze_sharded_greedy_configuration()
+    assert processor.defer_decode_gather
+    with pytest.raises(ValueError, match="SGLANG_ENABLE_SHARDED_GREEDY_DECODE"):
+        setattr(runner, kind, Mock())
+    assert getattr(runner, kind) is None
+
+
+def test_noncapable_model_preserves_forward_observer_registration(monkeypatch):
+    runner, processor = _runner(monkeypatch, capable=False)
+    runner.freeze_sharded_greedy_configuration()
+    observer = Mock()
+    runner.forward_observer = observer
+    assert runner.forward_observer is observer
+    assert not processor.defer_decode_gather
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

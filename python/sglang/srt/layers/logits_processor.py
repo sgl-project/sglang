@@ -148,6 +148,24 @@ def configure_deferred_decode_logits(model: nn.Module, *, enabled: bool = True) 
     return any_enabled
 
 
+def initialize_deferred_decode_logits(model: nn.Module, *, local_allowed: bool) -> bool:
+    """Agree once before graph capture; only broadcast batch facts vary per step."""
+    allowed = configure_deferred_decode_logits(model, enabled=local_allowed)
+    parallel = get_parallel()
+    # Run on every HIP TP rank even if its local option/model is ineligible.
+    # A local option or installed plugin must never select a different collective.
+    if is_hip() and parallel.tp_size > 1:
+        agreement = torch.tensor([allowed], dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(
+            agreement,
+            op=torch.distributed.ReduceOp.MIN,
+            group=parallel.tp_group.cpu_group,
+        )
+        allowed = bool(agreement.item())
+    configure_deferred_decode_logits(model, enabled=allowed)
+    return allowed
+
+
 # Target-verify logits formats a graph runner captures for a sharded-verify processor.
 VERIFY_VOCAB_SHARDS = "vocab_shards"
 VERIFY_FULL_LOGITS = "full_logits"
@@ -659,8 +677,7 @@ class LogitsProcessor(nn.Module):
         self.return_full_logits = return_full_logits
         self.defer_decode_gather_available = (
             envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.get()
-            # CUDA JIT argmax has a different NaN contract. SamplingPipeline
-            # checks the active HIP greedy implementation's contract each step.
+            # The consuming sampler's numerical contract is agreed at startup.
             and is_hip()
             and self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
@@ -1496,15 +1513,6 @@ class LogitsProcessor(nn.Module):
         # The undeferred gather; its symmetric buffer is sized by the first eager
         # full-width call (the prefill logits).
         return self._logits_gatherer(logits)[:, : self.vocab_size].float()
-
-    def sharded_greedy_consensus(self, eligible: bool) -> bool:
-        """Agree on the next collective's payload size while the model graph runs."""
-        group = get_parallel().tp_group
-        allowed = torch.tensor([eligible], dtype=torch.int32, device="cpu")
-        torch.distributed.all_reduce(
-            allowed, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
-        )
-        return bool(allowed.item())
 
     def deferred_argmax(
         self, logits: torch.Tensor, *, torch_compatible: bool = False

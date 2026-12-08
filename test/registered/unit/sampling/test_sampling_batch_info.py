@@ -83,9 +83,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
         peer = full[:, VOCAB_SIZE // 2 :]
 
         class Processor:
-            def sharded_greedy_consensus(self, eligible):
-                return eligible
-
             def deferred_argmax(self, local, *, torch_compatible):
                 assert torch_compatible
                 return torch.cat((local, peer), -1).argmax(-1)
@@ -107,7 +104,13 @@ class TestSamplingPipelineOrder(CustomTestCase):
             positions=torch.tensor([0]),
             forward_mode=SimpleNamespace(is_decode=lambda: True),
         )
-        return SamplingPipeline(sampler=sampler, watermark=None), output, batch
+        return (
+            SamplingPipeline(
+                sampler=sampler, watermark=None, sharded_greedy_allowed=True
+            ),
+            output,
+            batch,
+        )
 
     def test_deferred_greedy_selects_global_token_and_releases_shard(self):
         """Decode's local shard must select the peer winner and expose no partial logits."""
@@ -145,8 +148,8 @@ class TestSamplingPipelineOrder(CustomTestCase):
     def test_deferred_decode_peer_veto_preserves_full_logits(self):
         """A consumer on the other rank must force the full gather on this rank too."""
         pipeline, output, batch = self._deferred_decode_case()
-        output.next_token_logits_deferred_processor.sharded_greedy_consensus = (
-            lambda eligible: False
+        pipeline = SamplingPipeline(
+            sampler=pipeline.sampler, watermark=None, sharded_greedy_allowed=False
         )
         with patch("sglang.srt.layers.sampler.SYNC_TOKEN_IDS_ACROSS_TP", False):
             ids = pipeline.sample(output, batch, observer=None, graph_token_ids=None)

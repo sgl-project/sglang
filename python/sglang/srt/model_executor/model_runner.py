@@ -383,6 +383,7 @@ class ModelRunner:
 
     @sampling_observer.setter
     def sampling_observer(self, observer: Optional[SamplingObserver]) -> None:
+        self._check_sharded_observer_change(observer, self._sampling_observer)
         if observer is not None and not self.supports_sampling_observer():
             raise ValueError(
                 "sampling observers are not supported by the configured sampling path"
@@ -399,11 +400,21 @@ class ModelRunner:
 
     @forward_observer.setter
     def forward_observer(self, observer: Optional[ForwardObserver]) -> None:
+        self._check_sharded_observer_change(observer, self._forward_observer)
         if observer is not None and not self.supports_forward_observer():
             raise ValueError(
                 "forward observers are not supported by the configured forward path"
             )
         self._forward_observer = observer
+
+    def _check_sharded_observer_change(self, observer, previous) -> None:
+        if (
+            getattr(self, "_sharded_greedy_configuration_frozen", False)
+            and observer is not previous
+        ):
+            raise ValueError(
+                "SGLANG_ENABLE_SHARDED_GREEDY_DECODE freezes observer registration before graph initialization; register the observer before startup or restart with the option disabled"
+            )
 
     def supports_forward_observer(self) -> bool:
         """Whether this runner's forward path publishes forward-observer output."""
@@ -416,9 +427,6 @@ class ModelRunner:
             and get_exec().dllm.dllm_algorithm is None
             and self.spec_algorithm.is_none()
             and get_parallel().pp_size == 1
-            # Deferred decode logits are resolved later, in SamplingPipeline.
-            # A forward observer runs before that and requires full logits.
-            and not envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.get()
         )
 
     def __init__(
@@ -776,6 +784,52 @@ class ModelRunner:
         self.sampling_pipeline = SamplingPipeline(
             sampler=self.sampler, watermark=self.watermark
         )
+
+    def freeze_sharded_greedy_configuration(self):
+        """Freeze plugin/observer configuration before deferral and graph capture."""
+        if getattr(self, "_sharded_greedy_initialized", False):
+            return
+        from sglang.srt.configs.model_config import is_unlimited_ocr_v2
+        from sglang.srt.layers.logits_processor import initialize_deferred_decode_logits
+        from sglang.srt.layers.sampler import Sampler
+
+        local_allowed = (
+            type(self.sampling_pipeline.sampler) is Sampler
+            and self.sampling_pipeline.sampler.supports_torch_greedy_argmax()
+            and self.sampling_pipeline.watermark is None
+            and self.sampling_observer is None
+            and self.forward_observer is None
+            and self.uocr_greedy_graph is None
+            and not is_unlimited_ocr_v2(self.model_config.hf_config)
+            and not any(
+                flag.get()
+                for flag in (
+                    envs.SGLANG_SANITIZE_NAN_LOGITS,
+                    envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
+                    envs.SGLANG_ENABLE_ASYNC_ASSERT,
+                    envs.SGLANG_TRACE_LOGITS_E2E,
+                    envs.SGLANG_TRACE_LOGITS_E2E_SYNC,
+                )
+            )
+        )
+        allowed = initialize_deferred_decode_logits(
+            self.model, local_allowed=local_allowed
+        )
+        self.sampling_pipeline = SamplingPipeline(
+            sampler=self.sampling_pipeline.sampler,
+            watermark=self.sampling_pipeline.watermark,
+            sharded_greedy_allowed=allowed,
+        )
+        self._sharded_greedy_configuration_frozen = allowed
+        self._sharded_greedy_initialized = True
+        if (
+            envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.get()
+            and not allowed
+            and get_parallel().tp_rank == 0
+        ):
+            logger.info(
+                "SGLANG_ENABLE_SHARDED_GREEDY_DECODE: full logits retained for this model/sampler/observer configuration"
+            )
 
     def init_kv_cache_configurator(
         self, draft_parallel_layout: DraftParallelLayout | None = None
@@ -1366,9 +1420,7 @@ class ModelRunner:
 
     @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
-        from sglang.srt.layers.logits_processor import configure_deferred_decode_logits
-
-        configure_deferred_decode_logits(self.model)
+        self.freeze_sharded_greedy_configuration()
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
         # if get_moe_runner_backend().is_flashinfer_megamoe():
