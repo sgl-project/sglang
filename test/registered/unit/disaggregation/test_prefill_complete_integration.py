@@ -72,7 +72,7 @@ from sglang.test.scheduler_test_utils import (
 )
 from sglang.test.test_utils import CustomTestCase, enter_scope
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # The decode manager's control endpoint in TestAllocationIntegration.
 DECODE = ("decode", 2)
@@ -155,13 +155,7 @@ class TestAllocationIntegration(CustomTestCase):
             if mgr.deferred_bootstrap is not None:
                 mgr._handle_bootstrap_message(msg)
                 continue
-            room, status, rank, reason = mgr.parse_kv_status_message(msg)
-            mgr.apply_prefill_status(
-                bootstrap_room=room,
-                status=status,
-                prefill_rank=rank,
-                failure_reason=reason,
-            )
+            mgr.apply_kv_status(mgr.parse_legacy_kv_status(msg))
 
     def pp_stages(self, pp_size):
         """Prefill managers of one PP server; stage statuses replicate to stage 0."""
@@ -793,7 +787,10 @@ class TestAllocationIntegration(CustomTestCase):
         log = []
         done = self.mm_req("done", sent=True)
         failed = self.mm_req("failed", sent=False)
-        failed.disagg_kv_sender = Mock(poll=Mock(return_value=KVPoll.Failed))
+        failed.disagg_kv_sender = Mock(
+            poll=Mock(return_value=KVPoll.Failed),
+            failed_by_requested_abort=Mock(return_value=False),
+        )
         failed.multimodal_inputs = None
         done.disagg_kv_sender.clear = Mock(side_effect=lambda: log.append("clear"))
         scheduler = self.inflight_scheduler([done, failed])
@@ -1232,7 +1229,11 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.enable_deferred_decode_kv_release = True
         mgr.decode_kv_args_table = {
             "session": SimpleNamespace(
-                requires_dcp_relayout=False, dst_aux_ptrs=[], dst_aux_item_lens=None
+                requires_dcp_relayout=False,
+                dst_tp_rank=0,
+                dst_attn_tp_size=1,
+                dst_aux_ptrs=[],
+                dst_aux_item_lens=None,
             )
         }
         mgr._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
@@ -1651,7 +1652,11 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.enable_deferred_decode_kv_release = True
         mgr.decode_kv_args_table = {
             "session": SimpleNamespace(
-                requires_dcp_relayout=False, dst_aux_ptrs=[], dst_aux_item_lens=None
+                requires_dcp_relayout=False,
+                dst_tp_rank=0,
+                dst_attn_tp_size=1,
+                dst_aux_ptrs=[],
+                dst_aux_item_lens=None,
             )
         }
         mgr._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))

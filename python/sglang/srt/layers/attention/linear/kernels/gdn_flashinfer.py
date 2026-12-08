@@ -23,6 +23,9 @@ from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
     gather_pool_states,
     scatter_pool_states,
 )
+from sglang.srt.layers.attention.linear.selection import (
+    flashinfer_gdn_verify_supported,
+)
 from sglang.srt.runtime_context import (
     mamba_cache_chunk_size,
 )
@@ -241,8 +244,8 @@ def is_flashinfer_gdn_prefill_available() -> bool:
 class FlashInferGDNKernel(LinearAttnKernelBase):
     """FlashInfer kernel for GDN with K-last SSM state layout.
 
-    SM90 (Hopper): decode uses gather/scatter; prefill and MTP verify supported.
-    SM100 (Blackwell): decode uses gather/scatter; prefill and MTP verify supported.
+    Decode reads and writes the state pool in place through pool indices on
+    SM90 and SM100; prefill and MTP verify are supported on both.
 
     Requires flashinfer >= 0.6.14.
     """
@@ -274,7 +277,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # The SM120 chunked-prefill kernel only accepts float32 initial
         # states; SM100 accepts the state-pool dtype directly.
         self._prefill_needs_fp32_state = sm_major >= 12
-        self.supports_target_verify = sm_major in (9, 10)
+        self.supports_target_verify = flashinfer_gdn_verify_supported(
+            torch.cuda.get_device_capability()
+        )
         self._aligned_input_buffers: dict[tuple, torch.Tensor] = {}
         self._aligned_parameter_cache: dict[
             tuple, tuple[torch.Tensor, torch.Tensor]
@@ -496,52 +501,28 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         value_fi = self._prepare_dynamic_input("decode_v", value_fi)
         a_fi = self._prepare_dynamic_input("decode_a", a_fi)
         b_fi = self._prepare_dynamic_input("decode_b", b_fi)
+        # The state-pool kernel consumes float32 A_log.
         A_log_fi, dt_bias_fi = self._prepare_gate_parameters(
-            A_log,
-            dt_bias,
-            # Preserve the original backend contract: the SM100 state-pool
-            # kernel consumes float32 A_log, while SM90 uses the source dtype.
-            A_log_dtype=torch.float32 if self.use_state_pool else None,
+            A_log, dt_bias, A_log_dtype=torch.float32
         )
-
-        if self.use_state_pool:
-            cache_indices_fi = self._prepare_dynamic_input(
-                "decode_cache_indices", cache_indices
-            )
-            output_fi, _ = self._decode_fn(
-                q=query_fi,
-                k=key_fi,
-                v=value_fi,
-                state=None,
-                A_log=A_log_fi,
-                a=a_fi,
-                dt_bias=dt_bias_fi,
-                b=b_fi,
-                use_qk_l2norm=True,
-                initial_state=ssm_states,
-                initial_state_indices=cache_indices_fi,
-            )
-        else:
-            # TODO: Once FlashInfer PR#2521 is merged for SM90, gather/scatter
-            # will no longer be needed here.
-            state_indices, live_rows, state_batch = gather_pool_states(
-                ssm_states, cache_indices
-            )
-            output_fi, new_state = self._decode_fn(
-                q=query_fi,
-                k=key_fi,
-                v=value_fi,
-                state=state_batch,
-                A_log=A_log_fi,
-                a=a_fi,
-                dt_bias=dt_bias_fi,
-                b=b_fi,
-                scale=None,
-                output=None,
-                use_qk_l2norm=True,
-            )
-            scatter_pool_states(ssm_states, state_indices, live_rows, new_state)
-            output_fi = torch.where(live_rows, output_fi, 0)
+        cache_indices_fi = self._prepare_dynamic_input(
+            "decode_cache_indices", cache_indices
+        )
+        # A padded lane only touches the slot-0 sink (a -1 index on fp32 state
+        # touches nothing); its output is unused.
+        output_fi, _ = self._decode_fn(
+            q=query_fi,
+            k=key_fi,
+            v=value_fi,
+            state=None,
+            A_log=A_log_fi,
+            a=a_fi,
+            dt_bias=dt_bias_fi,
+            b=b_fi,
+            use_qk_l2norm=True,
+            initial_state=ssm_states,
+            initial_state_indices=cache_indices_fi,
+        )
 
         return output_fi.view(1, batch_size, num_v_heads, head_v_dim)
 

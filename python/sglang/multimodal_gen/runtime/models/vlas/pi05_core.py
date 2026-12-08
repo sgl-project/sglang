@@ -43,6 +43,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.vla.pi05_ragged import VLARaggedPrefixCache
 from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
 from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.layers.rotary_embedding import (
@@ -87,10 +88,14 @@ def gated_residual(
     return x + y * gate
 
 
+# FP8 (ModelOpt) and INT8 (online W8A8) projections compute in BF16.
+_QUANTIZED_WEIGHT_DTYPES = (torch.float8_e4m3fn, torch.int8)
+
+
 def linear_compute_dtype(module: nn.Module) -> torch.dtype:
     return (
         torch.bfloat16
-        if module.weight.dtype == torch.float8_e4m3fn
+        if module.weight.dtype in _QUANTIZED_WEIGHT_DTYPES
         else module.weight.dtype
     )
 
@@ -192,7 +197,7 @@ class PiGemmaMLP(nn.Module):
     @property
     def projection_dtype(self) -> torch.dtype:
         dtype = self.gate_up_proj.weight.dtype
-        if dtype == torch.float8_e4m3fn:
+        if dtype in _QUANTIZED_WEIGHT_DTYPES:
             return config_compute_dtype(self.config) or torch.bfloat16
         return dtype
 
@@ -352,7 +357,7 @@ class PiGemmaAttention(nn.Module):
     @property
     def projection_dtype(self) -> torch.dtype:
         dtype = self.qkv_proj.weight.dtype
-        if dtype == torch.float8_e4m3fn:
+        if dtype in _QUANTIZED_WEIGHT_DTYPES:
             return config_compute_dtype(self.config) or torch.bfloat16
         return dtype
 
@@ -423,6 +428,12 @@ class PiGemmaAttention(nn.Module):
         query_states, key_states, value_states = self._rotated_qkv(
             hidden_states, position_embeddings
         )
+
+        if isinstance(past_key_values, VLARaggedPrefixCache):
+            attn_output = past_key_values.attend(
+                self.layer_idx, query_states, key_states, value_states, self.scaling
+            )
+            return linear_forward(self.o_proj, attn_output), None
 
         if past_key_values is not None:
             if (
@@ -708,17 +719,18 @@ class PiGemmaModel(nn.Module):
         if use_cache and past_key_values is None:
             past_key_values = VLADensePrefixCache()
 
-        if cache_position is None:
-            past_seen_tokens = (
-                past_key_values.get_seq_length() if past_key_values is not None else 0
-            )
-            cache_position = torch.arange(
-                past_seen_tokens,
-                past_seen_tokens + inputs_embeds.shape[1],
-                device=inputs_embeds.device,
-            )
-
         if position_ids is None:
+            if cache_position is None:
+                past_seen_tokens = (
+                    past_key_values.get_seq_length()
+                    if past_key_values is not None
+                    else 0
+                )
+                cache_position = torch.arange(
+                    past_seen_tokens,
+                    past_seen_tokens + inputs_embeds.shape[1],
+                    device=inputs_embeds.device,
+                )
             position_ids = cache_position.unsqueeze(0)
 
         causal_mask = attention_mask
@@ -1459,9 +1471,10 @@ class Pi05CoreModel(nn.Module):
             outputs_embeds, _ = self.paligemma_with_expert.forward(
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=VLADensePrefixCache(
-                    past_key_values,
-                    read_only=True,
+                past_key_values=(
+                    past_key_values
+                    if isinstance(past_key_values, VLARaggedPrefixCache)
+                    else VLADensePrefixCache(past_key_values, read_only=True)
                 ),
                 inputs_embeds=[None, suffix_embs],
                 use_cache=False,

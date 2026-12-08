@@ -6,6 +6,11 @@
 //! Unlike the Python server, which fronts every DP rank, a Rust listener serves
 //! only its own scheduler's rank, so it reports itself as a single-rank engine:
 //! its own slot, as rank 0.
+//!
+//! Like Python's TokenizerManager, it adds the generation requests it pushed
+//! to the scheduler that the snapshot has not received yet
+//! (`num_unreceived_*`): the frontend answers while the scheduler is busy in a
+//! forward and publishes nothing.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -61,6 +66,8 @@ const CORE: &[(&str, Zero)] = &[
     ("num_running_reqs", Zero::Int),
     ("num_waiting_reqs", Zero::Int),
     ("num_waiting_uncached_tokens", Zero::Int),
+    ("num_unreceived_reqs", Zero::Int),
+    ("num_unreceived_uncached_tokens", Zero::Int),
     ("num_used_tokens", Zero::Int),
     ("num_total_tokens", Zero::Int),
     ("num_active_tokens", Zero::Int),
@@ -70,9 +77,12 @@ const CORE: &[(&str, Zero)] = &[
     ("token_usage", Zero::Float),
     ("gen_throughput", Zero::Float),
     ("cache_hit_rate", Zero::Float),
+    ("recent_cache_hit_rate", Zero::Float),
     ("utilization", Zero::Float),
     ("total_prefill_uncached_tokens", Zero::Int),
     ("total_prefill_busy_us", Zero::Int),
+    ("total_received_reqs", Zero::Int),
+    ("total_received_tokens", Zero::Int),
     ("total_storage_prefetch_hit_tokens", Zero::Null),
     ("total_storage_prefetch_unfulfilled_tokens", Zero::Null),
     ("total_backuped_tokens", Zero::Null),
@@ -183,12 +193,17 @@ async fn loads(State(state): State<Arc<AppState>>, Query(query): Query<LoadsQuer
     // long as its write takes: keep that wait off the async workers.
     let path = path.to_owned();
     let dp_size = args.load_snapshot_dp_size;
+    let core = state.core.clone();
     let loads: Vec<Map<String, Value>> = tokio::task::spawn_blocking(move || {
-        read_snapshots(Path::new(&path), dp_size, &ranks)
+        let snapshots = read_snapshots(Path::new(&path), dp_size, &ranks);
+        // Read after the snapshot, so it is never behind what it received.
+        let pushed = core.pushed();
+        snapshots
             .iter()
             .filter_map(|snapshot| to_dict(snapshot, include.as_ref()))
             .map(|mut load| {
                 load.insert("dp_rank".into(), Value::from(0));
+                set_unreceived(&mut load, pushed);
                 load
             })
             .collect()
@@ -341,6 +356,28 @@ fn to_dict(
         }
     }
     Some(load)
+}
+
+/// Fill `num_unreceived_*` in a rendered snapshot: what intake `pushed`
+/// (requests, input tokens) beyond the snapshot's `total_received_*`, clamped
+/// at 0, as a count can only run behind across a restart. The tokens are
+/// scaled by the snapshot's windowed miss rate (`recent_cache_hit_rate`), as
+/// Python's `PushedToRanks.fill` does.
+fn set_unreceived(load: &mut Map<String, Value>, pushed: (u64, u64)) {
+    let unreceived = |received: &str, pushed: u64| {
+        pushed.saturating_sub(load.get(received).and_then(Value::as_u64).unwrap_or(0))
+    };
+    let reqs = unreceived("total_received_reqs", pushed.0);
+    let tokens = unreceived("total_received_tokens", pushed.1);
+    let hit_rate = load
+        .get("recent_cache_hit_rate")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    load.insert("num_unreceived_reqs".into(), Value::from(reqs));
+    load.insert(
+        "num_unreceived_uncached_tokens".into(),
+        Value::from((tokens as f64 * (1.0 - hit_rate)) as u64),
+    );
 }
 
 fn json(value: &rmpv::Value) -> Option<Value> {
@@ -520,6 +557,14 @@ mod tests {
     }
 
     async fn get(server_args: ServerArgs, query: &str) -> (StatusCode, String) {
+        get_pushed(server_args, query, None).await
+    }
+
+    async fn get_pushed(
+        server_args: ServerArgs,
+        query: &str,
+        pushed: Option<Arc<crate::tokenizer_manager::channel::PushedCounters>>,
+    ) -> (StatusCode, String) {
         let (intake_tx, _intake_rx) = flume::unbounded();
         let (abort_tx, _abort_rx) = flume::unbounded();
         let state = Arc::new(AppState {
@@ -529,6 +574,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -547,6 +593,9 @@ mod tests {
             generate_hook: None,
             openai_chat: None,
         });
+        if let Some(pushed) = pushed {
+            state.core.set_pushed_counters(pushed);
+        }
         let query = Query::try_from_uri(&format!("/v1/loads?{query}").parse().unwrap()).unwrap();
         let response = loads(State(state), query).await;
         let status = response.status();
@@ -638,6 +687,49 @@ mod tests {
 
         let (status, _) = get(ServerArgs::default(), "").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A listener adds the generation requests intake pushed beyond what its
+    /// snapshot received, their tokens scaled by the snapshot's windowed miss
+    /// rate (not its `cache_hit_rate`),
+    /// however long that snapshot stays unchanged, and none while it has
+    /// pushed fewer than that (a restart).
+    #[tokio::test]
+    async fn adds_pushed_beyond_snapshot_received() {
+        use crate::message::request::SchedulerRequest;
+        use crate::tokenizer_manager::channel::to_scheduler;
+
+        let file = SnapshotFile::new(2);
+        let args = |dp_rank| ServerArgs {
+            load_snapshot_path: Some(file.0.display().to_string()),
+            load_snapshot_dp_size: 2,
+            load_snapshot_dp_rank: dp_rank,
+            ..Default::default()
+        };
+        let (tx, _rx) = to_scheduler(64);
+        let unreceived = |body: String| {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let load = &body["loads"][0];
+            (
+                load["num_unreceived_reqs"].clone(),
+                load["num_unreceived_uncached_tokens"].clone(),
+            )
+        };
+        // Rank 0's snapshot received 19 requests of 24576 tokens, at a 0.875
+        // windowed hit rate (0.625 per-report); rank 1's none, at 0.
+        let (_, body) = get_pushed(args(0), "include=core", Some(tx.pushed())).await;
+        assert_eq!(unreceived(body), (json!(0), json!(0)));
+        for _ in 0..22 {
+            let request = SchedulerRequest {
+                header: bytes::Bytes::from_static(b"generate"),
+                buffers: Vec::new(),
+            };
+            assert!(tx.try_push_generation(request, 1200));
+        }
+        let (_, body) = get_pushed(args(0), "include=core", Some(tx.pushed())).await;
+        assert_eq!(unreceived(body), (json!(3), json!((22 * 1200 - 24576) / 8)));
+        let (_, body) = get_pushed(args(1), "", Some(tx.pushed())).await;
+        assert_eq!(unreceived(body), (json!(22), json!(22 * 1200)));
     }
 
     /// A writer holding the snapshot lock delays the polls waiting on it, not

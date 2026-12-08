@@ -11,7 +11,6 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskStatus,
@@ -42,7 +41,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 BRP = "sglang.srt.managers.scheduler_components.batch_result_processor"
 RETIRER = "sglang.srt.managers.scheduler_components.request_retirer"
@@ -92,7 +91,6 @@ def _processor_kwargs(**kwargs):
     )
     fixed.update(
         is_generation=True,
-        disaggregation_mode=DisaggregationMode.NULL,
         model_config=SimpleNamespace(
             self_opened_think_start_ids=None, think_end_ids=None
         ),
@@ -241,7 +239,6 @@ class TestPrebuiltFirstToken(CustomTestCase):
                 streamer = Mock()
                 processor = SchedulerBatchResultProcessor(
                     **_processor_kwargs(
-                        disaggregation_mode=DisaggregationMode.DECODE,
                         request_retirer=Mock(),
                         output_streamer=streamer,
                     )
@@ -250,6 +247,7 @@ class TestPrebuiltFirstToken(CustomTestCase):
                     reqs=reqs, spec_algorithm=SpeculativeAlgorithm.NONE
                 )
                 with get_context().override_server_args(
+                    disaggregation_mode="decode",
                     disaggregation_decode_enable_radix_cache=False,
                     disaggregation_decode_first_token_stream=mode,
                 ):
@@ -267,7 +265,6 @@ class TestPrebuiltFirstToken(CustomTestCase):
         streamer.stream_output.side_effect = lambda *args: log.append(SEND)
         processor = SchedulerBatchResultProcessor(
             **_processor_kwargs(
-                disaggregation_mode=DisaggregationMode.DECODE,
                 request_retirer=retirer,
                 output_streamer=streamer,
             )
@@ -276,7 +273,8 @@ class TestPrebuiltFirstToken(CustomTestCase):
         req.output_ids.append(7)
         batch = ScheduleBatch(reqs=[req], spec_algorithm=SpeculativeAlgorithm.NONE)
         with get_context().override_server_args(
-            disaggregation_decode_enable_radix_cache=False
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=False,
         ):
             processor.process_batch_result_prebuilt(batch)
         self.assertEqual(log, [SEND, ("release", "r0", True)])
