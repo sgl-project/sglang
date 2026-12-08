@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu import memory_pool_npu
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
     _quantize_npu_indexer_activation,
@@ -24,7 +25,7 @@ register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class TestNPUIndexerLayerLayout(CustomTestCase):
-    def test_arch35_pd_compact_layout_requires_pp1_dcp1(self):
+    def test_arch35_pd_compact_layout_requires_fused_fp8_on_both_roles(self):
         memory = SimpleNamespace(
             enable_hierarchical_cache=False,
             enable_hisparse=False,
@@ -39,23 +40,44 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
         ):
             for role in ("prefill", "decode"):
                 disagg.return_value = SimpleNamespace(disaggregation_mode=role)
-                for is_arch35, pp, dcp in (
-                    (True, 1, 1),
-                    (True, 2, 1),
-                    (True, 1, 2),
-                    (False, 1, 1),
+                fp8 = torch.float8_e4m3fn
+                for is_arch35, pp, dcp, dtype, offload, fused, compact in (
+                    (True, 1, 1, fp8, True, True, True),
+                    (True, 1, 1, fp8, True, False, False),
+                    (True, 1, 1, fp8, False, True, False),
+                    (True, 1, 1, fp8, False, False, False),
+                    (True, 1, 1, torch.bfloat16, True, True, False),
+                    (True, 2, 1, fp8, True, True, False),
+                    (True, 1, 2, fp8, True, True, False),
+                    (False, 1, 1, fp8, True, True, False),
                 ):
-                    with self.subTest(role=role, is_arch35=is_arch35, pp=pp, dcp=dcp):
+                    with (
+                        self.subTest(
+                            role=role,
+                            is_arch35=is_arch35,
+                            pp=pp,
+                            dcp=dcp,
+                            dtype=dtype,
+                            offload=offload,
+                            fused=fused,
+                        ),
+                        envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(offload),
+                        envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(fused),
+                    ):
                         arch35.return_value = is_arch35
                         parallel.return_value = SimpleNamespace(
                             pp_size=pp, attn_dcp_size=dcp
                         )
                         self.assertEqual(
-                            kcc._should_elide_dsa_index_k(is_draft_worker=False),
-                            is_arch35 and pp == dcp == 1,
+                            kcc._should_elide_dsa_index_k(
+                                is_draft_worker=False, kv_cache_dtype=dtype
+                            ),
+                            compact,
                         )
                         self.assertFalse(
-                            kcc._should_elide_dsa_index_k(is_draft_worker=True)
+                            kcc._should_elide_dsa_index_k(
+                                is_draft_worker=True, kv_cache_dtype=dtype
+                            )
                         )
 
     def test_non_arch35_dsa_pool_uses_only_active_indexer_layers(self):

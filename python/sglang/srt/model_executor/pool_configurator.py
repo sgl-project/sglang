@@ -554,6 +554,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     use_mla_backend=kvc.use_mla_backend,
                     num_layers=num_layers,
                     element_size=kv_size,
+                    kv_cache_dtype=kv_cache_dtype,
                     start_layer=kvc.layer_info.start_layer,
                     is_draft_worker=kvc.is_draft_worker,
                 )
@@ -797,6 +798,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         element_size = torch._utils._element_size(
             DSATokenToKVPool.index_k_with_scale_buffer_dtype
         )
+        dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
         if _is_npu:
             from sglang.srt.hardware_backend.npu.kv_capability import (
                 resolve_npu_kv_capability,
@@ -806,7 +808,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 resolve_indexer_quant_mode,
             )
 
-            dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
             # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
             if dtype != torch.float8_e4m3fn:
                 indexer_quant_mode = resolve_indexer_quant_mode(
@@ -837,7 +838,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         )
 
         if allocate_all_layers or not _should_elide_dsa_index_k(
-            is_draft_worker=kvc.is_draft_worker
+            is_draft_worker=kvc.is_draft_worker, kv_cache_dtype=dtype
         ):
             num_indexer_layers = num_layers
         else:

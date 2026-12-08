@@ -190,6 +190,7 @@ def get_sparsity_driven_kv_offload_cell_size(
     use_mla_backend: bool,
     num_layers: int,
     element_size: int,
+    kv_cache_dtype: torch.dtype | None = None,
     start_layer: int = 0,
     is_draft_worker: bool = False,
 ) -> Optional[int]:
@@ -211,6 +212,7 @@ def get_sparsity_driven_kv_offload_cell_size(
         num_layers=num_layers,
         start_layer=start_layer,
         is_draft_worker=is_draft_worker,
+        kv_cache_dtype=kv_cache_dtype,
     )
     return index_head_dim * num_indexer_layers * element_size
 
@@ -221,13 +223,16 @@ def get_sparsity_driven_kv_offload_indexer_layer_count(
     num_layers: int,
     start_layer: int = 0,
     is_draft_worker: bool = False,
+    kv_cache_dtype: torch.dtype | None = None,
 ) -> int:
     """Return the physical Indexer-K owner count for sparse pool sizing."""
     from sglang.srt.mem_cache.kv_cache_configurator import (
         _should_elide_dsa_index_k,
     )
 
-    if _should_elide_dsa_index_k(is_draft_worker=is_draft_worker):
+    if _should_elide_dsa_index_k(
+        is_draft_worker=is_draft_worker, kv_cache_dtype=kv_cache_dtype
+    ):
         num_indexer_layers = sum(
             not dsa_layer_skips_topk(model_config.hf_config, layer_id)
             for layer_id in range(start_layer, start_layer + num_layers)
@@ -242,7 +247,10 @@ def get_fp8_indexer_overhead(
 ) -> tuple[int, int]:
     """Return extra bytes per token and fixed bytes for the fused FP8 indexer."""
     indexer_layers = get_sparsity_driven_kv_offload_indexer_layer_count(
-        model_config=model_config, num_layers=num_layers, start_layer=start_layer
+        model_config=model_config,
+        num_layers=num_layers,
+        start_layer=start_layer,
+        kv_cache_dtype=torch.float8_e4m3fn,
     )
     scale_bytes_per_token = indexer_layers * torch.float32.itemsize
     # One shared Hadamard matrix and one padding page of per-token scales.

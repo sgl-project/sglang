@@ -368,11 +368,14 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                     use_mla_backend=True,
                     num_layers=78,
                     element_size=2,
+                    kv_cache_dtype=torch.bfloat16,
                     is_draft_worker=True,
                 ),
                 128 * 78 * 2,
             )
-            should_elide.assert_called_once_with(is_draft_worker=True)
+            should_elide.assert_called_once_with(
+                is_draft_worker=True, kv_cache_dtype=torch.bfloat16
+            )
 
     def test_glm_dsa_model_enables_sparse_kv_offload(self):
         with (

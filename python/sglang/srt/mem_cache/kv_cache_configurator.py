@@ -148,16 +148,25 @@ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 logger = logging.getLogger(__name__)
 
 
-def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
+def _should_elide_dsa_index_k(
+    *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
+) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
-    # Ascend PP slicing assumes one index-K entry per model layer. PP=1,
-    # DCP=1 peers can transfer the same compact owner list without slicing.
+    # Both PD peers must export the same index-K owners, including the full-KV
+    # prefill worker of a fused FP8 deployment.
     if _is_npu and get_disagg().disaggregation_mode != "null":
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
         parallel = get_parallel()
-        if not is_npu_arch35() or parallel.pp_size != 1 or parallel.attn_dcp_size != 1:
+        if not (
+            kv_cache_dtype == torch.float8_e4m3fn
+            and envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
+            and envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.get()
+            and is_npu_arch35()
+            and parallel.pp_size == 1
+            and parallel.attn_dcp_size == 1
+        ):
             return False
     # The NPU HiCache host pool has no compact index-K layout.
     if _is_npu and memory_config.enable_hierarchical_cache:
@@ -2523,7 +2532,7 @@ class KVCacheConfigurator:
         # Shared layers never access the indexer; pool sizing uses the same gate
         # so the saved indexer memory can be used for additional KV tokens.
         use_compact_indexer_layout = is_dsa_model and _should_elide_dsa_index_k(
-            is_draft_worker=self.is_draft_worker
+            is_draft_worker=self.is_draft_worker, kv_cache_dtype=self.kv_cache_dtype
         )
         indexer_layer_ids = None
         if use_compact_indexer_layout:
@@ -2576,17 +2585,12 @@ class KVCacheConfigurator:
                 use_mla_backend=self.use_mla_backend,
                 is_draft_worker=self.is_draft_worker,
             )
-            # Fused LIM/Copy-SFA supports only the arch35 FP8 KV record. Its
-            # PD-prefill and draft workers intentionally keep a full KV pool,
-            # so their resolved offload mode is None rather than "fused".
-            keeps_full_kv = (
-                self.is_draft_worker or get_disagg().disaggregation_mode == "prefill"
-            )
-            fp8_sparse_kv_supported = self.kv_cache_dtype == torch.float8_e4m3fn and (
-                sparse_kv_offload_mode == "fused"
-                or (sparse_kv_offload_mode is None and keeps_full_kv)
-            )
-            if not fp8_sparse_kv_supported:
+            # Fused PD prefill and draft workers keep full FP8 KV (mode None).
+            # Legacy offload requires separate unquantized KV buffers.
+            if (
+                self.kv_cache_dtype != torch.float8_e4m3fn
+                or sparse_kv_offload_mode == "legacy"
+            ):
                 requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
                 raise ValueError(
                     f"--kv-cache-dtype {requested} stores the DSA MLA KV as a "

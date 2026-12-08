@@ -1139,9 +1139,9 @@ class TestEagleConfigurator(CustomTestCase):
                 return_value=True,
             ),
             patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
+            patch("sglang.srt.mem_cache.kv_cache_configurator._is_npu", True),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
-                return_value=True,
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True
             ),
             mock_cpu_env(kv_size=1),
         ):
