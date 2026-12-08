@@ -392,47 +392,73 @@ def _shm_dir_fd() -> int:
 def _close_file(key: int, name: str, nbytes: int, mapping: mmap.mmap) -> None:
     # Runs while the tensor is being freed, before its id can be reused.
     _shared_files.pop(key, None)
+    # Its room goes to the next keep now, a moment before the pages are freed;
+    # the limit leaves half of /dev/shm free for that.
+    _release(nbytes)
     try:
         asyncio.get_running_loop()
     except RuntimeError:
+        files = None
+    else:
+        files = _file_remover()
+    if files is None:
         # The tensor's storage unmaps the file once this returns.
-        _remove_file(name, nbytes)
+        _remove_file(name)
         return
     # The last unmap frees the file's pages, which takes up to milliseconds, and the
     # cache drops features on the event loop when a miss evicts them. Holding the
     # mapping leaves that unmap to the remover, unless a view of the tensor is alive.
-    _file_remover().put((name, nbytes, mapping))
+    files.put((name, mapping))
 
 
-@functools.cache
-def _file_remover() -> queue.SimpleQueue:
+def _file_remover() -> Optional[queue.SimpleQueue]:
+    """The remover thread's queue, or None while the thread cannot be started."""
+    global _removals, _remover_again_at
+    if _removals is not None:
+        return _removals
+    now = time.monotonic()
+    if now < _remover_again_at:
+        return None
     files: queue.SimpleQueue = queue.SimpleQueue()
-
-    def remove_files() -> None:
-        while (item := files.get()) is not None:
-            name, nbytes, mapping = item
-            del item
-            try:
-                _remove_file(name, nbytes)
-            except Exception as error:
-                print_warning_once(f"Removing a cached feature file failed: {error}")
-            # Not close(): torch holds no buffer export, so a live view would lose its pages.
-            del mapping
-
     thread = threading.Thread(
-        target=remove_files, name="sglang-shm-feature-remover", daemon=True
+        target=_remove_files,
+        args=(files,),
+        name="sglang-shm-feature-remover",
+        daemon=True,
     )
-    thread.start()
-
-    def drain() -> None:
-        files.put(None)
-        thread.join()
-
-    atexit.register(drain)
+    try:
+        thread.start()
+    except RuntimeError as error:
+        # Such as a container at its thread limit.
+        _remover_again_at = now + _PROBE_RETRY_S
+        print_warning_once(
+            f"Cannot start a thread to remove cached multimodal feature files "
+            f"({error}); the event loop removes them meanwhile."
+        )
+        return None
+    atexit.register(_drain, files, thread)
+    _removals = files
     return files
 
 
-def _remove_file(name: str, nbytes: int) -> None:
+def _remove_files(files: queue.SimpleQueue) -> None:
+    while (item := files.get()) is not None:
+        name, mapping = item
+        del item
+        try:
+            _remove_file(name)
+        except Exception as error:
+            print_warning_once(f"Removing a cached feature file failed: {error}")
+        # Not close(): torch holds no buffer export, so a live view would lose its pages.
+        del mapping
+
+
+def _drain(files: queue.SimpleQueue, thread: threading.Thread) -> None:
+    files.put(None)
+    thread.join()
+
+
+def _remove_file(name: str) -> None:
     try:
         os.unlink(name, dir_fd=_shm_dir_fd())
     except FileNotFoundError:
@@ -443,7 +469,6 @@ def _remove_file(name: str, nbytes: int) -> None:
         resource_tracker.unregister(f"/{name}", "shared_memory")
     # Released only now: a name drawn again earlier would share the tracker entry.
     _release_cache_name(name)
-    _release(nbytes)
 
 
 # The probe's answer once it succeeds or fails for good.
@@ -452,7 +477,11 @@ _probe_again_at = 0.0
 # The size of /dev/shm once statfs answers; 0 once it fails for good.
 _shm_size: Optional[int] = None
 _statfs_again_at = 0.0
-# Arbitrary: how long to wait before probing or calling statfs again after a transient failure.
+# The remover thread's queue once the thread runs.
+_removals: Optional[queue.SimpleQueue] = None
+_remover_again_at = 0.0
+# Arbitrary: how long to wait before retrying the probe, statfs or the remover
+# thread after a transient failure.
 _PROBE_RETRY_S = 30.0
 # Failed for lack of descriptors, inodes, space or memory, or on an I/O error, just then.
 _TRANSIENT_ERRNOS = frozenset(

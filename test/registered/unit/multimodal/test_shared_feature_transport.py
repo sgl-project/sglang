@@ -153,6 +153,24 @@ def _mapped(inode: int) -> bool:
         )
 
 
+def _unlinks_off_this_thread_wait_for(released: threading.Event):
+    unlink = os.unlink
+
+    def unlink_once_released(*args, **kwargs):
+        if threading.current_thread() is not threading.main_thread():
+            released.wait(10)
+        return unlink(*args, **kwargs)
+
+    return patch.object(shared_feature.os, "unlink", side_effect=unlink_once_released)
+
+
+def _wait_until_removed(path: str) -> bool:
+    deadline = time.monotonic() + 10
+    while os.path.exists(path) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return not os.path.exists(path)
+
+
 def _after_the_cool_down():
     return patch.object(
         shared_feature.time,
@@ -743,6 +761,41 @@ class TestSharedFeatureTransport(CustomTestCase):
         del view
         self.assertFalse(_mapped(inode))
 
+    def test_a_first_hit_right_after_an_eviction_gets_its_room(self):
+        """A miss can evict kept features when the limit is full. The next first hit
+        must be kept while the evicted files are still being removed, or it pays
+        for its copy and the next hit copies again."""
+        gc.collect()
+        page = mmap.PAGESIZE // 4
+        limit = shared_feature._shared_bytes + mmap.PAGESIZE
+        loop_checked = threading.Event()
+
+        async def evict_then_hit():
+            held.clear()
+            kept = []
+            feature = torch.ones(page)
+            shared_feature.share_on_dispatch(
+                feature, key=None, on_shared=lambda _k, _f, shared: kept.append(shared)
+            )
+            pointer = ShmPointerMMData(feature)
+            await asyncio.sleep(0)
+            _receive(pointer)
+            evicted_named = os.path.exists(evicted)
+            loop_checked.set()
+            return kept, evicted_named
+
+        with (
+            patch.object(shared_feature, "_share_limit", return_value=limit),
+            _unlinks_off_this_thread_wait_for(loop_checked),
+        ):
+            held = [share_feature(torch.zeros(page))]
+            evicted = _kept_path(held[0])
+            self.assertIsNone(share_feature(torch.ones(page)))
+            kept, evicted_named = asyncio.run(evict_then_hit())
+        self.assertTrue(evicted_named)
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(_wait_until_removed(evicted))
+
     def test_share_limit_counts_only_live_shared_features(self):
         """Sharing stops at the limit and resumes once a shared feature is freed.
 
@@ -798,6 +851,65 @@ class TestSharedFeatureTransport(CustomTestCase):
                 transport.prepare_cached_feature_sharing(transport_mode=processor_mode)
                 self.assertEqual(transport.shares_cached_features, expected)
                 self.assertEqual(prepare.called, expected)
+
+
+class TestRemoverThread(CustomTestCase):
+    def setUp(self):
+        state = (shared_feature._removals, shared_feature._remover_again_at)
+        self.addCleanup(self._restore, state)
+        shared_feature._removals = None
+        shared_feature._remover_again_at = 0.0
+
+    @staticmethod
+    def _restore(state):
+        shared_feature._removals, shared_feature._remover_again_at = state
+
+    @staticmethod
+    def _no_thread():
+        refused = RuntimeError("can't start new thread")
+        return patch.object(
+            shared_feature.threading.Thread, "start", side_effect=refused
+        )
+
+    @staticmethod
+    def _drop_on_the_event_loop(held: list, path: str) -> bool:
+        async def drop():
+            held.clear()
+            return os.path.exists(path)
+
+        return asyncio.run(drop())
+
+    def test_a_processor_is_built_when_no_thread_can_be_started(self):
+        """A container can be at its thread limit while a processor is built. Its
+        startup must not fail, and kept features are then removed on the event loop."""
+        before = shared_feature._shared_bytes
+        with self._no_thread():
+            shared_feature.prepare_feature_sharing(processes=1)
+            held = [share_feature(torch.zeros(1024))]
+            path = _kept_path(held[0])
+            self.assertFalse(self._drop_on_the_event_loop(held, path))
+        self.assertEqual(shared_feature._shared_bytes, before)
+
+    def test_the_first_eviction_removes_its_file_when_no_thread_can_be_started(self):
+        """When the remover starts only at the first eviction, as after a deferred
+        probe, and cannot, the file must still be removed and its name and room
+        returned. The thread is tried again after the cool-down."""
+        before = shared_feature._shared_bytes
+        held = [share_feature(torch.zeros(1024))]
+        path = _kept_path(held[0])
+        name = os.path.basename(path)
+        with self._no_thread():
+            self.assertFalse(self._drop_on_the_event_loop(held, path))
+        self.assertNotIn(name, shared_feature._cache_names)
+        self.assertEqual(shared_feature._shared_bytes, before)
+
+        held = [share_feature(torch.zeros(1024))]
+        path = _kept_path(held[0])
+        released = threading.Event()
+        with _after_the_cool_down(), _unlinks_off_this_thread_wait_for(released):
+            self.assertTrue(self._drop_on_the_event_loop(held, path))
+            released.set()
+        self.assertTrue(_wait_until_removed(path))
 
 
 class TestShmSize(CustomTestCase):
