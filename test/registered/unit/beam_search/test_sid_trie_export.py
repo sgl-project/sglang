@@ -65,7 +65,9 @@ class TestSIDTrieExport(CustomTestCase):
             [[True, False, True], [False, True, False]],
         )
         self.assertEqual(
-            trie.valid_child_mask(torch.tensor([[0, 0], [0, 2], [2, 1]]), 2).tolist(),
+            trie.valid_child_mask(
+                torch.tensor([[0, 0], [0, 2], [2, 1]]), depth=2
+            ).tolist(),
             [[False, False, True], [True, False, True], [True, False, False]],
         )
 

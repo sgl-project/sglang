@@ -86,7 +86,7 @@ def main() -> None:
     if output.exists() or output.is_symlink():
         parser.error(f"Catalog already exists: {output}")
     try:
-        catalog = read_catalog(args.catalog, args.codebook_size)
+        catalog = read_catalog(path=args.catalog, codebook_size=args.codebook_size)
         metadata = {
             "format_version": str(TRIE_OUTPUT_HEAD_FORMAT_VERSION),
             "token_start": str(args.token_start),
