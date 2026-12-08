@@ -404,22 +404,41 @@ class TestResizeRGB(CustomTestCase):
         """
         array = np.random.default_rng(5).integers(0, 256, (52, 77, 3), np.uint8)
         image = torch.from_numpy(array).cuda()
-        torch.cuda.synchronize()
         options = dict(filter="bicubic", reference="pillow")
-        # Load the kernels first: a cold first call outlasts the sleep.
-        resize_rgb(image, 30, 44, **options)
-        torch.cuda.synchronize()
         blocked, other = torch.cuda.Stream(), torch.cuda.Stream()
+        # Load the kernels and both streams' rings with another size first: a
+        # cold first call outlasts the sleep.
+        for stream in (blocked, other):
+            with torch.cuda.stream(stream):
+                resize_rgb(image, 30, 44, **options)
+        torch.cuda.synchronize()
+        sleep_done = torch.cuda.Event()
         with torch.cuda.stream(blocked):
             torch.cuda._sleep(100_000_000)
+            sleep_done.record()
             first = resize_rgb(image, 31, 45, **options)
         with torch.cuda.stream(other):
             second = resize_rgb(image, 31, 45, **options)
-        self.assertFalse(blocked.query())
+        other.synchronize()
+        # The second resize finished before the first stream copied its table.
+        self.assertFalse(sleep_done.query())
         torch.cuda.synchronize()
         expected = pillow_reference(array, 31, 45, filter="bicubic")
         self.assertTrue(torch.equal(second.cpu(), expected))
         self.assertTrue(torch.equal(first.cpu(), expected))
+
+    def test_a_ring_made_in_inference_mode_takes_writes_outside_it(self):
+        """The first call may run in inference mode and a later one outside it."""
+        array = np.random.default_rng(7).integers(0, 256, (40, 60, 3), np.uint8)
+        image = torch.from_numpy(array).cuda()
+        options = dict(filter="bicubic", reference="pillow")
+        with patch.dict(_rings.rings, clear=True):
+            with torch.inference_mode():
+                resize_rgb(image, 30, 44, **options)
+            # A new size, so its tables are written into that ring.
+            second = resize_rgb(image, 31, 45, **options)
+        expected = pillow_reference(array, 31, 45, filter="bicubic")
+        self.assertTrue(torch.equal(second.cpu(), expected))
 
     def test_tables_overwritten_in_the_ring_are_uploaded_again(self):
         """Once the ring wraps over a call's slot, that call must not reuse it."""

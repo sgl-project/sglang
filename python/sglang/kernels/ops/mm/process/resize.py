@@ -135,7 +135,9 @@ class _TableRing:
     Each thread keeps a ring per device and stream and is its only writer, so
     every kernel reading a slot is enqueued on that stream before the copy
     that overwrites it. The buffer comes from a memory pool of its own:
-    callers may run inside a temporary pool, whose segment it would hold.
+    callers may run inside a temporary pool, whose segment it would hold. It
+    is a normal tensor even when the first call runs in inference mode, so
+    later calls outside it can still write.
     """
 
     # At most 1 MiB, so rings share the allocator's 2 MiB small segments.
@@ -148,9 +150,12 @@ class _TableRing:
             if pool is None:
                 with torch.cuda.device(device):
                     pool = _pools[device.index] = torch.cuda.MemPool()
-        with torch.cuda.use_mem_pool(pool, device=device):
+        with (
+            torch.inference_mode(False),
+            torch.cuda.use_mem_pool(pool, device=device),
+        ):
             self.buffer = torch.empty(self.size // 4, dtype=torch.int32, device=device)
-        self.floats = self.buffer.view(torch.float32)
+            self.floats = self.buffer.view(torch.float32)
         self.head = 0
         self.tables: dict[tuple, list[int]] = {}
         # (key, start) in write order: slots of the previous lap, at or after
