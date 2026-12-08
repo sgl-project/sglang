@@ -154,7 +154,7 @@ class TestMediaArtifactProcessor(CustomTestCase):
         import torch
 
         from sglang.srt.multimodal.kimi_k3_image_processing import (
-            fill_transparent_bg,
+            composite_transparent_bg,
             to_chw_uint8,
         )
         from sglang.srt.multimodal.processors.kimi_common import unwrap_kimi_images
@@ -162,6 +162,7 @@ class TestMediaArtifactProcessor(CustomTestCase):
 
         processor = KimiK3ImageProcessor.__new__(KimiK3ImageProcessor)
         processor.gpu_image_decode = False
+        unchanged_size = {"new_width": 8, "new_height": 8}
         for mode in ("RGBA", "LA", "P"):
             image = Image.new("RGBA", (8, 8), (80, 160, 240, 0)).convert(mode)
             if mode == "P":
@@ -173,14 +174,18 @@ class TestMediaArtifactProcessor(CustomTestCase):
                     snapshot = snapshot_media(source)
                     actual = processor.decode_media_snapshot(snapshot, Modality.IMAGE)
                     self.assertEqual(actual.mode, mode)
-                    pixels = to_chw_uint8(actual).unsqueeze(0).float()
-                    self.assertEqual(pixels.shape[1], 4)
+                    pixels = to_chw_uint8(actual, unchanged_size)
+                    self.assertEqual(pixels.shape[0], 4)
                     uncached = processor._load_single_item(
                         source, Modality.IMAGE, discard_alpha_channel=False
                     )
                     uncached = unwrap_kimi_images([uncached])[0]
-                    self.assertTrue(torch.equal(pixels[0], to_chw_uint8(uncached)))
-                    composited = fill_transparent_bg(pixels, {"pattern": "white"})
+                    self.assertTrue(
+                        torch.equal(pixels, to_chw_uint8(uncached, unchanged_size))
+                    )
+                    composited = composite_transparent_bg(
+                        pixels.permute(1, 2, 0), {"pattern": "white"}
+                    )
                     self.assertTrue(torch.all(composited == 255).item())
 
     def test_default_image_decoder_rejects_lazy_pil_failure(self):
