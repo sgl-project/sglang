@@ -1,6 +1,7 @@
 """The opt-in limits of the symmetric-memory all-reduce: a size cap that sends
 large inputs back to the default all-reduce, and a switch to the two-shot kernel."""
 
+import unittest
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -10,6 +11,7 @@ from sglang.srt.distributed.device_communicators.torch_symm_mem import (
     TorchSymmMemCommunicator,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -33,31 +35,34 @@ def _rows(n_bytes):
     return torch.zeros(n_bytes // 2, dtype=torch.bfloat16)
 
 
-def test_cap_declines_inputs_at_or_above_it():
-    comm = _communicator(cap=4096)
-    assert comm.should_torch_symm_mem_allreduce(_rows(4092))
-    assert not comm.should_torch_symm_mem_allreduce(_rows(4096))
-    assert comm.all_reduce(_rows(8192)) is None
+class TestTorchSymmMemLimits(CustomTestCase):
+    def test_cap_declines_inputs_at_or_above_it(self):
+        comm = _communicator(cap=4096)
+        self.assertTrue(comm.should_torch_symm_mem_allreduce(_rows(4092)))
+        self.assertFalse(comm.should_torch_symm_mem_allreduce(_rows(4096)))
+        self.assertIsNone(comm.all_reduce(_rows(8192)))
+
+    def test_no_cap_keeps_the_built_in_limit(self):
+        comm = _communicator(cap=None, max_size=8192)
+        self.assertTrue(comm.should_torch_symm_mem_allreduce(_rows(4096)))
+        self.assertFalse(comm.should_torch_symm_mem_allreduce(_rows(8192)))
+
+    def test_cap_never_raises_the_built_in_limit(self):
+        comm = _communicator(cap=1 << 20, max_size=4096)
+        self.assertFalse(comm.should_torch_symm_mem_allreduce(_rows(4096)))
+
+    def test_two_shot_switch_selects_the_kernel(self):
+        for force, expected in (
+            (False, "multimem_all_reduce_"),
+            (True, "two_shot_all_reduce_"),
+        ):
+            with self.subTest(force_two_shot=force):
+                ops = MagicMock()
+                with patch.object(torch_symm_mem.torch, "ops", ops):
+                    _communicator(force_two_shot=force).all_reduce(_rows(64))
+                called = [name for name, _, _ in ops.symm_mem.mock_calls]
+                self.assertEqual(called, [expected])
 
 
-def test_no_cap_keeps_the_built_in_limit():
-    comm = _communicator(cap=None, max_size=8192)
-    assert comm.should_torch_symm_mem_allreduce(_rows(4096))
-    assert not comm.should_torch_symm_mem_allreduce(_rows(8192))
-
-
-def test_cap_never_raises_the_built_in_limit():
-    comm = _communicator(cap=1 << 20, max_size=4096)
-    assert not comm.should_torch_symm_mem_allreduce(_rows(4096))
-
-
-def test_two_shot_switch_selects_the_kernel():
-    for force, expected in (
-        (False, "multimem_all_reduce_"),
-        (True, "two_shot_all_reduce_"),
-    ):
-        ops = MagicMock()
-        with patch.object(torch_symm_mem.torch, "ops", ops):
-            _communicator(force_two_shot=force).all_reduce(_rows(64))
-        called = [name for name, _, _ in ops.symm_mem.mock_calls]
-        assert called == [expected]
+if __name__ == "__main__":
+    unittest.main()
