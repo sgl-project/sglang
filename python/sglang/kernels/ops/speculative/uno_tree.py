@@ -120,13 +120,12 @@ def _candidate_lse_finalize_kernel(
         other=-float("inf"),
     )
     maximum = tl.max(block_max, axis=0)
-    safe_maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
     block_sum = tl.load(
         partial_sum + row * NUM_BLOCKS + blocks,
         mask=blocks < NUM_BLOCKS,
         other=0.0,
     )
-    total = tl.sum(block_sum * tl.exp(block_max - safe_maximum), axis=0)
+    total = tl.sum(block_sum * tl.exp(block_max - maximum), axis=0)
     normalizer = maximum + tl.log(total)
 
     ranks = tl.arange(0, BLOCK_K)

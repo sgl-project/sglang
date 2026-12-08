@@ -347,8 +347,7 @@ def _wide_row_softmax_finalize_kernel(
     m = tl.load(partial_max_ptr + row * nblocks + offs, mask=mask, other=-float("inf"))
     s = tl.load(partial_sum_ptr + row * nblocks + offs, mask=mask, other=0.0)
     gm = tl.max(m, axis=0)
-    safe_gm = tl.where(gm == -float("inf"), 0.0, gm)
-    gs = tl.sum(s * tl.exp(m - safe_gm), axis=0)
+    gs = tl.sum(s * tl.exp(m - gm), axis=0)
     tl.store(row_max_ptr + row, gm)
     tl.store(row_sum_ptr + row, gs)
 
