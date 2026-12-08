@@ -1166,6 +1166,8 @@ def _state_host_layout() -> str:
     # pool has no separate K/V buffers, so kv_split does not apply; override
     # to page_first_direct.
     layout = get_memory().hicache_mem_layout
+    if layout == "page_unified":
+        return "page_first"
     if layout in ("page_first_kv_split", "layer_first_kv_split"):
         return "page_first_direct"
     return layout

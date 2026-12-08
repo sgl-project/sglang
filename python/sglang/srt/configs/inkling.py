@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
@@ -251,8 +252,17 @@ class InklingModelConfig(PretrainedConfig):
             temporal=(0, 0, 0),
         )
         dtype = InklingStateDType(conv=torch.bfloat16, temporal=torch.bfloat16)
+        full = (self.num_key_value_heads * self.head_dim, self.head_dim)
+        swa = (self.swa_num_key_value_heads * self.swa_head_dim, self.swa_head_dim)
+        stream = (
+            self.hidden_size,
+            self.hidden_size // math.gcd(self.hidden_size, self.num_attention_heads),
+        )
         return InklingConvCacheParams(
-            shape=shape, layers=self.conv_layer_ids, dtype=dtype
+            shape=shape,
+            layers=self.conv_layer_ids,
+            dtype=dtype,
+            conv_storage_channels=(full, full, swa, swa, stream, stream),
         )
 
 

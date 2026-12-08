@@ -518,10 +518,6 @@ class HybridCacheController(BaseHiCacheController):
         """Only opt in backends whose FULL object is the complete shared page."""
         return storage_backend in (None, "mori", "file")
 
-    # The per-pool v2 burst runs after super() returns; on_host_pools_registered()
-    # fires at its end, so the base class leaves the firing to us.
-    _registers_host_pools_after_super_attach = True
-
     def attach_storage_backend(
         self,
         storage_backend: str,
@@ -560,6 +556,7 @@ class HybridCacheController(BaseHiCacheController):
                 prefetch_threshold=prefetch_threshold,
                 model_name=model_name,
                 storage_backend_extra_config=storage_backend_extra_config,
+                host_pools=host_pools,
             )
         except Exception:
             if self.pp_prefetch_command_group is not None:
@@ -577,10 +574,6 @@ class HybridCacheController(BaseHiCacheController):
                 "carry hints; set extra_config interface_v1=1 so reads do too.",
                 storage_backend,
             )
-
-        for entry in host_pools or []:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
-        self.storage_backend.on_host_pools_registered()
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
@@ -603,7 +596,7 @@ class HybridCacheController(BaseHiCacheController):
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
         if storage_attached:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+            self._register_storage_pool(entry)
 
     @staticmethod
     def parse_storage_backend_extra_config(

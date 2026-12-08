@@ -118,8 +118,18 @@ share the cache across attention-TP and PP splits when they set the same
 that every local shard tiles the shared chunk grid. The scheme pins
 `--hicache-mem-layout page_unified` and `--hicache-io-backend kernel`, and a
 page is a hit only when all of its chunks are present. It supports a single
-MHA or MLA KV pool; composite caches, speculative decoding, and DCP are not
-supported.
+MHA or MLA KV pool, and the sliding-window (SWA) sidecar of hybrid MHA models
+such as GPT-OSS without pipeline parallelism. Hybrid chunks carry a `full` or `swa` tag
+because their layer coordinates are local to that pool.
+Mooncake also stores a Mamba checkpoint with its KV prefix. Inkling stores
+each convolution's channels in model-global order, so its checkpoint can be
+restored with a different attention-TP size. Other recurrent states use one
+object per rank and require the same TP layout. Packed drafts, checkpoint
+slot extensions, hybrid PP, and DCP are unsupported.
+
+When each rank stores one chunk per pool and page, combining K and V halves
+the object count compared with rank-suffix keys. Finer head or layer partitions
+create more objects. Each object costs the Mooncake master about 1.5 KB of metadata.
 
 ## Install Mooncake
 

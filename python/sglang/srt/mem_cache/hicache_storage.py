@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
 
+import msgspec
 import torch
 
 from sglang.srt.environ import envs
@@ -22,6 +23,18 @@ logger = logging.getLogger(__name__)
 
 # Max pages per batched storage IO call.
 STORAGE_BATCH_SIZE = 128
+
+
+class ConvStorageChunk(msgspec.Struct, frozen=True):
+    """Byte ranges of one channel block in a checkpoint component."""
+
+    component: int
+    offset: int
+    width: int
+    row_stride: int
+
+
+SidecarSpans = list[tuple[int, int]] | list[ConvStorageChunk] | None
 
 
 @dataclass
@@ -492,6 +505,22 @@ class HiCacheStorage(ABC):
             self.registered_pools = {}
         self.registered_pools[host_pool_name] = host_pool
 
+    def register_unified_sidecar(
+        self,
+        pool_name: str,
+        suffixes: List[str],
+        chunk_spans: SidecarSpans,
+    ) -> None:
+        """Name a hybrid sidecar pool's objects under the unified key scheme.
+
+        ``suffixes`` and ``chunk_spans`` pair like ``unified_suffixes`` and
+        ``unified_chunk_spans``; a missing span list packs native buffers per object.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support hybrid sidecar pools under "
+            "the unified key scheme."
+        )
+
     def on_host_pools_registered(self) -> None:
         """The initial host-pool registration burst is over: the anchor pool
         (``register_mem_pool_host``) and every host pool group entry
@@ -803,6 +832,14 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         self._backend.register_mem_host_pool_v2(host_pool, host_pool_name)
+
+    def register_unified_sidecar(
+        self,
+        pool_name: str,
+        suffixes: List[str],
+        chunk_spans: SidecarSpans,
+    ) -> None:
+        self._backend.register_unified_sidecar(pool_name, suffixes, chunk_spans)
 
     def on_host_pools_registered(self) -> None:
         self._backend.on_host_pools_registered()

@@ -111,6 +111,8 @@ def mamba2_state_dtype(config=None) -> Mamba2StateDType:
 class BaseLinearStateParams(ABC):
     dtype: Mamba2StateDType = field(default_factory=lambda: mamba2_state_dtype(None))
     layers: list[int]
+    # (Global channels, channels per object) for conv-only, last-axis shards.
+    conv_storage_channels: tuple[tuple[int, int], ...] = ()
 
     @property
     def mamba_cache_per_req(self) -> int:
