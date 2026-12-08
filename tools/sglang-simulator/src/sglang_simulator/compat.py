@@ -73,10 +73,22 @@ def _require_parameters(function, required: set[str], surface: str) -> None:
         )
 
 
-def _disaggregation_mode(target):
+def _server_option(target, name):
     if isinstance(target, dict):
-        return target.get("disaggregation_mode")
-    return target.disaggregation_mode
+        return target.get(name)
+    return getattr(target, name, None)
+
+
+def _validate_disaggregation_clock(target):
+    mode = _server_option(target, "disaggregation_mode")
+    # A standalone fake receiver has no upstream completion timestamp to replay.
+    if (
+        mode == "decode"
+        and _server_option(target, "disaggregation_transfer_backend") == "fake"
+    ):
+        return
+    if mode in ("prefill", "decode"):
+        validate_pd_simulation_mode()
 
 
 def validate_pd_simulation_mode() -> None:
@@ -89,9 +101,8 @@ def validate_pd_simulation_mode() -> None:
 
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
-    mode = _disaggregation_mode(target)
-    if mode in ("prefill", "decode"):
-        validate_pd_simulation_mode()
+    mode = _server_option(target, "disaggregation_mode")
+    _validate_disaggregation_clock(target)
     overrides = SIMULATOR_SERVER_ARG_OVERRIDES.copy()
     device = (
         target.get("device")
@@ -113,8 +124,7 @@ def apply_simulator_server_args(target) -> None:
 
 def validate_simulator_server_args(server_args) -> None:
     """Fail early if a process bypassed a simulator-owned launch entry point."""
-    if _disaggregation_mode(server_args) in ("prefill", "decode"):
-        validate_pd_simulation_mode()
+    _validate_disaggregation_clock(server_args)
     mismatches = [
         f"{name}={getattr(server_args, name, None)!r} (expected {expected!r})"
         for name, expected in SIMULATOR_SERVER_ARG_OVERRIDES.items()

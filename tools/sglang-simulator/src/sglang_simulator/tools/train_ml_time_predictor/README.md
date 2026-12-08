@@ -16,8 +16,11 @@ the file format and training flow; it cannot produce a useful production predict
 or demonstrate prediction accuracy.
 
 For real data, replace `--data-root` with a [collection](../collect_baseline/README.md)
-directory. The trainer recursively reads `TP0*.schedule_batch.jsonl` to avoid
-counting duplicate tensor-parallel ranks. Repeat `--data-root` for more cases, or
+directory. The trainer reads TP0 and the scheduler files tagged `-ADP<rank>`
+and joins records by collection directory and native forward step ID. One complete
+step contributes one label (the longest synchronized rank duration). Incomplete
+groups are counted and skipped. Older files without step IDs retain their original
+rank-local semantics. Repeat `--data-root` for more cases, or
 pass explicit files for a different rank selection. Use data collected for the
 same target model, hardware and serving configuration.
 
@@ -26,7 +29,9 @@ finite latencies in `(0, 30]` seconds. Use `--forward-modes 1 2` to include DECO
 and `--max-latency` to change the upper bound. Malformed records fail with their
 file and line; skipped row counts are included in the summary.
 
-Training shares the simulator's ordered 18-feature definition and uses monotonic
+Training shares the simulator's feature extractor (18 pooled batch features plus
+rank count, active rank count, maximum local tokens, attention work and batch size
+for grouped data) and uses monotonic
 HistGradientBoosting regressors. The new or empty output directory receives:
 
 - `latency_model_hgbmono_l2.pkl`: squared-error model.
@@ -43,6 +48,12 @@ Use repeatable `--test-data-root` arguments for independent evaluation cases;
 those rows never enter fitting or the saved models. Same-directory overlaps are
 rejected. Copied data is not detected: keep independent collections separate.
 Choose one loss with `--loss l2` or `--loss p50` if needed.
+
+Use `--fit pooled-log` to fit log latency and recover positive predictions in
+seconds. Use `--forward-modes 1 2 --fit phase-log` to fit separate log-latency
+models for steps where every request extends by one token and for all other steps.
+Training and inference use the same `is_decode` feature to select the model.
+Phase fitting requires training samples of both kinds.
 
 ```bash
 sglang-simulator-train \
