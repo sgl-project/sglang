@@ -420,9 +420,11 @@ def _segmented_matmul_launch_cuda(M: int, N: int, K: int) -> tuple | None:
     after sweeping 48 tile/warp/stage/split combinations per shape. Every bucket below
     is at least as fast as the persistent kernel (1.07x-4.5x).
 
-    K < 1024 only gets small-M (decode) buckets: the persistent kernel already fills
-    the SMs once M grows, so those cells stay on it. For K = 512 the win only shows up
-    with a wide N, hence the N >= 4096 guard.
+    K < 1024 uses unsplit segmented tiles at every M once a (K, N) cell qualifies.
+    It must not fall back to the persistent kernel above an M threshold: the two
+    kernels accumulate differently, so crossing that threshold would make a row's
+    bits depend on the batch size. Larger M only changes the tile. For K = 512 the
+    decode win is clearest with a wide N, hence the N >= 4096 guard.
 
     Unlike the AMD table the split is only used for long K with a narrow N: on SM80
     most of the win comes from the smaller tiles alone, and the split's fp32 partial
@@ -432,9 +434,13 @@ def _segmented_matmul_launch_cuda(M: int, N: int, K: int) -> tuple | None:
     block size) on SM80.
     """
     if K < 1024:
-        if M <= 64 and (K >= 640 or N >= 4096):
+        if K < 640 and N < 4096:
+            return None
+        if M <= 128:
             return 32, 64, 4, 2 if M <= 4 else 3, False
-        return None
+        if M <= 256:
+            return 64, 64, 4, 3, False
+        return 64, 128, 4, 3, False
     if K < 4096:
         if M <= 64:
             return 32, 64, 4, 3, False

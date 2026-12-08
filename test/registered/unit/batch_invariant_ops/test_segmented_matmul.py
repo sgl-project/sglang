@@ -83,10 +83,21 @@ class TestSegmentedMatmul(CustomTestCase):
                     patch.object(
                         batch_invariant_ops,
                         "_segmented_matmul_launch",
-                        lambda M, N, launch=launch: launch,
+                        lambda M, N, K, launch=launch: launch,
                     ),
                 ):
                     self.assertTrue(torch.equal(_mm(a, b), ref))
+
+    def test_unsplit_launches_are_not_pipelined(self):
+        """Pipelining across the segment loop made some K non-deterministic."""
+        for n in (32, 512, 1024, 4096, 8192, 8193, 24576, 151936):
+            for m in (1, 32, 33, 64, 65, 128, 129, 256, 257, 1024, 2048, 2049, 16384):
+                with self.subTest(M=m, N=n):
+                    *_, num_stages, split = (
+                        batch_invariant_ops._segmented_matmul_launch_amd(M=m, N=n)
+                    )
+                    if not split:
+                        self.assertEqual(num_stages, 1)
 
     def test_short_k_rows_do_not_depend_on_the_batch(self):
         """K up to _SEGMENT_MIN_K (e.g. an MoE shared expert's down projection at TP4)
