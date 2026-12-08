@@ -9,6 +9,7 @@ CANN_VERSION="${CANN_VERSION:-9.2.0}"
 PYTORCH_VERSION="${PYTORCH_VERSION:-2.13.0}"
 TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.28.0}"
 TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.11.0}"
+TORCH_NPU_INDEX_URL="${TORCH_NPU_INDEX_URL:-https://ascend.devcloud.huaweicloud.com/pypi/simple/}"
 SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.12.0.post3}"
 PYARROW_VERSION="${PYARROW_VERSION:-23.0.1}"
 
@@ -89,7 +90,8 @@ ${PIP_INSTALL} "https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14
     --force --no-deps
 
 ${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} --index-url ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --extra-index-url ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
-${PIP_INSTALL} 
+${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
+    --index-url "${TORCH_NPU_INDEX_URL}"
 ${PIP_INSTALL} "${TRITON_WHEEL_URL}"
 
 #torch_npu patch
