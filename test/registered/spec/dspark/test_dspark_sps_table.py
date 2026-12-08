@@ -128,6 +128,8 @@ class TestBuildSpsTableFromGraphLatencies(CustomTestCase):
     def test_planner_install_sps_table_clears_verify_all_and_cache(self):
         planner = object.__new__(DSparkVerifyPlanner)
         planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
+        planner._dynamic_graph_tier = True
+        planner._dp_tier_gather_enabled = False
         planner._is_verify_all = True
         planner._uniform_layout_cache = {(8, None): object()}
         planner._budget_planner = HostConfidenceBudgetPlanner(
@@ -147,6 +149,21 @@ class TestBuildSpsTableFromGraphLatencies(CustomTestCase):
         self.assertFalse(planner.needs_auto_sps_profile)
         self.assertEqual(planner._uniform_layout_cache, {})
         self.assertIs(planner._budget_planner.sps_table, auto_table)
+
+    def test_pinned_graph_tier_disables_auto_sps_profile(self):
+        planner = object.__new__(DSparkVerifyPlanner)
+        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
+        planner._dynamic_graph_tier = False
+        planner._dp_tier_gather_enabled = False
+        planner._is_verify_all = True
+        planner._budget_planner = HostConfidenceBudgetPlanner(
+            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
+            cfg=DSparkScheduleConfig(gamma=7),
+            model_runner=SimpleNamespace(),
+            relay_lag_steps=0,
+        )
+        self.assertTrue(planner.is_verify_all)
+        self.assertFalse(planner.needs_auto_sps_profile)
 
 
 if __name__ == "__main__":

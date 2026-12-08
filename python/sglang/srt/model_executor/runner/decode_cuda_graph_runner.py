@@ -487,8 +487,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # baked into the captured graphs and refreshed in place each replay.
         self._captured_ragged_layouts: dict[int, object] = {}
         # Median replay latency (seconds) per captured ragged verify token tier,
-        # populated during capture to auto-build the DSpark SPS cost table.
+        # populated after graph capture exits to auto-build the DSpark SPS table.
         self.ragged_tier_latencies_s: dict[int, float] = {}
+        self._pending_ragged_profile_tiers: dict[
+            int, tuple[int, ShapeKey, Optional[Callable[[], None]]]
+        ] = {}
         if self.ragged_verify_mode and (
             self.enable_two_batch_overlap
             or model_runner.lora_manager is not None
@@ -1442,6 +1445,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self.enable_profile_cuda_graph:
             self.backend.finish_capture_profile(profile_options, prof)
         self._profiler = None
+        if self._pending_ragged_profile_tiers:
+            self._profile_captured_ragged_tiers()
 
     def _capture_one_stream(self) -> None:
         avail_mem = get_available_gpu_memory(
@@ -1650,11 +1655,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     num_tokens=num_tokens,
                     variant_label=variant_label,
                 ):
-                    self._profile_captured_ragged_tier(
-                        shape_key=shape_key,
-                        forward_batch=forward_batch,
-                        num_tokens=num_tokens,
-                        post_warmup_hook=post_warmup_hook,
+                    self._pending_ragged_profile_tiers[int(num_tokens)] = (
+                        bs,
+                        shape_key,
+                        post_warmup_hook,
                     )
 
     def _should_profile_ragged_tier(
@@ -1668,9 +1672,37 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and is_cuda_alike()
             and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
             and not get_spec().speculative_dspark_sps_table_path
-            and num_tokens not in self.ragged_tier_latencies_s
+            and num_tokens not in self._pending_ragged_profile_tiers
             and variant_label in (None, "nolora")
         )
+
+    def _profile_captured_ragged_tiers(self) -> None:
+        """Time captured ragged target-verify tiers after graph_capture() exits.
+
+        Running replays after ``graph_capture()`` ensures collective capture
+        contexts (such as CustomAllReduceV2 graph-input registration) have
+        finalized before any graph is replayed.
+        """
+        pending = sorted(self._pending_ragged_profile_tiers.items())
+        self._pending_ragged_profile_tiers.clear()
+        for num_tokens, (bs, shape_key, post_warmup_hook) in pending:
+            forward_batch, attn_backend, _ = self.capture_prepare(
+                bs, num_tokens=num_tokens
+            )
+            with forward_context(
+                ForwardContext(attn_backend=attn_backend),
+                forward_batch=forward_batch,
+            ):
+                attn_backend.init_forward_metadata_out_graph(
+                    forward_batch, in_capture=True
+                )
+                self._profile_captured_ragged_tier(
+                    shape_key=shape_key,
+                    forward_batch=forward_batch,
+                    num_tokens=num_tokens,
+                    post_warmup_hook=post_warmup_hook,
+                )
+        self.buffers.reset_index_buffers()
 
     def _profile_captured_ragged_tier(
         self,

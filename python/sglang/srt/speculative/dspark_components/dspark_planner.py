@@ -196,6 +196,7 @@ class DSparkVerifyPlanner:
                 auto_profile_pending = (
                     self._ragged_verify_mode is RaggedVerifyMode.COMPACT
                     and is_uninitialized_sps_table(sps_table)
+                    and (self._dynamic_graph_tier or self._dp_tier_gather_enabled)
                     and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
                     and not get_exec().graph.disable_cuda_graph
                 )
@@ -257,6 +258,7 @@ class DSparkVerifyPlanner:
         return (
             self._ragged_verify_mode is RaggedVerifyMode.COMPACT
             and self._budget_planner is not None
+            and (self._dynamic_graph_tier or self._dp_tier_gather_enabled)
             and is_uninitialized_sps_table(self._budget_planner.sps_table)
             and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
         )
