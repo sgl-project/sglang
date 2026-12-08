@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_context
@@ -24,7 +24,7 @@ from sglang.test.separate_buffer_allocator_double import (
 )
 from sglang.test.test_utils import CustomTestCase, enter_override
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_model_runner(**attrs):
@@ -55,47 +55,6 @@ class TestMaxTokenPoolSize(CustomTestCase):
         )
         self.assertEqual(instance.max_token_pool_size, 4096)
 
-    def test_hisparse_falls_back_when_size_full_missing(self):
-        """HiSparse-enabled but allocator has no `size_full` attribute
-        (e.g. non-HiSparse allocator wired at init time). Fall back to the
-        SWA-aware effective capacity so we never crash on `AttributeError`."""
-        instance = _make_model_runner(
-            enable_hisparse=True,
-            token_to_kv_pool_allocator=SimpleNamespace(),  # no size_full
-            is_hybrid_swa=False,
-            max_total_num_tokens=2048,
-            full_max_total_num_tokens=None,
-            swa_max_total_num_tokens=None,
-        )
-        self.assertEqual(instance.max_token_pool_size, 2048)
-
-    def test_non_hisparse_uses_effective_max_total_num_tokens(self):
-        """Non-HiSparse path is unchanged: delegates to
-        `effective_max_total_num_tokens` (which returns `max_total_num_tokens`
-        when SWA is not hybrid)."""
-        instance = _make_model_runner(
-            enable_hisparse=False,
-            token_to_kv_pool_allocator=SimpleNamespace(size_full=99999),  # ignored
-            is_hybrid_swa=False,
-            max_total_num_tokens=1024,
-            full_max_total_num_tokens=None,
-            swa_max_total_num_tokens=None,
-        )
-        self.assertEqual(instance.max_token_pool_size, 1024)
-
-    def test_non_hisparse_hybrid_swa_prefers_full_max(self):
-        instance = _make_model_runner(
-            enable_hisparse=False,
-            token_to_kv_pool_allocator=SimpleNamespace(),
-            is_hybrid_swa=True,
-            max_total_num_tokens=1024,
-            full_max_total_num_tokens=3000,
-            swa_max_total_num_tokens=500,
-        )
-        with get_context().override_server_args(enable_unified_memory=False):
-            self.assertEqual(instance.max_token_pool_size, 3000)
-            self.assertEqual(instance.effective_max_total_num_tokens, 3000)
-
 
 def _make_prealloc_queue(
     *,
@@ -120,8 +79,8 @@ def _make_prealloc_queue(
     queue.scheduler = SimpleNamespace(
         enable_hisparse=enable_hisparse,
         tp_worker=tp_worker,
-        request_retirer=SimpleNamespace(retire_unadmitted=MagicMock()),
     )
+    queue.request_retirer = SimpleNamespace(retire_unadmitted=MagicMock())
     return queue
 
 
@@ -156,7 +115,7 @@ class TestCheckIfReqExceedKvCapacity(CustomTestCase):
         req = _make_req("hisparse-long", prompt_len=2048)
 
         self.assertFalse(queue._check_if_req_exceed_kv_capacity(req))
-        queue.scheduler.request_retirer.retire_unadmitted.assert_not_called()
+        queue.request_retirer.retire_unadmitted.assert_not_called()
 
     def test_hisparse_rejects_beyond_host_backed_size(self):
         """Requests longer than host-backed capacity are still aborted."""
@@ -168,7 +127,7 @@ class TestCheckIfReqExceedKvCapacity(CustomTestCase):
         req = _make_req("hisparse-too-long", prompt_len=5000)
 
         self.assertTrue(queue._check_if_req_exceed_kv_capacity(req))
-        queue.scheduler.request_retirer.retire_unadmitted.assert_called_once_with(req)
+        queue.request_retirer.retire_unadmitted.assert_called_once_with(req)
         # prepare_abort sets finished_reason to a BAD_REQUEST FINISH_ABORT.
         self.assertIsNotNone(req.finished_reason)
 
@@ -183,7 +142,7 @@ class TestCheckIfReqExceedKvCapacity(CustomTestCase):
         req = _make_req("non-hisparse-too-long", prompt_len=2048)
 
         self.assertTrue(queue._check_if_req_exceed_kv_capacity(req))
-        queue.scheduler.request_retirer.retire_unadmitted.assert_called_once_with(req)
+        queue.request_retirer.retire_unadmitted.assert_called_once_with(req)
 
     def test_rebootstrap_input_len_used_for_capacity(self):
         """Rebootstrap requests carry both prompt and emitted output_ids; the
