@@ -14,7 +14,13 @@ transport backends are supported:
     TokenizerManager  ──ShmLoadSnapshotReader───┘  (for /v1/loads)
     DataParallelController  ──ShmLoadSnapshotReader─┘  (for dispatch)
 
-**ZMQ mode** (multi-node DP attention, or ``SGLANG_LOAD_SNAPSHOT_USE_ZMQ=1``)::
+With the embedded Rust server (``SGLANG_RUST_SERVER``), each DP rank's
+listener runs in that rank's scheduler process and reads only that rank's
+slot, so SHM mode also covers multi-node DP attention: every node's ranks
+write a node-local file.
+
+**ZMQ mode** (multi-node DP attention without the Rust server, or
+``SGLANG_LOAD_SNAPSHOT_USE_ZMQ=1``)::
 
     Scheduler (any node)  ──ZmqLoadSnapshotWriter (PUSH)──▶  network
                                                                │
@@ -26,7 +32,7 @@ transport backends are supported:
     TokenizerManager / DataParallelController  ──ShmLoadSnapshotReader──┘
 
 Shared memory does not work across nodes, so multi-node DP attention
-requires the ZMQ transport.  The ``ZmqShmLoadSnapshotReader`` on node 0
+requires the ZMQ transport to reach node 0.  The ``ZmqShmLoadSnapshotReader`` on node 0
 receives snapshots from all schedulers via zmq PUSH/PULL and writes them
 into the local SHM file.  All readers (TokenizerManager,
 DataParallelController) on
@@ -45,15 +51,20 @@ import mmap
 import os
 import struct
 from contextlib import contextmanager
-from typing import Optional
+from typing import Iterator, Optional
 
 import msgspec
 import msgspec.msgpack
 import msgspec.structs
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import num_input_tokens, tokenized_requests
 from sglang.srt.runtime_context import get_parallel, get_serving
-from sglang.srt.utils.network import is_zmq_endpoint_ipv6
+from sglang.srt.utils.network import (
+    is_zmq_endpoint_ipv6,
+    restrict_zmq_peers,
+    zmq_connect,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,11 +78,15 @@ def should_use_zmq() -> bool:
 
     Shared memory (mmap) only works within a single node.  When schedulers
     run on multiple nodes (multi-node DP attention), they cannot write to
-    the SHM file on node 0, so we fall back to zmq transport.  The env var
-    ``SGLANG_LOAD_SNAPSHOT_USE_ZMQ`` forces zmq mode for testing.
+    the SHM file on node 0, so we fall back to zmq transport.  The Rust
+    server needs no collector: each listener reads its own rank's slot from
+    the file on its own node.  The env var ``SGLANG_LOAD_SNAPSHOT_USE_ZMQ``
+    forces zmq mode for testing.
     """
     return (
-        get_parallel().attn_dp_enabled and get_parallel().nnodes > 1
+        get_parallel().attn_dp_enabled
+        and get_parallel().nnodes > 1
+        and not envs.SGLANG_RUST_SERVER.get()
     ) or envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get()
 
 
@@ -82,7 +97,7 @@ def _tokenizer_load_snapshot_owner_caller() -> str:
     """The caller that plays the tokenizer-side zmq owner role.
 
     In multi-tokenizer mode (``tokenizer_worker_num > 1``) there are N
-    independent ``TokenizerWorker`` processes that would all try to bind the
+    independent tokenizer worker processes that would all try to bind the
     same zmq PULL endpoint.  Instead, the single ``MultiTokenizerRouter``
     process owns the socket (polls zmq -> SHM) and every worker reads SHM.
     """
@@ -170,6 +185,10 @@ class DisaggregationMetrics(msgspec.Struct, array_like=True):
     decode_retracted_queue_reqs: int = 0
     kv_transfer_speed_gb_s: float = 0.0
     kv_transfer_latency_ms: float = 0.0
+    # 1 while a full host staging pool holds back ready decode prealloc requests;
+    # host-staged transfers whose KV landed but wait for device admission.
+    decode_host_pool_blocked: int = 0
+    decode_host_staged_landed_reqs: int = 0
 
 
 class QueueMetrics(msgspec.Struct, array_like=True):
@@ -197,6 +216,17 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     num_running_reqs: int = 0
     num_waiting_reqs: int = 0
     num_waiting_uncached_tokens: int = 0
+    # Generation requests that the frontend serving /v1/loads has pushed to
+    # this rank's scheduler and this snapshot has not received yet
+    # (``total_received_*``): work that no queue above shows while the
+    # scheduler is busy in a forward. With their estimated uncached input
+    # tokens: no prefix match has run for them, so their input tokens are
+    # scaled by ``1 - recent_cache_hit_rate``, the same windowed rate
+    # num_waiting_uncached_tokens uses for a waiting request without one. The
+    # frontend fills these in when it serves the snapshot; the scheduler
+    # leaves them 0.
+    num_unreceived_reqs: int = 0
+    num_unreceived_uncached_tokens: int = 0
     num_used_tokens: int = 0
     num_total_tokens: int = 0
     # num_total_tokens minus tokens still awaiting a KV transfer (equal to it
@@ -208,10 +238,26 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     token_usage: float = 0.0
     gen_throughput: float = 0.0
     cache_hit_rate: float = 0.0
+    # The scheduler's windowed prefill hit rate, used by num_waiting_uncached_tokens.
+    recent_cache_hit_rate: float = 0.0
     utilization: float = 0.0
     # cumulative counters
     total_prefill_uncached_tokens: int = 0
     total_prefill_busy_us: int = 0
+    # Generation requests, and their input tokens, the scheduler has taken in
+    # from its frontend (see ``IntakeCounter``)
+    total_received_reqs: int = 0
+    total_received_tokens: int = 0
+    # Cumulative L3 storage-prefetch tokens: storage-hit tokens L3 queries
+    # returned, and those that did not become a usable prefetch, by reason
+    # (sglang:storage_prefetch_*_tokens_total). None without storage metrics.
+    total_storage_prefetch_hit_tokens: Optional[int] = None
+    total_storage_prefetch_unfulfilled_tokens: Optional[dict[str, int]] = None
+    # Cumulative L3 backup tokens: written to storage, and dropped before any
+    # write (sglang:backuped_tokens_total,
+    # sglang:hicache_backup_dropped_tokens_total). None without storage metrics.
+    total_backuped_tokens: Optional[int] = None
+    total_backup_dropped_tokens: Optional[int] = None
     # Decode step-time moment sums
     decode_moments: Optional[list[float]] = None
 
@@ -258,6 +304,133 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
 _CORE_KEYS = tuple(
     f for f in LoadSnapshot.__struct_fields__ if f not in _SECTION_FIELDS
 )
+
+
+class IntakeCounter:
+    """Cumulative generation requests, and their input tokens, a scheduler took
+    in from its frontend, published in each of its load snapshots
+    (``total_received_*``). Counted where the frontend's channel hands them
+    over, before anything can hold or drop them, so every request the
+    frontend counted as sent (``PushedToRanks``) is counted here once.
+    """
+
+    __slots__ = ("reqs", "tokens")
+
+    def __init__(self) -> None:
+        self.reqs = 0
+        self.tokens = 0
+
+    def add(self, num_tokens: int) -> None:
+        """Count one request of ``num_tokens`` input tokens."""
+        self.reqs += 1
+        self.tokens += num_tokens
+
+
+# A rank's (requests, tokens) in ``PushedToRanks``: two int64s.
+_PUSHED_COUNTS = struct.Struct("<qq")
+
+
+class PushedToRanks:
+    """The generation requests, and their input tokens, sent toward each DP
+    rank's scheduler, from which /v1/loads reports each snapshot's
+    ``num_unreceived_*``. Counted by the one process that sends them: the
+    TokenizerManager or, with several tokenizer workers, the
+    MultiTokenizerRouter relaying for all of them, which keeps the counts in a
+    file every worker reads (``shared``). Under elastic EP a rank's scheduler
+    can rejoin and count from 0 again, so /v1/loads reports nothing
+    unreceived.
+
+    A request counts toward the rank it names, or the only one; the sender
+    cannot tell where the data parallel controller sends the rest, so neither
+    it nor the scheduler counts those.
+    """
+
+    def __init__(self, num_dp_ranks: int, buffer=None) -> None:
+        self.num_dp_ranks = num_dp_ranks
+        if buffer is None:
+            buffer = bytearray(_PUSHED_COUNTS.size * num_dp_ranks)
+        # One writer, and each count is one aligned 8-byte store, so a reader
+        # in another process never sees half of a count. It reads a rank's
+        # requests and tokens one after the other, so a request relayed in
+        # between shows in its tokens only, until the next read.
+        self._counts = memoryview(buffer).cast("q")
+
+    @classmethod
+    def shared(cls, path: str, num_dp_ranks: int, *, create: bool) -> PushedToRanks:
+        """Counts kept in the file at ``path``: zeroed and writable for the
+        process that sends (``create``), read-only for the others."""
+        size = _PUSHED_COUNTS.size * num_dp_ranks
+        flags = os.O_CREAT | os.O_RDWR | os.O_TRUNC if create else os.O_RDONLY
+        fd = os.open(path, flags, 0o600)
+        try:
+            if create:
+                os.ftruncate(fd, size)
+            buffer = mmap.mmap(
+                fd, size, access=mmap.ACCESS_WRITE if create else mmap.ACCESS_READ
+            )
+        finally:
+            os.close(fd)
+        return cls(num_dp_ranks, buffer)
+
+    def add(self, reqs, sign: int = 1) -> None:
+        """Count the tokenized requests ``reqs`` (``sign`` -1: take them back)."""
+        for req in reqs:
+            dp_rank = req.routed_dp_rank
+            if dp_rank is None and self.num_dp_ranks == 1:
+                dp_rank = 0
+            # A rank past the launch-time ones has no snapshot slot either.
+            if dp_rank is None or not 0 <= dp_rank < self.num_dp_ranks:
+                continue
+            self._counts[2 * dp_rank] += sign
+            self._counts[2 * dp_rank + 1] += sign * num_input_tokens(req)
+
+    @contextmanager
+    def sending(self, obj) -> Iterator[None]:
+        """Count the requests ``obj`` carries around its send: before it, so a
+        scheduler never takes in one not counted yet, and taken back if the
+        send raises or is cancelled. An asyncio socket's send that fails
+        after it returned (socket close or context termination, at shutdown)
+        is not taken back."""
+        reqs = tokenized_requests(obj)
+        self.add(reqs)
+        try:
+            yield
+        except BaseException:
+            self.add(reqs, -1)
+            raise
+
+    def get(self, dp_rank: int) -> tuple[int, int]:
+        """``(requests, tokens)`` sent toward ``dp_rank`` so far."""
+        return self._counts[2 * dp_rank], self._counts[2 * dp_rank + 1]
+
+    def fill(self, snapshot: LoadSnapshot) -> LoadSnapshot:
+        """``snapshot``, read before this call, with ``num_unreceived_*``: what
+        was sent toward its rank beyond what it received, at least 0, its
+        tokens scaled by the snapshot's windowed miss rate."""
+        pushed_reqs, pushed_tokens = self.get(snapshot.dp_rank)
+        unreceived_tokens = max(0, pushed_tokens - snapshot.total_received_tokens)
+        return msgspec.structs.replace(
+            snapshot,
+            num_unreceived_reqs=max(0, pushed_reqs - snapshot.total_received_reqs),
+            num_unreceived_uncached_tokens=int(
+                unreceived_tokens * (1.0 - snapshot.recent_cache_hit_rate)
+            ),
+        )
+
+
+def pushed_counts_path(instance_id: str) -> str:
+    """The file a MultiTokenizerRouter keeps its ``PushedToRanks`` in."""
+    return shm_path_for(f"{instance_id}-pushed")
+
+
+def unlink_pushed_counts(instance_id: str) -> None:
+    """Remove the MultiTokenizerRouter's count file once its workers are gone
+    (a killed server leaves it, like the snapshot file, to the sweep of
+    ``sglang_loads_*`` files)."""
+    try:
+        os.unlink(pushed_counts_path(instance_id))
+    except FileNotFoundError:
+        pass
 
 
 def _enc_hook(obj):
@@ -336,7 +509,7 @@ class ShmLoadSnapshotWriter:
                 HEADER_STRUCT.pack_into(
                     self.mmap, 0, MAGIC, VERSION, dp_size, self.slot_size
                 )
-                self._write_payload(LoadSnapshot(dp_rank=dp_rank))
+                self._copy_payload(self._encode_payload(LoadSnapshot(dp_rank=dp_rank)))
         except Exception:
             if self.fd >= 0:
                 os.close(self.fd)
@@ -348,10 +521,12 @@ class ShmLoadSnapshotWriter:
                 f"snapshot dp_rank={snapshot.dp_rank} does not match writer dp_rank={self.dp_rank}"
             )
 
+        # Encode before taking the lock so readers wait only for the copy.
+        payload = self._encode_payload(snapshot)
         with file_lock(self.fd, fcntl.LOCK_EX):
-            self._write_payload(snapshot)
+            self._copy_payload(payload)
 
-    def _write_payload(self, snapshot: LoadSnapshot) -> None:
+    def _encode_payload(self, snapshot: LoadSnapshot) -> bytes:
         payload = snapshot_encoder.encode(snapshot)
         max_payload_size = self.slot_size - SLOT_LEN_STRUCT.size
         if len(payload) > max_payload_size:
@@ -359,7 +534,9 @@ class ShmLoadSnapshotWriter:
                 f"load snapshot payload size {len(payload)} exceeds slot payload "
                 f"capacity {max_payload_size}"
             )
+        return payload
 
+    def _copy_payload(self, payload: bytes) -> None:
         offset = slot_offset(self.dp_rank, self.slot_size)
         payload_start = offset + SLOT_LEN_STRUCT.size
         payload_end = payload_start + len(payload)
@@ -401,7 +578,7 @@ class ZmqLoadSnapshotWriter:
             self._socket.setsockopt(_zmq.IPV6, 1)
         self._socket.setsockopt(_zmq.LINGER, 0)
         self._socket.setsockopt(_zmq.CONFLATE, 1)
-        self._socket.connect(endpoint)
+        zmq_connect(self._socket, endpoint)
 
     def write(self, snapshot: LoadSnapshot) -> None:
         if snapshot.dp_rank != self.dp_rank:
@@ -541,6 +718,8 @@ class ZmqShmLoadSnapshotReader:
             self._socket.setsockopt(_zmq.IPV6, 1)
         self._socket.setsockopt(_zmq.LINGER, 0)
         self._socket.setsockopt(_zmq.CONFLATE, 1)
+        if endpoint.startswith("tcp://"):
+            restrict_zmq_peers(self._ctx, self._socket)
         self._socket.bind(endpoint)
 
         self._endpoint = endpoint

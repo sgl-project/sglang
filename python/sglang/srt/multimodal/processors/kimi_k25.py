@@ -1,18 +1,15 @@
+import functools
 import math
 import re
-from collections import defaultdict
-from typing import Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
 
-from sglang.kernels.ops.mm.process import normalize_and_patchify
+from sglang.kernels.ops.mm.process import resize_rgb
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import (
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.kimi_k25 import KimiK25ForConditionalGeneration
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -25,6 +22,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.runtime_context import get_mm
+from sglang.srt.utils import is_cuda
 
 _FORCE_CPU_IMAGE_PREPROCESSING = envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
 
@@ -112,231 +110,93 @@ def _expand_image_token_ids(
     return torch.from_numpy(np.repeat(input_ids, repeats)).unsqueeze(0)
 
 
-def _pil_to_cuda_chw(image: Image.Image) -> torch.Tensor:
-    """Convert PIL Image to (C, H, W) uint8 CUDA tensor."""
-    arr = np.asarray(image.convert("RGB"))
-    return torch.from_numpy(arr).permute(2, 0, 1).cuda()
-
-
-def _ensure_chw_rgb(image: torch.Tensor) -> torch.Tensor:
-    """Coerce an already-decoded (C, H, W) image tensor to 3-channel RGB.
-
-    PIL inputs are RGB-normalized by _pil_to_cuda_chw, but pre-decoded
-    tensor inputs (e.g. nvJPEG / cached CUDA tensors) keep their native
-    channel count. Grayscale (1ch) or RGBA (4ch) images then break the
-    downstream torch.cat over a batch of images, which requires a
-    consistent channel dimension. Normalize every tensor to 3 channels.
-
-    Also move the tensor to the GPU (matching _pil_to_cuda_chw) so a CPU
-    input does not trip a device mismatch against the CUDA normalization
-    constants downstream. No-op if already on the device.
-    """
-    if image.dtype != torch.uint8:
-        # Raw 0-255 is load-bearing downstream: the resize rounds to integers
-        # and the normalization folds in a 1/255 scale, so a normalized float
-        # image would collapse to 0/1 and then be rescaled.
-        raise ValueError(
-            f"Kimi GPU preprocessing expects raw uint8 pixels, got {image.dtype}"
-        )
-    image = image.cuda()
-    if image.dim() == 2:  # (H, W) grayscale -> (1, H, W)
-        image = image.unsqueeze(0)
-    c = image.shape[0]
-    if c == 3:
-        return image
-    if c == 1:
-        return image.repeat(3, 1, 1)
-    # RGBA or other multi-channel layouts: keep the first 3 channels.
-    return image[:3]
-
-
-def _resize_bicubic_if_needed(
-    image: torch.Tensor, target_height: int, target_width: int
-) -> torch.Tensor:
-    """Track the checkpoint processor's ``PIL.Image.resize(..., BICUBIC)``.
-
-    NaViT only ever downscales, and PIL's bicubic widens its kernel support by
-    the scale factor -- it always antialiases, which ``F.interpolate`` only does
-    under ``antialias=True``. PIL also returns uint8, so round and clip back to
-    integer pixels; the bicubic overshoot would otherwise survive normalization.
-
-    Close but not exact: PIL evaluates uint8 resizes in fixed point, so a few
-    8-bit levels of residual remain -- against PIL's float path we agree to 5e-3,
-    i.e. the kernel matches and only the arithmetic differs.
-    """
-    image = image.float()
-    if image.shape[-2:] == (target_height, target_width):
-        return image
-    return (
-        F.interpolate(
-            image,
-            size=(target_height, target_width),
-            mode="bicubic",
-            align_corners=False,
-            antialias=True,
-        )
-        .round_()
-        .clamp_(0.0, 255.0)
-    )
-
-
 def _grid_thw_from_resize_config(config: dict, patch_size: int) -> tuple[int, int, int]:
     height = config["new_height"] + config["pad_height"]
     width = config["new_width"] + config["pad_width"]
     return 1, height // patch_size, width // patch_size
 
 
-def _to_cuda_chw(image: Union[torch.Tensor, Image.Image]) -> torch.Tensor:
-    if isinstance(image, Image.Image):
-        return _pil_to_cuda_chw(image)
-    return _ensure_chw_rgb(image)
-
-
-def _process_single_image(
-    image: Union[torch.Tensor, Image.Image],
-    config: dict,
-    image_scale: torch.Tensor,
-    image_bias: torch.Tensor,
-    patch_size: int,
-    to_chw: Callable[[Union[torch.Tensor, Image.Image]], torch.Tensor] = _to_cuda_chw,
-    post_resize: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+@functools.lru_cache(maxsize=8)
+def normalization_lut(
+    image_mean: tuple[float, ...], image_std: tuple[float, ...]
 ) -> torch.Tensor:
-    """Process a single image on GPU: resize -> pad -> normalize -> patchify.
+    """[3, 256] float32 values of the checkpoint's ``normalize`` for each uint8 level.
 
-    ``to_chw`` converts the input to a CUDA CHW tensor (a model may keep an
-    alpha channel here); ``post_resize`` runs on the resized ``(B, C, H, W)``
-    batch before patchify (K3 composites transparent backgrounds there).
+    It rounds ``u / 255`` to float32, then applies ``-= mean`` and ``*= 1 / std``
+    in float64, rounding to float32 after each; the table keeps that rounding.
     """
-    image = to_chw(image)
-
-    new_h, new_w = config["new_height"], config["new_width"]
-    padded_h = new_h + config["pad_height"]
-    padded_w = new_w + config["pad_width"]
-
-    x = _resize_bicubic_if_needed(image.unsqueeze(0), new_h, new_w)
-    if post_resize is not None:
-        x = post_resize(x)
-
-    return normalize_and_patchify(
-        x, image_scale, image_bias, patch_size, padded_h, padded_w
-    ).squeeze(0)
+    values = (np.arange(256)[:, None] / 255.0).astype(np.float32).repeat(3, axis=1)
+    values -= np.asarray(image_mean, dtype=np.float64)
+    values *= 1.0 / np.asarray(image_std, dtype=np.float64)
+    return torch.from_numpy(np.ascontiguousarray(values.T))
 
 
-def _resize_images_by_source_shape(
-    indexed_images: list[tuple[int, torch.Tensor]],
-    target_height: int,
-    target_width: int,
-) -> list[torch.Tensor]:
-    """Resize images while batching only inputs with an identical source layout.
+def _to_hwc_rgb(image: Union[torch.Tensor, Image.Image], resize_config: dict):
+    """Stage an image as HWC uint8 RGB, as K2.5's ``convert("RGB")`` before resizing.
 
-    A NaViT target-size group can still contain images with different source
-    dimensions.  Interpolation requires a rectangular batch, so preserve the
-    individual path for those images and batch only equal ``(shape, dtype)``
-    inputs.  The returned tensors retain the caller's original image order.
+    Tensor inputs (nvJPEG or cached) are CHW uint8 with 1, 3 or 4 channels.
     """
-    by_source_shape = defaultdict(list)
-    for index, image in indexed_images:
-        by_source_shape[(tuple(image.shape), image.dtype)].append((index, image))
-
-    resized_by_index = {}
-    for images in by_source_shape.values():
-        if len(images) == 1:
-            index, image = images[0]
-            resized_by_index[index] = _resize_bicubic_if_needed(
-                image.unsqueeze(0), target_height, target_width
-            )
-            continue
-
-        source_batch = torch.cat([image.unsqueeze(0) for _, image in images], dim=0)
-        resized_batch = _resize_bicubic_if_needed(
-            source_batch, target_height, target_width
+    if isinstance(image, Image.Image):
+        return torch.from_numpy(np.asarray(image.convert("RGB")))
+    if image.dtype != torch.uint8:
+        raise ValueError(
+            f"Kimi GPU preprocessing expects raw uint8 pixels, got {image.dtype}"
         )
-        for local_index, (index, _) in enumerate(images):
-            resized_by_index[index] = resized_batch[local_index : local_index + 1]
-
-    return [resized_by_index[index] for index, _ in indexed_images]
+    if image.dim() == 2:
+        image = image.unsqueeze(0)
+    image = image.permute(1, 2, 0)
+    if image.shape[-1] == 1:
+        return image.expand(-1, -1, 3)
+    return image[..., :3]
 
 
 def _gpu_preprocess_images(
     images: list[Union[torch.Tensor, Image.Image]],
     resize_configs: list[dict],
-    image_scale: torch.Tensor,
-    image_bias: torch.Tensor,
+    *,
+    image_mean: Sequence[float],
+    image_std: Sequence[float],
     patch_size: int,
-    to_chw: Callable[[Union[torch.Tensor, Image.Image]], torch.Tensor] = _to_cuda_chw,
-    post_resize: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    device: Optional[torch.device] = None,
+    to_hwc: Callable[[Any, dict], torch.Tensor] = _to_hwc_rgb,
+    composite: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """GPU preprocessing pipeline for a batch of images.
+    """Resize, pad, normalize and patchify on CUDA, bit-exact with the checkpoint.
 
-    Groups images with the same target padded size for batch processing.
+    ``to_hwc`` stages each image as HWC uint8 RGB, or RGBA that ``composite``
+    flattens to RGB after the resize (K3 fills transparent backgrounds there).
+    Returns ``[patches, 3, patch_size, patch_size]`` float32 and ``[N, 3]`` grids.
     """
-    n = len(images)
-    if n == 0:
-        device = image_scale.device
-        return (
-            torch.empty(0, 3, patch_size, patch_size, device=device),
-            torch.empty(0, 3, dtype=torch.int64),
+    if device is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    lut = normalization_lut(tuple(image_mean), tuple(image_std))
+    grids = [
+        _grid_thw_from_resize_config(config, patch_size) for config in resize_configs
+    ]
+    counts = [math.prod(grid) for grid in grids]
+    pixel_values = torch.empty(
+        (sum(counts), 3, patch_size, patch_size), dtype=torch.float32, device=device
+    )
+    start = 0
+    for image, config, count in zip(images, resize_configs, counts):
+        source = to_hwc(image, config).to(device)
+        size = (config["new_height"], config["new_width"])
+        if source.shape[-1] == 4:
+            source = composite(
+                resize_rgb(source, *size, filter="bicubic", reference="pillow")
+            )
+        resize_rgb(
+            source,
+            *size,
+            filter="bicubic",
+            reference="pillow",
+            pad=(config["pad_height"], config["pad_width"]),
+            lut=lut,
+            patches=(patch_size, 1, 1),
+            out=pixel_values[start : start + count].view(count, -1),
         )
-
-    groups = defaultdict(list)
-    for idx, (image, config) in enumerate(zip(images, resize_configs)):
-        padded_h = config["new_height"] + config["pad_height"]
-        padded_w = config["new_width"] + config["pad_width"]
-        target_h = config["new_height"]
-        target_w = config["new_width"]
-        groups[(target_h, target_w, padded_h, padded_w)].append((idx, image, config))
-
-    all_patches = [None] * n
-    all_grids = [None] * n
-
-    for (target_h, target_w, padded_h, padded_w), group in groups.items():
-        if len(group) == 1:
-            idx, image, config = group[0]
-            patches = _process_single_image(
-                image,
-                config,
-                image_scale,
-                image_bias,
-                patch_size,
-                to_chw=to_chw,
-                post_resize=post_resize,
-            )
-            all_patches[idx] = patches
-            all_grids[idx] = _grid_thw_from_resize_config(config, patch_size)
-        else:
-            indexed_images = [(idx, to_chw(image)) for idx, image, _ in group]
-
-            # One NaViT target group can include several original resolutions.
-            # Batch only source-compatible images, which removes redundant
-            # bicubic launches for common multi-image requests without padding
-            # random-size inputs to a larger source resolution.
-            resized = _resize_images_by_source_shape(indexed_images, target_h, target_w)
-            if post_resize is not None:
-                # Before the concat: a hook may change the channel count (K3
-                # composites RGBA onto a background and returns RGB), and mixed
-                # 3/4-channel sources cannot be concatenated first.
-                resized = [post_resize(part) for part in resized]
-            batch = torch.cat(resized, dim=0)
-
-            T = 1
-            gh, gw = padded_h // patch_size, padded_w // patch_size
-            batch = normalize_and_patchify(
-                batch,
-                image_scale,
-                image_bias,
-                patch_size,
-                padded_h,
-                padded_w,
-            )
-
-            grid = (T, gh, gw)
-            for i, (idx, _, _) in enumerate(group):
-                all_patches[idx] = batch[i]
-                all_grids[idx] = grid
-
-    pixel_values = torch.cat(all_patches, dim=0)
-    grid_thws = torch.tensor(all_grids, dtype=torch.int64)
-    return pixel_values, grid_thws
+        start += count
+    return pixel_values, torch.tensor(grids, dtype=torch.int64).reshape(-1, 3)
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +237,6 @@ class KimiGPUProcessorWrapper:
         self._fixed_output_tokens = fixed_output_tokens
         self._image_mean = image_mean
         self._image_std = image_std
-        self._gpu_norm_tensors = None
 
         # Explicitly expose attributes that base class process_mm_data needs:
         # - image_processor: checked via isinstance(..., BaseImageProcessor)
@@ -387,12 +246,26 @@ class KimiGPUProcessorWrapper:
         self.tokenizer = hf_processor.tokenizer
         self.media_processor = hf_processor.media_processor
 
+    def preprocess_fingerprint_payload(self):
+        return {
+            "patch_size": self._patch_size,
+            "merge_kernel_size": self._merge_kernel_size,
+            "in_patch_limit": self._in_patch_limit,
+            "patch_limit_on_one_side": self._patch_limit_on_one_side,
+            "fixed_output_tokens": self._fixed_output_tokens,
+            "image_mean": self._image_mean,
+            "image_std": self._image_std,
+            "hf_media_config": self.media_processor.media_proc_cfg,
+            "force_cpu": _FORCE_CPU_IMAGE_PREPROCESSING,
+            "cuda_available": is_cuda(),
+        }
+
     def __call__(self, text=None, images=None, **kwargs):
         # process_mm_data passes images via kwargs["images"]
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
 
-        if images and not _FORCE_CPU_IMAGE_PREPROCESSING and torch.cuda.is_available():
+        if images and not _FORCE_CPU_IMAGE_PREPROCESSING and is_cuda():
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -441,9 +314,12 @@ class KimiGPUProcessorWrapper:
         )
 
         # 3. GPU image preprocessing
-        image_scale, image_bias = self._get_gpu_norm_tensors()
         pixel_values, grid_thws = _gpu_preprocess_images(
-            images, resize_configs, image_scale, image_bias, self._patch_size
+            images,
+            resize_configs,
+            image_mean=self._image_mean,
+            image_std=self._image_std,
+            patch_size=self._patch_size,
         )
 
         return {
@@ -489,21 +365,6 @@ class KimiGPUProcessorWrapper:
             out["image_grid_thw"] = grid_thws
         return out
 
-    def _get_gpu_norm_tensors(self, device="cuda"):
-        if self._gpu_norm_tensors is None:
-            image_scale = torch.tensor(
-                [1.0 / (255.0 * std) for std in self._image_std],
-                device=device,
-                dtype=torch.float32,
-            ).view(1, 3, 1, 1)
-            image_bias = torch.tensor(
-                [-mean / std for mean, std in zip(self._image_mean, self._image_std)],
-                device=device,
-                dtype=torch.float32,
-            ).view(1, 3, 1, 1)
-            self._gpu_norm_tensors = (image_scale, image_bias)
-        return self._gpu_norm_tensors
-
 
 # ---------------------------------------------------------------------------
 # Kimi K2.5 SGLang multimodal processor
@@ -521,6 +382,7 @@ class KimiK2_5VLImageProcessor(KimiGridMMDataMixin, SGLangBaseProcessor):
     auto_mm_processor_worker_num = 2
     auto_mm_io_worker_num = 16
     supports_mm_processor_concurrency = True
+    uses_wide_image_identity = True
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         mm_tokens = MultimodalSpecialTokens(
@@ -556,6 +418,7 @@ class KimiK2_5VLImageProcessor(KimiGridMMDataMixin, SGLangBaseProcessor):
         *args,
         **kwargs,
     ):
+        self.reject_caller_image_identity(image_data, request_obj)
         expected_image_count = len(image_data or [])
         placeholder_count = self.count_image_placeholders(
             input_text, self.mm_tokens.image_token_id

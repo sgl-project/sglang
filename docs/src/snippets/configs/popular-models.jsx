@@ -13,6 +13,74 @@
 
 export const popularModels = [
   {
+    name: "Qwen4-35B-A3B",
+    vendor: "Qwen",
+    href: "/cookbook/autoregressive/Qwen/Qwen4-35B-A3B",
+    logo: "/cards/logos/qwen.png",
+    badge: "New",
+    tags: ["11 platforms", "GDN + QSA hybrid", "BF16 / FP8 / NVFP4"],
+    hero: {
+      eyebrow: "Featured model \u00b7 New",
+      headline: "Meet Qwen4-35B-A3B on SGLang",
+      blurb:
+        "A Mixture-of-Experts model from Qwen4, the next generation of the Qwen family \u2014 35B total parameters with about 3B active, Gated DeltaNet linear attention interleaved with Qwen Sparse Attention, hyper-connections, n-gram embeddings, and an in-checkpoint MTP head. Recipes cover NVIDIA H200 / B200 / B300 / GB300, AMD MI350X / MI355X, Zhenwu PPU, and the local DGX Spark, RTX PRO 6000 and RTX 5090, with MTP and DFlash2 speculative decoding.",
+      tags: ["35B / 3B active", "1M context", "Data center + local devices"],
+      cta: "Open the Qwen4-35B-A3B cookbook",
+      caption: "Qwen4-35B-A3B deployment guide",
+    },
+  },
+  {
+    name: "ERNIE-5.5-Flash",
+    vendor: "ERNIE",
+    href: "/cookbook/autoregressive/Baidu/ERNIE-5.5-Flash",
+    logo: "/cards/logos/ernie.svg",
+    badge: "New",
+    tags: ["5 platforms", "HCA + MLA-DSA hybrid", "FP4 / FP8 / BF16"],
+    hero: {
+      eyebrow: "Featured model \u00b7 New",
+      headline: "Meet ERNIE-5.5-Flash on SGLang",
+      blurb:
+        "280B/14B multi-router latent MoE combining HCA and MLA-DSA attention, with ECHO speculative decoding. Recipes cover B300, GB300, B200, GB200 and H100, with HiCache and PD disaggregation.",
+      tags: ["280B / 14B active", "HCA + MLA-DSA", "ECHO speculative decoding"],
+      cta: "Open the ERNIE-5.5-Flash cookbook",
+      caption: "ERNIE-5.5-Flash deployment guide",
+    },
+  },
+  {
+    name: "Kimi-K3.1-Pro",
+    vendor: "Moonshot AI",
+    href: "/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro",
+    logo: "/cards/logos/moonshotai.png",
+    badge: "New",
+    tags: ["12 platforms", "KDA + DSA hybrid", "MXFP4"],
+    hero: {
+      eyebrow: "Featured model \u00b7 New",
+      headline: "Meet Kimi K3.1 Pro on SGLang",
+      blurb:
+        "Moonshot AI's open-weight, natively multimodal agentic model \u2014 2.8T total parameters with 104B active, 69 KDA linear-attention and 24 Gated Sparse-MLA (DSA) layers over 896 experts, a MoonViT-V2 vision encoder for image input, and MXFP4 weights. Recipes cover NVIDIA Vera Rubin, Blackwell and Hopper, AMD MI350X / MI355X, PPU and Google TPU7x, with DFLASH speculative decoding and PD disaggregation.",
+      tags: ["2.8T / 104B active", "1M context", "NVIDIA + AMD + PPU + TPU"],
+      cta: "Open the Kimi K3.1 Pro cookbook",
+      caption: "Kimi K3.1 Pro deployment guide",
+    },
+  },
+  {
+    name: "Muse Spark Open",
+    vendor: "Meta",
+    href: "/cookbook/autoregressive/Meta/MuseSparkOpen",
+    logo: "/cards/logos/meta.png",
+    badge: "New",
+    tags: ["6 platforms", "SWA + full attention", "NVFP4 / MXFP4 / BF16 / INT4"],
+    hero: {
+      eyebrow: "Featured model \u00b7 New",
+      headline: "Meet Muse Spark Open on SGLang",
+      blurb:
+        "Meta's open Muse Spark model \u2014 a hybrid of 46 sliding-window (2,048-token) and 16 full-attention layers, with image and video input, DFlash V2 speculative decoding, and EPD / PD disaggregation. Recipes cover B300, GB300, B200, H200, AMD MI355X, and Intel Xeon, plus an SWA-ratio calculator for sizing the KV pools.",
+      tags: ["46 SWA + 16 full-attn layers", "Up to 1M context", "NVIDIA + AMD + Xeon"],
+      cta: "Open the Muse Spark Open cookbook",
+      caption: "Muse Spark Open deployment guide",
+    },
+  },
+  {
     name: "DeepSeek-V4.1-Flash",
     vendor: "DeepSeek",
     href: "/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1",
@@ -27,23 +95,6 @@ export const popularModels = [
       tags: ["384 experts / top-6", "Sparse index + Engram", "NVIDIA + AMD"],
       cta: "Open the DeepSeek-V4.1 Flash cookbook",
       caption: "DeepSeek-V4.1 Flash deployment guide",
-    },
-  },
-  {
-    name: "Qwen3.8-Flash-Next",
-    vendor: "Qwen",
-    href: "/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next",
-    logo: "/cards/logos/qwen.png",
-    badge: "New",
-    tags: ["6 platforms", "GDN + QSA hybrid", "BF16 / FP8 / NVFP4"],
-    hero: {
-      eyebrow: "Featured model \u00b7 New",
-      headline: "Meet Qwen3.8-Flash-Next on SGLang",
-      blurb:
-        "Qwen's early preview of the Qwen4 architecture \u2014 176B total parameters with 6B active, three of every four layers Gated DeltaNet and the fourth global attention running Qwen Sparse Attention, over an ultra-sparse MoE with an in-checkpoint MTP head. The cookbook covers single-node TP4 serving on H200 / B200 / B300 / GB300 and TP8 on MI350X / MI355X.",
-      tags: ["176B / 6B active", "262K context", "Single-node"],
-      cta: "Open the Qwen3.8-Flash-Next cookbook",
-      caption: "Qwen3.8-Flash-Next deployment guide",
     },
   },
   {
@@ -68,33 +119,15 @@ export const popularModels = [
     vendor: "MiniMax",
     href: "/cookbook/diffusion/MiniMax/MiniMax-H3",
     logo: "/cards/logos/minimax.png",
-    badge: "New",
     tags: ["7 platforms", "Video + audio", "BF16 / FP8"],
     hero: {
-      eyebrow: "Featured model · New",
+      eyebrow: "Featured model",
       headline: "Meet MiniMax-H3 on SGLang",
       blurb:
         "MiniMax's video-and-audio diffusion model — one request returns an MP4 carrying 24 fps video and a synchronized stereo audio track. SGLang Diffusion serves all three task profiles — text, first/last frame, and image / video / audio reference conditioning — with Ulysses × Ring sequence parallelism and recipes across B200, B300, H200, H100, AMD MI300X / MI355X, and 2× RTX 5090.",
       tags: ["Video + synced audio", "4–15 s at 24 fps", "8× B200 → 2× RTX 5090"],
       cta: "Open the MiniMax-H3 cookbook",
       caption: "MiniMax-H3 deployment guide",
-    },
-  },
-  {
-    name: "Kimi-K3",
-    vendor: "Moonshot AI",
-    href: "/cookbook/autoregressive/Moonshotai/Kimi-K3",
-    logo: "/cards/logos/moonshotai.png",
-    badge: "New",
-    tags: ["8 platforms", "PD disagg", "DSPARK"],
-    hero: {
-      eyebrow: "Featured model · New",
-      headline: "Meet Kimi-K3 on SGLang",
-      blurb:
-        "SGLang natively implements and deeply optimizes K3's new architecture with fused KDA decode kernels, DP attention, MTP, PD disaggregation, and KDA-aware prefix caching. Kimi-K3 is supported on both NVIDIA and AMD GPUs.",
-      tags: ["2.8T parameters", "Fused KDA decode", "NVIDIA + AMD"],
-      cta: "Open the Kimi-K3 cookbook",
-      caption: "Kimi-K3 deployment guide",
     },
   },
 ];

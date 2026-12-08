@@ -84,6 +84,9 @@ class ComfyUIPackedLayout:
     def __init__(
         self, text_len, latent_t, latent_h, latent_w, audio_t, keyframes=None, refs=None
     ):
+        # ComfyUI builds PackedLayout from its patch-padded latent dimensions.
+        latent_h = (latent_h + 1) // 2 * 2
+        latent_w = (latent_w + 1) // 2 * 2
         frame, w_grid = _frame_grid(latent_h, latent_w)
         frame_rows = frame.shape[0]
 
@@ -318,6 +321,88 @@ def test_fl2va_first_last_used_prefix_matches_comfyui():
     ]
 
 
+@pytest.mark.parametrize("keyframes", [False, True])
+def test_vsa_h3_tiles_cover_comfyui_packed_rows(keyframes):
+    """Integrated steps hand ComfyUI's own layout to the VSA-H3 tile builder,
+    which assumes text, cond and audio prefixes followed by the raster video
+    rows; a reordered layout would mis-tile attention silently."""
+    from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTConfig
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
+        _maybe_prepare_vsa_h3_step_metadata,
+    )
+    from sglang.multimodal_gen.runtime.platforms.interface import AttentionBackendEnum
+
+    text_len, latent_t, latent_h, latent_w, audio_t = 7, 3, 8, 12, 5
+    layout = ComfyUIPackedLayout(
+        text_len,
+        latent_t,
+        latent_h,
+        latent_w,
+        audio_t,
+        keyframes=(
+            [{"resolved_frame_index": 0, "latent": torch.zeros(1, 24, 1, 8, 12)}]
+            if keyframes
+            else None
+        ),
+    )
+    packed = comfyui_layout_to_packed(serialize_comfyui_layout(layout))
+    model = SimpleNamespace(
+        _resolve_attention_backend_once=lambda: None,
+        _resolved_attention_backend=AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3,
+    )
+    server_args = SimpleNamespace(
+        attention_backend_config={},
+        pipeline_config=SimpleNamespace(
+            vsa_sparsity=0.8,
+            vsa_tile_size=64,
+            vsa_ref_keep_rate=None,
+            dit_config=MiniMaxH3DiTConfig(),
+        ),
+    )
+    build = _maybe_prepare_vsa_h3_step_metadata(
+        model=model,
+        packed=packed,
+        is_ref2va=False,
+        latent_shape=(latent_t, latent_h, latent_w),
+        server_args=server_args,
+        device=torch.device("cpu"),
+    )
+    used = int(packed["cu_seqlens"][1])
+    assert build(0).total_seq_length == used
+    video = packed["img_pos"][packed["update_mask"].bool()]
+    video_start = used - video.numel()
+    assert torch.equal(video, torch.arange(video_start, used))
+    audio = packed["audio_pos"]
+    assert torch.equal(audio, torch.arange(video_start - audio.numel(), video_start))
+    assert torch.equal(packed["text_pos"], torch.arange(text_len))
+
+
+def test_vsa_h3_rejects_comfyui_serialized_ref2va_layout():
+    """ComfyUI-serialized Ref2VA layouts do not tell reference images from
+    reference videos, so VSA-H3 refuses them instead of mis-tiling."""
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
+        _maybe_prepare_vsa_h3_step_metadata,
+    )
+    from sglang.multimodal_gen.runtime.platforms.interface import AttentionBackendEnum
+
+    model = SimpleNamespace(
+        _resolve_attention_backend_once=lambda: None,
+        _resolved_attention_backend=AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3,
+    )
+    with pytest.raises(NotImplementedError, match="ComfyUI-serialized Ref2VA"):
+        _maybe_prepare_vsa_h3_step_metadata(
+            model=model,
+            packed={},
+            is_ref2va=True,
+            latent_shape=(4, 8, 12),
+            server_args=SimpleNamespace(),
+            device=torch.device("cpu"),
+            native_layout=False,
+        )
+
+
 def test_ref2va_image_plus_video_audio_used_prefix_matches_comfyui():
     kwargs = dict(text_len=5, latent_t=2, latent_h=4, latent_w=4, audio_t=5)
     refs = [
@@ -444,18 +529,18 @@ def test_gap_sgld_pads_seq_len_to_64():
 
 # --- adapter ---
 
-import torch
-
 from sglang.multimodal_gen.apps.ComfyUI_SGLDiffusion.executors.adapter import (
     get_adapter_class,
-    registered_model_types,
 )
 from sglang.multimodal_gen.apps.ComfyUI_SGLDiffusion.executors.base import (
     SGLDiffusionExecutor,
 )
 from sglang.multimodal_gen.apps.ComfyUI_SGLDiffusion.executors.minimax_h3 import (
+    FastH3Executor,
     MiniMaxH3Adapter,
+    distilled_h3_sigmas,
     drop_h3_pinned_sampling_fields,
+    validate_distilled_h3_step,
     worker_transformer_options,
 )
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
@@ -516,8 +601,6 @@ def test_worker_transformer_options_drop_comfy_objects() -> None:
 
 
 def test_minimax_h3_is_registered() -> None:
-    types = registered_model_types()
-    assert "minimax_h3" in types
     assert get_adapter_class("minimax_h3") is MiniMaxH3Adapter
     assert get_adapter_class("minimax_h3").pipeline_class_name == "MiniMaxH3Pipeline"
 
@@ -582,9 +665,6 @@ def test_h3_audio_scale_is_undone_on_pack_and_restored_on_unpack() -> None:
 
 # --- step kwargs ---
 
-import pytest
-import torch
-
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     _FORWARD_SUPPORTED_KWARGS,
 )
@@ -594,7 +674,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     pack_audio,
     pack_comfy_output,
     patchify_video,
-    serialize_comfyui_layout,
     unpack_audio,
     unpatchify_video,
 )
@@ -769,6 +848,35 @@ def test_keyframes_with_serialized_layout_build_kwargs():
     assert branch.video_target_start == 4
 
 
+def test_odd_latent_keyframes_keep_comfyui_layout():
+    video = torch.randn(1, 24, 2, 5, 7)
+    audio = torch.randn(1, 32, 2, 3)
+    context = torch.randn(1, 8, 16)
+    timestep = torch.tensor([500.0])
+    sample_sigmas = torch.tensor([1.0, 0.5, 0.0])
+    kf_latent = torch.randn(1, 24, 1, 5, 7)
+    keyframes = [{"resolved_frame_index": 0, "latent": kf_latent}]
+    layout = ComfyUIPackedLayout(8, 2, 5, 7, 3, keyframes=keyframes)
+
+    inputs = comfyui_payload_to_branch_inputs(
+        video,
+        audio,
+        context,
+        minimax_payload={
+            "keyframes": keyframes,
+            "cond_video_latents": [kf_latent],
+            "visual_cond_noise_aug": 1.0,
+        },
+        sample_sigmas=sample_sigmas,
+        timestep=timestep,
+        layout=serialize_comfyui_layout(layout),
+    )
+
+    assert tuple(layout.signature[2:4]) == (6, 8)
+    assert inputs["padded_video_shape"][-2:] == (6, 8)
+    assert inputs["video_rows"].shape[0] == 12 + 2 * 3 * 4
+
+
 def test_uniform_denoise_mask_scales_video_timestep():
     video, audio, context, timestep, sample_sigmas = _t2va_tensors()
     inputs = comfyui_payload_to_branch_inputs(
@@ -804,6 +912,7 @@ def test_per_frame_denoise_mask_overlays_only_video_targets():
     fk, branch = build_step_forward_kwargs(inputs, device=torch.device("cpu"))
     sigma_v = float(timestep.reshape(-1)[0] / 1000.0)
     unique = fk["unique_timesteps"]
+    assert fk["adaln_timestep_bits"] == tuple(unique.view(torch.int32).tolist())
     inverse = fk["inverse_indices"]
     target_ts = unique[inverse[branch.img_target_seq_idx]]
     frame0 = target_ts[:4]
@@ -861,11 +970,6 @@ def test_ref2va_image_forward_kwargs_are_supported():
     out_video, out_audio = pack_comfy_output(v_video, v_audio, state)
     assert out_video.shape == video.shape
     assert out_audio.shape == audio.shape
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="optional GPU smoke")
-def test_optional_gpu_step_output_shapes():
-    pytest.skip("no tiny H3 checkpoint on this machine; do not download weights")
 
 
 # --- profile ---
@@ -1020,13 +1124,7 @@ def test_comfyui_transformer_load_uses_gguf_override(monkeypatch):
 
 from types import SimpleNamespace
 
-import torch
-
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTArchConfig
-from sglang.multimodal_gen.runtime.distributed.parallel_state import (
-    maybe_init_distributed_environment_and_model_parallel,
-    model_parallel_is_initialized,
-)
 from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints import (
     get_comfyui_checkpoint_spec,
 )
@@ -1034,16 +1132,6 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     MiniMaxH3Attention,
     _reorder_grouped_qkv_to_qkv,
 )
-from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
-    ensure_distributed_env_defaults,
-)
-
-
-def _ensure_single_process_parallel_runtime() -> None:
-    if model_parallel_is_initialized():
-        return
-    ensure_distributed_env_defaults()
-    maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
 
 
 def _concat_qkv_rows() -> torch.Tensor:
@@ -1075,8 +1163,8 @@ def test_comfyui_h3_spec_disables_grouped_qkv_reorder() -> None:
     assert MiniMaxH3DiTArchConfig().qkv_checkpoint_grouped is True
 
 
+@pytest.mark.usefixtures("single_process_model_parallel")
 def test_concat_qkv_attention_skips_grouped_weight_loader() -> None:
-    _ensure_single_process_parallel_runtime()
     concat_arch = MiniMaxH3DiTArchConfig(
         hidden_size=32,
         num_attention_heads=2,
@@ -1103,10 +1191,10 @@ def test_concat_qkv_attention_skips_grouped_weight_loader() -> None:
 @pytest.mark.parametrize("layout", [None, "native", "interleaved"])
 @pytest.mark.parametrize("grouped", [True, False])
 @pytest.mark.parametrize("diffusers", [True, False])
+@pytest.mark.usefixtures("single_process_model_parallel")
 def test_explicit_checkpoint_qkv_layout_overrides_inferred_layout(
     layout, grouped, diffusers
 ):
-    _ensure_single_process_parallel_runtime()
     arch = MiniMaxH3DiTArchConfig(
         hidden_size=32,
         num_attention_heads=2,
@@ -1134,10 +1222,10 @@ def test_explicit_checkpoint_qkv_layout_overrides_inferred_layout(
 
 
 @pytest.mark.parametrize("backend,out_features", [("comfy_kitchen", 12), ("jit", 16)])
+@pytest.mark.usefixtures("single_process_model_parallel")
 def test_integrated_h3_int8_loader_preserves_quantized_weights(
     tmp_path, monkeypatch, backend, out_features
 ):
-    _ensure_single_process_parallel_runtime()
     import json
     from types import SimpleNamespace
 
@@ -1237,7 +1325,7 @@ def test_integrated_h3_int8_loader_preserves_quantized_weights(
         arguments.pipeline_config.dit_config.arch_config.qkv_checkpoint_grouped is False
     )
     assert all(not parameter.requires_grad for parameter in loaded.parameters())
-    arguments.quantization = "kitchen_int8"
+    arguments.quantization = "convrot_int8"
     with pytest.raises(ValueError, match="per-layer metadata"):
         spec.load_comfyui_transformer(pipeline, arguments)
     arguments.quantization = None
@@ -1259,3 +1347,378 @@ def test_h3_pack_rejects_batched_latents() -> None:
             minimax_payload={"audio_scale": 1.0},
             transformer_options={"sample_sigmas": torch.tensor([1.0, 0.0])},
         )
+
+
+def test_comfyui_sparse_stream_layout_preserves_target_and_condition_roles():
+    keyframe = {"resolved_frame_index": 0, "latent": torch.zeros(1, 24, 1, 8, 12)}
+    layout = ComfyUIPackedLayout(3, 2, 8, 12, 4, keyframes=[keyframe])
+    stream = comfyui_layout_to_packed(serialize_comfyui_layout(layout))["stream_layout"]
+    assert stream["target_shape"] == (2, 4, 6)
+    assert stream["cond_image_shapes"] == ((1, 4, 6),)
+    assert stream["cond_image_roles"] == ("joint_cube",)
+    assert stream["cond_event_orders"] == (("imgvid", 0),)
+
+
+@pytest.mark.parametrize("model_type", ["fast_h3", "vdn_h3"])
+def test_distilled_h3_rejects_wrong_grid_and_reference_task(model_type):
+    expected = distilled_h3_sigmas(model_type)
+    sigmas = torch.tensor(expected)
+    packed = SimpleNamespace(extra_req={"h3_sample_sigmas": sigmas})
+    validate_distilled_h3_step(packed, model_type, expected)
+    packed.extra_req["h3_sample_sigmas"] = torch.linspace(1, 0, len(expected))
+    with pytest.raises(ValueError, match="trained"):
+        validate_distilled_h3_step(packed, model_type, expected)
+    packed.extra_req.update(
+        h3_sample_sigmas=sigmas, h3_payload={"refs": [{"kind": "image"}]}
+    )
+    with pytest.raises(ValueError, match="reference"):
+        validate_distilled_h3_step(packed, model_type, expected)
+
+
+def test_fasth3_comfy_grid_matches_native_8_step_v2_contract():
+    """The plugin pinned fast_h3 to the 4-NFE preview grid (shift 12) after the
+    runtime moved to FastH3 8-Step V2, so V2 could not run in ComfyUI."""
+    from sglang.multimodal_gen.configs.sample.minimax_h3 import FastH3SamplingParams
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
+        minimax_h3_time_shift_sigmas,
+    )
+
+    # FastVideo/FastVideo-FastH3-8-Step-V2 model_index.json._minimax_h3
+    rungs = (999, 874, 749, 624, 500, 375, 250, 125)
+    native = minimax_h3_time_shift_sigmas(
+        num_steps=8, shift_scale=10.0, dmd_steps=rungs
+    )
+    assert distilled_h3_sigmas("fast_h3") == native
+    assert len(native) == FastH3SamplingParams().num_inference_steps + 1
+
+
+def test_fasth3_executor_uses_trained_shifts_and_rejects_conflicts(tmp_path):
+    """Without a MiniMaxH3SigmaShift node the audio sigma was derived with the
+    base 12/3 shifts instead of FastH3's trained 10/3."""
+    import json
+
+    release = {
+        "schema_version": 1,
+        "partition": "fl2va",
+        "tasks": ["t2va"],
+        "task_aliases": {},
+        "sigma_shift_scales": {"video": 10.0, "audio": 3.0},
+        "dmd_denoising_steps": [999, 874, 749, 624, 500, 375, 250, 125],
+    }
+    (tmp_path / "model_index.json").write_text(json.dumps({"_minimax_h3": release}))
+    sent = []
+
+    class Recording(FastH3Executor):
+        def _execute_packed(self, packed, x, timestep):
+            sent.append(packed)
+            return x
+
+    config = SimpleNamespace(unet_config={"dtype": torch.bfloat16})
+    ex = Recording(None, str(tmp_path), None, config)
+    x = [torch.ones(1, 24, 2, 4, 4), torch.ones(1, 32, 2, 3)]
+    step = lambda **opts: ex(
+        x,
+        torch.tensor([500.0]),
+        torch.ones(1, 8, 16),
+        transformer_options={"sample_sigmas": torch.tensor(ex.expected_sigmas), **opts},
+        minimax_payload={"audio_scale": 1.0},
+    )
+    step()
+    opts = sent[0].extra_req["h3_transformer_options"]
+    assert opts["minimax_h3_sigma_shift_video"] == 10.0
+    assert opts["minimax_h3_sigma_shift_audio"] == 3.0
+    with pytest.raises(ValueError, match="distilled with sigma shift video/audio 10/3"):
+        step(minimax_h3_sigma_shift_video=12.0)
+
+
+@pytest.mark.parametrize(
+    "masks, video_out, audio_out",
+    [
+        # ComfyUI forward: (1 - scale) * input + scale * (-raw velocity). At
+        # sigma_v=sigma_a=1 this is -3 - 4=-7; a second derivative gave -28.
+        ({}, -1, -7),
+        # Masks apply to the raw velocities, before the carried-audio transform.
+        (
+            {
+                "denoise_mask": torch.full((1, 1, 2, 4, 4), 0.25),
+                "audio_denoise_mask": torch.zeros(1, 1, 2, 3),
+            },
+            -0.25,
+            -3,
+        ),
+    ],
+)
+def test_h3_velocities_match_comfyui_forward(masks, video_out, audio_out):
+    adapter = MiniMaxH3Adapter()
+    video = torch.ones(1, 24, 2, 4, 4)
+    audio = torch.ones(1, 32, 2, 3)
+    packed = adapter.pack(
+        [video, audio],
+        torch.tensor([1000.0]),
+        torch.ones(1, 4, 8),
+        minimax_payload={"audio_scale": 4.0},
+        **masks,
+    )
+    out = adapter.unpack(
+        [torch.ones_like(video), torch.ones_like(audio)], packed, [video, audio]
+    )
+    assert torch.equal(out[0], torch.full_like(video, video_out))
+    assert torch.equal(out[1], torch.full_like(audio, audio_out))
+
+
+def test_comfyui_h3_rejects_bcg_with_offload_before_cuda_capture():
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.comfyui_step import (
+        MiniMaxH3ComfyUIStepStage,
+    )
+
+    args = SimpleNamespace(
+        enable_breakable_cuda_graph=True, is_dit_layerwise_offload_selected=True
+    )
+    with pytest.raises(ValueError, match="copy-stream events"):
+        MiniMaxH3ComfyUIStepStage.verify_input(None, SimpleNamespace(), args)
+
+
+def test_comfyui_h3_run_dit_captures_and_replays_same_bcg_signature(monkeypatch):
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+        live_packed_prompt,
+    )
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+        _signature_kwargs,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.comfyui_step import (
+        MiniMaxH3ComfyUIRunState,
+        MiniMaxH3ComfyUIStepStage,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
+        MiniMaxH3DenoisingStage,
+    )
+
+    class _DummyMiniMaxH3DiTModel(torch.nn.Module):
+        pass
+
+    class _RecordingRunner:
+        def __init__(self):
+            self.entries = {}
+            self.captures = 0
+            self.replays = 0
+            self.misses = 0
+            self.captured_kwargs = []
+            self.replay_text_lens = []
+
+        def capture(self, **kwargs):
+            branch = live_packed_prompt.get()
+            assert branch is not None
+            key = _signature_kwargs(kwargs)
+            if key in self.entries:
+                return True
+            self.entries[key] = kwargs
+            self.captures += 1
+            self.captured_kwargs.append(kwargs)
+            return True
+
+        def __call__(self, **kwargs):
+            branch = live_packed_prompt.get()
+            assert branch is not None
+            key = _signature_kwargs(kwargs)
+            if key not in self.entries:
+                self.misses += 1
+                raise AssertionError("BCG replay missed the graph just captured")
+            self.replays += 1
+            self.replay_text_lens.append(branch.text_len)
+            return torch.zeros(1), torch.zeros(1)
+
+    model = _DummyMiniMaxH3DiTModel()
+    runner = _RecordingRunner()
+    denoise_stage = MiniMaxH3DenoisingStage.__new__(MiniMaxH3DenoisingStage)
+    denoise_stage._maybe_get_bcg_runner = lambda _m: runner
+    monkeypatch.setattr(
+        MiniMaxH3DenoisingStage, "_bcg_text_buckets", staticmethod(lambda: (64, 128))
+    )
+
+    step_stage = MiniMaxH3ComfyUIStepStage.__new__(MiniMaxH3ComfyUIStepStage)
+    step_stage.transformer = model
+    step_stage._cache_stage = denoise_stage
+
+    video, audio, context, timestep, sample_sigmas = _t2va_tensors()
+    batch = SimpleNamespace(enable_spectrum=False, is_warmup=False)
+
+    def _make_state_and_fk(text_len: int):
+        ctx = torch.randn(1, text_len, context.shape[-1])
+        inputs = comfyui_payload_to_branch_inputs(
+            video,
+            audio,
+            ctx,
+            minimax_payload={},
+            sample_sigmas=sample_sigmas,
+            timestep=timestep,
+        )
+        fk, branch = build_step_forward_kwargs(inputs, device=torch.device("cpu"))
+        state = MiniMaxH3ComfyUIRunState(
+            branch=branch,
+            used=inputs["used"],
+            orig_video_shape=inputs["orig_video_shape"],
+            padded_video_shape=inputs["padded_video_shape"],
+            sample_sigmas=sample_sigmas,
+        )
+        return state, inputs, fk
+
+    state, inputs, fk0 = _make_state_and_fk(8)
+    assert "local_embedding_layout" in fk0
+    step_stage._run_dit(batch, fk0, state)
+    assert live_packed_prompt.get() is None
+    assert runner.captures == 1
+    assert runner.replays == 1
+    assert runner.misses == 0
+    captured = runner.captured_kwargs[0]
+    assert captured["packed_seq_params"].get("bcg_live_bounds") is True
+    assert "local_embedding_layout" not in captured
+    assert "adaln_timestep_bits" not in captured
+
+    # Second step on the same run reuses the branch metadata and hits the graph.
+    state.steps_done = 1
+    fk1, _ = build_step_forward_kwargs(
+        inputs, branch=state.branch, device=torch.device("cpu")
+    )
+    step_stage._run_dit(batch, fk1, state)
+    assert runner.captures == 1
+    assert runner.replays == 2
+    assert len(state.packed_branches) == 1
+
+    # Different prompt length in the same bucket still hits the same graph.
+    state2, _inputs2, fk2 = _make_state_and_fk(12)
+    step_stage._run_dit(batch, fk2, state2)
+    assert runner.captures == 1
+    assert runner.replays == 3
+    assert runner.replay_text_lens == [8, 8, 12]
+    assert live_packed_prompt.get() is None
+
+
+def test_h3_forward_dit_bypasses_bcg_for_spectrum_requests(monkeypatch):
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+        live_packed_prompt,
+    )
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+        _signature_kwargs,
+    )
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        get_forward_context,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.comfyui_step import (
+        MiniMaxH3ComfyUIRunState,
+        MiniMaxH3ComfyUIStepStage,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
+        MiniMaxH3DenoisingStage,
+    )
+
+    class _RecordingMiniMaxH3DiTModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.eager_calls = []
+
+        def forward(self, **kwargs):
+            fb = get_forward_context().forward_batch
+            self.eager_calls.append(
+                (
+                    kwargs["prompt_embeds"].shape[0],
+                    bool(
+                        getattr(fb, "enable_spectrum", False)
+                        or getattr(
+                            getattr(fb, "sampling_params", None),
+                            "enable_spectrum",
+                            False,
+                        )
+                    ),
+                    "adaln_timestep_bits" in kwargs,
+                )
+            )
+            return torch.ones(1), torch.ones(1)
+
+    class _RecordingRunner:
+        def __init__(self):
+            self.entries = {}
+            self.captures = 0
+            self.replays = 0
+
+        def capture(self, **kwargs):
+            key = _signature_kwargs(kwargs)
+            if key not in self.entries:
+                self.entries[key] = kwargs
+                self.captures += 1
+            return True
+
+        def __call__(self, **kwargs):
+            key = _signature_kwargs(kwargs)
+            assert key in self.entries
+            self.replays += 1
+            return torch.zeros(1), torch.zeros(1)
+
+    model = _RecordingMiniMaxH3DiTModel()
+    runner = _RecordingRunner()
+    denoise_stage = MiniMaxH3DenoisingStage.__new__(MiniMaxH3DenoisingStage)
+    denoise_stage._maybe_get_bcg_runner = lambda _m: runner
+    monkeypatch.setattr(
+        MiniMaxH3DenoisingStage, "_bcg_text_buckets", staticmethod(lambda: (64, 128))
+    )
+
+    step_stage = MiniMaxH3ComfyUIStepStage.__new__(MiniMaxH3ComfyUIStepStage)
+    step_stage.transformer = model
+    step_stage._cache_stage = denoise_stage
+
+    video, audio, context, timestep, sample_sigmas = _t2va_tensors()
+
+    def _make_state_and_fk(text_len: int):
+        ctx = torch.randn(1, text_len, context.shape[-1])
+        inputs = comfyui_payload_to_branch_inputs(
+            video,
+            audio,
+            ctx,
+            minimax_payload={},
+            sample_sigmas=sample_sigmas,
+            timestep=timestep,
+        )
+        fk, branch = build_step_forward_kwargs(inputs, device=torch.device("cpu"))
+        state = MiniMaxH3ComfyUIRunState(
+            branch=branch,
+            used=inputs["used"],
+            orig_video_shape=inputs["orig_video_shape"],
+            padded_video_shape=inputs["padded_video_shape"],
+            sample_sigmas=sample_sigmas,
+        )
+        return state, fk
+
+    # Warm / capture the 64-token bucket with Spectrum disabled.
+    warm_batch = SimpleNamespace(enable_spectrum=False, is_warmup=True)
+    _, fk_warm = _make_state_and_fk(8)
+    denoise_stage._forward_dit(model, fk_warm, 0, batch=warm_batch, packed_branches={})
+    assert runner.captures == 2  # buckets (64, 128)
+    assert runner.replays == 1
+    assert model.eager_calls == []
+
+    # A Spectrum request with a different prompt length in the same bucket must
+    # bypass BCG rather than replay the Spectrum-off graph.
+    spec_batch = SimpleNamespace(enable_spectrum=True, is_warmup=False)
+    _, fk_spec = _make_state_and_fk(12)
+    assert "adaln_timestep_bits" in fk_spec
+    denoise_stage._forward_dit(model, fk_spec, 0, batch=spec_batch, packed_branches={})
+    assert runner.captures == 2
+    assert runner.replays == 1
+    assert model.eager_calls == [(12, True, True)]
+    assert live_packed_prompt.get() is None
+
+    # SamplingParams-only Spectrum flag also bypasses BCG.
+    sp_batch = SimpleNamespace(
+        sampling_params=SimpleNamespace(enable_spectrum=True), is_warmup=False
+    )
+    _, fk_sp = _make_state_and_fk(10)
+    denoise_stage._forward_dit(model, fk_sp, 1, batch=sp_batch, packed_branches={})
+    assert runner.replays == 1
+    assert model.eager_calls[-1] == (10, True, True)
+
+    # ComfyUI integrated mode (capture_bcg=True) also bypasses BCG for Spectrum.
+    state_spec, fk_comfy = _make_state_and_fk(14)
+    step_stage._run_dit(spec_batch, fk_comfy, state_spec)
+    assert runner.captures == 2
+    assert runner.replays == 1
+    assert model.eager_calls[-1] == (14, True, True)
+    assert live_packed_prompt.get() is None

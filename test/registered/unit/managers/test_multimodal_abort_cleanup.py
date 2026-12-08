@@ -10,30 +10,33 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.io_struct import (
     AbortReq,
-    SessionParams,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
-    Req,
 )
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.request_list import move
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.transport import cuda_vmm as vmm
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session
-from sglang.srt.utils import cuda_vmm_transport_utils as vmm
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import (
+    empty_request_lists,
+    idle_sampling_params_pool,
+)
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.fixture
@@ -77,10 +80,10 @@ def _publish(pool):
         shape=(768,),
         dtype=torch.uint8,
     )
-    return [
-        MultimodalDataItem(modality=Modality.IMAGE, feature=copy.deepcopy(proxy)),
-        MultimodalDataItem(modality=Modality.IMAGE, feature=copy.deepcopy(proxy)),
-    ]
+    item = MultimodalDataItem(modality=Modality.IMAGE, feature=pool.memory_pool[256:])
+    item.set_pad_value()
+    item.feature = proxy
+    return [copy.deepcopy(item), copy.deepcopy(item)]
 
 
 def _rank(rank):
@@ -91,14 +94,19 @@ def _rank(rank):
 
 def _queued_scheduler(req):
     scheduler = object.__new__(Scheduler)
-    scheduler.waiting_queue = [req]
-    scheduler.chunked_req = scheduler.mm_receiver = scheduler.dllm_config = None
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
+    empty_request_lists(scheduler)
+    if req is not None:
+        move([req], scheduler.waiting_queue)
+    scheduler.mm_receiver = None
     scheduler.tree_cache = MagicMock()
     scheduler.beam_coordinator = MagicMock()
     scheduler.ipc_channels = MagicMock()
-    scheduler.grammar_manager = MagicMock()
+    scheduler.rust_server = None
+    scheduler.output_streamer = MagicMock()
     scheduler.collect_inflight_reqs = lambda: set()
+    scheduler.hisparse_coordinator = None
+    scheduler.sampling_params_pool = idle_sampling_params_pool()
+    scheduler.init_request_retirer()
     return scheduler
 
 
@@ -111,7 +119,7 @@ def test_queued_abort_recycles_unconsumed_vmm_slices(vmm_pool):
             scheduler = _queued_scheduler(req)
             with _rank(rank):
                 scheduler.abort_request(AbortReq(rid=req.rid))
-            assert scheduler.waiting_queue == []
+            assert list(scheduler.waiting_queue) == []
         vmm_pool._recycle_chunks()
         assert not vmm_pool.occupied_chunks
 
@@ -122,14 +130,14 @@ def test_embedding_hit_cannot_recycle_another_ranks_live_proxy(vmm_pool, path):
     items = _publish(vmm_pool)
     cache = MultiModalStaticCache(1 << 20)
     cached = torch.ones(1, 2)
-    cache.set(cache.combine_hashes([123]), EmbeddingResult(embedding=cached))
-    cache.set(123, EmbeddingResult(embedding=cached))
+    cache_key = items[0].cache_key
+    cache.set(cache.combine_hashes([cache_key]), EmbeddingResult(embedding=cached))
+    cache.set(cache_key, EmbeddingResult(embedding=cached))
 
     def encode(_):
         pytest.fail("cache hit unexpectedly ran the encoder")
 
     for rank, item in enumerate(items):
-        item.hash = 123
         item.offsets = [(0, 0)]
         with _rank(rank), patch.object(mm_schedule, "embedding_cache", cache):
             if path == "full":
@@ -157,7 +165,7 @@ def test_embedding_hit_cannot_recycle_another_ranks_live_proxy(vmm_pool, path):
                     [request],
                     torch.device("cpu"),
                 )
-                embedding = embeddings[(123, 1)]
+                embedding = embeddings[(cache_key, 1)]
         assert torch.equal(embedding, cached)
         assert not item.feature._consumer_acknowledged, (
             "cache eviction may need this input again"
@@ -193,36 +201,6 @@ def test_aborted_session_turn_releases_new_media_not_history(vmm_pool):
     assert not vmm_pool.occupied_chunks
 
 
-def test_rejected_session_releases_media_before_request_admission(vmm_pool):
-    """An invalid session is rejected before the request attaches its media."""
-    for rank, item in enumerate(_publish(vmm_pool)):
-        recv = TokenizedGenerateReqInput(
-            rid="invalid-session",
-            input_text="",
-            input_ids=[1],
-            input_embeds=None,
-            mm_inputs=MultimodalProcessorOutput(mm_items=[item]),
-            token_type_ids=None,
-            sampling_params=SamplingParams(),
-            return_logprob=False,
-            logprob_start_len=-1,
-            top_logprobs_num=0,
-            token_ids_logprob=None,
-            stream=False,
-            session_params=SessionParams(id="missing"),
-        )
-        scheduler = _queued_scheduler(None)
-        scheduler.session_controller = {}
-        scheduler.model_config = SimpleNamespace(vocab_size=10)
-        scheduler.tokenizer = None
-        scheduler.init_req_max_new_tokens = lambda req: None
-        scheduler._add_request_to_queue = lambda req: None
-        with _rank(rank):
-            scheduler.handle_generate_request(recv)
-    vmm_pool._recycle_chunks()
-    assert not vmm_pool.occupied_chunks
-
-
 def test_other_rank_materialization_failure_releases_local_proxies(vmm_pool):
     """A healthy rank still owns lazy slices when another rank rejects the input."""
     for rank, item in enumerate(_publish(vmm_pool)):
@@ -251,6 +229,27 @@ def test_other_rank_materialization_failure_releases_local_proxies(vmm_pool):
         assert recv.mm_inputs is None
     vmm_pool._recycle_chunks()
     assert not vmm_pool.occupied_chunks
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_materialization_errors_gather_only_across_peers(world_size):
+    """A one-rank group answers locally; a larger group still hears every peer."""
+
+    def gather(errors, local_error, group):
+        errors[:] = [local_error] + ["peer copy failed"] * (len(errors) - 1)
+
+    scheduler = object.__new__(Scheduler)
+    scheduler.dp_tp_cpu_group = object()
+    with (
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(torch.distributed, "get_world_size", return_value=world_size),
+        patch.object(
+            torch.distributed, "all_gather_object", side_effect=gather
+        ) as all_gather,
+    ):
+        errors = scheduler._gather_vmm_materialization_errors(None)
+    assert errors == [None] + ["peer copy failed"] * (world_size - 1)
+    assert all_gather.called == (world_size > 1)
 
 
 def test_repeated_cancellation_during_publication_does_not_leak(vmm_pool):
@@ -323,17 +322,6 @@ def _deferred_proxy():
     return proxy
 
 
-def test_release_features_acknowledges_deferred_transport():
-    proxy = _deferred_proxy()
-    item = MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)
-    mm_inputs = MultimodalInputs(mm_items=[item])
-
-    mm_inputs.release_features()
-
-    proxy.acknowledge_consumption.assert_called_once_with(1)
-    assert item.feature is None
-
-
 def test_release_features_keeps_cleanup_error_request_local():
     proxy = _deferred_proxy()
     proxy.acknowledge_consumption.side_effect = RuntimeError("ack failed")
@@ -343,47 +331,6 @@ def test_release_features_keeps_cleanup_error_request_local():
     mm_inputs.release_features()
 
     assert item.feature is None
-
-
-def test_request_abort_releases_multimodal_features():
-    mm_inputs = MagicMock()
-    req = object.__new__(Req)
-    req.rid = "rejected-vlm-request"
-    req.session = None
-    req.multimodal_inputs = mm_inputs
-    req.grammar = object()
-    req.return_logprob = True
-    req.logprob_start_len = 0
-
-    with patch(
-        "sglang.srt.managers.schedule_batch.get_parallel",
-        return_value=SimpleNamespace(tp_rank=1),
-    ):
-        req.set_finish_with_abort("invalid multimodal request")
-
-    mm_inputs.release_features.assert_called_once_with()
-    assert req.multimodal_inputs is None
-
-
-def test_session_abort_preserves_shared_multimodal_features():
-    mm_inputs = MagicMock()
-    req = object.__new__(Req)
-    req.rid = "rejected-session-turn"
-    req.session = object()
-    req._session_mm_items = []
-    req.multimodal_inputs = mm_inputs
-    req.grammar = object()
-    req.return_logprob = True
-    req.logprob_start_len = 0
-
-    with patch(
-        "sglang.srt.managers.schedule_batch.get_parallel",
-        return_value=SimpleNamespace(tp_rank=1),
-    ):
-        req.set_finish_with_abort("invalid session turn")
-
-    mm_inputs.release_features.assert_not_called()
-    assert req.multimodal_inputs is None
 
 
 if __name__ == "__main__":

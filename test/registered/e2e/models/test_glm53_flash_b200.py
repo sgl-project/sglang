@@ -1,8 +1,8 @@
-"""B200 per-commit coverage for the GLM-5.3-Flash serving recipes.
+"""B200 per-commit coverage for the GLM-5.3-Flash Low Latency recipe.
 
-Runs the Low Latency, DFlash2, and High Throughput TP4 recipes on four B200
-GPUs. All recipes must retain GSM8K accuracy; the Low Latency recipe also
-checks EAGLE speculative acceptance and single-request decode performance.
+Runs the Low Latency TP4 recipe on four B200 GPUs: GSM8K accuracy, EAGLE
+speculative acceptance, and single-request decode performance. The High
+Throughput recipe runs nightly in test_glm53_flash_b200_high_throughput.py.
 """
 
 import unittest
@@ -19,10 +19,9 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_cuda_ci(est_time=2400, stage="base-c", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=600, stage="extra-b", runner_config="4-gpu-b200")
 
 MODEL_PATH = "zai-org/GLM-5.3-Flash"
-DFLASH2_DRAFT_MODEL_PATH = "incoai/GLM-5.3-Flash-DFlash2"
 SERVER_LAUNCH_TIMEOUT = 3600
 GPU_IDLE_TIMEOUT = 120
 
@@ -50,7 +49,7 @@ def _stop_server(process):
         _wait_for_gpu_idle_in_ci(timeout=GPU_IDLE_TIMEOUT)
 
 
-class _GLM53FlashB200Base(CustomTestCase):
+class GLM53FlashB200Base(CustomTestCase):
     server_args: list[str]
 
     @classmethod
@@ -73,14 +72,16 @@ class _GLM53FlashB200Base(CustomTestCase):
 class TestGLM53FlashB200LowLatency(
     SpecDecodingMixin,
     GSM8KMixin,
-    _GLM53FlashB200Base,
+    GLM53FlashB200Base,
 ):
-    gsm8k_score_threshold = 0.93
-    # Match the established DSA+MTP accuracy workload. The generic 200-question,
-    # 5-shot defaults leave a single question worth 0.5 percentage points and
-    # make this tight quality floor unnecessarily sensitive to kernel numerics.
-    gsm8k_num_examples = 500
-    gsm8k_num_shots = 20
+    gsm8k_score_threshold = 0.96
+    gsm8k_num_examples = 1319
+    gsm8k_num_threads = 256
+    gsm8k_backend = "sgl_eval"
+    gsm8k_thinking = True
+    gsm8k_max_tokens = 8192
+    gsm8k_temperature = 1.0
+    gsm8k_top_p = 0.95
     accept_length_thres = 4.0
     bs_1_speed_thres = 250
     server_args = [
@@ -93,39 +94,6 @@ class TestGLM53FlashB200LowLatency(
         "1",
         "--speculative-num-draft-tokens",
         "6",
-    ]
-
-
-class TestGLM53FlashB200HighThroughput(
-    GSM8KMixin,
-    _GLM53FlashB200Base,
-):
-    gsm8k_score_threshold = 0.93
-    gsm8k_num_examples = 500
-    gsm8k_num_shots = 20
-    server_args = [
-        *COMMON_SERVER_ARGS,
-        "--attn-dp-size",
-        "4",
-        "--mm-enable-dp-encoder",
-    ]
-
-
-class TestGLM53FlashB200DFlash2(
-    GSM8KMixin,
-    _GLM53FlashB200Base,
-):
-    gsm8k_score_threshold = 0.93
-    gsm8k_num_examples = 500
-    gsm8k_num_shots = 20
-    server_args = [
-        *COMMON_SERVER_ARGS,
-        "--speculative-algorithm",
-        "DFLASH",
-        "--speculative-draft-model-path",
-        DFLASH2_DRAFT_MODEL_PATH,
-        "--speculative-draft-attention-backend",
-        "fa4",
     ]
 
 

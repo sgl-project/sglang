@@ -47,9 +47,26 @@ from sglang.srt.utils import (
     kill_process_tree,
     retry,
 )
+from sglang.srt.utils.hf_transformers_patches import apply_all_hf_patches
+from sglang.srt.utils.log_utils import filter_noisy_warnings
 from sglang.srt.utils.network import is_port_available
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.utils import normalize_base_url
+
+# Tests load HF configs, tokenizers, and models straight from transformers.
+apply_all_hf_patches()
+# unittest.main turns DeprecationWarning back on in every test process.
+filter_noisy_warnings()
+
+ADMIN_API_KEY_FOR_TEST = "sk-admin-for-test"
+ADMIN_HEADERS_FOR_TEST = {"Authorization": f"Bearer {ADMIN_API_KEY_FOR_TEST}"}
+ADMIN_LAUNCH_ARGS_FOR_TEST = ("--admin-api-key", ADMIN_API_KEY_FOR_TEST)
+
+
+def admin_post(url: str, **kwargs) -> requests.Response:
+    """`requests.post` with the admin key, for a server launched with `ADMIN_LAUNCH_ARGS_FOR_TEST`."""
+    return requests.post(url, headers=ADMIN_HEADERS_FOR_TEST, **kwargs)
+
 
 # General test models
 DEFAULT_MODEL_NAME_FOR_TEST = "meta-llama/Llama-3.1-8B-Instruct"
@@ -904,6 +921,52 @@ def terminate_and_kill_process_tree(
     wait_for_gpu_release(pids)
 
 
+def _assert_pd_server_gpus_visible(other_args, env: Optional[dict]) -> None:
+    """Fail before launch when the server's GPUs are not all visible here.
+
+    A runner that has lost a GPU otherwise fails a rank deep in startup with
+    `invalid device ordinal`, which reads like a code bug. Counts only TP x PP
+    on one node, a lower bound on what the server uses, so this never rejects
+    a launch that could have started. Runs only on the H20 CI runners, which
+    are the ones seen losing a GPU.
+    """
+    if not os.environ.get("RUNNER_LABELS", "").endswith("-gpu-h20"):
+        return
+    # A server env that remaps devices sees a different set than this process.
+    if env is not None and any(
+        env.get(var, os.environ.get(var)) != os.environ.get(var)
+        for var in (
+            "CUDA_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+        )
+    ):
+        return
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    parser.add_argument("--tp-size", "--tensor-parallel-size", type=int, default=1)
+    parser.add_argument("--pp-size", "--pipeline-parallel-size", type=int, default=1)
+    parser.add_argument("--base-gpu-id", type=int, default=0)
+    parser.add_argument("--gpu-id-step", type=int, default=1)
+    parser.add_argument("--nnodes", type=int, default=1)
+    try:
+        args, _ = parser.parse_known_args([str(x) for x in other_args])
+    except (argparse.ArgumentError, SystemExit, ValueError):
+        return
+    if args.nnodes != 1:
+        return
+    world_size = args.tp_size * args.pp_size
+    needed = args.base_gpu_id + (world_size - 1) * args.gpu_id_step + 1
+    visible = torch.cuda.device_count()
+    if 0 < visible < needed:
+        raise RuntimeError(
+            f"PD server needs GPUs up to index {needed - 1} "
+            f"(base_gpu_id={args.base_gpu_id}, tp_size={args.tp_size}, "
+            f"pp_size={args.pp_size}, gpu_id_step={args.gpu_id_step}) but only "
+            f"{visible} GPUs are visible. The machine is short of GPUs; "
+            f"check the runner's hardware rather than the code under test."
+        )
+
+
 def popen_launch_pd_server(
     model: str,
     base_url: str,
@@ -912,16 +975,16 @@ def popen_launch_pd_server(
     other_args: list[str] = (),
     env: Optional[dict] = None,
     return_stdout_stderr: Optional[tuple] = None,
+    launch_module: str = "sglang.launch_server",
 ):
     _, host, port = base_url.split(":")
     host = host[2:]
-
-    command = "sglang.launch_server"
+    _assert_pd_server_gpus_visible(other_args, env)
 
     command = [
         "python3",
         "-m",
-        command,
+        launch_module,
         "--model-path",
         model,
         *[str(x) for x in other_args],
@@ -984,6 +1047,7 @@ def get_benchmark_args(
     gsp_num_turns=1,
     header=None,
     max_concurrency=None,
+    admin_api_key=None,
 ):
     return SimpleNamespace(
         backend=backend,
@@ -1027,6 +1091,7 @@ def get_benchmark_args(
         header=header,
         max_concurrency=max_concurrency,
         ready_check_timeout_sec=0,
+        admin_api_key=admin_api_key,
     )
 
 
@@ -1048,6 +1113,7 @@ def run_bench_serving(
     device="auto",
     background_task: Optional[Callable[[str, asyncio.Event], Awaitable[None]]] = None,
     lora_name: Optional[str] = None,
+    admin_api_key: Optional[str] = None,
 ):
     if device == "auto":
         device = auto_config_device()
@@ -1089,6 +1155,7 @@ def run_bench_serving(
         seed=seed,
         device=device,
         lora_name=lora_name,
+        admin_api_key=admin_api_key,
     )
 
     async def _run():
@@ -1234,7 +1301,7 @@ def run_score_benchmark_multi(
 
     async def _run_benchmark(batch_size, warmup):
         # Load tokenizer for generating test data
-        from sglang.srt.utils.hf_transformers_utils import get_tokenizer
+        from sglang.srt.hf_transformers import get_tokenizer
 
         tokenizer = get_tokenizer(model)
 
@@ -1461,8 +1528,13 @@ def run_bench_serving_multi(
     return res_l
 
 
-def run_bench_one_batch(model, other_args):
-    """Launch an offline process with automatic device detection."""
+def run_bench_one_batch(model, other_args, env=None):
+    """Launch a offline process with automatic device detection.
+
+    Args:
+        device: Device type ("auto", "cuda", "rocm" or "cpu").
+                If "auto", will detect available platforms automatically.
+    """
     # Auto-detect device if needed
 
     device = auto_config_device()
@@ -1483,7 +1555,9 @@ def run_bench_one_batch(model, other_args):
     ]
     if model is not None:
         command += ["--model-path", model]
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+    )
 
     prefill_latency = None
     decode_throughput = None
@@ -1566,7 +1640,7 @@ def run_bench_one_batch_server(
     other_server_args,
     simulate_spec_acc_lens=None,
 ):
-    from sglang.bench_one_batch_server import run_benchmark
+    from sglang.benchmark.one_batch_server import run_benchmark
 
     if simulate_spec_acc_lens is not None:
         env = {**os.environ, "SIMULATE_ACC_LEN": str(simulate_spec_acc_lens)}
@@ -2017,6 +2091,30 @@ def run_distributed_test(func, world_size=2, backend="nccl", **kwargs):
         raise AssertionError("\n".join(errors))
 
 
+def run_in_child(target, *args):
+    """Run ``target(*args)`` as the body of a child process, forked or spawned.
+
+    A forked child inherits the parent's imports, so it starts at once where a
+    spawned one imports torch and sglang again.
+    """
+    # After a fork the parent's OpenMP pool is gone and a parallel op in the
+    # child would wait on its threads forever; under spawn this only costs
+    # intra-op threads the tests do not need.
+    torch.set_num_threads(1)
+    target(*args)
+
+
+def _forked_rank(rank, fn, args):
+    run_in_child(fn, rank, *args)
+
+
+def fork_ranks(fn, *, args=(), nprocs):
+    """``torch.multiprocessing.spawn(fn, args, nprocs)`` with forked children."""
+    torch.multiprocessing.start_processes(
+        _forked_rank, args=(fn, args), nprocs=nprocs, start_method="fork"
+    )
+
+
 def _distributed_worker(rank, world_size, backend, port, func, result_queue, kwargs):
     import traceback
 
@@ -2075,6 +2173,41 @@ def maybe_stub_sgl_kernel():
             return None
 
     sys.meta_path.insert(0, _SglKernelFinder())
+
+
+def download_audio_bytes(url, local_path=None):
+    """Download audio file and return raw bytes.
+
+    If *local_path* is given the file is cached on disk so repeated calls
+    within the same CI job avoid re-downloading.
+    """
+    if local_path and os.path.exists(local_path):
+        with open(local_path, "rb") as f:
+            return f.read()
+    resp = requests.get(url, timeout=60)
+    resp.raise_for_status()
+    if local_path:
+        with open(local_path, "wb") as f:
+            f.write(resp.content)
+    return resp.content
+
+
+def parse_sse_stream(response):
+    """Parse an SSE stream into a list of JSON event dicts and assembled text."""
+    events = []
+    text_parts = []
+    for line in response.iter_lines(decode_unicode=True):
+        if not line or not line.startswith("data: "):
+            continue
+        payload = line[len("data: ") :]
+        if payload == "[DONE]":
+            break
+        event = json.loads(payload)
+        events.append(event)
+        content = event.get("choices", [{}])[0].get("delta", {}).get("content")
+        if content:
+            text_parts.append(content)
+    return events, "".join(text_parts)
 
 
 @contextlib.contextmanager
@@ -2152,12 +2285,24 @@ def _visible_gpu_indices(pynvml) -> List[int]:
 
 def _collect_busy_gpu_reports(pynvml, gpu_indices: List[int]) -> List[str]:
     self_pid = os.getpid()
+    reserved_by_uuid = {}
+    if torch.cuda.is_initialized():
+        reserved_by_uuid = {
+            str(torch.cuda.get_device_properties(device).uuid).removeprefix(
+                "GPU-"
+            ): torch.cuda.memory_reserved(device)
+            for device in range(torch.cuda.device_count())
+        }
     reports = []
     for index in gpu_indices:
         handle = pynvml.nvmlDeviceGetHandleByIndex(index)
         used_bytes = pynvml.nvmlDeviceGetMemoryInfo(handle).used
         if used_bytes < _GPU_IDLE_USED_MEMORY_THRESHOLD:
             continue
+        # NVML reports host PIDs, which may differ from our container PID
+        self_used = reserved_by_uuid.get(
+            pynvml.nvmlDeviceGetUUID(handle).removeprefix("GPU-"), 0
+        )
         try:
             procs = pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
         except pynvml.NVMLError:
@@ -2165,11 +2310,10 @@ def _collect_busy_gpu_reports(pynvml, gpu_indices: List[int]) -> List[str]:
         if procs is not None:
             # Discount our own usage: the caching allocator retains memory
             # across test classes, and waiting on ourselves never succeeds.
-            self_used = sum(
-                proc.usedGpuMemory or 0 for proc in procs if proc.pid == self_pid
+            self_used = max(
+                self_used,
+                sum(proc.usedGpuMemory or 0 for proc in procs if proc.pid == self_pid),
             )
-            if used_bytes - self_used < _GPU_IDLE_USED_MEMORY_THRESHOLD:
-                continue
             proc_info = ", ".join(
                 f"pid={proc.pid} {_format_gib(proc.usedGpuMemory)}"
                 for proc in procs
@@ -2180,6 +2324,8 @@ def _collect_busy_gpu_reports(pynvml, gpu_indices: List[int]) -> List[str]:
             )
         else:
             proc_info = ""
+        if used_bytes - self_used < _GPU_IDLE_USED_MEMORY_THRESHOLD:
+            continue
         reports.append(
             f"GPU {index} uses {_format_gib(used_bytes)}"
             f" ({proc_info or 'no compute processes found'})"
@@ -2385,6 +2531,9 @@ def enter_scope(test_case, scope):
 
 
 class CustomTestCase(unittest.TestCase):
+    # Fault-injection tests must inspect the failure after their server exits.
+    expect_server_exit = False
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
 
@@ -2417,13 +2566,29 @@ class CustomTestCase(unittest.TestCase):
         cls.setUpClass = classmethod(safe_setUpClass)
 
     def _callTestMethod(self, method):
+        if self.expect_server_exit:
+            # Retrying would reuse the server that the test intentionally stopped.
+            return super()._callTestMethod(method)
         max_retry = envs.SGLANG_TEST_MAX_RETRY.get()
         if max_retry is None:
             max_retry = 1 if is_in_ci() else 0
-        retry(
-            lambda: super(CustomTestCase, self)._callTestMethod(method),
-            max_retry=max_retry,
+        # A server that dies mid-method fails every later request; abort the
+        # run rather than let clients back off and the method retry against it.
+        # Teardown kills the server only after this window closes.
+        process = getattr(self, "process", None)
+        stop = (
+            start_subprocess_fail_fast_watcher([("server", process)])
+            if isinstance(process, subprocess.Popen)
+            else None
         )
+        try:
+            retry(
+                lambda: super(CustomTestCase, self)._callTestMethod(method),
+                max_retry=max_retry,
+            )
+        finally:
+            if stop is not None:
+                stop.set()
 
     def setUp(self):
         print(
@@ -2592,6 +2757,77 @@ def write_results_to_json(model, metrics, mode="a"):
         json.dump(existing_results, f, indent=2)
 
 
+def _parse_cpu_list(spec):
+    """One numa_parse_cpustring-style group ("0,1" / "0-31") into int ids."""
+    cpu_ids = []
+    for token in spec.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "-" in token:
+            start, end = token.split("-")
+            cpu_ids.extend(range(int(start), int(end) + 1))
+        else:
+            cpu_ids.append(int(token))
+    return cpu_ids
+
+
+def _bind_groups_from_cpu_ids(cpu_ids, tp_size):
+    cpu_ids = sorted(cpu_ids)
+    quotient, remainder = divmod(len(cpu_ids), tp_size)
+    bind_groups = []
+    offset = 0
+    for rank in range(tp_size):
+        group_size = quotient + (rank < remainder)
+        bind_groups.append(",".join(map(str, cpu_ids[offset : offset + group_size])))
+        offset += group_size
+    return "|".join(bind_groups)
+
+
+def get_available_cpu_ids(min_cpus):
+    """CPU ids confined to an already-set SGLANG_CPU_OMP_THREADS_BIND.
+
+    Returns None when the env var is unset/empty/"all" so callers fall back
+    to their original behavior instead of picking a NUMA node on their own.
+    """
+    bind_value = os.environ.get("SGLANG_CPU_OMP_THREADS_BIND", "")
+    if not bind_value or bind_value == "all":
+        return None
+
+    cpu_ids = sorted(
+        {cpu_id for group in bind_value.split("|") for cpu_id in _parse_cpu_list(group)}
+    )
+    if len(cpu_ids) < min_cpus:
+        raise RuntimeError(
+            f"Only {len(cpu_ids)} CPUs available "
+            f"(SGLANG_CPU_OMP_THREADS_BIND={bind_value!r}) for TP{min_cpus}"
+        )
+    return cpu_ids
+
+
+def get_tp_cpu_bind(tp_size):
+    """Align an existing SGLANG_CPU_OMP_THREADS_BIND with tp_size ranks."""
+    bind_value = os.environ.get("SGLANG_CPU_OMP_THREADS_BIND", "")
+    if not bind_value or bind_value == "all":
+        return None
+
+    bind_groups = bind_value.split("|")
+    if len(bind_groups) == 1 and tp_size > 1:
+        return _bind_groups_from_cpu_ids(get_available_cpu_ids(tp_size), tp_size)
+    return bind_value
+
+
+def _get_tp_size(args):
+    tp_flags = ("--tp", "--tp-size", "--tensor-parallel-size")
+    for index, arg in enumerate(args):
+        if arg in tp_flags:
+            return int(args[index + 1])
+        for flag in tp_flags:
+            if arg.startswith(f"{flag}="):
+                return int(arg.removeprefix(f"{flag}="))
+    return 1
+
+
 def intel_amx_benchmark(extra_args=None, min_throughput=None):
     def decorator(test_func):
         @wraps(test_func)
@@ -2605,8 +2841,12 @@ def intel_amx_benchmark(extra_args=None, min_throughput=None):
             full_args = common_args + (extra_args or [])
 
             model = test_func(self)
+            env = None
+            bind = get_tp_cpu_bind(_get_tp_size(full_args))
+            if bind is not None:
+                env = {**os.environ, "SGLANG_CPU_OMP_THREADS_BIND": bind}
             prefill_latency, decode_throughput, decode_latency = run_bench_one_batch(
-                model, full_args
+                model, full_args, env=env
             )
 
             print(f"{model=}")
@@ -2689,7 +2929,7 @@ def dump_metric(metric_name: str, value: Any, labels: Optional[dict] = None):
 
     Output channels:
       - JSONL: ${SGLANG_TEST_METRICS_OUTPUT}.${pid}.jsonl (if env var set)
-      - stdout: [METRIC] metric_name=value [labels=...]
+      - stdout: [METRIC] metric_name=value [test=TestClass.test_method] [labels=...]
 
     This function never fails tests - all errors are silently caught.
     """
@@ -2757,7 +2997,12 @@ def dump_metric(metric_name: str, value: Any, labels: Optional[dict] = None):
                 )
         else:
             labels_str = ""
-        print(f"[METRIC] {metric_name}={converted_value}{labels_str}")
+        # The test method, so log readers can tell metrics of one file's tests
+        # apart; left out when the caller isn't a test.
+        test_str = ""
+        if test_case.rsplit(".", 1)[-1].startswith("test"):
+            test_str = f" test={''.join(test_case.split())}"
+        print(f"[METRIC] {metric_name}={converted_value}{test_str}{labels_str}")
 
     except Exception as e:
         # Silent failure - never break tests
@@ -2783,8 +3028,21 @@ def _get_test_context() -> tuple[str, str]:
     import inspect
 
     frame = inspect.currentframe()
-    # Assumes direct callsite: frame -> _get_test_context -> dump_metric -> caller
-    # If dump_metric gets wrapped, may need to scan upward
+    # Kits and eval helpers call dump_metric on a test's behalf: the test is the
+    # nearest unittest test method up the stack, not the direct caller.
+    f = frame.f_back.f_back if frame and frame.f_back else None
+    while f is not None:
+        test_self = f.f_locals.get("self")
+        is_test_method = f.f_code.co_name.startswith("test")
+        if is_test_method and isinstance(test_self, unittest.TestCase):
+            return (
+                _repo_relative_path(f.f_code.co_filename),
+                f"{test_self.__class__.__name__}.{f.f_code.co_name}",
+            )
+        f = f.f_back
+
+    # Not inside a unittest test: the direct callsite
+    # (frame -> _get_test_context -> dump_metric -> caller).
     if frame and frame.f_back and frame.f_back.f_back:
         caller = frame.f_back.f_back
         filename = _repo_relative_path(caller.f_code.co_filename)

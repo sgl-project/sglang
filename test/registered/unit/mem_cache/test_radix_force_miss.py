@@ -7,7 +7,7 @@ RadixCache.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 import unittest
 from array import array
@@ -16,9 +16,7 @@ from types import SimpleNamespace
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
-    MatchPrefixParams,
     MatchResult,
-    zero_match_result,
 )
 from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
@@ -30,6 +28,8 @@ class _StubReq:
         self.output_ids = array("q")
         self.extra_key = None
         self.cache_salt = None
+        self.media_prefix_identity = None
+        self._user_cache_salt = None
         self.prefix_len = 0
         self.last_node = None
         self.last_host_node = None
@@ -37,46 +37,17 @@ class _StubReq:
         self.host_hit_length = None
         self.num_matched_prefix_tokens = 0
         self.swa_branching_seqlen = None
+        self.bidir_prefix_len = -1
         self.kv = SimpleNamespace(cache_protected_len=None)
 
     def _compute_max_prefix_len(self, input_len):
         return max(input_len - 1, 0)
 
 
-class TestZeroMatchResult(unittest.TestCase):
-    def test_zero_replaces_indices_and_nodes(self):
-        tree = RadixCache.create_simulated()
-        tree.insert(InsertParams(key=RadixKey(token_ids=array("q", [1, 2, 3, 4, 5]))))
-        match = tree.match_prefix(
-            MatchPrefixParams(key=RadixKey(token_ids=array("q", [1, 2, 3, 9])))
-        )
-        self.assertGreater(match.device_prefix_len, 0)
-        zeroed = zero_match_result(tree, match)
-        self.assertEqual(int(zeroed.device_prefix_len), 0)
-        self.assertIs(zeroed.last_device_node, tree.root_node)
-        self.assertIs(zeroed.last_host_node, tree.root_node)
-        self.assertIs(zeroed.best_match_node, tree.root_node)
-        self.assertEqual(zeroed.host_hit_length, 0)
-
-    def test_non_sharing_cache_is_passthrough(self):
-        class _StubNonSharingCache:
-            def supports_prefix_sharing(self) -> bool:
-                return False
-
-        original = MatchResult(
-            device_prefix_len=0,
-            last_device_node=None,
-            last_host_node=None,
-            best_match_node=None,
-            host_hit_length=0,
-        )
-        self.assertIs(zero_match_result(_StubNonSharingCache(), original), original)
-
-
 class TestMatchKvCacheForceMiss(unittest.TestCase):
     def test_swa_branching_seqlen_is_cleared_without_new_branch(self):
         class _StubTreeCache:
-            def swa_reprefill_tail_tokens(self):
+            def window_reprefill_tail_tokens(self, req=None):
                 return 0
 
             def match_prefix(self, params):
@@ -119,6 +90,107 @@ class TestMatchKvCacheForceMiss(unittest.TestCase):
         self.assertIs(forced_req.last_node, tree.root_node)
         self.assertIs(forced_req.last_host_node, tree.root_node)
         self.assertEqual(forced_req.host_hit_length, 0)
+
+    def test_bidir_checkpoint_and_split_or_staged_matches(self):
+        import torch
+
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+
+        tree = RadixCache.create_simulated()
+        tree.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(16, dtype=torch.int64).unsqueeze(0),
+            write=lambda _idx, _val: None,
+        )
+        tree.token_to_kv_pool_allocator = SimpleNamespace(
+            free_segment=lambda *_args, **_kwargs: None,
+        )
+        req = _StubReq(list(range(10, 22)))
+        req.full_untruncated_fill_ids = array("q", range(10, 22))
+        req.bidir_prefix_len = 4
+        req.priority = 0
+        req.lock = None
+        req.kv = ReqKvInfo(req_pool_idx=0)
+        req.kv.set_row_len(12)
+        tree.checkpoint(req=req, up_to=12)
+        hit = tree.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", range(10, 22))))
+        )
+        self.assertEqual(hit.device_prefix_len, 4)
+
+        req_zero = _StubReq([1, 2, 3, 4])
+        req_zero.full_untruncated_fill_ids = array("q", [1, 2, 3, 4])
+        req_zero.bidir_prefix_len = 0
+        tree_zero = RadixCache.create_simulated()
+        tree_zero.checkpoint(req=req_zero, up_to=4)
+        self.assertEqual(tree_zero.total_size(), 0)
+
+        class _SplitTree:
+            page_size = 1
+            root_node = "root"
+
+            def __init__(self, dev_len, host_len):
+                self.dev_len = dev_len
+                self.host_len = host_len
+
+            def supports_prefix_sharing(self):
+                return True
+
+            def window_reprefill_tail_tokens(self, _req=None):
+                return 0
+
+            def root_node_handle(self, extra_key=None):
+                return "root"
+
+            def match_prefix(self, _params):
+                return MatchResult(
+                    device_prefix_len=self.dev_len,
+                    last_device_node="dev" if self.dev_len else "root",
+                    last_host_node="host" if self.host_len else "root",
+                    best_match_node="dev" if self.dev_len else "root",
+                    host_hit_length=self.host_len,
+                    full_kv_hit_length=0,
+                )
+
+        req_split = _StubReq([1, 2, 3, 4, 5, 6])
+        req_split.bidir_prefix_len = 4
+        req_split.kv = SimpleNamespace(
+            cache_protected_len=None,
+            holds_mamba=False,
+            mamba_cow_src_index=None,
+            mamba_needs_clear=False,
+        )
+        match_kv_cache(req=req_split, tree_cache=_SplitTree(dev_len=2, host_len=2))
+        self.assertEqual((req_split.prefix_len, req_split.host_hit_length), (2, 2))
+
+        req_partial = _StubReq([1, 2, 3, 4, 5, 6])
+        req_partial.bidir_prefix_len = 4
+        req_partial.kv = SimpleNamespace(
+            cache_protected_len=None,
+            holds_mamba=False,
+            mamba_cow_src_index=None,
+            mamba_needs_clear=False,
+        )
+        match_kv_cache(req=req_partial, tree_cache=_SplitTree(dev_len=0, host_len=2))
+        self.assertEqual((req_partial.prefix_len, req_partial.host_hit_length), (0, 0))
+
+        resolved = []
+        pipeline = BufferModePipeline.__new__(BufferModePipeline)
+        handle = object()
+        pipeline.staged_prefetches = {
+            handle: SimpleNamespace(matched_len=0, num_tokens=2)
+        }
+        pipeline._resolve_device_covered = lambda r: resolved.append(r)
+        staged_req = SimpleNamespace(
+            cache_request_handle=handle,
+            prefix_len=0,
+            bidir_prefix_len=4,
+            staged_prefetch_plan="stale",
+        )
+        self.assertTrue(pipeline.prepare_staged_prefetch(staged_req))
+        self.assertEqual(resolved, [staged_req])
+        self.assertIsNone(staged_req.staged_prefetch_plan)
 
 
 if __name__ == "__main__":

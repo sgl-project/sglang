@@ -26,7 +26,7 @@ import queue
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import OrderedDict, deque
 from itertools import count
 from queue import Queue
 from typing import Any, Callable, Literal, Optional, Union
@@ -165,7 +165,8 @@ def resolve_load_pub_range(
     ``page_size`` <= 0 `describe_kv_events_publisher` suppresses the whole
     block, so the range binds unadvertised; and with DP-attention across
     ``nnodes`` > 1 the single advertised base is paired with one worker-URL
-    host, so ranks on other nodes are unreachable at that host.
+    host, so ranks on other nodes are unreachable at that host
+    (`warn_multi_node_kv_events` says so at startup).
     """
     # Opt-in: off unless the operator sets `auto` (derive) or an address, so an
     # upgrade never claims a port a co-hosted neighbor's KV publisher binds.
@@ -249,10 +250,22 @@ class KVCacheEvent(
     """Base class for all KV cache-related events.
 
     Events are tagged msgpack maps: ``type`` carries the class name and every
-    other key is a field name. Optional fields left at ``None`` are omitted, so
-    adding an optional field never changes the shape an older consumer sees.
+    other key is a field name. Fields left at their defaults are omitted;
+    an ``UNSET`` default distinguishes omission from an explicit ``None``.
     This is the same encoding vLLM uses for its ``KVCacheEvent``, so a consumer
     such as Dynamo decodes both engines with one code path.
+
+    Consumers must select ``request_cache_salt`` by field presence: explicit null
+    means unsalted; omission falls back to ``cache_salt``. It is omitted when
+    equal to ``cache_salt`` or outside the Dynamo format.
+    Native ``sgl-router`` namespace handling is unchanged.
+
+    ``request_cache_salt`` is the namespace supplied to the engine, which may
+    already be derived by a proxy; ``cache_salt`` is the engine cache namespace.
+
+    The caller namespace does not imply cross-media prefix reuse: the engine
+    scopes the whole request, including leading text, to its media identities.
+    Routers must also honor that scope when estimating reusable prefixes.
 
     ``EventBatch`` stays a positional array ``[ts, events, attn_dp_rank]``.
     """
@@ -267,15 +280,6 @@ class StorageMedium(str, enum.Enum):
     EXTERNAL = "EXTERNAL"  # L4: shared / remote pool (e.g. Mooncake)
 
 
-class OffloadedState(msgspec.Struct):
-    """Decode-side offload progress for one request, keyed by Req in the manager."""
-
-    # Decode-incremental length already submitted for D2H offload.
-    inc_len: int = 0
-    # Tail of the page hash chain, extended as each offloaded chunk is backed up.
-    last_hash: Optional[str] = None
-
-
 class BlockStored(KVCacheEvent):
     block_hashes: list[int]
     parent_block_hash: Optional[int]
@@ -283,21 +287,32 @@ class BlockStored(KVCacheEvent):
     block_size: int
     lora_id: Optional[int]
     medium: Optional[str] = None
-    # Salt of the request that stored these blocks. Block hashes are already
-    # namespaced by it; consumers index the emitted hashes rather than
-    # recompute them.
+    # Engine cache namespace, including multimodal identities when applicable.
+    # Block hashes are already namespaced by it and remain opaque cache IDs.
     cache_salt: Optional[str] = None
     # Session that triggered this store. Attribution only: the blocks may be
     # shared with other sessions, and the hash does not depend on it.
     session_id: Optional[str] = None
-    # The LoRA adapter name of the request that stored these blocks.
-    # Set only in the dynamo format.
+    # Public adapter name for router lookup. Published hashes are opaque IDs
+    # scoped to the internal cache namespace, including the adapter load.
     lora_name: Optional[str] = None
+    # Dynamo format only. Per block (aligned with block_hashes): [start, length,
+    # label] runs of multimodal tokens whose item carried a caller routing
+    # label. Labels are routing metadata only and never affect hashes or reuse.
+    mm_routing_spans: Optional[list[list[tuple[int, int, str]]]] = None
+    # Supplied request namespace; omitted when cache_salt is already sufficient.
+    # Explicit None means unsalted, not a fallback to the engine namespace.
+    request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET
+    # None is the framework's own GPU/host memory; a publishing storage backend
+    # names itself. Consumers that do not know the owner must skip the event.
+    ownership: Optional[str] = None
 
 
 class BlockRemoved(KVCacheEvent):
     block_hashes: list[int]
     medium: Optional[str] = None
+    # Same meaning as BlockStored.ownership.
+    ownership: Optional[str] = None
 
 
 class AllBlocksCleared(KVCacheEvent):
@@ -305,8 +320,45 @@ class AllBlocksCleared(KVCacheEvent):
 
 
 # The dynamo format publishes namespaced hashes as block hashes. If you change
-# this tag, all of these hashes change. unified_tree_core.rs has a Rust copy.
+# these tags, all of these hashes change. unified_tree_core.rs has Rust copies.
 _NAMESPACE_SEED_TAG = b"sglang-kv-event-namespace-v1"
+_BIDIR_NAMESPACE_SEED_TAG = b"sglang-kv-event-namespace-bidir-v1"
+# rust/sglang-radix-tree/src/node.rs has Rust copies of these prefix constants.
+_BIDIR_EXTRA_KEY_SENTINEL = "\x1fsglang_bidir"
+_BIDIR_EXTRA_KEY_PREFIX = f"{_BIDIR_EXTRA_KEY_SENTINEL}:"
+_BIDIR_EXTRA_KEY_ESCAPE = f"{_BIDIR_EXTRA_KEY_SENTINEL}-"
+
+
+def _encode_bidir_extra_key(*, state_hash: str, caller_key: Optional[str]) -> str:
+    caller = caller_key or ""
+    return f"{_BIDIR_EXTRA_KEY_PREFIX}{state_hash}|{len(caller)}|{caller}"
+
+
+def _escape_causal_extra_key(extra_key: Optional[str]) -> Optional[str]:
+    if extra_key is not None and extra_key.startswith(_BIDIR_EXTRA_KEY_SENTINEL):
+        return f"{_BIDIR_EXTRA_KEY_ESCAPE}{extra_key}"
+    return extra_key
+
+
+def _unescape_causal_extra_key(extra_key: Optional[str]) -> Optional[str]:
+    if extra_key is not None and extra_key.startswith(
+        f"{_BIDIR_EXTRA_KEY_ESCAPE}{_BIDIR_EXTRA_KEY_SENTINEL}"
+    ):
+        return extra_key[len(_BIDIR_EXTRA_KEY_ESCAPE) :]
+    return extra_key
+
+
+def _is_bidir_extra_key(extra_key: Optional[str]) -> bool:
+    return bool(extra_key and extra_key.startswith(_BIDIR_EXTRA_KEY_PREFIX))
+
+
+def _external_extra_key_namespace(
+    extra_key: Optional[str],
+) -> tuple[bool, Optional[str]]:
+    # Causal keys seed unescaped; bidir keys stay in a disjoint seed domain.
+    if _is_bidir_extra_key(extra_key):
+        return True, extra_key
+    return False, _unescape_causal_extra_key(extra_key)
 
 
 def kv_event_namespace_seed(
@@ -315,9 +367,12 @@ def kv_event_namespace_seed(
     """Return the seed for namespaced_block_hash, or None for no namespace."""
     if extra_key is None and cache_salt is None:
         return None
-    digest = hashlib.sha256(_NAMESPACE_SEED_TAG)
+    is_bidir, raw_extra_key = _external_extra_key_namespace(extra_key)
+    digest = hashlib.sha256(
+        _BIDIR_NAMESPACE_SEED_TAG if is_bidir else _NAMESPACE_SEED_TAG
+    )
     # The presence byte and the length prefix make ("a", "bc") and ("ab", "c") differ.
-    for part in (extra_key, cache_salt):
+    for part in (raw_extra_key, cache_salt):
         if part is None:
             digest.update(b"\x00")
             continue
@@ -370,7 +425,9 @@ class EventPublisher(ABC):
     def shutdown(self) -> None:
         """Shutdown the publisher."""
 
-    def describe_local_source(self, block_size: int) -> Optional[dict[str, Any]]:
+    def describe_local_source(
+        self, block_size: int, advertise_host: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
         """Describe a source accessible to a separate local process, if any."""
         return None
 
@@ -385,10 +442,18 @@ class NullEventPublisher(EventPublisher):
         return
 
 
+class _ReplayState(msgspec.Struct):
+    batches: deque[tuple[int, bytes]]
+    last_progress: float
+
+
 class ZmqEventPublisher(EventPublisher):
     """Reliable PUB/ROUTER publisher with an in-memory replay buffer.
 
     Spawns a separate thread to handle publishing from a queue.
+    Replay sends are nonblocking and resume after backpressure. Pending replays
+    retain a bounded number of history snapshots and expire after 30 seconds
+    without send progress; abandoned replays do not send a completion marker.
 
     Parameters
     ----------
@@ -414,6 +479,9 @@ class ZmqEventPublisher(EventPublisher):
 
     SHUTDOWN_TIMEOUT: float = 1.0
     END_SEQ = (-1).to_bytes(8, "big", signed=True)
+    MAX_PENDING_REPLAYS = 16
+    REPLAY_SEND_BUDGET = 256
+    REPLAY_IDLE_TIMEOUT = 30.0
 
     def __init__(
         self,
@@ -429,6 +497,7 @@ class ZmqEventPublisher(EventPublisher):
         # Storage
         self._event_queue = Queue[Optional[EventBatch]](maxsize=max_queue_size)
         self._buffer = deque[tuple[int, bytes]](maxlen=buffer_steps)
+        self._pending_replays: OrderedDict[bytes, _ReplayState] = OrderedDict()
 
         # ZMQ sockets
         self._ctx = zmq.Context.instance()
@@ -467,12 +536,15 @@ class ZmqEventPublisher(EventPublisher):
             events.attn_dp_rank = self._dp_rank
         self._event_queue.put(events)
 
-    def describe_local_source(self, block_size: int) -> Optional[dict[str, Any]]:
+    def describe_local_source(
+        self, block_size: int, advertise_host: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
         """Report the bound socket, not a port reconstructed from global DP size.
 
         Connect-style publishers and inproc sockets have no subscribable local
         endpoint. They keep working as before, but are not advertised to external
-        processes. Wildcard binds are reachable on loopback from this node.
+        processes. Wildcard binds are reachable on loopback from this node, or
+        on advertise_host when the caller names one.
         """
 
         def local_endpoint(endpoint: Optional[str]) -> Optional[str]:
@@ -485,9 +557,9 @@ class ZmqEventPublisher(EventPublisher):
             address = NetworkAddress.parse(endpoint[len("tcp://") :])
             host = address.host
             if host in ("*", "0.0.0.0"):
-                host = "127.0.0.1"
+                host = advertise_host or "127.0.0.1"
             elif host == "::":
-                host = "::1"
+                host = advertise_host or "::1"
             return NetworkAddress(host, address.port).to_tcp()
 
         endpoint = local_endpoint(self._local_pub_endpoint)
@@ -507,7 +579,10 @@ class ZmqEventPublisher(EventPublisher):
     def shutdown(self) -> None:
         """Stop the publisher thread and clean up resources."""
         self._running = False
-        self._event_queue.put_nowait(None)
+        try:
+            self._event_queue.put_nowait(None)
+        except queue.Full:
+            pass
 
         start = time.time()
         pending_items = True
@@ -572,6 +647,8 @@ class ZmqEventPublisher(EventPublisher):
         # 3) works in our non‑blocking poll loop alongside PUB
         if self._replay_endpoint is not None:
             self._replay = self._ctx.socket(zmq.ROUTER)
+            # Default ROUTER sends silently drop messages at the peer's HWM.
+            self._replay.setsockopt(zmq.ROUTER_MANDATORY, 1)
             logger.debug(
                 f"ZmqEventPublisher socket replay_endpoint bind to {self._replay_endpoint}"
             )
@@ -598,7 +675,7 @@ class ZmqEventPublisher(EventPublisher):
 
         while self._running or self._event_queue.qsize() > 0:
             # --- replay (non-critical) ---------------------------------
-            if self._replay is not None and self._replay.poll(0):
+            if self._replay is not None:
                 try:
                     self._service_replay()
                 except Exception as e:
@@ -628,7 +705,57 @@ class ZmqEventPublisher(EventPublisher):
                 time.sleep(0.1)
 
     def _service_replay(self) -> None:
-        """If a replay request is waiting, send buffered batches."""
+        """Advance bounded replay work without blocking live publication."""
+        assert self._replay is not None
+
+        if len(self._pending_replays) < self.MAX_PENDING_REPLAYS and self._replay.poll(
+            0, zmq.POLLIN
+        ):
+            self._receive_replay_request()
+
+        budget = self.REPLAY_SEND_BUDGET
+        for _ in range(len(self._pending_replays)):
+            if budget == 0:
+                break
+            client_id, state = self._pending_replays.popitem(last=False)
+            if time.monotonic() - state.last_progress >= self.REPLAY_IDLE_TIMEOUT:
+                logger.warning("Replay expired without send progress for %r", client_id)
+                continue
+
+            while budget > 0:
+                budget -= 1
+                if state.batches:
+                    seq, payload = state.batches[0]
+                    seq_bytes = seq.to_bytes(8, "big")
+                else:
+                    seq_bytes, payload = self.END_SEQ, b""
+                try:
+                    self._replay.send_multipart(
+                        (
+                            client_id,
+                            b"",
+                            self._topic_bytes if state.batches else b"",
+                            seq_bytes,
+                            payload,
+                        ),
+                        flags=zmq.DONTWAIT,
+                    )
+                except zmq.Again:
+                    # Keep the unsent batch (including the terminal marker).
+                    self._pending_replays[client_id] = state
+                    break
+                except zmq.ZMQError as error:
+                    logger.warning("Abandoning replay for %r: %s", client_id, error)
+                    break
+
+                state.last_progress = time.monotonic()
+                if not state.batches:
+                    break  # The terminal marker was accepted by the socket.
+                state.batches.popleft()
+            else:
+                self._pending_replays[client_id] = state
+
+    def _receive_replay_request(self) -> None:
         assert self._replay is not None  # narrows type for mypy
 
         frame = self._replay.recv_multipart()
@@ -638,14 +765,12 @@ class ZmqEventPublisher(EventPublisher):
         client_id, _, start_seq_bytes = frame
         start_seq = int.from_bytes(start_seq_bytes, "big")
 
-        for seq, buf in self._buffer:
-            if seq >= start_seq:
-                # Subscribers receive the same topic, sequence, and payload as live events.
-                self._replay.send_multipart(
-                    (client_id, b"", self._topic_bytes, seq.to_bytes(8, "big"), buf)
-                )
-        # Send end of sequence marker
-        self._replay.send_multipart((client_id, b"", b"", self.END_SEQ, b""))
+        # Pin this request's retained payloads while live events rotate the buffer.
+        # Admission and idle limits bound the number and lifetime of snapshots.
+        self._pending_replays[client_id] = _ReplayState(
+            batches=deque((seq, buf) for seq, buf in self._buffer if seq >= start_seq),
+            last_progress=time.monotonic(),
+        )
 
     @staticmethod
     def offset_endpoint_port(
@@ -667,7 +792,7 @@ class ZmqEventPublisher(EventPublisher):
         if not endpoint or data_parallel_rank == 0:
             return endpoint
 
-        if "inproc" in endpoint:
+        if "inproc" in endpoint or endpoint.startswith("ipc://"):
             return f"{endpoint}_dp{data_parallel_rank}"
         if "tcp" in endpoint:
             if endpoint and ":" in endpoint:
@@ -678,7 +803,7 @@ class ZmqEventPublisher(EventPublisher):
                 new_port = base_port + data_parallel_rank
                 return f"{base_addr}:{new_port}"
             return endpoint
-        raise ValueError("Invalid endpoint: must contain 'inproc' or 'tcp'")
+        raise ValueError("Invalid endpoint: must contain 'inproc', 'ipc' or 'tcp'")
 
 
 class KVEventsConfig(BaseModel):
@@ -723,7 +848,8 @@ class KVEventsConfig(BaseModel):
     format: Literal["default", "dynamo"] = "default"
     """The event format. "default" is the SGLang format. "dynamo" is the format
     the Dynamo KV router reads: block hashes also depend on extra_key and
-    cache_salt (see ``namespaced_block_hash``), and BlockStored has lora_name.
+    cache_salt (see ``namespaced_block_hash``), and BlockStored has lora_name
+    and, for requests with mm_routing_labels, mm_routing_spans.
     """
 
     @classmethod
@@ -761,6 +887,8 @@ class EventPublisherFactory:
         config_dict.pop("format")
 
         kind = config_dict.pop("publisher", "null")
+        if kind == "null":
+            return NullEventPublisher()
         try:
             constructor = cls._registry[kind]
         except KeyError as exc:

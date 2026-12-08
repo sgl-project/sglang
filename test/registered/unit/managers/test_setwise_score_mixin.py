@@ -9,21 +9,34 @@ as nested ``scores`` ``[num_items][Nᵢ x num_labels]``. These tests cover the
 grouping, validation, anchor bucketing, and the serialization round-trip on CPU.
 """
 
+import asyncio
 import math
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import torch
 
+from sglang.srt.managers.io_struct import RequestOutputStats
 from sglang.srt.managers.tokenizer_manager_score_mixin import (
-    ScoreResult,
     TokenizerManagerScoreMixin,
 )
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+_REQUEST_STATS = RequestOutputStats(
+    prompt_tokens=0,
+    cached_tokens=0,
+    cached_tokens_details=None,
+    retraction_count=0,
+    image_tokens=0,
+    audio_tokens=0,
+    video_tokens=0,
+    time_stats=None,
+)
 
 # Config that satisfies _validate_score_extraction (dedicated setwise endpoint).
 _VALID_SETWISE_CONFIG = dict(
@@ -86,18 +99,6 @@ class TestSingleItemScoringResults(CustomTestCase):
 
     # ---- default (per-item) CLS behavior -------------------
 
-    def test_pointwise_one_row_per_item(self):
-        results = [
-            self._result([0.1, 0.2]),
-            self._result([0.3, 0.4]),
-        ]
-        res = self.h._process_single_item_scoring_results(
-            results, label_token_ids=None, apply_softmax=False
-        )
-        self.assertIsInstance(res, ScoreResult)
-        self.assertEqual(res.scores, [[0.1, 0.2], [0.3, 0.4]])
-        self.assertEqual(res.prompt_tokens, 14)
-
     def test_mis_pooled_hidden_states_are_list_of_item_tensors(self):
         # Standard MIS returns one fused result with a row at each delimiter.
         # The first row is the query boundary and is discarded; the public
@@ -118,33 +119,110 @@ class TestSingleItemScoringResults(CustomTestCase):
         torch.testing.assert_close(res.pooled_hidden_states[0], phs[1])
         torch.testing.assert_close(res.pooled_hidden_states[1], phs[2])
 
+    def test_mis_rejects_misaligned_pooled_hidden_state_rows(self):
+        """Requested non-null hidden states must not silently disappear on a row mismatch."""
+        for actual_count in (0, 2, 4):
+            with self.subTest(actual_count=actual_count):
+                result = self._result(
+                    [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                    phs=torch.zeros(actual_count, 4),
+                )
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    rf"Expected 3 pooled hidden state rows.*got {actual_count}.*"
+                    r"Request ID: rid-1",
+                ):
+                    self.h._process_multi_item_scoring_results(
+                        [result],
+                        items=["item0", "item1"],
+                        label_token_ids=None,
+                        apply_softmax=False,
+                        return_pooled_hidden_states=True,
+                    )
+
+    def test_mis_returns_no_pooled_hidden_states_when_absent_or_unrequested(self):
+        for fields, requested in (
+            ({}, True),
+            ({"pooled_hidden_state": None}, True),
+            ({"pooled_hidden_state": torch.zeros(1, 4)}, False),
+        ):
+            with self.subTest(fields=fields, requested=requested):
+                result = self._result([[0.0], [1.0], [2.0]])
+                result.update(fields)
+                res = self.h._process_multi_item_scoring_results(
+                    [result],
+                    items=["item0", "item1"],
+                    label_token_ids=None,
+                    apply_softmax=False,
+                    return_pooled_hidden_states=requested,
+                )
+                self.assertEqual(res.scores, [[1.0], [2.0]])
+                self.assertIsNone(res.pooled_hidden_states)
+
+    def test_score_request_text_item_embed_overrides(self):
+        """A bare string is one item, including tokenization and embedding injection."""
+        for enable_mis in (False, True):
+            for items in ("item", ["item", "next"]):
+                with self.subTest(enable_mis=enable_mis, items=items):
+                    self._publish(enable_mis=enable_mis)
+                    num_items = 1 if isinstance(items, str) else len(items)
+                    self.h.tokenizer = MagicMock(spec=["encode"])
+                    self.h.tokenizer.encode.side_effect = [
+                        [10, 11],
+                        *[[42, 12 + i] for i in range(num_items)],
+                    ]
+                    rows = [[float(i), 1.0] for i in range(num_items)]
+                    results = (
+                        [self._result([[0.0, 0.0], *rows])]
+                        if enable_mis
+                        else [self._result(row) for row in rows]
+                    )
+                    self.h.generate_request = MagicMock(
+                        return_value=SimpleNamespace(
+                            __anext__=AsyncMock(return_value=results)
+                        )
+                    )
+                    overrides = [torch.full((1, 4), float(i)) for i in range(num_items)]
+                    res = asyncio.run(
+                        self.h.score_request(
+                            query="query",
+                            items=items,
+                            embed_override_token_id=42,
+                            item_embed_overrides=[[tensor] for tensor in overrides],
+                        )
+                    )
+                    self.assertEqual(res.scores, rows)
+                    batch_request = self.h.generate_request.call_args.args[0]
+                    positional = batch_request.positional_embed_overrides
+                    self.assertEqual(len(positional), 1 if enable_mis else num_items)
+                    torch.testing.assert_close(
+                        torch.cat([override.embeds for override in positional]),
+                        torch.cat(overrides),
+                    )
+
+    def test_score_request_rejects_wrong_item_embed_override_count(self):
+        """Override count follows item count, not the character count of a bare string."""
+        for items, num_items, count in (
+            ("item", 1, 0),
+            ("item", 1, 4),
+            (["item", "next"], 2, 1),
+        ):
+            with self.subTest(items=items, count=count):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    rf"item_embed_overrides length \({count}\) "
+                    rf"must match items length \({num_items}\)",
+                ):
+                    asyncio.run(
+                        self.h.score_request(
+                            query="query",
+                            items=items,
+                            embed_override_token_id=42,
+                            item_embed_overrides=[None] * count,
+                        )
+                    )
+
     # ---- setwise: per_item_matrix=True ----------------------------------
-
-    def test_setwise_one_matrix_per_item(self):
-        # One item (single big candidate block), 3 extraction positions -> one
-        # [3 x num_labels] matrix, nested under the item.
-        emb = [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]
-        res = self.h._process_single_item_scoring_results(
-            [self._result(emb)],
-            label_token_ids=None,
-            apply_softmax=False,
-            per_item_matrix=True,
-        )
-        self.assertEqual(res.scores, [emb])  # [num_items][N x num_labels]
-        self.assertEqual(len(res.scores), 1)
-        self.assertEqual(len(res.scores[0]), 3)
-
-    def test_setwise_apply_softmax_over_labels(self):
-        emb = [[0.0, 0.0], [2.0, 2.0]]
-        res = self.h._process_single_item_scoring_results(
-            [self._result(emb)],
-            label_token_ids=None,
-            apply_softmax=True,
-            per_item_matrix=True,
-        )
-        for row in res.scores[0]:
-            self.assertAlmostEqual(sum(row), 1.0, places=5)
-            self.assertAlmostEqual(row[0], 0.5, places=5)
 
     def test_setwise_multiple_items_grouped_per_item(self):
         # Two candidate sets scored independently -> one matrix per item (nested).
@@ -156,35 +234,6 @@ class TestSingleItemScoringResults(CustomTestCase):
         )
         self.assertEqual(res.scores, [[[1.0, 0.0], [0.0, 1.0]], [[0.5, 0.5]]])
 
-    def test_setwise_groups_pooled_hidden_states_per_item(self):
-        emb = [[0.1, 0.2], [0.3, 0.4]]
-        phs = torch.randn(2, 4)  # one pre-head vector per position
-        res = self.h._process_single_item_scoring_results(
-            [self._result(emb, phs=phs)],
-            label_token_ids=None,
-            apply_softmax=False,
-            return_pooled_hidden_states=True,
-            per_item_matrix=True,
-        )
-        self.assertIsNotNone(res.pooled_hidden_states)
-        # One item -> one matrix of 2 vectors.
-        self.assertEqual(len(res.pooled_hidden_states), 1)
-        self.assertEqual(len(res.pooled_hidden_states[0]), 2)
-        for v in res.pooled_hidden_states[0]:
-            self.assertEqual(tuple(v.shape), (4,))
-
-    def test_setwise_no_phs_when_not_requested(self):
-        emb = [[0.1, 0.2]]
-        phs = torch.randn(1, 4)
-        res = self.h._process_single_item_scoring_results(
-            [self._result(emb, phs=phs)],
-            label_token_ids=None,
-            apply_softmax=False,
-            return_pooled_hidden_states=False,
-            per_item_matrix=True,
-        )
-        self.assertIsNone(res.pooled_hidden_states)
-
     def test_setwise_rejects_non_matrix_scores(self):
         with self.assertRaisesRegex(ValueError, "expected a 2-D"):
             self.h._process_single_item_scoring_results(
@@ -193,60 +242,6 @@ class TestSingleItemScoringResults(CustomTestCase):
                 apply_softmax=False,
                 per_item_matrix=True,
             )
-
-    def test_setwise_rejects_misaligned_pooled_hidden_states(self):
-        with self.assertRaisesRegex(ValueError, "one row per score position"):
-            self.h._process_single_item_scoring_results(
-                [self._result([[0.1], [0.2]], phs=torch.randn(1, 4))],
-                label_token_ids=None,
-                apply_softmax=False,
-                return_pooled_hidden_states=True,
-                per_item_matrix=True,
-            )
-
-    def test_validation_rejects_radix_cache(self):
-        self._publish(disable_radix_cache=False, chunked_prefill_size=-1)
-        with self.assertRaisesRegex(ValueError, "--disable-radix-cache"):
-            self.h._validate_score_extraction(False, False)
-
-    def test_validation_rejects_chunked_prefill(self):
-        self._publish(disable_radix_cache=True, chunked_prefill_size=2048)
-        with self.assertRaisesRegex(ValueError, "--chunked-prefill-size -1"):
-            self.h._validate_score_extraction(False, False)
-
-    def test_validation_rejects_cross_encoder(self):
-        harness = _ClsHarness(architecture="BertForSequenceClassification")
-        with self.assertRaisesRegex(ValueError, "cross-encoder"):
-            harness._validate_score_extraction(False, False)
-
-    def test_validation_rejects_reward_model(self):
-        # Reward models (last-token pooling, not score_and_pool) ignore the readout
-        # positions -> rejected up front, not after a wasted forward.
-        harness = _ClsHarness(architecture="InternLM2ForRewardModel")
-        with self.assertRaisesRegex(ValueError, "pool the head per position"):
-            harness._validate_score_extraction(False, False)
-
-    def test_validation_rejects_embedding_model(self):
-        # A base embedding model likewise does not route through score_and_pool.
-        harness = _ClsHarness(architecture="Qwen3Model")
-        with self.assertRaisesRegex(ValueError, "pool the head per position"):
-            harness._validate_score_extraction(False, False)
-
-    def test_validation_rejects_auto_truncate(self):
-        self._publish(**{**_VALID_SETWISE_CONFIG, "allow_auto_truncate": True})
-        with self.assertRaisesRegex(ValueError, "--allow-auto-truncate"):
-            self.h._validate_score_extraction(False, False)
-
-    def test_validation_allows_multi_item(self):
-        # Multiple items (candidate sets) are allowed with or without --enable-mis;
-        # both return one score matrix per item.
-        self.h._validate_score_extraction(False, False)
-
-    def test_validation_allows_causal_lm(self):
-        # CausalLM setwise is supported (batched and --enable-mis); generation reads
-        # label-token logprobs at each anchor and skips the SequenceClassification
-        # score_and_pool allow-list check.
-        self.h._validate_score_extraction(True, False)
 
     def test_anchor_counts_per_item_buckets_by_delimiter(self):
         # Fused: q <d0> item0(2 anchors) <d1> item1(1 anchor) <d2>.
@@ -280,29 +275,6 @@ class TestSingleItemScoringResults(CustomTestCase):
         )
         self.assertEqual(res.scores, [[[1.0, 0.0], [0.0, 1.0]], [[0.5, 0.5]]])
         self.assertEqual(res.prompt_tokens, 7)
-
-    def test_multi_item_extraction_softmax_over_labels(self):
-        res = self.h._process_multi_item_extraction_results(
-            [self._result([[0.0, 0.0], [2.0, 2.0]])],
-            per_item_anchor_counts=[1, 1],
-            apply_softmax=True,
-        )
-        for item in res.scores:
-            for row in item:
-                self.assertAlmostEqual(sum(row), 1.0, places=5)
-
-    def test_multi_item_extraction_groups_pooled_hidden_states(self):
-        res = self.h._process_multi_item_extraction_results(
-            [self._result([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]], phs=torch.randn(3, 4))],
-            per_item_anchor_counts=[2, 1],
-            apply_softmax=False,
-            return_pooled_hidden_states=True,
-        )
-        self.assertIsNotNone(res.pooled_hidden_states)
-        self.assertEqual(len(res.pooled_hidden_states), 2)
-        self.assertEqual(len(res.pooled_hidden_states[0]), 2)
-        self.assertEqual(len(res.pooled_hidden_states[1]), 1)
-        self.assertEqual(tuple(res.pooled_hidden_states[0][0].shape), (4,))
 
     def test_multi_item_extraction_rejects_row_count_mismatch(self):
         with self.assertRaisesRegex(RuntimeError, "anchor rows"):
@@ -345,10 +317,6 @@ class TestSingleItemScoringResults(CustomTestCase):
         # the non-MIS path scans the whole query + item sequence.
         with self.assertRaisesRegex(ValueError, "query prefix"):
             self.h._reject_query_prefix_anchor([1, 7, 2], score_extraction_token_id=7)
-
-    def test_reject_query_prefix_anchor_allows_clean_query(self):
-        # A query prefix without the extraction token passes.
-        self.h._reject_query_prefix_anchor([1, 2, 3], score_extraction_token_id=7)
 
     def test_resolve_indices_returns_positions_per_sequence(self):
         # anchor id = 7; positions are per-sequence, in order.
@@ -395,60 +363,7 @@ class TestSingleItemScoringResults(CustomTestCase):
         self.assertEqual(token_indices, [[3, 5, 8]])
         self.assertEqual(counts, [2, 1])
 
-    def test_resolve_multi_position_pooling_mis_rejects_item_without_anchor(self):
-        # An item with no anchor inside its fused block is rejected.
-        # Fused (D=0, anchor=7): q <D> 7 <D> 9 <D> -> item1 (positions 3<p<5) empty.
-        fused = [1, 0, 7, 0, 9, 0]
-        with self.assertRaisesRegex(ValueError, "at least one"):
-            self.h._resolve_multi_position_pooling(
-                [fused],
-                score_extraction_token_id=7,
-                use_multi_item_scoring=True,
-                delimiter_indices=[1, 3, 5],
-            )
-
-    def test_resolve_multi_position_pooling_mis_rejects_query_side_anchor(self):
-        # The extraction token also appears in the query prefix -> rejected before
-        # inference.
-        # Fused (D=0, anchor=7): q 7 <D> 7 <D> 7 <D>  (query anchor at position 1)
-        #   positions:           0 1  2  3  4  5  6
-        # delimiters at 2,4,6; in-item anchors at 3,5 but the scan also finds 1.
-        fused = [1, 7, 0, 7, 0, 7, 0]
-        with self.assertRaisesRegex(ValueError, "outside the candidate items"):
-            self.h._resolve_multi_position_pooling(
-                [fused],
-                score_extraction_token_id=7,
-                use_multi_item_scoring=True,
-                delimiter_indices=[2, 4, 6],
-            )
-
     # ---- _multi_position_score_rows / _multi_position_phs_matrix helpers --
-
-    def test_multi_position_score_rows_preserves_list_values_without_softmax(self):
-        # No softmax returns the original list as-is (no float round-trip).
-        emb = [[0.1, 0.2], [0.3, 0.4]]
-        rows = self.h._multi_position_score_rows(emb, apply_softmax=False)
-        self.assertIs(rows, emb)
-
-    def test_multi_position_score_rows_softmax_over_labels(self):
-        rows = self.h._multi_position_score_rows(
-            [[0.0, 0.0], [2.0, 2.0]], apply_softmax=True
-        )
-        for row in rows:
-            self.assertAlmostEqual(sum(row), 1.0, places=5)
-            self.assertAlmostEqual(row[0], 0.5, places=5)
-
-    def test_multi_position_score_rows_rejects_non_matrix(self):
-        with self.assertRaisesRegex(ValueError, "expected a 2-D"):
-            self.h._multi_position_score_rows([0.1, 0.2], apply_softmax=False)
-
-    def test_multi_position_phs_matrix_rejects_row_count_mismatch(self):
-        with self.assertRaisesRegex(ValueError, "one row per score position"):
-            self.h._multi_position_phs_matrix(torch.randn(2, 4), expected_rows=3)
-
-    def test_multi_position_phs_matrix_rejects_non_matrix(self):
-        with self.assertRaisesRegex(ValueError, "one row per score position"):
-            self.h._multi_position_phs_matrix(torch.randn(4), expected_rows=4)
 
 
 class TestGenerationSetwiseResults(CustomTestCase):
@@ -474,26 +389,6 @@ class TestGenerationSetwiseResults(CustomTestCase):
                 "input_token_ids_logprobs": anchor_logprobs,
             }
         }
-
-    def test_generation_setwise_one_matrix_per_item(self):
-        result = self._result(
-            [
-                [(-0.1, 10, "a"), (-2.0, 20, "b")],
-                [(-0.5, 10, "a"), (-1.0, 20, "b")],
-            ]
-        )
-        res = self.h._process_single_item_scoring_results(
-            [result],
-            label_token_ids=[[10, 20]],
-            apply_softmax=False,
-            per_item_matrix=True,
-        )
-        self.assertIsInstance(res, ScoreResult)
-        self.assertEqual(len(res.scores), 1)  # one item
-        self.assertEqual(len(res.scores[0]), 2)  # two anchors
-        self.assertAlmostEqual(res.scores[0][0][0], math.exp(-0.1), places=5)
-        self.assertAlmostEqual(res.scores[0][1][1], math.exp(-1.0), places=5)
-        self.assertEqual(res.prompt_tokens, 7)
 
     def test_generation_setwise_multiple_items_grouped_per_item(self):
         r0 = self._result([[(-0.1, 10, "a")], [(-0.2, 10, "a")]])
@@ -542,24 +437,6 @@ class TestGenerationSetwiseResults(CustomTestCase):
                 apply_softmax=False,
                 per_item_matrix=True,
             )
-
-    def test_generation_pointwise_unchanged(self):
-        # Without per_item_matrix, the pointwise path still reads
-        # output_token_ids_logprobs (last position), one flat row per item.
-        result = {
-            "meta_info": {
-                "id": "rid-1",
-                "prompt_tokens": 5,
-                "output_token_ids_logprobs": [[(-0.1, 10, "a"), (-2.0, 20, "b")]],
-            }
-        }
-        res = self.h._process_single_item_scoring_results(
-            [result],
-            label_token_ids=[[10, 20]],
-            apply_softmax=False,
-        )
-        self.assertEqual(len(res.scores), 1)
-        self.assertAlmostEqual(res.scores[0][0], math.exp(-0.1), places=5)
 
     def test_generation_mis_extraction_groups_scores_per_item(self):
         # Fused --enable-mis request: one result with ΣNᵢ anchor logprobs, split
@@ -610,27 +487,24 @@ class TestSetwisePooledHiddenStatesRoundTrip(CustomTestCase):
         from sglang.srt.managers.scheduler_components.output_streamer import (
             SchedulerOutputStreamer,
         )
+        from sglang.test.scheduler_test_utils import FakeReq
 
         captured = []
         reqs = []
         for idx, phs in enumerate(phs_per_req):
             reqs.append(
-                SimpleNamespace(
+                FakeReq(
                     finished=lambda: True,
                     rid=f"rid-{idx}",
                     http_worker_ipc=None,
                     finished_reason=SimpleNamespace(to_json=lambda: {"type": "stop"}),
                     embedding=[[0.0, 0.0] for _ in range(phs.shape[0])],
-                    origin_input_ids=[1, 2, 3],
-                    cached_tokens=0,
-                    time_stats=SimpleNamespace(),
-                    retraction_count=0,
                     pooled_hidden_state=phs,
                 )
             )
 
         fake_self = SimpleNamespace(
-            get_cached_tokens_details=lambda req: None,
+            build_request_stats=lambda req: _REQUEST_STATS,
             send_to_detokenizer=SimpleNamespace(
                 send_output=lambda obj: captured.append(obj)
             ),

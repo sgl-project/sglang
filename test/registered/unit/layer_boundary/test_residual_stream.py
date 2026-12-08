@@ -18,19 +18,18 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant, StageKind
 from sglang.srt.layers.layer_boundary.output import UnreducedOutput
-from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
 from sglang.srt.layers.layer_boundary.residual.stream import (
     OwedOutput,
     ResidualStream,
 )
 from sglang.srt.layers.layer_boundary.stage import StageBoundary
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.boundary_fixtures import prepare_attention, stub_plan, stub_stage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestResidualStream(CustomTestCase):
@@ -45,6 +44,8 @@ class TestResidualStream(CustomTestCase):
 
     def test_written_input_does_not_repeat_first_stage_initialization(self):
         class Read:
+            completing_fusions = ()
+            bind = None
             is_plain_norm = False
             enters = 0
 
@@ -66,7 +67,7 @@ class TestResidualStream(CustomTestCase):
         steps = StagePath(EntryPath(boundary.prepare, rows), OutputContract(rows), None)
         stage = StageBoundary(
             SimpleNamespace(norm=None),
-            declaration=SimpleNamespace(kind=StageKind.ATTENTION),
+            declaration=SimpleNamespace(kind=StageKind.ATTENTION, row_transport=None),
         )
         value = torch.ones(2, 4)
         hidden, stream = stage._prepare(value, ResidualStream(), None, steps)
@@ -78,6 +79,8 @@ class TestResidualStream(CustomTestCase):
 
     def test_consumer_executes_the_carried_update_not_the_bound_producers(self):
         class Update:
+            bind = None
+            replay_update = None
             is_plain_add = False
             applied_at_exit = False
 
@@ -90,6 +93,8 @@ class TestResidualStream(CustomTestCase):
                 return value + residual + self.increment
 
         class Read:
+            completing_fusions = ()
+            bind = None
             is_plain_norm = False
 
             def update_and_read(self, update, value, residual, norm, **kwargs):
@@ -109,7 +114,7 @@ class TestResidualStream(CustomTestCase):
         steps = StagePath(EntryPath(boundary.prepare, rows), OutputContract(rows), None)
         stage = StageBoundary(
             SimpleNamespace(norm=None),
-            declaration=SimpleNamespace(kind=StageKind.ATTENTION),
+            declaration=SimpleNamespace(kind=StageKind.ATTENTION, row_transport=None),
         )
         for increment in (2, 7):
             with self.subTest(increment=increment):
@@ -209,7 +214,9 @@ class TestResidualStream(CustomTestCase):
             )
 
     def test_snapshot_rejects_stateful_update_without_touching_main_state(self):
-        update = SimpleNamespace(is_plain_add=False, update=Mock())
+        update = SimpleNamespace(
+            is_plain_add=False, update=Mock(), bind=None, replay_update=None
+        )
         stream = ResidualStream(self.residual)
         hidden = stream.record(UnreducedOutput(self.partial, group=self.group), update)
         with self.assertRaisesRegex(NotImplementedError, "plain residual update"):
@@ -344,30 +351,6 @@ class TestResidualStream(CustomTestCase):
         torch.testing.assert_close(captured, expected)
         torch.testing.assert_close(shard, torch.full((2, 4), 3.0))
 
-    def test_final_capture_uses_the_norms_residual_result(self):
-        from sglang.srt.layers.layer_boundary.residual.access import final_norm_pair
-
-        outputs = AuxHiddenStateList()
-        updated = torch.full_like(self.partial, 5.0)
-        normalized = torch.full_like(self.partial, 13.0)
-        norm = Mock(return_value=(normalized, updated))
-        result = final_norm_pair(self.partial, self.residual, norm, outputs.capture)
-        self.assertIs(result, normalized)
-        norm.assert_called_once_with(self.partial, self.residual)
-        updated.zero_()
-        torch.testing.assert_close(outputs[0], torch.full((2, 4), 5.0))
-
-    def test_deepstack_adds_once_after_completing_the_sum(self):
-        hidden = residual_batch.add_to_output(
-            self.hidden,
-            SimpleNamespace(residual_stream=self.stream),
-            torch.full((2, 4), 7.0),
-        )
-        self.assertIs(self.stream.pending.value, hidden)
-        self.assertIs(self.stream.residual, self.residual)
-        torch.testing.assert_close(hidden, torch.full((2, 4), 9.0))
-        self.group.all_reduce.assert_called_once()
-
     def test_handles_cannot_cross_microbatches_or_be_reused_after_take(self):
         other = ResidualStream(self.residual.clone())
         other.record(UnreducedOutput(self.partial.clone(), group=self.group), PLAIN_ADD)
@@ -394,6 +377,8 @@ class TestResidualStream(CustomTestCase):
 
     def test_prepare_releases_the_consumed_contribution(self):
         class Read:
+            completing_fusions = ()
+            bind = None
             is_plain_norm = True
 
             def update_and_read(self, update, value, residual, norm, **kwargs):
@@ -409,7 +394,7 @@ class TestResidualStream(CustomTestCase):
         steps = StagePath(EntryPath(boundary.prepare, rows), OutputContract(rows), None)
         stage = StageBoundary(
             SimpleNamespace(norm=None),
-            declaration=SimpleNamespace(kind=StageKind.ATTENTION),
+            declaration=SimpleNamespace(kind=StageKind.ATTENTION, row_transport=None),
         )
         partial = torch.ones(4, 4)
         partial_ref = weakref.ref(partial)
@@ -467,6 +452,8 @@ class TestBatchStageOwnership(CustomTestCase):
         from sglang.srt.layers.layer_boundary.residual import batch
 
         class Read:
+            completing_fusions = ()
+            bind = None
             is_plain_norm = False
 
             def init_residual(self, value):

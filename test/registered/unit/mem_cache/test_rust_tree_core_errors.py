@@ -1,21 +1,26 @@
 """Native bindings report panics as Python errors and reject poisoned reuse."""
 
 import sys
+from array import array
 
 import pytest
+import torch
 
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.tree_slots import tree_slots_of
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.fixture(params=["production", "inspection"])
 def core_class(request):
     if request.param == "inspection":
-        from rust_unified_tree_core_inspector import RustUnifiedTreeCoreInspector
+        from sglang.test.kits.unified_radix_cache.rust_unified_tree_core_inspector import (
+            RustUnifiedTreeCoreInspector,
+        )
 
         return RustUnifiedTreeCoreInspector
     return RustUnifiedTreeCore
@@ -27,20 +32,94 @@ def _params(**overrides):
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
         page_size=1,
-        tree_components=(ComponentType.FULL,),
+        tree_slots=tree_slots_of((ComponentType.FULL,)),
     )
     params.update(overrides)
     return CacheInitParams(**params)
 
 
-def _raw_binding(core_class, is_eagle=False, component_types=(0,), **overrides):
+def _raw_binding(core_class, is_eagle=False, slots=((0, "token"),), **overrides):
     native = core_class._bindings
     binding_class = (
         native.RustBigramUnifiedTreeCoreBinding
         if is_eagle
         else native.RustUnifiedTreeCoreBinding
     )
-    return binding_class(native.TreeCoreInitParamsBinding(**overrides), component_types)
+    overrides.setdefault("empty_device_indices", torch.empty(0, dtype=torch.int64))
+    return binding_class(native.TreeCoreInitParamsBinding(**overrides), list(slots))
+
+
+@pytest.mark.parametrize("is_eagle", [False, True])
+@pytest.mark.parametrize("mutation", ["reorder", "duplicate", "past_end", "short_key"])
+@pytest.mark.parametrize(
+    "operation",
+    ["match", "full_match", "swa_ranges", "swa_attach", "insert", "begin_insert"],
+)
+def test_native_calls_revalidate_mutated_media_boundaries(
+    core_class, is_eagle, mutation, operation
+):
+    """Malformed mutable params must neither retag cached KV nor alter SWA slots."""
+    core = core_class(
+        _params(
+            is_eagle=is_eagle,
+            enable_media_prefix=True,
+            sliding_window_size=4,
+            tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=4),
+        )
+    )
+    native, binding = core._bindings, core._binding
+    tokens = array("q", range(4 + is_eagle))
+    boundaries = [(2, b"a" * 32)]
+    values = torch.arange(10, 14, dtype=torch.int64)
+    inserted = binding.insert(
+        native.InsertParamsBinding(
+            tokens, values, media_boundaries=boundaries, swa_evicted_seqlen=4
+        )
+    )
+    query = native.MatchParamsBinding(tokens, media_boundaries=boundaries)
+    if operation in ("insert", "begin_insert"):
+        params = native.InsertParamsBinding(tokens, values, media_boundaries=boundaries)
+    else:
+        params = native.MatchParamsBinding(tokens, media_boundaries=boundaries)
+    if mutation == "short_key":
+        params.key = [0, 1]
+    else:
+        offsets = {
+            "reorder": (1, 0),
+            "duplicate": (0, 0),
+            "past_end": (len(tokens),),
+        }[mutation]
+        params.media_boundaries = [(offset, b"a" * 32) for offset in offsets]
+    calls = {
+        "match": (binding.match_prefix, (params,)),
+        "full_match": (binding.match_full_device_prefix, (params,)),
+        "swa_ranges": (binding.swa_tombstone_ranges, (params, 0, 4)),
+        "swa_attach": (binding.attach_swa_window, (params, 0, 4, values)),
+        "insert": (binding.insert, (params,)),
+        "begin_insert": (binding.begin_insert, (params,)),
+    }
+    call, args = calls[operation]
+    with pytest.raises(ValueError, match="media identity offsets must increase"):
+        call(*args)
+
+    # rejection must precede tree mutation or a resumable insert becoming active
+    assert not binding.has_ongoing_insert()
+    assert binding.full_evictable_size() == 4
+    assert core.component_evictable_size(ComponentType.SWA) == 0
+    assert binding.match_full_device_prefix(query)[0] == 4
+    assert (
+        binding.collect_full_device_indices(
+            inserted.last_device_node, binding.root_node_handle(None)
+        ).tolist()
+        == values.tolist()
+    )
+    assert binding.swa_tombstone_ranges(query, 0, 4) == [(0, 4)]
+
+    # valid operations still work after rejecting malformed params
+    assert binding.attach_swa_window(query, 0, 4, values) == []
+    assert binding.match_prefix(query).device_prefix_len == 4
+    assert binding.swa_tombstone_ranges(query, 0, 4) == []
+    core.sanity_check([], [])
 
 
 @pytest.mark.parametrize("is_eagle", [False, True])
@@ -72,27 +151,16 @@ def test_native_panic_is_catchable_and_poisoned_core_stays_unusable(
             core.is_write_back = True
 
 
-def test_native_configuration_and_introspection_use_the_concrete_binding(core_class):
-    core = core_class(_params())
-    assert type(core._binding) is core._binding_class()
-    assert "root_node_handle" in dir(core._binding)
-    assert core.is_write_back is False
-    core.is_write_back = True
-    assert core.is_write_back is True
-    assert core.enable_hicache is False
-    core.enable_storage = True
-    assert core.enable_storage is True
-    core.enable_external_cache_linker = True
-    assert core.enable_external_cache_linker is True
-
-
 @pytest.mark.parametrize("is_eagle", [False, True])
 def test_actual_native_constructor_panic_is_runtime_error(core_class, is_eagle):
     # The raw binding validates window presence; the native SWA constructor
     # asserts positivity. Exercise that actual panic without a Python mock.
     with pytest.raises(RuntimeError, match="swa_sliding_window_size must be positive"):
         _raw_binding(
-            core_class, is_eagle, component_types=(0, 1), swa_sliding_window_size=0
+            core_class,
+            is_eagle,
+            slots=((0, "token"), (1, "window")),
+            swa_sliding_window_size=0,
         )
     assert _raw_binding(core_class, is_eagle).root_node_handle() == 0
 
@@ -127,15 +195,51 @@ def test_python_argument_errors_pass_through_unchanged(core_class, error_type):
     assert binding.root_node_handle() == 0
 
 
-def test_tlru_inspection_panic_is_runtime_error():
-    from rust_unified_tree_core_inspector import RustUnifiedTreeCoreInspector
+@pytest.mark.parametrize("is_eagle", [False, True])
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_empty_indices_keep_the_prototype_device(core_class, is_eagle, device):
+    prototype = torch.empty(0, dtype=torch.int64, device=device)
+    core = _raw_binding(core_class, is_eagle, empty_device_indices=prototype)
+    for reset in (False, True):
+        if reset:
+            core.reset()
+        root = core.root_node_handle()
+        indices = core.collect_full_device_indices(root, root)
+        assert indices.shape == (0,)
+        assert indices.dtype == torch.int64
+        assert indices.device == prototype.device
 
-    config = RustUnifiedTreeCoreInspector._bindings.TlruFloatConfig(
-        1.0, 0.0, integer_estimate=(1 << 127) - 1
+
+@pytest.mark.parametrize(
+    "shape,dtype", [((1,), torch.int64), ((0, 1), torch.int64), ((0,), torch.float32)]
+)
+def test_invalid_empty_indices_are_rejected(core_class, shape, dtype):
+    with pytest.raises(ValueError, match="empty 1-D int64"):
+        _raw_binding(core_class, empty_device_indices=torch.empty(shape, dtype=dtype))
+
+
+@pytest.mark.parametrize("is_eagle", [False, True])
+def test_wrong_device_errors_leave_the_core_usable(core_class, is_eagle):
+    core = _raw_binding(core_class, is_eagle)
+    native = core_class._bindings
+    wrong = torch.empty(2, dtype=torch.int64, device="meta")
+    params = native.InsertParamsBinding(key=array("q", [1, 2]), value=wrong)
+    with pytest.raises(ValueError, match="does not match the tree core device"):
+        core.insert(params)
+    with pytest.raises(ValueError, match="does not match the tree core device"):
+        core.set_component_device_value(core.root_node_handle(), 0, wrong)
+    match = native.MatchParamsBinding(array("q", [1, 2]))
+    with pytest.raises(ValueError, match="does not match the tree core device"):
+        core.attach_swa_window(match, 0, 2, wrong)
+    assert core.root_node_handle() == 0
+    assert core.collect_full_device_indices(0, 0).numel() == 0
+    params.value = torch.tensor([10, 11], dtype=torch.int64)
+    core.insert(params)
+    result = core.match_prefix(match)
+    indices = core.collect_full_device_indices(
+        result.last_device_node_id, core.root_node_handle()
     )
-    with pytest.raises(RuntimeError, match="overflowed i128"):
-        config.inspect_is_tel_safe(1, 0)
-    assert config.inspect_is_tel_safe(0, 0) is False
+    assert indices.tolist() == [10, 11][: 1 if is_eagle else 2]
 
 
 if __name__ == "__main__":

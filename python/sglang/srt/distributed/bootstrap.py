@@ -24,6 +24,7 @@ from sglang.srt.distributed.parallel_state import (
     set_torch_symm_mem_all_reduce,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attn_tp_push_comm import initialize_attn_tp_push_comm
 from sglang.srt.layers.dp_attention import (
     init_dp_gathered_buffer,
     initialize_dp_attention,
@@ -32,7 +33,6 @@ from sglang.srt.layers.layernorm_sp import initialize_layernorm_sp
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
-    get_disagg,
     get_exec,
     get_parallel,
     get_serving,
@@ -41,10 +41,12 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_available_gpu_memory,
+    is_gfx95_supported,
     is_host_cpu_arm64,
     is_npu,
     monkey_patch_p2p_access_check,
 )
+from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.patch_torch import register_sgl_tp_rank
 
@@ -110,9 +112,17 @@ def init_parallel_runtime(
             "through here."
         )
     _PARALLEL_INITIALISED = True
+    # Foundry binds this rank's allocation region before any communicator.
+    get_foundry_adapter().before_parallel_init(device)
 
     tic = time.perf_counter()
     logger.info("Init parallel begin.")
+
+    # NPU: install transfer_to_npu to route torch.cuda.* to torch.npu.*
+    if is_npu():
+        from sglang.srt.hardware_backend.npu.utils import init_npu_backend
+
+        init_npu_backend()
 
     backend = _resolve_backend(device=device)
     if not get_parallel().enable_p2p_check:
@@ -134,7 +144,13 @@ def init_parallel_runtime(
             get_parallel().tp_rank,
         )
         raise
+    if current_platform.is_rocm() and is_gfx95_supported():
+        from sglang.srt.distributed.bootstrap_rocm import reserve_runtime_memory
+
+        reserve_runtime_memory(device=device, gpu_id=get_device().gpu_id)
     maybe_init_shared_mooncake_transfer_engine(gpu_id=get_device().gpu_id)
+    if device == "xpu":
+        _set_xpu_ccl_defaults()
 
     parallel = get_parallel()
     if device == "cpu":
@@ -168,18 +184,27 @@ def init_parallel_runtime(
     ):
         _prewarm_tp_lm_head_all_to_all()
 
-    # EPLB uses the default process group, not the TP/EP coordinators.
-    # Limit warmup to static, single-node full-EP layouts for now.
+    # CUDA EPLB uses the default process group, not the TP/EP coordinators.
+    # Limit warmup to static full-EP layouts for now.
     if (
         device == "cuda"
         and backend == "nccl"
         and get_exec().moe.enable_eplb
         and get_exec().moe.elastic_ep_backend is None
-        and parallel.nnodes == 1
         and parallel.pp_size == 1
         and parallel.moe_ep_size == parallel.tp_size > 1
     ):
         _prewarm_eplb_p2p()
+
+    # Account for NPU EPLB's TP transports before sizing the KV cache.
+    if (
+        device == "npu"
+        and get_exec().moe.enable_eplb
+        and get_exec().moe.elastic_ep_backend is None
+    ):
+        from sglang.srt.hardware_backend.npu.eplb import prewarm_eplb_communication
+
+        prewarm_eplb_communication()
 
     logger.info(f"Init parallel ends. elapsed={time.perf_counter() - tic:.2f} s")
 
@@ -198,10 +223,11 @@ def measure_pre_model_load_memory(*, device: str, is_draft_worker: bool) -> floa
     # Draft workers reuse the target pool config and may exist on only one PP
     # stage; including them in this WORLD reduction would deadlock on absent
     # peers.
+    solo = get_exec().moe.is_ep_offset_joiner  # Solo boot: no WORLD peers yet.
     pre_model_load_memory = get_available_gpu_memory(
         device,
         get_device().gpu_id,
-        distributed=get_world_group().world_size > 1 and not is_draft_worker,
+        distributed=get_world_group().world_size > 1 and not (is_draft_worker or solo),
         cpu_group=get_world_group().cpu_group,
     )
     local_gpu_memory = get_available_gpu_memory(device, get_device().gpu_id)
@@ -225,7 +251,7 @@ def _resolve_backend(*, device: str) -> str:
 
 
 def _resolve_dist_init_method(*, dist_port: int) -> str:
-    # Allow external orchestrators (e.g. trainpi) to override the distributed
+    # Allow external orchestrators to override the distributed
     # init method.  When set to "env://", torch uses MASTER_ADDR/MASTER_PORT
     # env-vars and an externally-created TCPStore, completely avoiding port
     # conflicts with intra-host collocation.
@@ -253,6 +279,14 @@ def _set_all_reduce_flags() -> None:
         # cutedsl has no legacy workspace for tagged groups to reduce over.
         and not uses_cutedsl_ar_fusion()
     )
+
+
+def _set_xpu_ccl_defaults() -> None:
+    # oneCCL reads this when the first communicator is created. On Arc Pro B70 (TP4,
+    # PCIe) it cuts graph-mode decode-size all-reduces from 17-26 us to 15-16 us
+    # and leaves prefill-size ones unchanged; a user-set value wins.
+    if "Arc" in torch.xpu.get_device_name():
+        os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "1")
 
 
 def _set_shm_master_env(dist_init_method: Optional[str]) -> None:
@@ -307,10 +341,14 @@ def _init_parallel_groups(
     tp_rank, pp_rank = parallel.tp_rank, parallel.pp_rank
     is_ep_joiner = get_exec().moe.is_ep_joiner
     is_scale_joiner = get_exec().moe.is_ep_scale_joiner
-    rank_offset = parallel.ep_join_rank_offset if is_scale_joiner else 0
+    is_offset_joiner = get_exec().moe.is_ep_offset_joiner
+    rank_offset = parallel.ep_join_rank_offset if is_offset_joiner else 0
     world_size = (
         rank_offset + tp_size * pp_size if is_scale_joiner else tp_size * pp_size
     )
+    # Recover-into-retired-slot: WORLD is the launch cohort, not tp*pp.
+    if is_offset_joiner and not is_scale_joiner:
+        world_size = (server_args.elastic_ep_initial_size or tp_size) * pp_size
     rank = rank_offset + tp_size * pp_rank + tp_rank
 
     init_distributed_environment(
@@ -325,7 +363,6 @@ def _init_parallel_groups(
         max_world_size=get_parallel().max_ep_size,
     )
     initialize_model_parallel(
-        duplicate_tp_group=get_disagg().enable_pdmux,
         enable_symm_mem=get_exec().comm.enable_symm_mem,
         # Only WORLD is extended during scale-up. The joiner's model-parallel
         # groups are fixed groups local to its launch cohort.
@@ -343,6 +380,10 @@ def init_layer_runtime(*, model_config: ModelConfig) -> None:
     """Size the DP gathered buffer and resolve layernorm SP from the model."""
     init_dp_gathered_buffer(model_config)
     initialize_layernorm_sp(model_config=model_config)
+    initialize_attn_tp_push_comm(
+        hidden_size=model_config.hidden_size,
+        uses_megamoe=get_exec().moe.moe_a2a_backend == "megamoe",
+    )
 
 
 def _prewarm_nccl() -> None:
@@ -385,12 +426,14 @@ def _prewarm_eplb_p2p() -> None:
         )
     for work in dist.batch_isend_irecv(ops):
         work.wait()
+    # The rebalance also all-reduces the recorded expert counts on this group.
+    dist.all_reduce(send.view(torch.int32))
     current_platform.synchronize()
     del ops, send, recv
     current_platform.empty_cache()
     free_after, _ = torch.cuda.mem_get_info()
     logger.info(
-        "EPLB default-group P2P warmup completed in %.3fs "
+        "EPLB default-group P2P and all-reduce warmup completed in %.3fs "
         "(world_size=%d, free memory delta=%.2f MiB)",
         time.perf_counter() - warmup_start,
         world_size,
@@ -402,8 +445,8 @@ def _prewarm_tp_lm_head_all_to_all() -> None:
     """Materialize PyNCCL P2P resources before model-memory accounting."""
     warmup_start = time.perf_counter()
     tp_group = get_tp_group()
-    pynccl_comm = tp_group.pynccl_comm
-    if pynccl_comm is None or not pynccl_comm.available:
+    pynccl_comm = tp_group.get_available_pynccl_comm()
+    if pynccl_comm is None:
         raise RuntimeError(
             "--enable-tp-lm-head-all-to-all requires an available PyNCCL "
             "communicator for CUDA graph capture."

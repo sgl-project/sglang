@@ -26,31 +26,31 @@ from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
+from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
+    pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV3ForCausalLM
 from sglang.srt.models.kimi_vl_moonvit import MLP2, tpool_patch_merger
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.mm_utils import (
     concat_or_single,
     materialize_multimodal_features,
     run_dp_sharded_mrope_vision_model,
 )
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
 )
-from sglang.srt.utils import add_prefix, is_cuda, is_npu
+from sglang.srt.utils import is_cuda, is_npu, is_sail
 
 logger = logging.getLogger(__name__)
 
@@ -622,7 +622,6 @@ class K2VLMultiModalProjector(nn.Module):
         return hidden_states
 
 
-@torch.inference_mode()
 def mm_projection_auto(
     mm_projector: torch.nn.Module,
     vt_output: Sequence[torch.Tensor],
@@ -630,6 +629,11 @@ def mm_projection_auto(
     """Project MoonViT's per-image outputs into one flattened (tokens, dim) feature."""
     projected = mm_projector(concat_or_single(vt_output, dim=0))
     return projected.reshape(-1, projected.shape[-1])
+
+
+def _fused_moe_text_config(hf_config):
+    """Return the nested fusable MoE config, or None for other branches."""
+    return None if hf_config.encoder_only else hf_config.text_config
 
 
 class KimiK25ForConditionalGeneration(nn.Module):
@@ -646,11 +650,19 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
-        if hf_config.encoder_only:
+        text_config = _fused_moe_text_config(hf_config)
+        if text_config is None:
             return None
         return DeepseekV3ForCausalLM.shared_experts_fusion_disable_reason(
-            hf_config.text_config, quant_config
+            text_config, quant_config
         )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        text_config = _fused_moe_text_config(hf_config)
+        if text_config is None:
+            return 0
+        return DeepseekV3ForCausalLM.num_fusable_shared_experts(text_config)
 
     def __init__(
         self,
@@ -677,13 +689,17 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
         self.language_model = None
         if not config.encoder_only:
+            # ModelSlim / Quark quant configs match layers by the checkpoint's
+            # full names, so the language model must carry the same prefix.
+            # SAIL's MXFP4 and W8A8-INT8 configs follow the same convention.
+            prefix_config = (ModelSlimConfig, QuarkConfig)
+            if is_sail():
+                prefix_config += (Mxfp4Config, W8A8Int8Config)
             self.language_model = DeepseekV3ForCausalLM(
                 config.text_config,
                 quant_config,
                 prefix=(
-                    "language_model"
-                    if isinstance(quant_config, (ModelSlimConfig, QuarkConfig))
-                    else ""
+                    "language_model" if isinstance(quant_config, prefix_config) else ""
                 ),
             )
 
@@ -769,8 +785,7 @@ class KimiK25ForConditionalGeneration(nn.Module):
         return mm_projection_auto(self.mm_projector, image_embeds)
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
+        return pad_mm_tokens(input_ids, mm_inputs)
 
     @property
     def start_layer(self) -> int:

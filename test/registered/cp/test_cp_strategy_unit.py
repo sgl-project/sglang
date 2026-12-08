@@ -1,21 +1,15 @@
 import unittest
 from contextlib import contextmanager
+from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.base import (
-    ContextParallelStrategyKind,
-    get_cp_strategy,
-    get_cp_strategy_kind,
     init_cp_strategy,
-    is_cp_enabled,
-    is_interleave,
-    is_zigzag,
 )
-from sglang.srt.layers.cp.bcg import PrefillCPBCGInput
+from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import (
     get_cp_padding_align_size,
@@ -24,24 +18,19 @@ from sglang.srt.layers.cp.padding import (
 )
 from sglang.srt.layers.cp.utils import (
     cp_split_before_forward,
-    is_cp_active,
-    prepare_cp_forward,
 )
 from sglang.srt.layers.cp.zigzag import ZigzagCPStrategy
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
-    ForwardMode,
-)
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _ExtendMode:
@@ -58,69 +47,13 @@ class _FakeCPGroup:
         torch.cat(self.all_rank_tensors, dim=0, out=output)
 
 
-class TestCPStrategyUnit(CustomTestCase):
-    def tearDown(self):
-        init_cp_strategy(enable_prefill_cp=False, cp_size=1, cp_strategy="zigzag")
-
-    def test_strategy_kind_maps_cli_values(self):
-        self.assertEqual(ContextParallelStrategyKind.NONE.value, 0)
-        self.assertEqual(
-            ContextParallelStrategyKind.from_string("zigzag"),
-            ContextParallelStrategyKind.ZIGZAG,
-        )
-        self.assertEqual(
-            ContextParallelStrategyKind.from_string("interleave"),
-            ContextParallelStrategyKind.INTERLEAVE,
-        )
-        self.assertEqual(ContextParallelStrategyKind.ZIGZAG.cli_value, "zigzag")
-        self.assertEqual(ContextParallelStrategyKind.INTERLEAVE.cli_value, "interleave")
-
-    def test_init_cp_strategy_binds_zigzag_strategy(self):
-        init_cp_strategy(
-            enable_prefill_cp=True,
-            cp_size=4,
-            cp_strategy="zigzag",
-        )
-
-        self.assertTrue(is_cp_enabled())
-        self.assertTrue(is_zigzag())
-        self.assertFalse(is_interleave())
-        self.assertEqual(get_cp_strategy_kind(), ContextParallelStrategyKind.ZIGZAG)
-
-    def test_get_cp_strategy_is_initialized_under_cp(self):
-        init_cp_strategy(
-            enable_prefill_cp=True,
-            cp_size=4,
-            cp_strategy="interleave",
-        )
-
-        self.assertIsNotNone(get_cp_strategy())
-        self.assertTrue(is_cp_enabled())
-        self.assertTrue(is_interleave())
-
-    def test_hip_dsa_cp_is_deepseek_v4_only(self):
-        utils = "sglang.srt.layers.attention.dsa.utils"
-        model_config = "sglang.srt.configs.model_config"
-        parallel = SimpleNamespace(attn_cp_size=2)
-        config = SimpleNamespace(hf_config=SimpleNamespace())
-        for is_v4 in (True, False):
-            with (
-                self.subTest(is_v4=is_v4),
-                patch(f"{utils}.get_parallel", return_value=parallel),
-                patch(f"{utils}.process_model_config", return_value=config),
-                patch(f"{utils}.is_hip", return_value=True),
-                patch(f"{model_config}.is_deepseek_dsa", return_value=not is_v4),
-                patch(f"{model_config}.is_deepseek_v4", return_value=is_v4),
-            ):
-                self.assertEqual(is_dsa_enable_prefill_cp(), is_v4)
-
-
 class TestPrefillCPBCGReplay(CustomTestCase):
     def tearDown(self):
         init_cp_strategy(enable_prefill_cp=False, cp_size=1, cp_strategy="zigzag")
 
     def _make_runner(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(model=SimpleNamespace(vision=None))
         runner._is_full_backend = False
         runner.enable_lora = False
         runner._capture_chunked_prefix = False
@@ -129,6 +62,7 @@ class TestPrefillCPBCGReplay(CustomTestCase):
         runner.capture_hidden_mode = CaptureHiddenMode.NULL
         runner.capture_num_tokens = [2048, 2304]
         runner.max_context_size = None
+        runner.max_seq_len = None
         runner.max_num_tokens = 2304
         runner.enable_cp_bcg_capture = True
         return runner
@@ -148,6 +82,7 @@ class TestPrefillCPBCGReplay(CustomTestCase):
             seq_lens_cpu=[1534, 161, 353],
             extend_seq_lens_cpu=[1534, 161, 353],
             extend_prefix_lens_cpu=[0, 0, 0],
+            bidir_blocks=None,
         )
 
     def _enable_zigzag(self):
@@ -157,108 +92,33 @@ class TestPrefillCPBCGReplay(CustomTestCase):
             cp_strategy="zigzag",
         )
 
-    def test_local_capacity_overflow_uses_next_capture_bucket(self):
+    def test_interleave_replay_uses_total_tokens_across_requests(self):
+        """A captured token shape remains reusable when request boundaries change."""
         runner = self._make_runner()
-        runner.capture_num_tokens.append(2560)
-        runner.max_num_tokens = 2560
-        runner.prefill_cp_bcg_input = PrefillCPBCGInput(
-            input_embeds=torch.empty(0),
-            positions=torch.empty(0),
-            bucket_local_tokens={2048: 512, 2304: 576, 2560: 640},
-        )
-        forward_batch = self._make_forward_batch()
-        self._enable_zigzag()
-
-        with (
-            patch(
-                "sglang.srt.layers.cp.bcg.get_cp_padding_align_size",
-                return_value=8,
-            ),
-        ):
-            selected_buckets = []
-            for cp_rank in range(4):
-                with get_parallel().override(attn_cp_rank=cp_rank, attn_cp_size=4):
-                    selected_buckets.append(
-                        runner.prefill_cp_bcg_input.select_replay_bucket_for_batch(
-                            num_tokens=2048,
-                            extend_seq_lens=[1534, 161, 353],
-                            capture_num_tokens=runner.capture_num_tokens,
-                            max_padding_factor=2,
-                        )
-                    )
-
-            self.assertEqual(selected_buckets, [2304, 2304, 2304, 2304])
-            with get_parallel().override(attn_cp_rank=0, attn_cp_size=4):
-                self.assertTrue(runner.can_run_graph(forward_batch))
-
-    def test_bucket_search_preserves_two_x_padding_limit(self):
-        runner = self._make_runner()
-        runner.prefill_cp_bcg_input = PrefillCPBCGInput(
+        runner.prefill_cp_bcg_input = InterleaveCPBCGInput(
             input_embeds=torch.empty(0),
             positions=torch.empty(0),
             bucket_local_tokens={2048: 512, 2304: 576},
         )
-
-        self.assertIsNone(
-            runner.prefill_cp_bcg_input.select_replay_bucket(
-                num_tokens=1024,
-                required_local_tokens=520,
-                capture_num_tokens=runner.capture_num_tokens,
-                max_padding_factor=2,
-            )
-        )
-
-    def test_bucket_search_falls_back_when_no_capture_has_capacity(self):
-        runner = self._make_runner()
-        runner.prefill_cp_bcg_input = PrefillCPBCGInput(
-            input_embeds=torch.empty(0),
-            positions=torch.empty(0),
-            bucket_local_tokens={2048: 512, 2304: 516},
-        )
-        forward_batch = self._make_forward_batch()
-        self._enable_zigzag()
-
-        with (
-            get_parallel().override(attn_cp_rank=0, attn_cp_size=4),
-            patch(
-                "sglang.srt.layers.cp.bcg.get_cp_padding_align_size",
-                return_value=8,
-            ),
-        ):
-            self.assertFalse(runner.can_run_graph(forward_batch))
-
-    def test_load_batch_uses_selected_larger_bucket(self):
-        class StopAfterRecordingFill(Exception):
-            pass
-
-        class RecordingRegistry:
-            padded_num_tokens = None
-
-            def fill_from(self, _source, **kwargs):
-                self.padded_num_tokens = kwargs["padded_num_tokens"]
-                raise StopAfterRecordingFill
-
-        runner = self._make_runner()
-        runner.prefill_cp_bcg_input = PrefillCPBCGInput(
-            input_embeds=torch.empty(0),
-            positions=torch.empty(0),
-            bucket_local_tokens={2048: 512, 2304: 576},
-        )
-        runner.buffer_registry = RecordingRegistry()
-        forward_batch = self._make_forward_batch()
-        self._enable_zigzag()
-
-        with (
-            get_parallel().override(attn_cp_rank=0, attn_cp_size=4),
-            patch(
-                "sglang.srt.layers.cp.bcg.get_cp_padding_align_size",
-                return_value=8,
-            ),
-            self.assertRaises(StopAfterRecordingFill),
-        ):
-            runner.load_batch(forward_batch)
-
-        self.assertEqual(runner.buffer_registry.padded_num_tokens, 2304)
+        batch = self._make_forward_batch()
+        init_cp_strategy(enable_prefill_cp=True, cp_size=4, cp_strategy="interleave")
+        for rank in range(4):
+            with (
+                self.subTest(rank=rank),
+                get_parallel().override(attn_cp_rank=rank, attn_cp_size=4),
+            ):
+                # Uneven request boundaries must not round each request up
+                # independently: interleave shards their concatenation.
+                self.assertEqual(
+                    runner.prefill_cp_bcg_input.required_local_tokens(
+                        batch.extend_seq_lens_cpu
+                    ),
+                    512,
+                )
+                self.assertTrue(runner.can_run_graph(batch))
+        with get_parallel().override(attn_cp_rank=0, attn_cp_size=4):
+            batch.extend_prefix_lens_cpu = [0, 1, 0]
+            self.assertTrue(runner.can_run_graph(batch))
 
 
 class TestCPZigzagStrategy(CustomTestCase):
@@ -288,22 +148,6 @@ class TestCPZigzagStrategy(CustomTestCase):
             extend_seq_lens_cpu=extend_seq_lens,
             attn_cp_metadata=metadata,
         )
-
-    def test_is_cp_active(self):
-        active_batch = SimpleNamespace(
-            input_ids=torch.arange(8),
-            forward_mode=_ExtendMode(),
-            extend_seq_lens_cpu=[8],
-        )
-        inactive_batch = SimpleNamespace(
-            input_ids=torch.arange(7),
-            forward_mode=_ExtendMode(),
-            extend_seq_lens_cpu=[7],
-        )
-
-        with patch.dict("os.environ", {"SGLANG_ENABLE_CP_V2": "0"}):
-            self.assertTrue(is_cp_active(active_batch))
-            self.assertFalse(is_cp_active(inactive_batch))
 
     def _expected_metadata(self, *, rank, cp_size, seq_lens, extend_seq_lens):
         bs = len(extend_seq_lens)
@@ -416,6 +260,28 @@ class TestCPZigzagStrategy(CustomTestCase):
                 torch.tensor(expected["actual_seq_q_next_list"]).cumsum(dim=0).tolist()
             ),
         )
+        q_prev = expected["actual_seq_q_prev_list"]
+        q_next = expected["actual_seq_q_next_list"]
+        kv_prev = expected["kv_len_prev_list"]
+        kv_next = expected["kv_len_next_list"]
+        expected_tensors = {
+            "kv_len_prev_tensor": kv_prev,
+            "kv_len_next_tensor": kv_next,
+            "actual_seq_q_prev_tensor": q_prev,
+            "actual_seq_q_next_tensor": q_next,
+            "actual_seq_q_combined_tensor": q_prev + q_next,
+            "kv_len_combined_tensor": kv_prev + kv_next,
+            "cu_seqlens_kv_prev_tensor": [0] + list(accumulate(kv_prev)),
+            "cu_seqlens_kv_next_tensor": [0] + list(accumulate(kv_next)),
+            "cu_seqlens_q_combined_tensor": [0] + list(accumulate(q_prev + q_next)),
+            "cu_seqlens_kv_combined_tensor": [0] + list(accumulate(kv_prev + kv_next)),
+        }
+        for name, values in expected_tensors.items():
+            tensor = getattr(metadata, name)
+            self.assertEqual(tensor.dtype, torch.int32, name)
+            self.assertEqual(tensor.cpu().tolist(), values, name)
+            # Views of the shared upload buffer keep 16-byte alignment.
+            self.assertEqual(tensor.data_ptr() % 16, 0, name)
 
     def _padded_rank_tensors(self, x, *, cp_size, seq_lens, extend_seq_lens):
         per_rank = []
@@ -600,88 +466,6 @@ class TestCPZigzagStrategy(CustomTestCase):
                 )
             )
 
-    def test_zigzag_materialize_full_kv_gathers_once_and_preserves_swa_location(self):
-        key = torch.arange(6).view(3, 2)
-        value = torch.arange(9).view(3, 3) + 10
-        local_kv = torch.cat([key, value], dim=-1)
-        cache_loc = torch.arange(3)
-        swa_loc = torch.arange(5) + 16
-        forward_batch = SimpleNamespace(
-            out_cache_loc=cache_loc,
-            out_cache_loc_is_physical=False,
-            encoder_out_cache_loc=torch.arange(3) + 32,
-        )
-        layer = SimpleNamespace(
-            is_cross_attention=False,
-            k_scale="key-scale",
-            v_scale="value-scale",
-        )
-        writes = []
-        pool = SimpleNamespace(set_kv_buffer=lambda *args: writes.append(args))
-        strategy = ZigzagCPStrategy(cp_size=2)
-
-        with (
-            patch.object(strategy, "gather_kv_cache", return_value=local_kv) as gather,
-            patch(
-                "sglang.srt.layers.cp.zigzag.get_token_to_kv_pool",
-                return_value=pool,
-            ),
-        ):
-            strategy.materialize_full_kv(forward_batch, layer, key, value, swa_loc)
-
-        gather.assert_called_once()
-        gathered_kv, gathered_forward_batch = gather.call_args.args
-        self.assertTrue(gathered_kv.is_contiguous())
-        self.assertTrue(torch.equal(gathered_kv, local_kv))
-        self.assertIs(gathered_forward_batch, forward_batch)
-        self.assertEqual(len(writes), 1)
-        written_layer, write_loc, written_key, written_value, k_scale, v_scale = writes[
-            0
-        ]
-        self.assertIs(written_layer, layer)
-        self.assertIsInstance(write_loc, KVWriteLoc)
-        self.assertIs(write_loc.loc, cache_loc)
-        self.assertTrue(torch.equal(write_loc.swa_loc, swa_loc[:3]))
-        self.assertTrue(written_key.is_contiguous())
-        self.assertTrue(written_value.is_contiguous())
-        self.assertTrue(torch.equal(written_key, key))
-        self.assertTrue(torch.equal(written_value, value))
-        self.assertEqual((k_scale, v_scale), ("key-scale", "value-scale"))
-
-    def test_zigzag_attention_dispatch_runs_prev_then_next(self):
-        cp_size = 2
-        seq_lens = [8]
-        extend_seq_lens = [8]
-        metadata = self._metadata_for_rank(
-            0,
-            cp_size=cp_size,
-            seq_lens=seq_lens,
-            extend_seq_lens=extend_seq_lens,
-        )
-        fb = SimpleNamespace(attn_cp_metadata=metadata)
-        q = torch.arange(4 * 2).view(4, 2)
-        calls = []
-
-        def attn_fn(q_chunk, cu_seqlens_q, cache_seqlens, max_seqlen_q):
-            calls.append(
-                (
-                    q_chunk.clone(),
-                    cu_seqlens_q.clone(),
-                    cache_seqlens.clone(),
-                    max_seqlen_q,
-                )
-            )
-            return q_chunk + 100
-
-        out = ZigzagCPStrategy(cp_size=cp_size).run_attention(
-            q, fb, device=torch.device("cpu"), attn_fn=attn_fn
-        )
-
-        self.assertEqual(len(calls), 2)
-        self.assertTrue(torch.equal(calls[0][0], q[:2]))
-        self.assertTrue(torch.equal(calls[1][0], q[2:]))
-        self.assertTrue(torch.equal(out, q + 100))
-
     def test_zigzag_combined_attention_matches_two_half_reference(self):
         def reference_attention(
             q,
@@ -784,6 +568,15 @@ class TestCPZigzagStrategy(CustomTestCase):
                     combined_out, two_half_out, atol=1e-5, rtol=1e-5
                 )
 
+    def _can_apply_with_backend(self, attention_backend, backend):
+        strategy = ZigzagCPStrategy(cp_size=2)
+        fb = SimpleNamespace(forward_mode=_ExtendMode(), extend_seq_lens_cpu=[8])
+        with (
+            get_context().override_server_args(attention_backend=attention_backend),
+            forward_context(ForwardContext(attn_backend=backend)),
+        ):
+            return strategy.can_apply(8, fb), strategy.can_apply(8, fb)
+
 
 class TestCPInterleaveStrategy(CustomTestCase):
     def setUp(self):
@@ -871,56 +664,6 @@ class TestCPInterleaveStrategy(CustomTestCase):
             get_parallel().override(attn_cp_group=object()),
         ):
             yield
-
-    def test_interleave_metadata_supports_shared_padding(self):
-        metadata = InterleaveCPStrategy(cp_size=4).build_metadata(
-            num_tokens=10,
-            seqs_len=[10],
-            extend_seqs_len=[10],
-        )
-
-        self.assertEqual(metadata.per_rank_actual_token, [3, 3, 2, 2])
-        with patch(
-            "sglang.srt.layers.cp.padding.get_cp_padding_align_size",
-            return_value=4,
-        ):
-            pad_logical_token_to_physical(metadata)
-
-        self.assertEqual(metadata.per_rank_logical_token, [3, 3, 2, 2])
-        self.assertEqual(metadata.per_rank_actual_token, [4, 4, 4, 4])
-        self.assertEqual(metadata.max_rank_len, [4, 4, 4, 4])
-
-    def test_prepare_cp_forward_sizes_gather_buffer_for_all_cp_ranks(self):
-        forward_batch = SimpleNamespace(
-            input_ids=torch.arange(10),
-            positions=torch.arange(10),
-            forward_mode=_ExtendMode(),
-            seq_lens_cpu=[10],
-            extend_seq_lens_cpu=[10],
-            attn_cp_metadata=None,
-            global_num_tokens_cpu=[10],
-            out_cache_loc=None,
-        )
-
-        with (
-            get_parallel().override(
-                attn_cp_rank=2, attn_cp_size=4, enable_cp_tp_group_sharing=False
-            ),
-            patch(
-                "sglang.srt.layers.cp.padding.get_cp_padding_align_size",
-                return_value=4,
-            ),
-            patch(
-                "sglang.srt.layers.dp_attention.set_local_dp_buffer_len"
-            ) as set_buffer_len,
-        ):
-            prepare_cp_forward(forward_batch)
-
-        self.assertEqual(
-            forward_batch.attn_cp_metadata.per_rank_actual_token,
-            [4, 4, 4, 4],
-        )
-        set_buffer_len.assert_called_once_with(16)
 
     def test_interleave_shards_hidden_states_and_position_ids(self):
         cp_size = 4
