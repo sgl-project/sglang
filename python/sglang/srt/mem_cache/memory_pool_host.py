@@ -19,13 +19,12 @@ from sglang.srt.mem_cache.pool_host._kvcacheio import (
     unavailable_stub,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
-_is_mps = is_mps()
 _dsv4_mla_unavailable_reason: Optional[str] = None
 if _is_xpu:
     try:

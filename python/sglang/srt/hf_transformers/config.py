@@ -30,6 +30,11 @@ from sglang.srt.configs.model_config_parser_registry import (
     get_model_config_parser,
     register_model_config_parser,
 )
+from sglang.srt.configs.qwen4_exp import (
+    QWEN4_MODEL_TYPES,
+    Qwen4ExpConfig,
+    normalize_qwen4_config_dict,
+)
 from sglang.srt.configs.speculators import (
     normalize_speculators_qwen3_dense_dspark_config,
 )
@@ -173,6 +178,15 @@ def _try_load_speculators_qwen3_dense_config(model, config_dict, unused_kwargs):
     return config
 
 
+def _try_load_qwen4_config(model, config_dict, unused_kwargs):
+    normalized = normalize_qwen4_config_dict(config_dict)
+    if normalized is None:
+        return None
+    config = Qwen4ExpConfig.from_dict(normalized, **unused_kwargs)
+    config._name_or_path = str(model)
+    return config
+
+
 def _try_load_longcat_config(
     model, revision: Optional[str], config_dict: dict, **kwargs
 ):
@@ -241,6 +255,8 @@ class HfModelConfigParser(ModelConfigParserBase):
         config = _try_load_speculators_qwen3_dense_config(
             model, config_dict, unused_kwargs
         )
+        if config is None:
+            config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
         if config is None:
             config = _try_load_longcat_config(
                 model, revision, config_dict=config_dict, **kwargs
@@ -322,7 +338,9 @@ class HfModelConfigParser(ModelConfigParserBase):
             from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
             from sglang.srt.configs.mamba2 import Mamba2Config
 
-            if not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
+            if config_dict.get("model_type") in QWEN4_MODEL_TYPES:
+                config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
+            elif not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
                 config = _CONFIG_REGISTRY[model_type].from_pretrained(
                     model, revision=revision
                 )
@@ -405,7 +423,9 @@ def get_config(
 
     if model_config_parser == "auto":
         # `model` is post-rewrite (gguf parent / runai uri / remote pull).
-        model_config_parser = "mistral" if is_mistral_model(model) else "hf"
+        model_config_parser = (
+            "mistral" if is_mistral_model(model, revision=revision) else "hf"
+        )
 
     parser = get_model_config_parser(model_config_parser)
     try:
