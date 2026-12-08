@@ -157,7 +157,14 @@ class EagerRunner(BaseRunner):
             num_tokens_per_req = mr.decode_num_tokens_per_req()
         return (
             self._alloc_dummy_decode_buffers(
-                self._eager_max_bs, num_tokens_per_req=num_tokens_per_req
+                self._eager_max_bs,
+                num_tokens_per_req=num_tokens_per_req,
+                # The autotune forward runs with run_lm_head=False
+                # (_flashinfer_autotune), so it never touches the FP32
+                # (max_bs*width, vocab_size) logits buffer. Allocating it here
+                # would reserve ~297 MiB (bs=512, vocab 152k) of HBM for nothing
+                # and keep it alive across maybe_flashinfer_autotune_extend().
+                allocate_logits_buffer=False,
             ),
             self._eager_max_bs,
         )

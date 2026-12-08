@@ -297,6 +297,9 @@ class BaseRunner(ABC):
                 "_autotune_buffers() must return a reusable buffer set for autotune"
             )
             self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
+            # The decode-shaped scratch set is dead after autotune; release it
+            # before the extend pass allocates its own buffers.
+            del buffers
             maybe_flashinfer_autotune_extend(
                 self, decode_num_tokens=self._decode_autotune_num_tokens(batch_size)
             )
