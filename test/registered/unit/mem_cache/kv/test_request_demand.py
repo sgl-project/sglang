@@ -725,6 +725,7 @@ def _window_rows_beside_the_locked_prompt(
     interval=8,
     overlap=True,
     running_pricings=None,
+    publications=None,
 ):
     """The most window rows one request makes unavailable from its last
     admission on, past what was unavailable then, and the window demand that
@@ -737,7 +738,9 @@ def _window_rows_beside_the_locked_prompt(
     the allocation, and the last chunk enters the tree after the first decode
     step is allocated. With ``running_pricings`` (a list), each re-pricing
     also appends the window tokens `request_demand` gives and the ones
-    `ChainPrefillBudget.reserve_running_windows` commits."""
+    `ChainPrefillBudget.reserve_running_windows` commits. With
+    ``publications`` (a list), each prefix the request publishes into the tree
+    is appended."""
     from array import array
 
     from sglang.srt.managers.req import Req
@@ -867,16 +870,19 @@ def _window_rows_beside_the_locked_prompt(
         def into_tree(end):
             req.extend_end = end
             cache.checkpoint_into_tree(req, up_to=end)
+            if publications is not None:
+                publications.append(end)
 
         trace, running = [], []
 
         def record():
             trace.append(unavailable())
 
-        allocated = start
+        first_chunk_start = allocated = start
         while start < prompt:
-            if allocated > start:
-                # The previous chunk enters the tree as the next is scheduled.
+            if start > first_chunk_start:
+                # The previous chunk enters the tree as the next is scheduled
+                # (`Scheduler.stash_chunked_request`).
                 into_tree(start)
             committed = budget.request_demand(
                 prompt - start, new_tokens, chunk_limit=chunk, cached_tokens=start
@@ -973,6 +979,13 @@ class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
                     self.assertLessEqual(growth, committed)
                     for later, recommitted in running:
                         self.assertLessEqual(later, recommitted)
+        # Each earlier chunk is published before the next is scheduled, so the
+        # last admission's cached rows are the tree's, not the request's.
+        publications = []
+        _window_rows_beside_the_locked_prompt(
+            prefix=0, prompt=132, chunk=64, release=False, publications=publications
+        )
+        self.assertEqual(publications[:2], [64, 128])
         growth, committed, running = _window_rows_beside_the_locked_prompt(
             prefix=96, prompt=104, chunk=64, release=False
         )
