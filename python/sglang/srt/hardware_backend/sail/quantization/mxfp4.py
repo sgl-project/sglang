@@ -23,6 +23,7 @@ from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.parameter import GroupQuantScaleParameter, ModelWeightParameter
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import get_device_sm, is_sail
 
 _is_sail = is_sail()
@@ -46,8 +47,39 @@ def mega_moe_precision() -> str:
     return "fp8xmxfp4" if w4a8 else "bf16xmxfp4" if w4a16 else "mxf4xmxf4"
 
 
-def process_mega_moe_weights(layer, *, mma_type: str, with_bias: bool) -> None:
+def validate_mega_moe_eplb(mma_type: str, enable_eplb: bool) -> None:
+    if mma_type == "fp8xmxfp4" and enable_eplb:
+        raise ValueError(
+            "SAIL W4A8 MegaMoE does not support --enable-eplb: inverse scales "
+            "are bank-local and cannot follow mixed-source expert migration."
+        )
+
+
+def _raw_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
+    """Normalize raw E8M0 bytes or FP32 multipliers from mixed FP8 checkpoints."""
+    if scales.dtype == torch.uint8:
+        return scales.contiguous()
+    if scales.dtype == getattr(torch, "float8_e8m0fnu", None):
+        return scales.view(torch.uint8).contiguous()
+    if scales.dtype != torch.float32:
+        raise ValueError("SAIL MegaMoE requires raw E8M0 or FP32 MXFP4 scales.")
+    exponents = scales.contiguous().view(torch.int32).bitwise_right_shift(23)
+    restored = torch.ldexp(torch.ones_like(scales), exponents - 127)
+    if not torch.equal(scales, restored) or not bool((exponents < 255).all()):
+        raise ValueError("SAIL MegaMoE MXFP4 scales must be finite E8M0 powers of two.")
+    return exponents.to(torch.uint8)
+
+
+def process_mega_moe_weights(
+    layer,
+    *,
+    mma_type: str,
+    with_bias: bool,
+    scale_names: Tuple[str, str] = ("w13_weight_scale", "w2_weight_scale"),
+) -> None:
     """Build SAIL MegaMoE weights before regular scale preprocessing."""
+    if mma_type == "fp8xmxfp4":
+        validate_mega_moe_eplb(mma_type, get_exec().moe.enable_eplb)
     if getattr(layer, "_mega_moe_weights_built", False):
         return
     if with_bias:
@@ -62,16 +94,17 @@ def process_mega_moe_weights(layer, *, mma_type: str, with_bias: bool) -> None:
             "bf16xmxfp4": "transform_weights_for_w4a16_mega_moe",
         }[mma_type],
     )
+    w13_scale, w2_scale = (getattr(layer, name) for name in scale_names)
     l1_pair, l2_pair = transform(
-        (layer.w13_weight.data, torch.stack(list(layer.w13_weight_scale))),
-        (layer.w2_weight.data, torch.stack(list(layer.w2_weight_scale))),
+        (layer.w13_weight.data.view(torch.uint8), _raw_mxfp4_scales(w13_scale.data)),
+        (layer.w2_weight.data.view(torch.uint8), _raw_mxfp4_scales(w2_scale.data)),
     )
     layer.mega_l1_weights = l1_pair
     layer.mega_l2_weights = l2_pair
     layer.w13_weight.data = l1_pair[0]
-    layer.w13_weight_scale.data = l1_pair[1]
+    w13_scale.data = l1_pair[1]
     layer.w2_weight.data = l2_pair[0]
-    layer.w2_weight_scale.data = l2_pair[1]
+    w2_scale.data = l2_pair[1]
     layer._mega_moe_mma_type = mma_type
     layer._mega_moe_weights_localized = True
     layer._mega_moe_weights_built = True

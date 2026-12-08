@@ -353,6 +353,18 @@ def forward_mega_moe(
         return forward_sail_mega_moe(
             moe, hidden_states, forward_batch, input_ids_global
         )
+    return _forward_mega_moe(
+        moe,
+        hidden_states,
+        forward_batch,
+        input_ids_global,
+        routed_forward=_run_mega_routed,
+    )
+
+
+def _forward_mega_moe(
+    moe, hidden_states, forward_batch, input_ids_global, *, routed_forward
+):
     num_tokens = hidden_states.shape[0]
     fused_shared = moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
@@ -381,7 +393,7 @@ def forward_mega_moe(
             else nullcontext()
         ),
     ):
-        y = _run_mega_routed(
+        y = routed_forward(
             moe,
             hidden_states,
             forward_batch,
@@ -417,7 +429,7 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
     )
 
 
-def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
+def allocate_mega_moe_buffers(model: torch.nn.Module, *, forward_stream=None) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
     a2a_backend = get_moe_a2a_backend()
@@ -425,19 +437,27 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
         return
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
+    allocation_scope = nullcontext()
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+            mega_moe_allocation_stream,
+        )
+
+        allocation_scope = mega_moe_allocation_stream(forward_stream)
     buffers = {}
-    for module in model.modules():
-        if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
-            module.experts
-        ):
-            buf = _mega_moe_buffer(module)
-            buffers[id(buf)] = buf
-        elif callable(getattr(module, "mega_moe_buffer", None)) and (
-            is_mega_moe_experts_ready(module.experts)
-        ):
-            # A model-owned MoE block that sizes its own buffer.
-            buf = module.mega_moe_buffer()
-            buffers[id(buf)] = buf
+    with allocation_scope:
+        for module in model.modules():
+            if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
+                module.experts
+            ):
+                buf = _mega_moe_buffer(module)
+                buffers[id(buf)] = buf
+            elif callable(getattr(module, "mega_moe_buffer", None)) and (
+                is_mega_moe_experts_ready(module.experts)
+            ):
+                # A model-owned MoE block that sizes its own buffer.
+                buf = module.mega_moe_buffer()
+                buffers[id(buf)] = buf
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "

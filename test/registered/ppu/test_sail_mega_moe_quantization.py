@@ -73,6 +73,7 @@ def args(**overrides):
         chunked_prefill_size=32,
         max_prefill_tokens=32,
         enable_prefill_cp=False,
+        enable_eplb=False,
     )
     return NS(**(values | overrides))
 
@@ -147,7 +148,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         )
         self.stack.enter_context(
             patch.object(
-                config,
+                hook,
                 "attn_dp_enabled_of",
                 side_effect=lambda cfg: cfg.attn_dp_size > 1,
             )
@@ -385,6 +386,45 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         with patch("torch.cuda.current_stream", return_value="stream1"):
             self.assertIsNot(a, workspace("fp8xfp8"))
 
+    def test_fp8_workspace_preallocation_reuses_the_serving_stream(self):
+        """Preallocation on the forward stream avoids another serving workspace."""
+        default_stream, forward_stream = Mock(), Mock()
+        active_stream = [default_stream]
+        group = object()
+
+        @contextmanager
+        def stream_scope(stream):
+            previous = active_stream[0]
+            active_stream[0] = stream
+            try:
+                yield
+            finally:
+                active_stream[0] = previous
+
+        def workspace():
+            buf = sail._get_mega_moe_symm_buffer(
+                group, 8, 64, 2, 256, 128, mma_type="fp8xfp8"
+            )
+            buf.buffer = NS(nbytes=1024)
+            return buf
+
+        model = torch.nn.Module()
+        model.experts = self.experts()
+        model.mega_moe_buffer = workspace
+        with (
+            patch("torch.cuda.current_stream", side_effect=lambda: active_stream[0]),
+            patch("torch.cuda.stream", side_effect=stream_scope),
+        ):
+            mega_moe.allocate_mega_moe_buffers(model, forward_stream=forward_stream)
+            with stream_scope(forward_stream):
+                serving_buffer = workspace()
+            self.assertIs(active_stream[0], default_stream)
+        self.assertEqual(len(sail._MEGA_MOE_SYMM_BUFFER), 1)
+        self.assertIs(next(iter(sail._MEGA_MOE_SYMM_BUFFER.values())), serving_buffer)
+        self.dg.get_symm_buffer_for_mega_moe.assert_called_once()
+        forward_stream.wait_stream.assert_called_once_with(default_stream)
+        default_stream.wait_stream.assert_called_once_with(forward_stream)
+
     def test_fp8_readiness_capture_and_no_fallback(self):
         experts = self.experts()
         for sm in (80, 89, 90, 100):
@@ -446,7 +486,12 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                     )
                 )
                 setattr(self.dg, transform_name, transform)
-                with patch("torch.cuda.empty_cache"):
+                with (
+                    patch("torch.cuda.empty_cache"),
+                    patch.object(
+                        mxfp4, "get_exec", return_value=NS(moe=NS(enable_eplb=False))
+                    ),
+                ):
                     mxfp4.process_mega_moe_weights(layer, mma_type=mma, with_bias=False)
                     pointer = layer.w13_weight.data_ptr()
                     mxfp4.process_mega_moe_weights(layer, mma_type=mma, with_bias=False)
@@ -499,6 +544,179 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 self.assertTrue(layer._mega_moe_weights_localized)
                 regular_runner.assert_not_called()
                 self.dg.mega_moe_pre_dispatch.assert_not_called()
+
+    def test_mixed_fp8_mxfp4_loading_uses_the_selected_sail_precision(self):
+        """Mixed-checkpoint FP32 scales use vendor packing instead of CUDA UTCCP."""
+        from sglang.srt.layers.quantization import fp8 as shared_fp8
+
+        for mma, transform_name in (
+            ("mxf4xmxf4", "transform_weights_for_mega_moe"),
+            ("fp8xmxfp4", "transform_weights_for_w4a8_mega_moe"),
+            ("bf16xmxfp4", "transform_weights_for_w4a16_mega_moe"),
+        ):
+            for w4a4_flag in (False, True):
+                with self.subTest(mma=mma, w4a4_flag=w4a4_flag):
+                    layer = torch.nn.Module()
+                    layer._mega_moe_w4a4 = w4a4_flag
+                    for name, dtype, value in (
+                        ("w13_weight", torch.int8, 1),
+                        ("w2_weight", torch.int8, 1),
+                        ("w13_weight_scale_inv", torch.float32, 2**-15),
+                        ("w2_weight_scale_inv", torch.float32, 2**-14),
+                    ):
+                        layer.register_parameter(
+                            name,
+                            torch.nn.Parameter(
+                                torch.full((2, 8, 8), value, dtype=dtype),
+                                requires_grad=False,
+                            ),
+                        )
+                    method = object.__new__(shared_fp8.Fp8MoEMethod)
+                    method.is_fp4_expert = True
+                    method.dequant_fp4_to_fp8 = False
+                    method.with_bias = False
+
+                    def transform(a, b):
+                        pairs = (
+                            (a[0].clone(), a[1].to(torch.uint16)),
+                            (b[0].clone(), b[1].to(torch.uint16)),
+                        )
+                        return (
+                            tuple(pair + (0.25,) for pair in pairs)
+                            if mma == "fp8xmxfp4"
+                            else pairs
+                        )
+
+                    vendor_transform = Mock(side_effect=transform)
+                    setattr(self.dg, transform_name, vendor_transform)
+                    with (
+                        patch.object(shared_fp8, "_is_sail", True),
+                        patch.object(
+                            mxfp4,
+                            "get_exec",
+                            return_value=NS(moe=NS(enable_eplb=False)),
+                        ),
+                        envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(
+                            mma == "fp8xmxfp4"
+                        ),
+                        envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(
+                            mma == "bf16xmxfp4"
+                        ),
+                        envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.override(False),
+                        patch.object(
+                            mega_moe, "build_mega_moe_experts_weights"
+                        ) as cuda_packer,
+                        patch("torch.cuda.empty_cache"),
+                    ):
+                        method.process_weights_after_loading_block_quant(layer)
+                        pointer = layer.w13_weight.data_ptr()
+                        method.process_weights_after_loading_block_quant(layer)
+                    cuda_packer.assert_not_called()
+                    vendor_transform.assert_called_once()
+                    l1, l2 = vendor_transform.call_args.args
+                    self.assertEqual(l1[0].dtype, torch.uint8)
+                    self.assertTrue(torch.all(l1[1] == 112))
+                    self.assertTrue(torch.all(l2[1] == 113))
+                    self.assertEqual(layer._mega_moe_mma_type, mma)
+                    self.assertTrue(layer._mega_moe_weights_localized)
+                    self.assertEqual(layer.w13_weight.data_ptr(), pointer)
+                    self.assertEqual(layer.w13_weight_scale_inv.dtype, torch.uint16)
+                    if mma == "fp8xmxfp4":
+                        self.assertEqual(layer.mega_l1_weights[2], 0.25)
+        with self.assertRaisesRegex(ValueError, "powers of two"):
+            mxfp4._raw_mxfp4_scales(torch.tensor([3.0]))
+        method.quant_config = NS(
+            weight_block_size=[128, 128],
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+        )
+        method.use_mxfp8 = False
+        method.block_quant = True
+        method.weight_block_size = [128, 128]
+        method.w2_weight_block_size = None
+        layer = torch.nn.Module()
+        layer.moe_tp_size = 1
+        layer.moe_runner_config = NS(is_gated=True)
+        with patch.object(shared_fp8, "_is_sail", True):
+            method.create_weights(layer, 2, 128, 128, torch.bfloat16)
+        self.assertEqual(layer.w13_weight_scale_inv.dtype, torch.uint8)
+        self.assertEqual(layer.w2_weight_scale_inv.dtype, torch.uint8)
+        layer.w13_weight_scale_inv.data.copy_(
+            torch.full_like(layer.w13_weight_scale_inv, 112)
+        )
+        self.assertTrue(torch.all(layer.w13_weight_scale_inv == 112))
+
+    def test_w4a8_eplb_is_rejected_before_weight_packing(self):
+        """Reject EPLB because bank-local inverse scales cannot follow mixed experts."""
+        checkpoint = model("DeepseekV4ForCausalLM")
+        with (
+            envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(True),
+            envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(False),
+            envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.override(False),
+            patch.object(mxfp4, "get_exec", return_value=NS(moe=NS(enable_eplb=True))),
+            self.assertRaisesRegex(ValueError, "W4A8.*enable-eplb"),
+        ):
+            mxfp4.process_mega_moe_weights(NS(), mma_type="fp8xmxfp4", with_bias=False)
+        with (
+            envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(True),
+            envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(False),
+            envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.override(False),
+            self.assertRaisesRegex(ValueError, "W4A8.*enable-eplb"),
+        ):
+            config.validate_resolved_model(args(enable_eplb=True), checkpoint)
+        for mma in ("mxf4xmxf4", "bf16xmxfp4"):
+            mxfp4.validate_mega_moe_eplb(mma, True)
+
+    def test_block_fp8_deepep_runner_receives_deepgemm_quant_info(self):
+        """DeepEP and Mooncake BLOCK checkpoints pass DeepGEMM quant info, not Triton."""
+        from compressed_tensors.quantization import QuantizationStrategy
+
+        from sglang.srt.hardware_backend.sail.moe.deepgemm_ep import (
+            SailDeepGemmEpRunnerCore,
+        )
+        from sglang.srt.layers import deep_gemm_wrapper
+        from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+
+        for a2a, configured_backend in (
+            (MoeA2ABackend.DEEPEP, MoeRunnerBackend.AUTO),
+            (MoeA2ABackend.MOONCAKE, MoeRunnerBackend.AUTO),
+            (MoeA2ABackend.DEEPEP, MoeRunnerBackend.FLASHINFER_TRTLLM),
+        ):
+            scheme = object.__new__(fp8_scheme.CompressedTensorsW8A8Fp8MoE)
+            scheme.weight_quant = NS(strategy=QuantizationStrategy.BLOCK)
+            scheme.weight_block_size = [128, 128]
+            scheme.block_quant = True
+            scheme.use_flashinfer_trtllm = configured_backend.is_flashinfer_trtllm()
+            layer = NS(
+                w13_weight=torch.ones(1, 256, 128).to(torch.float8_e4m3fn),
+                w2_weight=torch.ones(1, 128, 128).to(torch.float8_e4m3fn),
+                w13_weight_scale=torch.ones(1, 2, 1),
+                w2_weight_scale=torch.ones(1, 1, 1),
+            )
+            with (
+                self.subTest(a2a=a2a),
+                get_flags().moe.override(
+                    a2a_backend=a2a, runner_backend=configured_backend
+                ),
+                patch.object(fp8_scheme, "_is_sail", True),
+                patch.object(fp8_scheme, "_is_xpu", False),
+                patch.object(deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+                patch.object(
+                    fp8_scheme,
+                    "MoeRunner",
+                    side_effect=lambda backend, cfg: NS(
+                        runner_backend=backend, run=lambda dispatch, info: info
+                    ),
+                ),
+            ):
+                scheme.create_moe_runner(layer, NS())
+                info = scheme.apply_weights(layer, NS(hidden_states=torch.ones(1, 128)))
+            self.assertIsInstance(info, DeepGemmMoeQuantInfo)
+            self.assertTrue(scheme.runner.runner_backend.is_deep_gemm())
+            self.assertFalse(scheme.use_flashinfer_trtllm)
+            self.assertEqual(info.block_shape, [128, 128])
+            self.assertFalse(info.per_channel_quant)
+            self.assertIsNone(SailDeepGemmEpRunnerCore._sail_quant_family(NS(), info))
 
     def test_glm_mxfp4_startup_budget_is_sail_only(self):
         self.dg.fp4_fp4_mega_moe = Mock()

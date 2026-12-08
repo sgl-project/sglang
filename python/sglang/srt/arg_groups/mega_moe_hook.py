@@ -321,6 +321,12 @@ def validate_mega_moe_token_budget(
                 f"{decode_tokens} or lower --cuda-graph-max-bs / "
                 "--max-running-requests / --speculative-num-draft-tokens."
             )
+    validate_mega_moe_prefill_token_budget(cfg, model_label, max_tokens_per_rank)
+
+
+def validate_mega_moe_prefill_token_budget(
+    cfg, model_label: str, max_tokens_per_rank: int, *, include_prefill_max_tokens=False
+) -> None:
     if cfg.disaggregation_mode == "decode":
         # decode node will skip the check because decode bs is not relevant with --chunk-prefill-size
         return
@@ -340,7 +346,7 @@ def validate_mega_moe_token_budget(
     from sglang.srt.configs.model_config import KIMI_K3_ARCHS
 
     kimi = model_label in KIMI_K3_ARCHS
-    if kimi:
+    if kimi or include_prefill_max_tokens:
         prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
         graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
         if graph is not None and graph.backend != "disabled":
@@ -376,7 +382,9 @@ def validate_mega_moe_token_budget(
             cfg.tp_size // cfg.attn_dp_size // cfg.attn_cp_size,
             1,
         )
-        local_chunked_prefill_size = cfg.chunked_prefill_size
+        local_chunked_prefill_size = (
+            prefill_tokens if include_prefill_max_tokens else cfg.chunked_prefill_size
+        )
     elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
         token_partition_size = cfg.tp_size // cfg.attn_cp_size
         token_partition_name = "attn_tp_size (SP-MoE rows)"

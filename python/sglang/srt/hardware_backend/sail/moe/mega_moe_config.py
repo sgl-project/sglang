@@ -7,7 +7,6 @@ from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
     CHANNELWISE_FP8_ARCHS,
     MINIMAX_ARCHS,
 )
-from sglang.srt.runtime_context import attn_dp_enabled_of
 from sglang.srt.utils.common import ceil_align, parse_connector_type
 
 SAIL_MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
@@ -113,6 +112,14 @@ def validate_resolved_model(cfg, model_config) -> tuple[bool, bool]:
         validate_eager(cfg)
         require_precision_apis("fp8xfp8")
     else:
+        from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+            mega_moe_precision,
+            validate_mega_moe_eplb,
+        )
+
+        mma_type = mega_moe_precision()
+        if mma_type == "fp8xmxfp4":
+            validate_mega_moe_eplb(mma_type, cfg.enable_eplb)
         _require_ppu_mega_moe_deep_gemm_apis()
     return False, fp8
 
@@ -164,7 +171,10 @@ def validate_mega_moe_token_budget(
     require_eager_decode_bound: bool = False,
     ppu_channelwise_fp8: bool = False,
 ) -> None:
-    from sglang.srt.arg_groups.mega_moe_hook import mega_moe_decode_tokens_per_rank
+    from sglang.srt.arg_groups.mega_moe_hook import (
+        mega_moe_decode_tokens_per_rank,
+        validate_mega_moe_prefill_token_budget,
+    )
 
     if cfg.moe_a2a_backend != "megamoe":
         return
@@ -214,111 +224,9 @@ def validate_mega_moe_token_budget(
                 f"{decode_tokens} or lower --cuda-graph-max-bs / "
                 "--max-running-requests / --speculative-num-draft-tokens."
             )
-    if cfg.disaggregation_mode == "decode":
-        # decode node will skip the check because decode bs is not relevant with --chunk-prefill-size
-        return
-
-    if cfg.pp_size > 1 and cfg.enable_dynamic_chunking:
-        return
-
-    if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
-        raise ValueError(
-            f"{model_label} with MegaMoE requires chunked prefill to be enabled. "
-            "Set --chunked-prefill-size to a positive value; "
-            "--chunked-prefill-size=-1 is unsafe because MegaMoE's per-rank "
-            "token requirement would not have a strict prefill-forward bound."
-        )
-
-    prefill_tokens = cfg.chunked_prefill_size
-    from sglang.srt.configs.model_config import KIMI_K3_ARCHS
-
-    kimi = model_label in KIMI_K3_ARCHS
-    if kimi or eager_and_graph_budget:
-        prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
-        graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
-        if graph is not None and graph.backend != "disabled":
-            prefill_tokens = max(
-                prefill_tokens, graph.max_bs or 0, max(graph.bs or [0])
-            )
-    if kimi:
-        # Kimi repacks its experts at load and has no non-mega fallback, so the
-        # whole prefill forward must fit the MegaMoE workspace of the EP group.
-        ep_capacity = max_tokens_per_rank * (cfg.ep_size or 1)
-        if prefill_tokens > ep_capacity:
-            raise ValueError(
-                f"{model_label} with MegaMoE has no non-mega MoE fallback, so the "
-                f"largest prefill forward ({prefill_tokens} tokens, from "
-                "--chunked-prefill-size / --max-prefill-tokens / the prefill "
-                "CUDA graph buckets) must not exceed "
-                "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK x ep_size = "
-                f"{max_tokens_per_rank} x {cfg.ep_size or 1} = {ep_capacity}. "
-                "Lower --chunked-prefill-size or raise the env var."
-            )
-
-    if cfg.enable_prefill_cp:
-        token_partition_size = cfg.attn_cp_size
-        token_partition_name = "attn_cp_size"
-        token_alignment = token_partition_size if kimi else 1
-        local_chunked_prefill_size = (
-            prefill_tokens + token_partition_size - 1
-        ) // token_partition_size
-    elif attn_dp_enabled_of(cfg):
-        token_partition_size = cfg.attn_dp_size
-        token_partition_name = "attn_dp_size (already applied)"
-        token_alignment = max(
-            cfg.tp_size // cfg.attn_dp_size // cfg.attn_cp_size,
-            1,
-        )
-        local_chunked_prefill_size = (
-            prefill_tokens if eager_and_graph_budget else cfg.chunked_prefill_size
-        )
-    elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
-        token_partition_size = cfg.tp_size // cfg.attn_cp_size
-        token_partition_name = "attn_tp_size (SP-MoE rows)"
-        token_alignment = 1
-        local_chunked_prefill_size = (
-            prefill_tokens + token_partition_size - 1
-        ) // token_partition_size
-    else:
-        # Pure TP and PP with static chunking are handled here.
-        token_partition_size = 1
-        token_partition_name = "none"
-        # global_num_tokens will ceil_align to attn_tp_size so the validation needs to do alignment as well
-        token_alignment = max(
-            cfg.tp_size // token_partition_size // cfg.attn_cp_size,
-            1,
-        )
-        local_chunked_prefill_size = prefill_tokens
-
-    if local_chunked_prefill_size <= 0:
-        raise ValueError(
-            f"{model_label} with MegaMoE requires a positive effective per-rank "
-            "chunked prefill size. "
-            f"Current values: chunked_prefill_size="
-            f"{cfg.chunked_prefill_size}, "
-            f"token_partition={token_partition_name}, "
-            f"token_partition_size={token_partition_size}."
-        )
-
-    required_tokens_per_rank = (
-        (local_chunked_prefill_size + token_alignment - 1)
-        // token_alignment
-        * token_alignment
+    validate_mega_moe_prefill_token_budget(
+        cfg,
+        model_label,
+        max_tokens_per_rank,
+        include_prefill_max_tokens=eager_and_graph_budget,
     )
-    if max_tokens_per_rank < required_tokens_per_rank:
-        raise ValueError(
-            f"{model_label} with MegaMoE requires "
-            "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK to "
-            "cover each rank's effective prefill token budget. "
-            f"Current values: chunked_prefill_size="
-            f"{cfg.chunked_prefill_size}, "
-            f"token_partition={token_partition_name}, "
-            f"token_partition_size={token_partition_size}, "
-            f"token_alignment={token_alignment}, "
-            f"required_per_rank={required_tokens_per_rank}, "
-            "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
-            f"{max_tokens_per_rank}. Set "
-            "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK to at "
-            f"least {required_tokens_per_rank}, or lower "
-            "--chunked-prefill-size until the effective per-rank budget fits."
-        )

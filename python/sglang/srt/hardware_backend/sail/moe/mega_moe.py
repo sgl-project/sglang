@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import functools
 import logging
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
@@ -159,6 +158,19 @@ def _get_mega_moe_symm_buffer(
             )
             _MEGA_MOE_SYMM_BUFFER[key] = buf
     return buf
+
+
+@contextmanager
+def mega_moe_allocation_stream(forward_stream):
+    """Preallocate on the execution stream to avoid a second post-KV FP8 workspace."""
+    if forward_stream is None:
+        yield
+        return
+    current_stream = torch.cuda.current_stream()
+    forward_stream.wait_stream(current_stream)
+    with torch.cuda.stream(forward_stream):
+        yield
+    current_stream.wait_stream(forward_stream)
 
 
 def is_mega_moe_experts_ready(experts) -> bool:
@@ -532,9 +544,8 @@ def should_use_mega_moe(moe, hidden_states: torch.Tensor) -> bool:
 
 
 def forward_mega_moe(moe, hidden_states, forward_batch=None, input_ids_global=None):
-    from sglang.srt.layers.moe.mega_moe import _local_eplb_load_row
+    from sglang.srt.layers.moe.mega_moe import _forward_mega_moe
 
-    num_tokens = hidden_states.shape[0]
     valid_rows = None
     if getattr(moe.experts, "_mega_moe_mma_type", None) == "fp8xfp8":
         bound = (
@@ -543,48 +554,13 @@ def forward_mega_moe(moe, hidden_states, forward_batch=None, input_ids_global=No
             else None
         )
         hidden_states, valid_rows = mask_fp8_input(moe.experts, hidden_states, bound)
-    fused_shared = moe.mega_shared_l1_weights is not None
-    fork_mega_moe = (
-        moe.alt_stream is not None
-        and (fused_shared or moe.num_fused_shared_experts == 0)
-        and num_tokens > 0
-        and get_is_capture_mode()
+    y = _forward_mega_moe(
+        moe,
+        hidden_states,
+        forward_batch,
+        input_ids_global,
+        routed_forward=functools.partial(_run_mega_routed, valid_rows=valid_rows),
     )
-
-    if fork_mega_moe:
-        current_stream = torch.cuda.current_stream()
-        moe.alt_stream.wait_stream(current_stream)
-        mega_stream_ctx = torch.cuda.stream(moe.alt_stream)
-    else:
-        mega_stream_ctx = nullcontext()
-
-    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
-
-    # MegaMoE counts the layer's EPLB load in-kernel; the router must not count it too.
-    eplb_load_row = _local_eplb_load_row(moe)
-    with (
-        mega_stream_ctx,
-        (
-            get_global_expert_distribution_recorder().disable_this_region()
-            if eplb_load_row is not None
-            else nullcontext()
-        ),
-    ):
-        y = _run_mega_routed(
-            moe,
-            hidden_states,
-            forward_batch,
-            input_ids_global,
-            num_tokens,
-            eplb_load_row=eplb_load_row,
-            valid_rows=valid_rows,
-        )
-
-    if fork_mega_moe:
-        current_stream.wait_stream(moe.alt_stream)
-
-    if shared_output is not None:
-        y.add_(shared_output)
     if valid_rows is not None:
         y.masked_fill_(~valid_rows[:, None], 0)
     return y
