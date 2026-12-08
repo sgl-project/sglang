@@ -1503,7 +1503,10 @@ class KimiK3MoE(nn.Module):
                 # MegaMoE's whole-grid launch must not co-run with a collective.
                 current_stream.wait_event(shared_gather_event)
                 expert_output = self._forward_mega_experts(
-                    expert_input, topk_output, valid_token_count=valid_token_count
+                    expert_input,
+                    topk_output,
+                    valid_token_count=valid_token_count,
+                    fuse_norm=fuse_mega_norm,
                 )
                 shared_stream.wait_stream(current_stream)
                 with torch.cuda.stream(shared_stream):
