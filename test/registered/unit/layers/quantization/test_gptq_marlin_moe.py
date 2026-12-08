@@ -141,10 +141,14 @@ class TestMarlinMoEW13ScalesSizeK(CustomTestCase):
         seen = []
         with (
             mock.patch.object(
-                awq_kernels, "awq_marlin_moe_repack", side_effect=lambda w, *a: w
+                awq_kernels,
+                "awq_marlin_moe_repack",
+                side_effect=lambda w, *a, **kw: w,
             ),
             mock.patch.object(
-                awq_kernels, "moe_awq_to_marlin_zero_points", side_effect=lambda z, *a: z
+                awq_kernels,
+                "moe_awq_to_marlin_zero_points",
+                side_effect=lambda z, *a, **kw: z,
             ),
             mock.patch.object(
                 awq_kernels,
@@ -197,7 +201,7 @@ class TestMarlinMoEW13ScalesSizeK(CustomTestCase):
             ),
             mock.patch(
                 ct_mod + ".gptq_marlin_moe_repack",
-                side_effect=lambda w, *a: w,
+                side_effect=lambda w, *a, **kw: w,
             ),
             mock.patch(
                 ct_mod + ".marlin_make_workspace",
