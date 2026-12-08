@@ -1867,8 +1867,17 @@ class Engine(EngineScoreMixin, EngineBase):
 
         return await self.tokenizer_manager.unload_lora_adapter(obj, None)
 
-    def release_memory_occupation(self, tags: Optional[List[str]] = None):
-        obj = ReleaseMemoryOccupationReqInput(tags=tags)
+    def release_memory_occupation(
+        self,
+        tags: Optional[List[str]] = None,
+        graceful: bool = False,
+        drain_timeout_s: Optional[float] = None,
+    ):
+        obj = ReleaseMemoryOccupationReqInput(
+            tags=tags,
+            graceful=graceful,
+            drain_timeout_s=drain_timeout_s,
+        )
         return self.loop.run_until_complete(
             self.tokenizer_manager.release_memory_occupation(obj, None)
         )

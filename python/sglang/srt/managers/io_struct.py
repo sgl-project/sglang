@@ -2492,6 +2492,12 @@ class ReleaseMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Optional tags to identify the memory region, which is primarily used for RL
     # Currently we only support `weights` and `kv_cache`
     tags: Optional[List[str]] = None
+    # If True, reject new inference requests with HTTP 503 and wait for in-flight
+    # requests to finish before releasing GPU memory occupation.
+    graceful: bool = False
+    # Maximum seconds to wait for in-flight requests to drain when graceful=True.
+    # None waits indefinitely until all in-flight requests complete.
+    drain_timeout_s: Optional[float] = None
 
 
 class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):

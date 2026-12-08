@@ -919,10 +919,48 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
-        results = await self.release_memory_occupation_communicator(obj)
-        success, message = FanOutCommunicator.merge_results(results)
-        if not success:
-            raise RuntimeError(message)
+        async with self._sleep_transition_lock:
+            if not obj.graceful:
+                results = await self.release_memory_occupation_communicator(obj)
+                success, message = FanOutCommunicator.merge_results(results)
+                if not success:
+                    raise RuntimeError(message)
+                self.sleep_state = "sleeping"
+                return
+
+            prev_state = self.sleep_state
+            self.sleep_state = "draining"
+            writer_acquired = False
+            try:
+                if obj.drain_timeout_s is not None:
+                    await asyncio.wait_for(
+                        self.model_update_lock.acquire_writer(),
+                        timeout=obj.drain_timeout_s,
+                    )
+                else:
+                    await self.model_update_lock.acquire_writer()
+                writer_acquired = True
+
+                results = await self.release_memory_occupation_communicator(obj)
+                success, message = FanOutCommunicator.merge_results(results)
+                if not success:
+                    raise RuntimeError(message)
+                self.sleep_state = "sleeping"
+            except asyncio.TimeoutError as e:
+                self.sleep_state = prev_state
+                raise fastapi.HTTPException(
+                    status_code=504,
+                    detail=(
+                        f"Timed out after {obj.drain_timeout_s}s waiting for "
+                        "in-flight requests to drain before releasing GPU memory."
+                    ),
+                ) from e
+            except BaseException:
+                self.sleep_state = prev_state
+                raise
+            finally:
+                if writer_acquired:
+                    await self.model_update_lock.release_writer()
 
     async def resume_memory_occupation(
         self: TokenizerManager,
@@ -930,7 +968,9 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
-        await self.resume_memory_occupation_communicator(obj)
+        async with self._sleep_transition_lock:
+            await self.resume_memory_occupation_communicator(obj)
+            self.sleep_state = "active"
 
     async def collective_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
         self.auto_create_handle_loop()

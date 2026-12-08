@@ -37,6 +37,7 @@
   "/internal/peer": "admin_optional",
   "/invocations": "normal",
   "/is_scaling_elastic_ep": "admin_optional",
+  "/is_sleeping": "normal",
   "/list_external_corpora": "admin_optional",
   "/liveness": "normal",
   "/load_lora_adapter": "admin_force",

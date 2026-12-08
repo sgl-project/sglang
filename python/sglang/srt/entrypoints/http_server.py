@@ -556,6 +556,64 @@ from sglang.srt.runtime_context import (
 elastic_ep_router.route_class = ORJSONRoute
 app.include_router(elastic_ep_router)
 
+_SLEEP_GATED_INFERENCE_PATHS = frozenset(
+    {
+        "/generate",
+        "/generate_from_file",
+        "/encode",
+        "/classify",
+        "/score",
+        "/rerank",
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/rerank",
+        "/v1/score",
+        "/v2/rerank",
+        "/rollout/generate",
+    }
+)
+
+
+class _SleepModeAdmissionMiddleware:
+    """Pure ASGI middleware that rejects inference requests with HTTP 503
+    while the engine is draining or sleeping, before StreamingResponse
+    can send 200 OK headers."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            tm = _global_state.tokenizer_manager if _global_state is not None else None
+            if (
+                tm is not None
+                and tm.is_sleeping_or_draining()
+                and scope.get("path") in _SLEEP_GATED_INFERENCE_PATHS
+            ):
+                response = ORJSONResponse(
+                    {
+                        "error": {
+                            "message": (
+                                f"Server is currently {tm.sleep_state} GPU memory; "
+                                "retry on another instance."
+                            ),
+                            "type": "service_unavailable",
+                            "code": 503,
+                        }
+                    },
+                    status_code=503,
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_SleepModeAdmissionMiddleware)
+
+
 # Outermost, and registered at import so that tokenizer workers get it too.
 add_api_key_middleware(
     app, get_keys=lambda: (get_serving().api_key, get_serving().admin_api_key)
@@ -1650,6 +1708,19 @@ async def resume_memory_occupation(
         await _global_state.tokenizer_manager.resume_memory_occupation(obj, request)
     except Exception as e:
         return _create_error_response(e)
+
+
+@app.api_route("/is_sleeping", methods=["GET"])
+async def is_sleeping():
+    """Return whether GPU memory occupation is currently sleeping or draining."""
+    tm = _global_state.tokenizer_manager
+    return ORJSONResponse(
+        {
+            "is_sleeping": tm.is_sleeping(),
+            "sleep_state": tm.sleep_state,
+        },
+        status_code=200,
+    )
 
 
 @app.api_route("/weights_checker", methods=["GET", "POST"])

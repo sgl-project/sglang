@@ -1025,6 +1025,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Future for awaiting pause/continue broadcast confirmation
         self._pause_continue_future: Optional[asyncio.Future] = None
 
+        # Sleep mode lifecycle state: "active" | "draining" | "sleeping"
+        self.sleep_state: str = "active"
+        self._sleep_transition_lock = asyncio.Lock()
+
         # Shrink admission gate, scoped to the slots that are leaving.
         self._elastic_shrink_pause_event = asyncio.Event()
         self._elastic_shrink_pause_event.set()
@@ -1186,11 +1190,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for i in range(obj.batch_size)
         )
 
+    def is_sleeping(self) -> bool:
+        return self.sleep_state == "sleeping"
+
+    def is_sleeping_or_draining(self) -> bool:
+        return self.sleep_state in ("draining", "sleeping")
+
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
+        if self.is_sleeping_or_draining():
+            raise fastapi.HTTPException(
+                status_code=503,
+                detail=(
+                    f"Server is currently {self.sleep_state} GPU memory; "
+                    "retry on another instance."
+                ),
+            )
         self.auto_create_handle_loop()
 
         # Normalize the request
@@ -1242,6 +1260,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_routed_dp_rank(obj)
 
             async with self.model_update_lock.reader_lock:
+                if self.is_sleeping_or_draining():
+                    raise fastapi.HTTPException(
+                        status_code=503,
+                        detail=(
+                            f"Server is currently {self.sleep_state} GPU memory; "
+                            "retry on another instance."
+                        ),
+                    )
                 await self._validate_and_resolve_lora(obj)
 
                 # Tokenize the request and send it to the scheduler
