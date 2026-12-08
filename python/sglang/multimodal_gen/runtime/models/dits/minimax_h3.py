@@ -248,6 +248,10 @@ def _dwd_varlen_attention_available() -> bool:
 
 _BF16_DTYPE = torch.bfloat16
 _FP32_DTYPE = torch.float32
+# TODO(xpu): workaround, xpu fused_inplace_qknorm_rope kernel must round the
+# norm result after rope instead of before; remove once the xpu kernel matches
+# cuda/rocm behavior.
+_ROUND_NORM_BEFORE_ROPE = not current_platform.is_xpu()
 _MPS_MLP_TOKEN_CHUNK_SIZE = 128
 # keep MPS activation chunks below the allocator high-watermark; CUDA keeps
 # its fused full-sequence projection
@@ -1122,7 +1126,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             eps=attention.q_norm.eps,
             head_dim=head_dim,
             rope_dim=cos_sin_cache.shape[-1],
-            round_norm_before_rope=True,
+            round_norm_before_rope=_ROUND_NORM_BEFORE_ROPE,
         )
         return _minimax_h3_sequential_dense_attention(
             attention, q_normed, k_normed, v, **pipeline_kwargs
@@ -1145,7 +1149,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             eps=attention.q_norm.eps,
             head_dim=head_dim,
             rope_dim=cos_sin_cache.shape[-1],
-            round_norm_before_rope=True,
+            round_norm_before_rope=_ROUND_NORM_BEFORE_ROPE,
         )
 
     return _minimax_h3_pipelined_dense_attention(
@@ -1466,7 +1470,7 @@ class MiniMaxH3Attention(nn.Module):
             True,
             _BF16_DTYPE,
             cache_dtype=_BF16_DTYPE,
-            round_norm_before_rope=True,
+            round_norm_before_rope=_ROUND_NORM_BEFORE_ROPE,
         )
         self.out_proj = RowParallelLinear(
             self.inner_dim,
@@ -1863,7 +1867,7 @@ class MiniMaxH3Attention(nn.Module):
                     eps=self.q_norm.eps,
                     head_dim=self.head_dim,
                     rope_dim=cos_sin_cache.shape[-1],
-                    round_norm_before_rope=True,
+                    round_norm_before_rope=_ROUND_NORM_BEFORE_ROPE,
                 )
             else:
                 q, k = _apply_qk_norm_rope(
