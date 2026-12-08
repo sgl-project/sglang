@@ -107,7 +107,9 @@ class TestBeamTrieOffsets(CustomTestCase):
                     "num_codebooks": "3",
                 },
             )
-            trie = BeamTrieConstraint.load(load_trie_output_head_config(path), "cpu")
+            trie = BeamTrieConstraint.load(
+                config=load_trie_output_head_config(path), device="cpu"
+            )
 
         self.assertEqual(
             trie.valid_child_mask(torch.tensor([[0, 1], [1, 0]]), depth=2).tolist(),

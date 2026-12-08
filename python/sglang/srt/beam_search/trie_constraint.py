@@ -153,10 +153,13 @@ class BeamTrieConstraint:
 
         size = config.codebook_size
         a_offsets = _normalize_offsets(
-            a_offsets, len(a_keys), len(b_keys), "level1_offsets"
+            offsets=a_offsets, count=len(a_keys), end=len(b_keys), name="level1_offsets"
         )
         c_offsets = _normalize_offsets(
-            c_offsets, len(b_keys), len(c_values), "level2_offsets"
+            offsets=c_offsets,
+            count=len(b_keys),
+            end=len(c_values),
+            name="level2_offsets",
         )
         for values, name in (
             (a_keys, "root_token_ids"),
