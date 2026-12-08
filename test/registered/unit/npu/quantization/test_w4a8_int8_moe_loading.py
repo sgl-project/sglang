@@ -74,6 +74,23 @@ class TestW4A8Int8MoELoading(CustomTestCase):
             self.assertEqual(scheme.group_size, 256)
             self.assertFalse(scheme.is_per_channel_weight)
 
+    def test_rejects_nondivisible_input_partitions(self):
+        for intermediate_size, tp_size in ((64, 8), (96, 4)):
+            with self.subTest(intermediate_size=intermediate_size, tp_size=tp_size):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    rf"w2 input partition size {intermediate_size // tp_size} .*group_size 16",
+                ):
+                    self._make_moe_layer(
+                        self._make_schemes(group_size=16),
+                        num_experts=2,
+                        hidden_size=32,
+                        intermediate_size=intermediate_size,
+                        tp_size=tp_size,
+                        rank=0,
+                        presharded=False,
+                    )
+
     def test_grouped_scales_load_tp_shards(self):
         hidden_size, intermediate_size, group_size = 32, 64, 16
         for tp_size in (1, 4):
@@ -146,9 +163,19 @@ class TestW4A8Int8MoELoading(CustomTestCase):
 
     def test_scales_use_unpacked_output_dimension(self):
         kernel = NPUW4A8Int8MoEMethod(is_per_channel_weight=False)
-        weight = torch.empty((1, 16, 64), dtype=torch.int8)
-        scale = torch.ones((1, 32, 1))
-        group_scale = torch.full((1, 32, 4), 0.125)
+        weight = torch.empty((2, 8, 64), dtype=torch.int8)
+        scale = torch.arange(1, 33).reshape(2, 16, 1) / 16
+        group_scale = torch.arange(1, 129).reshape(2, 16, 4) / 8
+        expected = torch.empty((2, 4, 16), dtype=torch.int64)
+        for expert in range(2):
+            for group in range(4):
+                for channel in range(16):
+                    product = (
+                        scale[expert, channel, 0] * group_scale[expert, channel, group]
+                    )
+                    bits = product.half().float().view(torch.int32).item()
+                    expected[expert, group, channel] = bits & 0xFFFFFFFF
+
         with patch.object(
             torch.Tensor,
             "npu",
@@ -156,9 +183,7 @@ class TestW4A8Int8MoELoading(CustomTestCase):
             create=True,
         ):
             actual = kernel._process_scale(weight, scale, group_scale, False)
-        self.assertEqual(tuple(actual.shape), (1, 4, 32))
-        self.assertEqual(actual.dtype, torch.int64)
-        self.assertTrue(torch.all(actual == 1040187392).item())
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
