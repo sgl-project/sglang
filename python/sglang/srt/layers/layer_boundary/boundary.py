@@ -29,10 +29,10 @@ from sglang.srt.layers.layer_boundary.contracts import (
     OutputContract,
 )
 from sglang.srt.layers.layer_boundary.layout import (
+    CpTransportPolicy,
     Layout,
     SumGroup,
     TokenAxis,
-    _cp_gathers_over_attn_cp,
     _same_ranks,
     _sum_group,
     token_axis_sizes,
@@ -89,16 +89,15 @@ def tbo_split_moves(layer_input_rows: Layout) -> Tuple[Callable, Callable]:
     raise NotImplementedError(f"{layer_input_rows=}")
 
 
-def _cp_moves() -> CpMoves:
+def _bind_cp_moves(policy: CpTransportPolicy) -> CpMoves:
     """DSA and MLA CP gather equal shards over the attention-CP group and can
     complete a sum over it. GQA prefill CP gathers blocks padded to the longest
     over the MoE-CP group and takes back only a complete output."""
-    if _cp_gathers_over_attn_cp():
+    if policy is CpTransportPolicy.ATTN_CP_EQUAL:
         return CpMoves(
             gather=_then_attn_cp_gather,
             take_back=attn_cp_take_back_output,
             reduce_scatter=attn_cp_reduce_scatter_output,
-            reduce_scatter_group=lambda: get_parallel().attn_cp_group,
         )
     return CpMoves(
         gather=_then_moe_cp_gather,
@@ -220,7 +219,6 @@ def bind_entry(
     *,
     fusions: Tuple["FfnInputFusion", ...] = (),
     carried_fusions: Tuple[Callable, ...] = (),
-    cp_moves: Optional[CpMoves] = None,
     enters_stack: bool = False,
     attn_input_adapter: Optional[Callable] = None,
     attn_tp_gather: Optional[Callable] = None,
@@ -231,7 +229,6 @@ def bind_entry(
         edge: Producer/consumer contracts, residual rows and update capabilities.
         fusions: Ordered candidates for completing a declared sum with the read.
         carried_fusions: Ordered candidates accepting dynamically carried work.
-        cp_moves: Context-parallel strategy operations for this edge, if needed.
         enters_stack: Whether the read must initialize the stack's residual.
         attn_input_adapter: Hands an attention its input once it is on its rows.
         attn_tp_gather: The stage's implementation of a gather over attention
@@ -260,7 +257,6 @@ def bind_entry(
         is_plain_add=is_plain_add,
         fusions=fusions,
         carried_fusions=carried_fusions,
-        cp_moves=cp_moves,
         enters_stack=enters_stack,
         attn_input_adapter=attn_input_adapter,
         attn_tp_gather=attn_tp_gather,
@@ -273,7 +269,6 @@ def _bind_entry_path(
     is_plain_add: bool,
     fusions: Tuple["FfnInputFusion", ...] = (),
     carried_fusions: Tuple[Callable, ...] = (),
-    cp_moves: Optional[CpMoves] = None,
     enters_stack: bool = False,
     attn_input_adapter: Optional[Callable] = None,
     attn_tp_gather: Optional[Callable] = None,
@@ -284,8 +279,8 @@ def _bind_entry_path(
     the producer always leaves as the layouts say, trying ``fusions``. Fused
     kernels run only for a plain add and a read that is the residual's norm
     and leaves the residual as it is; orders that add the residual before the
-    sum completes only for a plain add. ``cp_moves`` for an edge that gathers
-    over attention CP; ``enters_stack`` for the edge into the layer stack's
+    sum completes only for a plain add. The edge carries its CP policy;
+    ``enters_stack`` marks the edge into the layer stack's
     first stage. The steps read only this edge's declarations, never what the
     producer chose for a batch."""
     # A fused kernel runs the add and the norm itself.
@@ -298,7 +293,7 @@ def _bind_entry_path(
         is_plain_add=is_plain_add,
         fusions=fusions if plain else (),
         residual_joins_sum=edge.residual_joins_sum,
-        cp_moves=cp_moves,
+        cp_policy=edge.cp_policy,
         enters_stack=enters_stack,
         attn_tp_gather=attn_tp_gather,
         arrives_written=edge.arrives_written,
@@ -313,7 +308,7 @@ def _bind_entry_path(
             is_plain_add=is_plain_add,
             fusions=(),
             residual_joins_sum=False,
-            cp_moves=cp_moves,
+            cp_policy=edge.cp_policy,
             enters_stack=enters_stack,
         ).step
     # A written stream entering the first physical layer must not run enter
@@ -328,7 +323,7 @@ def _bind_entry_path(
             is_plain_add=is_plain_add,
             fusions=fusions if plain else (),
             residual_joins_sum=edge.residual_joins_sum,
-            cp_moves=cp_moves,
+            cp_policy=edge.cp_policy,
             enters_stack=False,
         ).step
     preserves_residual = None
@@ -375,7 +370,6 @@ def _bind_entry_path(
 def bind_exit(
     edge: EdgeContract,
     *,
-    cp_moves: Optional[CpMoves] = None,
     attn_tp_gather: Optional[Callable] = None,
 ) -> ExitMove:
     """Bind the producer half of a layer or branch exit.
@@ -384,7 +378,6 @@ def bind_exit(
         edge: Output contract and destination/residual rows. Deferred updates
             must outlive the producer. Pipeline handoff eligibility is checked
             when the stage is constructed.
-        cp_moves: Context-parallel return operations, when the edge needs them.
         attn_tp_gather: The stage's implementation of a gather over attention
             TP, tried before the default one.
 
@@ -404,7 +397,7 @@ def bind_exit(
         edge.produced,
         residual=edge.residual,
         to=edge.residual_to,
-        cp_moves=cp_moves,
+        cp_policy=edge.cp_policy,
         attn_tp_gather=attn_tp_gather,
     )
 
@@ -434,7 +427,7 @@ def _select_entry_step(
     is_plain_add: bool,
     fusions: Tuple[FfnInputFusion, ...],
     residual_joins_sum: bool,
-    cp_moves: Optional[CpMoves],
+    cp_policy: Optional[CpTransportPolicy],
     enters_stack: bool,
     attn_tp_gather: Optional[Callable] = None,
     arrives_written: bool = False,
@@ -448,6 +441,7 @@ def _select_entry_step(
     TP. A kernel in ``fusions`` is tried only when nothing is gathered or
     sliced, and only if it completes the sum the input owes. An update that is
     not a plain add runs only after the sum completes."""
+    cp_moves = _bind_cp_moves(cp_policy) if cp_policy is not None else None
     read = need.read
     # What the input owes by construction; a sum the producer leaves only for
     # some batches comes with the value and is completed before these steps.
@@ -474,7 +468,7 @@ def _select_entry_step(
                 raise NotImplementedError(f"{produced=} {residual=} {need=}")
             move = partial(cp_take_back_in_token_order, group=owes)
         elif owes not in (None, SumGroup.ATTN_CP) or (
-            owes is not None and cp_moves.reduce_scatter is None
+            owes is not None and cp_policy.return_sum is None
         ):
             raise NotImplementedError(f"{produced=} {residual=} {need=}")
         else:
@@ -494,7 +488,7 @@ def _select_entry_step(
             is_plain_add=is_plain_add,
             fusions=(),
             residual_joins_sum=False,
-            cp_moves=cp_moves,
+            cp_policy=cp_policy,
             enters_stack=enters_stack,
         )
         return inner._replace(
@@ -572,7 +566,7 @@ def _select_entry_step(
             is_plain_add=is_plain_add,
             fusions=fusions,
             residual_joins_sum=residual_joins_sum,
-            cp_moves=cp_moves,
+            cp_policy=cp_policy,
             enters_stack=enters_stack,
         ).step
         if need.in_token_order:
@@ -712,7 +706,7 @@ def _select_exit_move(
     *,
     residual: Layout,
     to: Layout,
-    cp_moves: Optional[CpMoves] = None,
+    cp_policy: Optional[CpTransportPolicy] = None,
     attn_tp_gather: Optional[Callable] = None,
 ) -> ExitMove:
     """How the FFN output reaches the rows the layer hands on: by undoing the
@@ -736,6 +730,7 @@ def _select_exit_move(
                 gathers_attn_tp=True,
             )
         raise NotImplementedError(f"{produced=} {residual=} {to=}")
+    cp_moves = _bind_cp_moves(cp_policy) if cp_policy is not None else None
     returned = residual.sharded - produced.layout.sharded
     if returned == {TokenAxis.ATTN_TP} and to in (residual, produced.layout):
         # The residual stays on each rank's slice (MHC on an input-scattered
@@ -767,12 +762,14 @@ def _select_exit_move(
         if not produced.may_reduce_scatter:
             # A complete output: this rank's block of it, nothing summed.
             return ExitMove(cp_moves.take_back)
-        if cp_moves.reduce_scatter is None:
+        if cp_policy.return_sum is None:
             raise NotImplementedError(f"{produced=} {residual=} {to=}")
         # Only a take-back over the FFN's sum group can complete its reduction.
         # With attention TP > 1, the full TP sum spans more ranks than CP:
         # let the exit complete that sum, then take this rank's CP rows.
-        if not _same_ranks(_sum_group(produced.group), cp_moves.reduce_scatter_group()):
+        if not _same_ranks(
+            _sum_group(produced.group), _sum_group(cp_policy.return_sum)
+        ):
             if produced.always_partial:
                 raise NotImplementedError(f"{produced=} {residual=} {to=}")
             return ExitMove(cp_moves.take_back)
