@@ -512,6 +512,7 @@ def _passthrough_video_metadata(video, video_config):
 
 
 class Glm4vImageProcessor(SGLangBaseProcessor):
+    pixel_values_in_model_dtype = True
     smart_rgb_conversion = True
     video_preprocessing_device = "cpu"
     models = [
