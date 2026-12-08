@@ -233,6 +233,7 @@ jobs:
     runs-on: amd-docker-scale
     timeout-minutes: 300
     strategy:
+      fail-fast: false
       matrix:
         include: ${{ fromJson(needs.check-dockerfile-change.outputs.builds) }}
     env:
