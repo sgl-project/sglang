@@ -2119,7 +2119,6 @@ class TestDocaMemosNixl(unittest.TestCase):
 
     def test_format_key_applied_on_xfer_and_query_paths(self):
         import hashlib
-
         from unittest.mock import patch
 
         for convert_key in (False, True):
