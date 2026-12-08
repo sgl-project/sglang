@@ -2632,6 +2632,70 @@ def test_swa_host_pressure_retains_device_resident_backups(backend, guard):
     core.sanity_check([], [])
 
 
+def _host_backed_leaf_with_device_only_row(backend):
+    """A write-back leaf with host Full KV and a device-only SWA row, being evicted."""
+    core, allocator = _swa_transfer_core(backend, window=1)
+    allocator.translate_swa_indices_for_transfer.side_effect = lambda values: (
+        values + 100
+    )
+    core.is_write_back = True
+    result = _insert(core, [1], [10])
+    for action in result.cache_actions:
+        if isinstance(action, SWARebuild):
+            core.set_component_device_value(
+                action.node_id,
+                ComponentType.SWA,
+                allocator.translate_swa_indices_for_transfer(action.source_value),
+            )
+    leaf = result.last_device_node
+    full, _ = core.build_backup_spec(leaf)
+    core.commit_backup(leaf, full + 1000, {})
+    core.mark_write_through_pending([leaf], leaf)
+    core.finish_write_through([leaf], leaf)
+    assert core.needs_incremental_component_backup(leaf)
+    core.evict_device_start(ComponentType.FULL, 1)
+    assert core.evict_device_leaf(leaf, is_write_back=True).backup_kv == BackupKV(
+        [leaf]
+    )
+    return core, leaf
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_write_back_component_backup_keeps_its_leafs_host_kv(backend):
+    core, leaf = _host_backed_leaf_with_device_only_row(backend)
+    full, transfers = core.build_backup_spec(leaf)
+    assert full.numel() == 0
+    # The SWA row's host allocation asks Full host eviction for room first.
+    tracker, host_frees = {}, {}
+    _accumulate_step(
+        core.drive_host_eviction(ComponentType.FULL, 1), tracker, {}, host_frees
+    )
+    assert tracker.get(ComponentType.FULL, 0) == 0 and not host_frees
+    for component_transfers in transfers.values():
+        for transfer in component_transfers:
+            transfer.host_indices = transfer.device_indices + 1000
+    core.commit_backup(leaf, full, transfers)
+    published = core.mark_write_through_pending([leaf], leaf)
+    core.finish_write_through(published, leaf)
+    _accumulate_step(core.demote(leaf), {}, {}, {})
+    core.evict_device_end(ComponentType.FULL)
+
+    assert core.is_backuped(leaf)
+    assert core.match_prefix(MatchPrefixParams(key=_key([1]))).host_hit_length == 1
+    core.sanity_check([], [])
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_write_back_component_backup_guard_ends_with_the_walk(backend):
+    core, leaf = _host_backed_leaf_with_device_only_row(backend)
+    core.evict_device_end(ComponentType.FULL)
+    tracker = {}
+    _accumulate_step(core.drive_host_eviction(ComponentType.FULL, 1), tracker, {}, {})
+    assert tracker[ComponentType.FULL] == 1
+    assert not core.is_backuped(leaf)
+    core.sanity_check([], [])
+
+
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("resident_full", [(), (0,), (0, 1, 2, 3)])
 def test_swa_load_back_spec_skips_resident_swa_holes(backend, resident_full):

@@ -577,6 +577,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._tracked_unbacked_tokens = 0
         self._is_tracking_unbacked_tokens = False
         self._write_back_queued_count = 0
+        # The leaf whose component-only backup is running; reclaim keeps its Full host KV.
+        self._incremental_backup_leaf: Optional[NodeId] = None
 
         self.root_node = self._new_node()
         self.root_node.priority = -sys.maxsize
@@ -2067,6 +2069,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         assert self._write_back_queued_count == 0, (
             "a device-eviction walk ended with queued write-back victims not demoted"
         )
+        self._incremental_backup_leaf = None
         self.components_by_type[component_type].evict_device_end()
         self._pending_internal_evictions.pop(component_type, None)
 
@@ -2110,6 +2113,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if is_write_back and (
                 not node.backuped or self._needs_incremental_component_backup(node)
             ):
+                if node.backuped:
+                    # Keep this leaf's Full host KV while its component-only backup runs.
+                    self._incremental_backup_leaf = node.id
                 result.backup_kv = self._build_backup_kv_action(node, write_back=True)
                 return result
             if not node.backuped:
@@ -2322,6 +2328,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         live because tracking may be stale."""
         cd = node.component_data[BASE_COMPONENT_TYPE]
         if node is self.root_node or cd.value is None or cd.host_value is None:
+            return False
+        if node.id == self._incremental_backup_leaf:
             return False
         if (
             not self._is_full_host_value_settled(node)
