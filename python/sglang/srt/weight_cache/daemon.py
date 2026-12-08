@@ -55,7 +55,7 @@ import signal
 import socket
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import msgspec
 import torch
@@ -272,6 +272,7 @@ class WeightCacheDaemon:
         self.transport_name = resolve_daemon_transport(cfg.weight_cache_transport)
 
         device_uuid = current_platform.get_device_uuid(gpu_id)
+        self.device_uuid = device_uuid
         self.socket_path = get_socket_path(device_uuid)
         self.ready_path = get_ready_path(device_uuid)
 
@@ -296,6 +297,9 @@ class WeightCacheDaemon:
         self._ingest_futures: Dict[str, Any] = {}
         self._reload_fn: Optional[Any] = None
         self._reload_ctx_by_role: Dict[str, Dict[str, Any]] = {}
+        # Tier 1 cross-parallelism: tag -> (version, checkpoint_id, role,
+        # composite_manifest_bytes, snapshot_manifest_bytes)
+        self._composite_by_tag: Dict[str, Tuple[str, str, str, bytes, bytes]] = {}
 
     def _init_distributed(self, server_args, model_config):
         """Initialize the distributed backend required for model loading.
@@ -690,7 +694,20 @@ class WeightCacheDaemon:
                 del draft_model
 
         routed_index = None
+        target_composite = None
         draft_transport_backend = None
+        if (
+            exported.error is None
+            and self.model is not None
+            and owner._prepared_spec is not None
+            and not owner._prepared_spec.quant_method
+        ):
+            target_composite = self._build_composite_manifest(
+                model=self.model,
+                storages=exported.storages,
+                spec=owner._prepared_spec,
+                source_id=target_tag,
+            )
         if self.transport_name == VMM_FD_BACKEND:
             # Classify routed MoE expert storages BEFORE _release_model() so
             # plan_vmm_pack isolates "static" and "moe_routed" VMM allocations
@@ -749,6 +766,13 @@ class WeightCacheDaemon:
             exported=exported, transport=transport, group=group
         )
         del exported
+        if target_composite is not None and target_spec is not None:
+            self._register_composite_manifest(
+                tag=target_tag,
+                spec=target_spec,
+                manifest=manifest,
+                composite=target_composite,
+            )
         if draft_owner is not None and draft_exported is not None:
             assert draft_transport is not None and draft_tag is not None
             draft_manifest = draft_owner.publish_snapshot(
@@ -834,6 +858,75 @@ class WeightCacheDaemon:
             f"storages (transport={self.transport_name}, "
             f"preloaded_weights_bytes={self.preloaded_weights_bytes})."
         )
+
+    def _build_composite_manifest(
+        self,
+        *,
+        model: Any,
+        storages: Dict[str, torch.Tensor],
+        spec: Any,
+        source_id: str,
+        packing_digest: str = "",
+    ):
+        """Export a Tier 1 global-namespace CompositeManifest while ``model``
+        and ``storages`` are still live on this daemon rank."""
+        try:
+            from .cross_parallel import export_composite_manifest
+
+            expert_rows = None
+            try:
+                from sglang.srt.eplb.expert_location import (
+                    get_global_expert_location_metadata,
+                )
+
+                el_meta = get_global_expert_location_metadata()
+                if el_meta is not None and getattr(
+                    el_meta, "physical_to_logical_map", None
+                ) is not None:
+                    expert_rows = el_meta.physical_to_logical_map.tolist()
+            except Exception:
+                expert_rows = None
+            return export_composite_manifest(
+                source_id=source_id,
+                model=model,
+                storages=storages,
+                spec=spec,
+                packing_digest=packing_digest,
+                expert_rows=expert_rows,
+            )
+        except Exception:
+            logger.warning(
+                "[WeightCacheDaemon gpu=%s] Tier 1 CompositeManifest export skipped",
+                self.gpu_id,
+                exc_info=True,
+            )
+            return None
+
+    def _register_composite_manifest(
+        self,
+        *,
+        tag: str,
+        spec: Any,
+        manifest: Any,
+        composite: Any,
+    ) -> None:
+        try:
+            stamped = msgspec.structs.replace(
+                composite, snapshot_version=manifest.version
+            )
+            self._composite_by_tag[tag] = (
+                manifest.version,
+                spec.checkpoint_id,
+                spec.role,
+                msgspec.msgpack.encode(stamped),
+                msgspec.msgpack.encode(manifest),
+            )
+        except Exception:
+            logger.warning(
+                "[WeightCacheDaemon gpu=%s] Tier 1 CompositeManifest registration skipped",
+                self.gpu_id,
+                exc_info=True,
+            )
 
     def _release_model(self) -> None:
         """Drop the daemon's models and the process-wide caches holding their
@@ -1240,6 +1333,7 @@ class WeightCacheDaemon:
             )
 
         exported = None
+        reloaded_composite = None
         try:
             raw_loader = get_model_loader(load_config, reload_model_config)
             with on_model_constructed(_record):
@@ -1257,6 +1351,17 @@ class WeightCacheDaemon:
             current_platform.synchronize()
             current_platform.empty_cache()
             exported = owner.export_snapshot(model=model)
+            if (
+                exported.error is None
+                and target_spec is not None
+                and not target_spec.quant_method
+            ):
+                reloaded_composite = self._build_composite_manifest(
+                    model=model,
+                    storages=exported.storages,
+                    spec=target_spec,
+                    source_id=target_tag,
+                )
             # Release the last strong reference to the raw model BEFORE packing
             # so peak GPU memory does not retain a full raw copy alongside VMM.
             del model
@@ -1273,13 +1378,28 @@ class WeightCacheDaemon:
                 error=f"reload_from_path failed: {exc}",
             )
 
-        return self._pack_and_publish_exported(
+        res = self._pack_and_publish_exported(
             owner=owner,
             exported=exported,
             group=group,
             target_tag=target_tag,
             op_id=op_id,
         )
+        if (
+            reloaded_composite is not None
+            and isinstance(res, dict)
+            and isinstance(res.get("version"), str)
+            and self.registry is not None
+        ):
+            new_m = self.registry.find(target_tag, None, version=res["version"])
+            if new_m is not None:
+                self._register_composite_manifest(
+                    tag=target_tag,
+                    spec=target_spec,
+                    manifest=new_m,
+                    composite=reloaded_composite,
+                )
+        return res
 
     @staticmethod
     def _snapshot_non_param_storages(exported_obj) -> Dict[str, bytes]:
@@ -2696,6 +2816,49 @@ class WeightCacheDaemon:
                     ans["tier0_matched_tag"] = manifest.spec_digest
                     ans["tier0_content_digest"] = tier0_hit_digest
                 send_msg(conn, ans)
+
+        elif req_type == "lookup_composite":
+            # Phase 3 Tier 1 cross-parallelism: return this daemon's published
+            # CompositeManifest for the same checkpoint_id + role regardless of
+            # parallelism topology (enabling PP/EP/TP resharding & P<->D switch).
+            req_ckpt = req.get("checkpoint_id")
+            req_role = req.get("role", "target")
+            matched_entry = None
+            if isinstance(req_ckpt, str) and isinstance(req_role, str):
+                for tag_k, entry in self._composite_by_tag.items():
+                    ver_k, ckpt_k, role_k, comp_b, snap_b = entry
+                    if ckpt_k != req_ckpt or role_k != req_role:
+                        continue
+                    # Confirm the snapshot version is still live in registry.
+                    if (
+                        self.registry is not None
+                        and self.registry.transport(tag_k, ver_k) is not None
+                    ):
+                        matched_entry = (tag_k, ver_k, comp_b, snap_b)
+                        break
+            if matched_entry is None:
+                send_msg(
+                    conn,
+                    {
+                        "status": "miss",
+                        "protocol_version": PROTOCOL_VERSION,
+                    },
+                )
+            else:
+                tag_k, ver_k, comp_b, snap_b = matched_entry
+                send_msg(
+                    conn,
+                    {
+                        "status": "found",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "tag": tag_k,
+                        "version": ver_k,
+                        "transport": self.transport_name,
+                        "device_uuid": self.device_uuid,
+                        "composite_manifest": comp_b,
+                        "manifest": snap_b,
+                    },
+                )
 
         elif req_type in ("fetch", "fetch_delta"):
             tag = req.get("tag")

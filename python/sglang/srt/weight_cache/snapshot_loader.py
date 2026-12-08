@@ -14,6 +14,7 @@ import dataclasses
 import enum
 import hashlib
 import logging
+import os
 import time
 import uuid
 import weakref
@@ -644,6 +645,16 @@ def pre_load_check(
             )
         else:
             role = (False, "", "")
+        tier1_sources = (
+            getattr(loader, "_tier1_sources", None)
+            if manifest is None and isinstance(loader, SnapshotLoader)
+            else None
+        )
+        tier1_sig = (
+            tuple(sorted((s.tag, s.version) for s in tier1_sources))
+            if tier1_sources
+            else ()
+        )
         agree = msgspec.msgpack.encode(
             (
                 spec.digest(include_rank=False),
@@ -653,6 +664,7 @@ def pre_load_check(
                 decision,
                 expert_map,
                 role,
+                tier1_sig,
             )
         )
     except Exception as e:  # every rank must learn it before any rank moves on
@@ -752,6 +764,8 @@ class SnapshotLoader(BaseModelLoader):
         self._active_model_ref: Optional[weakref.ReferenceType[nn.Module]] = None
         self._active_constructed: Optional[Any] = None
         self._active_baseline_plain_values: dict[tuple, Any] = {}
+        # Phase 3 Tier 1 cross-parallelism sources discovered during lookup()
+        self._tier1_sources: Optional[list[Any]] = None
 
     @property
     def supports_vmm_hotswap(self) -> bool:
@@ -859,13 +873,17 @@ class SnapshotLoader(BaseModelLoader):
         group = self._prepared_group
         error, model, origin = None, None, None
         try:
-            if self._manifest is None:
+            if self._manifest is not None:
+                model, origin = self._load_snapshot(device_config=device_config)
+            elif self._tier1_sources:
+                model, origin = self._load_tier1_composite(
+                    model_config=model_config, device_config=device_config
+                )
+            else:
                 model = self._load_raw(
                     model_config=model_config, device_config=device_config
                 )
                 origin = WeightsOrigin.RAW
-            else:
-                model, origin = self._load_snapshot(device_config=device_config)
         except Exception as e:
             error = repr(e)
         maps = msgspec.msgpack.encode(
@@ -892,6 +910,7 @@ class SnapshotLoader(BaseModelLoader):
         self._ready_for_load = False
         self._constructed = None
         self._publish_rejection = None
+        self._tier1_sources = None
         transport, self._transport = self._transport, None
         self._manifest = None
         if transport is not None:
@@ -1240,6 +1259,163 @@ class SnapshotLoader(BaseModelLoader):
             self._active_constructed = constructed
             self._active_baseline_plain_values = baseline_plain_values
         return model, origin
+
+    def _load_tier1_composite(
+        self, *, model_config: ModelConfig, device_config: DeviceConfig
+    ) -> tuple[nn.Module, WeightsOrigin]:
+        """Online Phase 3 Tier 1 (+ Tier 3 selective safetensors) assembly.
+
+        Reuses matched weights (100% on PP resharding, ~90-95% on MoE EP/TP
+        P<->D role switch) directly from same-node weight cache daemon VMM
+        allocations (local HBM or peer GPU via NVLink), fills only missed
+        components via Tier 3 selective safetensors reads, and immediately
+        releases source VMM leases.
+        """
+        from sglang.srt.model_loader.loader import DefaultModelLoader
+
+        from .cross_parallel import (
+            assemble_composite_model,
+            expand_component_misses_to_ckpt_keys,
+            plan_composite_assembly,
+            plan_safetensors_selective_load,
+            selective_safetensors_weight_iterator,
+        )
+
+        sources, self._tier1_sources = list(self._tier1_sources or ()), None
+        spec = self._prepared_spec
+        if not sources or spec is None:
+            raise RuntimeError("Tier 1 composite load requires discovered sources")
+
+        t0 = time.monotonic()
+        target_device = torch.device(device_config.device)
+        quant_config = _get_quantization_config(model_config, self.load_config)
+        with set_default_torch_dtype(model_config.dtype):
+            with target_device:
+                target_model = _initialize_model(
+                    model_config, self.load_config, quant_config
+                )
+
+        expert_rows = None
+        try:
+            from sglang.srt.eplb.expert_location import (
+                get_global_expert_location_metadata,
+            )
+
+            el_meta = get_global_expert_location_metadata()
+            if el_meta is not None and getattr(
+                el_meta, "physical_to_logical_map", None
+            ) is not None:
+                expert_rows = el_meta.physical_to_logical_map.tolist()
+        except Exception:
+            expert_rows = None
+
+        plan = plan_composite_assembly(
+            target_spec=spec,
+            target_model=target_model,
+            available_manifests=[s.composite_manifest for s in sources],
+            target_expert_rows=expert_rows,
+        )
+
+        raw_config = dataclasses.replace(
+            self.load_config,
+            load_format=self.load_config.fallback_load_format,
+            fallback_load_format=LoadFormat.AUTO,
+        )
+        raw_loader = DefaultModelLoader(raw_config)
+
+        if plan.hit_bytes == 0:
+            logger.info(
+                "[weight_cache] Tier 1 found 0 reusable bytes across %d daemon(s); "
+                "falling back to raw disk load",
+                len(sources),
+            )
+            with set_default_torch_dtype(model_config.dtype):
+                DefaultModelLoader.load_weights_and_postprocess(
+                    target_model,
+                    raw_loader._get_all_weights(model_config, target_model),
+                    target_device,
+                )
+            return target_model.eval(), WeightsOrigin.RAW
+
+        sources_by_id = {s.socket_path: s for s in sources}
+        needed_ids = sorted({h.source_id for h in plan.hits})
+        opened_transports: list[WeightTransport] = []
+        source_storages: dict[str, dict[str, torch.Tensor]] = {}
+        try:
+            for sid in needed_ids:
+                src = sources_by_id[sid]
+                tr = self.open_tier1_transport(src)
+                opened_transports.append(tr)
+                source_storages[sid] = tr.fetch_raw_ro(manifest=src.snapshot_manifest)
+
+            def _read_storage(source_id: str, storage_name: str) -> torch.Tensor:
+                return source_storages[source_id][storage_name]
+
+            def _fill_tier3_misses(misses) -> None:
+                req_keys = expand_component_misses_to_ckpt_keys(
+                    misses,
+                    packed_modules_mapping=getattr(
+                        target_model, "packed_modules_mapping", None
+                    ),
+                )
+                ckpt_dir = getattr(model_config, "model_path", None)
+                sel_plan = None
+                if ckpt_dir and os.path.isdir(ckpt_dir):
+                    try:
+                        sel_plan = plan_safetensors_selective_load(ckpt_dir, req_keys)
+                    except Exception:
+                        sel_plan = None
+                with set_default_torch_dtype(model_config.dtype):
+                    if sel_plan is not None and sel_plan.matched_keys:
+                        DefaultModelLoader.load_weights_only(
+                            target_model,
+                            selective_safetensors_weight_iterator(sel_plan),
+                            target_device,
+                        )
+                    else:
+                        DefaultModelLoader.load_weights_only(
+                            target_model,
+                            raw_loader._get_all_weights(model_config, target_model),
+                            target_device,
+                        )
+
+            stats = assemble_composite_model(
+                target_model=target_model,
+                plan=plan,
+                read_storage_fn=_read_storage,
+                tier3_misses_fn=_fill_tier3_misses,
+                run_post_load=False,
+            )
+            with set_default_torch_dtype(model_config.dtype):
+                DefaultModelLoader.postprocess_weights(target_model, target_device)
+            if callable(getattr(target_model, "post_load_weights", None)):
+                target_model.post_load_weights()
+            if target_device.type == "cuda":
+                torch.cuda.synchronize(target_device)
+        finally:
+            source_storages.clear()
+            for tr in opened_transports:
+                try:
+                    tr.close()
+                except Exception:
+                    logger.exception("Failed to close Tier 1 source transport")
+
+        elapsed_s = time.monotonic() - t0
+        total_comps = stats["hit_components"] + stats["miss_components"]
+        logger.info(
+            "[weight_cache] Tier 1 cross-parallel assembly complete: "
+            "reuse=%.1f%% (%d/%d components, %.2f/%.2f GiB from %d daemon(s)), "
+            "tier3_miss=%.2f GiB in %.2fs",
+            stats["reuse_ratio"] * 100.0,
+            stats["hit_components"],
+            total_comps,
+            stats["hit_bytes"] / (1 << 30),
+            plan.total_bytes / (1 << 30),
+            len(needed_ids),
+            stats["miss_bytes"] / (1 << 30),
+            elapsed_s,
+        )
+        return target_model.eval(), WeightsOrigin.SNAPSHOT
 
     def _build_skeleton(self, model_config: ModelConfig) -> nn.Module:
         quant_config = _get_quantization_config(model_config, self.load_config)

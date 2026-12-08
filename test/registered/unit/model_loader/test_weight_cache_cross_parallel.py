@@ -845,6 +845,282 @@ class TestCrossParallelEdgeCasesAndSafety(unittest.TestCase):
                     strict=True,
                 )
 
+    def test_online_tier1_find_fallback_on_mismatch_and_missing_local_daemon(self):
+        """Verifies CacheDaemonLoader._find() discovers peer same-node Tier 1
+        CompositeManifests both when the local daemon returns 'mismatch' (e.g.
+        PP=1 daemon on GPU0 serving PP=2 engine) and when no local daemon exists
+        (e.g. GPU1 of PP=2 discovering GPU0's PP=1 daemon), while preserving
+        strict mismatch errors when no Tier 1 match exists."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import msgspec
+
+        from sglang.srt.weight_cache.daemon_loader import (
+            CacheDaemonLoader,
+            Tier1CompositeSource,
+        )
+        from sglang.srt.weight_cache.schema import SnapshotManifest
+        from sglang.srt.weight_cache.snapshot_loader import SNAPSHOT_POLICY_DIGEST
+
+        spec_pp1 = _make_spec(pp_size=1, pp_rank=0, tp_size=1, tp_rank=0, ep_size=1)
+        spec_pp2_r0 = _make_spec(pp_size=2, pp_rank=0, tp_size=1, tp_rank=0, ep_size=1)
+        spec_pp2_r1 = _make_spec(pp_size=2, pp_rank=1, tp_size=1, tp_rank=0, ep_size=1)
+
+        def _storages_for(m):
+            out = {}
+            seen = set()
+            for idx, (_, t) in enumerate(m.named_parameters()):
+                st = t.untyped_storage()
+                if st.data_ptr() in seen:
+                    continue
+                seen.add(st.data_ptr())
+                out[f"s{idx}"] = torch.empty(0, dtype=torch.uint8).set_(
+                    st, 0, (st.nbytes(),)
+                )
+            return out
+
+        m_pp1 = _ToyPPStageMoE(
+            num_layers=4, num_local_experts=4, hidden=8, has_embed=True, has_lm_head=True
+        )
+        st_pp1 = _storages_for(m_pp1)
+        cm_pp1 = export_composite_manifest(
+            source_id="pp1",
+            model=m_pp1,
+            storages=st_pp1,
+            spec=spec_pp1,
+        )
+        snap_m = SnapshotManifest(
+            version="ver-pp1",
+            spec_digest=spec_pp1.digest(),
+            policy_digest=SNAPSHOT_POLICY_DIGEST,
+            storages={},
+            load_diff=b"",
+            attestation=b"",
+            source={},
+        )
+
+        def _make_loader(spec):
+            ldr = CacheDaemonLoader.__new__(CacheDaemonLoader)
+            ldr._owner = False
+            ldr._spec = spec
+            ldr._tier1_sources = None
+            ldr.load_config = SimpleNamespace(
+                weight_cache_mode="client",
+                weight_cache_transport="auto",
+            )
+            ldr._socket_path = lambda _dc: "/tmp/gpu_local.sock"
+            return ldr
+
+        comp_reply = {
+            "status": "found",
+            "tag": spec_pp1.digest(),
+            "version": "ver-pp1",
+            "transport": "vmm_fd",
+            "device_uuid": "GPU-0000",
+            "composite_manifest": msgspec.msgpack.encode(cm_pp1),
+            "manifest": msgspec.msgpack.encode(snap_m),
+        }
+
+        # Case A: GPU0 local daemon returns mismatch -> discovers Tier 1 source!
+        ldr0 = _make_loader(spec_pp2_r0)
+        with (
+            mock.patch(
+                "sglang.srt.weight_cache.protocol.discover_daemon_socket_paths",
+                return_value=["/tmp/gpu0.sock"],
+            ),
+            mock.patch.object(
+                CacheDaemonLoader,
+                "_ask",
+                side_effect=lambda sock, req: (
+                    {"status": "mismatch", "config": {}}
+                    if req["type"] == "lookup"
+                    else comp_reply
+                ),
+            ),
+        ):
+            res0 = ldr0._find(
+                tag=spec_pp2_r0.digest(),
+                group_tag="g",
+                device_config=SimpleNamespace(device="cpu"),
+            )
+            self.assertIsNone(res0)
+            self.assertIsNotNone(ldr0._tier1_sources)
+            self.assertEqual(len(ldr0._tier1_sources), 1)
+            self.assertIsInstance(ldr0._tier1_sources[0], Tier1CompositeSource)
+            self.assertEqual(ldr0._tier1_sources[0].socket_path, "/tmp/gpu0.sock")
+
+        # Case B: GPU1 has NO local daemon -> discovers GPU0's peer Tier 1 source!
+        ldr1 = _make_loader(spec_pp2_r1)
+        with (
+            mock.patch(
+                "sglang.srt.weight_cache.protocol.discover_daemon_socket_paths",
+                return_value=["/tmp/gpu0.sock"],
+            ),
+            mock.patch.object(
+                CacheDaemonLoader,
+                "_ask",
+                side_effect=lambda sock, req: (
+                    None if req["type"] == "lookup" else comp_reply
+                ),
+            ),
+        ):
+            res1 = ldr1._find(
+                tag=spec_pp2_r1.digest(),
+                group_tag="g",
+                device_config=SimpleNamespace(device="cpu"),
+            )
+            self.assertIsNone(res1)
+            self.assertEqual(len(ldr1._tier1_sources), 1)
+            self.assertEqual(ldr1._tier1_sources[0].version, "ver-pp1")
+
+        # Case C: Mismatch with NO matching Tier 1 source -> still raises mismatch error!
+        ldr_err = _make_loader(spec_pp2_r0)
+        with (
+            mock.patch(
+                "sglang.srt.weight_cache.protocol.discover_daemon_socket_paths",
+                return_value=["/tmp/gpu0.sock"],
+            ),
+            mock.patch.object(
+                CacheDaemonLoader,
+                "_ask",
+                side_effect=lambda sock, req: (
+                    {"status": "mismatch", "config": {"pp_size": 1}}
+                    if req["type"] == "lookup"
+                    else {"status": "miss"}
+                ),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                ldr_err._find(
+                    tag=spec_pp2_r0.digest(),
+                    group_tag="g",
+                    device_config=SimpleNamespace(device="cpu"),
+                )
+            self.assertIn("serves other weights", str(ctx.exception))
+
+    def test_online_tier1_load_composite_cpu_e2e_and_transport_close(self):
+        """Verifies SnapshotLoader._load_tier1_composite() assembles a full
+        PP=2 stage directly from a PP=1 Tier1CompositeSource with 100% byte
+        reuse, exact tensor parity, and guaranteed transport.close()."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import msgspec
+
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+        from sglang.srt.weight_cache.daemon_loader import (
+            CacheDaemonLoader,
+            Tier1CompositeSource,
+        )
+        from sglang.srt.weight_cache.schema import SnapshotManifest
+        from sglang.srt.weight_cache.snapshot_loader import SNAPSHOT_POLICY_DIGEST
+        from sglang.srt.weight_cache.snapshot_loader import WeightsOrigin
+
+        torch.manual_seed(99)
+        spec_pp1 = _make_spec(pp_size=1, pp_rank=0, tp_size=1, tp_rank=0, ep_size=1)
+        spec_pp2_r0 = _make_spec(pp_size=2, pp_rank=0, tp_size=1, tp_rank=0, ep_size=1)
+
+        def _storages_for(m):
+            out = {}
+            seen = set()
+            for idx, (_, t) in enumerate(m.named_parameters()):
+                st = t.untyped_storage()
+                if st.data_ptr() in seen:
+                    continue
+                seen.add(st.data_ptr())
+                out[f"s{idx}"] = torch.empty(0, dtype=torch.uint8).set_(
+                    st, 0, (st.nbytes(),)
+                )
+            return out
+
+        src_model = _ToyPPStageMoE(
+            num_layers=4, num_local_experts=4, hidden=8, has_embed=True, has_lm_head=True
+        )
+        src_storages = _storages_for(src_model)
+        src_cm = export_composite_manifest(
+            source_id="/tmp/gpu0.sock",
+            model=src_model,
+            storages=src_storages,
+            spec=spec_pp1,
+        )
+        snap_m = SnapshotManifest(
+            version="ver-pp1",
+            spec_digest=spec_pp1.digest(),
+            policy_digest=SNAPSHOT_POLICY_DIGEST,
+            storages={},
+            load_diff=b"",
+            attestation=b"",
+            source={},
+        )
+
+        # Target PP0 holds layers 0..1 + embed_tokens (initialized to zeros!)
+        tgt_model = _ToyPPStageMoE(
+            num_layers=2, num_local_experts=4, hidden=8, has_embed=True, has_lm_head=False
+        )
+        with torch.no_grad():
+            for p in tgt_model.parameters():
+                p.zero_()
+
+        closed = []
+
+        class _FakeRoTransport:
+            def fetch_raw_ro(self, *, manifest):
+                return src_storages
+
+            def close(self):
+                closed.append(True)
+
+        ldr = CacheDaemonLoader.__new__(CacheDaemonLoader)
+        ldr._owner = False
+        ldr._prepared_spec = spec_pp2_r0
+        ldr.load_config = LoadConfig(
+            load_format=LoadFormat.AUTO,
+            fallback_load_format=LoadFormat.AUTO,
+            weight_cache_mode="client",
+            weight_cache_transport="vmm_fd",
+        )
+        ldr._tier1_sources = [
+            Tier1CompositeSource(
+                socket_path="/tmp/gpu0.sock",
+                tag=spec_pp1.digest(),
+                version="ver-pp1",
+                transport_name="vmm_fd",
+                device_uuid="GPU-0000",
+                composite_manifest=msgspec.structs.replace(
+                    src_cm, source_id="/tmp/gpu0.sock"
+                ),
+                snapshot_manifest=snap_m,
+            )
+        ]
+        ldr.open_tier1_transport = lambda _src: _FakeRoTransport()
+
+        model_cfg = SimpleNamespace(dtype=torch.float32, model_path="/nonexistent")
+        dev_cfg = SimpleNamespace(device="cpu")
+
+        with (
+            mock.patch(
+                "sglang.srt.weight_cache.snapshot_loader._get_quantization_config",
+                return_value=None,
+            ),
+            mock.patch(
+                "sglang.srt.weight_cache.snapshot_loader._initialize_model",
+                return_value=tgt_model,
+            ),
+        ):
+            assembled, origin = ldr._load_tier1_composite(
+                model_config=model_cfg, device_config=dev_cfg
+            )
+
+        self.assertIs(assembled, tgt_model)
+        self.assertEqual(origin, WeightsOrigin.SNAPSHOT)
+        self.assertEqual(closed, [True])
+        src_params = dict(src_model.named_parameters())
+        for pname, pval in assembled.named_parameters():
+            self.assertTrue(
+                torch.equal(pval, src_params[pname]), f"mismatch on {pname}"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

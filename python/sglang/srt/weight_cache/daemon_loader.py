@@ -417,6 +417,20 @@ class PreparedRunnerHotswap:
     dcp_refresh_plan: Optional[Any] = None  # Pre-materialized contiguous Q/K/V plan before Vote 2
 
 
+@dataclasses.dataclass(frozen=True)
+class Tier1CompositeSource:
+    """One same-node weight cache daemon snapshot discovered for Tier 1
+    cross-parallelism assembly (e.g. PP=1->PP=2, EP=2->EP=4, P<->D switch)."""
+
+    socket_path: str
+    tag: str
+    version: str
+    transport_name: str
+    device_uuid: str
+    composite_manifest: Any
+    snapshot_manifest: SnapshotManifest
+
+
 class CacheDaemonLoader(SnapshotLoader):
     """The cache daemon as a snapshot source.
 
@@ -524,11 +538,90 @@ class CacheDaemonLoader(SnapshotLoader):
             spec=spec, device_config=device_config, shared_marker=shared_marker
         )
 
+    def _discover_tier1_sources(
+        self, *, spec: Any, device_config: DeviceConfig
+    ) -> List[Tier1CompositeSource]:
+        """Discover all same-node daemon snapshots matching ``spec.checkpoint_id``
+        and ``spec.role`` for Tier 1 cross-parallelism assembly."""
+        if (
+            self._owner
+            or not isinstance(spec, LoadSpec)
+            or bool(spec.quant_method)
+            or spec.role != "target"
+        ):
+            return []
+        from .cross_parallel import CompositeManifest
+        from .protocol import discover_daemon_socket_paths
+        from .snapshot_loader import SNAPSHOT_POLICY_DIGEST
+
+        sources: List[Tier1CompositeSource] = []
+        for sock_path in discover_daemon_socket_paths():
+            reply = self._ask(
+                sock_path,
+                {
+                    "type": "lookup_composite",
+                    "checkpoint_id": spec.checkpoint_id,
+                    "role": spec.role,
+                },
+            )
+            if not isinstance(reply, dict) or reply.get("status") != "found":
+                continue
+            served = reply.get("transport")
+            try:
+                check_served_transport(self.load_config.weight_cache_transport, served)
+            except Exception:
+                continue
+            comp_raw = reply.get("composite_manifest")
+            snap_raw = reply.get("manifest")
+            tag_k = reply.get("tag")
+            ver_k = reply.get("version")
+            if (
+                not isinstance(comp_raw, bytes)
+                or not isinstance(snap_raw, bytes)
+                or not isinstance(tag_k, str)
+                or not isinstance(ver_k, str)
+            ):
+                continue
+            try:
+                snap_m = msgspec.msgpack.decode(snap_raw, type=SnapshotManifest)
+                if snap_m.policy_digest != SNAPSHOT_POLICY_DIGEST:
+                    continue
+                comp_m = msgspec.msgpack.decode(comp_raw, type=CompositeManifest)
+                comp_m = msgspec.structs.replace(comp_m, source_id=sock_path)
+            except Exception:
+                continue
+            sources.append(
+                Tier1CompositeSource(
+                    socket_path=sock_path,
+                    tag=tag_k,
+                    version=ver_k,
+                    transport_name=str(served),
+                    device_uuid=str(reply.get("device_uuid", "")),
+                    composite_manifest=comp_m,
+                    snapshot_manifest=snap_m,
+                )
+            )
+        return sources
+
+    def open_tier1_transport(self, source: Tier1CompositeSource) -> WeightTransport:
+        """Open a reader transport to a discovered Tier 1 source daemon."""
+        request = functools.partial(
+            self._open_fetch, source.socket_path, source.tag, source.version
+        )
+        if source.transport_name == TORCH_IPC_BACKEND:
+            return TorchIpcTransport(request)
+        if source.transport_name == VMM_FD_BACKEND:
+            return VmmFdTransport(request)
+        raise RuntimeError(
+            f"[weight_cache] Unknown Tier 1 transport {source.transport_name!r}"
+        )
+
     def _find(
         self, *, tag: str, group_tag: str, device_config: DeviceConfig
     ) -> Optional[Union[Found, Pending]]:
         if self._owner:
             return None  # a daemon loads its weights from the checkpoint
+        self._tier1_sources = None
         path = self._socket_path(device_config)
         req: Dict[str, Any] = {"type": "lookup", "tag": tag, "group_tag": group_tag}
         role = getattr(self._spec, "role", None)
@@ -542,6 +635,15 @@ class CacheDaemonLoader(SnapshotLoader):
                 req["tier0_group_tag"] = self._spec.content_digest(include_rank=False)
         reply = self._ask(path, req)
         if reply is None:
+            # Before falling back to disk (or failing in daemon mode), check
+            # whether peer same-node daemons hold reusable Tier 1 components
+            # for this checkpoint (e.g. PP=1 daemon on GPU0 serving PP=2 on GPU1).
+            tier1 = self._discover_tier1_sources(
+                spec=self._spec, device_config=device_config
+            )
+            if tier1:
+                self._tier1_sources = tier1
+                return None
             if self.load_config.weight_cache_mode == "daemon":
                 raise RuntimeError(
                     f"[weight_cache] No weight cache daemon at {path}. In daemon "
@@ -554,6 +656,14 @@ class CacheDaemonLoader(SnapshotLoader):
         if status == "pending":
             return Pending(retry_after=float(reply.get("retry_after", 1.0)))
         if status == "mismatch":
+            # Topology differs from local daemon's LoadSpec (e.g. PP=1->PP=2,
+            # EP=2->EP=4, P<->D Role Switch): try online Tier 1 cross-parallelism!
+            tier1 = self._discover_tier1_sources(
+                spec=self._spec, device_config=device_config
+            )
+            if tier1:
+                self._tier1_sources = tier1
+                return None
             theirs = reply.get("config")
             mine = msgspec.to_builtins(self._spec) if self._spec is not None else {}
             raise RuntimeError(

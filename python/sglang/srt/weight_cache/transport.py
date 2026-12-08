@@ -1639,6 +1639,28 @@ class TorchIpcTransport(WeightTransport):
         self._fetched, self._mapped = _place_fetched(manifest, imported, host, device)
         return dict(self._fetched)
 
+    def fetch_raw_ro(self, *, manifest: SnapshotManifest) -> Dict[str, torch.Tensor]:
+        """Reader (Tier 1 cross-parallelism): return read-only uint8 views of
+        each storage WITHOUT copying the whole source model onto this GPU."""
+        if self._request is None:
+            raise RuntimeError("this transport was not made for a reader")
+        sock = self._request()
+        try:
+            payload = recv_msg(sock)
+        finally:
+            sock.close()
+        if not isinstance(payload, dict):
+            raise RuntimeError("the owner sent a malformed payload")
+        handles, host = payload.get("handles"), payload.get("bytes")
+        _check_payload(manifest, handles, host)
+        out: Dict[str, torch.Tensor] = {}
+        for name, handle in handles.items():
+            out[name] = MultiprocessingSerializer.deserialize(handle)
+        for name, raw_bytes in host.items():
+            out[name] = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8)
+        self._fetched = out
+        return dict(out)
+
     def close(self) -> None:
         self._storages, self._host, self._fetched = {}, {}, {}
 
@@ -1967,6 +1989,60 @@ class VmmFdTransport(WeightTransport):
         self._local_storages = local_storages
         self._host_storage_names = host_names
         return fetched
+
+    def fetch_raw_ro(self, *, manifest: SnapshotManifest) -> Dict[str, torch.Tensor]:
+        """Reader (Tier 1 cross-parallelism): map source VMM allocations
+        read-only (local HBM or peer GPU via NVLink) WITHOUT copying the entire
+        source model onto this GPU. Caller copies only matched component slices
+        and closes this transport immediately afterwards."""
+        if self._request is None:
+            raise RuntimeError("this transport was not made for a reader")
+        backend = VmmFdTransportBackend()
+        backend.read_only = True
+        lease_fd: Optional[int] = None
+        sock = self._request()
+        try:
+            meta = recv_msg(sock)
+            sizes = meta["allocation_sizes"]
+            validate_vmm_layout(meta["entries"], sizes)
+            self._validate_entries_bytes(meta["entries"])
+            host = meta.get("bytes")
+            _check_payload(
+                manifest,
+                meta["entries"],
+                host,
+                {name: e["storage_nbytes"] for name, e in meta["entries"].items()},
+            )
+            has_lease_fd = bool(meta.get("has_lease_fd", False))
+            raw_fds = recv_fds(sock, len(sizes) + (1 if has_lease_fd else 0))
+            if has_lease_fd:
+                lease_fd, alloc_fds = raw_fds[0], raw_fds[1:]
+            else:
+                alloc_fds = raw_fds
+            try:
+                backend._map_imported(alloc_fds, sizes)
+            finally:
+                for fd in alloc_fds:
+                    os.close(fd)
+            out: Dict[str, torch.Tensor] = {
+                name: backend.import_tensor(entry)
+                for name, entry in meta["entries"].items()
+            }
+            for name, raw_bytes in (host or {}).items():
+                out[name] = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8)
+        except BaseException:
+            if lease_fd is not None:
+                try:
+                    os.close(lease_fd)
+                except OSError:
+                    pass
+            backend.close()
+            raise
+        finally:
+            sock.close()
+        self._backend = backend
+        self._lease_fd = lease_fd
+        return out
 
     def suspend_vmm(self) -> None:
         """Reader (Mode A Sleep): unmap physical pages while keeping the VA

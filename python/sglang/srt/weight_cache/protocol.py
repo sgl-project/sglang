@@ -368,6 +368,24 @@ def get_socket_path(device_uuid: str) -> str:
     return _format_daemon_path(envs.SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE, device_uuid)
 
 
+def discover_daemon_socket_paths() -> list[str]:
+    """Discover all live same-node weight cache daemon Unix sockets matching
+    ``SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE`` (sorted deterministically)."""
+    import glob as glob_mod
+    import stat as stat_mod
+
+    pattern = _format_daemon_path(envs.SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE, "*")
+    found: list[str] = []
+    for path in sorted(glob_mod.glob(pattern)):
+        try:
+            st = os.stat(path)
+            if stat_mod.S_ISSOCK(st.st_mode):
+                found.append(path)
+        except OSError:
+            continue
+    return found
+
+
 def get_ready_path(device_uuid: str) -> str:
     """Get the ready-file path for a weight cache daemon's physical GPU."""
     return _format_daemon_path(envs.SGLANG_WEIGHT_CACHE_READY_TEMPLATE, device_uuid)
