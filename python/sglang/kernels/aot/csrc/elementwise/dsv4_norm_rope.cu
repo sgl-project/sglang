@@ -130,15 +130,16 @@ __device__ __forceinline__ uint8_t cvt_float_to_fp8_e4m3(float val) {
   if (exp8 <= 0) {
     mant32 |= 0x800000u;
     int32_t shift = 1 - exp8;
-    if (shift > 24) return sign;
+    // OCP E4M3FN smallest subnormal is 2^-9; halfway (2^-10) is exp32=117 (exp8=-3, shift=4).
+    // Any shift > 4 is strictly below 2^-10 and flushes to signed zero, keeping shifts <= 24 < 32.
+    if (shift > 4) return sign;
     uint32_t shifted = mant32 >> (20 + shift);
-    uint32_t rbit = (shift <= 23) ? ((mant32 >> (19 + shift)) & 1u) : 0u;
-    uint32_t sbit = (shift <= 23) ? ((mant32 & ((1u << (19 + shift)) - 1u)) != 0) : 0u;
+    uint32_t rbit = (mant32 >> (19 + shift)) & 1u;
+    uint32_t sbit = (mant32 & ((1u << (19 + shift)) - 1u)) != 0;
     shifted += (rbit && (sbit || (shifted & 1u)));
-    return sign | static_cast<uint8_t>(shifted & 0x7u);
+    // RNE carry from 7 -> 8 naturally encodes the minimum normal 2^-6 (0x08).
+    return sign | static_cast<uint8_t>(shifted);
   }
-  if (exp8 >= 15) return sign | 0x7Eu;
-
   uint32_t mant3 = (mant32 >> 20) & 0x7u;
   uint32_t rbit = (mant32 >> 19) & 1u;
   uint32_t sbit = (mant32 & 0x7FFFFu) != 0;
@@ -146,8 +147,9 @@ __device__ __forceinline__ uint8_t cvt_float_to_fp8_e4m3(float val) {
   if (mant3 > 7) {
     mant3 = 0;
     exp8++;
-    if (exp8 >= 15) return sign | 0x7Eu;
   }
+  // OCP E4M3FN has no Inf; exp8 == 15, mant3 in [0..6] encodes 256..448, only 0x7F is NaN.
+  if (exp8 > 15 || (exp8 == 15 && mant3 >= 7)) return sign | 0x7Eu;
   return sign | (static_cast<uint8_t>(exp8) << 3) | static_cast<uint8_t>(mant3);
 }
 
