@@ -320,7 +320,7 @@ The synthetic GPU acceptance script compares the selected mode with ordinary
 CAKE (including non-aligned live lengths); it needs no model checkpoint:
 
 ```bash
-torchrun --standalone --nproc-per-node=2 test/manual/attention/test_h3_prepared_sage_ulysses.py \
+torchrun --standalone --nproc-per-node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_sage_ulysses.py \
   --dense --dense-compute-mode cake_contiguous
 ```
 
