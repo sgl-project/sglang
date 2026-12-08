@@ -391,8 +391,7 @@ def _resolve_deepseek_v41_encoder_replay(server_args: ServerArgs, cfg) -> None:
         blockers.append(
             f"a prefill chunk below {min_chunk} tokens per attention DP rank"
         )
-    # Image requests are refused off CUDA under encoder replay (request
-    # validation), so ROCm keeps it opt-in rather than reject them by default.
+    # Off CUDA, encoder replay refuses image requests.
     if not get_platform().is_cuda:
         blockers.append("image requests off CUDA")
     enabled = not blockers
