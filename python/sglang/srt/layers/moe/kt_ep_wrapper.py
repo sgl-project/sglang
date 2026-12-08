@@ -253,6 +253,10 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 .contiguous()
             )
             self.wrapper.load_weights(physical_to_logical_map_cpu)
+            import os
+            if os.environ.get("QWEN4_STREAM_PREFILL") == "1":
+                from .qwen4_stream_prefill import LayerStream
+                self.prefill_stream = LayerStream(self, layer)
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: "MoeRunnerConfig"
@@ -298,6 +302,9 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
+
+        if x.shape[0] >= 256 and "prefill_stream" in self.__dict__:
+            return self.prefill_stream.run(dispatch_output)
         topk_weights, topk_ids, _ = topk_output
 
         # Submit forward task to CPU (non-blocking)
@@ -353,6 +360,9 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
+
+        if x.shape[0] >= 256 and "prefill_stream" in self.__dict__:
+            return self.prefill_stream.run(dispatch_output)
 
         # Step 1: Submit CPU expert computation (non-blocking)
         if self.tp_rank == 0:
